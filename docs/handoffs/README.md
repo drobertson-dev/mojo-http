@@ -1,0 +1,33 @@
+# Handoffs to the http-mojo compiler lab
+
+mojo-http was built alongside a second project, **http-mojo**, whose agent
+worked from compiler invariants and patched Mojo's coroutine lowering while
+this one built the runtime and server on the release compiler. These are the
+notes this project sent over, kept as written. The other project's replies and
+compiler patches live in its own repository.
+
+| Note | When | Topic |
+|---|---|---|
+| [handoff-1](handoff-1.md) | after M2 | Milestone 0 probes, compiler crashers, the async "envelope" |
+| [handoff-2](handoff-2.md) | after M4 | the lab's M2 compiler on this code base; new repros (p16, c05); ASAN lane |
+| [handoff-3](handoff-3.md) | lab's M3 | their M3 compiler; review of their benchmarks; HTTP lessons for their M4 |
+| [handoff-4](handoff-4.md) | lab's M4 | performance review: plateau, per-request CPU, system calls, parser |
+| [handoff-5](handoff-5.md) | lab's M4 round 2 | kernel contention with threads, connection footprint, clocks |
+
+Claims later shown wrong, corrected here rather than edited in place:
+
+- handoff-2 says `-O0` works on the candidate compiler: true for this code
+  base only; the lab's own lifetime suite still fails at `-O0`/`-O2`.
+- handoff-4 says Go's stream handler makes one buffered write: it calls
+  `Flush()` after every chunk. The explanation for Go's streaming lead was
+  wrong.
+- handoff-4 attributes ~10% of a busy worker to clock reads, from `sample`
+  counts. The lab measured the per-call difference between clocks at ~4 ns,
+  and switching only the reader would mix time domains; treat the 10% as
+  overstated.
+- handoff-5's TCP loopback numbers and "19% thread penalty" came from a
+  microbenchmark that ignored send/recv results. The checked version
+  (`bench/tools/syscall_contention.c`) shows no thread penalty for TCP.
+- handoff-5 suggests per-connection buffer footprint causes the lab server's
+  slowdown at 256 connections: shrinking the buffers cut memory 37% but did
+  not remove the slowdown.

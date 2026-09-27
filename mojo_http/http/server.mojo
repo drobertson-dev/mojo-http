@@ -1,0 +1,978 @@
+"""HTTP/1.1 server.
+
+    def hello(req: Request, res: Response):
+        res.header("Content-Type", "text/plain")
+        res.text("Hello, World!")
+
+    serve(hello, "0.0.0.0", 8080, workers=4)
+
+Architecture:
+- `WorkerGroup` threads share one listening socket; each worker runs an
+  accept loop and one long-lived task per connection, on the worker that
+  accepted it.
+- A connection is driven by a synchronous state machine (`_conn_step`):
+  read head -> [100 Continue] -> read body (Content-Length or chunked) ->
+  call the handler -> write the response -> next request or close. The
+  connection's coroutine only loops `step / suspend` with one Int across the
+  suspension, so parsing and connection state never depend on coroutine
+  lowering (see docs/PLAN.md, async envelope).
+- Requests are parsed in place: `Request` accessors return views into the
+  connection's input buffer, valid until the handler returns.
+- Handlers are ordinary synchronous functions run directly on the worker.
+  Bodies up to `max_body` are fully buffered before the handler runs.
+- Streaming responses: a handler calls `res.stream[producer]()`; the server
+  sends the head (chunked for HTTP/1.1, close-delimited for 1.0), runs
+  `producer(Stream)` as its own task on the same worker, and continues the
+  connection when it returns. The producer sends with `await s.send(...)`
+  and may sleep or wait on channels between sends.
+"""
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
+from mojo_http.net.tcp import SharedListener, TcpStream
+from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
+from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, yield_now
+from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.executor import (
+    RawTask,
+    current_executor,
+    exec_at,
+    raw_cancel,
+    raw_join_step,
+    raw_release,
+)
+from mojo_http.runtime.io import (
+    ERR_CANCELLED,
+    ERR_CLOSED,
+    ERR_TIMED_OUT,
+    IO_PENDING,
+    errno_code,
+    src_at,
+)
+from mojo_http.runtime.io_wait import io_begin_wait, io_budget_yield, io_slot, io_wake_check
+from .buffer import ByteBuf
+from .parser import (
+    ChunkedDecoder,
+    RequestHead,
+    eq_ignore_case,
+    find_head_end,
+    parse_complete_head,
+)
+from .response import DateCache, reason_phrase, unix_time_seconds
+
+comptime Handler = def(Request, Response) thin -> None
+comptime Streamer = async def(Stream) thin -> Int
+"""A streaming body producer, run as its own task after the handler opts in
+with `Response.stream[producer]()`. Return 0 normally; any other value closes
+the connection after the stream ends."""
+
+comptime _StreamSpawner = def(Stream) thin -> RawTask
+"""Mojo 1.1.0 cannot call an async function through a runtime pointer
+("indirect calls to async functions not yet supported"), so the connection
+stores a synchronous thunk, instantiated per producer at compile time, that
+spawns the producer's task."""
+
+
+def _spawn_stream[producer: Streamer](s: Stream) -> RawTask:
+    return spawn(producer(s)).into_raw()
+
+
+def _no_stream(s: Stream) -> RawTask:
+    return RawTask(0, 0)
+
+
+@fieldwise_init
+struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
+    var max_head: Int
+    """Largest request head (request line + fields), bytes. Beyond: 431."""
+    var max_body: Int
+    """Largest request body, bytes. Beyond: 413."""
+    var idle_timeout_ms: Int
+    """How long a keep-alive connection may sit idle between requests."""
+    var request_timeout_ms: Int
+    """Time allowed to receive a whole request once its first byte arrived
+    (slow-client protection). Beyond: 408."""
+    var write_timeout_ms: Int
+    """Time allowed to send a response to a slow reader."""
+    var max_requests_per_conn: Int
+    """0 = unlimited."""
+
+    @staticmethod
+    def default() -> Self:
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0)
+
+
+# --------------------------------------------------------------------------
+# Per-worker context and per-connection state
+# --------------------------------------------------------------------------
+
+
+struct ServerCtx(Movable):
+    var handler: Handler
+    var config: ServerConfig
+    var date: DateCache
+    var executor: Int
+    var connections: Int
+    var requests: Int
+
+    def __init__(out self, handler: Handler, config: ServerConfig, executor: Int):
+        self.handler = handler
+        self.config = config
+        self.date = DateCache()
+        self.executor = executor
+        self.connections = 0
+        self.requests = 0
+
+
+comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
+
+comptime S_HEAD = 0
+comptime S_CONTINUE = 1
+comptime S_BODY = 2
+comptime S_DISPATCH = 3
+comptime S_WRITE = 4
+comptime S_CLOSE = 5
+comptime S_STREAM_HEAD = 6
+comptime S_STREAM_WAIT = 7
+
+
+struct Conn(Movable):
+    var src: Int
+    var gen: Int
+    var ctx: Int
+    var inbuf: ByteBuf
+    var out: ByteBuf
+    var resp_headers: ByteBuf
+    var resp_body: ByteBuf
+    var head: RequestHead
+    var dec: ChunkedDecoder
+    var state: Int
+    var scan: Int
+    """find_head_end resume position (bytes are scanned once)."""
+    var body_len: Int
+    var body_pos: Int
+    """Chunked: next undecoded byte (offset from the buffer start)."""
+    var req_end: Int
+    """Bytes of the current request (head + encoded body) at the buffer start."""
+    var status: Int
+    var keep_alive: Bool
+    var is_head: Bool
+    var deadline: Int
+    var request_started: Bool
+    var requests: Int
+    var streaming: Bool
+    var streamer: _StreamSpawner
+    var stream_chunked: Bool
+    var stream_task: RawTask
+    var stream_out: ByteBuf
+
+    def __init__(out self, src: Int, gen: Int, ctx: Int):
+        self.src = src
+        self.gen = gen
+        self.ctx = ctx
+        self.inbuf = ByteBuf(4096)
+        self.out = ByteBuf(4096)
+        self.resp_headers = ByteBuf(256)
+        self.resp_body = ByteBuf(1024)
+        self.head = RequestHead()
+        self.dec = ChunkedDecoder()
+        self.state = S_HEAD
+        self.scan = 0
+        self.body_len = 0
+        self.body_pos = 0
+        self.req_end = 0
+        self.status = 200
+        self.keep_alive = True
+        self.is_head = False
+        self.deadline = -1
+        self.request_started = False
+        self.requests = 0
+        self.streaming = False
+        self.streamer = _no_stream
+        self.stream_chunked = True
+        self.stream_task = RawTask(0, 0)
+        self.stream_out = ByteBuf(256)
+
+
+comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
+
+
+@always_inline
+def _conn(addr: Int) -> ConnPtr:
+    return ConnPtr(unsafe_from_address=addr)
+
+
+@always_inline
+def _ctx(addr: Int) -> CtxPtr:
+    return CtxPtr(unsafe_from_address=addr)
+
+
+# --------------------------------------------------------------------------
+# Request / Response handles (valid only during the handler call)
+# --------------------------------------------------------------------------
+
+
+@always_inline
+def _view(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    return StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+            length=n,
+        )
+    )
+
+
+@fieldwise_init
+struct Request(TrivialRegisterPassable):
+    """The request being handled. Returned views point into the connection's
+    input buffer and must not be kept after the handler returns."""
+
+    var _c: Int
+
+    @always_inline
+    def _base(self) -> Int:
+        return _conn(self._c)[].inbuf.ptr()
+
+    def method(self) -> StringSpan[ImmUntrackedOrigin]:
+        var c = _conn(self._c)
+        return _view(self._base() + c[].head.method_off, c[].head.method_len)
+
+    def target(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The request target as sent (path and query)."""
+        var c = _conn(self._c)
+        return _view(self._base() + c[].head.target_off, c[].head.target_len)
+
+    def path(self) -> StringSpan[ImmUntrackedOrigin]:
+        var c = _conn(self._c)
+        var p = self._base() + c[].head.target_off
+        var n = c[].head.target_len
+        var i = 0
+        var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
+        while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
+            i += 1
+        return _view(p, i)
+
+    def query(self) -> StringSpan[ImmUntrackedOrigin]:
+        var c = _conn(self._c)
+        var p = self._base() + c[].head.target_off
+        var n = c[].head.target_len
+        var i = 0
+        var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
+        while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
+            i += 1
+        if i >= n:
+            return _view(p, 0)
+        return _view(p + i + 1, n - i - 1)
+
+    def version_minor(self) -> Int:
+        return _conn(self._c)[].head.version_minor
+
+    def header_count(self) -> Int:
+        return _conn(self._c)[].head.header_count()
+
+    def header_name(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
+        var c = _conn(self._c)
+        return _view(self._base() + c[].head.headers[4 * i], c[].head.headers[4 * i + 1])
+
+    def header_value(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
+        var c = _conn(self._c)
+        return _view(self._base() + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+
+    def header(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
+        """First field value with this name (case-insensitive), else empty."""
+        var c = _conn(self._c)
+        var base = self._base()
+        var i = 0
+        while i < c[].head.header_count():
+            if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], name):
+                return _view(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+            i += 1
+        return _view(base, 0)
+
+    def has_header(self, name: StringSpan) -> Bool:
+        var c = _conn(self._c)
+        var base = self._base()
+        var i = 0
+        while i < c[].head.header_count():
+            if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], name):
+                return True
+            i += 1
+        return False
+
+    def body(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The (de-chunked) request body. Bytes, viewed as a string span."""
+        var c = _conn(self._c)
+        return _view(self._base() + c[].head.head_len, c[].body_len)
+
+    def body_len(self) -> Int:
+        return _conn(self._c)[].body_len
+
+    def body_ptr(self) -> Int:
+        var c = _conn(self._c)
+        return self._base() + c[].head.head_len
+
+
+@always_inline
+def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
+    """No CR/LF/NUL (response splitting); names must be tokens."""
+    for b in s.as_bytes():
+        if b == UInt8(13) or b == UInt8(10) or b == UInt8(0):
+            return False
+        if name and (b <= UInt8(32) or b == UInt8(ord(":")) or b >= UInt8(127)):
+            return False
+    return s.byte_length() > 0 or not name
+
+
+@fieldwise_init
+struct Response(TrivialRegisterPassable):
+    """The response being built. Content-Length, Date and Connection are
+    added by the server."""
+
+    var _c: Int
+
+    def status(self, code: Int):
+        if code >= 200 and code <= 999:
+            _conn(self._c)[].status = code
+
+    def header(self, name: StringSpan, value: StringSpan):
+        """Add a response field. Fields containing CR/LF/NUL (or a non-token
+        name) are dropped: they would allow response splitting."""
+        if not _safe_field_bytes(name, True) or not _safe_field_bytes(value, False):
+            return
+        if eq_ignore_case(Int(name.unsafe_ptr()), name.byte_length(), "content-length"):
+            return  # always computed by the server
+        var c = _conn(self._c)
+        c[].resp_headers.append_str(name)
+        c[].resp_headers.append_str(": ")
+        c[].resp_headers.append_str(value)
+        c[].resp_headers.append_str("\r\n")
+
+    def text(self, s: StringSpan):
+        """Replace the body."""
+        var c = _conn(self._c)
+        c[].resp_body.clear()
+        c[].resp_body.append_str(s)
+
+    def write(self, s: StringSpan):
+        """Append to the body."""
+        _conn(self._c)[].resp_body.append_str(s)
+
+    def write_bytes(self, addr: Int, n: Int):
+        _conn(self._c)[].resp_body.append(addr, n)
+
+    def close_connection(self):
+        """Close the connection after this response."""
+        _conn(self._c)[].keep_alive = False
+
+    def stream[producer: Streamer](self):
+        """Send the body incrementally: after this handler returns, the head
+        is sent and `producer(Stream)` runs as a task on this worker. Any
+        body set with `text`/`write` is sent first:
+
+            res.stream[ticker]()
+        """
+        var c = _conn(self._c)
+        c[].streaming = True
+        c[].streamer = _spawn_stream[producer]
+
+
+@fieldwise_init
+struct Stream(TrivialRegisterPassable):
+    """Handle given to a streaming producer (see `Response.stream`)."""
+
+    var _c: Int
+
+    def send(self, text: StringSpan) -> StreamSend:
+        """Awaitable: send `text` as the next piece of the body. Returns 0,
+        or a negative error (e.g. the client went away): stop producing then.
+        """
+        return StreamSend(self._c, Int(text.unsafe_ptr()), text.byte_length())
+
+    def send_bytes(self, addr: Int, n: Int) -> StreamSend:
+        return StreamSend(self._c, addr, n)
+
+    def request(self) -> Request:
+        """The request being answered (valid until the producer returns)."""
+        return Request(self._c)
+
+
+struct StreamSend:
+    var c: Int
+    var data: Int
+    var n: Int
+
+    def __init__(out self, c: Int, data: Int, n: Int):
+        self.c = c
+        self.data = data
+        self.n = n
+
+    @always_inline
+    def __await__(self) -> Int:
+        # The bytes are copied into the connection by the first step (before
+        # any suspension), so the caller's buffer may be a temporary.
+        var code = _stream_send_step(self.c, self.data, self.n, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_conn_executor(self.c)))
+            code = _stream_send_step(self.c, self.data, self.n, True)
+        return code
+
+
+# --------------------------------------------------------------------------
+# Socket helpers (synchronous; used only inside the step function)
+# --------------------------------------------------------------------------
+
+
+def _recv(c: ConnPtr, want: Int) -> Int:
+    """Read into the input buffer: bytes read, 0 at EOF, IO_PENDING, or an
+    error code. Waits (with the connection's deadline) on EAGAIN."""
+    var s = src_at(c[].src)
+    if s[].gen != c[].gen or not s[].open:
+        return ERR_CLOSED
+    while True:
+        if not s[].readable:
+            return io_begin_wait[False](c[].src, c[].deadline)
+        c[].inbuf.reserve(want)
+        var room = c[].inbuf.writable()
+        var n = sys_recv(Int32(s[].fd), c[].inbuf.write_ptr(), room)
+        if n > 0:
+            c[].inbuf.commit(n)
+            if n < room and not s[].hup and not s[].err:
+                s[].readable = False  # drained (edge-triggered; see tcp.mojo)
+            return n
+        if n == 0:
+            return 0
+        var e = errno()
+        if e == EAGAIN:
+            s[].readable = False
+        elif e != EINTR:
+            return errno_code(e)
+
+
+def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
+    """Send a buffer's pending bytes: 1 when everything is sent, IO_PENDING,
+    or an error code."""
+    var s = src_at(c[].src)
+    if s[].gen != c[].gen or not s[].open:
+        return ERR_CLOSED
+    while True:
+        var left = b[].readable()
+        if left == 0:
+            return 1
+        if not s[].writable:
+            return io_begin_wait[True](c[].src, c[].deadline)
+        var n = sys_send(Int32(s[].fd), b[].read_ptr(), left)
+        if n >= 0:
+            b[].consume(n)
+            if n < left and not s[].hup and not s[].err:
+                s[].writable = False
+        else:
+            var e = errno()
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                return errno_code(e)
+
+
+@always_inline
+def _send_out(c: ConnPtr) -> Int:
+    return _send_buf(c, Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin]())
+
+
+@no_inline
+def _conn_executor(ca: Int) -> Int:
+    return _ctx(_conn(ca)[].ctx)[].executor
+
+
+@no_inline
+def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
+    """One step of `Stream.send`: 0 when sent, IO_PENDING, or an error."""
+    var c = _conn(ca)
+    if resumed:
+        var w = io_wake_check(_ctx(c[].ctx)[].executor)
+        if w != 0:
+            return w
+    else:
+        if n <= 0:
+            return 0  # an empty chunk would terminate the body
+        c[].stream_out.clear()
+        if c[].stream_chunked:
+            c[].stream_out.append_hex(n)
+            c[].stream_out.append_str("\r\n")
+            c[].stream_out.append(data, n)
+            c[].stream_out.append_str("\r\n")
+        else:
+            c[].stream_out.append(data, n)
+        c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
+    if r == 1:
+        return 0
+    return r
+
+
+@always_inline
+def _now_ns(c: ConnPtr) -> Int:
+    return exec_at(_ctx(c[].ctx)[].executor)[].now()
+
+
+# --------------------------------------------------------------------------
+# Response assembly
+# --------------------------------------------------------------------------
+
+
+def _begin_response(c: ConnPtr, code: Int):
+    var ctx = _ctx(c[].ctx)
+    ctx[].date.refresh(unix_time_seconds())
+    c[].out.clear()
+    c[].out.append_str("HTTP/1.1 ")
+    c[].out.append_int(code)
+    c[].out.append_byte(UInt8(ord(" ")))
+    c[].out.append_str(reason_phrase(code))
+    c[].out.append_str("\r\n")
+    c[].out.append(ctx[].date.line.read_ptr(), ctx[].date.line.readable())
+
+
+def _assemble(c: ConnPtr):
+    var code = c[].status
+    _begin_response(c, code)
+    var bodyless = code == 204 or code == 304 or code < 200
+    if not bodyless:
+        c[].out.append_str("Content-Length: ")
+        c[].out.append_int(c[].resp_body.readable())
+        c[].out.append_str("\r\n")
+    if not c[].keep_alive:
+        c[].out.append_str("Connection: close\r\n")
+    elif c[].head.version_minor == 0:
+        c[].out.append_str("Connection: keep-alive\r\n")
+    c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
+    c[].out.append_str("\r\n")
+    if not bodyless and not c[].is_head:
+        c[].out.append(c[].resp_body.read_ptr(), c[].resp_body.readable())
+
+
+@no_inline
+def _stream_result(t: RawTask) -> Bool:
+    """Whether the finished producer returned 0."""
+    from mojo_http.runtime.task import rec_at
+
+    var r = rec_at(t.rec)
+    return Pointer[Int, MutUntrackedOrigin](unsafe_from_address=r[].cell)[] == 0
+
+
+def _assemble_stream_head(c: ConnPtr):
+    """Head for a streamed body; any body already set becomes the first
+    piece. HTTP/1.1 uses chunked coding, 1.0 a close-delimited body."""
+    _begin_response(c, c[].status)
+    c[].stream_chunked = c[].head.version_minor == 1
+    if c[].stream_chunked:
+        c[].out.append_str("Transfer-Encoding: chunked\r\n")
+    else:
+        c[].keep_alive = False
+    if not c[].keep_alive:
+        c[].out.append_str("Connection: close\r\n")
+    c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
+    c[].out.append_str("\r\n")
+    var first = c[].resp_body.readable()
+    if first > 0 and not c[].is_head:
+        if c[].stream_chunked:
+            c[].out.append_hex(first)
+            c[].out.append_str("\r\n")
+            c[].out.append(c[].resp_body.read_ptr(), first)
+            c[].out.append_str("\r\n")
+        else:
+            c[].out.append(c[].resp_body.read_ptr(), first)
+
+
+def _error_response(c: ConnPtr, code: Int):
+    """Queue a minimal error response and close afterwards."""
+    c[].keep_alive = False
+    c[].status = code
+    c[].is_head = False
+    c[].resp_headers.clear()
+    c[].resp_headers.append_str("Content-Type: text/plain\r\n")
+    c[].resp_body.clear()
+    c[].resp_body.append_int(code)
+    c[].resp_body.append_byte(UInt8(ord(" ")))
+    c[].resp_body.append_str(reason_phrase(code))
+    c[].resp_body.append_str("\n")
+    _assemble(c)
+    c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    c[].state = S_WRITE
+
+
+def _dispatch(ca: Int):
+    var c = _conn(ca)
+    var ctx = _ctx(c[].ctx)
+    c[].status = 200
+    c[].resp_headers.clear()
+    c[].resp_body.clear()
+    ctx[].handler(Request(ca), Response(ca))
+    c[].requests += 1
+    ctx[].requests += 1
+    var limit = ctx[].config.max_requests_per_conn
+    if limit > 0 and c[].requests >= limit:
+        c[].keep_alive = False
+    c[].deadline = _now_ns(c) + ctx[].config.write_timeout_ms * 1_000_000
+    var code = c[].status
+    if c[].streaming and not (code == 204 or code == 304):
+        _assemble_stream_head(c)
+        if c[].is_head:
+            if c[].stream_chunked:
+                c[].out.append_str("0\r\n\r\n")  # (unused by HEAD clients)
+                c[].out.clear()
+                _assemble_stream_head(c)
+            c[].streaming = False
+            c[].state = S_WRITE
+        else:
+            c[].state = S_STREAM_HEAD
+    else:
+        c[].streaming = False
+        _assemble(c)
+        c[].state = S_WRITE
+
+
+def _start_next_request(c: ConnPtr):
+    """Drop the finished request's bytes; pipelined bytes move to the front
+    so every request head starts at offset 0."""
+    c[].inbuf.consume(c[].req_end)
+    c[].inbuf.compact()
+    c[].out.clear()
+    c[].head.reset()
+    c[].dec.reset()
+    c[].scan = 0
+    c[].body_len = 0
+    c[].body_pos = 0
+    c[].req_end = 0
+    c[].is_head = False
+    c[].streaming = False
+    c[].streamer = _no_stream
+    c[].stream_task = RawTask(0, 0)
+    c[].request_started = c[].inbuf.readable() > 0
+    var cfg = _ctx(c[].ctx)[].config
+    var now = _now_ns(c)
+    if c[].request_started:
+        c[].deadline = now + cfg.request_timeout_ms * 1_000_000
+    else:
+        c[].deadline = now + cfg.idle_timeout_ms * 1_000_000
+    c[].state = S_HEAD
+
+
+# --------------------------------------------------------------------------
+# The connection state machine
+# --------------------------------------------------------------------------
+
+
+def _on_wait_failure(c: ConnPtr, code: Int):
+    """A wait ended by timeout, cancellation or an I/O error."""
+    if c[].state == S_STREAM_WAIT:
+        # The producer task still uses this connection: never abandon it.
+        # Cancel it and keep waiting for it to return.
+        raw_cancel(c[].stream_task)
+        return
+    if code == ERR_TIMED_OUT and c[].state == S_HEAD and c[].request_started:
+        _error_response(c, 408)
+    elif code == ERR_TIMED_OUT and c[].state == S_BODY:
+        _error_response(c, 408)
+    else:
+        c[].state = S_CLOSE  # idle timeout, cancellation, reset, write timeout
+
+
+@no_inline
+def _conn_step(ca: Int, resumed: Bool) -> Int:
+    """Advance the connection. IO_PENDING to suspend; 0 when finished."""
+    var c = _conn(ca)
+    var ex = _ctx(c[].ctx)[].executor
+    if resumed:
+        var w = io_wake_check(ex)
+        if w != 0:
+            _on_wait_failure(c, w)
+    var cfg = _ctx(c[].ctx)[].config
+    while True:
+        var st = c[].state
+        if st == S_HEAD:
+            var p = c[].inbuf.read_ptr()
+            var avail = c[].inbuf.readable()
+            var end = find_head_end(p, avail, c[].scan)
+            if end < 0:
+                if avail >= cfg.max_head:
+                    _error_response(c, 431)
+                    continue
+                c[].scan = avail - 3 if avail > 3 else 0
+                var r = _recv(c, 4096)
+                if r == IO_PENDING:
+                    return IO_PENDING
+                if r > 0 and not c[].request_started:
+                    c[].request_started = True
+                    c[].deadline = _now_ns(c) + cfg.request_timeout_ms * 1_000_000
+                if r == 0:
+                    c[].state = S_CLOSE  # EOF (clean between requests)
+                elif r < 0:
+                    _on_wait_failure(c, r)
+                continue
+            if end > cfg.max_head:
+                _error_response(c, 431)  # whole head arrived in one read
+                continue
+            var code = parse_complete_head(p, end, c[].head)
+            if code < 0:
+                _error_response(c, -code)
+                continue
+            var h = Pointer(to=c[].head)
+            c[].keep_alive = h[].keep_alive
+            c[].is_head = eq_ignore_case(p + h[].method_off, h[].method_len, "HEAD")
+            c[].req_end = end
+            if h[].content_length > cfg.max_body:
+                _error_response(c, 413)
+                continue
+            if h[].has_body():
+                c[].body_pos = end
+                var have_body = avail > end
+                if h[].expect_continue and not have_body:
+                    c[].out.clear()
+                    c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    c[].state = S_CONTINUE
+                else:
+                    c[].state = S_BODY
+            else:
+                c[].body_len = 0
+                c[].state = S_DISPATCH
+        elif st == S_CONTINUE:
+            var r = _send_out(c)
+            if r == IO_PENDING:
+                return IO_PENDING
+            if r < 0:
+                c[].state = S_CLOSE
+            else:
+                c[].out.clear()
+                c[].state = S_BODY
+        elif st == S_BODY:
+            var hl = c[].head.head_len
+            if c[].head.chunked:
+                var total = c[].inbuf.readable()
+                var r = c[].dec.feed(c[].inbuf.read_ptr(), hl, c[].body_pos, total, cfg.max_body)
+                if r < 0:
+                    _error_response(c, -r)
+                    continue
+                c[].body_pos = r
+                if r - hl > 2 * cfg.max_body + 65536:
+                    # Framing overhead (tiny chunks, long extensions) also
+                    # occupies the buffer until the request completes.
+                    _error_response(c, 413)
+                    continue
+                if c[].dec.done():
+                    c[].body_len = c[].dec.body_len
+                    c[].req_end = r
+                    c[].state = S_DISPATCH
+                    continue
+            else:
+                var cl = c[].head.content_length
+                if c[].inbuf.readable() - hl >= cl:
+                    c[].body_len = cl
+                    c[].req_end = hl + cl
+                    c[].state = S_DISPATCH
+                    continue
+            # Need more body bytes (the head stays at offset 0: reserve only
+            # grows, it never compacts a buffer whose read cursor is 0).
+            var want = 16384
+            if not c[].head.chunked:
+                want = c[].head.content_length - (c[].inbuf.readable() - hl)
+            var r = _recv(c, want)
+            if r == IO_PENDING:
+                return IO_PENDING
+            if r == 0:
+                c[].state = S_CLOSE  # peer gave up mid-body
+            elif r < 0:
+                _on_wait_failure(c, r)
+        elif st == S_DISPATCH:
+            _dispatch(ca)
+        elif st == S_STREAM_HEAD:
+            var r = _send_out(c)
+            if r == IO_PENDING:
+                return IO_PENDING
+            if r < 0:
+                c[].state = S_CLOSE
+                continue
+            c[].out.clear()
+            c[].stream_task = c[].streamer(Stream(ca))
+            c[].state = S_STREAM_WAIT
+        elif st == S_STREAM_WAIT:
+            if not raw_join_step(c[].stream_task):
+                return IO_PENDING
+            var ok = _stream_result(c[].stream_task)
+            raw_release[Int](c[].stream_task)
+            c[].stream_task = RawTask(0, 0)
+            c[].streaming = False
+            if not ok:
+                c[].keep_alive = False
+            if c[].stream_chunked and ok:
+                c[].out.append_str("0\r\n\r\n")
+            else:
+                c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
+            c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
+            c[].state = S_WRITE
+        elif st == S_WRITE:
+            var r = _send_out(c)
+            if r == IO_PENDING:
+                return IO_PENDING
+            if r < 0 or not c[].keep_alive:
+                c[].state = S_CLOSE
+            else:
+                _start_next_request(c)
+                # Pipelined or back-to-back requests still let others run.
+                if io_budget_yield(ex):
+                    return IO_PENDING
+        else:
+            TcpStream(c[].src, c[].gen).close()
+            return 0
+
+
+# --------------------------------------------------------------------------
+# Tasks
+# --------------------------------------------------------------------------
+
+
+@no_inline
+def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
+    var a = alloc(Layout[Conn].single())
+    a.unsafe_ptr().unsafe_write(Conn(src, gen, ctx))
+    var addr = Int(a^.unsafe_leak())
+    var c = _conn(addr)
+    var cx = _ctx(ctx)
+    cx[].connections += 1
+    c[].deadline = exec_at(cx[].executor)[].now() + cx[].config.idle_timeout_ms * 1_000_000
+    return addr
+
+
+@no_inline
+def _conn_free(addr: Int):
+    var c = _conn(addr)
+    _ctx(c[].ctx)[].connections -= 1
+    c.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
+
+
+async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
+    var c = _conn_new(src, gen, ctx)
+    var code = _conn_step(c, False)
+    while code == IO_PENDING:
+        suspend_into(io_slot(_ctx(ctx)[].executor))
+        code = _conn_step(c, True)
+    _conn_free(c)
+    return 0
+
+
+struct _ServeArgs(Movable):
+    var fd: Int
+    var handler: Handler
+    var config: ServerConfig
+
+    def __init__(out self, fd: Int, handler: Handler, config: ServerConfig):
+        self.fd = fd
+        self.handler = handler
+        self.config = config
+
+
+comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
+
+
+@no_inline
+def _ctx_new(args: Int) -> Int:
+    var a = _ArgsPtr(unsafe_from_address=args)
+    var mem = alloc(Layout[ServerCtx].single())
+    mem.unsafe_ptr().unsafe_write(
+        ServerCtx(a[].handler, a[].config, Int(current_executor()))
+    )
+    return Int(mem^.unsafe_leak())
+
+
+@no_inline
+def _ctx_free(addr: Int):
+    var p = _ctx(addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[ServerCtx].single()))
+
+
+@no_inline
+def _ctx_connections(addr: Int) -> Int:
+    return _ctx(addr)[].connections
+
+
+async def _http_worker(worker: Int, args: Int) -> Int:
+    var ctx = _ctx_new(args)
+    var l = SharedListener(_ArgsPtr(unsafe_from_address=args)[].fd).attach()
+    if l.src == 0:
+        _ctx_free(ctx)
+        return 1
+    while True:
+        var a = await l.accept()
+        if a.ok():
+            spawn(_serve_conn(a.stream.src, a.stream.gen, ctx)).detach()
+        elif a.err == ERR_CANCELLED:
+            l.close()
+            # Connections were cancelled too; let them finish before the
+            # context they point to is freed. (yield, not sleep: a cancelled
+            # task's sleep returns at once without suspending, which would
+            # spin here without ever letting the connections run.)
+            while _ctx_connections(ctx) > 0:
+                _ = await yield_now()
+            _ctx_free(ctx)
+            return 0
+        else:
+            _ = await sleep_ms(10)  # EMFILE etc.: back off
+
+
+struct HttpServer(Movable):
+    """A running server: `start` returns immediately; `stop` + `join` shut it
+    down (in-flight connections are cancelled cooperatively)."""
+
+    var listener: SharedListener
+    var group: WorkerGroup
+    var _args: Int
+
+    def __init__(out self, listener: SharedListener, var group: WorkerGroup, args: Int):
+        self.listener = listener
+        self.group = group^
+        self._args = args
+
+    @staticmethod
+    def start(
+        handler: Handler,
+        host: StringSpan,
+        port: Int,
+        workers: Int = 1,
+        config: ServerConfig = ServerConfig.default(),
+    ) raises -> HttpServer:
+        var listener = SharedListener.bind(host, port, backlog=4096)
+        var a = alloc(Layout[_ServeArgs].single())
+        a.unsafe_ptr().unsafe_write(_ServeArgs(listener.fd, handler, config))
+        var args = Int(a^.unsafe_leak())
+        var group = WorkerGroup.start[_http_worker](workers, args)
+        return HttpServer(listener, group^, args)
+
+    def port(self) -> Int:
+        return self.listener.local_port()
+
+    def stop(self):
+        self.group.stop()
+
+    def join(mut self) -> Int:
+        var failures = self.group.join()
+        return failures
+
+    def __deinit__(deinit self):
+        _ = self.group.join()
+        self.listener.close()
+        var p = _ArgsPtr(unsafe_from_address=self._args)
+        p.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
+
+
+def serve(
+    handler: Handler,
+    host: StringSpan,
+    port: Int,
+    workers: Int = 1,
+    config: ServerConfig = ServerConfig.default(),
+) raises:
+    """Serve forever with `workers` worker threads."""
+    var server = HttpServer.start(handler, host, port, workers, config)
+    print("mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
+    _ = server.join()

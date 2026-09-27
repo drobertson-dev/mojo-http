@@ -1,0 +1,151 @@
+# Milestone 0 probes: the compiler/runtime boundary
+
+Toolchain: **Mojo 1.1.0 (8189361e)**, macOS 27 arm64 (Apple M4). Re-run
+everything with `pixi run probes` after any toolchain change. Crashers in
+`crashers/` are expected to *fail to build*; the runner flags any that start
+building.
+
+## How coroutines lower (from `--emit llvm`, probe p00)
+
+The IR is already post coroutine-split: there are no `llvm.coro.*` intrinsics.
+Each `async def` becomes a ramp plus a `_resume` state machine, and a heap
+frame from `KGEN_CompilerRT_AlignedAlloc` (the bundled TCMalloc):
+
+```text
+frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
+          ptr error_slot, ptr result_slot, <spilled locals...> }
+```
+
+- `co.get_callback_ptr` points at `(ctx_cb, ctx_payload)`, the 16-byte
+  completion context. On completion a frame writes its result, then
+  `musttail`-calls `ctx_cb(ctx_payload)`.
+- `_suspend_async(body)` runs `body(handle)` with the **innermost** suspended
+  frame, then returns from the resume function.
+- `await child()` calls the child's `_hot_ramp` directly (no scheduler hop),
+  passing `(parent_resume_fn, parent_frame)` as the child's context. Small
+  children are inlined into the parent frame entirely.
+- `co.destroy` is just `AlignedFree(frame)`. It runs no destructors.
+- Frame sizes seen: 56-120 bytes for small coroutines.
+
+## Findings
+
+| Probe | Question | Result on 1.1.0 |
+|---|---|---|
+| p00_drive | Drive an `async def` without AsyncRT; park from a nested await | Works. Parked handle is the innermost frame; resuming it completes the chain back to us |
+| p01_leak | Are frames reclaimed? | Root create/resume/destroy: no growth over 2M. Inlined children: no growth. Uses RSS; `malloc_zone_statistics` cannot see TCMalloc |
+| p02_loop_suspend | Loop state across suspension | **`for` + suspension in the body is miscompiled**; `while` is fine |
+| p03_live_state | What state survives suspension in a root? | `String`, structs, `List` (indexed), `if`/`else`, nested `while`: OK. Every `for` shape (`range`, `List`): BROKEN |
+| p04_frame_reclaim | Non-inlined child that suspends | Works, but **leaks ~64 B per await**: nobody frees the child frame |
+| p06_park_pattern | Route suspension through a `@no_inline` park coroutine | Correct and leak-free when we free the park frame and resume the parent directly, but ~42 ns per park and still broken in `for`. Rejected |
+| p07_costs | Costs | Inline suspend+resume **~1.9 ns**. Root create/run/destroy ~40 ns. 64 B alloc+free ~37-39 ns. Non-inlined call ~0.9 ns |
+| p08_nested_noinline_loop | root -> `@no_inline` middle -> `@no_inline` leaf | **Runaway loop**: middle's resume path never stores the next state index before re-awaiting leaf |
+| p09_always_inline_compose | `@always_inline async def` helpers | Works, including `String`/`List` locals before the first suspension, conditional suspension and nested awaits; no child frames |
+| p10_errors_values | Raising roots, value/raising awaitables, `mut` params | Raising root: error delivered to our slot even after a suspension. Awaitables returning values: OK. Raising `__await__` caught in a coroutine: OK. `mut` struct param across suspensions: OK |
+| p11_threads | Coroutines on native pthreads | 4 threads x 20k jobs: OK. A coroutine created on main and resumed on a worker: OK |
+| p12_tls_cost | Reaching worker-local state | `_Global` lookup ~6 ns, `pthread_getspecific` ~1.2 ns, together ~7 ns |
+| p13_fn_ptr_identity | Are thin fn pointers canonical? | **No**: an empty-bodied function yields different addresses at different sites. Never identify frames/tasks by comparing callbacks |
+| p14_loop_reassign | Values modified in a suspending loop, used after it | **Silent miscompile**: with two or more such values used after the loop, one reads 0/garbage. One value is fine; `return` from inside the loop is fine. Also: a dead branch passing two loop-carried values to a call and reassigning both corrupts them |
+| p15_multi_def_across_loop | A value reassigned (in or outside `try`) before a suspending loop and read in it | OK |
+| p17_loop_field_condition_dtor | A destructible value reassigned in a `while` loop whose condition (or an early `if ...: return`) reads one of its fields; synchronous code | **Silent double destruction**: 4 copies, 7 destructor calls. A method-call condition or a local copy of the field is fine. Found by the http-mojo lab (HTTP body chunks released twice); not async-related |
+| p16_field_after_suspend | A `String` local's fields, or a struct field, read after an `await` in a loop | **Build failure** `Instruction does not dominate all uses!` (the HTTP test-client failure; workaround: capture addresses/lengths before the first await). With the method as a non-inlined child instead, the release compiler segfaults |
+
+### Crashers (fail to build)
+
+| File | Trigger |
+|---|---|
+| c01_destructible_before_first_suspend | Awaited child creates and destroys a `String` before its first suspension -> compiler crash |
+| c02_noinline_child_sync_path | `@no_inline` awaited child that completes without suspending -> `cannot guarantee tail call due to mismatched return types` |
+| c03_await_raising_helper | `await` of any `async def ... raises` (even `@always_inline`) -> `'pop.cast_from_builtin' op cannot convert to scalar dtype bool` |
+| c04_nested_noinline_after_suspend | Nested `@no_inline` awaits with a capturing suspension body -> compiler crash |
+| c05_optional_result_wait_loop | A channel-receive-shaped inline awaitable (suspending wait loop with early returns) whose result struct holds an `Optional`, awaited in a loop -> `'pop.store' op failed to verify that pointer element type` (an index stored through a ui8 frame pointer; the same error the http-mojo lab gets at `-O0`). With an `Int` result it lowers |
+
+c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
+`Channel.recv` API and stopped compiling for an unrelated reason once that API
+changed. The standalone reduction hits the frame-store failure first, so the
+original "`List.append` in both `if`/`else` arms: `operand #0 does not
+dominate`" report is no longer reproduced by a file here.
+
+Found while building Milestone 1 (reproduced in the runtime's history, not
+yet reduced to standalone files):
+- A `Recv`-style awaitable returning a struct holding `Optional[T]`: keeping
+  that result alive across a later `await` (or awaiting `reserve()` after it)
+  crashes the compiler or fails with `'pop.union.bitcast' op operand #0 must
+  be pointer to a parameterized union type, but got 'i64'` (c05 is the
+  closest standalone reduction).
+- An awaitable holding a generic value across its suspension and moving it
+  out afterwards (`deinit self` / `var self` / `mut self` variants): lowering
+  failure, compiler crash, or not accepted (`mut self` cannot bind the
+  temporary).
+- Owned (`var`) parameters on an `async def`: `use of uninitialized value
+  '(expression temporary)'`, even for spawned roots.
+
+Also observed: `mojo build --no-optimization` crashes on these programs
+("parsed use-list orders were invalid"), so there is no `-O0` escape hatch on
+1.1.0. (The candidate below builds and passes the whole test suite at `-O0`.)
+
+## Candidate compiler lane
+
+`pixi run test-candidate` reruns the tests and probes with the http-mojo
+compiler lab's validated source build: upstream revision `4685fc8` plus their
+patch series `compiler-lab/patches/m4-series` (0000 build fix; C++ repairs
+0002 hot-resume state, 0004 reclaim hot child frame, 0005 store all spilled
+results, 0006 local rematerialization, 0007 live pruning anchors, 0008
+preserve hot-ramp site IDs, 0009 map unmarked frame allocations, 0011 order
+hot-state pruning by IR, 0012 publish an immediately completing child before
+resuming its parent, 0013 match the lifetime pass's dry run to its destructor
+insertion; 0003/0010 tests). Since the lab's Milestone 3 the selected compiler
+is a frozen copy; currently `build/compiler-lab/m4-lifetime-frozen-bf8d6ac4`
+(compiler SHA-256 `bf8d6ac4...`). `scripts/candidate.sh` checks every artifact
+hash in their `validated-candidate.json` before and after the run and holds a
+shared lock on the lock file the manifest names (it skips while they
+re-freeze or rebuild).
+
+Results on 2026-09-26 (M3 candidate for the `-O0`/`-O2` row; everything
+else rechecked on the M4 candidate):
+
+| Probe | Release 1.1.0 | Candidate (M4) |
+|---|---|---|
+| p02 / p03 `for` loops across suspension | broken | correct (fixed upstream before their patches) |
+| p04 non-inlined suspending child | ~64 B leaked per await | 0 (0004) |
+| p08 nested non-inlined children | runaway loop | correct (0002) |
+| p14 values used after a suspending loop | one reads 0/garbage | correct (0005) |
+| repros/r01 struct returned from a retry loop | `gen` field reads 0 | correct (0005) |
+| p16 fields read after an await in a loop | `does not dominate` | correct (0006) |
+| p17 field read in a loop condition, value reassigned in the loop | destroyed twice (7 drops for 4 copies) | correct (0013) |
+| c01 destructible before the first suspension | compiler crash | correct (102, 1) at `-O0`, `-O2`, `-O3`. On the M2 candidate it built at `-O3` in 33 of 34 tries and one build segfaulted; the lab traced that to hot-state pruning erasing an operation before its nested operations (0011; it crashed reliably at `-O0`/`-O2`) |
+| c04 nested `@no_inline` awaits | compiler crash | correct (3, 3) |
+| c05 Optional result from a wait-loop awaitable | frame-store verifier error | correct |
+| c02 `@no_inline` child that can finish without suspending | `musttail` return-type mismatch | correct (42; 0012) |
+| c03 awaited raising helper | `pop.cast_from_builtin` bool | same (general raising await is out of their scope) |
+| p06 park pattern (frees the child frame itself) | works | crashes: double free, since the parent now frees it (expected) |
+| Whole test suite at `-O0` and at `-O2` | compiler crash | all 70 tests pass |
+
+All 70 tests pass under both compilers at the default optimization level.
+`-O0`/`-O2` are not fixed in general: the lab's own M0 lifetime suite still
+fails at those levels (an empty struct stored through a `scalar<index>`
+pointer).
+
+## Harness pitfalls (ours, not the compiler's)
+
+- A stack local reached only through `unsafe_origin_cast[MutUntrackedOrigin]()`
+  is dead to ASAP destruction after the cast; its slot gets reused. Heap
+  allocate shared state or keep the owner alive with `_ = owner`.
+- Reading a local through a `mut` argument while a coroutine writes it through
+  a raw pointer is UB (`mut` is `noalias`). Read through the pointer.
+- An `ExecPtr` from `rt.executor()` does not keep the `Runtime` alive: after
+  the runtime's last use it is destroyed (ASAP) and reads through the pointer
+  are use-after-free. TCMalloc hid this; the ASAN lane (`pixi run sanitize`)
+  caught it in two tests. End such tests with `_ = rt^`.
+- An out-of-bounds loop the optimizer can see (for an ASAN negative control)
+  may be compiled into an infinite loop instead of a checked access; hide the
+  index from the optimizer (`@no_inline` reader, runtime-dependent offset).
+- LLVM elides coroutine frames and alloc/free pairs when creation and
+  destruction are both visible; hide them behind `@no_inline` when measuring.
+
+## What the runtime takes from this
+
+See "The async envelope" in `docs/PLAN.md`. In short: tasks are root
+coroutines we own; every wait is an inline awaitable; composition uses
+`@always_inline async def`; no `await` inside `for`; no awaited raising
+helpers; the executor records the current task before each resume instead of
+walking frames or comparing callback pointers.

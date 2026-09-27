@@ -1,0 +1,581 @@
+# HTTP/1.1 server behaviour over real sockets (Milestone 4).
+# Clients are raw TCP so tests control exactly what goes on the wire.
+
+from std.testing import assert_equal, assert_true, assert_false, TestSuite
+
+from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.parser import find_head_end
+from mojo_http.net import TcpStream, connect
+from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
+
+
+# ------------------------------------------------------------ server side
+
+async def slow_ticker(s: Stream) -> Int:
+    var i = 0
+    while i < 4:
+        var line = String("t", i, ";")
+        if await s.send(line) != 0:
+            return 1
+        _ = await sleep_ms(50)
+        i += 1
+    return 0
+
+
+async def endless(s: Stream) -> Int:
+    # Streams until the client disappears (or the server stops).
+    while True:
+        if await s.send("data;") != 0:
+            return 1
+        _ = await sleep_ms(5)
+
+
+def handler(req: Request, res: Response):
+    var path = req.path()
+    if path == "/":
+        res.header("Content-Type", "text/plain")
+        res.text("Hello")
+    elif path == "/echo":
+        res.text(req.body())
+    elif path == "/query":
+        res.text(req.query())
+    elif path == "/header":
+        res.text(req.header("x-test"))
+    elif path == "/method":
+        res.text(req.method())
+    elif path == "/big":
+        var i = 0
+        while i < 10_000:
+            res.write("0123456789")
+            i += 1
+    elif path == "/stream":
+        res.text("head;")  # sent as the first piece
+        res.stream[slow_ticker]()
+    elif path == "/endless":
+        res.stream[endless]()
+    elif path == "/bad-header":
+        res.header("X-Evil", "a\r\nInjected: yes")
+        res.text("ok")
+    else:
+        res.status(404)
+        res.text("missing")
+
+
+def start_server(config: ServerConfig = ServerConfig.default()) raises -> HttpServer:
+    return HttpServer.start(handler, "127.0.0.1", 0, workers=2, config=config)
+
+
+# ------------------------------------------------------------ client side
+
+comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+
+
+@no_inline
+def new_buf() -> Int:
+    var p = Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=Int(alloc_buf()))
+    return Int(p)
+
+
+@no_inline
+def alloc_buf() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[ByteBuf](1)
+    p.unsafe_write(ByteBuf(8192))
+    return Int(p)
+
+
+# Buffer operations are @no_inline helpers over a plain address: touching
+# ByteBuf fields through a pointer on both sides of an await trips the
+# pinned compiler's field-address lowering ("does not dominate").
+@no_inline
+def buf_room(addr: Int, n: Int) -> Int:
+    """Reserve `n` bytes; return the write address."""
+    var b = BufPtr(unsafe_from_address=addr)
+    b[].reserve(n)
+    return b[].write_ptr()
+
+
+@no_inline
+def buf_writable(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].writable()
+
+
+@no_inline
+def buf_commit(addr: Int, n: Int):
+    BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def buf_clear(addr: Int):
+    BufPtr(unsafe_from_address=addr)[].clear()
+
+
+@no_inline
+def buf_string(addr: Int) -> String:
+    return BufPtr(unsafe_from_address=addr)[].to_string()
+
+
+@no_inline
+def buf_has_response(addr: Int, body_len: Int) -> Bool:
+    var b = BufPtr(unsafe_from_address=addr)
+    var end = find_head_end(b[].read_ptr(), b[].readable(), 0)
+    return end > 0 and b[].readable() >= end + body_len
+
+
+@no_inline
+def take_buf(addr: Int) -> String:
+    var p = BufPtr(unsafe_from_address=addr)
+    var s = p[].to_string()
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+    return s
+
+
+async def exchange(
+    port: Int, req: String, chunk: Int, delay_ms: Int, deadline_ms: Int
+) -> String:
+    """Send `req` (in `chunk`-byte pieces, `delay_ms` apart), then read
+    until the server closes or the deadline passes."""
+    # Take the String's address/length before the first await: reading its
+    # fields after a suspension trips the pinned compiler's field-address
+    # lowering. (`req` is borrowed from block_on's caller, so it stays alive.)
+    var p = Int(req.unsafe_ptr())
+    var n = req.byte_length()
+    var c = await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    var sent = 0
+    while sent < n:
+        var k = chunk if chunk < n - sent else n - sent
+        _ = await c.stream.write_all(p + sent, k)
+        sent += k
+        if delay_ms > 0:
+            _ = await sleep_ms(delay_ms)
+    var buf = alloc_buf()
+    var deadline = now_ns() + deadline_ms * 1_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def run_exchange(port: Int, req: String, chunk: Int = 1 << 30, delay_ms: Int = 0, deadline_ms: Int = 3000) -> String:
+    var rt = Runtime()
+    return rt.block_on(exchange(port, req, chunk, delay_ms, deadline_ms))
+
+
+def count(s: String, sub: StringSpan) -> Int:
+    var n = 0
+    var i = s.find(sub)
+    while i != -1:
+        n += 1
+        i = s.find(sub, i + 1)
+    return n
+
+
+def body_of(resp: String) -> String:
+    var i = resp.find("\r\n\r\n")
+    if i < 0:
+        return "NO-BODY"
+    return String(resp[byte = i + 4 :])
+
+
+# ------------------------------------------------------------------ tests
+
+def test_get_and_close() raises:
+    var server = start_server()
+    var resp = run_exchange(server.port(), "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 200 OK\r\n"), resp)
+    assert_true(resp.find("Content-Length: 5\r\n") != -1, resp)
+    assert_true(resp.find("Connection: close\r\n") != -1, resp)
+    assert_true(resp.find("\r\nDate: ") != -1, resp)
+    assert_equal(body_of(resp), "Hello")
+
+
+def test_pipelined_requests_in_order() raises:
+    var server = start_server()
+    var req = String()
+    req += "GET /query?one HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /query?two HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /query?three HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 3)
+    var a = resp.find("one")
+    var b = resp.find("two")
+    var c = resp.find("three")
+    assert_true(a != -1 and a < b and b < c, resp)
+
+
+def test_request_delivered_byte_by_byte() raises:
+    var server = start_server()
+    var resp = run_exchange(
+        server.port(),
+        "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+        chunk=1,
+        delay_ms=1,
+    )
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), "hello world")
+
+
+def test_post_content_length_and_chunked() raises:
+    var server = start_server()
+    var r1 = run_exchange(server.port(), "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+    var r2 = run_exchange(
+        server.port(),
+        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\nTrailer: x\r\n\r\n",
+        chunk=5,
+    )
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(r1), "body")
+    assert_equal(body_of(r2), "abcdefg")
+    assert_true(r2.find("Content-Length: 7\r\n") != -1, r2)
+
+
+def test_chunked_then_pipelined_request() raises:
+    var server = start_server()
+    var req = String("POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+    req += "GET /method HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
+    assert_true(resp.find("\r\n\r\nhi") != -1, resp)
+    assert_true(resp.endswith("GET"), resp)
+
+
+comptime EXPECT_HEAD = "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+comptime EXPECT_BODY = "hello"
+
+
+async def expect_continue_client(port: Int) -> String:
+    var c = await connect("127.0.0.1", port, attempts=5)
+    _ = await c.stream.write_all(Int(EXPECT_HEAD.unsafe_ptr()), EXPECT_HEAD.byte_length())
+    var buf = alloc_buf()
+    var w0 = buf_room(buf, 1024)
+    var r = await c.stream.read_until(w0, 1024, now_ns() + 2_000_000_000)
+    buf_commit(buf, r.n)
+    var interim = buf_string(buf)
+    if not interim.startswith("HTTP/1.1 100 Continue\r\n\r\n"):
+        c.stream.close()
+        return "NO-100: " + interim
+    _ = await c.stream.write_all(Int(EXPECT_BODY.unsafe_ptr()), 5)
+    buf_clear(buf)
+    while True:
+        var w = buf_room(buf, 4096)
+        var rr = await c.stream.read_until(w, buf_writable(buf), now_ns() + 2_000_000_000)
+        if not rr.ok() or rr.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, rr.n)
+
+
+def test_expect_100_continue() raises:
+    var server = start_server()
+    var rt = Runtime()
+    var resp = rt.block_on(expect_continue_client(server.port()))
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 200 OK"), resp)
+    assert_equal(body_of(resp), "hello")
+
+
+def test_malformed_and_smuggling_rejected() raises:
+    var server = start_server()
+    var p = server.port()
+    var bad_colon = run_exchange(p, "GET / HTTP/1.1\r\nHost : t\r\n\r\n")
+    var cl_te = run_exchange(p, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    var no_host = run_exchange(p, "GET / HTTP/1.1\r\n\r\n")
+    var v2 = run_exchange(p, "GET / HTTP/2.0\r\nHost: t\r\n\r\n")
+    var gzip_te = run_exchange(p, "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(bad_colon.startswith("HTTP/1.1 400 "), bad_colon)
+    assert_true(bad_colon.find("Connection: close") != -1, bad_colon)
+    assert_true(cl_te.startswith("HTTP/1.1 400 "), cl_te)
+    assert_true(no_host.startswith("HTTP/1.1 400 "), no_host)
+    assert_true(v2.startswith("HTTP/1.1 505 "), v2)
+    assert_true(gzip_te.startswith("HTTP/1.1 501 "), gzip_te)
+
+
+def test_limits() raises:
+    var cfg = ServerConfig.default()
+    cfg.max_body = 100
+    cfg.max_head = 1024
+    var server = start_server(cfg)
+    var p = server.port()
+    var too_big = run_exchange(p, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 101\r\n\r\n")
+    var huge_head = String("GET / HTTP/1.1\r\nHost: t\r\nX-Pad: ")
+    var i = 0
+    while i < 2000:
+        huge_head += "a"
+        i += 1
+    huge_head += "\r\n\r\n"
+    var r431 = run_exchange(p, huge_head)
+    var chunk_big = run_exchange(
+        p, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n65\r\n"
+    )
+    server.stop()
+    _ = server.join()
+    assert_true(too_big.startswith("HTTP/1.1 413 "), too_big)
+    assert_true(r431.startswith("HTTP/1.1 431 "), r431)
+    assert_true(chunk_big.startswith("HTTP/1.1 413 "), chunk_big)
+
+
+def test_http10_and_head() raises:
+    var server = start_server()
+    var p = server.port()
+    var r10 = run_exchange(p, "GET / HTTP/1.0\r\n\r\n")
+    var head = run_exchange(p, "HEAD / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(r10.startswith("HTTP/1.1 200 OK"), r10)
+    assert_true(r10.find("Connection: close") != -1, r10)
+    assert_equal(body_of(r10), "Hello")
+    assert_true(head.find("Content-Length: 5\r\n") != -1, head)
+    assert_equal(body_of(head), "")
+
+
+def test_response_splitting_blocked_and_404() raises:
+    var server = start_server()
+    var p = server.port()
+    var evil = run_exchange(p, "GET /bad-header HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var missing = run_exchange(p, "GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(evil.find("Injected") == -1, evil)
+    assert_equal(body_of(evil), "ok")
+    assert_true(missing.startswith("HTTP/1.1 404 Not Found"), missing)
+
+
+def test_large_response() raises:
+    var server = start_server()
+    var resp = run_exchange(server.port(), "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(resp.find("Content-Length: 100000\r\n") != -1)
+    assert_equal(body_of(resp).byte_length(), 100_000)
+
+
+def test_idle_and_slow_request_timeouts() raises:
+    var cfg = ServerConfig.default()
+    cfg.idle_timeout_ms = 100
+    cfg.request_timeout_ms = 150
+    var server = start_server(cfg)
+    var p = server.port()
+    var t0 = now_ns_outside()
+    var idle = run_exchange(p, "", deadline_ms=2000)
+    var idle_ms = (now_ns_outside() - t0) // 1_000_000
+    var slow = run_exchange(p, "GET / HTTP/1.1\r\nHo", deadline_ms=2000)
+    server.stop()
+    _ = server.join()
+    # Idle: closed quietly after ~100 ms (no response bytes).
+    assert_equal(idle, "")
+    assert_true(idle_ms >= 90 and idle_ms < 1500, String("idle close after ", idle_ms, " ms"))
+    # Partial head: 408 after the request timeout.
+    assert_true(slow.startswith("HTTP/1.1 408 "), slow)
+
+
+def now_ns_outside() -> Int:
+    from std.time import monotonic
+
+    return monotonic()
+
+
+comptime KEEPALIVE_REQ = "GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+
+
+async def keepalive_client(port: Int, requests: Int, results: Channel[Int]):
+    var c = await connect("127.0.0.1", port, attempts=20)
+    if not c.ok():
+        _ = results.try_send(-1)
+        return
+    var buf = alloc_buf()
+    var ok = 0
+    var i = 0
+    while i < requests:
+        _ = await c.stream.write_all(Int(KEEPALIVE_REQ.unsafe_ptr()), KEEPALIVE_REQ.byte_length())
+        # Read one complete response (head + 5-byte body).
+        var complete = False
+        var failed = False
+        while not complete and not failed:
+            var w = buf_room(buf, 1024)
+            var r = await c.stream.read(w, buf_writable(buf))
+            if not r.ok() or r.n == 0:
+                failed = True
+            else:
+                buf_commit(buf, r.n)
+                complete = buf_has_response(buf, 5)
+        if complete:
+            ok += 1
+        buf_clear(buf)
+        i += 1
+    c.stream.close()
+    _ = take_buf(buf)
+    _ = results.try_send(ok)
+
+
+async def many_keepalive(port: Int, clients: Int, requests: Int) -> Int:
+    var results = Channel[Int].create(clients)
+    var i = 0
+    while i < clients:
+        spawn(keepalive_client(port, requests, results)).detach()
+        i += 1
+    var total = 0
+    var k = 0
+    while k < clients:
+        _ = await results.ready()
+        total += results.pop()
+        k += 1
+    results.free()
+    return total
+
+
+def test_many_concurrent_keepalive_clients() raises:
+    var server = start_server()
+    var rt = Runtime()
+    var served = rt.block_on(many_keepalive(server.port(), 100, 20))
+    server.stop()
+    _ = server.join()
+    assert_equal(served, 100 * 20)
+
+
+def dechunk(body: String) -> String:
+    """Decode a chunked body (test helper; assumes well-formed input)."""
+    var out = String()
+    var i = 0
+    while True:
+        var eol = body.find("\r\n", i)
+        if eol < 0:
+            return "BAD-CHUNKING"
+        var size = 0
+        var j = i
+        while j < eol:
+            var c = Int(body.as_bytes()[j])
+            size = size * 16 + (c - 48 if c <= 57 else (c | 32) - 87)
+            j += 1
+        if size == 0:
+            return out
+        out += String(body[byte = eol + 2 : eol + 2 + size])
+        i = eol + 2 + size + 2
+
+
+def test_streaming_response_chunked() raises:
+    var server = start_server()
+    var t0 = now_ns_outside()
+    var resp = run_exchange(server.port(), "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var ms = (now_ns_outside() - t0) // 1_000_000
+    server.stop()
+    _ = server.join()
+    assert_true(resp.find("Transfer-Encoding: chunked\r\n") != -1, resp)
+    assert_true(resp.find("Content-Length") == -1, resp)
+    assert_equal(dechunk(body_of(resp)), "head;t0;t1;t2;t3;")
+    assert_true(ms >= 150, String("stream took only ", ms, " ms"))
+
+
+def test_keepalive_continues_after_stream() raises:
+    var server = start_server()
+    var req = String("GET /stream HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "GET /method HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
+    assert_true(resp.find("0\r\n\r\nHTTP/1.1 200 OK") != -1, resp)
+    assert_true(resp.endswith("GET"), resp)
+
+
+def test_streaming_http10_close_delimited() raises:
+    var server = start_server()
+    var resp = run_exchange(server.port(), "GET /stream HTTP/1.0\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(resp.find("Transfer-Encoding") == -1, resp)
+    assert_true(resp.find("Connection: close") != -1, resp)
+    assert_equal(body_of(resp), "head;t0;t1;t2;t3;")
+
+
+async def stream_and_fast_requests(port: Int) -> Int:
+    # One slow stream in flight while 50 ordinary requests go through.
+    var results = Channel[Int].create(64)
+    spawn(keepalive_client(port, 50, results)).detach()
+    var t0 = now_ns()
+    _ = await results.ready()
+    var fast = results.pop()
+    var fast_ms = (now_ns() - t0) // 1_000_000
+    results.free()
+    return fast * 10_000 + fast_ms
+
+
+async def slow_stream_client(port: Int) -> Int:
+    var c = await connect("127.0.0.1", port, attempts=5)
+    var req = "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    _ = await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
+    _ = await sleep_ms(1000)
+    c.stream.close()
+    return 0
+
+
+async def stream_isolation(port: Int) -> Int:
+    var slow = spawn(slow_stream_client(port))
+    _ = await sleep_ms(20)  # the stream is now in flight
+    var r = await spawn(stream_and_fast_requests(port)).join()
+    _ = await slow^.join()
+    return r
+
+
+def test_other_connections_served_during_stream() raises:
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=1)
+    var rt = Runtime()
+    var r = rt.block_on(stream_isolation(server.port()))
+    server.stop()
+    _ = server.join()
+    assert_equal(r // 10_000, 50)  # all 50 fast requests answered
+    assert_true(r % 10_000 < 150, String("fast requests took ", r % 10_000, " ms"))
+
+
+async def disconnect_mid_stream(port: Int) -> Int:
+    var c = await connect("127.0.0.1", port, attempts=5)
+    var req = "GET /endless HTTP/1.1\r\nHost: t\r\n\r\n"
+    _ = await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
+    _ = await sleep_ms(50)
+    c.stream.close()  # client goes away while the producer is streaming
+    _ = await sleep_ms(100)
+    # The server must still be healthy.
+    var c2 = await connect("127.0.0.1", port, attempts=5)
+    var req2 = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    _ = await c2.stream.write_all(Int(req2.unsafe_ptr()), req2.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 2_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = await c2.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c2.stream.close()
+            var s = take_buf(buf)
+            return 1 if s.startswith("HTTP/1.1 200 OK") else 0
+        buf_commit(buf, r.n)
+
+
+def test_client_disconnect_mid_stream() raises:
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=1)
+    var rt = Runtime()
+    var ok = rt.block_on(disconnect_mid_stream(server.port()))
+    server.stop()  # also exercises stopping with producers running/finished
+    _ = server.join()
+    assert_equal(ok, 1)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

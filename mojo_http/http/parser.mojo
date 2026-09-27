@@ -1,0 +1,516 @@
+"""HTTP/1.1 request-head parsing and message framing (RFC 9110 / 9112).
+
+`parse_head` works on raw bytes and records *offsets* into them, so a request
+is never copied: accessors turn offsets back into views of the connection
+buffer. It is strict where leniency enables request smuggling or response
+splitting:
+
+- lines must end in CRLF (bare CR or LF is rejected);
+- no whitespace between a field name and its colon; no obsolete line folding;
+- field values may not contain control characters other than HTAB;
+- HTTP/1.1 requests need exactly one Host header;
+- Transfer-Encoding together with Content-Length is rejected, as is any
+  Transfer-Encoding on HTTP/1.0; only `chunked` is supported (else 501);
+- multiple Content-Length values must agree and be plain decimal digits.
+
+Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
+"""
+
+from std.memory import alloc, dealloc, Layout
+
+comptime CR = UInt8(13)
+comptime LF = UInt8(10)
+comptime SP = UInt8(32)
+comptime HTAB = UInt8(9)
+comptime COLON = UInt8(58)
+
+comptime MAX_HEADERS = 100
+
+
+@always_inline
+def _byte(p: Int, i: Int) -> UInt8:
+    return Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=i]
+
+
+@always_inline
+def _is_tchar(c: UInt8) -> Bool:
+    """RFC 9110 token character."""
+    if c >= UInt8(ord("a")) and c <= UInt8(ord("z")):
+        return True
+    if c >= UInt8(ord("A")) and c <= UInt8(ord("Z")):
+        return True
+    if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
+        return True
+    return (
+        c == UInt8(ord("!")) or c == UInt8(ord("#")) or c == UInt8(ord("$"))
+        or c == UInt8(ord("%")) or c == UInt8(ord("&")) or c == UInt8(ord("'"))
+        or c == UInt8(ord("*")) or c == UInt8(ord("+")) or c == UInt8(ord("-"))
+        or c == UInt8(ord(".")) or c == UInt8(ord("^")) or c == UInt8(ord("_"))
+        or c == UInt8(ord("`")) or c == UInt8(ord("|")) or c == UInt8(ord("~"))
+    )
+
+
+@always_inline
+def _lower(c: UInt8) -> UInt8:
+    if c >= UInt8(ord("A")) and c <= UInt8(ord("Z")):
+        return c + 32
+    return c
+
+
+def eq_ignore_case(p: Int, n: Int, lit: StringSpan) -> Bool:
+    """Compare bytes at `p` (length `n`) to an ASCII literal, ignoring case."""
+    if n != lit.byte_length():
+        return False
+    var l = lit.unsafe_ptr()
+    var i = 0
+    while i < n:
+        if _lower(_byte(p, i)) != _lower(l[unsafe_offset=i]):
+            return False
+        i += 1
+    return True
+
+
+def find_head_end(p: Int, len: Int, from_pos: Int) -> Int:
+    """Index just past the first CRLFCRLF at or after `from_pos`, else -1.
+    Callers pass the previous length minus 3 so bytes are scanned once."""
+    var i = from_pos if from_pos > 0 else 0
+    while i + 3 < len:
+        if _byte(p, i + 3) != LF:
+            # Skip ahead: the terminator's last byte must be LF.
+            i += 1
+            continue
+        if _byte(p, i) == CR and _byte(p, i + 1) == LF and _byte(p, i + 2) == CR:
+            return i + 4
+        i += 1
+    return -1
+
+
+struct RequestHead(Movable):
+    """Offsets (relative to the head's first byte) of a parsed request head."""
+
+    var method_off: Int
+    var method_len: Int
+    var target_off: Int
+    var target_len: Int
+    var version_minor: Int
+    var head_len: Int
+    var headers: List[Int]
+    """4 ints per field: name_off, name_len, value_off, value_len."""
+    var content_length: Int
+    """-1 if absent."""
+    var chunked: Bool
+    var keep_alive: Bool
+    var expect_continue: Bool
+
+    def __init__(out self):
+        self.method_off = 0
+        self.method_len = 0
+        self.target_off = 0
+        self.target_len = 0
+        self.version_minor = 1
+        self.head_len = 0
+        self.headers = List[Int](capacity=4 * 16)
+        self.content_length = -1
+        self.chunked = False
+        self.keep_alive = True
+        self.expect_continue = False
+
+    def reset(mut self):
+        self.method_off = 0
+        self.method_len = 0
+        self.target_off = 0
+        self.target_len = 0
+        self.version_minor = 1
+        self.head_len = 0
+        self.headers.clear()
+        self.content_length = -1
+        self.chunked = False
+        self.keep_alive = True
+        self.expect_continue = False
+
+    @always_inline
+    def header_count(self) -> Int:
+        return len(self.headers) // 4
+
+    def has_body(self) -> Bool:
+        return self.chunked or self.content_length > 0
+
+
+def _parse_decimal(p: Int, n: Int) -> Int:
+    """Non-negative decimal of 1..18 digits, else -1."""
+    if n == 0 or n > 18:
+        return -1
+    var v = 0
+    var i = 0
+    while i < n:
+        var c = _byte(p, i)
+        if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+            return -1
+        v = v * 10 + Int(c - UInt8(ord("0")))
+        i += 1
+    return v
+
+
+def _trim(p: Int, mut off: Int, mut n: Int):
+    """Strip SP/HTAB from both ends of [off, off+n)."""
+    while n > 0 and (_byte(p, off) == SP or _byte(p, off) == HTAB):
+        off += 1
+        n -= 1
+    while n > 0 and (_byte(p, off + n - 1) == SP or _byte(p, off + n - 1) == HTAB):
+        n -= 1
+
+
+def _content_length_field(p: Int, off: Int, n: Int) -> Int:
+    """Content-Length value; a comma list of identical values is accepted.
+    Returns -1 if invalid or inconsistent."""
+    var result = -1
+    var i = 0
+    while i <= n:
+        var j = i
+        while j < n and _byte(p, off + j) != UInt8(ord(",")):
+            j += 1
+        var s = off + i
+        var l = j - i
+        _trim(p, s, l)
+        var v = _parse_decimal(p + s, l)
+        if v < 0 or (result >= 0 and v != result):
+            return -1
+        result = v
+        i = j + 1
+    return result
+
+
+def _has_token(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
+    """Whether a comma-separated field value contains `token` (any case)."""
+    var i = 0
+    while i <= n:
+        var j = i
+        while j < n and _byte(p, off + j) != UInt8(ord(",")):
+            j += 1
+        var s = off + i
+        var l = j - i
+        _trim(p, s, l)
+        if eq_ignore_case(p + s, l, token):
+            return True
+        i = j + 1
+    return False
+
+
+def _last_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
+    """Whether the last element of a comma-separated list is `token`."""
+    var j = n
+    var i = n - 1
+    while i >= 0 and _byte(p, off + i) != UInt8(ord(",")):
+        i -= 1
+    var s = off + i + 1
+    var l = j - (i + 1)
+    _trim(p, s, l)
+    return eq_ignore_case(p + s, l, token)
+
+
+def parse_head(p: Int, len: Int, mut h: RequestHead) -> Int:
+    """Parse a request head in [p, p+len).
+
+    Returns the head length (> 0) when complete, 0 if more bytes are needed,
+    or a negative HTTP status for a malformed request.
+    """
+    var end = find_head_end(p, len, 0)
+    if end < 0:
+        return 0
+    return parse_complete_head(p, end, h)
+
+
+def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
+    """Parse a head whose terminating CRLFCRLF ends at `end`."""
+    h.reset()
+    h.head_len = end
+    # ---- request line: method SP target SP HTTP/x.y CRLF
+    var i = 0
+    while i < end and _is_tchar(_byte(p, i)):
+        i += 1
+    if i == 0 or i >= end or _byte(p, i) != SP:
+        return -400
+    h.method_off = 0
+    h.method_len = i
+    i += 1
+    var t0 = i
+    while i < end:
+        var c = _byte(p, i)
+        if c == SP:
+            break
+        if c < UInt8(33) or c == UInt8(127):
+            return -400
+        i += 1
+    if i == t0 or i >= end:
+        return -400
+    h.target_off = t0
+    h.target_len = i - t0
+    i += 1
+    # "HTTP/" DIGIT "." DIGIT CRLF
+    if i + 10 > end:
+        return -400
+    if not (
+        _byte(p, i) == UInt8(ord("H")) and _byte(p, i + 1) == UInt8(ord("T"))
+        and _byte(p, i + 2) == UInt8(ord("T")) and _byte(p, i + 3) == UInt8(ord("P"))
+        and _byte(p, i + 4) == UInt8(ord("/")) and _byte(p, i + 6) == UInt8(ord("."))
+    ):
+        return -400
+    var major = _byte(p, i + 5)
+    var minor = _byte(p, i + 7)
+    if major < UInt8(ord("0")) or major > UInt8(ord("9")) or minor < UInt8(ord("0")) or minor > UInt8(ord("9")):
+        return -400
+    if _byte(p, i + 8) != CR or _byte(p, i + 9) != LF:
+        return -400
+    if major != UInt8(ord("1")):
+        return -505
+    h.version_minor = 0 if minor == UInt8(ord("0")) else 1
+    h.keep_alive = h.version_minor == 1
+    i += 10
+
+    # ---- header fields
+    var host_count = 0
+    var te_seen = False
+    var te_chunked_last = False
+    var cl_seen = False
+    var conn_close = False
+    var conn_keep_alive = False
+    while i < end - 2:
+        # name
+        var n0 = i
+        while i < end and _is_tchar(_byte(p, i)):
+            i += 1
+        if i == n0 or i >= end or _byte(p, i) != COLON:
+            # Covers empty names, whitespace before the colon and folding.
+            return -400
+        var name_len = i - n0
+        i += 1
+        # value up to CRLF
+        var v0 = i
+        while i < end and _byte(p, i) != CR:
+            var c = _byte(p, i)
+            if (c < UInt8(32) and c != HTAB) or c == UInt8(127):
+                return -400
+            i += 1
+        if i + 1 >= end or _byte(p, i + 1) != LF:
+            return -400
+        var v_off = v0
+        var v_len = i - v0
+        _trim(p, v_off, v_len)
+        i += 2
+        if h.header_count() >= MAX_HEADERS:
+            return -431
+        h.headers.append(n0)
+        h.headers.append(name_len)
+        h.headers.append(v_off)
+        h.headers.append(v_len)
+        # framing / connection semantics
+        if eq_ignore_case(p + n0, name_len, "host"):
+            host_count += 1
+        elif eq_ignore_case(p + n0, name_len, "content-length"):
+            var v = _content_length_field(p, v_off, v_len)
+            if v < 0 or (cl_seen and v != h.content_length):
+                return -400
+            cl_seen = True
+            h.content_length = v
+        elif eq_ignore_case(p + n0, name_len, "transfer-encoding"):
+            if te_seen:
+                return -400  # repeated field: chunked applied twice, or worse
+            te_seen = True
+            te_chunked_last = _last_token_is(p, v_off, v_len, "chunked")
+            if te_chunked_last and not _only_token_is(p, v_off, v_len, "chunked"):
+                return -501  # e.g. "gzip, chunked": we do not decode gzip
+        elif eq_ignore_case(p + n0, name_len, "connection"):
+            if _has_token(p, v_off, v_len, "close"):
+                conn_close = True
+            if _has_token(p, v_off, v_len, "keep-alive"):
+                conn_keep_alive = True
+        elif eq_ignore_case(p + n0, name_len, "expect"):
+            if eq_ignore_case(p + v_off, v_len, "100-continue"):
+                h.expect_continue = True
+            else:
+                return -417
+    if i != end - 2:
+        return -400
+
+    if h.version_minor == 1 and host_count != 1:
+        return -400
+    if te_seen:
+        if cl_seen or h.version_minor == 0:
+            return -400
+        if not te_chunked_last:
+            return -501 if _looks_like_coding(p) else -400
+        h.chunked = True
+        h.content_length = -1
+    if conn_close:
+        h.keep_alive = False
+    elif h.version_minor == 0 and conn_keep_alive:
+        h.keep_alive = True
+    return end
+
+
+def _only_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
+    var s = off
+    var l = n
+    _trim(p, s, l)
+    return eq_ignore_case(p + s, l, token)
+
+
+def _looks_like_coding(p: Int) -> Bool:
+    # A Transfer-Encoding whose final coding is not chunked leaves the request
+    # length undeterminable: 400 per RFC 9112 6.3. (Kept as a hook in case a
+    # future version wants 501 for specific known codings.)
+    return False
+
+
+# --------------------------------------------------------------------------
+# Chunked transfer coding (request bodies)
+# --------------------------------------------------------------------------
+
+comptime _CH_SIZE = 0
+comptime _CH_EXT = 1
+comptime _CH_SIZE_LF = 2
+comptime _CH_DATA = 3
+comptime _CH_DATA_CR = 4
+comptime _CH_DATA_LF = 5
+comptime _CH_TRAILER_START = 6
+comptime _CH_TRAILER_LINE = 7
+comptime _CH_TRAILER_LF = 8
+comptime _CH_FINAL_LF = 9
+comptime _CH_DONE = 10
+
+
+@always_inline
+def _hex_value(c: UInt8) -> Int:
+    if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
+        return Int(c - UInt8(ord("0")))
+    var l = _lower(c)
+    if l >= UInt8(ord("a")) and l <= UInt8(ord("f")):
+        return Int(l - UInt8(ord("a"))) + 10
+    return -1
+
+
+struct ChunkedDecoder(Movable):
+    """Incremental in-place decoder: data bytes are moved down to form one
+    contiguous body starting at `dst`; framing bytes are dropped."""
+
+    var state: Int
+    var remaining: Int
+    var size_digits: Int
+    var body_len: Int
+    var trailer_bytes: Int
+
+    def __init__(out self):
+        self.state = _CH_SIZE
+        self.remaining = 0
+        self.size_digits = 0
+        self.body_len = 0
+        self.trailer_bytes = 0
+
+    def reset(mut self):
+        self.state = _CH_SIZE
+        self.remaining = 0
+        self.size_digits = 0
+        self.body_len = 0
+        self.trailer_bytes = 0
+
+    @always_inline
+    def done(self) -> Bool:
+        return self.state == _CH_DONE
+
+    def feed(mut self, p: Int, dst: Int, from_pos: Int, end: Int, max_body: Int) -> Int:
+        """Decode bytes [from_pos, end) of the buffer at `p`, writing data to
+        `p + dst + body_len`. Returns the new read position, or a negative
+        HTTP status (-400 malformed, -413 too large). `dst` must not be ahead
+        of the read position (in-place decoding only moves bytes down)."""
+        var i = from_pos
+        var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
+        while i < end and self.state != _CH_DONE:
+            var c = bp[unsafe_offset=i]
+            if self.state == _CH_SIZE:
+                var v = _hex_value(c)
+                if v >= 0:
+                    self.size_digits += 1
+                    if self.size_digits > 15:
+                        return -413
+                    self.remaining = self.remaining * 16 + v
+                    i += 1
+                elif self.size_digits == 0:
+                    return -400
+                elif c == UInt8(ord(";")) or c == SP or c == HTAB:
+                    self.state = _CH_EXT
+                    i += 1
+                elif c == CR:
+                    self.state = _CH_SIZE_LF
+                    i += 1
+                else:
+                    return -400
+            elif self.state == _CH_EXT:
+                # chunk-ext is ignored, but must not contain bare LF / CTLs.
+                if c == CR:
+                    self.state = _CH_SIZE_LF
+                elif (c < UInt8(32) and c != HTAB) or c == UInt8(127):
+                    return -400
+                i += 1
+            elif self.state == _CH_SIZE_LF:
+                if c != LF:
+                    return -400
+                i += 1
+                if self.remaining == 0:
+                    self.state = _CH_TRAILER_START
+                else:
+                    if self.body_len + self.remaining > max_body:
+                        return -413
+                    self.state = _CH_DATA
+            elif self.state == _CH_DATA:
+                var n = end - i
+                if n > self.remaining:
+                    n = self.remaining
+                var to = dst + self.body_len
+                if to != i:
+                    var k = 0
+                    while k < n:
+                        bp[unsafe_offset=to + k] = bp[unsafe_offset=i + k]
+                        k += 1
+                self.body_len += n
+                self.remaining -= n
+                i += n
+                if self.remaining == 0:
+                    self.state = _CH_DATA_CR
+            elif self.state == _CH_DATA_CR:
+                if c != CR:
+                    return -400
+                self.state = _CH_DATA_LF
+                i += 1
+            elif self.state == _CH_DATA_LF:
+                if c != LF:
+                    return -400
+                self.state = _CH_SIZE
+                self.size_digits = 0
+                i += 1
+            elif self.state == _CH_TRAILER_START:
+                # Either the final CRLF or a trailer field line (ignored).
+                if c == CR:
+                    self.state = _CH_FINAL_LF
+                else:
+                    self.state = _CH_TRAILER_LINE
+                i += 1
+            elif self.state == _CH_TRAILER_LINE:
+                self.trailer_bytes += 1
+                if self.trailer_bytes > 8192:
+                    return -431
+                if c == CR:
+                    self.state = _CH_TRAILER_LF
+                elif c == LF:
+                    return -400
+                i += 1
+            elif self.state == _CH_TRAILER_LF:
+                if c != LF:
+                    return -400
+                self.state = _CH_TRAILER_START
+                i += 1
+            elif self.state == _CH_FINAL_LF:
+                if c != LF:
+                    return -400
+                self.state = _CH_DONE
+                i += 1
+        return i

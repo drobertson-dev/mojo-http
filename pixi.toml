@@ -1,0 +1,22 @@
+[workspace]
+name = "mojo-http"
+version = "0.0.1"
+description = "A native Mojo server runtime: coroutines, scheduler, I/O reactor, HTTP/1.1"
+authors = ["David <david@cogniformai.com>"]
+channels = ["https://conda.modular.com/max", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+# Pinned toolchain. Everything else is Mojo stdlib + OS libraries via FFI.
+mojo = "==1.1.0"
+
+[tasks]
+test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
+lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo 1.1.0 async hazards (await in for, @no_inline async)" }
+probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
+check = { depends-on = ["lint", "test"], description = "Lint + tests" }
+sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }
+test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with a candidate (patched) compiler; see scripts/candidate.sh" }
+bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }
+build-examples = { cmd = "mkdir -p build && mojo build -I . examples/hello_server.mojo -o build/hello_server && mojo build -I . examples/echo_server.mojo -o build/echo_server", description = "Build the example servers into build/" }
+build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go load generators/reference servers and the C syscall benchmark (needs go, clang)" }

@@ -1,0 +1,914 @@
+"""Single-threaded cooperative executor.
+
+One executor owns a set of tasks and runs them on the calling thread:
+
+    loop:
+        fire expired timers
+        resume a bounded batch of ready tasks
+        if nothing is ready: wait for the next deadline (or I/O, Milestone 2)
+
+The executor records the task it is resuming in `current`; awaitables use it
+to register waits. Tasks never migrate between executors.
+"""
+
+from std.atomic import Atomic, Ordering
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.os import abort
+from std.sys import align_of, size_of
+
+from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.tls import current_executor_addr, set_current_executor
+from ._coro import (
+    Coroutine,
+    NoOrigins,
+    RaisingCoroutine,
+    adopt,
+    adopt_raising,
+    destroy_frame,
+    frame_raised,
+    resume_frame,
+    suspend_into,
+)
+from .io import IoDriver, dispatch_events
+from .queue import IntRing
+from .task import (
+    RecPtr,
+    Status,
+    TaskRecord,
+    WaitToken,
+    rec_at,
+    inline_cell_addr,
+    TASK_FREE,
+    TASK_READY,
+    TASK_RUNNING,
+    TASK_WAITING,
+    TASK_DONE,
+    WAKE_NONE,
+    WAKE_NOTIFY,
+    WAKE_TIMER,
+    WAKE_CANCEL,
+    _noop_drop,
+)
+from .timer import TimerEntry, TimerHeap
+
+comptime COOP_BUDGET = 128
+"""Immediate completions a task may make per resume before it must yield."""
+
+comptime RUN_BATCH = 256
+"""Ready tasks resumed per tick before timers (and later I/O) are checked."""
+
+
+# --------------------------------------------------------------------------
+# Result cells
+# --------------------------------------------------------------------------
+
+
+def _alloc_slot[T: AnyType]() -> Int:
+    return Int(alloc(Layout[T].single()).unsafe_leak())
+
+
+@always_inline
+def _result_slot[T: AnyType](rec_addr: Int) -> Int:
+    """Where a task's result lives: inline in its record when it fits."""
+    comptime if size_of[T]() <= 32 and align_of[T]() <= 8:
+        return inline_cell_addr(rec_addr)
+    else:
+        return _alloc_slot[T]()
+
+
+@always_inline
+def _release_result_slot[T: AnyType](rec_addr: Int, cell: Int):
+    if cell != 0 and cell != inline_cell_addr(rec_addr):
+        _free_slot[T](cell)
+
+
+def _free_slot[T: AnyType](addr: Int):
+    var p = Pointer[T, MutUntrackedOrigin](unsafe_from_address=addr)
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[T].single()))
+
+
+def _drop_cells[T: AnyType](rec_addr: Int):
+    """Destroy the live result or error of a finished task and free the cells.
+    """
+    var r = rec_at(rec_addr)
+    var done = r[].state == TASK_DONE
+    if r[].cell != 0:
+        if done and not r[].failed:
+            comptime if conforms_to(T, Deinitable):
+                Pointer[T, MutUntrackedOrigin](
+                    unsafe_from_address=r[].cell
+                ).unsafe_deinit_pointee()
+        _release_result_slot[T](rec_addr, r[].cell)
+        r[].cell = 0
+    if r[].err_cell != 0:
+        if done and r[].failed:
+            Pointer[Error, MutUntrackedOrigin](
+                unsafe_from_address=r[].err_cell
+            ).unsafe_deinit_pointee()
+        _free_slot[Error](r[].err_cell)
+        r[].err_cell = 0
+
+
+def _free_cells[T: AnyType](rec_addr: Int):
+    """Free the cells after their contents were moved out."""
+    var r = rec_at(rec_addr)
+    if r[].cell != 0:
+        _release_result_slot[T](rec_addr, r[].cell)
+        r[].cell = 0
+    if r[].err_cell != 0:
+        _free_slot[Error](r[].err_cell)
+        r[].err_cell = 0
+
+
+def _on_task_complete(rec_addr: Int):
+    """Completion callback installed in every root frame.
+
+    Runs inside the finishing frame's final tail call, so it only flips the
+    state; the executor destroys the frame after `resume_frame` returns.
+    """
+    rec_at(rec_addr)[].state = TASK_DONE
+
+
+# --------------------------------------------------------------------------
+# Executor
+# --------------------------------------------------------------------------
+
+
+struct Executor(Movable):
+    var _records: List[Int]
+    var _free: Int
+    var ready: IntRing
+    var timers: TimerHeap
+    var io: IoDriver
+    var current: Int
+    """Record address of the task being resumed, else 0."""
+    var live: Int
+    """Tasks spawned and not yet completed."""
+    var manual_clock: Bool
+    var _now: Int
+    var budget: Int
+    var _next_id: Int
+    var stalled: Bool
+    var io_error: Int
+    """errno of a failed I/O poll that stopped `run_executor` (0 if none)."""
+    var stop_flag: Atomic[Int]
+    """Set (from any thread) by `request_stop`; the run loop then cancels
+    every task and returns once they have all finished."""
+    var stop_handled: Bool
+    var stale_timers: Int
+    """Heap entries whose wait already ended another way (see `wake`)."""
+    # Counters.
+    var resumes: Int
+    var spawned: Int
+    var completed: Int
+
+    def __init__(out self, manual_clock: Bool = False):
+        self._records = List[Int](capacity=64)
+        self._free = 0
+        self.ready = IntRing(256)
+        self.timers = TimerHeap()
+        self.io = IoDriver()
+        self.current = 0
+        self.live = 0
+        self.manual_clock = manual_clock
+        self._now = 0 if manual_clock else monotonic_ns()
+        self.budget = COOP_BUDGET
+        self._next_id = 1
+        self.stalled = False
+        self.io_error = 0
+        self.stop_flag = Atomic[Int](0)
+        self.stop_handled = False
+        self.stale_timers = 0
+        self.resumes = 0
+        self.spawned = 0
+        self.completed = 0
+
+    @always_inline
+    def addr(self) -> Int:
+        return Int(Pointer(to=self))
+
+    # ---------------------------------------------------------------- time
+
+    @always_inline
+    def now(self) -> Int:
+        """Current time in ns (cached per tick for the real clock)."""
+        return self._now
+
+    def refresh_clock(mut self):
+        if not self.manual_clock:
+            self._now = monotonic_ns()
+
+    def advance_clock(mut self, ns: Int):
+        """Manual clock only: move time forward."""
+        self._now += ns
+
+    # ------------------------------------------------------------- records
+
+    def _alloc_record(mut self) -> Int:
+        var addr = self._free
+        if addr != 0:
+            self._free = rec_at(addr)[].next_free
+        else:
+            var a = alloc(Layout[TaskRecord].single())
+            a.unsafe_ptr().unsafe_write(TaskRecord())
+            addr = Int(a^.unsafe_leak())
+            self._records.append(addr)
+        var r = rec_at(addr)
+        r[].executor = self.addr()
+        r[].id = self._next_id
+        r[].timer_seq = -1
+        self._next_id += 1
+        return addr
+
+    def _release_record(mut self, addr: Int):
+        var r = rec_at(addr)
+        r[].gen += 1
+        r[].state = TASK_FREE
+        r[].root = 0
+        r[].cont = 0
+        r[].wake_reason = WAKE_NONE
+        r[].cancel_requested = False
+        r[].raising = False
+        r[].failed = False
+        r[].detached = False
+        r[].joiner = 0
+        r[].cell = 0
+        r[].err_cell = 0
+        r[].drop_fn = _noop_drop
+        r[].next_free = self._free
+        self._free = addr
+
+    # --------------------------------------------------------------- spawn
+
+    def spawn(
+        mut self,
+        var coro: Coroutine[_, NoOrigins],
+        out handle: JoinHandle[coro.type],
+    ):
+        """Schedule a coroutine as a new task on this executor.
+
+        The coroutine must not borrow from its caller (`NoOrigins`): a spawned
+        task can outlive the frame that created it. Pass `Int`s, pointers and
+        other trivially copyable handles by value.
+        """
+        var addr = self._alloc_record()
+        var r = rec_at(addr)
+        var cell = _result_slot[coro.type](addr)
+        r[].cell = cell
+        r[].drop_fn = _drop_cells[coro.type]
+        r[].root = adopt(coro^, cell, _on_task_complete, addr)
+        self._enqueue_new(addr)
+        handle = JoinHandle[coro.type](addr, r[].gen)
+
+    def spawn_raising(
+        mut self,
+        var coro: RaisingCoroutine[_, NoOrigins],
+        out handle: RaisingJoinHandle[coro.type],
+    ):
+        """Schedule an `async def ... raises` coroutine as a new task."""
+        var addr = self._alloc_record()
+        var r = rec_at(addr)
+        var cell = _result_slot[coro.type](addr)
+        var err = _alloc_slot[Error]()
+        r[].cell = cell
+        r[].err_cell = err
+        r[].raising = True
+        r[].drop_fn = _drop_cells[coro.type]
+        r[].root = adopt_raising(coro^, cell, err, _on_task_complete, addr)
+        self._enqueue_new(addr)
+        handle = RaisingJoinHandle[coro.type](addr, r[].gen)
+
+    def _spawn_any(
+        mut self, var coro: Coroutine[...], out handle: JoinHandle[coro.type]
+    ):
+        """`spawn` without the origin check: for `block_on`, which outlives
+        the task by construction."""
+        var addr = self._alloc_record()
+        var r = rec_at(addr)
+        var cell = _result_slot[coro.type](addr)
+        r[].cell = cell
+        r[].drop_fn = _drop_cells[coro.type]
+        r[].root = adopt(coro^, cell, _on_task_complete, addr)
+        self._enqueue_new(addr)
+        handle = JoinHandle[coro.type](addr, r[].gen)
+
+    def _spawn_raising_any(
+        mut self,
+        var coro: RaisingCoroutine[...],
+        out handle: RaisingJoinHandle[coro.type],
+    ):
+        var addr = self._alloc_record()
+        var r = rec_at(addr)
+        var cell = _result_slot[coro.type](addr)
+        var err = _alloc_slot[Error]()
+        r[].cell = cell
+        r[].err_cell = err
+        r[].raising = True
+        r[].drop_fn = _drop_cells[coro.type]
+        r[].root = adopt_raising(coro^, cell, err, _on_task_complete, addr)
+        self._enqueue_new(addr)
+        handle = RaisingJoinHandle[coro.type](addr, r[].gen)
+
+    def _enqueue_new(mut self, addr: Int):
+        var r = rec_at(addr)
+        r[].cont = r[].root
+        r[].state = TASK_READY
+        self.ready.push(addr)
+        self.live += 1
+        self.spawned += 1
+
+    # ----------------------------------------------------------- waiting
+
+    @always_inline
+    def begin_wait(mut self) -> WaitToken:
+        """Mark the current task as waiting; returns the token wakers need."""
+        var r = rec_at(self.current)
+        r[].wait_seq += 1
+        r[].state = TASK_WAITING
+        r[].wake_reason = WAKE_NONE
+        return WaitToken(self.current, r[].gen, r[].wait_seq)
+
+    @always_inline
+    def arm_timer(mut self, deadline: Int, token: WaitToken):
+        """Wake the task for `token` with WAKE_TIMER at `deadline` unless the
+        wait ends first. At most one timer per wait."""
+        self.timers.push(deadline, token.rec, token.gen, token.seq)
+        rec_at(token.rec)[].timer_seq = token.seq
+
+    @always_inline
+    def requeue_current(mut self):
+        """Put the current task at the back of the ready queue (a yield)."""
+        var r = rec_at(self.current)
+        r[].wait_seq += 1
+        r[].state = TASK_READY
+        r[].wake_reason = WAKE_NONE
+        self.ready.push(self.current)
+
+    def wake(mut self, token: WaitToken, reason: Int) -> Bool:
+        """Make a waiting task runnable if `token` is still its current wait.
+        """
+        if not token.is_current():
+            return False
+        var r = rec_at(token.rec)
+        if r[].timer_seq == token.seq:
+            # The wait armed a timer; if something else ended it first, that
+            # heap entry is now stale.
+            if reason != WAKE_TIMER:
+                self.stale_timers += 1
+            r[].timer_seq = -1
+        r[].state = TASK_READY
+        r[].wake_reason = reason
+        self.ready.push(token.rec)
+        return True
+
+    @always_inline
+    def consume_budget(mut self) -> Bool:
+        """Charge one immediate completion to the current task. Returns True
+        when the task has used its budget and should yield."""
+        self.budget -= 1
+        return self.budget <= 0
+
+    def cancel_all(mut self):
+        """Request cooperative cancellation of every unfinished task."""
+        for addr in self._records:
+            var r = rec_at(addr)
+            if r[].state != TASK_FREE and r[].state != TASK_DONE:
+                self.cancel(addr, r[].gen)
+
+    def cancel(mut self, rec_addr: Int, gen: Int):
+        """Request cooperative cancellation of a task."""
+        var r = rec_at(rec_addr)
+        if r[].gen != gen or r[].state == TASK_DONE or r[].state == TASK_FREE:
+            return
+        r[].cancel_requested = True
+        if r[].state == TASK_WAITING:
+            _ = self.wake(
+                WaitToken(rec_addr, r[].gen, r[].wait_seq), WAKE_CANCEL
+            )
+
+    # ------------------------------------------------------------- running
+    # The run loop lives in free functions over `ExecPtr` (see `run_executor`):
+    # a `mut self` method is lowered as `noalias`, and resumed tasks mutate the
+    # executor through their own raw pointer, so holding `mut self` across a
+    # resume lets LLVM cache or drop stores the tasks depend on.
+
+    def _finish(mut self, addr: Int):
+        var r = rec_at(addr)
+        if r[].raising:
+            r[].failed = frame_raised(r[].root)
+        destroy_frame(r[].root)
+        r[].root = 0
+        r[].cont = 0
+        self.live -= 1
+        self.completed += 1
+        if r[].joiner != 0:
+            _ = self.wake(
+                WaitToken(r[].joiner, r[].joiner_gen, r[].joiner_seq),
+                WAKE_NOTIFY,
+            )
+            r[].joiner = 0
+        if r[].detached:
+            r[].drop_fn(addr)
+            self._release_record(addr)
+
+    def _fire_timers(mut self):
+        if self.stale_timers > STALE_TIMER_SLACK and 2 * self.stale_timers > len(self.timers):
+            _ = self.timers.compact[_timer_live]()
+            self.stale_timers = 0
+        var now = self._now
+        while not self.timers.is_empty() and self.timers.next_deadline() <= now:
+            var e = self.timers.pop()
+            if not self.wake(WaitToken(e.rec, e.gen, e.wseq), WAKE_TIMER):
+                if self.stale_timers > 0:
+                    self.stale_timers -= 1
+
+
+    # ------------------------------------------------------------ teardown
+
+    def _teardown(mut self):
+        """Free every record. Frames of unfinished tasks are freed without
+        running destructors of their live locals (they are leaked)."""
+        for addr in self._records:
+            var r = rec_at(addr)
+            if r[].state != TASK_FREE:
+                if r[].root != 0:
+                    destroy_frame(r[].root)
+                    r[].root = 0
+                r[].drop_fn(addr)
+            var p = RecPtr(unsafe_from_address=addr)
+            p.unsafe_deinit_pointee()
+            dealloc(
+                ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(
+                    Layout[TaskRecord].single()
+                )
+            )
+        self._records.clear()
+        self._free = 0
+        self.io.teardown()
+
+
+comptime ExecPtr = Pointer[Executor, MutUntrackedOrigin]
+
+
+@always_inline
+def exec_at(addr: Int) -> ExecPtr:
+    return ExecPtr(unsafe_from_address=addr)
+
+
+@always_inline
+def current_executor() -> ExecPtr:
+    """The executor running on this thread. Aborts outside a runtime."""
+    var addr = current_executor_addr()
+    if addr == 0:
+        abort("mojo_http: no executor is running on this thread")
+    return exec_at(addr)
+
+
+comptime STALE_TIMER_SLACK = 1024
+"""Stale timer entries tolerated before `_fire_timers` compacts the heap
+(it also waits until they are more than half of it: amortized O(1))."""
+
+
+@always_inline
+def _timer_live(e: TimerEntry) -> Bool:
+    return WaitToken(e.rec, e.gen, e.wseq).is_current()
+
+
+def run_executor(ex: ExecPtr) -> Bool:
+    """Run until every task on `ex` has completed.
+
+    Returns False if the executor stalled: tasks remain but none is runnable
+    and no timer or I/O source can wake them, or polling for I/O failed
+    (errno in `io_error`; the remaining tasks are torn down with the runtime).
+
+    Deliberately a free function over a raw pointer: resumed tasks mutate the
+    executor through their own pointer, which a `mut self` (noalias) borrow
+    held across `resume_frame` would not allow.
+    """
+    var prev = current_executor_addr()
+    set_current_executor(Int(ex))
+    ex[].stalled = False
+    var woken = List[WaitToken](capacity=64)
+    while ex[].live > 0:
+        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
+            ex[].stop_handled = True
+            ex[].cancel_all()
+        ex[].refresh_clock()
+        ex[]._fire_timers()
+        var n = 0
+        while not ex[].ready.is_empty() and n < RUN_BATCH:
+            _run_one(ex, ex[].ready.pop())
+            n += 1
+        if ex[].live == 0:
+            break
+        var has_io = ex[].io.open_sources > 0
+        if not ex[].ready.is_empty():
+            # Busy: still pick up I/O readiness once per batch, without blocking.
+            if has_io and not _poll_io(ex, 0, woken):
+                ex[].stalled = True
+                break
+            continue
+        var has_timers = not ex[].timers.is_empty()
+        if not has_timers and not has_io:
+            ex[].stalled = True
+            break
+        if ex[].manual_clock:
+            # Virtual time: take any ready I/O, then jump to the next deadline.
+            if has_io and not _poll_io(ex, 0, woken):
+                ex[].stalled = True
+                break
+            if ex[].ready.is_empty() and has_timers:
+                var d = ex[].timers.next_deadline()
+                if d > ex[]._now:
+                    ex[]._now = d
+            elif ex[].ready.is_empty() and not _poll_io(ex, -1, woken):
+                ex[].stalled = True
+                break
+            continue
+        var timeout = -1
+        if has_timers:
+            timeout = ex[].timers.next_deadline() - monotonic_ns()
+            if timeout < 0:
+                timeout = 0
+        if not _poll_io(ex, timeout, woken):
+            ex[].stalled = True
+            break
+    set_current_executor(prev)
+    return not ex[].stalled
+
+
+def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
+    """Wait for I/O (or just the timeout) and wake tasks whose fd is ready.
+    False when the poll itself failed (errno recorded in `io_error`)."""
+    var n = ex[].io.poller.wait(timeout_ns)
+    if n < 0:
+        ex[].io_error = ex[].io.poller.last_error
+        return False
+    if n == 0:
+        return True
+    woken.clear()
+    dispatch_events(Int(Pointer(to=ex[].io)), n, woken)
+    for tok in woken:
+        _ = ex[].wake(tok, WAKE_NOTIFY)
+    return True
+
+
+@always_inline
+def _run_one(ex: ExecPtr, addr: Int):
+    var r = rec_at(addr)
+    if r[].state != TASK_READY:
+        return
+    r[].state = TASK_RUNNING
+    ex[].current = addr
+    ex[].budget = COOP_BUDGET
+    resume_frame(r[].cont)
+    ex[].current = 0
+    ex[].resumes += 1
+    if r[].state == TASK_DONE:
+        ex[]._finish(addr)
+    elif r[].state == TASK_RUNNING:
+        abort(
+            "mojo_http: task suspended without going through a runtime"
+            " awaitable (foreign await?)"
+        )
+
+
+def request_stop(ex: ExecPtr):
+    """Ask an executor to cancel all its tasks and return from `run`.
+
+    Safe to call from any thread while the executor's memory is alive: it only
+    sets an atomic flag and interrupts the executor's poll. Tasks observe the
+    cancellation at their next wait (ERR_CANCELLED / Status.CANCELLED) and must
+    return; a task that ignores it keeps the executor running."""
+    _ = ex[].stop_flag.fetch_add[ordering=Ordering.RELEASE](1)
+    ex[].io.poller.wake()
+
+
+@always_inline
+def _cont_slot(rec_addr: Int) -> Pointer[Int, MutUntrackedOrigin]:
+    return Pointer(to=rec_at(rec_addr)[].cont).unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+
+
+# --------------------------------------------------------------------------
+# Join handles
+# --------------------------------------------------------------------------
+
+
+def _detach(rec_addr: Int, gen: Int):
+    var r = rec_at(rec_addr)
+    if r[].gen != gen:
+        return
+    if r[].state == TASK_DONE:
+        r[].drop_fn(rec_addr)
+        exec_at(r[].executor)[]._release_record(rec_addr)
+    else:
+        r[].detached = True
+
+
+@always_inline
+def _await_done(rec_addr: Int, gen: Int):
+    """Suspend the current task until the task `rec_addr` has completed.
+
+    Joining ignores the joiner's own cancellation: the target's result must be
+    collected. A pending cancel is observed at the joiner's next wait.
+    """
+    var target = rec_at(rec_addr)
+    while target[].state != TASK_DONE:
+        var ex = exec_at(target[].executor)
+        var tok = ex[].begin_wait()
+        target[].joiner = tok.rec
+        target[].joiner_gen = tok.gen
+        target[].joiner_seq = tok.seq
+        suspend_into(_cont_slot(tok.rec))
+
+
+struct JoinHandle[T: Deinitable](Movable):
+    """Owning handle to a spawned task's result. Dropping it detaches."""
+
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    def __deinit__(deinit self):
+        _detach(self.rec, self.gen)
+
+    def join(deinit self) -> Join[Self.T]:
+        """Awaitable for the task's result: `var v = await h^.join()`."""
+        return Join[Self.T](self.rec, self.gen)
+
+    def detach(deinit self):
+        _detach(self.rec, self.gen)
+
+    def cancel(self):
+        """Request cooperative cancellation (observed at the task's next wait).
+        """
+        var r = rec_at(self.rec)
+        if r[].gen == self.gen:
+            exec_at(r[].executor)[].cancel(self.rec, self.gen)
+
+    def is_finished(self) -> Bool:
+        var r = rec_at(self.rec)
+        return r[].gen == self.gen and r[].state == TASK_DONE
+
+    def into_raw(deinit self) -> RawTask:
+        """Give up the handle without detaching, for runtime-internal code
+        that joins from a synchronous step function (`raw_join_step`). The
+        caller must eventually `raw_release[T]` the finished task."""
+        return RawTask(self.rec, self.gen)
+
+    def _take(deinit self) -> Self.T where conforms_to(Self.T, Movable):
+        """Take the result of a finished task. Only valid while its runtime is
+        alive; use `Runtime.block_on` from outside tasks."""
+        var r = rec_at(self.rec)
+        if r[].state != TASK_DONE:
+            abort("mojo_http: result taken from an unfinished task")
+        var v = Pointer[Self.T, MutUntrackedOrigin](
+            unsafe_from_address=r[].cell
+        ).unsafe_take_pointee()
+        _free_cells[Self.T](self.rec)
+        exec_at(r[].executor)[]._release_record(self.rec)
+        return v^
+
+
+@fieldwise_init
+struct RawTask(TrivialRegisterPassable):
+    """A task identity (record address + generation) held without a handle.
+    """
+
+    var rec: Int
+    var gen: Int
+
+
+@no_inline
+def raw_join_step(t: RawTask) -> Bool:
+    """True if the task has finished. Otherwise registers the *running* task
+    as its joiner and returns False: the caller returns IO_PENDING and
+    retries after resuming. The joiner's own cancellation is ignored (the
+    target's result must still be collected)."""
+    var target = rec_at(t.rec)
+    if target[].gen != t.gen or target[].state == TASK_DONE:
+        return True
+    var ex = exec_at(target[].executor)
+    var tok = ex[].begin_wait()
+    target[].joiner = tok.rec
+    target[].joiner_gen = tok.gen
+    target[].joiner_seq = tok.seq
+    return False
+
+
+@no_inline
+def raw_release[T: AnyType](t: RawTask):
+    """Drop a finished task's result and recycle its record."""
+    var r = rec_at(t.rec)
+    if r[].gen != t.gen:
+        return
+    r[].drop_fn(t.rec)
+    exec_at(r[].executor)[]._release_record(t.rec)
+
+
+@no_inline
+def raw_cancel(t: RawTask):
+    var r = rec_at(t.rec)
+    if r[].gen == t.gen:
+        exec_at(r[].executor)[].cancel(t.rec, t.gen)
+
+
+struct Join[T: Deinitable]:
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    @always_inline
+    def __await__(self) -> Self.T where conforms_to(Self.T, Movable):
+        _await_done(self.rec, self.gen)
+        var r = rec_at(self.rec)
+        var v = Pointer[Self.T, MutUntrackedOrigin](
+            unsafe_from_address=r[].cell
+        ).unsafe_take_pointee()
+        _free_cells[Self.T](self.rec)
+        exec_at(r[].executor)[]._release_record(self.rec)
+        return v^
+
+
+struct RaisingJoinHandle[T: AnyType](Movable):
+    """Handle to a raising task. Joining raises the task's error, if any."""
+
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    def __deinit__(deinit self):
+        _detach(self.rec, self.gen)
+
+    def join(deinit self) -> RaisingJoin[Self.T]:
+        return RaisingJoin[Self.T](self.rec, self.gen)
+
+    def detach(deinit self):
+        _detach(self.rec, self.gen)
+
+    def cancel(self):
+        var r = rec_at(self.rec)
+        if r[].gen == self.gen:
+            exec_at(r[].executor)[].cancel(self.rec, self.gen)
+
+    def is_finished(self) -> Bool:
+        var r = rec_at(self.rec)
+        return r[].gen == self.gen and r[].state == TASK_DONE
+
+    def _take(deinit self) raises -> Self.T where conforms_to(Self.T, Movable):
+        var r = rec_at(self.rec)
+        if r[].state != TASK_DONE:
+            abort("mojo_http: result taken from an unfinished task")
+        return _take_raising_result[Self.T](self.rec)
+
+
+def _take_raising_result[T: AnyType](
+    rec_addr: Int,
+) raises -> T where conforms_to(T, Movable):
+    var r = rec_at(rec_addr)
+    var ex = exec_at(r[].executor)
+    if r[].failed:
+        var e = Pointer[Error, MutUntrackedOrigin](
+            unsafe_from_address=r[].err_cell
+        ).unsafe_take_pointee()
+        _free_cells[T](rec_addr)
+        ex[]._release_record(rec_addr)
+        raise e^
+    var v = Pointer[T, MutUntrackedOrigin](
+        unsafe_from_address=r[].cell
+    ).unsafe_take_pointee()
+    _free_cells[T](rec_addr)
+    ex[]._release_record(rec_addr)
+    return v^
+
+
+struct RaisingJoin[T: AnyType]:
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    @always_inline
+    def __await__(self) raises -> Self.T where conforms_to(Self.T, Movable):
+        _await_done(self.rec, self.gen)
+        return _take_raising_result[Self.T](self.rec)
+
+
+# --------------------------------------------------------------------------
+# Runtime: owns a heap-pinned executor
+# --------------------------------------------------------------------------
+
+
+struct Runtime(Movable):
+    """Owns one executor at a stable address (tasks hold raw pointers to it).
+
+    Mojo destroys values after their last use, and join handles hold raw
+    addresses that do not keep the runtime alive. So results are collected
+    through the runtime itself (`block_on`), never by using a handle after
+    the runtime's last use.
+    """
+
+    var _ex: ThinAllocation[Executor]
+
+    def __init__(out self, manual_clock: Bool = False):
+        var a = alloc(Layout[Executor].single())
+        a.unsafe_ptr().unsafe_write(Executor(manual_clock))
+        self._ex = a^.into_thin()
+
+    def __deinit__(deinit self):
+        var p = self._ex.unsafe_ptr()
+        p[]._teardown()
+        p.unsafe_deinit_pointee()
+        dealloc(self._ex^.unsafe_with_layout(Layout[Executor].single()))
+
+    @always_inline
+    def executor(self) -> ExecPtr:
+        return exec_at(Int(self._ex.unsafe_ptr()))
+
+    def spawn(
+        mut self,
+        var coro: Coroutine[_, NoOrigins],
+        out handle: JoinHandle[coro.type],
+    ):
+        handle = self.executor()[].spawn(coro^)
+
+    def spawn_raising(
+        mut self,
+        var coro: RaisingCoroutine[_, NoOrigins],
+        out handle: RaisingJoinHandle[coro.type],
+    ):
+        handle = self.executor()[].spawn_raising(coro^)
+
+    def run(mut self) -> Bool:
+        """Run all tasks to completion. False if the executor stalled."""
+        return run_executor(self.executor())
+
+    def block_on(
+        mut self, var coro: Coroutine[...]
+    ) -> coro.type where conforms_to(coro.type, Movable):
+        """Spawn `coro`, run every task to completion, return its result.
+        Aborts if the executor stalls before `coro` finishes."""
+        var h = self.executor()[]._spawn_any(coro^)
+        _ = run_executor(self.executor())
+        if not h.is_finished():
+            _stalled_abort(self.executor())
+        return h^._take()
+
+    def block_on_raising(
+        mut self, var coro: RaisingCoroutine[...]
+    ) raises -> coro.type where conforms_to(coro.type, Movable):
+        """Like `block_on` for `async def ... raises`; re-raises its error."""
+        var h = self.executor()[]._spawn_raising_any(coro^)
+        _ = run_executor(self.executor())
+        if not h.is_finished():
+            _stalled_abort(self.executor())
+        return h^._take()
+
+
+@no_inline
+def _stalled_abort(ex: ExecPtr):
+    if ex[].io_error != 0:
+        abort(
+            String(
+                "mojo_http: block_on: I/O polling failed (errno ",
+                ex[].io_error,
+                ") before the task finished",
+            )
+        )
+    abort("mojo_http: block_on: executor stalled before the task finished")
+
+
+# --------------------------------------------------------------------------
+# Spawning from inside a task
+# --------------------------------------------------------------------------
+
+
+def spawn(
+    var coro: Coroutine[_, NoOrigins], out handle: JoinHandle[coro.type]
+):
+    """Spawn onto the executor running on this thread.
+
+    `coro` must borrow nothing (see `Executor.spawn`); a borrowed argument is
+    a compile error here instead of a dangling reference later.
+    """
+    handle = current_executor()[].spawn(coro^)
+
+
+def spawn_raising(
+    var coro: RaisingCoroutine[_, NoOrigins],
+    out handle: RaisingJoinHandle[coro.type],
+):
+    handle = current_executor()[].spawn_raising(coro^)

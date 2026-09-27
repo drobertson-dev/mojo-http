@@ -1,0 +1,186 @@
+# Request-head parsing and chunked decoding (RFC 9112 framing rules).
+
+from std.testing import assert_equal, assert_true, assert_false, TestSuite
+
+from mojo_http.http.parser import ChunkedDecoder, RequestHead, parse_head
+
+
+def parse(s: String, mut h: RequestHead) -> Int:
+    var n = parse_head(Int(s.unsafe_ptr()), s.byte_length(), h)
+    _ = s  # keep the bytes alive across the address-based call
+    return n
+
+
+def field(s: String, off: Int, n: Int) -> String:
+    return String(s[byte=off : off + n])
+
+
+def test_simple_get() raises:
+    var h = RequestHead()
+    var req = String("GET /index.html?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept:   */*  \r\n\r\n")
+    var n = parse(req, h)
+    assert_equal(n, req.byte_length())
+    assert_equal(field(req, h.method_off, h.method_len), "GET")
+    assert_equal(field(req, h.target_off, h.target_len), "/index.html?x=1")
+    assert_equal(h.version_minor, 1)
+    assert_true(h.keep_alive)
+    assert_false(h.has_body())
+    assert_equal(h.header_count(), 2)
+    # values are trimmed of optional whitespace
+    assert_equal(field(req, h.headers[6], h.headers[7]), "*/*")
+
+
+def test_incomplete_needs_more() raises:
+    var h = RequestHead()
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\r\n", h), 0)
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\r\n\r", h), 0)
+    assert_equal(parse("", h), 0)
+
+
+def test_pipelined_head_length() raises:
+    var h = RequestHead()
+    var one = String("GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+    var two = one + "GET /b HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert_equal(parse(two, h), one.byte_length())
+
+
+def test_host_rules() raises:
+    var h = RequestHead()
+    assert_equal(parse("GET / HTTP/1.1\r\n\r\n", h), -400)  # 1.1 needs Host
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", h), -400)
+    assert_true(parse("GET / HTTP/1.0\r\n\r\n", h) > 0)  # 1.0 may omit it
+
+
+def test_connection_semantics() raises:
+    var h = RequestHead()
+    _ = parse("GET / HTTP/1.0\r\n\r\n", h)
+    assert_false(h.keep_alive)
+    _ = parse("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", h)
+    assert_true(h.keep_alive)
+    _ = parse("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade, close\r\n\r\n", h)
+    assert_false(h.keep_alive)
+    _ = parse("GET / HTTP/1.1\r\nHost: a\r\n\r\n", h)
+    assert_true(h.keep_alive)
+
+
+def test_malformed_lines() raises:
+    var h = RequestHead()
+    # whitespace between field name and colon
+    assert_equal(parse("GET / HTTP/1.1\r\nHost : a\r\n\r\n", h), -400)
+    # obsolete line folding
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n  2\r\n\r\n", h), -400)
+    # bare LF inside the head
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\nX: 1\r\n\r\n", h), -400)
+    # bare CR inside a value
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", h), -400)
+    # control character in a value
+    assert_equal(parse("GET / HTTP/1.1\r\nHost: a\x01\r\n\r\n", h), -400)
+    # bad method / missing parts
+    assert_equal(parse("G(T / HTTP/1.1\r\nHost: a\r\n\r\n", h), -400)
+    assert_equal(parse("GET  HTTP/1.1\r\nHost: a\r\n\r\n", h), -400)
+    assert_equal(parse("GET /\r\nHost: a\r\n\r\n", h), -400)
+    assert_equal(parse("GET / HTTX/1.1\r\nHost: a\r\n\r\n", h), -400)
+
+
+def test_versions() raises:
+    var h = RequestHead()
+    assert_equal(parse("GET / HTTP/2.0\r\nHost: a\r\n\r\n", h), -505)
+    assert_true(parse("GET / HTTP/1.9\r\nHost: a\r\n\r\n", h) > 0)
+    assert_equal(h.version_minor, 1)
+
+
+def test_content_length_rules() raises:
+    var h = RequestHead()
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", h) > 0)
+    assert_equal(h.content_length, 5)
+    assert_true(h.has_body())
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", h) > 0)
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n", h) > 0)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 6\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x10\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n", h), -400)
+
+
+def test_transfer_encoding_rules() raises:
+    var h = RequestHead()
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n", h) > 0)
+    assert_true(h.chunked)
+    assert_equal(h.content_length, -1)
+    # smuggling vectors
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", h), -400)
+    assert_equal(parse("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", h), -400)
+    # codings we do not implement / cannot frame
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", h), -501)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", h), -400)
+
+
+def test_expect() raises:
+    var h = RequestHead()
+    _ = parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n", h)
+    assert_true(h.expect_continue)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nExpect: teapot\r\n\r\n", h), -417)
+
+
+def test_too_many_headers() raises:
+    var h = RequestHead()
+    var req = String("GET / HTTP/1.1\r\nHost: a\r\n")
+    var i = 0
+    while i < 120:
+        req += "X-" + String(i) + ": v\r\n"
+        i += 1
+    req += "\r\n"
+    assert_equal(parse(req, h), -431)
+
+
+# ------------------------------------------------------------ chunked
+
+def decode(s: String, step: Int) -> String:
+    """Feed `s` in slices of `step` bytes; return the body, or 'ERR<status>'."""
+    # A private, writable copy: decoding is in place, and a String built from
+    # a literal may point at read-only static storage.
+    var buf = List[UInt8](capacity=s.byte_length())
+    for b in s.as_bytes():
+        buf.append(b)
+    var total = len(buf)
+    var p = Int(buf.unsafe_ptr())
+    var d = ChunkedDecoder()
+    var pos = 0
+    var avail = 0
+    while not d.done():
+        if avail >= total:
+            return "INCOMPLETE"
+        avail = avail + step if avail + step < total else total
+        var r = d.feed(p, 0, pos, avail, 1 << 20)
+        if r < 0:
+            return String("ERR", -r)
+        pos = r
+    return String(unsafe_from_utf8=Span(unsafe_ptr=buf.unsafe_ptr(), length=d.body_len))
+
+
+def test_chunked_basic() raises:
+    var s = String("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    assert_equal(decode(s, 1_000), "hello world")
+    assert_equal(decode(s, 1), "hello world")  # byte by byte
+    assert_equal(decode(s, 4), "hello world")
+
+
+def test_chunked_extensions_and_trailers() raises:
+    assert_equal(decode("5;name=val\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n", 3), "hello")
+    assert_equal(decode("A\r\n0123456789\r\n0\r\n\r\n", 2), "0123456789")
+
+
+def test_chunked_errors() raises:
+    assert_equal(decode("5\r\nhelloX\r\n0\r\n\r\n", 100), "ERR400")  # missing CRLF after data
+    assert_equal(decode("\r\nhello\r\n", 100), "ERR400")  # missing size
+    assert_equal(decode("5\nhello\r\n0\r\n\r\n", 100), "ERR400")  # bare LF
+    assert_equal(decode("z\r\n", 100), "ERR400")
+    assert_equal(decode("ffffffffffffffff\r\n", 100), "ERR413")
+    assert_equal(decode("5\r\nhel", 100), "INCOMPLETE")
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

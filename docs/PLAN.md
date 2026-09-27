@@ -1,0 +1,308 @@
+# mojo-http: working plan
+
+A native Mojo server runtime, built as close to from-scratch as is reasonable:
+compiler-generated Mojo coroutines, driven by our own cooperative scheduler,
+one executor per worker thread, native nonblocking I/O, and an HTTP/1.1 server
+on top. No Python, no Promise machinery, no external async runtime.
+
+This file is the living plan. Milestone status and decisions are updated as
+work lands. Measurements live in `probes/README.md` (compiler/runtime facts)
+and `bench/README.md` (performance history).
+
+## Dependency rule
+
+> Only Mojo source and Mojo standard-library imports, plus calls to
+> platform-provided operating-system libraries (libc/libSystem) through FFI.
+
+Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `pthread_*`, `clock_gettime`
+via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
+the bundled allocator) is part of the toolchain, not a dependency we added.
+
+Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
+networking packages. The only pixi dependency is the pinned `mojo` toolchain.
+
+## Toolchain
+
+- Pinned: **Mojo 1.1.0 (8189361e)** via `pixi.toml` (`mojo ==1.1.0`).
+- Candidate lane: `pixi run test-candidate` runs the tests and probes with a
+  patched, source-built compiler: whichever build the http-mojo compiler lab
+  currently records as validated (a sibling `../http-mojo` checkout, or
+  `COMPILER_LAB`), with every artifact hash checked before and after the run
+  under the lab's lock. The release stays the default; the lane shows which
+  envelope rules a candidate relaxes. With the lab's M4 build (patches
+  through 0013) all tests pass, also at `-O0`/`-O2`, and every probe except
+  the raising-await crasher (c03) is correct (see `probes/README.md`).
+- ASAN lane: `pixi run sanitize` builds and runs every test with
+  `--sanitize address` on the release compiler, linking an upstream
+  compiler-rt ASAN runtime (the http-mojo lab's approach; Apple's runtime has
+  a different ABI marker). Run it after touching raw-pointer code.
+- All private coroutine imports live in exactly one module:
+  `mojo_http/runtime/_coro.mojo`. A toolchain change should only touch it.
+- `probes/` pins the compiler behaviour we depend on. Re-run them on every
+  toolchain bump (`pixi run probes`).
+
+## Layering
+
+```text
+mojo_http/platform/   OS bindings: sockets, kqueue, threads, TLS, clock
+mojo_http/runtime/    coroutine bridge, tasks, executor, timers, channels,
+                      I/O driver, worker groups
+mojo_http/net/        nonblocking TCP on top of runtime + platform
+mojo_http/http/       HTTP/1.1 parsing, connections, handler interface
+
+examples/             runnable servers
+tests/                behaviour and lifetime tests (plain `mojo build` programs)
+probes/               compiler experiments, crashers, runtime-level repros
+bench/                microbenchmarks, results history, load tools (Go, C)
+tools/                the async-hazard lint
+scripts/              test lanes (ASAN, candidate compiler), tool builds
+docs/                 this plan, handoff notes, evidence
+```
+
+HTTP must not leak into the scheduler. Python must not enter any layer.
+
+## The async envelope (Mojo 1.1.0)
+
+Milestone 0 established what the 1.1.0 compiler lowers correctly. The runtime
+is designed to stay inside this envelope, and `probes/` pins it.
+Details and reproductions: `probes/README.md`.
+
+**Works (verified):**
+- Root coroutines created by calling an `async def` and driven by us: result
+  slot, completion callback, resume, destroy. Including `raises` roots: an
+  error raised after a suspension is delivered to our error slot.
+- Inline awaitables: a struct with `@always_inline def __await__` calling
+  `_suspend_async`. ~1.9 ns suspend+resume. May return a value, may raise
+  after resuming, may suspend conditionally or in a `while` loop.
+- `String`/`List`/struct locals, `mut` struct params, `if`/`else`, nested
+  `while` loops across suspension points in root coroutines.
+- `@always_inline async def` helpers (non-raising), including helpers with
+  destructible locals and conditional suspension: they inline into the root
+  frame, so there are no child frames and no per-await allocation.
+- Running and resuming coroutines on native pthreads, including resuming on a
+  different thread than the one that created the coroutine.
+
+**Broken (avoid):**
+1. `await` inside a `for` loop body: loop state is silently corrupted after
+   resumption. Use `while`. Enforced by `pixi run lint` (`tools/lint.mojo`).
+2. Awaiting an `async def ... raises` (even inlined): fails to lower. Raising
+   is fine in roots and in awaitables' `__await__`, not in awaited helpers.
+3. Awaiting a non-inlined child coroutine (`@no_inline async def`, or a helper
+   the compiler declines to inline): compiler crashes if the child creates
+   destructible values or awaits before its first suspension, verifier error
+   if any path completes without suspending, infinite loop when it awaits
+   another non-inlined child after a suspension, and its frame leaks after it
+   completes. Compose with `@always_inline async def`, or `spawn` + `join`.
+4. `-O0` builds crash the compiler (stdlib bytecode use-list error).
+5. Keeping a generic/union value (e.g. an `Optional` returned by an
+   awaitable) in the coroutine frame across a later suspension: compiler
+   crash or `'pop.union.bitcast' op operand #0 must be pointer to a
+   parameterized union type`, or a frame-store verifier error
+   (crashers/c05). Awaitables return `Status`/plain values;
+   generic data moves through synchronous calls (`push`/`pop`).
+6. Control-flow shapes around inlined suspension points that fail to lower
+   ("operand does not dominate this use"): a wait loop followed by a
+   conditional early `return`; the same call in both arms of an `if`/`else`
+   after an `await`; fields of a `String` local or of `self` read after an
+   `await` in a loop ("Instruction does not dominate all uses!", probe p16;
+   capture addresses and lengths before the first await). Awaitables use one canonical shape:
+   optional budget yield, then a `while True` wait loop whose exits are all
+   inside the loop, then straight-line code with a single return.
+7. Silent miscompile (probe p14): in a `while` loop that suspends, if two
+   or more variables modified in the loop are used after the loop exits,
+   one of them is read from a frame slot that was never written (0 or
+   garbage). One live-out value is fine. Leave such loops with a `return`
+   from inside the loop (or store results to memory inside it). This is
+   probably the same bug as rule 1, and it is why every runtime awaitable
+   exits from inside its loop. A related shape: a branch after the
+   suspension that passes two loop-carried values to a call and then
+   reassigns both corrupts them on the other paths.
+8. Pointers turned into `Int` for FFI do not keep the pointee alive: Mojo
+   ends a local's lifetime at its last *typed* use, so the stores that filled
+   it can be dropped before the call reads them. Keep such locals alive
+   explicitly (`_ = local^` after the call). Seen with `kevent` change lists.
+9. Silent double destruction (probe p17, synchronous code): a value with a
+   non-trivial destructor, reassigned inside a `while` loop, whose field is
+   read directly earlier in the same iteration (typically the loop condition,
+   `while not chunk.done:`) is destroyed twice per iteration. Read the field
+   through a method (`chunk.is_done()`) or keep it in a local (`done`).
+   Found by the http-mojo compiler lab; this code base has no such loop (the
+   loop conditions that read fields go through pointers).
+
+**Status on the compiler-lab candidate** (not a release yet, so the rules
+above still apply to this code base): rules 1, 6 (field addresses after a
+suspension, p16) and 7 are fixed, and the c05 reduction of rule 5 builds; for
+rule 3 the frame leak, the nested-child loop and the crash on destructibles
+before the first suspension (0011) and a child that can finish without
+suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4: this whole suite builds and passes at `-O0` and `-O2`,
+but the lab's own lifetime suite still fails at those levels, so it is not
+fixed in general. Rule 2 (raising helpers) is unchanged.
+
+**Runtime rules that follow:**
+- Tasks are always root coroutines owned by an executor.
+- Every runtime operation that can wait is an inline awaitable built from a
+  `@no_inline` synchronous *step* function (pattern adopted from the parallel
+  http-mojo runtime). The step makes one attempt and, if it would block,
+  registers the wait and returns `IO_PENDING`; the awaitable body is only
+  `code = step(); while code == IO_PENDING: suspend; code = step()`. One Int
+  is the only value live across the suspension; operation progress lives in
+  runtime-owned records (`IoSource`, a heap op record for connect).
+- Awaitable results are plain values/status structs; cancellation is observed
+  as a status (and as a raise only where the caller is a raising root).
+- Coroutine bodies stay thin: parsing and buffer work live in ordinary `def`s
+  over runtime-owned state; frames mostly hold pointers and integers.
+- Never hold a `mut` borrow of runtime state across a call that resumes
+  coroutines. `mut` arguments (including `mut self`) lower to `noalias`, and
+  resumed tasks reach the same state through raw pointers; LLVM then drops
+  or caches stores (observed: `current` was never set). The run loop is a free
+  function over `ExecPtr` for this reason.
+- Values that hold raw runtime addresses (join handles) do not keep the
+  `Runtime` alive under ASAP destruction; collect results via `block_on`.
+- `spawn` only accepts `Coroutine[T, NoOrigins]`: coroutines that borrow
+  nothing. An `imm` `String` argument is a reference into the spawner's frame
+  and would dangle once the task outlives it; the origin set makes that a
+  compile error. Owned (`var`) arguments to `async def` do not compile in
+  1.1.0 at all, so tasks take `Int`s, pointers and trivially copyable handles;
+  resources are handed over as handles with explicit close/free.
+
+## Runtime design (Milestones 1-3)
+
+- **Task vs coroutine.** A coroutine is the compiler's resumable frame. A task
+  is our record: owner executor, state, cancel flag, wait sequence number,
+  continuation handle, result cell, joiner. Records are pooled per executor and
+  never returned to the allocator while the executor lives, so a record pointer
+  plus generation (`TaskId`) is always safe to check for staleness.
+- **Finding the task at a suspension.** The executor sets `current` before
+  every resume, so a suspending awaitable only needs its executor. Objects
+  that can wait (streams, channels, join handles, timers) carry a pointer to
+  their owning executor; free functions (`sleep`, `yield_now`, `spawn`) use a
+  pthread TLS lookup (~7 ns). We do not walk completion contexts or compare
+  callback pointers: thin fn pointers are not canonical (probe p13).
+- **Waits.** Each suspension bumps the task's `wait_seq`. Wakers hold
+  `(record, generation, wait_seq)` and are ignored when stale. Registering the
+  same `wait_seq` with several sources gives "message or deadline" selects
+  without cancellation bookkeeping.
+- **Executor tick:** check the cross-thread stop flag, fire expired timers
+  (compacting stale ones), resume a bounded batch of ready tasks, poll I/O
+  (block only when nothing is ready). A cross-thread message inbox is future
+  work.
+- **Immediate completion.** Awaitables test their condition first and only
+  suspend when needed; already-ready I/O never goes through the scheduler.
+- **Cancellation is cooperative.** Request, wake with reason `CANCELLED`, the
+  task observes it at its next suspension point, unwinds normally, and only
+  then are its frame and record reclaimed. Never destroy a suspended frame with
+  live owned values in it.
+- **Worker-local ownership.** One executor per thread; a connection's task is
+  created on and never leaves its worker. Cross-worker communication is by
+  explicit messages.
+
+## Milestones
+
+### Milestone 0: compiler/runtime boundary (done)
+Probe suite `probes/p00..p12`. Established the envelope above and the costs:
+root coroutine create/run/destroy ~40 ns (almost all allocator: 64 B
+alloc+free ~37 ns), inline suspend+resume ~1.9 ns, TLS lookup ~7 ns.
+
+### Milestone 1: single-worker executor (done)
+Task pool with generation-checked records, FIFO ready queue with a
+per-resume cooperative budget, `spawn`/`spawn_raising` + join handles,
+`yield_now`, timer heap + `sleep_*`, cooperative cancellation, bounded
+channel (`reserve`/`push`, `ready`/`pop`, `ready_until` deadlines), manual
+clock for deterministic timer tests. Tests in `tests/runtime/`,
+microbenchmarks in `bench/README.md` (task switch ~8 ns, spawn+join ~82 ns,
+channel message ~10 ns).
+Exit met: 10k concurrently waiting tasks on one thread with no scanning
+(timer heap + waiter queues); round-robin fairness and budget-forced yields
+are tested.
+
+### Milestone 2: asynchronous TCP (kqueue done; epoll pending)
+kqueue driver with edge-triggered registration and per-fd readiness flags;
+nonblocking accept/read/write_all/connect (with built-in retry) as step-based
+awaitables; deadlines and cancellation on every wait. 11 TCP tests: 200
+concurrent echo clients, 8 MB transfer with partial writes verified byte by
+byte, split reads, EOF, write-after-peer-close without SIGPIPE, refused
+connects, read timeouts, close/cancel waking a blocked reader, slow-reader
+isolation. `examples/echo_server.mojo`; single-thread echo roughly matches
+Go `GOMAXPROCS=1` (`bench/README.md`).
+Bug found by the stress tests: a readiness shortcut ("short read => drained")
+lost the EOF when the peer's FIN had already arrived in an earlier event;
+fixed by never marking a hung-up source drained.
+Remaining: epoll backend behind the same interface (Linux via Docker).
+
+### Milestone 3: multicore (done, cross-worker messages pending)
+`WorkerGroup.start[main](n, arg)`: one native thread and one executor per
+worker; the group owns the runtimes, so `stop()` (from any thread: atomic flag
++ kqueue user-event wake, then cooperative `cancel_all`) can never reach a
+destroyed executor. `SharedListener`: one listening fd attached to every
+worker's poller as a *borrowed* source (detaching never closes it); whichever
+worker's accept wins owns the connection for its lifetime. Tests: distinct
+executors per worker, clean stop, 64 clients over a shared listener spread
+across workers (`tests/net/test_workers.mojo`). Scaling: 3.65x at 4 workers
+on CPU-bound work; syscall-bound echo is limited by the co-located load
+generator (`bench/README.md`).
+Remaining: a cross-worker message inbox (for work handoff and cross-worker
+channels) and Linux `SO_REUSEPORT` kernel balancing as an alternative to the
+shared listener.
+
+### Milestone 4: HTTP/1.1 (done)
+Strict RFC 9112 head parser over the connection buffer (offsets, no copies)
+that rejects smuggling vectors (CL+TE, repeated TE, TE on 1.0, conflicting or
+non-decimal CL, whitespace before colons, folding, bare CR/LF, missing or
+duplicate Host); incremental in-place chunked decoder with size limits;
+keep-alive and pipelining; 100-continue; 413/431/408/501/505; idle, request
+and write timeouts; response-splitting protection; cached Date header.
+Each connection runs a synchronous state machine driven by a three-line
+step/suspend coroutine. Handlers are synchronous (`def(Request, Response)`);
+streaming bodies via `res.stream[producer]()`, where `producer` is an
+`async def(Stream) -> Int` task on the same worker (chunked for 1.1,
+close-delimited for 1.0). 32 HTTP tests (`tests/http/`), including a slow
+stream not delaying 50 other requests on the same worker and client
+disconnects mid-stream. Hello world: 230k req/s on one worker vs 173k for Go
+`net/http` at GOMAXPROCS=1; pipelined 541k vs 223k (`bench/README.md`).
+Exit met: the same executor serves immediate responses, uploads and slow
+streaming responses with no second execution model.
+Next: request-body streaming for uploads beyond `max_body`, async handlers
+that await before responding, epoll, cross-worker messages.
+
+### Milestone 5: measured optimization (ongoing)
+Done so far: timer-heap compaction (flat memory under load), `kevent64` with
+immediate polls, poll-failure reporting, an AddressSanitizer lane, and
+same-client comparisons against Go and the http-mojo server
+(`bench/README.md`). Queued, measure first: SIMD head scanning (line splitting
+is ~55% of parsing a 645-byte head), coalescing pipelined responses into one
+write, request-body streaming, a timing wheel, and a one-process-per-core mode
+on macOS (thread contention on socket calls; see `bench/README.md`).
+
+## Decisions log
+
+- 2026-09-25: pinned Mojo 1.1.0. Chose inline awaitables over a "park
+  coroutine" indirection: the latter costs ~42 ns (frame alloc) and does not
+  fix the `for`-loop miscompile anyway.
+- 2026-09-25: composition via `@always_inline async def`; non-inlined awaited
+  children are outside the envelope (probes p04, p05, p08, p09).
+- 2026-09-25: async error handling via status values in helpers; `raises` only
+  on root tasks and inside awaitables (probe p10).
+- 2026-09-25: no frame walking / callback-identity checks; executor tracks the
+  current task (probe p13).
+- 2026-09-26: adopted http-mojo's awaitable pattern (step functions, one Int
+  across the suspension) for all I/O; connect retries built in so callers
+  never write a retry loop around `await` (probes/repros/r01).
+- 2026-09-26: release 1.1.0 stays the default toolchain; a patched source
+  build is tested as a candidate lane rather than adopted.
+- 2026-09-26: HTTP connections are synchronous state machines; streaming
+  producers are spawned through compile-time-instantiated sync thunks,
+  because 1.1.0 cannot call an async function through a runtime pointer
+  ("indirect calls to async functions not yet supported").
+- 2026-09-26: after the http-mojo lab's Milestone 2: the candidate lane now
+  verifies the lab's toolchain manifest and holds its build lock (their
+  launchers point at mutable Bazel outputs); added an AddressSanitizer lane
+  (their compiler-rt approach), which found a use-after-free in two of our
+  tests; hard `kevent` failures now stop the run loop with the errno in
+  `io_error` instead of being treated as "no events" and spinning (their
+  M2 design reports poll errors the same way).
+- 2026-09-26: `Poller` uses `kevent64`; zero-timeout polls pass
+  `KEVENT_FLAG_IMMEDIATE`, because on macOS 27 a zero `timespec` with nothing
+  pending sleeps ~11 us (see bench/README.md). No measured throughput change.
+- 2026-09-26: the timer heap stays lazy but is compacted once stale entries
+  exceed 1,024 and half the heap; before, memory grew with request rate x
+  timeout (135 MiB per worker at 220k req/s, 5 s idle timeout).

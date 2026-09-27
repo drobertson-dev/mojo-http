@@ -1,0 +1,16 @@
+# Toolchain environment and build outputs
+.pixi/
+/build/
+*.dSYM/
+
+# Generated compiler output
+*.ll
+*.s
+
+# Logs (evidence kept under docs/evidence is tracked)
+*.log
+!docs/evidence/*.log
+
+# OS / tooling noise
+.DS_Store
+__pycache__/

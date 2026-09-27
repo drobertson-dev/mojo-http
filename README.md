@@ -1,0 +1,163 @@
+# mojo-http
+
+A native Mojo server runtime built from the ground up: compiler-generated Mojo
+coroutines driven by its own cooperative scheduler, one executor per worker
+thread, nonblocking kqueue I/O, and an HTTP/1.1 server on top.
+
+**Dependency rule:** Mojo source and the Mojo standard library, plus calls into
+the operating system's own libraries (sockets, kqueue, pthreads) through FFI.
+No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
+parser. The only pixi dependency is the pinned toolchain, **Mojo 1.1.0
+(8189361e)**. It runs on the stock release compiler; no patched compiler is
+required.
+
+```mojo
+from mojo_http.http import Request, Response, Stream, serve
+from mojo_http.runtime import sleep_ms
+
+
+async def ticker(s: Stream) -> Int:
+    var i = 0
+    while i < 5:
+        var line = String("tick ", i, "\n")
+        if await s.send(line) != 0:
+            return 1  # client went away
+        _ = await sleep_ms(200)
+        i += 1
+    return 0
+
+
+def handle(req: Request, res: Response):
+    if req.path() == "/stream":
+        res.stream[ticker]()  # chunked, produced by a task on this worker
+    else:
+        res.header("Content-Type", "text/plain")
+        res.text("Hello, World!")
+
+
+def main() raises:
+    serve(handle, "0.0.0.0", 8080, workers=4)
+```
+
+## Quick start
+
+Requires [pixi](https://pixi.sh) on macOS with Apple silicon. Linux support
+(epoll) is not implemented yet.
+
+```sh
+pixi install
+pixi run check                 # lint + all 71 tests
+pixi run build-examples        # build/hello_server, build/echo_server
+./build/hello_server 8080 4    # port, workers
+curl -i http://127.0.0.1:8080/
+curl -N http://127.0.0.1:8080/stream
+```
+
+| Task | What it does |
+|---|---|
+| `pixi run check` | Async-hazard lint plus every test (`tests/`) |
+| `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
+| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (needs an upstream compiler-rt; see `scripts/sanitize.sh`) |
+| `pixi run probes` | Re-check the compiler behaviour the runtime relies on (`probes/`) |
+| `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present |
+| `pixi run bench-runtime` | Scheduler microbenchmarks |
+| `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
+
+`examples/echo_server.mojo` is a TCP echo server (`PORT WORKERS [CPU_PASSES]`).
+
+## Status
+
+| Milestone | Status |
+|---|---|
+| 0: compiler/runtime boundary | Done: 17 probes, 5 compiler crashers, runtime-level repros (`probes/`) |
+| 1: single-worker executor | Done: tasks, join, yield, timers, cancellation, bounded channels |
+| 2: asynchronous TCP | kqueue done; epoll (Linux) pending |
+| 3: multicore | Done: worker threads, shared listener, cross-thread stop; cross-worker messages pending |
+| 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streaming responses |
+| 5: measured optimization | Ongoing (`bench/README.md`) |
+
+## Performance
+
+Apple M4, load generator on the same machine (details, methodology and
+caveats in [`bench/README.md`](bench/README.md)):
+
+- Task switch ~8 ns, spawn + join ~82 ns, channel message ~10 ns.
+- HTTP hello world, 64 keep-alive connections, one worker: **~220-230k
+  req/s vs Go `net/http` at GOMAXPROCS=1 ~173k**, at ~4.3 us of server CPU per
+  response (0.44 us of it in user space). Pipelined x8: ~535k on one worker,
+  ~620k on four.
+- CPU-bound work scales 3.66x on 4 workers.
+- Ordinary (un-pipelined) request/response throughput flattens near 200k
+  req/s for every server tried on one machine, Go included: the shared host
+  and loopback stack are the limit there, so multi-worker HTTP scaling needs
+  a separate client machine to measure.
+
+## Architecture
+
+```text
+mojo_http/platform/   FFI: sockets, kqueue, pthreads, TLS, clock
+mojo_http/runtime/    coroutine bridge (_coro), tasks, executor, timers,
+                      channels, I/O driver, worker groups
+mojo_http/net/        nonblocking TCP: listener, stream, connect
+mojo_http/http/       parser, chunked coding, server, streaming
+```
+
+- **Tasks are root coroutines owned by an executor.** Records are pooled with
+  generations, and waits carry `(record, generation, wait_seq)` tokens, so
+  stale or duplicate wake-ups are ignored and "message or deadline" selects
+  need no extra bookkeeping.
+- **Every wait is a step-function awaitable**: a `@no_inline` synchronous
+  step makes one attempt and returns `IO_PENDING` when it registered a wait;
+  the coroutine keeps only that Int across its suspension.
+- **Edge-triggered kqueue, registered once per socket**, with per-socket
+  readiness flags; events are applied only between task resumptions, so
+  readiness cannot be lost.
+- **One executor per worker thread**, shared-nothing. Workers share one
+  listening socket; a connection stays on the worker that accepted it.
+- **HTTP connections run a synchronous state machine** (head, 100-continue,
+  body, handler, write, next request). Requests are parsed in place: handler
+  views point into the connection buffer, with no copies.
+
+The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md).
+
+## Mojo 1.1.0 caveats
+
+Mojo's async lowering is unfinished: this project found silent miscompiles
+and compiler crashes. The runtime stays inside the subset that works, and
+`docs/PLAN.md` ("The async envelope") lists the rules for code written on top
+of it. The important ones:
+
+- No `await` inside `for` loops; use `while` (`pixi run lint` checks this).
+- In a loop that awaits, leave with `return` from inside the loop if more than
+  one loop-modified value is needed afterwards.
+- Compose async helpers with `@always_inline async def`, or `spawn` + `join`.
+- Awaited helpers cannot be `raises`; awaitables return statuses instead.
+- In a loop that reassigns a value with a destructor, don't read its fields
+  directly before the reassignment (`while not chunk.done:`): 1.1.0 destroys
+  it twice. Use a method or a local flag (probe p17; synchronous code too).
+- `spawn` only accepts coroutines that borrow nothing (pass Ints, pointers,
+  handles), which turns dangling references into compile errors.
+- A cancelled task's `sleep` returns `CANCELLED` immediately without waiting:
+  loops must check the status.
+
+## Related work
+
+A parallel project, **http-mojo**, patched the Mojo compiler's coroutine
+lowering while this one was built on the release compiler. With its candidate
+compiler nearly all of the bugs above are fixed (see "Candidate compiler lane"
+in [`probes/README.md`](probes/README.md)); until such fixes ship in a Mojo
+release, the rules stand. The notes this project sent to that one, including
+later corrections, are in [`docs/handoffs/`](docs/handoffs/).
+
+## Repository layout
+
+```text
+mojo_http/        the library (platform, runtime, net, http)
+examples/         hello_server (HTTP) and echo_server (TCP)
+tests/            behaviour and lifetime tests, one program per file
+probes/           compiler probes, crashers and runtime-level repros
+bench/            microbenchmarks, results history, load tools (Go, C)
+tools/            the async-hazard lint
+scripts/          ASAN and candidate-compiler lanes, tool builds
+docs/             plan and decisions, handoff notes, evidence
+```

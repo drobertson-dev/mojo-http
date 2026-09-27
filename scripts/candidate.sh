@@ -1,0 +1,91 @@
+#!/bin/sh
+# Run the test suite and probes with a candidate (e.g. source-built, patched)
+# Mojo compiler, alongside the pinned release lane. The release toolchain
+# stays the project default; this lane shows which envelope rules a candidate
+# relaxes and catches regressions in either direction.
+#
+#   pixi run test-candidate [FILTER]
+#   MOJO_CANDIDATE=/path/to/mojo-launcher pixi run test-candidate
+#
+# Default: the validated source build of the http-mojo compiler lab, found in
+# a sibling checkout (../http-mojo; override with COMPILER_LAB=path). Its launchers
+# point at mutable Bazel outputs, so (following ../http-mojo's
+# scripts/candidate-mojo.py) this lane checks the compiler, runtime libraries
+# and stdlib against compiler-lab/validated-candidate.json before and after
+# the run, and holds a shared lock on the lock file the manifest names
+# (`lock_file`: the frozen snapshot's use.lock since the lab's M3; older
+# manifests: source-work.lock) so a rebuild or re-freeze cannot swap the
+# toolchain mid-run. If one is in progress, the lane skips instead of waiting.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+LAB=${COMPILER_LAB:-$(cd "$ROOT/.." && pwd)/http-mojo}
+MANIFEST=$LAB/compiler-lab/validated-candidate.json
+LOCK=$LAB/$(perl -MJSON::PP -e '
+    open(my $fh, "<", shift) or exit;
+    my $m = decode_json(do { local $/; <$fh> });
+    print $m->{lock_file} // "build/compiler-lab/source-work.lock";
+' "$MANIFEST" 2>/dev/null)
+
+# Print the launcher named by the manifest after checking every recorded
+# artifact hash; exit 1 if anything is missing or drifted.
+verify() {
+    perl -MJSON::PP -MDigest::SHA -e '
+        my ($manifest, $lab) = @ARGV;
+        open(my $fh, "<", $manifest) or die "no manifest: $manifest\n";
+        my $m = decode_json(do { local $/; <$fh> });
+        my $sha = sub { my $d = Digest::SHA->new(256); $d->addfile($_[0]); $d->hexdigest };
+        for my $name (sort keys %{$m->{artifacts}}) {
+            my $a = $m->{artifacts}{$name} or next;
+            -f $a->{path} && $sha->($a->{path}) eq $a->{sha256}
+                or die "candidate artifact missing or changed: $name\n";
+        }
+        for my $f (sort keys %{$m->{stdlib_files} || {}}) {
+            my $p = "$m->{stdlib_root}/$f";
+            -f $p && $sha->($p) eq $m->{stdlib_files}{$f}
+                or die "candidate stdlib file missing or changed: $f\n";
+        }
+        my $l = "$lab/$m->{launcher}";
+        -f $l && $sha->($l) eq $m->{launcher_sha256} or die "candidate launcher changed\n";
+        print "$l\n";
+    ' "$MANIFEST" "$LAB"
+}
+
+if [ "${_CANDIDATE_LOCKED:-}" = "" ]; then
+    if [ -z "${MOJO_CANDIDATE:-}" ] && [ -f "$LOCK" ]; then
+        # Re-run this script holding a shared lock (the fd stays open across
+        # exec). Exit 75 when the lab holds its exclusive build lock.
+        _CANDIDATE_LOCKED=1 exec perl -MFcntl=:flock -e '
+            $^F = 255;  # keep the lock fd open across exec
+            open(my $fh, "<", shift) or die "cannot open lock\n";
+            flock($fh, LOCK_SH | LOCK_NB) or do {
+                print "compiler-lab is rebuilding or re-freezing the candidate; skipping candidate lane\n";
+                exit 75;
+            };
+            exec @ARGV or die "exec failed\n";
+        ' "$LOCK" sh "$0" "$@"
+    fi
+fi
+
+if [ -n "${MOJO_CANDIDATE:-}" ]; then
+    CAND=$MOJO_CANDIDATE
+else
+    if [ ! -f "$MANIFEST" ]; then
+        echo "no validated candidate ($MANIFEST); set MOJO_CANDIDATE. Skipping."
+        exit 0
+    fi
+    CAND=$(verify) || exit 1
+fi
+if [ ! -x "$CAND" ]; then
+    echo "candidate compiler not found ($CAND); set MOJO_CANDIDATE. Skipping."
+    exit 0
+fi
+echo "== candidate: $CAND ($("$CAND" --version 2>/dev/null | tail -1))"
+status=0
+MOJO="$CAND" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
+MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" \
+    | grep -E "^p[0-9]|^c0|BROKEN|-> OK|BUILT|failed as|EXIT" || true
+if [ -z "${MOJO_CANDIDATE:-}" ]; then
+    verify >/dev/null || { echo "candidate changed during the run: results invalid"; exit 1; }
+    echo "== candidate artifacts unchanged after the run"
+fi
+exit $status

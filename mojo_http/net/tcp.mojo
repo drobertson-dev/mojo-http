@@ -1,0 +1,724 @@
+"""Nonblocking TCP on the runtime's I/O driver.
+
+`TcpListener` and `TcpStream` are trivially copyable handles (so spawned tasks
+can take them by value) to an `IoSource` owned by the executor. Ownership is
+explicit: exactly one task should `close()` a stream. A handle carries the
+source's generation, so using it after close is detected (ERR_CLOSED), never a
+use-after-free.
+
+Operations are awaitables returning plain result structs:
+
+    var r = await stream.read(buf, len)          # IoResult: n bytes, 0 = EOF
+    var w = await stream.write_all(buf, len)     # all bytes or an error
+    var a = await listener.accept()              # AcceptResult
+    var c = await connect("127.0.0.1", port)     # ConnectResult
+
+Each is built from a `@no_inline` step function (see "Operation steps" in
+runtime/io.mojo): the step tries the syscall and only registers a wait on
+EAGAIN, so data that is already there never goes through the scheduler, and
+the only value an awaitable keeps across its suspension is an Int status.
+"""
+
+from std.ffi import c_int
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.sys.info import CompilationTarget
+
+from mojo_http.platform.socket import (
+    ECONNREFUSED,
+    ECONNRESET,
+    EAGAIN,
+    EINPROGRESS,
+    EINTR,
+    SHUT_WR,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_REUSEADDR,
+    SO_REUSEPORT,
+    SockAddrIn,
+    errno,
+    parse_ipv4,
+    prepare_stream_socket,
+    set_nonblocking,
+    sys_accept,
+    sys_bind,
+    sys_close,
+    sys_connect,
+    sys_getpeername,
+    sys_getsockname,
+    sys_getsockopt_int,
+    sys_listen,
+    sys_recv,
+    sys_send,
+    sys_setsockopt_int,
+    sys_shutdown,
+    sys_socket,
+)
+from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.executor import ExecPtr, current_executor, exec_at
+from mojo_http.runtime.io import (
+    ERR_BAD_ADDRESS,
+    ERR_CANCELLED,
+    ERR_CLOSED,
+    ERR_TIMED_OUT,
+    IO_PENDING,
+    decode_error,
+    errno_code,
+    src_at,
+)
+from mojo_http.runtime.io_wait import (
+    io_begin_sleep,
+    io_begin_wait,
+    io_budget_yield,
+    io_slot,
+    io_wake_check,
+)
+
+comptime ECONNABORTED = 53 if CompilationTarget.is_macos() else 103
+
+
+@fieldwise_init
+struct IoResult(TrivialRegisterPassable, Writable):
+    var n: Int
+    """Bytes transferred (for writes: bytes written before any error)."""
+    var err: Int
+    """0 on success; a positive errno; or a negative ERR_* runtime code."""
+
+    @always_inline
+    def ok(self) -> Bool:
+        return self.err == 0
+
+    @always_inline
+    def is_eof(self) -> Bool:
+        """A successful read of zero bytes: the peer finished sending."""
+        return self.err == 0 and self.n == 0
+
+    def write_to(self, mut writer: Some[Writer]):
+        if self.err == 0:
+            writer.write("IoResult(n=", self.n, ")")
+        else:
+            writer.write("IoResult(n=", self.n, ", ", err_name(self.err), ")")
+
+
+def err_name(err: Int) -> String:
+    if err == ERR_CANCELLED:
+        return "cancelled"
+    if err == ERR_CLOSED:
+        return "closed"
+    if err == ERR_TIMED_OUT:
+        return "timed out"
+    if err == ERR_BAD_ADDRESS:
+        return "bad address"
+    return String("errno ", err)
+
+
+@always_inline
+def _valid(src: Int, gen: Int) -> Bool:
+    if src == 0:
+        return False
+    var s = src_at(src)
+    return s[].gen == gen and s[].open
+
+
+# --------------------------------------------------------------------------
+# Stream
+# --------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct TcpStream(TrivialRegisterPassable):
+    var src: Int
+    var gen: Int
+
+    @always_inline
+    def is_valid(self) -> Bool:
+        if self.src == 0:
+            return False
+        var s = src_at(self.src)
+        return s[].gen == self.gen and s[].open
+
+    def fd(self) -> Int:
+        return src_at(self.src)[].fd if self.is_valid() else -1
+
+    def read(self, buf: Int, len: Int) -> Read:
+        """Awaitable: read up to `len` bytes into `buf` (an address)."""
+        return Read(self.src, self.gen, buf, len, -1)
+
+    def read_until(self, buf: Int, len: Int, deadline_ns: Int) -> Read:
+        """Like `read`, failing with ERR_TIMED_OUT at `deadline_ns`."""
+        return Read(self.src, self.gen, buf, len, deadline_ns)
+
+    def write_all(self, buf: Int, len: Int) -> WriteAll:
+        """Awaitable: write all `len` bytes, suspending while the socket's
+        send buffer is full."""
+        return WriteAll(self.src, self.gen, buf, len, -1)
+
+    def write_all_until(self, buf: Int, len: Int, deadline_ns: Int) -> WriteAll:
+        return WriteAll(self.src, self.gen, buf, len, deadline_ns)
+
+    def shutdown_write(self):
+        """Send FIN: the peer reads EOF; we can still read."""
+        if self.is_valid():
+            _ = sys_shutdown(Int32(src_at(self.src)[].fd), SHUT_WR)
+
+    def close(self):
+        """Close the socket. Tasks blocked on it wake with ERR_CLOSED."""
+        if not self.is_valid():
+            return
+        var ex = exec_at(src_at(self.src)[].executor)
+        var woken = ex[].io.close(self.src)
+        for tok in woken:
+            _ = ex[].wake(tok, 1)
+
+    def peer_port(self) -> Int:
+        if not self.is_valid():
+            return -1
+        return sys_getpeername(Int32(src_at(self.src)[].fd)).port()
+
+    def local_port(self) -> Int:
+        if not self.is_valid():
+            return -1
+        return sys_getsockname(Int32(src_at(self.src)[].fd)).port()
+
+
+@no_inline
+def _read_step(src: Int, gen: Int, buf: Int, len: Int, deadline: Int, resumed: Bool) -> Int:
+    """One read attempt: bytes read (0 = EOF), IO_PENDING, or an error code."""
+    if not _valid(src, gen):
+        return ERR_CLOSED
+    var s = src_at(src)
+    if resumed:
+        var w = io_wake_check(s[].executor)
+        if w != 0:
+            return w
+    elif io_budget_yield(s[].executor):
+        return IO_PENDING
+    while True:
+        if not s[].readable:
+            return io_begin_wait[False](src, deadline)
+        var n = sys_recv(Int32(s[].fd), buf, len)
+        if n >= 0:
+            # A short read drained the socket: with edge-triggered
+            # notification any later data raises a new event, so skip the
+            # next recv's EAGAIN round trip. Never once the peer has hung up:
+            # its FIN may already have been delivered in an earlier event, and
+            # no further edge would come to report the pending EOF.
+            if n > 0 and n < len and not s[].hup and not s[].err:
+                s[].readable = False
+            return n
+        var e = errno()
+        if e == EAGAIN:
+            s[].readable = False
+        elif e != EINTR:
+            return errno_code(e)
+
+
+@no_inline
+def _read_result(code: Int) -> IoResult:
+    if code >= 0:
+        return IoResult(code, 0)
+    return IoResult(0, decode_error(code))
+
+
+struct Read:
+    var src: Int
+    var gen: Int
+    var buf: Int
+    var len: Int
+    var deadline: Int
+
+    def __init__(out self, src: Int, gen: Int, buf: Int, len: Int, deadline: Int):
+        self.src = src
+        self.gen = gen
+        self.buf = buf
+        self.len = len
+        self.deadline = deadline
+
+    @always_inline
+    def __await__(self) -> IoResult:
+        var code = _read_step(self.src, self.gen, self.buf, self.len, self.deadline, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(src_at(self.src)[].executor))
+            code = _read_step(self.src, self.gen, self.buf, self.len, self.deadline, True)
+        return _read_result(code)
+
+
+@no_inline
+def _write_step(src: Int, gen: Int, buf: Int, len: Int, deadline: Int, resumed: Bool) -> Int:
+    """Send until all `len` bytes are out: total bytes, IO_PENDING or an
+    error code. Progress is kept in the source (`w_done`), so one `write_all`
+    at a time per stream."""
+    if not _valid(src, gen):
+        return ERR_CLOSED
+    var s = src_at(src)
+    if resumed:
+        var w = io_wake_check(s[].executor)
+        if w != 0:
+            return w
+    else:
+        s[].w_done = 0
+        if io_budget_yield(s[].executor):
+            return IO_PENDING
+    while True:
+        if s[].w_done >= len:
+            return s[].w_done
+        if not s[].writable:
+            return io_begin_wait[True](src, deadline)
+        var want = len - s[].w_done
+        var n = sys_send(Int32(s[].fd), buf + s[].w_done, want)
+        if n >= 0:
+            # A partial send means the send buffer is full: wait for
+            # writability instead of trying again into EAGAIN. (Not after a
+            # hang-up or error: the next send must report it, and no further
+            # writability edge may come.)
+            if n < want and not s[].hup and not s[].err:
+                s[].writable = False
+            s[].w_done += n
+        else:
+            var e = errno()
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                return errno_code(e)
+
+
+@no_inline
+def _write_result(src: Int, gen: Int, code: Int) -> IoResult:
+    if code >= 0:
+        return IoResult(code, 0)
+    var done = src_at(src)[].w_done if _valid(src, gen) else 0
+    return IoResult(done, decode_error(code))
+
+
+struct WriteAll:
+    var src: Int
+    var gen: Int
+    var buf: Int
+    var len: Int
+    var deadline: Int
+
+    def __init__(out self, src: Int, gen: Int, buf: Int, len: Int, deadline: Int):
+        self.src = src
+        self.gen = gen
+        self.buf = buf
+        self.len = len
+        self.deadline = deadline
+
+    @always_inline
+    def __await__(self) -> IoResult:
+        var code = _write_step(self.src, self.gen, self.buf, self.len, self.deadline, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(src_at(self.src)[].executor))
+            code = _write_step(self.src, self.gen, self.buf, self.len, self.deadline, True)
+        return _write_result(self.src, self.gen, code)
+
+
+# --------------------------------------------------------------------------
+# Listener
+# --------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct AcceptResult(TrivialRegisterPassable):
+    var stream: TcpStream
+    var err: Int
+
+    @always_inline
+    def ok(self) -> Bool:
+        return self.err == 0
+
+
+def _adopt_socket(fd: c_int, executor: Int) -> TcpStream:
+    """Make an accepted/connected fd nonblocking and register it."""
+    if not prepare_stream_socket(fd):
+        _ = sys_close(fd)
+        return TcpStream(0, 0)
+    var src = exec_at(executor)[].io.open(Int(fd), executor)
+    if src == 0:
+        _ = sys_close(fd)
+        return TcpStream(0, 0)
+    return TcpStream(src, src_at(src)[].gen)
+
+
+@no_inline
+def _listen_socket(
+    host: StringSpan, port: Int, backlog: Int, reuse_port: Bool
+) raises -> c_int:
+    """A bound, listening, nonblocking IPv4 socket (not registered)."""
+    var ip = parse_ipv4(host)
+    if ip < 0:
+        raise Error("invalid IPv4 address: ", host)
+    var fd = sys_socket()
+    if fd < 0:
+        raise Error("socket() failed: errno ", errno())
+    _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+    if reuse_port:
+        _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1)
+    if sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port)) != 0:
+        var e = errno()
+        _ = sys_close(fd)
+        raise Error("bind(", host, ":", port, ") failed: errno ", e)
+    if sys_listen(fd, backlog) != 0:
+        var e = errno()
+        _ = sys_close(fd)
+        raise Error("listen() failed: errno ", e)
+    if not set_nonblocking(fd):
+        _ = sys_close(fd)
+        raise Error("fcntl(O_NONBLOCK) failed")
+    return fd
+
+
+@fieldwise_init
+struct SharedListener(TrivialRegisterPassable):
+    """A listening socket shared by several workers.
+
+    Create it once, then have each worker `attach()` it to its own executor:
+    every worker's poller watches the same fd and whichever worker's accept
+    wins gets the connection (the others see EAGAIN and wait again). A worker
+    closing its attached `TcpListener` only detaches it; `close()` the shared
+    listener after all workers are done.
+    """
+
+    var fd: Int
+
+    @staticmethod
+    @no_inline
+    def bind(host: StringSpan, port: Int, backlog: Int = 1024) raises -> SharedListener:
+        return SharedListener(Int(_listen_socket(host, port, backlog, False)))
+
+    def local_port(self) -> Int:
+        return sys_getsockname(Int32(self.fd)).port()
+
+    @no_inline
+    def attach(self) -> TcpListener:
+        """Register on the running executor. TcpListener(0, 0) on failure."""
+        var ex = current_executor()
+        var src = ex[].io.open(self.fd, Int(ex), want_write=False, borrowed=True)
+        if src == 0:
+            return TcpListener(0, 0)
+        return TcpListener(src, src_at(src)[].gen)
+
+    def close(self):
+        _ = sys_close(Int32(self.fd))
+
+
+@fieldwise_init
+struct TcpListener(TrivialRegisterPassable):
+    var src: Int
+    var gen: Int
+
+    @staticmethod
+    @no_inline
+    def bind(
+        host: StringSpan, port: Int, backlog: Int = 1024, reuse_port: Bool = False
+    ) raises -> TcpListener:
+        """Listen on `host:port` (IPv4; port 0 = any) on the running executor.
+        """
+        return TcpListener.bind_on(current_executor(), host, port, backlog, reuse_port)
+
+    @staticmethod
+    @no_inline
+    def bind_on(
+        ex: ExecPtr,
+        host: StringSpan,
+        port: Int,
+        backlog: Int = 1024,
+        reuse_port: Bool = False,
+    ) raises -> TcpListener:
+        var fd = _listen_socket(host, port, backlog, reuse_port)
+        var src = ex[].io.open(Int(fd), Int(ex), want_write=False)
+        if src == 0:
+            _ = sys_close(fd)
+            raise Error("poller registration failed")
+        return TcpListener(src, src_at(src)[].gen)
+
+    def local_port(self) -> Int:
+        return sys_getsockname(Int32(src_at(self.src)[].fd)).port()
+
+    def accept(self) -> Accept:
+        """Awaitable: the next connection (registered on this executor)."""
+        return Accept(self.src, self.gen)
+
+    def close(self):
+        var s = src_at(self.src)
+        if s[].gen != self.gen or not s[].open:
+            return
+        var ex = exec_at(s[].executor)
+        var woken = ex[].io.close(self.src)
+        for tok in woken:
+            _ = ex[].wake(tok, 1)
+
+
+@no_inline
+def _accept_step(src: Int, gen: Int, resumed: Bool) -> Int:
+    """One accept attempt: the new connection's source address (> 0),
+    IO_PENDING, or an error code."""
+    if not _valid(src, gen):
+        return ERR_CLOSED
+    var s = src_at(src)
+    if resumed:
+        var w = io_wake_check(s[].executor)
+        if w != 0:
+            return w
+    elif io_budget_yield(s[].executor):
+        return IO_PENDING
+    while True:
+        if not s[].readable:
+            return io_begin_wait[False](src, -1)
+        var fd = sys_accept(Int32(s[].fd))
+        if fd >= 0:
+            var st = _adopt_socket(fd, s[].executor)
+            return st.src if st.src != 0 else ERR_CLOSED
+        var e = errno()
+        if e == EAGAIN:
+            s[].readable = False
+        elif e != EINTR and e != ECONNABORTED:
+            # EMFILE/ENFILE/ENOBUFS...: report; callers should back off.
+            return errno_code(e)
+
+
+@no_inline
+def _accept_result(code: Int) -> AcceptResult:
+    if code > 0:
+        return AcceptResult(TcpStream(code, src_at(code)[].gen), 0)
+    return AcceptResult(TcpStream(0, 0), decode_error(code))
+
+
+struct Accept:
+    var src: Int
+    var gen: Int
+
+    def __init__(out self, src: Int, gen: Int):
+        self.src = src
+        self.gen = gen
+
+    @always_inline
+    def __await__(self) -> AcceptResult:
+        var code = _accept_step(self.src, self.gen, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(src_at(self.src)[].executor))
+            code = _accept_step(self.src, self.gen, True)
+        return _accept_result(code)
+
+
+# --------------------------------------------------------------------------
+# Connect
+# --------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct ConnectResult(TrivialRegisterPassable):
+    var stream: TcpStream
+    var err: Int
+
+    @always_inline
+    def ok(self) -> Bool:
+        return self.err == 0
+
+
+@no_inline
+def _start_connect(ip: Int, port: Int, executor: Int) -> Int:
+    """Create a socket, start connecting and register it. Returns the source
+    address (> 0; `connecting` set if still in progress) or an error code."""
+    if ip < 0:
+        return ERR_BAD_ADDRESS
+    var fd = sys_socket()
+    if fd < 0:
+        return errno_code(errno())
+    if not prepare_stream_socket(fd):
+        var e = errno()
+        _ = sys_close(fd)
+        return errno_code(e)
+    # Start connecting before registering: kqueue rejects write interest on a
+    # socket that is neither connected nor connecting.
+    var rc = sys_connect(fd, SockAddrIn.ipv4(UInt32(ip), port))
+    var e = 0 if rc == 0 else errno()
+    if rc != 0 and e != EINPROGRESS and e != EINTR:
+        _ = sys_close(fd)
+        return errno_code(e)
+    var src = exec_at(executor)[].io.open(Int(fd), executor)
+    if src == 0:
+        _ = sys_close(fd)
+        return ERR_CLOSED
+    if rc != 0:
+        src_at(src)[].connecting = True
+        src_at(src)[].writable = False
+    return src
+
+
+@always_inline
+def _retryable_connect_error(code: Int) -> Bool:
+    # A full listen backlog shows up as a reset (macOS) or a refusal.
+    var e = decode_error(code)
+    return e == ECONNREFUSED or e == ECONNRESET
+
+
+struct _ConnectOp(Movable):
+    """Connect state, heap-allocated per connect so the awaitable itself only
+    holds this address and a status code across suspensions."""
+
+    var ip: Int
+    var port: Int
+    var executor: Int
+    var deadline: Int
+    var attempts_left: Int
+    var retry_delay_ns: Int
+    var src: Int
+    var phase: Int  # 0 = start an attempt, 1 = connecting, 2 = retry back-off
+
+    def __init__(
+        out self,
+        ip: Int,
+        port: Int,
+        executor: Int,
+        deadline: Int,
+        attempts: Int,
+        retry_delay_ns: Int,
+    ):
+        self.ip = ip
+        self.port = port
+        self.executor = executor
+        self.deadline = deadline
+        self.attempts_left = attempts if attempts > 0 else 1
+        self.retry_delay_ns = retry_delay_ns
+        self.src = 0
+        self.phase = 0
+
+
+comptime _OpPtr = Pointer[_ConnectOp, MutUntrackedOrigin]
+
+
+@no_inline
+def _connect_op_new(
+    ip: Int, port: Int, executor: Int, deadline: Int, attempts: Int, delay_ns: Int
+) -> Int:
+    var a = alloc(Layout[_ConnectOp].single())
+    a.unsafe_ptr().unsafe_write(
+        _ConnectOp(ip, port, executor, deadline, attempts, delay_ns)
+    )
+    return Int(a^.unsafe_leak())
+
+
+@no_inline
+def _connect_retry_or_fail(op: _OpPtr, code: Int) -> Int:
+    """A connect attempt failed with `code`: back off and retry if allowed."""
+    if _retryable_connect_error(code) and op[].attempts_left > 1:
+        op[].attempts_left -= 1
+        op[].phase = 2
+        var ex = exec_at(op[].executor)
+        return io_begin_sleep(op[].executor, ex[].now() + op[].retry_delay_ns)
+    return code
+
+
+@no_inline
+def _connect_step(op_addr: Int, resumed: Bool) -> Int:
+    """Advance the connect: the connected source (> 0), IO_PENDING, or an
+    error code. Failed sockets are closed here."""
+    var op = _OpPtr(unsafe_from_address=op_addr)
+    if resumed:
+        var w = io_wake_check(op[].executor)
+        if w == ERR_TIMED_OUT and op[].phase == 2:
+            op[].phase = 0  # back-off elapsed
+        elif w != 0:
+            if op[].src != 0:
+                TcpStream(op[].src, src_at(op[].src)[].gen).close()
+                op[].src = 0
+            return w
+    while True:
+        if op[].phase == 0:
+            if op[].deadline >= 0 and op[].deadline <= exec_at(op[].executor)[].now():
+                return ERR_TIMED_OUT
+            var r = _start_connect(op[].ip, op[].port, op[].executor)
+            if r < 0:
+                return _connect_retry_or_fail(op, r)
+            op[].src = r
+            if not src_at(r)[].connecting:
+                return r
+            op[].phase = 1
+        elif op[].phase == 1:
+            var s = src_at(op[].src)
+            if not s[].writable:
+                var w = io_begin_wait[True](op[].src, op[].deadline)
+                if w != IO_PENDING:
+                    TcpStream(op[].src, s[].gen).close()
+                    op[].src = 0
+                return w
+            var so_err = sys_getsockopt_int(Int32(s[].fd), SOL_SOCKET, SO_ERROR)
+            if so_err == 0:
+                s[].connecting = False
+                return op[].src
+            TcpStream(op[].src, s[].gen).close()
+            op[].src = 0
+            if so_err < 0:
+                return errno_code(-so_err)
+            return _connect_retry_or_fail(op, errno_code(so_err))
+        else:
+            return IO_PENDING  # still backing off (spurious resume)
+
+
+@no_inline
+def _connect_finish(op_addr: Int, code: Int) -> ConnectResult:
+    var p = _OpPtr(unsafe_from_address=op_addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ConnectOp].single()))
+    if code > 0:
+        return ConnectResult(TcpStream(code, src_at(code)[].gen), 0)
+    return ConnectResult(TcpStream(0, 0), decode_error(code))
+
+
+struct Connect:
+    var ip: Int
+    var port: Int
+    var executor: Int
+    var deadline: Int
+    var attempts: Int
+    var retry_delay_ns: Int
+
+    def __init__(
+        out self,
+        ip: Int,
+        port: Int,
+        executor: Int,
+        deadline: Int,
+        attempts: Int,
+        retry_delay_ns: Int,
+    ):
+        self.ip = ip
+        self.port = port
+        self.executor = executor
+        self.deadline = deadline
+        self.attempts = attempts
+        self.retry_delay_ns = retry_delay_ns
+
+    @always_inline
+    def __await__(self) -> ConnectResult:
+        var op = _connect_op_new(
+            self.ip, self.port, self.executor, self.deadline, self.attempts, self.retry_delay_ns
+        )
+        var code = _connect_step(op, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(self.executor))
+            code = _connect_step(op, True)
+        return _connect_finish(op, code)
+
+
+def connect(
+    host: StringSpan,
+    port: Int,
+    deadline_ns: Int = -1,
+    attempts: Int = 1,
+    retry_delay_ms: Int = 2,
+) -> Connect:
+    """Awaitable: open a TCP connection on the running executor.
+
+    With `attempts > 1`, refused/reset attempts (e.g. a full listen backlog)
+    are retried after `retry_delay_ms`. Prefer this over a retry loop in the
+    caller: on Mojo 1.1.0 a struct result reassigned inside a suspending loop
+    can come back corrupted (probes/repros/r01)."""
+    return Connect(
+        parse_ipv4(host),
+        port,
+        Int(current_executor()),
+        deadline_ns,
+        attempts,
+        retry_delay_ms * 1_000_000,
+    )

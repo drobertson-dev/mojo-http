@@ -1,0 +1,201 @@
+# Benchmark history
+
+Tools: `pixi run build-tools` builds the Go load generators and reference
+servers (`bench/tools/*/`, standard library only) and the C syscall benchmark
+into `build/`; `pixi run build-examples` builds the Mojo servers;
+`pixi run bench-runtime` runs the scheduler microbenchmarks.
+
+Machine: Apple M4 (4 performance + 6 efficiency cores), macOS 27, Mojo 1.1.0,
+load generator on the same machine unless noted. Single run unless noted.
+
+## Runtime microbenchmarks (`bench/bench_runtime.mojo`)
+
+One executor, one thread, 1M operations each.
+
+| Benchmark | 2026-09-26 baseline | + inline result cells |
+|---|---|---|
+| spawn + run + reclaim (detached, 1M live at once) | 230 ns | 182 ns |
+| spawn + join (sequential) | 130 ns | **82 ns** |
+| yield (task switch) | 7.8 ns | 8.1 ns |
+| channel ping-pong round trip (2 switches) | 44 ns | 44 ns |
+| channel stream, capacity 128 | 10.3 ns | 9.7 ns |
+| timer insert + fire, 1M live timers (incl. spawn) | 459 ns | 466 ns |
+
+Notes:
+- Reference points from `probes/p07_costs.mojo`: inline suspend+resume ~1.9
+  ns; 64 B alloc+free through Mojo's allocator ~37-39 ns; root coroutine
+  create/run/destroy ~40 ns.
+- "+ inline result cells": results up to 32 bytes live inside the pooled task
+  record instead of a separate allocation (one fewer ~37 ns alloc/free pair
+  per spawn). Spawn is now dominated by the compiler's frame allocation.
+- The detached case keeps 1M tasks alive at once, so it also pays for
+  growing the record pool and ready queue (cold memory).
+
+## TCP echo (`examples/echo_server.mojo`, Milestone 2)
+
+Load: `bench/tools/echoload/` (Go, dev tooling only) on the same machine,
+64-byte request/response round trips, 3 s per point. Baseline:
+`bench/tools/echoserver/` (Go stdlib) with `GOMAXPROCS=1`. The Mojo server
+is single-threaded.
+
+| Connections | Mojo | Go (GOMAXPROCS=1) | Mojo p50 / p99 | Go p50 / p99 |
+|---|---|---|---|---|
+| 1 | 62.6k rt/s | 73.8k rt/s | 15.6 / 26.5 us | 12.7 / 26.4 us |
+| 64 | 230.7k rt/s | 224.6k rt/s | 272 / 422 us | 282 / 497 us |
+| 256 | 224.1k rt/s | 221.3k rt/s | 1.10 / 1.64 ms | 1.13 / 1.95 ms |
+
+After moving the TCP awaitables to step functions (2026-09-26), an
+interleaved A/B under identical (noisy) load showed no regression: new
+222k / 230k / 236k vs old 228k / 196k / 202k rt/s at 64 connections. Absolute
+numbers vary with background load; compare only interleaved runs.
+
+## Multi-worker echo (Milestone 3)
+
+`./build/echo_server PORT WORKERS [CPU_PASSES]`: workers share one listening
+socket, one executor per thread.
+
+**Syscall-bound echo does not scale on one machine, because the load generator
+saturates first.** At 256 connections x 64 B: 1 worker 232k msg/s at 92%
+server CPU, 4 workers 212k msg/s at 188% server CPU (about half of each
+worker idle) while the Go client burns 330-390%. Go's own server behaves the
+same (GOMAXPROCS=1: 221k, 4: 205k). With 32-deep pipelining both servers
+plateau around 6.3-6.9M messages/s (~440 MB/s each way), again client-bound.
+
+**CPU-bound work scales.** 1 KB messages, 40 FNV passes per read, 64
+connections:
+
+| Workers | Messages/s | Server CPU | Batch latency p50 / p99 |
+|---|---|---|---|
+| 1 | 18.4k | 99% | 3.48 / 3.66 ms |
+| 2 | 38.7k (2.1x) | 193% | 1.50 / 2.99 ms |
+| 4 | 67.0k (3.65x) | 377% | 0.97 / 2.04 ms |
+
+The M4 has 4 performance + 6 efficiency cores shared with the load
+generator, so four workers is the useful ceiling for this measurement.
+
+Rechecked 2026-09-26 (256 B messages, 400 passes, 64 connections, 4 s):
+1 worker 8.9k msg/s, 2 workers 17.6k (1.97x), 4 workers 32.7k (3.66x).
+Setting the workers' QoS class to `USER_INTERACTIVE`
+(`pthread_set_qos_class_self_np`) made no difference (32.5-32.7k either way,
+three alternating trials). Per-thread CPU with only 16 connections was
+2.6 / 2.6 / 2.7 / 1.5 s: the shared edge-triggered listener spreads
+connections roughly, not evenly (every worker wakes for each connection and
+the first accept wins).
+
+## HTTP/1.1 hello world (Milestone 4)
+
+`examples/hello_server.mojo` vs `bench/tools/httpserver/` (Go `net/http`),
+same `Hello, World!` + `Content-Type` response. Load: `bench/tools/httpload/`
+(raw TCP keep-alive client that parses responses by Content-Length), same
+machine, 3 s per point, 2026-09-26 (load average ~3-5 from other work).
+
+Keep-alive, one request in flight per connection:
+
+| Connections | Mojo, 1 worker | Go, GOMAXPROCS=1 | p99 Mojo / Go |
+|---|---|---|---|
+| 1 | 65.2k req/s | 54.9k req/s | 25.9 / 27.2 us |
+| 64 | 230.0k req/s | 172.8k req/s | 396 / 665 us |
+| 256 | 222.2k req/s | 153.0k req/s | 1.59 / 2.60 ms |
+| 128 | 225.9k (4 workers: 218.2k) | 161.6k (4 procs: 196.3k) | 0.80 / 1.24 ms |
+
+128 connections, 16 requests pipelined per write:
+
+| Server | Throughput | p99 |
+|---|---|---|
+| Mojo, 1 worker | 540.5k req/s | 4.17 ms |
+| Mojo, 4 workers | 583.8k req/s | 5.03 ms |
+| Go, GOMAXPROCS=1 | 223.4k req/s | 36.9 ms |
+| Go, GOMAXPROCS=4 | 382.4k req/s | 34.0 ms |
+
+The un-pipelined numbers sit at the same ~230k ceiling as the TCP echo, i.e.
+the co-located load generator; the HTTP layer adds little on top of raw TCP.
+One Mojo worker outperforms Go on four cores when pipelined, with ~8x better
+tail latency. Multi-worker HTTP scaling needs a load generator on another
+machine (or CPU-heavy handlers, as in the echo measurements).
+
+## Cross-check against http-mojo's M4 server (2026-09-26)
+
+Same client (`bench/tools/httpload/`), same machine, hello world, 64
+connections, 4 s, two alternating trials each. CPU is the server process's
+user/system time divided by responses.
+
+| Server | Workers | Pipelining | req/s | user us/resp | sys us/resp |
+|---|---|---|---|---|---|
+| mojo-http | 1 | 1 | 217-226k | 0.44 | 3.8 |
+| http-mojo | 1 | 1 | 190-192k | 1.56 | 3.6 |
+| mojo-http | 4 | 1 | 205k | 0.93 | 9.3 |
+| http-mojo | 4 | 1 | 193k | 2.7 | 12.2 |
+| mojo-http | 1 | 8 | 535k | (1.86 total) | |
+| http-mojo | 1 | 8 | 377k | (2.64 total) | |
+| mojo-http | 4 | 8 | 621k | (5.2 total) | |
+| http-mojo | 4 | 8 | 548k | (6.5 total) | |
+
+- Un-pipelined throughput flattens near 200k for both Mojo servers and for Go
+  `net/http`: the client/host ceiling. Pipelining shows server headroom.
+- At one worker kernel time dominates (3.6-3.8 us of 4.2-5.2 us per response).
+  More workers on a client-bound load mostly add kernel time (sleep/wake).
+- Measured syscall costs here: kevent EV_ADD+EV_DELETE pair 350-415 ns,
+  `recv` returning EAGAIN ~165 ns, 64-byte send+recv pair ~450 ns.
+- A zero-timeout `kevent` with nothing pending sleeps ~11 us on macOS 27
+  (0.8 us CPU; same in C). `kevent64(..., KEVENT_FLAG_IMMEDIATE)` returns in
+  ~0.1 us, so `Poller` now uses `kevent64` throughout (a kqueue cannot mix
+  the two calls). No measurable throughput or CPU change in five load shapes,
+  in this server or in a patched copy of http-mojo's: kept because it is what
+  a zero timeout is meant to do.
+- Parser, same inputs as http-mojo's parser benchmark: this parser takes
+  ~120 ns for a 62-byte head and ~1.2 us for a 645-byte head (theirs ~120 ns
+  and ~0.92 us). A 16-byte SIMD scan of 632 bytes costs ~38 ns vs ~160 ns
+  scalar, so both parsers have headroom in line splitting.
+
+## Kernel contention on this host (2026-09-26, macOS 27.0)
+
+`bench/tools/syscall_contention.c`: each worker has its own kqueue and socket
+pair and runs a tight loop; every call is checked, workers start together.
+Mean per-call cost per worker:
+
+| Operation | 1 thread | 4 threads, one process | 4 processes |
+|---|---|---|---|
+| kevent EV_ADD + EV_DELETE pair | 517 ns | 5.43 us | 500 ns |
+| `recv` returning EAGAIN (AF_UNIX) | 303 ns | 1.26 us | 309 ns |
+| blocking 64-byte send + recv, AF_UNIX | 599 ns | 2.90 us | 585 ns |
+| blocking 64-byte send + recv, TCP loopback | 7.44 us | 12.9 us | 14.7 us |
+
+- Registration changes and AF_UNIX socket calls from several threads of one
+  process contend on per-process kernel state; separate processes do not.
+  Persistent registration (what this runtime does) avoids the worst case.
+- TCP loopback transfers slow down with four concurrent workers whether they
+  are threads or processes: shared network-stack cost, not a thread penalty.
+- The first version of this tool ignored send/recv results; over TCP its
+  nonblocking recv often returned EAGAIN, so its TCP numbers (and a claimed
+  19% thread penalty) were wrong. The http-mojo lab caught it.
+- Tight loops are a worst case: they show direction, not the share of a
+  server's cost.
+
+## Fixed: timer heap grew with request rate x timeout
+
+The timer heap deletes lazily: a wait that ends before its deadline leaves its
+entry until the deadline passes. Under 220k req/s with the default 5 s idle
+timeout, one worker's RSS grew from 11 MiB idle to 135 MiB (flat after ~6 s).
+With 500 ms timeouts it stayed at 21 MiB, which confirmed the cause.
+
+Fix: the executor counts entries whose wait ended another way
+(`TaskRecord.timer_seq`, `Executor.stale_timers`) and rebuilds the heap from
+live entries once stale ones exceed 1,024 and half the heap (amortized O(1)).
+After: 13 MiB flat at default timeouts, throughput unchanged (216-223k).
+`test_stale_timers_are_compacted` covers it.
+
+## Ideas queued (measure first)
+
+- Connection placement: all workers wake for every connection (thundering
+  herd) and placement is first-come. Options: one accept per wakeup, skip
+  accepting above a fair share (nginx's `accept_disabled`), or a single
+  acceptor handing descriptors to workers; on Linux, one `SO_REUSEPORT`
+  listener per worker (kernel hashing) plus `EPOLLEXCLUSIVE`.
+
+- Frame allocation is the floor for spawn (~40 ns). The frame comes from
+  `KGEN_CompilerRT_AlignedAlloc` (bundled TCMalloc); a size-classed free list
+  would need interposing that symbol. Investigate cost/benefit in M5.
+- `spawn()` inside a task pays a TLS lookup (~7 ns); `Executor.spawn` via a
+  known executor pointer avoids it.
+- Timer heap: 1M live timers is a cache-miss-heavy workload; a hierarchical
+  timing wheel would make insert O(1) for connection timeouts (M5).

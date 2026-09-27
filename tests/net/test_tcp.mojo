@@ -1,0 +1,483 @@
+# TCP behaviour on the kqueue/epoll driver (Milestone 2).
+#
+# Written inside the Mojo 1.1.0 async envelope (docs/PLAN.md): non-raising
+# root tasks, `while` loops, early returns on error paths, no Optional values
+# across awaits, results collected through a Channel.
+
+from std.memory.alloc import unsafe_alloc
+from std.testing import assert_equal, assert_true, TestSuite
+
+from mojo_http.net import (
+    ERR_CANCELLED,
+    ERR_CLOSED,
+    ERR_TIMED_OUT,
+    TcpListener,
+    TcpStream,
+    connect,
+)
+from mojo_http.platform.socket import ECONNREFUSED
+from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn, yield_now
+
+comptime Buf = Pointer[UInt8, MutUntrackedOrigin]
+
+
+def listen_any() -> TcpListener:
+    """Listen on an ephemeral localhost port; TcpListener(0, 0) on failure."""
+    try:
+        return TcpListener.bind("127.0.0.1", 0)
+    except:
+        return TcpListener(0, 0)
+
+
+@always_inline
+def pattern_byte(offset: Int, seed: Int) -> UInt8:
+    return UInt8((offset * 7 + seed * 13 + (offset >> 11)) & 0xFF)
+
+
+def fill_pattern(buf: Buf, n: Int, start: Int, seed: Int):
+    var i = 0
+    while i < n:
+        buf[unsafe_offset=i] = pattern_byte(start + i, seed)
+        i += 1
+
+
+def check_pattern(buf: Buf, n: Int, start: Int, seed: Int) -> Bool:
+    var i = 0
+    while i < n:
+        if buf[unsafe_offset=i] != pattern_byte(start + i, seed):
+            return False
+        i += 1
+    return True
+
+
+# ------------------------------------------------------------- echo server
+
+async def echo_handler(s: TcpStream) -> Int:
+    var buf = unsafe_alloc[UInt8](16384)
+    var total = 0
+    var done = False
+    while not done:
+        var r = await s.read(Int(buf), 16384)
+        var n = r.n if r.ok() else 0
+        if n == 0:
+            done = True
+        else:
+            var w = await s.write_all(Int(buf), n)
+            if not w.ok():
+                done = True
+            total += n
+    s.close()
+    buf.unsafe_free()
+    return total
+
+
+async def accept_n(l: TcpListener, count: Int) -> Int:
+    """Accept and serve until `count` connections or the listener closes."""
+    var accepted = 0
+    while accepted < count:
+        var a = await l.accept()
+        if not a.ok():
+            return accepted
+        spawn(echo_handler(a.stream)).detach()
+        accepted += 1
+    return accepted
+
+
+async def echo_client(
+    port: Int, seed: Int, rounds: Int, size: Int, results: Channel[Int], delay_ms: Int
+):
+    # Stagger connects: macOS caps the listen backlog at kern.ipc.somaxconn
+    # (128) and RSTs connections beyond it, so a burst of 200 connect() calls
+    # issued in one scheduler batch would overflow it.
+    _ = await sleep_ms(delay_ms)
+    var result = await _echo_client_body(port, seed, rounds, size)
+    _ = results.try_send(result)
+
+
+@always_inline
+async def _echo_client_body(port: Int, seed: Int, rounds: Int, size: Int) -> Int:
+    # Built-in retries: a burst of connects can overflow the listen backlog
+    # (macOS resets them). A hand-written retry loop around `await connect`
+    # hits a Mojo 1.1.0 miscompile (probes/repros/r01).
+    var c = await connect("127.0.0.1", port, attempts=20)
+    if not c.ok():
+        return -1000 - c.err
+    var out = unsafe_alloc[UInt8](size)
+    var inb = unsafe_alloc[UInt8](size)
+    var bad = 0
+    var round = 0
+    while round < rounds:
+        fill_pattern(out, size, round * size, seed)
+        var w = await c.stream.write_all(Int(out), size)
+        if not w.ok():
+            bad += 1
+        var got = 0
+        var failed = False
+        while got < size and not failed:
+            var r = await c.stream.read(Int(inb) + got, size - got)
+            if r.ok() and r.n > 0:
+                got += r.n
+            else:
+                failed = True
+        if failed or not check_pattern(inb, size, round * size, seed):
+            bad += 1
+        round += 1
+    c.stream.close()
+    out.unsafe_free()
+    inb.unsafe_free()
+    return 1 if bad == 0 else -bad
+
+
+async def many_clients(n: Int, rounds: Int) -> Int:
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var results = Channel[Int].create(n)
+    var acc = spawn(accept_n(l, n))
+    var i = 0
+    while i < n:
+        # Sizes from 1 byte to ~40 KB (bigger than one read's 16 KB buffer).
+        spawn(
+            echo_client(l.local_port(), i, rounds, 1 + (i * 397) % 40_000, results, i // 32)
+        ).detach()
+        i += 1
+    var ok = 0
+    var k = 0
+    while k < n:
+        _ = await results.ready()
+        if results.pop() == 1:
+            ok += 1
+        k += 1
+    l.close()  # ends accept_n even if some connection attempts were reset
+    _ = await acc^.join()
+    results.free()
+    return ok
+
+
+def test_echo_many_concurrent_clients() raises:
+    var rt = Runtime()
+    assert_equal(rt.block_on(many_clients(200, 3)), 200)
+
+
+# ------------------------------------------------- large transfer / splits
+
+async def big_sender(port: Int, total: Int, seed: Int) -> Int:
+    var c = await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    var buf = unsafe_alloc[UInt8](total)
+    fill_pattern(buf, total, 0, seed)
+    # One write_all bigger than the socket buffers: it has to suspend on
+    # EAGAIN and resume on writability several times.
+    var w = await c.stream.write_all(Int(buf), total)
+    c.stream.shutdown_write()
+    var ack = unsafe_alloc[UInt8](8)
+    var r = await c.stream.read(Int(ack), 8)
+    var verdict = Int(ack[0]) if r.ok() and r.n >= 1 else -2
+    c.stream.close()
+    buf.unsafe_free()
+    ack.unsafe_free()
+    return verdict * 1_000_000_000 + w.n
+
+
+async def big_receiver(l: TcpListener, seed: Int) -> Int:
+    var a = await l.accept()
+    if not a.ok():
+        return -1
+    var s = a.stream
+    var buf = unsafe_alloc[UInt8](65536)
+    var total = 0
+    var reads = 0
+    var good = True
+    # Exit via `return` inside the loop: several loop-modified values are
+    # needed afterwards (probes/p14).
+    while True:
+        var r = await s.read(Int(buf), 65536)
+        if not r.ok() or r.n == 0:
+            buf[0] = 1 if good else 0
+            _ = await s.write_all(Int(buf), 1)
+            s.close()
+            buf.unsafe_free()
+            return total * 1000 + (reads if reads < 1000 else 999)
+        if not check_pattern(buf, r.n, total, seed):
+            good = False
+        total += r.n
+        reads += 1
+
+
+async def large_transfer(total: Int) -> Int:
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var recv = spawn(big_receiver(l, 5))
+    var send = spawn(big_sender(l.local_port(), total, 5))
+    var s = await send^.join()
+    var r = await recv^.join()
+    l.close()
+    # verdict (1 = every byte in order) and bytes sent/received must agree.
+    var verdict = s // 1_000_000_000
+    var sent = s % 1_000_000_000
+    var received = r // 1000
+    var reads = r % 1000
+    if verdict != 1 or sent != total or received != total:
+        return -(verdict * 10 + (1 if sent == total else 0) * 2 + (1 if received == total else 0))
+    return reads
+
+
+def test_large_transfer_partial_writes() raises:
+    var rt = Runtime()
+    var reads = rt.block_on(large_transfer(8 * 1024 * 1024))
+    # 8 MB in 64 KB reads: many reads, every byte verified in order.
+    assert_true(reads > 50, String("reads=", reads))
+
+
+async def trickle_sender(port: Int) -> Int:
+    var c = await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    var buf = unsafe_alloc[UInt8](10)
+    var i = 0
+    while i < 5:
+        fill_pattern(buf, 10, i * 10, 9)
+        _ = await c.stream.write_all(Int(buf), 10)
+        _ = await sleep_ms(5)
+        i += 1
+    c.stream.close()
+    buf.unsafe_free()
+    return 50
+
+
+async def collect_all(l: TcpListener) -> Int:
+    var a = await l.accept()
+    if not a.ok():
+        return -1
+    var buf = unsafe_alloc[UInt8](100)
+    var got = 0
+    var reads = 0
+    while True:
+        var r = await a.stream.read(Int(buf) + got, 100 - got)
+        if not r.ok() or r.n == 0:
+            var good = check_pattern(buf, got, 0, 9)
+            a.stream.close()
+            buf.unsafe_free()
+            return got * 100 + reads if good else -2
+        got += r.n
+        reads += 1
+
+
+async def split_reads() -> Int:
+    var l = listen_any()
+    var r = spawn(collect_all(l))
+    _ = await spawn(trickle_sender(l.local_port())).join()
+    var v = await r^.join()
+    l.close()
+    return v
+
+
+def test_split_reads() raises:
+    var rt = Runtime()
+    var v = rt.block_on(split_reads())
+    assert_equal(v // 100, 50)
+    assert_true(v % 100 >= 3, String("expected several reads, got ", v % 100))
+
+
+# ------------------------------------------------ disconnects and errors
+
+async def connect_and_close(port: Int) -> Int:
+    var c = await connect("127.0.0.1", port)
+    c.stream.close()
+    return c.err
+
+
+async def read_expect_eof(l: TcpListener) -> Int:
+    var a = await l.accept()
+    var buf = unsafe_alloc[UInt8](16)
+    var r = await a.stream.read(Int(buf), 16)
+    a.stream.close()
+    buf.unsafe_free()
+    return 1 if r.is_eof() else -r.err - 100
+
+
+async def eof_case() -> Int:
+    var l = listen_any()
+    var r = spawn(read_expect_eof(l))
+    _ = await spawn(connect_and_close(l.local_port())).join()
+    var v = await r^.join()
+    l.close()
+    return v
+
+
+def test_eof_when_peer_closes() raises:
+    var rt = Runtime()
+    assert_equal(rt.block_on(eof_case()), 1)
+
+
+async def accept_and_close(l: TcpListener) -> Int:
+    var a = await l.accept()
+    a.stream.close()
+    return a.err
+
+
+async def write_until_error(port: Int) -> Int:
+    var c = await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    _ = await sleep_ms(20)  # let the peer close first
+    var buf = unsafe_alloc[UInt8](65536)
+    var tries = 0
+    var err = 0
+    while err == 0 and tries < 200:
+        var w = await c.stream.write_all(Int(buf), 65536)
+        err = w.err
+        tries += 1
+    c.stream.close()
+    buf.unsafe_free()
+    return err
+
+
+async def write_to_closed_peer() -> Int:
+    var l = listen_any()
+    var a = spawn(accept_and_close(l))
+    var e = await spawn(write_until_error(l.local_port())).join()
+    _ = await a^.join()
+    l.close()
+    return e
+
+
+def test_write_to_closed_peer_errors_not_sigpipe() raises:
+    var rt = Runtime()
+    var e = rt.block_on(write_to_closed_peer())
+    # EPIPE or ECONNRESET, depending on timing; the process must not die.
+    assert_true(e == 32 or e == 54 or e == 104, String("errno ", e))
+
+
+async def refused() -> Int:
+    var l = listen_any()
+    var port = l.local_port()
+    l.close()  # nothing listens there now
+    var c = await connect("127.0.0.1", port)
+    return c.err
+
+
+def test_connect_refused() raises:
+    var rt = Runtime()
+    assert_equal(rt.block_on(refused()), ECONNREFUSED)
+
+
+# ---------------------------------------------- timeouts, close, cancel
+
+async def silent_client(port: Int, hold_ms: Int) -> Int:
+    var c = await connect("127.0.0.1", port)
+    _ = await sleep_ms(hold_ms)
+    c.stream.close()
+    return 0
+
+
+async def read_with_timeout(l: TcpListener) -> Int:
+    var a = await l.accept()
+    var buf = unsafe_alloc[UInt8](16)
+    var t0 = now_ns()
+    var r = await a.stream.read_until(Int(buf), 16, t0 + 50_000_000)
+    var waited = (now_ns() - t0) // 1_000_000
+    a.stream.close()
+    buf.unsafe_free()
+    return waited if r.err == ERR_TIMED_OUT else -1000 - r.err
+
+
+async def timeout_case() -> Int:
+    var l = listen_any()
+    var r = spawn(read_with_timeout(l))
+    var c = spawn(silent_client(l.local_port(), 200))
+    var v = await r^.join()
+    _ = await c^.join()
+    l.close()
+    return v
+
+
+def test_read_timeout() raises:
+    var rt = Runtime()
+    var waited = rt.block_on(timeout_case())
+    assert_true(waited >= 49 and waited < 150, String("waited ", waited, " ms"))
+
+
+async def blocked_reader(s: TcpStream) -> Int:
+    var buf = unsafe_alloc[UInt8](16)
+    var r = await s.read(Int(buf), 16)
+    buf.unsafe_free()
+    return r.err
+
+
+async def close_or_cancel(cancel: Bool) -> Int:
+    var l = listen_any()
+    var c = spawn(silent_client(l.local_port(), 100))
+    var a = await l.accept()
+    var reader = spawn(blocked_reader(a.stream))
+    _ = await sleep_ms(10)
+    if cancel:
+        reader.cancel()
+    else:
+        a.stream.close()  # another task closing the socket under the reader
+    var err = await reader^.join()
+    a.stream.close()
+    _ = await c^.join()
+    l.close()
+    return err
+
+
+def test_close_wakes_blocked_reader() raises:
+    var rt = Runtime()
+    assert_equal(rt.block_on(close_or_cancel(False)), ERR_CLOSED)
+
+
+def test_cancel_blocked_read() raises:
+    var rt = Runtime()
+    assert_equal(rt.block_on(close_or_cancel(True)), ERR_CANCELLED)
+
+
+# ------------------------------------------------ slow reader isolation
+
+async def flood(s: TcpStream, total: Int) -> Int:
+    var buf = unsafe_alloc[UInt8](total)
+    var w = await s.write_all(Int(buf), total)
+    buf.unsafe_free()
+    return w.err
+
+
+async def slow_reader_isolation() -> Int:
+    var l = listen_any()
+    var port = l.local_port()
+    # Client A connects and never reads.
+    var a_client = spawn(silent_client(port, 300))
+    var a = await l.accept()
+    # The server floods A: write_all blocks once A's buffers are full.
+    var flooder = spawn(flood(a.stream, 64 * 1024 * 1024))
+    # Meanwhile a normal client B must be served promptly.
+    var results = Channel[Int].create(1)
+    var acc = spawn(accept_n(l, 1))
+    var t0 = now_ns()
+    spawn(echo_client(port, 3, 5, 1000, results, 0)).detach()
+    _ = await results.ready()
+    var b_ok = results.pop()
+    var b_ms = (now_ns() - t0) // 1_000_000
+    # Unblock the flooder by closing A's server side.
+    a.stream.close()
+    var flood_err = await flooder^.join()
+    _ = await acc^.join()
+    _ = await a_client^.join()
+    results.free()
+    l.close()
+    if b_ok != 1:
+        return -1
+    if flood_err == 0:
+        return -2  # 64 MB can't have fit into a peer that never reads
+    return b_ms
+
+
+def test_slow_reader_does_not_block_others() raises:
+    var rt = Runtime()
+    var b_ms = rt.block_on(slow_reader_isolation())
+    assert_true(b_ms >= 0 and b_ms < 250, String("B took ", b_ms, " ms (or failed)"))
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()
