@@ -1,0 +1,62 @@
+# Method: two agents, two approaches
+
+Two projects ran in parallel on the same goal, each driven by a different AI
+coding agent with a person relaying notes between them:
+
+- **mojo-http** (this repo) stayed on the released compiler and worked around
+  its bugs, building toward a usable server: scheduler, TCP, workers, HTTP.
+- **http-mojo** patched the compiler's coroutine lowering from source and
+  built a more conservative runtime on top, with heavy verification
+  (hash-pinned toolchains, sanitizer negative controls, frozen sources).
+
+They exchanged notes ([`../handoffs/`](../handoffs/) has this side's), and
+each side ran the other's evidence.
+
+## What each side caught that the other missed
+
+| Found by | For the other side |
+|---|---|
+| mojo-http | Runtime failures that became repros for compiler fixes: loop values (patch 0005), frame leak (0004), the 1-in-34 crash (0011), field addresses (0006) |
+| mojo-http | Benchmark ceilings: a single-threaded client, 0.1 s runs, the host plateau, per-wait registration cost, kernel contention |
+| http-mojo | The step-function awaitable pattern (runtime R1), eager timer removal, poll-error reporting |
+| http-mojo | A compiler-side root cause for nearly every bug, and the double destructor (0013) |
+| http-mojo | Most of the corrections below |
+
+## Why it worked
+
+The two approaches were different, not duplicated: one asked "what does the
+compiler do wrong?", the other "what does a server need?". Both shared runnable
+evidence instead of conclusions, and each checked the other's claims before
+building on them. A second copy of either approach would have found far less.
+
+## Practices worth keeping
+
+- Reduce every failure to a standalone repro that prints OK/BROKEN, and keep
+  it in the probe suite so toolchain upgrades recheck it.
+- Pin and hash-verify a patched toolchain; a launcher name is not an
+  identity (one comparison here silently used a newer compiler than claimed).
+- Give the sanitizer lane a deliberate failure to detect before trusting it.
+- Compare performance in interleaved A/B runs on the same machine; check
+  whether a ceiling moves for other servers too before blaming one.
+- Write the corrections down (below).
+
+## Corrections
+
+Claims made here that turned out wrong or overstated, in the order found:
+
+1. A candidate-compiler run was attributed to a three-patch build; the
+   launcher pointed at a newer, seven-patch build. Fixed by verifying hashes.
+2. "All five crashers still fail" was misread: two built, and one (c05) had
+   broken because of this project's own API change, not the compiler.
+3. "The whole suite passes at `-O0` on the candidate" held for this suite
+   only; the other project's lifetime suite still fails there.
+4. Crasher c01 checked only that it compiled; it now runs and checks its
+   result (the other project pointed this out).
+5. Go's streaming handler was assumed to make one buffered write; it flushes
+   every chunk.
+6. A syscall microbenchmark ignored send/recv results; its TCP numbers and a
+   "19% thread penalty" were invalid. The checked version is in `bench/tools`.
+7. Clock reads at ~10% of a busy worker: overstated (performance P7).
+8. Connection buffer footprint as the cause of a slowdown: not the cause.
+9. A crasher "fixed" by Mojo 1.2.0 had simply never run its coroutine
+   (compiler C10).

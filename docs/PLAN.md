@@ -281,6 +281,9 @@ streaming responses with no second execution model.
 Next: request-body streaming for uploads beyond `max_body`, async handlers
 that await before responding, epoll, cross-worker messages.
 
+Next after the core: the modularity steps in [`MODULARITY.md`](MODULARITY.md)
+(backend interface, an ASGI-like server/application spec, codec/driver split).
+
 ### Milestone 5: measured optimization (ongoing)
 Done so far: timer-heap compaction (flat memory under load), `kevent64` with
 immediate polls, poll-failure reporting, an AddressSanitizer lane, and

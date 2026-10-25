@@ -1,0 +1,95 @@
+# Runtime and operating-system findings
+
+macOS 27.0 on an Apple M4 unless noted.
+
+## R1. Keep one integer across each suspension
+
+Every runtime wait is an inline awaitable around a `@no_inline` synchronous
+"step" function: the step makes one attempt and either finishes or registers
+the wait and returns `IO_PENDING`; the coroutine keeps only that integer
+across its suspension, and all operation state lives in ordinary memory.
+This keeps almost everything the buggy coroutine lowering has to handle out
+of the coroutine. The pattern came from the http-mojo project; adopting it
+for all TCP operations cost no measurable throughput.
+([`../PLAN.md`](../PLAN.md), "Runtime rules".)
+
+## R2. `mut self` across a resume drops stores
+
+A run loop written as a `mut self` method lost the store of "current task":
+`mut` arguments lower to `noalias`, and the resumed tasks wrote the same
+executor through their own pointers, so LLVM was entitled to cache it. The
+run loop became a free function over a raw executor pointer.
+
+## R3. Mojo destroys values at their last use, and raw pointers don't count
+
+ASAP destruction ends a value's lifetime at its last typed use; a pointer
+converted to an integer, or an untracked pointer, keeps nothing alive. Seen
+three ways: a `kevent` change list freed before the call read it (EINVAL), a
+`Runtime` destroyed while a test still read its executor through a pointer
+(a use-after-free that the bundled allocator hid until the
+AddressSanitizer lane caught it), and stack counters reused while a test
+still printed them. Keep owners alive explicitly (`_ = owner^`).
+
+## R4. Edge-triggered kqueue: never mark a hung-up socket drained
+
+The "short read means the socket is drained" shortcut lost wake-ups when the
+peer's FIN had arrived in an earlier event: EOF was already consumed and no
+further edge came. Found by a stress test (an 8 MB transfer right after a
+200-connection test), about 1 run in 8. Fix: skip the shortcut once hang-up
+or error has been seen.
+
+## R5. A cancelled task's sleep returns immediately
+
+After a stop request every task is cancelled, and a cancelled task's `sleep`
+returns `CANCELLED` without suspending. A "wait for connections to drain"
+loop built on sleep therefore spun forever without letting them run. Drain
+loops yield instead.
+
+## R6. A lazy timer heap grows with request rate x timeout
+
+Waits arm timers; a wait that ends early leaves its entry in the heap until
+its deadline. At 220k requests/s with a 5 s idle timeout one worker grew from
+11 MiB to 135 MiB. Shortening timeouts to 0.5 s kept it at 21 MiB, which
+confirmed the cause before any fix was written. Fix: count entries whose wait
+ended another way and rebuild the heap once they are over half of it; memory
+stays at 13 MiB. The other project avoided the problem from the start by
+removing timers eagerly. ([`bench/README.md`](../../bench/README.md).)
+
+## R7. On macOS 27, a zero-timeout `kevent` sleeps
+
+With nothing pending, `kevent` with a zero `timespec` takes about 12 us of
+wall time (0.8 us of CPU); plain C does the same. With an event pending it
+returns in 0.17 us. `kevent64(..., KEVENT_FLAG_IMMEDIATE)` returns in 0.1 us
+and still delivers pending events, but a kqueue cannot mix the two calls.
+Switching both servers over changed nothing measurable in five load shapes:
+true, interesting, and not a bottleneck here.
+
+## R8. Socket and kqueue calls contend across threads of one process
+
+Per-call cost per worker in a tight loop, each worker with its own kqueue and
+sockets ([`bench/tools/syscall_contention.c`](../../bench/tools/syscall_contention.c)):
+
+| Call | 1 thread | 4 threads, one process | 4 processes |
+|---|---|---|---|
+| kevent register + unregister | 517 ns | 5.43 us | 500 ns |
+| `recv` returning EAGAIN (Unix socket) | 303 ns | 1.26 us | 309 ns |
+| 64-byte send + receive (Unix socket) | 599 ns | 2.90 us | 585 ns |
+| 64-byte send + receive (TCP loopback) | 7.44 us | 12.9 us | 14.7 us |
+
+Threads of one process contend on shared per-process kernel state;
+processes don't. TCP loopback slows down across processes as well (a shared
+network stack, not a thread effect). Registering each socket once instead of
+on every wait avoids the worst row: the other project measured 15-17% less
+CPU per response at four workers after making that change.
+
+## R9. A connect burst overflows macOS's listen backlog
+
+`kern.ipc.somaxconn` is 128 on macOS. Two hundred `connect()` calls issued in
+one scheduler batch got `ECONNRESET`s. Retries are built into `connect` so
+callers never write a retry loop around `__await` (which would also hit C2).
+
+## R10. A poll error must stop the run loop
+
+Treating a `kevent` failure as "no events" made the executor spin at 100% CPU
+forever. Hard poll errors now end the run with the errno, as the other
+project's design already did; a test closes the kqueue under a sleeping task.

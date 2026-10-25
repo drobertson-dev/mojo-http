@@ -125,7 +125,10 @@ mojo_http/http/       parser, chunked coding, server, streaming
   body, handler, write, next request). Requests are parsed in place: handler
   views point into the connection buffer, with no copies.
 
-The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md).
+The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md);
+how to make the pieces swappable (an ASGI-like spec for Mojo) is in
+[`docs/MODULARITY.md`](docs/MODULARITY.md). What the project learned along the
+way, including the corrections, is in [`docs/findings/`](docs/findings/).
 
 ## Mojo async caveats (1.1.0 and 1.2.0)
 
@@ -174,8 +177,8 @@ probes/           compiler probes, crashers and runtime-level repros
 bench/            microbenchmarks, results history, load tools (Go, C)
 tools/            the async-hazard lint
 scripts/          ASAN and candidate-compiler lanes, tool builds
-docs/             plan and decisions, handoff notes, upstream bug reports,
-                  evidence
+docs/             plan and decisions, modularity notes, findings, handoff
+                  notes, upstream bug reports, evidence
 ```
 
 ## License
