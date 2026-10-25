@@ -16,7 +16,7 @@ behaviour and a server's needs, without that document. The overlap:
 | Cold start by default; an optimization turns cold starts into hot starts | Most compiler bugs found here and in http-mojo are in the hot-start path ([compiler C5](compiler.md#c5-non-inlined-awaited-children-leak-runaway-loop-crashes)) |
 | A thread-safety model like `Send`/`Sync` | Not available; `spawn` accepts only coroutines that borrow nothing, a small compile-time check in that direction, and one executor per thread with no task migration |
 | Type erasure (storing different futures together) is an open question | Hit directly: async functions can't be called through a runtime pointer ([compiler C8](compiler.md#c8-async-functions-cant-be-called-through-a-runtime-pointer)) |
-| Fallible coroutines "work today" but the interface is unstable | Awaiting a raising helper fails to compile ([compiler C9](compiler.md#c9-still-open-on-every-compiler-tried)) |
+| Fallible coroutines "work today" but the interface is unstable | Awaiting a raising helper fails to compile ([compiler C9](compiler.md#c9-open-on-the-release-compiler)) |
 | Async without `malloc` | Not attempted: frames come from the compiler runtime's allocator; task records and buffers are pooled |
 
 Differences in approach: the proposal's examples run tasks on AsyncRT's

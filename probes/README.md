@@ -117,8 +117,9 @@ by anyone yet: p14/r01, p04, p08, p16, p17.
 Current (2026-10-25): the lab's series rebased onto the `mojo/v1.2.0` tag
 (527d069ee1; compiler `4280c28f...`, frozen as `mojo12-frozen-4280c28f`).
 With it all 71 tests pass, and every probe and crasher is correct except c03
-(awaited raising helper; the lab's fix for it is not in this build yet) and
-p06 (double free, expected after 0004). The upstream-report repros are all
+(awaited raising helper) and p06 (double free, expected after 0004). The
+lab's next build the same day (`owned12-frozen-75bbbb42`) adds raising await,
+owned `__async` arguments and closure captures: c03 then runs correctly. The upstream-report repros are all
 correct on it too. The older tables below are for the lab's builds from
 source of 2026-09-25 (bare `async`/`await` era).
 

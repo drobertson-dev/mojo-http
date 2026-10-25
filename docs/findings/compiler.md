@@ -110,7 +110,7 @@ works, so streaming responses use compile-time-instantiated synchronous spawn
 thunks. This is the main limit on runtime-swappable modules; see
 [`../MODULARITY.md`](../MODULARITY.md).
 
-## C9. Still open on every compiler tried
+## C9. Open on the release compiler
 
 - Awaiting a raising `__async def` fails to lower (`pop.cast_from_builtin`
   bool conversion; modular/modular#7257). Awaitables return status codes
@@ -121,6 +121,11 @@ thunks. This is the main limit on runtime-swappable modules; see
 - `-O0` crashes the compiler (1.1.0: use-list error; 1.2.0: segfault). The
   lab's candidate builds this suite at `-O0`, but its own lifetime suite
   still fails there (#6527 family).
+
+The lab's build of 2026-10-25 (`owned12-frozen-75bbbb42`, on `mojo/v1.2.0`)
+fixes the first two: crasher c03 runs and propagates the error correctly, and
+an owned `String` argument to an `__async def` arrives intact. Async closure
+captures were fixed in the same series.
 
 ## C10. A crasher that "builds" may simply not run
 
