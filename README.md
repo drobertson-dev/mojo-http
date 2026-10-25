@@ -168,3 +168,9 @@ tools/            the async-hazard lint
 scripts/          ASAN and candidate-compiler lanes, tool builds
 docs/             plan and decisions, handoff notes, evidence
 ```
+
+## License
+
+Copyright 2026 David Robertson. Licensed under the Apache License v2.0 with
+LLVM Exceptions, the same license as Modular's open-source Mojo code; see
+[`LICENSE`](LICENSE).

@@ -2,7 +2,9 @@
 name = "mojo-http"
 version = "0.0.1"
 description = "A native Mojo server runtime: coroutines, scheduler, I/O reactor, HTTP/1.1"
-authors = ["David <david@cogniformai.com>"]
+authors = ["David Robertson <info@drobertson.pro>"]
+license = "Apache-2.0 WITH LLVM-exception"
+license-file = "LICENSE"
 channels = ["https://conda.modular.com/max", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
