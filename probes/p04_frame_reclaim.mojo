@@ -51,16 +51,16 @@ struct Park:
 # A non-inlined child that completes without suspending does not build at all
 # (crashers/c02), so only the suspending case is measured here.
 @no_inline
-async def child_susp(x: Int, s: Slot) -> Int:
-    await Park(s)
+__async def child_susp(x: Int, s: Slot) -> Int:
+    __await Park(s)
     return x + 1
 
 
-async def parent_while(n: Int, suspend: Bool, s: Slot) -> Int:
+__async def parent_while(n: Int, suspend: Bool, s: Slot) -> Int:
     var acc = 0
     var i = 0
     while i < n:
-        acc += await child_susp(i, s)
+        acc += __await child_susp(i, s)
         i += 1
     return acc
 
@@ -88,4 +88,4 @@ def main():
     var r0 = max_rss()
     var r = run(N, True, s)
     var r1 = max_rss()
-    print("noinline child, suspends       : bytes/await ~", (r1 - r0) // N, " r", r)
+    print("noinline child, suspends       : bytes/__await ~", (r1 - r0) // N, " r", r)

@@ -24,80 +24,80 @@ def listen_any() -> TcpListener:
 
 
 @always_inline
-async def a_no_loop(port: Int) -> ConnectResult:
-    return await connect("127.0.0.1", port)
+__async def a_no_loop(port: Int) -> ConnectResult:
+    return __await connect("127.0.0.1", port)
 
 
 @always_inline
-async def b_loop_no_sleep(port: Int) -> ConnectResult:
+__async def b_loop_no_sleep(port: Int) -> ConnectResult:
     var attempts = 0
     while True:
-        var c = await connect("127.0.0.1", port)
+        var c = __await connect("127.0.0.1", port)
         if c.ok() or attempts >= 3:
             return c
         attempts += 1
 
 
 @always_inline
-async def c_loop_with_sleep(port: Int) -> ConnectResult:
+__async def c_loop_with_sleep(port: Int) -> ConnectResult:
     var attempts = 0
     while True:
-        var c = await connect("127.0.0.1", port)
+        var c = __await connect("127.0.0.1", port)
         if c.ok() or attempts >= 3:
             return c
         attempts += 1
-        _ = await sleep_ms(2)
+        _ = __await sleep_ms(2)
 
 
 @always_inline
-async def d_loop_return_rebuilt(port: Int) -> ConnectResult:
+__async def d_loop_return_rebuilt(port: Int) -> ConnectResult:
     var attempts = 0
     while True:
-        var c = await connect("127.0.0.1", port)
+        var c = __await connect("127.0.0.1", port)
         var src = c.stream.src
         var gen = c.stream.gen
         var err = c.err
         if err == 0 or attempts >= 3:
             return ConnectResult(TcpStream(src, gen), err)
         attempts += 1
-        _ = await sleep_ms(2)
+        _ = __await sleep_ms(2)
 
 
-async def run_a(port: Int) -> Int:
-    var c = await a_no_loop(port)
+__async def run_a(port: Int) -> Int:
+    var c = __await a_no_loop(port)
     print("a no loop           gen", c.stream.gen, "valid", c.stream.is_valid(), flush=True)
     c.stream.close()
     return 0
 
 
-async def run_b(port: Int) -> Int:
-    var c = await b_loop_no_sleep(port)
+__async def run_b(port: Int) -> Int:
+    var c = __await b_loop_no_sleep(port)
     print("b loop, no sleep    gen", c.stream.gen, "valid", c.stream.is_valid(), flush=True)
     c.stream.close()
     return 0
 
 
-async def run_c(port: Int) -> Int:
-    var c = await c_loop_with_sleep(port)
+__async def run_c(port: Int) -> Int:
+    var c = __await c_loop_with_sleep(port)
     print("c loop + sleep      gen", c.stream.gen, "valid", c.stream.is_valid(), flush=True)
     c.stream.close()
     return 0
 
 
-async def run_d(port: Int) -> Int:
-    var c = await d_loop_return_rebuilt(port)
+__async def run_d(port: Int) -> Int:
+    var c = __await d_loop_return_rebuilt(port)
     print("d rebuilt on return gen", c.stream.gen, "valid", c.stream.is_valid(), flush=True)
     c.stream.close()
     return 0
 
 
-async def main_task() -> Int:
+__async def main_task() -> Int:
     var l = listen_any()
     var p = l.local_port()
-    _ = await spawn(run_a(p)).join()
-    _ = await spawn(run_b(p)).join()
-    _ = await spawn(run_c(p)).join()
-    _ = await spawn(run_d(p)).join()
+    _ = __await spawn(run_a(p)).join()
+    _ = __await spawn(run_b(p)).join()
+    _ = __await spawn(run_c(p)).join()
+    _ = __await spawn(run_d(p)).join()
     l.close()
     return 0
 

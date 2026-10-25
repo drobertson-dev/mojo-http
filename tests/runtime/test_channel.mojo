@@ -48,10 +48,10 @@ def log_string(p: LogPtr) -> String:
 
 # --------------------------------------------------------------- basics
 
-async def producer(ch: Channel[Int], start: Int, n: Int) -> Int:
+__async def producer(ch: Channel[Int], start: Int, n: Int) -> Int:
     var i = 0
     while i < n:
-        var st = await ch.reserve()
+        var st = __await ch.reserve()
         if not st.ok():
             return i
         ch.push(start + i)
@@ -59,13 +59,13 @@ async def producer(ch: Channel[Int], start: Int, n: Int) -> Int:
     return n
 
 
-async def consume_all(ch: Channel[Int], log: LogPtr) -> Int:
+__async def consume_all(ch: Channel[Int], log: LogPtr) -> Int:
     # One `append` after the if/else, not one in each arm: on Mojo 1.1.0 the
     # same call in both arms after an await fails to lower (crashers/c05).
     var count = 0
     var done = False
     while not done:
-        var st = await ch.ready()
+        var st = __await ch.ready()
         var v = -st.code
         if st.ok():
             v = ch.pop()
@@ -76,12 +76,12 @@ async def consume_all(ch: Channel[Int], log: LogPtr) -> Int:
     return count
 
 
-async def one_to_one(log: LogPtr) -> Int:
+__async def one_to_one(log: LogPtr) -> Int:
     var ch = Channel[Int].create(2)
     var c = spawn(consume_all(ch, log))
-    var sent = await spawn(producer(ch, 100, 5)).join()
+    var sent = __await spawn(producer(ch, 100, 5)).join()
     ch.close()
-    var got = await c^.join()
+    var got = __await c^.join()
     ch.free()
     return sent * 100 + got
 
@@ -95,32 +95,32 @@ def test_fifo_and_close() raises:
     free_log(log)
 
 
-async def slow_consumer(ch: Channel[Int], log: LogPtr) -> Int:
-    _ = await sleep_ms(10)
+__async def slow_consumer(ch: Channel[Int], log: LogPtr) -> Int:
+    _ = __await sleep_ms(10)
     var n = 0
     while n < 4:
-        _ = await ch.ready()
+        _ = __await ch.ready()
         log[].items.append(ch.pop())
         log[].items.append(now_ns() // 1_000_000)
         n += 1
     return n
 
 
-async def backpressure(log: LogPtr) -> Int:
+__async def backpressure(log: LogPtr) -> Int:
     # Capacity 1: the producer can only run one item ahead of the consumer.
     var ch = Channel[Int].create(1)
     var c = spawn(slow_consumer(ch, log))
     var t0 = now_ns()
-    _ = await ch.reserve()  # room in the buffer
+    _ = __await ch.reserve()  # room in the buffer
     ch.push(1)
-    _ = await ch.reserve()  # blocks until the consumer (after 10ms) takes 1
+    _ = __await ch.reserve()  # blocks until the consumer (after 10ms) takes 1
     ch.push(2)
     var blocked_ms = (now_ns() - t0) // 1_000_000
-    _ = await ch.reserve()
+    _ = __await ch.reserve()
     ch.push(3)
-    _ = await ch.reserve()
+    _ = __await ch.reserve()
     ch.push(4)
-    _ = await c^.join()
+    _ = __await c^.join()
     ch.free()
     return blocked_ms
 
@@ -133,15 +133,15 @@ def test_backpressure() raises:
     free_log(log)
 
 
-async def fan_in(log: LogPtr) -> Int:
+__async def fan_in(log: LogPtr) -> Int:
     var ch = Channel[Int].create(4)
     var c = spawn(consume_all(ch, log))
     var p1 = spawn(producer(ch, 10, 3))
     var p2 = spawn(producer(ch, 20, 3))
     var p3 = spawn(producer(ch, 30, 3))
-    var total = await p1^.join() + await p2^.join() + await p3^.join()
+    var total = __await p1^.join() + __await p2^.join() + __await p3^.join()
     ch.close()
-    total += await c^.join()
+    total += __await c^.join()
     ch.free()
     return total
 
@@ -164,16 +164,16 @@ def test_many_producers() raises:
 
 # ------------------------------------------------------- deadlines/cancel
 
-async def recv_with_deadline(ch: Channel[Int], ms: Int) -> Int:
-    var st = await ch.ready_until(now_ns() + ms * 1_000_000)
+__async def recv_with_deadline(ch: Channel[Int], ms: Int) -> Int:
+    var st = __await ch.ready_until(now_ns() + ms * 1_000_000)
     if st.ok():
         return ch.pop()
     return -st.code
 
 
-async def deadline_expires() -> Int:
+__async def deadline_expires() -> Int:
     var ch = Channel[Int].create(1)
-    var got = await spawn(recv_with_deadline(ch, 50)).join()
+    var got = __await spawn(recv_with_deadline(ch, 50)).join()
     var at = now_ns() // 1_000_000
     ch.free()
     return got * 1000 + at
@@ -185,19 +185,19 @@ def test_recv_timeout() raises:
     assert_equal(rt.block_on(deadline_expires()), -2 * 1000 + 50)
 
 
-async def delayed_send(ch: Channel[Int], ms: Int, v: Int):
-    _ = await sleep_ms(ms)
-    if (await ch.reserve()).ok():
+__async def delayed_send(ch: Channel[Int], ms: Int, v: Int):
+    _ = __await sleep_ms(ms)
+    if (__await ch.reserve()).ok():
         ch.push(v)
 
 
-async def data_beats_deadline() -> Int:
+__async def data_beats_deadline() -> Int:
     var ch = Channel[Int].create(1)
     var r = spawn(recv_with_deadline(ch, 50))
     spawn(delayed_send(ch, 20, 77)).detach()
-    var got = await r^.join()
+    var got = __await r^.join()
     # Let the stale 50ms timer entry fire harmlessly.
-    _ = await sleep_ms(100)
+    _ = __await sleep_ms(100)
     ch.free()
     return got
 
@@ -207,12 +207,12 @@ def test_recv_data_before_deadline() raises:
     assert_equal(rt.block_on(data_beats_deadline()), 77)
 
 
-async def cancel_receiver() -> Int:
+__async def cancel_receiver() -> Int:
     var ch = Channel[Int].create(1)
     var h = spawn(recv_with_deadline(ch, 1_000_000))
-    _ = await yield_now()
+    _ = __await yield_now()
     h.cancel()
-    var got = await h^.join()
+    var got = __await h^.join()
     ch.free()
     return got
 
@@ -222,10 +222,10 @@ def test_cancel_blocked_receiver() raises:
     assert_equal(rt.block_on(cancel_receiver()), -Status.CANCELLED.code)
 
 
-async def send_to_closed() -> Int:
+__async def send_to_closed() -> Int:
     var ch = Channel[Int].create(1)
     ch.close()
-    var st = await ch.reserve()
+    var st = __await ch.reserve()
     ch.free()
     return st.code
 
@@ -237,12 +237,12 @@ def test_send_after_close() raises:
 
 # ----------------------------------------------------------- fairness
 
-async def busy_consumer(ch: Channel[Int], log: LogPtr) -> Int:
+__async def busy_consumer(ch: Channel[Int], log: LogPtr) -> Int:
     # The channel always has data ready, so recv never has to wait. The
     # budget still forces periodic yields.
     var n = 0
     while n < 300:
-        var st = await ch.ready()
+        var st = __await ch.ready()
         if not st.ok():
             break
         _ = ch.pop()
@@ -251,16 +251,16 @@ async def busy_consumer(ch: Channel[Int], log: LogPtr) -> Int:
     return n
 
 
-async def ticker(log: LogPtr) -> Int:
+__async def ticker(log: LogPtr) -> Int:
     var n = 0
     while n < 3:
         log[].items.append(2)
-        _ = await yield_now()
+        _ = __await yield_now()
         n += 1
     return n
 
 
-async def budget_fairness(log: LogPtr) -> Int:
+__async def budget_fairness(log: LogPtr) -> Int:
     var ch = Channel[Int].create(512)
     var i = 0
     while i < 300:
@@ -268,8 +268,8 @@ async def budget_fairness(log: LogPtr) -> Int:
         i += 1
     var c = spawn(busy_consumer(ch, log))
     var t = spawn(ticker(log))
-    var got = await c^.join()
-    _ = await t^.join()
+    var got = __await c^.join()
+    _ = __await t^.join()
     ch.free()
     return got
 
@@ -286,16 +286,16 @@ def test_budget_forces_yield() raises:
 
 # ------------------------------------------------------- non-trivial T
 
-async def string_roundtrip() -> String:
+__async def string_roundtrip() -> String:
     var ch = Channel[String].create(2)
     var hello = String("hello")
-    _ = await ch.reserve()
+    _ = __await ch.reserve()
     ch.push(hello^)
-    _ = await ch.reserve()
+    _ = __await ch.reserve()
     ch.push(String("world"))
-    _ = await ch.ready()
+    _ = __await ch.ready()
     var a = ch.pop()
-    _ = await ch.ready()
+    _ = __await ch.ready()
     var b = ch.pop()
     _ = ch.try_send(String("left in buffer"))  # freed by ch.free()
     ch.free()

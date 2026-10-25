@@ -35,23 +35,23 @@ def burn(buf: Int, n: Int, passes: Int) -> UInt64:
     return h
 
 
-async def handle(s: TcpStream, passes: Int):
+__async def handle(s: TcpStream, passes: Int):
     var buf = unsafe_alloc[UInt8](BUF_SIZE)
     var done = False
     while not done:
-        var r = await s.read(Int(buf), BUF_SIZE)
+        var r = __await s.read(Int(buf), BUF_SIZE)
         if not r.ok() or r.n == 0:
             done = True
         else:
             if passes > 0 and burn(Int(buf), r.n, passes) == 1:
                 done = True  # (never: keeps the work from being optimized out)
-            var w = await s.write_all(Int(buf), r.n)
+            var w = __await s.write_all(Int(buf), r.n)
             done = done or not w.ok()
     s.close()
     buf.unsafe_free()
 
 
-async def worker(id: Int, arg: Int) -> Int:
+__async def worker(id: Int, arg: Int) -> Int:
     # arg packs the listener fd (low 32 bits) and the CPU passes (high bits).
     var listener_fd = arg & 0xFFFFFFFF
     var passes = arg >> 32
@@ -59,7 +59,7 @@ async def worker(id: Int, arg: Int) -> Int:
     if l.src == 0:
         return 1
     while True:
-        var a = await l.accept()
+        var a = __await l.accept()
         if a.ok():
             spawn(handle(a.stream, passes)).detach()
         elif a.err == ERR_CANCELLED:
@@ -67,7 +67,7 @@ async def worker(id: Int, arg: Int) -> Int:
             return 0
         else:
             # EMFILE etc.: back off instead of spinning.
-            _ = await sleep_ms(10)
+            _ = __await sleep_ms(10)
 
 
 def arg_int(i: Int, default: Int) -> Int:

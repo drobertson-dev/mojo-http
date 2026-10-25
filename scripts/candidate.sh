@@ -80,6 +80,15 @@ if [ ! -x "$CAND" ]; then
     exit 0
 fi
 echo "== candidate: $CAND ($("$CAND" --version 2>/dev/null | tail -1))"
+# The sources use the __async/__await keywords (Mojo 1.2+; upstream source
+# from 2026-10-02 on). An older candidate cannot parse them: skip, don't fail.
+mkdir -p "$ROOT/build"
+printf '__async def _f() -> Int:\n    return 1\n\n\ndef main():\n    _ = _f\n' > "$ROOT/build/keyword-check.mojo"
+if ! "$CAND" build "$ROOT/build/keyword-check.mojo" -o "$ROOT/build/keyword-check" >/dev/null 2>&1; then
+    echo "candidate predates the __async/__await keywords (built from Mojo source"
+    echo "before 2026-10-02); rebuild it from a newer revision. Skipping."
+    exit 0
+fi
 status=0
 MOJO="$CAND" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
 MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" \

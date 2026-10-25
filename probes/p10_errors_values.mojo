@@ -94,13 +94,13 @@ struct RecvOrRaise:
         return v
 
 
-async def a_ok(c: CellPtr) raises -> Int:
-    await Park(c)
+__async def a_ok(c: CellPtr) raises -> Int:
+    __await Park(c)
     return 42
 
 
-async def b_raises(c: CellPtr) raises -> Int:
-    await Park(c)
+__async def b_raises(c: CellPtr) raises -> Int:
+    __await Park(c)
     raise Error("boom after suspend")
 
 
@@ -109,18 +109,18 @@ async def b_raises(c: CellPtr) raises -> Int:
 #   'pop.cast_from_builtin' op cannot convert to scalar dtype bool
 
 
-async def d_values(c: CellPtr) -> Int:
-    var a = await Recv(c)
-    var b = await Recv(c)
+__async def d_values(c: CellPtr) -> Int:
+    var a = __await Recv(c)
+    var b = __await Recv(c)
     return a * 10 + b
 
 
-async def e_catch(c: CellPtr) -> Int:
+__async def e_catch(c: CellPtr) -> Int:
     var total = 0
     var i = 0
     while i < 3:
         try:
-            total += await RecvOrRaise(c)
+            total += __await RecvOrRaise(c)
         except e:
             total += 1000
         i += 1
@@ -133,10 +133,10 @@ struct Conn(Movable):
     var name: String
 
 
-async def f_mut(mut conn: Conn, c: CellPtr) -> Int:
+__async def f_mut(mut conn: Conn, c: CellPtr) -> Int:
     var i = 0
     while i < 3:
-        await Park(c)
+        __await Park(c)
         conn.reads += 1
         conn.name += "!"
         i += 1

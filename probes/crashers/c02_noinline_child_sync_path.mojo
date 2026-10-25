@@ -5,12 +5,12 @@ from std.builtin._coroutine import _coro_resume_fn
 
 
 @no_inline
-async def child_sync(x: Int) -> Int:
+__async def child_sync(x: Int) -> Int:
     return x + 1
 
 
-async def parent(n: Int) -> Int:
-    return await child_sync(n)
+__async def parent(n: Int) -> Int:
+    return __await child_sync(n)
 
 
 def main():

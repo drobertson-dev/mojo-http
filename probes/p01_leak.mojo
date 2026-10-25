@@ -55,42 +55,42 @@ struct Park:
         _suspend_async(body)
 
 
-async def leaf_sync(x: Int) -> Int:
+__async def leaf_sync(x: Int) -> Int:
     return x + 1
 
 
-async def leaf_park(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
-    await Park(slot)
+__async def leaf_park(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+    __await Park(slot)
     return x + 1
 
 
-async def outer_many(n: Int) -> Int:
+__async def outer_many(n: Int) -> Int:
     var acc = 0
     for i in range(n):
-        acc += await leaf_sync(i)
+        acc += __await leaf_sync(i)
     return acc
 
 
-async def outer_many_park(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def outer_many_park(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     # NOTE: `while`, not `for` -- see p02/p03 (for-loop state lost across suspend).
     var acc = 0
     var i = 0
     while i < n:
-        acc += await leaf_park(i, slot)
+        acc += __await leaf_park(i, slot)
         i += 1
     return acc
 
 
 @no_inline
-async def leaf_park_noinline(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
-    await Park(slot)
+__async def leaf_park_noinline(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+    __await Park(slot)
     return x + 1
 
 
-async def outer_many_park_noinline(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def outer_many_park_noinline(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     for i in range(n):
-        acc += await leaf_park_noinline(i, slot)
+        acc += __await leaf_park_noinline(i, slot)
     return acc
 
 

@@ -12,23 +12,23 @@ from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 
 # ------------------------------------------------------------ server side
 
-async def slow_ticker(s: Stream) -> Int:
+__async def slow_ticker(s: Stream) -> Int:
     var i = 0
     while i < 4:
         var line = String("t", i, ";")
-        if await s.send(line) != 0:
+        if __await s.send(line) != 0:
             return 1
-        _ = await sleep_ms(50)
+        _ = __await sleep_ms(50)
         i += 1
     return 0
 
 
-async def endless(s: Stream) -> Int:
+__async def endless(s: Stream) -> Int:
     # Streams until the client disappears (or the server stops).
     while True:
-        if await s.send("data;") != 0:
+        if __await s.send("data;") != 0:
             return 1
-        _ = await sleep_ms(5)
+        _ = __await sleep_ms(5)
 
 
 def handler(req: Request, res: Response):
@@ -133,7 +133,7 @@ def take_buf(addr: Int) -> String:
     return s
 
 
-async def exchange(
+__async def exchange(
     port: Int, req: String, chunk: Int, delay_ms: Int, deadline_ms: Int
 ) -> String:
     """Send `req` (in `chunk`-byte pieces, `delay_ms` apart), then read
@@ -143,21 +143,21 @@ async def exchange(
     # lowering. (`req` is borrowed from block_on's caller, so it stays alive.)
     var p = Int(req.unsafe_ptr())
     var n = req.byte_length()
-    var c = await connect("127.0.0.1", port, attempts=5)
+    var c = __await connect("127.0.0.1", port, attempts=5)
     if not c.ok():
         return "CONNECT-FAILED"
     var sent = 0
     while sent < n:
         var k = chunk if chunk < n - sent else n - sent
-        _ = await c.stream.write_all(p + sent, k)
+        _ = __await c.stream.write_all(p + sent, k)
         sent += k
         if delay_ms > 0:
-            _ = await sleep_ms(delay_ms)
+            _ = __await sleep_ms(delay_ms)
     var buf = alloc_buf()
     var deadline = now_ns() + deadline_ms * 1_000_000
     while True:
         var w = buf_room(buf, 4096)
-        var r = await c.stream.read_until(w, buf_writable(buf), deadline)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
         if not r.ok() or r.n == 0:
             c.stream.close()
             return take_buf(buf)
@@ -259,22 +259,22 @@ comptime EXPECT_HEAD = "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nE
 comptime EXPECT_BODY = "hello"
 
 
-async def expect_continue_client(port: Int) -> String:
-    var c = await connect("127.0.0.1", port, attempts=5)
-    _ = await c.stream.write_all(Int(EXPECT_HEAD.unsafe_ptr()), EXPECT_HEAD.byte_length())
+__async def expect_continue_client(port: Int) -> String:
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    _ = __await c.stream.write_all(Int(EXPECT_HEAD.ptr()), EXPECT_HEAD.byte_length())
     var buf = alloc_buf()
     var w0 = buf_room(buf, 1024)
-    var r = await c.stream.read_until(w0, 1024, now_ns() + 2_000_000_000)
+    var r = __await c.stream.read_until(w0, 1024, now_ns() + 2_000_000_000)
     buf_commit(buf, r.n)
     var interim = buf_string(buf)
     if not interim.startswith("HTTP/1.1 100 Continue\r\n\r\n"):
         c.stream.close()
         return "NO-100: " + interim
-    _ = await c.stream.write_all(Int(EXPECT_BODY.unsafe_ptr()), 5)
+    _ = __await c.stream.write_all(Int(EXPECT_BODY.ptr()), 5)
     buf_clear(buf)
     while True:
         var w = buf_room(buf, 4096)
-        var rr = await c.stream.read_until(w, buf_writable(buf), now_ns() + 2_000_000_000)
+        var rr = __await c.stream.read_until(w, buf_writable(buf), now_ns() + 2_000_000_000)
         if not rr.ok() or rr.n == 0:
             c.stream.close()
             return take_buf(buf)
@@ -396,8 +396,8 @@ def now_ns_outside() -> Int:
 comptime KEEPALIVE_REQ = "GET / HTTP/1.1\r\nHost: t\r\n\r\n"
 
 
-async def keepalive_client(port: Int, requests: Int, results: Channel[Int]):
-    var c = await connect("127.0.0.1", port, attempts=20)
+__async def keepalive_client(port: Int, requests: Int, results: Channel[Int]):
+    var c = __await connect("127.0.0.1", port, attempts=20)
     if not c.ok():
         _ = results.try_send(-1)
         return
@@ -405,13 +405,13 @@ async def keepalive_client(port: Int, requests: Int, results: Channel[Int]):
     var ok = 0
     var i = 0
     while i < requests:
-        _ = await c.stream.write_all(Int(KEEPALIVE_REQ.unsafe_ptr()), KEEPALIVE_REQ.byte_length())
+        _ = __await c.stream.write_all(Int(KEEPALIVE_REQ.ptr()), KEEPALIVE_REQ.byte_length())
         # Read one complete response (head + 5-byte body).
         var complete = False
         var failed = False
         while not complete and not failed:
             var w = buf_room(buf, 1024)
-            var r = await c.stream.read(w, buf_writable(buf))
+            var r = __await c.stream.read(w, buf_writable(buf))
             if not r.ok() or r.n == 0:
                 failed = True
             else:
@@ -426,7 +426,7 @@ async def keepalive_client(port: Int, requests: Int, results: Channel[Int]):
     _ = results.try_send(ok)
 
 
-async def many_keepalive(port: Int, clients: Int, requests: Int) -> Int:
+__async def many_keepalive(port: Int, clients: Int, requests: Int) -> Int:
     var results = Channel[Int].create(clients)
     var i = 0
     while i < clients:
@@ -435,7 +435,7 @@ async def many_keepalive(port: Int, clients: Int, requests: Int) -> Int:
     var total = 0
     var k = 0
     while k < clients:
-        _ = await results.ready()
+        _ = __await results.ready()
         total += results.pop()
         k += 1
     results.free()
@@ -506,32 +506,32 @@ def test_streaming_http10_close_delimited() raises:
     assert_equal(body_of(resp), "head;t0;t1;t2;t3;")
 
 
-async def stream_and_fast_requests(port: Int) -> Int:
+__async def stream_and_fast_requests(port: Int) -> Int:
     # One slow stream in flight while 50 ordinary requests go through.
     var results = Channel[Int].create(64)
     spawn(keepalive_client(port, 50, results)).detach()
     var t0 = now_ns()
-    _ = await results.ready()
+    _ = __await results.ready()
     var fast = results.pop()
     var fast_ms = (now_ns() - t0) // 1_000_000
     results.free()
     return fast * 10_000 + fast_ms
 
 
-async def slow_stream_client(port: Int) -> Int:
-    var c = await connect("127.0.0.1", port, attempts=5)
+__async def slow_stream_client(port: Int) -> Int:
+    var c = __await connect("127.0.0.1", port, attempts=5)
     var req = "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
-    _ = await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
-    _ = await sleep_ms(1000)
+    _ = __await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
+    _ = __await sleep_ms(1000)
     c.stream.close()
     return 0
 
 
-async def stream_isolation(port: Int) -> Int:
+__async def stream_isolation(port: Int) -> Int:
     var slow = spawn(slow_stream_client(port))
-    _ = await sleep_ms(20)  # the stream is now in flight
-    var r = await spawn(stream_and_fast_requests(port)).join()
-    _ = await slow^.join()
+    _ = __await sleep_ms(20)  # the stream is now in flight
+    var r = __await spawn(stream_and_fast_requests(port)).join()
+    _ = __await slow^.join()
     return r
 
 
@@ -545,22 +545,22 @@ def test_other_connections_served_during_stream() raises:
     assert_true(r % 10_000 < 150, String("fast requests took ", r % 10_000, " ms"))
 
 
-async def disconnect_mid_stream(port: Int) -> Int:
-    var c = await connect("127.0.0.1", port, attempts=5)
+__async def disconnect_mid_stream(port: Int) -> Int:
+    var c = __await connect("127.0.0.1", port, attempts=5)
     var req = "GET /endless HTTP/1.1\r\nHost: t\r\n\r\n"
-    _ = await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
-    _ = await sleep_ms(50)
+    _ = __await c.stream.write_all(Int(req.unsafe_ptr()), req.byte_length())
+    _ = __await sleep_ms(50)
     c.stream.close()  # client goes away while the producer is streaming
-    _ = await sleep_ms(100)
+    _ = __await sleep_ms(100)
     # The server must still be healthy.
-    var c2 = await connect("127.0.0.1", port, attempts=5)
+    var c2 = __await connect("127.0.0.1", port, attempts=5)
     var req2 = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
-    _ = await c2.stream.write_all(Int(req2.unsafe_ptr()), req2.byte_length())
+    _ = __await c2.stream.write_all(Int(req2.unsafe_ptr()), req2.byte_length())
     var buf = alloc_buf()
     var deadline = now_ns() + 2_000_000_000
     while True:
         var w = buf_room(buf, 4096)
-        var r = await c2.stream.read_until(w, buf_writable(buf), deadline)
+        var r = __await c2.stream.read_until(w, buf_writable(buf), deadline)
         if not r.ok() or r.n == 0:
             c2.stream.close()
             var s = take_buf(buf)

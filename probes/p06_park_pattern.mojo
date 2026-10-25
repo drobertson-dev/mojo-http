@@ -54,7 +54,7 @@ def _handle(addr: Int) -> AnyCoroutine:
 
 
 @no_inline
-async def _park(w: WaiterPtr):
+__async def _park(w: WaiterPtr):
     @always_inline
     def body(hdl: AnyCoroutine) {var}:
         var ctx = Pointer[_ChildCtx, MutUntrackedOrigin](
@@ -79,55 +79,55 @@ def wake(w: WaiterPtr):
 
 # ---------------------------------------------------------------- test bodies
 
-async def while_range(n: Int, w: WaiterPtr) -> Int:
+__async def while_range(n: Int, w: WaiterPtr) -> Int:
     var acc = 0
     var i = 0
     while i < n:
-        await _park(w)
+        __await _park(w)
         acc += i
         i += 1
     return acc
 
 
-async def while_list(w: WaiterPtr) -> Int:
+__async def while_list(w: WaiterPtr) -> Int:
     var xs: List[Int] = [1, 2, 3]
     var acc = 0
     var i = 0
     while i < len(xs):
-        await _park(w)
+        __await _park(w)
         acc += xs[i]
         i += 1
     return acc
 
 
-async def helper_inlined(x: Int, w: WaiterPtr) -> Int:
-    await _park(w)
+__async def helper_inlined(x: Int, w: WaiterPtr) -> Int:
+    __await _park(w)
     return x * 2
 
 
-async def while_helper(n: Int, w: WaiterPtr) -> Int:
+__async def while_helper(n: Int, w: WaiterPtr) -> Int:
     var acc = 0
     var i = 0
     while i < n:
-        acc += await helper_inlined(i, w)
+        acc += __await helper_inlined(i, w)
         i += 1
     return acc
 
 
-async def for_range_KNOWN_BROKEN(n: Int, w: WaiterPtr) -> Int:
+__async def for_range_KNOWN_BROKEN(n: Int, w: WaiterPtr) -> Int:
     # Mojo 1.1.0 miscompiles this: loop state is lost across the suspension.
     var acc = 0
     for i in range(n):
-        await _park(w)
+        __await _park(w)
         acc += i
     return acc
 
 
-async def strings_across(w: WaiterPtr) -> Int:
+__async def strings_across(w: WaiterPtr) -> Int:
     var s = String("hello")
-    await _park(w)
+    __await _park(w)
     s += " world"
-    await _park(w)
+    __await _park(w)
     return s.byte_length()
 
 
@@ -161,7 +161,10 @@ def main():
 
     # Known-broken shape, bounded so it cannot hang: wakes hits the cap.
     var bad = drive(for_range_KNOWN_BROKEN(5, w), w)
-    print("for range (BROKEN) result", bad[0], "wakes", bad[1], "(correct would be 10, 5)")
+    print(
+        "for range         result", bad[0], "wakes", bad[1], "(expect 10, 5) ->",
+        "OK" if bad[0] == 10 and bad[1] == 5 else "BROKEN",
+    )
     if w[].park != 0:
         __mlir_op.`co.destroy`(_handle(w[].park))
         w[].park = 0

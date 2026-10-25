@@ -62,53 +62,53 @@ def use(a: Int, b: Int):
         print("never")
 
 
-async def two_live_out(s: Slot) -> Int:
+__async def two_live_out(s: Slot) -> Int:
     # 1: two values modified in the loop, both used after it.
     var got = 0
     var reads = 0
     while reads < 5:
-        await Park(s)
+        __await Park(s)
         got += opaque(10)
         reads += 1
     return got * 100 + reads
 
 
-async def one_live_out(s: Slot) -> Int:
+__async def one_live_out(s: Slot) -> Int:
     # 2: same loop, only one value used after it.
     var got = 0
     var reads = 0
     while reads < 5:
-        await Park(s)
+        __await Park(s)
         got += opaque(10)
         reads += 1
     return got
 
 
-async def exit_inside(s: Slot) -> Int:
+__async def exit_inside(s: Slot) -> Int:
     # 3: the fix: leave the loop with a `return` from inside it.
     var got = 0
     var reads = 0
     while True:
         if reads >= 5:
             return got * 100 + reads
-        await Park(s)
+        __await Park(s)
         got += opaque(10)
         reads += 1
 
 
-async def await_after_loop(s: Slot) -> Int:
+__async def await_after_loop(s: Slot) -> Int:
     # 4: another suspension after the loop does not help.
     var got = 0
     var reads = 0
     while reads < 5:
-        await Park(s)
+        __await Park(s)
         got += opaque(10)
         reads += 1
-    await Park(s)
+    __await Park(s)
     return got * 100 + reads
 
 
-async def dead_branch_use_reassign(s: Slot) -> Int:
+__async def dead_branch_use_reassign(s: Slot) -> Int:
     # 5: a branch that never runs passes both values to a call and then
     # reassigns both (TcpStream connect's shape).
     var src = opaque(1000)
@@ -121,7 +121,7 @@ async def dead_branch_use_reassign(s: Slot) -> Int:
         if rounds >= 1:
             pending = False
         else:
-            await Park(s)
+            __await Park(s)
             rounds += 1
             var code = opaque(0)
             if code != 0:
@@ -157,6 +157,6 @@ def main():
     check("1 two values used after the loop  :", drive(two_live_out(s), s), 5005)
     check("2 one value used after the loop   :", drive(one_live_out(s), s), 50)
     check("3 return from inside the loop     :", drive(exit_inside(s), s), 5005)
-    check("4 await after the loop            :", drive(await_after_loop(s), s), 5005)
+    check("4 __await after the loop            :", drive(await_after_loop(s), s), 5005)
     check("5 dead branch uses+reassigns both :", drive(dead_branch_use_reassign(s), s), 1007)
     dealloc(cell^)

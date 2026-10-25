@@ -23,7 +23,11 @@ networking packages. The only pixi dependency is the pinned `mojo` toolchain.
 
 ## Toolchain
 
-- Pinned: **Mojo 1.1.0 (8189361e)** via `pixi.toml` (`mojo ==1.1.0`).
+- Pinned: **Mojo 1.2.0 (2016d0cd)** via `pixi.toml` (`mojo ==1.2.0`); built
+  and tested on 1.1.0 (8189361e) until 2026-10-25. 1.2 renamed the async
+  keywords to `__async`/`__await` (the bare words still compile, with an
+  "unstable" warning per use); the sources use the new spelling, so 1.1.0 and
+  compilers built from Mojo source before 2026-10-02 can no longer build them.
 - Candidate lane: `pixi run test-candidate` runs the tests and probes with a
   patched, source-built compiler: whichever build the http-mojo compiler lab
   currently records as validated (a sibling `../http-mojo` checkout, or
@@ -31,7 +35,9 @@ networking packages. The only pixi dependency is the pinned `mojo` toolchain.
   under the lab's lock. The release stays the default; the lane shows which
   envelope rules a candidate relaxes. With the lab's M4 build (patches
   through 0013) all tests pass, also at `-O0`/`-O2`, and every probe except
-  the raising-await crasher (c03) is correct (see `probes/README.md`).
+  the raising-await crasher (c03) is correct (see `probes/README.md`). That
+  build predates the keyword rename, so the lane now skips it until the lab
+  rebuilds from newer source.
 - ASAN lane: `pixi run sanitize` builds and runs every test with
   `--sanitize address` on the release compiler, linking an upstream
   compiler-rt ASAN runtime (the http-mojo lab's approach; Apple's runtime has
@@ -61,7 +67,7 @@ docs/                 this plan, handoff notes, evidence
 
 HTTP must not leak into the scheduler. Python must not enter any layer.
 
-## The async envelope (Mojo 1.1.0)
+## The async envelope (Mojo 1.1.0; rechecked on 1.2.0)
 
 Milestone 0 established what the 1.1.0 compiler lowers correctly. The runtime
 is designed to stay inside this envelope, and `probes/` pins it.
@@ -93,7 +99,8 @@ Details and reproductions: `probes/README.md`.
    if any path completes without suspending, infinite loop when it awaits
    another non-inlined child after a suspension, and its frame leaks after it
    completes. Compose with `@always_inline async def`, or `spawn` + `join`.
-4. `-O0` builds crash the compiler (stdlib bytecode use-list error).
+4. `-O0` builds crash the compiler (1.1.0: stdlib bytecode use-list error;
+   1.2.0: a segfault).
 5. Keeping a generic/union value (e.g. an `Optional` returned by an
    awaitable) in the coroutine frame across a later suspension: compiler
    crash or `'pop.union.bitcast' op operand #0 must be pointer to a
@@ -128,6 +135,16 @@ Details and reproductions: `probes/README.md`.
    through a method (`chunk.is_done()`) or keep it in a local (`done`).
    Found by the http-mojo compiler lab; this code base has no such loop (the
    loop conditions that read fields go through pointers).
+
+**Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
+1 is partly fixed (`for i in range(n)` around an `__await` now works;
+`range(a, b)` and iterating a `List` are still miscompiled, so the rule
+stands); rules 2-7 and 9 are unchanged, with p14 now reading garbage instead
+of 0 in one case. 1.2.0 also inlines fewer awaited children by itself:
+probes/p00 now hits crashers/c01 unless its child is `@always_inline`.
+Upstream has started replacing the coroutine frame construction (behind an
+off-by-default pass option as of October); none of the lab's patches has
+landed.
 
 **Status on the compiler-lab candidate** (not a release yet, so the rules
 above still apply to this code base): rules 1, 6 (field addresses after a
@@ -306,3 +323,7 @@ on macOS (thread contention on socket calls; see `bench/README.md`).
 - 2026-09-26: the timer heap stays lazy but is compacted once stale entries
   exceed 1,024 and half the heap; before, memory grew with request rate x
   timeout (135 MiB per worker at 220k req/s, 5 s idle timeout).
+- 2026-10-25: moved to Mojo 1.2.0 and the `__async`/`__await` spelling; all
+  tests pass, ASAN clean, no performance change beyond noise (scheduler
+  microbenchmarks equal or faster, HTTP throughput unchanged). The
+  envelope rules all stay (see above).

@@ -40,27 +40,27 @@ struct Park:
 
 
 @always_inline
-async def ai_leaf(x: Int, s: Slot) -> Int:
+__async def ai_leaf(x: Int, s: Slot) -> Int:
     var tag = String("leaf-") + String(x)  # destructible value before suspension
-    await Park(s)
+    __await Park(s)
     return x + tag.byte_length() - tag.byte_length() + 1
 
 
 @always_inline
-async def ai_middle(x: Int, flag: Bool, s: Slot) -> Int:
+__async def ai_middle(x: Int, flag: Bool, s: Slot) -> Int:
     var names: List[String] = ["a", "b"]  # List before first suspension
     if flag:  # conditional suspension
-        await Park(s)
-    var a = await ai_leaf(x, s)
-    var b = await ai_leaf(a, s)
+        __await Park(s)
+    var a = __await ai_leaf(x, s)
+    var b = __await ai_leaf(a, s)
     return b + len(names) - 2
 
 
-async def root_always_inline(s: Slot) -> Int:
+__async def root_always_inline(s: Slot) -> Int:
     var acc = 0
     var i = 0
     while i < 4:
-        acc += await ai_middle(i, i % 2 == 0, s)
+        acc += __await ai_middle(i, i % 2 == 0, s)
         i += 1
     return acc  # sum(i+2) for i<4 = 14
 

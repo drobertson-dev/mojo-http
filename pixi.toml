@@ -7,12 +7,13 @@ channels = ["https://conda.modular.com/max", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
-# Pinned toolchain. Everything else is Mojo stdlib + OS libraries via FFI.
-mojo = "==1.1.0"
+# Pinned toolchain (1.2.0: the __async/__await keyword spelling). Everything
+# else is Mojo stdlib + OS libraries via FFI.
+mojo = "==1.2.0"
 
 [tasks]
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
-lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo 1.1.0 async hazards (await in for, @no_inline async)" }
+lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo async hazards (__await in for, @no_inline __async def)" }
 probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
 check = { depends-on = ["lint", "test"], description = "Lint + tests" }
 sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }

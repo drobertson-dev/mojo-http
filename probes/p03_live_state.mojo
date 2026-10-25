@@ -40,49 +40,49 @@ struct Park:
 comptime Slot = Pointer[Int, MutUntrackedOrigin]
 
 
-async def for_range(s: Slot) -> Int:
+__async def for_range(s: Slot) -> Int:
     var acc = 0
     for i in range(3):
-        await Park(s)
+        __await Park(s)
         acc += i + 1
     return acc  # 6
 
 
-async def for_range_start_stop(s: Slot) -> Int:
+__async def for_range_start_stop(s: Slot) -> Int:
     var acc = 0
     for i in range(1, 4):
-        await Park(s)
+        __await Park(s)
         acc += i
     return acc  # 6
 
 
-async def for_list(s: Slot) -> Int:
+__async def for_list(s: Slot) -> Int:
     var xs: List[Int] = [1, 2, 3]
     var acc = 0
     for x in xs:
-        await Park(s)
+        __await Park(s)
         acc += x
     return acc  # 6
 
 
-async def for_list_index(s: Slot) -> Int:
+__async def for_list_index(s: Slot) -> Int:
     var xs: List[Int] = [1, 2, 3]
     var acc = 0
     var i = 0
     while i < len(xs):
-        await Park(s)
+        __await Park(s)
         acc += xs[i]
         i += 1
     return acc  # 6
 
 
-async def string_live(s: Slot) -> Int:
+__async def string_live(s: Slot) -> Int:
     var text = String("abc")
-    await Park(s)
+    __await Park(s)
     text += "def"
-    await Park(s)
+    __await Park(s)
     text += "g"
-    await Park(s)
+    __await Park(s)
     return text.byte_length() - 1  # 6
 
 
@@ -92,37 +92,37 @@ struct Pair(Copyable):
     var b: Int
 
 
-async def struct_live(s: Slot) -> Int:
+__async def struct_live(s: Slot) -> Int:
     var p = Pair(1, 2)
-    await Park(s)
+    __await Park(s)
     p.a += 1
-    await Park(s)
+    __await Park(s)
     p.b += 1
-    await Park(s)
+    __await Park(s)
     return p.a + p.b + 1  # 6
 
 
-async def branchy(s: Slot) -> Int:
+__async def branchy(s: Slot) -> Int:
     var acc = 0
     var i = 0
     while i < 3:
         if i % 2 == 0:
-            await Park(s)
+            __await Park(s)
             acc += 1
         else:
             acc += 2
-            await Park(s)
+            __await Park(s)
         i += 1
     return acc + 2  # 1+2+1+2 = 6
 
 
-async def nested_while(s: Slot) -> Int:
+__async def nested_while(s: Slot) -> Int:
     var acc = 0
     var i = 0
     while i < 3:
         var j = 0
         while j < 1:
-            await Park(s)
+            __await Park(s)
             acc += 2
             j += 1
         i += 1

@@ -5,21 +5,22 @@ servers (`bench/tools/*/`, standard library only) and the C syscall benchmark
 into `build/`; `pixi run build-examples` builds the Mojo servers;
 `pixi run bench-runtime` runs the scheduler microbenchmarks.
 
-Machine: Apple M4 (4 performance + 6 efficiency cores), macOS 27, Mojo 1.1.0,
+Machine: Apple M4 (4 performance + 6 efficiency cores), macOS 27,
 load generator on the same machine unless noted. Single run unless noted.
+Mojo 1.1.0 unless a section says 1.2.0 (the pinned toolchain since 2026-10-25).
 
 ## Runtime microbenchmarks (`bench/bench_runtime.mojo`)
 
 One executor, one thread, 1M operations each.
 
-| Benchmark | 2026-09-26 baseline | + inline result cells |
-|---|---|---|
-| spawn + run + reclaim (detached, 1M live at once) | 230 ns | 182 ns |
-| spawn + join (sequential) | 130 ns | **82 ns** |
-| yield (task switch) | 7.8 ns | 8.1 ns |
-| channel ping-pong round trip (2 switches) | 44 ns | 44 ns |
-| channel stream, capacity 128 | 10.3 ns | 9.7 ns |
-| timer insert + fire, 1M live timers (incl. spawn) | 459 ns | 466 ns |
+| Benchmark | 2026-09-26 baseline | + inline result cells | Mojo 1.2.0 (2026-10-25) |
+|---|---|---|---|
+| spawn + run + reclaim (detached, 1M live at once) | 230 ns | 182 ns | 168 ns |
+| spawn + join (sequential) | 130 ns | **82 ns** | 67 ns |
+| yield (task switch) | 7.8 ns | 8.1 ns | 7.9 ns |
+| channel ping-pong round trip (2 switches) | 44 ns | 44 ns | 27 ns |
+| channel stream, capacity 128 | 10.3 ns | 9.7 ns | 9.8 ns |
+| timer insert + fire, 1M live timers (incl. spawn) | 459 ns | 466 ns | 486 ns |
 
 Notes:
 - Reference points from `probes/p07_costs.mojo`: inline suspend+resume ~1.9
@@ -183,6 +184,21 @@ Fix: the executor counts entries whose wait ended another way
 live entries once stale ones exceed 1,024 and half the heap (amortized O(1)).
 After: 13 MiB flat at default timeouts, throughput unchanged (216-223k).
 `test_stale_timers_are_compacted` covers it.
+
+## Mojo 1.2.0 recheck (2026-10-25)
+
+Same client and method as the cross-check above, 64 connections, hello world,
+two trials each:
+
+| Workers | Pipelining | req/s | user us/resp | sys us/resp |
+|---|---|---|---|---|
+| 1 | 1 | 221-223k | 0.46-0.47 | 3.8 |
+| 1 | 8 | 532-534k | 0.31 | 1.55 |
+| 4 | 1 | 205k | 0.87 | 8.9 |
+| 4 | 8 | 620-624k | 0.47 | 4.7 |
+
+Unchanged from 1.1.0 within noise. The 1.2.0 microbenchmark column above is a
+single run; the timer row now includes the stale-timer bookkeeping.
 
 ## Ideas queued (measure first)
 

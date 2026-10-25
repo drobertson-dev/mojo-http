@@ -39,12 +39,12 @@ def new_shared(fd: Int, n: Int) -> SharedPtr:
 
 # ------------------------------------------------------------ start / stop
 
-async def idle_until_stopped(worker: Int, arg: Int) -> Int:
+__async def idle_until_stopped(worker: Int, arg: Int) -> Int:
     var sh = SharedPtr(unsafe_from_address=arg)
     sh[].executors[worker] = Int(current_executor())
     var ticks = 0
     while True:
-        var st = await sleep_ms(1)
+        var st = __await sleep_ms(1)
         if st == Status.CANCELLED:
             sh[].counts[worker] = ticks
             return 0
@@ -75,27 +75,27 @@ def test_workers_run_on_distinct_executors_and_stop() raises:
 
 # ------------------------------------------------------- shared listener
 
-async def echo_handler(s: TcpStream):
+__async def echo_handler(s: TcpStream):
     var buf = unsafe_alloc[UInt8](4096)
     var done = False
     while not done:
-        var r = await s.read(Int(buf), 4096)
+        var r = __await s.read(Int(buf), 4096)
         if not r.ok() or r.n == 0:
             done = True
         else:
-            var w = await s.write_all(Int(buf), r.n)
+            var w = __await s.write_all(Int(buf), r.n)
             done = not w.ok()
     s.close()
     buf.unsafe_free()
 
 
-async def accept_worker(worker: Int, arg: Int) -> Int:
+__async def accept_worker(worker: Int, arg: Int) -> Int:
     var sh = SharedPtr(unsafe_from_address=arg)
     var l = SharedListener(sh[].fd).attach()
     if l.src == 0:
         return 1
     while True:
-        var a = await l.accept()
+        var a = __await l.accept()
         if not a.ok():
             l.close()  # detaches this worker; the shared fd stays open
             return 0 if a.err == ERR_CANCELLED else 2
@@ -103,8 +103,8 @@ async def accept_worker(worker: Int, arg: Int) -> Int:
         spawn(echo_handler(a.stream)).detach()
 
 
-async def one_client(port: Int, id: Int, results: Channel[Int]):
-    var c = await connect("127.0.0.1", port, attempts=20)
+__async def one_client(port: Int, id: Int, results: Channel[Int]):
+    var c = __await connect("127.0.0.1", port, attempts=20)
     if not c.ok():
         _ = results.try_send(-1)
         return
@@ -112,21 +112,21 @@ async def one_client(port: Int, id: Int, results: Channel[Int]):
     var inb = unsafe_alloc[UInt8](64)
     var i = 0
     while i < 64:
-        out[i] = UInt8((id + i) & 0xFF)
+        out[unsafe_offset=i] = UInt8((id + i) & 0xFF)
         i += 1
     var round = 0
     var bad = 0
     while round < 5:
-        _ = await c.stream.write_all(Int(out), 64)
+        _ = __await c.stream.write_all(Int(out), 64)
         var got = 0
         var failed = False
         while got < 64 and not failed:
-            var r = await c.stream.read(Int(inb) + got, 64 - got)
+            var r = __await c.stream.read(Int(inb) + got, 64 - got)
             if r.ok() and r.n > 0:
                 got += r.n
             else:
                 failed = True
-        if failed or inb[0] != out[0] or inb[63] != out[63]:
+        if failed or inb[unsafe_offset=0] != out[unsafe_offset=0] or inb[unsafe_offset=63] != out[unsafe_offset=63]:
             bad += 1
         round += 1
     c.stream.close()
@@ -135,7 +135,7 @@ async def one_client(port: Int, id: Int, results: Channel[Int]):
     _ = results.try_send(1 if bad == 0 else 0)
 
 
-async def run_clients(port: Int, n: Int) -> Int:
+__async def run_clients(port: Int, n: Int) -> Int:
     var results = Channel[Int].create(n)
     var i = 0
     while i < n:
@@ -144,7 +144,7 @@ async def run_clients(port: Int, n: Int) -> Int:
     var ok = 0
     var k = 0
     while k < n:
-        _ = await results.ready()
+        _ = __await results.ready()
         if results.pop() == 1:
             ok += 1
         k += 1

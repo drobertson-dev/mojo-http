@@ -8,10 +8,10 @@ use-after-free.
 
 Operations are awaitables returning plain result structs:
 
-    var r = await stream.read(buf, len)          # IoResult: n bytes, 0 = EOF
-    var w = await stream.write_all(buf, len)     # all bytes or an error
-    var a = await listener.accept()              # AcceptResult
-    var c = await connect("127.0.0.1", port)     # ConnectResult
+    var r = __await stream.read(buf, len)          # IoResult: n bytes, 0 = EOF
+    var w = __await stream.write_all(buf, len)     # all bytes or an error
+    var a = __await listener.accept()              # AcceptResult
+    var c = __await connect("127.0.0.1", port)     # ConnectResult
 
 Each is built from a `@no_inline` step function (see "Operation steps" in
 runtime/io.mojo): the step tries the syscall and only registers a wait on

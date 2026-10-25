@@ -61,11 +61,11 @@ struct Recv:
 comptime ListPtr = Pointer[List[Int], MutUntrackedOrigin]
 
 
-async def consume_all(s: Slot, v: Slot, log: ListPtr) -> Int:
+__async def consume_all(s: Slot, v: Slot, log: ListPtr) -> Int:
     var count = 0
     var done = False
     while not done:
-        var r = await Recv(s, v)
+        var r = __await Recv(s, v)
         if r.ok():
             log[].append(r.value.value())
             count += 1

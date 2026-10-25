@@ -265,7 +265,7 @@ struct Executor(Movable):
         var coro: RaisingCoroutine[_, NoOrigins],
         out handle: RaisingJoinHandle[coro.type],
     ):
-        """Schedule an `async def ... raises` coroutine as a new task."""
+        """Schedule an `__async def ... raises` coroutine as a new task."""
         var addr = self._alloc_record()
         var r = rec_at(addr)
         var cell = _result_slot[coro.type](addr)
@@ -569,7 +569,7 @@ def _run_one(ex: ExecPtr, addr: Int):
     elif r[].state == TASK_RUNNING:
         abort(
             "mojo_http: task suspended without going through a runtime"
-            " awaitable (foreign await?)"
+            " awaitable (foreign __await?)"
         )
 
 
@@ -638,7 +638,7 @@ struct JoinHandle[T: Deinitable](Movable):
         _detach(self.rec, self.gen)
 
     def join(deinit self) -> Join[Self.T]:
-        """Awaitable for the task's result: `var v = await h^.join()`."""
+        """Awaitable for the task's result: `var v = __await h^.join()`."""
         return Join[Self.T](self.rec, self.gen)
 
     def detach(deinit self):
@@ -870,7 +870,7 @@ struct Runtime(Movable):
     def block_on_raising(
         mut self, var coro: RaisingCoroutine[...]
     ) raises -> coro.type where conforms_to(coro.type, Movable):
-        """Like `block_on` for `async def ... raises`; re-raises its error."""
+        """Like `block_on` for `__async def ... raises`; re-raises its error."""
         var h = self.executor()[]._spawn_raising_any(coro^)
         _ = run_executor(self.executor())
         if not h.is_finished():

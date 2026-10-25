@@ -7,22 +7,23 @@ thread, nonblocking kqueue I/O, and an HTTP/1.1 server on top.
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
 the operating system's own libraries (sockets, kqueue, pthreads) through FFI.
 No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
-parser. The only pixi dependency is the pinned toolchain, **Mojo 1.1.0
-(8189361e)**. It runs on the stock release compiler; no patched compiler is
-required.
+parser. The only pixi dependency is the pinned toolchain, **Mojo 1.2.0
+(2016d0cd)**. It runs on the stock release compiler; no patched compiler is
+required. Mojo 1.2 renamed the experimental async keywords to `__async` and
+`__await`, which this code uses.
 
 ```mojo
 from mojo_http.http import Request, Response, Stream, serve
 from mojo_http.runtime import sleep_ms
 
 
-async def ticker(s: Stream) -> Int:
+__async def ticker(s: Stream) -> Int:
     var i = 0
     while i < 5:
         var line = String("tick ", i, "\n")
-        if await s.send(line) != 0:
+        if __await s.send(line) != 0:
             return 1  # client went away
-        _ = await sleep_ms(200)
+        _ = __await sleep_ms(200)
         i += 1
     return 0
 
@@ -59,7 +60,7 @@ curl -N http://127.0.0.1:8080/stream
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
 | `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (needs an upstream compiler-rt; see `scripts/sanitize.sh`) |
 | `pixi run probes` | Re-check the compiler behaviour the runtime relies on (`probes/`) |
-| `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present |
+| `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present (needs a build from Mojo source of 2026-10-02 or later, for the `__async` keywords) |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 
@@ -120,17 +121,21 @@ mojo_http/http/       parser, chunked coding, server, streaming
 
 The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md).
 
-## Mojo 1.1.0 caveats
+## Mojo async caveats (1.1.0 and 1.2.0)
 
-Mojo's async lowering is unfinished: this project found silent miscompiles
-and compiler crashes. The runtime stays inside the subset that works, and
-`docs/PLAN.md` ("The async envelope") lists the rules for code written on top
-of it. The important ones:
+Mojo's async lowering is unfinished (Mojo 1.2 marks it unstable): this
+project found silent miscompiles and compiler crashes, and rechecked every
+one on 1.2.0, where all but one `for`-loop shape remain. The runtime stays
+inside the subset that works, and `docs/PLAN.md` ("The async envelope") lists
+the rules for code written on top of it. The important ones:
 
-- No `await` inside `for` loops; use `while` (`pixi run lint` checks this).
+- No `__await` inside `for` loops; use `while` (`pixi run lint` checks this).
+  1.2.0 fixes `for i in range(n)` but not `range(a, b)` or iterating a `List`.
 - In a loop that awaits, leave with `return` from inside the loop if more than
   one loop-modified value is needed afterwards.
-- Compose async helpers with `@always_inline async def`, or `spawn` + `join`.
+- Compose async helpers with `@always_inline __async def`, or `spawn` +
+  `join`. Mark them explicitly: 1.2.0 inlines fewer awaited children on its
+  own, and non-inlined children hit several of the bugs.
 - Awaited helpers cannot be `raises`; awaitables return statuses instead.
 - In a loop that reassigns a value with a destructor, don't read its fields
   directly before the reassignment (`while not chunk.done:`): 1.1.0 destroys
@@ -145,8 +150,10 @@ of it. The important ones:
 A parallel project, **http-mojo**, patched the Mojo compiler's coroutine
 lowering while this one was built on the release compiler. With its candidate
 compiler nearly all of the bugs above are fixed (see "Candidate compiler lane"
-in [`probes/README.md`](probes/README.md)); until such fixes ship in a Mojo
-release, the rules stand. The notes this project sent to that one, including
+in [`probes/README.md`](probes/README.md)); none of those fixes is upstream yet
+(checked against Modular's open-source compiler on 2026-10-25), so the rules
+stand. Modular's own async design work is tracked in modular/modular#7211.
+The notes this project sent to that one, including
 later corrections, are in [`docs/handoffs/`](docs/handoffs/).
 
 ## Repository layout

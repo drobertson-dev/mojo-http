@@ -18,12 +18,12 @@ struct Handle(TrivialRegisterPassable):
 
     def to_int(self) -> Int:
         var cell = self
-        return Pointer(to=cell).bitcast[Int]()[]
+        return Pointer(to=cell).unsafe_bitcast[Int]()[]
 
     @staticmethod
     def from_int(addr: Int) -> Handle:
         var cell = addr
-        return Pointer(to=cell).bitcast[Handle]()[]
+        return Pointer(to=cell).unsafe_bitcast[Handle]()[]
 
 
 struct Park:
@@ -45,16 +45,20 @@ struct Park:
         _suspend_async(body)
 
 
-async def leaf(slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+# Mojo 1.2.0 no longer inlines this child on its own; non-inlined, its
+# destructible temporaries before the first suspension (the print) hit
+# crashers/c01. Inlining keeps the probe inside the envelope.
+@always_inline
+__async def leaf(slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     print("  leaf: before park")
-    await Park(slot)
+    __await Park(slot)
     print("  leaf: resumed")
     return 5
 
 
-async def outer(slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def outer(slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     print("  outer: start")
-    var v = await leaf(slot)
+    var v = __await leaf(slot)
     print("  outer: leaf returned", v)
     return v * 2
 

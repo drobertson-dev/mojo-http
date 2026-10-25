@@ -46,12 +46,12 @@ struct Park:
 comptime Events = Pointer[List[Int], MutUntrackedOrigin]
 
 
-async def string_fields_in_loop(s: Slot, x: Int) -> Int:
+__async def string_fields_in_loop(s: Slot, x: Int) -> Int:
     var msg = String("hello ") + String(x)
     var total = 0
     var i = 0
     while i < 3:
-        await Park(s)
+        __await Park(s)
         total += msg.byte_length()  # String fields read after the suspension
         i += 1
     return total + Int(msg.unsafe_ptr()[unsafe_offset=0])  # and after the loop ('h' = 104)
@@ -64,19 +64,19 @@ struct Job:
         self.events = events
 
     @always_inline  # composition rule: awaited helpers are inlined
-    async def run(mut self, s: Slot) -> Int:
+    __async def run(mut self, s: Slot) -> Int:
         var i = 0
         while i < 2:
             self.events[].append(i)  # struct field read in the loop...
-            await Park(s)
+            __await Park(s)
             i += 1
         self.events[].append(2)  # ...and after it
         return len(self.events[])
 
 
-async def job_root(s: Slot, events: Events) -> Int:
+__async def job_root(s: Slot, events: Events) -> Int:
     var job = Job(events)
-    var n = await job.run(s)
+    var n = __await job.run(s)
     return n * 100 + events[][2]
 
 
@@ -103,7 +103,7 @@ def main():
     var cell = alloc(Layout[Int].single())
     var s = cell.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     s[] = 0
-    check("String fields after await in loop:", drive(string_fields_in_loop(s, 42), s), 3 * 8 + 104)
+    check("String fields after __await in loop:", drive(string_fields_in_loop(s, 42), s), 3 * 8 + 104)
     var events = List[Int]()
     var ep = Pointer(to=events).unsafe_origin_cast[MutUntrackedOrigin]()
     check("struct field in and after loop   :", drive(job_root(s, ep), s), 302)

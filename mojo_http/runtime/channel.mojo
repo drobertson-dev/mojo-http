@@ -4,14 +4,14 @@
 value) to heap state owned by whoever calls `free()`. Lifetime is explicit:
 close it when producers are done, free it when nobody uses it any more.
 
-Both directions are "await readiness, then transfer synchronously":
+Both directions are "__await readiness, then transfer synchronously":
 
-    if (await ch.reserve()).ok():   # room for one value
+    if (__await ch.reserve()).ok():   # room for one value
         ch.push(v^)
-    if (await ch.ready()).ok():     # at least one value buffered
+    if (__await ch.ready()).ok():     # at least one value buffered
         var v = ch.pop()
 
-With one executor per thread nothing can run between the await returning and
+With one executor per thread nothing can run between the __await returning and
 the synchronous call, so the transfer cannot fail. This shape is forced by
 Mojo 1.1.0: awaitables that carry a generic value across their suspension,
 or return one wrapped in an `Optional`, do not lower (crashers c05, c06).
@@ -199,9 +199,9 @@ struct Channel[T: Movable & Deinitable](TrivialRegisterPassable):
 
     def reserve(self) -> Reserve[Self.T]:
         """Awaitable: wait for room for one value. On OK, a `push` with no
-        `await` in between is guaranteed to succeed:
+        `__await` in between is guaranteed to succeed:
 
-            if (await ch.reserve()).ok():
+            if (__await ch.reserve()).ok():
                 ch.push(v^)
 
         (Mojo 1.1.0 cannot lower an awaitable that carries the value across

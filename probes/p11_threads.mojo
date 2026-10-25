@@ -49,12 +49,12 @@ struct Park:
         _suspend_async(body)
 
 
-async def job(x: Int, s: SlotPtr) -> Int:
+__async def job(x: Int, s: SlotPtr) -> Int:
     var text = String("job-") + String(x)
     var i = 0
     var acc = 0
     while i < 5:
-        await Park(s)
+        __await Park(s)
         acc += x
         i += 1
     return acc + text.byte_length() - text.byte_length()

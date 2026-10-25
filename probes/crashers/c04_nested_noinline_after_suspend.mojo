@@ -1,4 +1,4 @@
-# EXPECT: compiler crash (Mojo 1.1.0)
+# EXPECT: compiler crash (Mojo 1.1.0 and 1.2.0)
 # Nested non-inlined awaits: root -> middle (@no_inline) -> leaf (@no_inline),
 # where middle awaits leaf after its own first suspension. A variant that does
 # build (probes/p08_nested_noinline_loop.mojo) loops forever instead: middle's
@@ -41,21 +41,21 @@ struct Park:
 
 
 @no_inline
-async def leaf(x: Int, s: Slot) -> Int:
-    await Park(s)
+__async def leaf(x: Int, s: Slot) -> Int:
+    __await Park(s)
     return x + 1
 
 
 @no_inline
-async def middle(x: Int, s: Slot) -> Int:
-    await Park(s)
-    var a = await leaf(x, s)
-    var b = await leaf(a, s)
+__async def middle(x: Int, s: Slot) -> Int:
+    __await Park(s)
+    var a = __await leaf(x, s)
+    var b = __await leaf(a, s)
     return b
 
 
-async def root_noinline(s: Slot) -> Int:
-    return await middle(1, s)  # expect 3
+__async def root_noinline(s: Slot) -> Int:
+    return __await middle(1, s)  # expect 3
 
 
 def drive(var coro: Coroutine[Int, ...], s: Slot, name: StaticString):

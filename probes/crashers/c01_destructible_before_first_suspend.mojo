@@ -1,4 +1,4 @@
-# EXPECT: compiler crash (Mojo 1.1.0)
+# EXPECT: compiler crash (Mojo 1.1.0 and 1.2.0)
 # An awaited child that creates *and destroys* a destructible value before its
 # first suspension point crashes the compiler while generating its hot ramp.
 # The same code after the first `await`, or moved into a plain `def`, works.
@@ -15,16 +15,16 @@ def _handle(addr: Int) -> AnyCoroutine:
     return Pointer(to=cell).unsafe_bitcast[AnyCoroutine]()[]
 
 
-async def child(x: Int, s: Slot) -> Int:
+__async def child(x: Int, s: Slot) -> Int:
     var n = 0
     var t = String("a") + String(x)
     n = t.byte_length()  # last use of `t`: destroyed before the suspension
-    await Park(s)
+    __await Park(s)
     return x * 100 + n
 
 
-async def parent(n: Int, s: Slot) -> Int:
-    return await child(n, s)
+__async def parent(n: Int, s: Slot) -> Int:
+    return __await child(n, s)
 
 
 def main():

@@ -65,7 +65,7 @@ def make_or_null() -> Handle:
         return Handle(0, 0)
 
 
-async def reassigned_in_try(s: Slot) -> Int:
+__async def reassigned_in_try(s: Slot) -> Int:
     var h = Handle(0, 0)
     try:
         h = make(False)
@@ -77,11 +77,11 @@ async def reassigned_in_try(s: Slot) -> Int:
         if i >= 3:
             return total
         total += h.src + h.gen
-        await Park(s)
+        __await Park(s)
         i += 1
 
 
-async def reassigned_plain(s: Slot) -> Int:
+__async def reassigned_plain(s: Slot) -> Int:
     var h = Handle(0, 0)
     h = make_or_null()
     var total = 0
@@ -90,11 +90,11 @@ async def reassigned_plain(s: Slot) -> Int:
         if i >= 3:
             return total
         total += h.src + h.gen
-        await Park(s)
+        __await Park(s)
         i += 1
 
 
-async def assigned_once(s: Slot) -> Int:
+__async def assigned_once(s: Slot) -> Int:
     var h = make_or_null()
     var total = 0
     var i = 0
@@ -102,7 +102,7 @@ async def assigned_once(s: Slot) -> Int:
         if i >= 3:
             return total
         total += h.src + h.gen
-        await Park(s)
+        __await Park(s)
         i += 1
 
 

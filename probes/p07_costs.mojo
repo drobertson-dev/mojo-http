@@ -39,7 +39,7 @@ def _handle(addr: Int) -> AnyCoroutine:
 
 
 @no_inline
-async def _park(w: WaiterPtr):
+__async def _park(w: WaiterPtr):
     @always_inline
     def body(hdl: AnyCoroutine) {var}:
         var ctx = Pointer[_ChildCtx, MutUntrackedOrigin](
@@ -67,7 +67,7 @@ def plain(x: Int) -> Int:
     return x + 1
 
 
-async def tiny(x: Int) -> Int:
+__async def tiny(x: Int) -> Int:
     return x + 1
 
 
@@ -90,10 +90,10 @@ struct InlinePark:
         _suspend_async(body)
 
 
-async def inline_parker(n: Int, w: WaiterPtr) -> Int:
+__async def inline_parker(n: Int, w: WaiterPtr) -> Int:
     var i = 0
     while i < n:
-        await InlinePark(w)
+        __await InlinePark(w)
         i += 1
     return i
 
@@ -120,10 +120,10 @@ def opaque_free(p: Int):
     dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](count=64)))
 
 
-async def parker(n: Int, w: WaiterPtr) -> Int:
+__async def parker(n: Int, w: WaiterPtr) -> Int:
     var i = 0
     while i < n:
-        await _park(w)
+        __await _park(w)
         i += 1
     return i
 

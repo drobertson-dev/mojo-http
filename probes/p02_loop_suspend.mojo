@@ -38,58 +38,58 @@ struct Park:
         _suspend_async(body)
 
 
-async def child(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
-    await Park(slot)
+__async def child(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+    __await Park(slot)
     return x * 10
 
 
 @no_inline
-async def child_noinline(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
-    await Park(slot)
+__async def child_noinline(x: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+    __await Park(slot)
     return x * 10
 
 
 # A: for-range, await suspending child
-async def a_for_range(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def a_for_range(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     for i in range(n):
-        acc += await child(i, slot)
+        acc += __await child(i, slot)
     return acc
 
 
 # B: while loop, await suspending child
-async def b_while(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def b_while(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     var i = 0
     while i < n:
-        acc += await child(i, slot)
+        acc += __await child(i, slot)
         i += 1
     return acc
 
 
 # C: for-range, park directly (no child coroutine)
-async def c_for_direct(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def c_for_direct(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     for i in range(n):
-        await Park(slot)
+        __await Park(slot)
         acc += i * 10
     return acc
 
 
 # D: for-range, await @no_inline child
-async def d_for_noinline(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def d_for_noinline(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     for i in range(n):
-        acc += await child_noinline(i, slot)
+        acc += __await child_noinline(i, slot)
     return acc
 
 
 # E: while loop, park directly
-async def e_while_direct(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
+__async def e_while_direct(n: Int, slot: Pointer[Int, MutUntrackedOrigin]) -> Int:
     var acc = 0
     var i = 0
     while i < n:
-        await Park(slot)
+        __await Park(slot)
         acc += i * 10
         i += 1
     return acc

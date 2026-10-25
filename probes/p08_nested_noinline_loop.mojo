@@ -56,21 +56,21 @@ struct Suspend:
 
 
 @no_inline
-async def leaf(x: Int) -> Int:
-    await Suspend()
+__async def leaf(x: Int) -> Int:
+    __await Suspend()
     return x + 1
 
 
 @no_inline
-async def middle(x: Int) -> Int:
-    await Suspend()
-    var a = await leaf(x)
-    var b = await leaf(a)
+__async def middle(x: Int) -> Int:
+    __await Suspend()
+    var a = __await leaf(x)
+    var b = __await leaf(a)
     return b
 
 
-async def root() -> Int:
-    return await middle(1)
+__async def root() -> Int:
+    return __await middle(1)
 
 
 def main() raises:

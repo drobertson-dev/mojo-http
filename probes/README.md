@@ -1,9 +1,12 @@
-# Milestone 0 probes: the compiler/runtime boundary
+# Compiler probes: the compiler/runtime boundary
 
-Toolchain: **Mojo 1.1.0 (8189361e)**, macOS 27 arm64 (Apple M4). Re-run
-everything with `pixi run probes` after any toolchain change. Crashers in
-`crashers/` are expected to *fail to build*; the runner flags any that start
-building.
+Written against **Mojo 1.1.0 (8189361e)** and rechecked on **1.2.0
+(2016d0cd)**, macOS 27 arm64 (Apple M4); the "Findings" tables describe 1.1.0
+and "Rechecked on Mojo 1.2.0" lists what changed. Re-run everything with
+`pixi run probes` after any toolchain change. Crashers in `crashers/` are
+expected to *fail to build*; the runner flags any that start building (then
+check that they also run correctly). `repros/` holds runtime-level
+reproductions that need `-I <repo root>`.
 
 ## How coroutines lower (from `--emit llvm`, probe p00)
 
@@ -83,7 +86,38 @@ Also observed: `mojo build --no-optimization` crashes on these programs
 ("parsed use-list orders were invalid"), so there is no `-O0` escape hatch on
 1.1.0. (The candidate below builds and passes the whole test suite at `-O0`.)
 
+## Rechecked on Mojo 1.2.0 (2026-10-25)
+
+Sources now use the 1.2 keyword spelling (`__async`/`__await`). Everything
+not listed behaves as on 1.1.0.
+
+| Probe | 1.1.0 | 1.2.0 |
+|---|---|---|
+| p02 `for` + suspension (`for i in range(n)` shapes) | broken | correct |
+| p03 `for i in range(1, 4)`, `for x in List` across suspension | broken | still broken |
+| p06 park pattern in `for range` | broken | correct |
+| p00 nested child that prints before its first suspension | inlined, works | no longer inlined automatically: compiler crash (the c01 bug) unless the child is `@always_inline`, which the probe now is |
+| p01/p04 non-inlined suspending child | ~64 B leaked per await | same |
+| p08 nested non-inlined children | runaway loop | same |
+| p14 values used after a suspending loop | one reads 0 | same; case 4 reads garbage |
+| p16 fields read after an await in a loop | `does not dominate` | same |
+| p17 field read in a loop condition, value reassigned | destroyed twice | same |
+| c01, c02, c04, c05 | fail to build | same |
+| c03 awaited raising helper | fails to build | the old file (which never ran the coroutine) built; rewritten to run it, it fails as before (= modular/modular#7257, open) |
+| whole test suite at `-O0` | compiler crash | compiler crash (segfault) |
+
+Upstream status the same day: none of the compiler lab's patches is in
+Modular's open-source compiler; the coroutine frame construction is being
+replaced (new code behind an off-by-default option). Independently reported:
+#7257 (c03), #7361 (c02 in a raising coroutine), #6527 (`-O0`). Not reported
+by anyone yet: p14/r01, p04, p08, p16, p17.
+
 ## Candidate compiler lane
+
+Since the move to Mojo 1.2.0 the sources use `__async`/`__await`, which the
+lab's builds below (upstream source of 2026-09-25) cannot parse; the lane
+detects that and skips until the lab rebuilds from newer source. The results
+below are from before the rename.
 
 `pixi run test-candidate` reruns the tests and probes with the http-mojo
 compiler lab's validated source build: upstream revision `4685fc8` plus their

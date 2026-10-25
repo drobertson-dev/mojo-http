@@ -1,7 +1,8 @@
 #!/bin/sh
-# Rebuild and run every Milestone 0 probe; re-run after any toolchain bump.
-# Crashers are expected NOT to build on Mojo 1.1.0; a crasher that starts
-# building is good news and means the envelope in docs/PLAN.md can widen.
+# Rebuild and run every probe; re-run after any toolchain bump. Crashers are
+# expected NOT to build on the pinned release; a crasher that starts building
+# is good news (check its output: it should also run correctly) and means the
+# envelope in docs/PLAN.md can widen.
 # MOJO selects the compiler (default: `mojo` on PATH). Paths are absolute so
 # directory-changing launcher scripts work.
 set -u
@@ -29,7 +30,7 @@ for f in p*.mojo; do
     fi
 done
 
-echo "== crashers (expected to FAIL to build on 1.1.0)"
+echo "== crashers (expected to FAIL to build on the pinned release)"
 cd "$ROOT/probes/crashers" || exit 1
 for f in c*.mojo; do
     name=${f%.mojo}

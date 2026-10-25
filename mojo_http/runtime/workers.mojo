@@ -1,6 +1,6 @@
 """Worker groups: one executor per native thread, shared-nothing.
 
-    async def serve(worker: Int, arg: Int) -> Int: ...
+    __async def serve(worker: Int, arg: Int) -> Int: ...
 
     var group = WorkerGroup.start[serve](4, arg)
     ...
@@ -20,7 +20,7 @@ from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.tls import current_executor_addr
 from .executor import Runtime, exec_at, request_stop
 
-comptime WorkerMain = async def(Int, Int) thin -> Int
+comptime WorkerMain = __async def(Int, Int) thin -> Int
 """A worker's root task: `(worker_id, arg) -> exit code` (0 = success)."""
 
 

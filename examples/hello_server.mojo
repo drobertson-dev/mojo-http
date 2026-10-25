@@ -11,15 +11,15 @@ from mojo_http.http import Request, Response, Stream, serve
 from mojo_http.runtime import sleep_ms
 
 
-async def ticker(s: Stream) -> Int:
+__async def ticker(s: Stream) -> Int:
     """A slow streaming body: five lines, 200 ms apart, on the same worker
     that keeps serving every other connection meanwhile."""
     var i = 0
     while i < 5:
         var line = String("tick ", i, "\n")
-        if await s.send(line) != 0:
+        if __await s.send(line) != 0:
             return 1  # client went away
-        _ = await sleep_ms(200)
+        _ = __await sleep_ms(200)
         i += 1
     return 0
 

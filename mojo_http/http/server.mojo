@@ -23,7 +23,7 @@ Architecture:
 - Streaming responses: a handler calls `res.stream[producer]()`; the server
   sends the head (chunked for HTTP/1.1, close-delimited for 1.0), runs
   `producer(Stream)` as its own task on the same worker, and continues the
-  connection when it returns. The producer sends with `await s.send(...)`
+  connection when it returns. The producer sends with `__await s.send(...)`
   and may sleep or wait on channels between sends.
 """
 
@@ -61,7 +61,7 @@ from .parser import (
 from .response import DateCache, reason_phrase, unix_time_seconds
 
 comptime Handler = def(Request, Response) thin -> None
-comptime Streamer = async def(Stream) thin -> Int
+comptime Streamer = __async def(Stream) thin -> Int
 """A streaming body producer, run as its own task after the handler opts in
 with `Response.stream[producer]()`. Return 0 normally; any other value closes
 the connection after the stream ends."""
@@ -849,7 +849,7 @@ def _conn_free(addr: Int):
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
 
 
-async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
+__async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
     var c = _conn_new(src, gen, ctx)
     var code = _conn_step(c, False)
     while code == IO_PENDING:
@@ -895,14 +895,14 @@ def _ctx_connections(addr: Int) -> Int:
     return _ctx(addr)[].connections
 
 
-async def _http_worker(worker: Int, args: Int) -> Int:
+__async def _http_worker(worker: Int, args: Int) -> Int:
     var ctx = _ctx_new(args)
     var l = SharedListener(_ArgsPtr(unsafe_from_address=args)[].fd).attach()
     if l.src == 0:
         _ctx_free(ctx)
         return 1
     while True:
-        var a = await l.accept()
+        var a = __await l.accept()
         if a.ok():
             spawn(_serve_conn(a.stream.src, a.stream.gen, ctx)).detach()
         elif a.err == ERR_CANCELLED:
@@ -912,11 +912,11 @@ async def _http_worker(worker: Int, args: Int) -> Int:
             # task's sleep returns at once without suspending, which would
             # spin here without ever letting the connections run.)
             while _ctx_connections(ctx) > 0:
-                _ = await yield_now()
+                _ = __await yield_now()
             _ctx_free(ctx)
             return 0
         else:
-            _ = await sleep_ms(10)  # EMFILE etc.: back off
+            _ = __await sleep_ms(10)  # EMFILE etc.: back off
 
 
 struct HttpServer(Movable):

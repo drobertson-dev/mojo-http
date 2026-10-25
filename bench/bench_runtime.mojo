@@ -14,11 +14,11 @@ from mojo_http.runtime import (
 )
 
 
-async def nothing() -> Int:
+__async def nothing() -> Int:
     return 1
 
 
-async def spawn_detached(n: Int) -> Int:
+__async def spawn_detached(n: Int) -> Int:
     var i = 0
     while i < n:
         spawn(nothing()).detach()
@@ -26,73 +26,73 @@ async def spawn_detached(n: Int) -> Int:
     return n
 
 
-async def spawn_join(n: Int) -> Int:
+__async def spawn_join(n: Int) -> Int:
     var total = 0
     var i = 0
     while i < n:
-        total += await spawn(nothing()).join()
+        total += __await spawn(nothing()).join()
         i += 1
     return total
 
 
-async def yielder(n: Int) -> Int:
+__async def yielder(n: Int) -> Int:
     var i = 0
     while i < n:
-        _ = await yield_now()
+        _ = __await yield_now()
         i += 1
     return i
 
 
-async def two_yielders(n: Int) -> Int:
+__async def two_yielders(n: Int) -> Int:
     var a = spawn(yielder(n))
     var b = spawn(yielder(n))
-    return await a^.join() + await b^.join()
+    return __await a^.join() + __await b^.join()
 
 
-async def echo_side(inbox: Channel[Int], outbox: Channel[Int], n: Int) -> Int:
+__async def echo_side(inbox: Channel[Int], outbox: Channel[Int], n: Int) -> Int:
     var i = 0
     while i < n:
-        _ = await inbox.ready()
+        _ = __await inbox.ready()
         var v = inbox.pop()
-        _ = await outbox.reserve()
+        _ = __await outbox.reserve()
         outbox.push(v + 1)
         i += 1
     return i
 
 
-async def ping_pong(n: Int) -> Int:
+__async def ping_pong(n: Int) -> Int:
     var a = Channel[Int].create(1)
     var b = Channel[Int].create(1)
     var peer = spawn(echo_side(a, b, n))
     var v = 0
     var i = 0
     while i < n:
-        _ = await a.reserve()
+        _ = __await a.reserve()
         a.push(v)
-        _ = await b.ready()
+        _ = __await b.ready()
         v = b.pop()
         i += 1
-    _ = await peer^.join()
+    _ = __await peer^.join()
     a.free()
     b.free()
     return v
 
 
-async def producer(ch: Channel[Int], n: Int) -> Int:
+__async def producer(ch: Channel[Int], n: Int) -> Int:
     var i = 0
     while i < n:
-        _ = await ch.reserve()
+        _ = __await ch.reserve()
         ch.push(i)
         i += 1
     ch.close()
     return n
 
 
-async def consumer(ch: Channel[Int]) -> Int:
+__async def consumer(ch: Channel[Int]) -> Int:
     var total = 0
     var done = False
     while not done:
-        var st = await ch.ready()
+        var st = __await ch.ready()
         if st.ok():
             _ = ch.pop()
             total += 1
@@ -101,21 +101,21 @@ async def consumer(ch: Channel[Int]) -> Int:
     return total
 
 
-async def stream(n: Int, cap: Int) -> Int:
+__async def stream(n: Int, cap: Int) -> Int:
     var ch = Channel[Int].create(cap)
     var c = spawn(consumer(ch))
     var p = spawn(producer(ch, n))
-    _ = await p^.join()
-    var got = await c^.join()
+    _ = __await p^.join()
+    var got = __await c^.join()
     ch.free()
     return got
 
 
-async def timer_task(deadline: Int):
-    _ = await sleep_until(deadline)
+__async def timer_task(deadline: Int):
+    _ = __await sleep_until(deadline)
 
 
-async def many_timers(n: Int) -> Int:
+__async def many_timers(n: Int) -> Int:
     var base = now_ns()
     var i = 0
     while i < n:

@@ -3,7 +3,7 @@
 Everything here depends on Mojo 1.1.0 internals from `std.builtin._coroutine`.
 The behaviour relied on is pinned by `probes/` (see `probes/README.md`):
 
-- Calling an `async def` returns an unstarted frame. We install a result slot
+- Calling an `__async def` returns an unstarted frame. We install a result slot
   and a completion context `(callback, payload)`; on completion the frame
   writes its result and calls `callback(payload)`.
 - `_suspend_async(body)` runs `body(handle)` with the innermost suspended frame
@@ -79,7 +79,7 @@ def adopt(
     """Take ownership of an unstarted coroutine as a root frame.
 
     Args:
-        coro: The coroutine returned by calling an `async def`.
+        coro: The coroutine returned by calling an `__async def`.
         result_slot: Address of uninitialized storage for `coro.type`.
         cb: Called with `payload` when the coroutine completes.
         payload: Opaque value handed to `cb` (the task record address).
@@ -103,7 +103,7 @@ def adopt_raising(
     cb: CompletionFn,
     payload: Int,
 ) -> Int:
-    """Like `adopt`, for `async def ... raises`. On error the frame writes the
+    """Like `adopt`, for `__async def ... raises`. On error the frame writes the
     `Error` to `error_slot` instead of a result; check with `frame_raised`.
     """
     coro._set_result_slot(
