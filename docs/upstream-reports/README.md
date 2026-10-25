@@ -1,0 +1,22 @@
+# Bug reports for upstream Mojo
+
+Compiler bugs this project found that had no upstream issue as of 2026-10-25
+(all open and closed modular/modular issues mentioning async, coroutines or
+`await` were checked, plus targeted searches), written in the format of
+Modular's Mojo bug template, and comments for issues that already exist.
+**Status: not filed yet.**
+
+| Report | Symptom | Repro | On Mojo 1.2.0 | With the http-mojo patches |
+|---|---|---|---|---|
+| [01](01-loop-values-after-suspending-loop.md) | values modified in a loop that awaits read back wrong; `for` over `range(a, b)` hangs | [loop_values.mojo](repros/loop_values.mojo) | 5000 instead of 5005; hang | 5005, 50, 36 (patch 0005) |
+| [02](02-destructor-runs-twice-in-loop.md) | value destroyed twice; a variant hangs the compiler | [destroyed_twice.mojo](repros/destroyed_twice.mojo), [lifetime_hang.mojo](repros/lifetime_hang.mojo) | 8 drops for 4 copies; build never finishes | 5 drops; builds in 1 s (patch 0013) |
+| [03](03-awaited-child-frame-leak.md) | each await of a non-inlined suspending child leaks its frame | [frame_leak.mojo](repros/frame_leak.mojo) | 80 bytes per await | no growth (patch 0004) |
+
+[Comments for existing issues](comments-on-existing-issues.md): #7368 (same
+bug as probe p08, with patch 0002), #7257 (smaller variant), #7361 (the
+non-raising variant, with patch 0012), #6527 (the same store error at `-O3`).
+
+The repros use only the standard library (01 and 03 run on the stdlib AsyncRT
+via `_run`/`create_task`); they are not part of any test lane, and
+`lifetime_hang.mojo` deliberately never finishes compiling on 1.2.0. Before
+posting, replace `<this repo>` and `<http-mojo repo URL>` with public links.

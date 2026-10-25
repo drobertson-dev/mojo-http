@@ -1,0 +1,86 @@
+# Comments for existing upstream issues
+
+Short additions where this project has a reproduction or a patch that the
+issue doesn't. Replace `<this repo>` and `<http-mojo repo URL>` with the
+public links before posting.
+
+## modular/modular#7368 (awaited coroutine that suspends twice resumes at its first suspension forever)
+
+> Independent reproduction, without AsyncRT: a root awaiting a `@no_inline`
+> child that awaits another `@no_inline` child loops forever the same way
+> (`<this repo>/probes/p08_nested_noinline_loop.mojo`; still on Mojo 1.2.0).
+>
+> Your diagnosis matches what we found: the hot resume function never stores
+> the next state before re-suspending. A local patch that stores each
+> suspension's state in the hot resume, as `createColdResume` and
+> `createHotRamp` already do, fixes it:
+> `<http-mojo repo URL>/compiler-lab/patches/0002-save-hot-resume-state.patch`
+> (FileCheck test: `0003-hot-resume-state-test.patch`). A follow-up in the
+> same series, `0008-preserve-hot-ramp-site-ids.patch`, was needed when the
+> hot ramp is sliced: it must keep the complete function's suspension IDs, or
+> a branch can resume at the wrong site.
+
+## modular/modular#7257 (`pop.cast_from_builtin` crash when a raising coroutine awaits a small raising coroutine)
+
+> Still reproduces on Mojo 1.2.0 (2016d0cd). A smaller variant: the awaited
+> helper is `@always_inline`, never suspends, and the outer root is driven by
+> a custom executor rather than AsyncRT; same error at the default
+> optimization level
+> (`<this repo>/probes/crashers/c03_await_raising_helper.mojo`). So it doesn't
+> depend on AsyncRT, on a suspension inside the helper, or on inlining
+> decisions.
+
+## modular/modular#7361 (crash when a raising coroutine awaits one that can raise or return before its first suspend)
+
+> The `musttail` failure doesn't need `raises`. A non-raising `@no_inline`
+> child that can complete without suspending is enough, on 1.1.0 and 1.2.0:
+>
+> ```mojo
+> from std.builtin._coroutine import _coro_resume_fn
+>
+>
+> @no_inline
+> __async def child_sync(x: Int) -> Int:
+>     return x + 1
+>
+>
+> __async def parent(n: Int) -> Int:
+>     return __await child_sync(n)
+>
+>
+> def main():
+>     var result = 0
+>     var coro = parent(41)
+>     coro._set_result_slot(Pointer(to=result))
+>     coro._set_noop_callback()
+>     _coro_resume_fn(coro._handle)
+>     coro^._unsafe_force_deinit()
+>     print(result)  # expect 42
+> ```
+>
+> The hot ramp returns the frame pointer but `musttail`-calls the parent's
+> void resume, and simply dropping `musttail` would let the parent resume
+> before its child handle is stored. A local patch that detects functions
+> with a return reachable before a direct suspension and starts those
+> through the cold create + resume path (frame, result slots and parent
+> continuation published first) fixes the non-raising case; the repro prints
+> 42: `<http-mojo repo URL>/compiler-lab/patches/0012-publish-immediate-child-before-resume.patch`.
+> We have not tested it on the raising case in this issue.
+
+## modular/modular#6527 (`--no-optimization` crash on `for` + `await`)
+
+> The same `'pop.store' op failed to verify that pointer element type` also
+> happens at the default optimization level, without a `for` loop: an inline
+> awaitable with a suspending wait loop that returns early, whose result
+> struct holds an `Optional`, awaited in a loop
+> (`<this repo>/probes/crashers/c05_optional_result_wait_loop.mojo`; Mojo
+> 1.1.0 and 1.2.0; with an `Int` result it compiles). There the store is an
+> index through a `ui8` frame pointer, so it looks like the same family of
+> frame-slot type mismatch.
+>
+> A patch series that stores each spilled result in its own slot
+> (`<http-mojo repo URL>/compiler-lab/patches/0005-store-all-spilled-results.patch`)
+> makes that O3 repro compile and run correctly. It does not fix every
+> `-O0` case: a larger lifetime suite still fails at `-O0`/`-O2` with an
+> empty struct stored through a `scalar<index>` pointer, which is the exact
+> message in this issue.

@@ -40,6 +40,12 @@ def main() raises:
     serve(handle, "0.0.0.0", 8080, workers=4)
 ```
 
+**Status:** an experiment in what Mojo can do today, shared as-is. It is not
+maintained on any schedule and comes with no support commitment. Issues and
+pull requests are welcome, but may sit for a long time or go unanswered; forks
+are encouraged. Mojo's async support is itself experimental, so don't use this
+in production.
+
 ## Quick start
 
 Requires [pixi](https://pixi.sh) on macOS with Apple silicon. Linux support
@@ -154,7 +160,9 @@ in [`probes/README.md`](probes/README.md)); none of those fixes is upstream yet
 (checked against Modular's open-source compiler on 2026-10-25), so the rules
 stand. Modular's own async design work is tracked in modular/modular#7211.
 The notes this project sent to that one, including
-later corrections, are in [`docs/handoffs/`](docs/handoffs/).
+later corrections, are in [`docs/handoffs/`](docs/handoffs/), and bug
+reports for upstream Mojo (with reproductions) are in
+[`docs/upstream-reports/`](docs/upstream-reports/).
 
 ## Repository layout
 
@@ -166,7 +174,8 @@ probes/           compiler probes, crashers and runtime-level repros
 bench/            microbenchmarks, results history, load tools (Go, C)
 tools/            the async-hazard lint
 scripts/          ASAN and candidate-compiler lanes, tool builds
-docs/             plan and decisions, handoff notes, evidence
+docs/             plan and decisions, handoff notes, upstream bug reports,
+                  evidence
 ```
 
 ## License
