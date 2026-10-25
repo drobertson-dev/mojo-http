@@ -137,7 +137,8 @@ adjustment in the dry run, before marking demand, fixes both (4 copies,
 5 drops; repro 2 compiles in about a second), with an `ownership_cf.mojo`
 FileCheck regression and all existing ownership fixtures passing. Builds of
 the same series with and without this patch differ exactly here: without it
-repro 2 hits the assertion above, with it repro 2 compiles.
+repro 2 hits the assertion above, with it repro 2 compiles. Both repros are
+also correct with the series rebased onto `mojo/v1.2.0` (527d069ee1).
 `<http-mojo repo URL>/compiler-lab/patches/0013-match-lifetime-dry-run-aggregate-demand.patch`.
 
 ### System information

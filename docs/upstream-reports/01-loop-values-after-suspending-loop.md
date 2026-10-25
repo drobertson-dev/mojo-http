@@ -87,7 +87,8 @@ assertions off, the others are read back from slots that were never written.
 A local patch that stores every result through the same per-value mapping,
 with a FileCheck regression in `lower-async-functions.mlir`, is part of a
 patch series under which the repro prints 5005 / 50 / 36 (tested with the
-whole series on its base revision, 4685fc8, not this patch alone):
+whole series, not this patch alone, on base revision 4685fc8 and rebased onto
+`mojo/v1.2.0`, 527d069ee1):
 `<http-mojo repo URL>/compiler-lab/patches/0005-store-all-spilled-results.patch`.
 
 Workaround: leave such loops with a `return` from inside the loop, or keep at

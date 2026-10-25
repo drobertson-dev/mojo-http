@@ -114,10 +114,13 @@ by anyone yet: p14/r01, p04, p08, p16, p17.
 
 ## Candidate compiler lane
 
-Since the move to Mojo 1.2.0 the sources use `__async`/`__await`, which the
-lab's builds below (upstream source of 2026-09-25) cannot parse; the lane
-detects that and skips until the lab rebuilds from newer source. The results
-below are from before the rename.
+Current (2026-10-25): the lab's series rebased onto the `mojo/v1.2.0` tag
+(527d069ee1; compiler `4280c28f...`, frozen as `mojo12-frozen-4280c28f`).
+With it all 71 tests pass, and every probe and crasher is correct except c03
+(awaited raising helper; the lab's fix for it is not in this build yet) and
+p06 (double free, expected after 0004). The upstream-report repros are all
+correct on it too. The older tables below are for the lab's builds from
+source of 2026-09-25 (bare `async`/`await` era).
 
 `pixi run test-candidate` reruns the tests and probes with the http-mojo
 compiler lab's validated source build: upstream revision `4685fc8` plus their

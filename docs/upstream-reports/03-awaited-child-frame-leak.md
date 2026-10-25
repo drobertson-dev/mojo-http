@@ -97,8 +97,8 @@ afterwards, so its `pop.aligned_free` is never emitted.
 A local one-line patch adds `DestroyOp::create(builder,
 partiallyLoweredHotInvoke->getResult(0))` after the results are retrieved,
 with a FileCheck line requiring the `pop.aligned_free`. Built with the patch
-series that contains it (base revision 4685fc8), the repro shows no growth
-for either variant:
+series that contains it (base revision 4685fc8, and rebased onto
+`mojo/v1.2.0`, 527d069ee1), the repro shows no growth for either variant:
 `<http-mojo repo URL>/compiler-lab/patches/0004-reclaim-hot-child-frame.patch`.
 Note that code which works around the leak by freeing the child frame itself
 then double-frees.
