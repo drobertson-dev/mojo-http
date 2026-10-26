@@ -81,3 +81,15 @@ worker, 51-75k for Go, with Go called "oddly low") were measured while the
 lab's VM rebuilt LLVM/MLIR on the same host for about 40 minutes. Both
 servers were starved of CPU. The two VMs share the Mac's cores, so a
 benchmark in one is only valid while the other is idle.
+
+## P9. Pipelining was limited by one send per response
+
+With 8-deep pipelining the server read eight requests per `recv` but still
+made one `send` per response. Appending responses while more requests are
+buffered, and sending the batch before waiting for input, cut that to one
+`send` per batch: 2.3-3.2x the throughput at depths 8 and 16 on Linux, with
+unpipelined traffic unchanged (2026-10-26; [`bench/README.md`](../../bench/README.md)).
+The rule that makes it safe is that nothing pending waits on the client:
+the batch goes out before any read wait, at EOF, and before a 100-continue
+or a streamed body. Two of the new tests fail if either flush is missing.
+

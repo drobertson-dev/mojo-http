@@ -58,7 +58,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 71 tests
+pixi run check                 # lint + all 76 tests
 pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
@@ -97,8 +97,9 @@ caveats in [`bench/README.md`](bench/README.md)):
 - Task switch ~8 ns, spawn + join ~82 ns, channel message ~10 ns.
 - HTTP hello world, 64 keep-alive connections, one worker: **~220-230k
   req/s vs Go `net/http` at GOMAXPROCS=1 ~173k**, at ~4.3 us of server CPU per
-  response (0.44 us of it in user space). Pipelined x8: ~535k on one worker,
-  ~620k on four.
+  response (0.44 us of it in user space). Pipelined x8 before responses were
+  coalesced: ~535k on one worker, ~620k on four (coalescing roughly triples
+  this; to be re-measured on an idle host).
 - CPU-bound work scales 3.66x on 4 workers.
 - Ordinary (un-pipelined) request/response throughput flattens near 200k
   req/s for every server tried on one machine, Go included: the shared host
@@ -106,7 +107,9 @@ caveats in [`bench/README.md`](bench/README.md)):
   a separate client machine to measure.
 - Linux (an OrbStack VM on the same M4, 9 vCPUs, load generator inside the
   VM): ~640k req/s on one worker and ~1.2M on four, against Go `net/http` at
-  ~210k (one core) and ~320k (four); pipelined x8 ~870k and ~2.7M. Server CPU
+  ~210k (one core) and ~320k (four). Pipelined, with the responses to each
+  batch sent in one write: x8 ~2.15M on one worker and ~6M on four, x16
+  ~8.3M on four. Server CPU
   per response is 1.3-2 us there, against ~4.3 us on macOS. The macOS ceiling
   near 200k is gone, which fits the host diagnosis above. Proper Linux
   numbers still need real machines and a separate client.

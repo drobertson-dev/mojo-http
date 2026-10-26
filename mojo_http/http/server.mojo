@@ -134,6 +134,13 @@ comptime S_WRITE = 4
 comptime S_CLOSE = 5
 comptime S_STREAM_HEAD = 6
 comptime S_STREAM_WAIT = 7
+comptime S_FLUSH = 8
+"""Sending pipelined responses before waiting for more input."""
+
+comptime _NEED_FLUSH = -(1 << 59)
+"""`_recv` result: it would wait for input while responses are pending."""
+comptime _COALESCE_MAX = 64 * 1024
+"""Pending pipelined responses are sent once they reach this many bytes."""
 
 
 struct Conn(Movable):
@@ -165,6 +172,8 @@ struct Conn(Movable):
     var stream_chunked: Bool
     var stream_task: RawTask
     var stream_out: ByteBuf
+    var flush_return: Int
+    """State to resume after S_FLUSH."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int):
         self.src = src
@@ -192,6 +201,7 @@ struct Conn(Movable):
         self.stream_chunked = True
         self.stream_task = RawTask(0, 0)
         self.stream_out = ByteBuf(256)
+        self.flush_return = S_HEAD
 
 
 comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
@@ -424,12 +434,16 @@ struct StreamSend:
 
 def _recv(c: ConnPtr, want: Int) -> Int:
     """Read into the input buffer: bytes read, 0 at EOF, IO_PENDING, or an
-    error code. Waits (with the connection's deadline) on EAGAIN."""
+    error code. Waits (with the connection's deadline) on EAGAIN, except
+    that it returns _NEED_FLUSH instead while responses to pipelined
+    requests are still pending: those go out before any read wait."""
     var s = src_at(c[].src)
     if s[].gen != c[].gen or not s[].open:
         return ERR_CLOSED
     while True:
         if not s[].readable:
+            if c[].out.readable() > 0:
+                return _NEED_FLUSH
             return io_begin_wait[False](c[].src, c[].deadline)
         c[].inbuf.reserve(want)
         var room = c[].inbuf.writable()
@@ -520,9 +534,10 @@ def _now_ns(c: ConnPtr) -> Int:
 
 
 def _begin_response(c: ConnPtr, code: Int):
+    """Start a response in `out`, after any pipelined responses still
+    pending there."""
     var ctx = _ctx(c[].ctx)
     ctx[].date.refresh(unix_time_seconds())
-    c[].out.clear()
     c[].out.append_str("HTTP/1.1 ")
     c[].out.append_int(code)
     c[].out.append_byte(UInt8(ord(" ")))
@@ -616,11 +631,7 @@ def _dispatch(ca: Int):
     if c[].streaming and not (code == 204 or code == 304):
         _assemble_stream_head(c)
         if c[].is_head:
-            if c[].stream_chunked:
-                c[].out.append_str("0\r\n\r\n")  # (unused by HEAD clients)
-                c[].out.clear()
-                _assemble_stream_head(c)
-            c[].streaming = False
+            c[].streaming = False  # the head is the whole HEAD response
             c[].state = S_WRITE
         else:
             c[].state = S_STREAM_HEAD
@@ -635,7 +646,6 @@ def _start_next_request(c: ConnPtr):
     so every request head starts at offset 0."""
     c[].inbuf.consume(c[].req_end)
     c[].inbuf.compact()
-    c[].out.clear()
     c[].head.reset()
     c[].dec.reset()
     c[].scan = 0
@@ -647,13 +657,36 @@ def _start_next_request(c: ConnPtr):
     c[].streamer = _no_stream
     c[].stream_task = RawTask(0, 0)
     c[].request_started = c[].inbuf.readable() > 0
+    _set_read_deadline(c)
+    c[].state = S_HEAD
+
+
+def _set_read_deadline(c: ConnPtr):
+    """Request timeout once the next request's first byte is here, idle
+    timeout before that."""
     var cfg = _ctx(c[].ctx)[].config
     var now = _now_ns(c)
     if c[].request_started:
         c[].deadline = now + cfg.request_timeout_ms * 1_000_000
     else:
         c[].deadline = now + cfg.idle_timeout_ms * 1_000_000
-    c[].state = S_HEAD
+
+
+def _begin_flush(c: ConnPtr):
+    """Send the pending responses (write timeout), then resume reading."""
+    c[].flush_return = c[].state
+    c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    c[].state = S_FLUSH
+
+
+def _on_eof(c: ConnPtr):
+    """The peer finished sending: answer what it already sent, then close."""
+    if c[].out.readable() > 0:
+        c[].keep_alive = False
+        c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+        c[].state = S_WRITE
+    else:
+        c[].state = S_CLOSE
 
 
 # --------------------------------------------------------------------------
@@ -700,11 +733,14 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 var r = _recv(c, 4096)
                 if r == IO_PENDING:
                     return IO_PENDING
+                if r == _NEED_FLUSH:
+                    _begin_flush(c)
+                    continue
                 if r > 0 and not c[].request_started:
                     c[].request_started = True
                     c[].deadline = _now_ns(c) + cfg.request_timeout_ms * 1_000_000
                 if r == 0:
-                    c[].state = S_CLOSE  # EOF (clean between requests)
+                    _on_eof(c)  # clean between requests
                 elif r < 0:
                     _on_wait_failure(c, r)
                 continue
@@ -726,7 +762,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].body_pos = end
                 var have_body = avail > end
                 if h[].expect_continue and not have_body:
-                    c[].out.clear()
+                    # Queued behind any pending pipelined responses.
                     c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
                     c[].state = S_CONTINUE
                 else:
@@ -777,8 +813,10 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             var r = _recv(c, want)
             if r == IO_PENDING:
                 return IO_PENDING
-            if r == 0:
-                c[].state = S_CLOSE  # peer gave up mid-body
+            if r == _NEED_FLUSH:
+                _begin_flush(c)
+            elif r == 0:
+                _on_eof(c)  # peer gave up mid-body; earlier answers still go out
             elif r < 0:
                 _on_wait_failure(c, r)
         elif st == S_DISPATCH:
@@ -809,16 +847,37 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
             c[].state = S_WRITE
         elif st == S_WRITE:
+            if (
+                c[].keep_alive
+                and c[].inbuf.readable() > c[].req_end
+                and c[].out.readable() < _COALESCE_MAX
+            ):
+                # The next pipelined request is already buffered: answer it
+                # first and send the responses together. They go out before
+                # any wait for input (_recv) or at EOF.
+                _start_next_request(c)
+            else:
+                var r = _send_out(c)
+                if r == IO_PENDING:
+                    return IO_PENDING
+                if r < 0 or not c[].keep_alive:
+                    c[].state = S_CLOSE
+                    continue
+                c[].out.clear()
+                _start_next_request(c)
+            # Pipelined or back-to-back requests still let others run.
+            if io_budget_yield(ex):
+                return IO_PENDING
+        elif st == S_FLUSH:
             var r = _send_out(c)
             if r == IO_PENDING:
                 return IO_PENDING
-            if r < 0 or not c[].keep_alive:
+            if r < 0:
                 c[].state = S_CLOSE
-            else:
-                _start_next_request(c)
-                # Pipelined or back-to-back requests still let others run.
-                if io_budget_yield(ex):
-                    return IO_PENDING
+                continue
+            c[].out.clear()
+            _set_read_deadline(c)
+            c[].state = c[].flush_return
         else:
             TcpStream(c[].src, c[].gen).close()
             return 0

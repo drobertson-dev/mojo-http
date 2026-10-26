@@ -311,8 +311,7 @@ Done so far: timer-heap compaction (flat memory under load), `kevent64` with
 immediate polls, poll-failure reporting, an AddressSanitizer lane, and
 same-client comparisons against Go and the http-mojo server
 (`bench/README.md`). Queued, measure first: SIMD head scanning (line splitting
-is ~55% of parsing a 645-byte head), coalescing pipelined responses into one
-write, request-body streaming, a timing wheel, and a one-process-per-core mode
+is ~55% of parsing a 645-byte head), request-body streaming, a timing wheel, and a one-process-per-core mode
 on macOS (thread contention on socket calls; see `bench/README.md`).
 
 ## Next milestones (agreed 2026-10-25)
@@ -335,9 +334,15 @@ Principles for all of it:
 Baseline (OrbStack VM, client inside it, idle host): one worker ~640k req/s
 at 1.3 us of server CPU per response, exactly one `recv` and one `send` per
 response.
-1. **Coalesce pipelined responses into one write.** When the read buffer
-   holds several complete requests, run each handler and append its response
-   to the write buffer, then send once. Measure at pipeline depths 8 and 16.
+1. **Coalesce pipelined responses into one write.** *Done 2026-10-26.*
+   While more pipelined bytes are buffered, each keep-alive response is
+   appended to the output buffer instead of sent; everything pending goes
+   out before any wait for input, at EOF, before a 100-continue or a
+   streamed body, or at 64 KiB. One `send` per batch (0.125 per response at
+   depth 8, was 1.0); Linux throughput x2.3-3.2 at depths 8 and 16,
+   unpipelined unchanged (`bench/README.md`). Five new HTTP tests, two of
+   them checked to fail on a broken flush (no flush before a read wait; EOF
+   closing with responses pending).
 2. **One `SO_REUSEPORT` listener per worker on Linux**, so the kernel spreads
    connections and only one worker wakes per connection. macOS keeps the
    shared listener (as far as we know its `SO_REUSEPORT` doesn't balance;

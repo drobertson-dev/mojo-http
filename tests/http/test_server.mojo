@@ -2,6 +2,7 @@
 # Clients are raw TCP so tests control exactly what goes on the wire.
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.time import sleep
 
 from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
 from mojo_http.http.buffer import ByteBuf
@@ -54,6 +55,9 @@ def handler(req: Request, res: Response):
         res.stream[slow_ticker]()
     elif path == "/endless":
         res.stream[endless]()
+    elif path == "/block":
+        sleep(0.2)  # blocks the worker thread: lets input pile up meanwhile
+        res.text("late")
     elif path == "/bad-header":
         res.header("X-Evil", "a\r\nInjected: yes")
         res.text("ok")
@@ -125,6 +129,11 @@ def buf_has_response(addr: Int, body_len: Int) -> Bool:
 
 
 @no_inline
+def buf_contains(addr: Int, text: StringSpan) -> Bool:
+    return BufPtr(unsafe_from_address=addr)[].to_string().find(text) != -1
+
+
+@no_inline
 def take_buf(addr: Int) -> String:
     var p = BufPtr(unsafe_from_address=addr)
     var s = p[].to_string()
@@ -134,10 +143,11 @@ def take_buf(addr: Int) -> String:
 
 
 __async def exchange(
-    port: Int, req: String, chunk: Int, delay_ms: Int, deadline_ms: Int
+    port: Int, req: String, chunk: Int, delay_ms: Int, deadline_ms: Int, half_close: Bool
 ) -> String:
-    """Send `req` (in `chunk`-byte pieces, `delay_ms` apart), then read
-    until the server closes or the deadline passes."""
+    """Send `req` (in `chunk`-byte pieces, `delay_ms` apart), optionally
+    shut down the sending side, then read until the server closes or the
+    deadline passes."""
     # Take the String's address/length before the first await: reading its
     # fields after a suspension trips the pinned compiler's field-address
     # lowering. (`req` is borrowed from block_on's caller, so it stays alive.)
@@ -153,6 +163,8 @@ __async def exchange(
         sent += k
         if delay_ms > 0:
             _ = __await sleep_ms(delay_ms)
+    if half_close:
+        c.stream.shutdown_write()
     var buf = alloc_buf()
     var deadline = now_ns() + deadline_ms * 1_000_000
     while True:
@@ -164,9 +176,16 @@ __async def exchange(
         buf_commit(buf, r.n)
 
 
-def run_exchange(port: Int, req: String, chunk: Int = 1 << 30, delay_ms: Int = 0, deadline_ms: Int = 3000) -> String:
+def run_exchange(
+    port: Int,
+    req: String,
+    chunk: Int = 1 << 30,
+    delay_ms: Int = 0,
+    deadline_ms: Int = 3000,
+    half_close: Bool = False,
+) -> String:
     var rt = Runtime()
-    return rt.block_on(exchange(port, req, chunk, delay_ms, deadline_ms))
+    return rt.block_on(exchange(port, req, chunk, delay_ms, deadline_ms, half_close))
 
 
 def count(s: String, sub: StringSpan) -> Int:
@@ -213,6 +232,187 @@ def test_pipelined_requests_in_order() raises:
     var b = resp.find("two")
     var c = resp.find("three")
     assert_true(a != -1 and a < b and b < c, resp)
+
+
+def in_order(resp: String, markers: List[String]) -> Bool:
+    var at = 0
+    for m in markers:
+        var i = resp.find(m, at)
+        if i == -1:
+            return False
+        at = i + m.byte_length()
+    return True
+
+
+def test_many_pipelined_requests_in_order() raises:
+    # Enough responses to pass the coalescing limit and the per-task budget
+    # while responses are pending.
+    var server = start_server()
+    var req = String()
+    var markers = List[String]()
+    for i in range(1000):
+        var m = String("q", i, "z")
+        req += String("GET /query?", m, " HTTP/1.1\r\nHost: t\r\n")
+        if i == 999:
+            req += "Connection: close\r\n"
+        req += "\r\n"
+        markers.append(m^)
+    var resp = run_exchange(server.port(), req, deadline_ms=10_000)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 1000)
+    assert_true(in_order(resp, markers), "responses out of order")
+
+
+comptime HALF_CLOSE_REQS = "GET /query?one HTTP/1.1\r\nHost: t\r\n\r\nGET /query?two HTTP/1.1\r\nHost: t\r\n\r\nGET /query?three HTTP/1.1\r\nHost: t\r\n\r\nGET /query?four HTTP/1.1\r\nHo"
+comptime BLOCK_REQ = "GET /block HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+
+
+__async def half_close_client(port: Int) -> String:
+    """Three keep-alive requests, a truncated fourth and a FIN, sent while
+    the only worker is busy, so the server reads them and the EOF together."""
+    var b = __await connect("127.0.0.1", port, attempts=5)
+    _ = __await sleep_ms(20)  # accepted
+    var a = __await connect("127.0.0.1", port, attempts=5)
+    _ = __await sleep_ms(20)
+    _ = __await a.stream.write_all(Int(BLOCK_REQ.ptr()), BLOCK_REQ.byte_length())
+    _ = __await sleep_ms(50)  # the worker is now inside the 200 ms handler
+    _ = __await b.stream.write_all(Int(HALF_CLOSE_REQS.ptr()), HALF_CLOSE_REQS.byte_length())
+    b.stream.shutdown_write()
+    a.stream.close()  # its response doesn't matter
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await b.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            b.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def test_pipelined_then_half_close_answers_everything() raises:
+    # The client gives up halfway through a fourth request: the three
+    # complete ones read with it are still answered before the server closes.
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=1)
+    var rt = Runtime()
+    var resp = rt.block_on(half_close_client(server.port()))
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 3)
+    var markers = List[String]()
+    markers.append("one")
+    markers.append("two")
+    markers.append("three")
+    assert_true(in_order(resp, markers), resp)
+
+
+comptime SPLIT_PART1 = "GET /query?first HTTP/1.1\r\nHost: t\r\n\r\nGET /query?sec"
+comptime SPLIT_PART2 = "ond HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+
+
+__async def split_pipeline_client(port: Int) -> String:
+    """Request 1 plus half of request 2; the rest only after response 1."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(Int(SPLIT_PART1.ptr()), SPLIT_PART1.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 1_000_000_000
+    while not buf_has_response(buf, 5):
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return "NO-FIRST-RESPONSE: " + take_buf(buf)
+        buf_commit(buf, r.n)
+    _ = __await c.stream.write_all(Int(SPLIT_PART2.ptr()), SPLIT_PART2.byte_length())
+    var deadline2 = now_ns() + 2_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline2)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def test_pending_response_sent_before_waiting_for_input() raises:
+    # A response held back for coalescing must not wait for the next
+    # request's missing bytes: the client sends those only after reading it.
+    var server = start_server()
+    var rt = Runtime()
+    var resp = rt.block_on(split_pipeline_client(server.port()))
+    server.stop()
+    _ = server.join()
+    assert_false(resp.startswith("NO-FIRST-RESPONSE"), resp)
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
+    assert_true(resp.find("first") < resp.find("second"), resp)
+
+
+comptime PIPE_EXPECT = "GET /query?one HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+
+
+__async def pipelined_expect_client(port: Int) -> String:
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(Int(PIPE_EXPECT.ptr()), PIPE_EXPECT.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 2_000_000_000
+    while not buf_contains(buf, "100 Continue\r\n\r\n"):
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return "NO-100: " + take_buf(buf)
+        buf_commit(buf, r.n)
+    _ = __await c.stream.write_all(Int(EXPECT_BODY.ptr()), 5)
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def test_pipelined_expect_100_continue_after_pending_response() raises:
+    var server = start_server()
+    var rt = Runtime()
+    var resp = rt.block_on(pipelined_expect_client(server.port()))
+    server.stop()
+    _ = server.join()
+    assert_false(resp.startswith("NO-100"), resp)
+    var markers = List[String]()
+    markers.append("\r\n\r\none")
+    markers.append("HTTP/1.1 100 Continue\r\n\r\n")
+    markers.append("\r\n\r\nhello")
+    assert_true(in_order(resp, markers), resp)
+
+
+def test_pipelined_around_streams() raises:
+    var server = start_server()
+    var req = String()
+    req += "GET / HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /stream HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "HEAD /stream HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /query?after HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 4)
+    var markers = List[String]()
+    markers.append("Hello")
+    markers.append("head;")
+    markers.append("t3;")
+    markers.append("0\r\n\r\n")
+    markers.append("HTTP/1.1 200 OK")  # the HEAD response: headers only
+    markers.append("Transfer-Encoding: chunked\r\n")
+    markers.append("after")
+    assert_true(in_order(resp, markers), resp)
+    assert_equal(count(resp, "head;"), 1)  # no body for HEAD
+    assert_true(resp.endswith("after"), resp)
 
 
 def test_request_delivered_byte_by_byte() raises:

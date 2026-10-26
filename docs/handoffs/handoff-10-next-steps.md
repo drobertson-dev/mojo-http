@@ -68,3 +68,13 @@ rule to "the integer is used in a later state" wouldn't help here, since it
 is. Our view: 24 bytes per streaming task isn't worth much effort, but over
 to you. We can also stop passing `data` to the resumed step on our side.
 
+## FYI: M6.1 result (pipelined responses in one write)
+
+mojo-http now appends each keep-alive response while more pipelined bytes
+are buffered, and sends the batch before any wait for input, at EOF, before
+a 100-continue or a streamed body, or at 64 KiB. One `send` per batch (0.125
+per response at depth 8, was 1.0); on Linux 2.3-3.2x the throughput at
+depths 8 and 16, unpipelined unchanged. The changes are all in
+`mojo_http/http/server.mojo` (`_recv` returns `_NEED_FLUSH`, the `S_FLUSH`
+state, `_on_eof`), if your server wants the same.
+

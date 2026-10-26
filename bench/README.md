@@ -248,6 +248,30 @@ those runs overlapped the lab's ~40-minute LLVM/MLIR rebuild in its own VM on
 the same host, so both servers were starved of CPU, Go most of all. Rerun on
 an idle host, the same commands give the numbers above.
 
+## Pipelined responses coalesced into one write (M6.1, 2026-10-26)
+
+While more pipelined requests are already buffered, the server appends each
+response to its output buffer and sends the batch once it would otherwise
+wait for input (`docs/PLAN.md`, Milestone 6). Linux VM as above, 64
+connections, hello world, 3 s runs, before and after builds interleaved
+(three rounds each). A Bazel build was using about one host core
+throughout, so absolute numbers are a little low; the comparison is fair.
+
+| Workers | Pipelining | Before | After |
+|---|---|---|---|
+| 1 | 1 | 609-628k | 626-635k |
+| 1 | 8 | 806-847k | 2.10-2.18M |
+| 1 | 16 | 915-928k | 2.62-2.67M |
+| 4 | 1 | 1.08-1.19M | 1.13-1.20M |
+| 4 | 8 | 2.43-2.67M | 5.96-6.08M |
+| 4 | 16 | 2.52-2.66M | 8.12-8.52M |
+
+System calls per response at depth 8, one worker (strace): `sendto` 1.000 ->
+0.125, `recvfrom` 0.127 -> 0.125, `epoll_pwait2` 0.002 in both. macOS,
+same A/B on a heavily loaded host (load average ~13; unpipelined fell to
+~90k for both builds), so ratios only: depth 8 went from 167-202k to
+612-621k on one worker and from 286-288k to 582-826k on four.
+
 ## Ideas queued (measure first)
 
 - Connection placement: all workers wake for every connection (thundering
