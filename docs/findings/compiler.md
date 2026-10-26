@@ -208,3 +208,38 @@ unnoticed until the TLS HelloRetryRequest random (32 arbitrary bytes)
 needed one. Bytes of 0x80 and above are now appended from integers
 (2026-10-26).
 
+
+## C16. Calls through a `var` argument are marked `tail`, so LLVM drops their stores
+
+Found 2026-10-26 when OpenSSL's resumption ClientHello got a decode_error.
+`_parse_extension(ext_type, var body: _Reader, mut ch)` (a
+`TrivialRegisterPassable` reader of four fields) handled the
+pre_shared_key extension with two `body.sub(2)` calls, a loop between
+them. Built with optimization (the default), the second call worked on
+stale values: `body` didn't advance and the returned reader had a position
+from nowhere (29 in a 1592-byte message), so the binders were "missing". A
+`print` of `body` just before the call showed the right values. `-O0`
+builds are right; the lab's frozen `indirect19e` candidate fails like the
+release.
+
+The cause, from `--emit llvm` of probe p19: Mojo spills the `var` argument
+into an alloca for the `mut self` calls and emits each of those calls as
+`tail call ... sub(ptr %5, ...)`, passing that alloca. A `tail` marker
+promises LLVM that the callee doesn't touch the caller's allocas, and
+BasicAA relies on it: such a call neither reads nor writes `%5`. So the
+store that initializes `%5` is dead to DSE, and values loaded from it may
+be forwarded across the calls. With `sub` marked `@no_inline`, the
+assembly passes `sp+64` to `sub` without ever storing the reader there
+(garbage results); inlined, the second call sees the argument as it was on
+entry. With the argument copied into a local first, the same calls are
+plain `call`s and everything is right, which is the workaround now in
+`messages.mojo` (`var body = extension`, the parameter borrowed);
+`@always_inline` on the method also avoids it (no call left). Probe p19
+(75 lines, stdlib only); handoff 12. Upstream it is modular/modular#7241
+(`tail` calls passing caller allocas, reported for `stack_allocation`
+pointers at `-O3`); this is a new, safe-code way to reach it, drafted as a
+comment in [comments-on-existing-issues.md](../upstream-reports/comments-on-existing-issues.md).
+
+Whether it shows depends on what LLVM can exploit: a hand-written function
+of the same outline didn't fail, and in the reduced repro every one of the
+other branches is needed.

@@ -19,6 +19,7 @@ compiler patches live in its own repository.
 | [handoff-9](handoff-9-patch-0017-check.md) | lab's patch 0017 | the stack-lifetime fix checked on macOS and Linux; p07 double free; a question on address flows (answered by 0018, follow-up included) |
 | [handoff-10](handoff-10-next-steps.md) | after agreeing the next milestones | request: indirect async calls (C8) with acceptance test c08; TLS and HTTP/2 plans as they touch the lab |
 | [handoff-11](handoff-11-patch-0019-check.md) | lab's patch 0019 | indirect async calls checked on macOS and Linux: c08, new c09 (raising, owned, tables, spawn, no growth), ASAN |
+| [handoff-12](handoff-12-tail-calls-on-var-arguments.md) | finishing M8 (TLS) | C16: calls through a `var` argument marked `tail`, so LLVM drops its stores (upstream #7241, new trigger); patch request with acceptance tests |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

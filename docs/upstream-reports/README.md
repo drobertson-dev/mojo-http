@@ -17,7 +17,9 @@ Modular's Mojo bug template, and comments for issues that already exist.
 [Comments for existing issues](comments-on-existing-issues.md): #7368 (same
 bug as probe p08, with patch 0002), #7257 (smaller variant), #7361 (the
 non-raising variant, with patch 0012), #6527 (the same store error at `-O3`),
-#7249 (probably report 04).
+#7249 (probably report 04), #7241 (`tail` calls passing caller allocas,
+reached here through a `var` argument with no unsafe code; repro
+[var_arg_tail_call.mojo](repros/var_arg_tail_call.mojo)).
 
 The repros use only the standard library (01 and 03 run on the stdlib AsyncRT
 via `_run`/`create_task`); they are not part of any test lane, and

@@ -108,3 +108,27 @@ public links before posting.
 > the `List` case it does). Details:
 > `<this repo>/docs/upstream-reports/04-optional-before-first-await-crashes.md`.
 
+
+## modular/modular#7241 (pointer from `stack_allocation` passed to an out-of-line call is emitted as `tail call`)
+
+> Another way to reach this, with no `stack_allocation` and at the default
+> optimization level: `mut self` method calls on a `var` argument. The
+> front end spills the argument into an alloca and passes it as `self`,
+> with each call marked `tail`:
+>
+> ```llvm
+> store { i64, i64, i64, i1 } %1, ptr %5, align 8
+> %60 = tail call { i64, i64, i64, i1 } @"...Reader::sub(...)"(ptr %5, i64 2)
+> ...
+> %117 = tail call { i64, i64, i64, i1 } @"...Reader::sub(...)"(ptr %5, i64 2)
+> ```
+>
+> Built with plain `mojo build`, the second call sees the argument as it was
+> on entry; with the method `@no_inline`, the arm64 code passes `sp+64`
+> without ever storing the argument there. `-O0` is correct. Copying the
+> argument into a local first (`arg: Reader` borrowed, then
+> `var body = arg`) makes the same calls plain `call`s and the output
+> right. 75-line repro, standard library only, Mojo 1.2.0 (2016d0cd), macOS
+> and Linux arm64: `<this repo>/docs/upstream-reports/repros/var_arg_tail_call.mojo`
+> (prints `binders end 0` instead of 46). Found in a TLS ClientHello
+> parser, where a real client's pre_shared_key extension lost its binders.
