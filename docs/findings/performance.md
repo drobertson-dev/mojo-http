@@ -93,3 +93,16 @@ The rule that makes it safe is that nothing pending waits on the client:
 the batch goes out before any read wait, at EOF, and before a 100-continue
 or a streamed body. Two of the new tests fail if either flush is missing.
 
+## P10. Per-worker listeners didn't pay at four workers
+
+The textbook fix for a listener shared by all workers (every connection
+wakes every worker) is one `SO_REUSEPORT` listener per worker. In the VM at
+four workers it served ~5% more connections per second with a lower p99,
+but cost ~15% more server CPU per connection, and keep-alive throughput was
+no better; `EPOLLEXCLUSIVE` made no difference. The herd was small, and an
+even spread means more sleep/wake cycles per worker (P3). Not adopted; to
+re-test on bare metal with more cores (2026-10-26;
+[`bench/README.md`](../../bench/README.md)). Also: strace distorted this
+measurement by slowing the server until workers never slept, which hides
+exactly the wake-ups being measured.
+

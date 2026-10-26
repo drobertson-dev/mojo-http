@@ -343,12 +343,18 @@ response.
    unpipelined unchanged (`bench/README.md`). Five new HTTP tests, two of
    them checked to fail on a broken flush (no flush before a read wait; EOF
    closing with responses pending).
-2. **One `SO_REUSEPORT` listener per worker on Linux**, so the kernel spreads
-   connections and only one worker wakes per connection. macOS keeps the
-   shared listener (as far as we know its `SO_REUSEPORT` doesn't balance;
-   check before relying on it). Compare against the
-   shared listener with `EPOLLEXCLUSIVE`, on a connection-churn workload
-   (`Connection: close`) as well as keep-alive.
+2. **One `SO_REUSEPORT` listener per worker on Linux.** *Measured
+   2026-10-26, not adopted yet.* macOS can't use it: its `SO_REUSEPORT` sent
+   all 40 test connections to the socket bound last, where Linux spread 400
+   over four sockets as 92/99/102/107. In the OrbStack VM with 4 workers and
+   the client on the same CPUs, per-worker listeners served ~5% more
+   connections per second under connection-per-request load (`httpload
+   -close`), with a lower p99, but used ~15% more server CPU per connection
+   (11.5 against 10.0 us), and keep-alive throughput was no better.
+   `EPOLLEXCLUSIVE` on the shared listener changed nothing measurable. The
+   herd it addresses is small at four workers. The implementation is on
+   branch `m6-reuseport`, to re-test on bare metal with more cores and a
+   separate client; it becomes the default only if it wins there.
 3. **io_uring spike** (Linux kernel interface, raw syscalls and `mmap`, no
    liburing). It's completion-based: the kernel owns a buffer while an
    operation is in flight, so it is a second I/O driver behind the same
@@ -485,6 +491,9 @@ that wait on flow-control windows with wait tokens.
   OpenSSL's libcrypto stays the fallback. Not vendored, so security fixes
   arrive with a pin bump. The lab takes indirect async calls (C8) next. Lab
   patches 0017/0018 fix envelope rule 10; validated here on both platforms.
+- 2026-10-26: per-worker `SO_REUSEPORT` listeners not adopted: no clear
+  win at four workers in the VM, and more CPU per connection. Parked on
+  branch `m6-reuseport` for the bare-metal re-test.
 - 2026-10-26: principles for the next milestones: no legacy compatibility
   without a concrete need (TLS 1.3 only), the fastest option as the default
   with automatic fallbacks (io_uring to epoll, kTLS to user-space records),

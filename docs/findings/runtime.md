@@ -110,3 +110,10 @@ milliseconds rounded up so a short timer can't turn into a busy poll. Peer
 half-close (`EPOLLRDHUP`) and hang-up map to the same `HANGUP` bit as
 `EV_EOF`. All 71 tests passed on Linux arm64 unchanged.
 
+## R12. `SO_REUSEPORT` balances on Linux, not on macOS
+
+Several listening sockets bound to one port with `SO_REUSEPORT`: on Linux
+the kernel hashes each new connection to one of them (400 connections over
+four sockets: 92/99/102/107). On macOS 27 every connection went to the
+socket bound last (40 of 40). So per-worker listeners can only spread load
+on Linux; on macOS workers share one listener. (2026-10-26.)

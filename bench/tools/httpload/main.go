@@ -1,8 +1,10 @@
-// HTTP/1.1 keep-alive load generator over raw TCP (dev tooling only).
+// HTTP/1.1 load generator over raw TCP (dev tooling only).
 // Each connection sends GET requests (optionally pipelined) and parses
 // responses by Content-Length. Reports throughput and latency percentiles.
+// With -close, each of the -c clients opens a new connection per request
+// ("Connection: close"), measuring connection setup and accept as well.
 //
-//   go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /]
+//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-close]
 package main
 
 import (
@@ -58,10 +60,12 @@ func main() {
 	dur := flag.Duration("d", 5*time.Second, "duration")
 	depth := flag.Int("p", 1, "pipeline depth")
 	path := flag.String("path", "/", "request path")
+	closeEach := flag.Bool("close", false, "new connection per request (Connection: close)")
 	flag.Parse()
 
 	req := []byte("GET " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\n\r\n")
 	batch := bytes.Repeat(req, *depth)
+	closeReq := []byte("GET " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\nConnection: close\r\n\r\n")
 
 	var mu sync.Mutex
 	var lat []time.Duration
@@ -71,6 +75,44 @@ func main() {
 	start := time.Now()
 	for i := 0; i < *conns; i++ {
 		wg.Add(1)
+		if *closeEach {
+			go func() {
+				defer wg.Done()
+				local := make([]time.Duration, 0, 1<<14)
+				var n, bad, e int64
+				for time.Now().Before(deadline) {
+					t0 := time.Now()
+					c, err := net.Dial("tcp", *addr)
+					if err != nil {
+						e++
+						continue
+					}
+					r := bufio.NewReaderSize(c, 4096)
+					_, werr := c.Write(closeReq)
+					st, rerr := readResponse(r)
+					// Reset instead of a normal close: no TIME_WAIT on the
+					// client, so ephemeral ports don't run out.
+					c.(*net.TCPConn).SetLinger(0)
+					c.Close()
+					if werr != nil || rerr != nil {
+						e++
+						continue
+					}
+					if st != 200 {
+						bad++
+					}
+					n++
+					local = append(local, time.Since(t0))
+				}
+				mu.Lock()
+				lat = append(lat, local...)
+				total += n
+				non200 += bad
+				errors += e
+				mu.Unlock()
+			}()
+			continue
+		}
 		go func() {
 			defer wg.Done()
 			c, err := net.Dial("tcp", *addr)

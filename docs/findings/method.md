@@ -46,7 +46,11 @@ building on them. A second copy of either approach would have found far less.
   crash in C13 turned out not to involve Lists or asserts at all.
 - Run in a VM from a copy, not a shared mount: OrbStack's view of a macOS
   file edited moments earlier can be stale, so `scripts/linux.sh` copies the
-  tree into the VM's own disk from the macOS side.
+  tree into the VM's own disk from the macOS side. With `rsync --inplace`:
+  rsync's temporary name for `__init__.mojo` starts with `._`, which
+  OrbStack's file sharing refuses (macOS AppleDouble files).
+- Don't count wake-ups under strace: it slows the server until its workers
+  never sleep. Use CPU time from `/proc` instead (performance P10).
 - Write the corrections down (below).
 
 ## Corrections

@@ -24,14 +24,17 @@ fi
 # ~/OrbStack/<machine>). Reading the macOS tree from inside the machine
 # instead can see stale metadata right after an edit, so rsync would skip
 # the file. Excluded paths on the Linux side (its .pixi/ and build/) are
-# left alone by --delete.
+# left alone by --delete. --inplace: rsync's temporary file for
+# `__init__.mojo` would be named `.__init__.mojo.XXXXXX`, and OrbStack's
+# file sharing refuses to create names starting with `._` (macOS
+# AppleDouble files).
 LINUX_HOME="$HOME/OrbStack/$MACHINE/home/$(id -un)"
 if [ ! -d "$LINUX_HOME" ]; then
     echo "OrbStack machine '$MACHINE' not found (expected $LINUX_HOME)" >&2
     exit 1
 fi
 mkdir -p "$LINUX_HOME/$DEST"
-rsync -a --delete --exclude .pixi/ --exclude build/ --exclude .git/ \
+rsync -a --inplace --delete --exclude .pixi/ --exclude build/ --exclude .git/ \
     "$ROOT/" "$LINUX_HOME/$DEST/"
 # Quote the command for the remote shell.
 CMD=""

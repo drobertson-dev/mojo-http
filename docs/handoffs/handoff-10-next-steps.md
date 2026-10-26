@@ -78,3 +78,16 @@ depths 8 and 16, unpipelined unchanged. The changes are all in
 `mojo_http/http/server.mojo` (`_recv` returns `_NEED_FLUSH`, the `S_FLUSH`
 state, `_on_eof`), if your server wants the same.
 
+## FYI: M6.2 result (per-worker `SO_REUSEPORT`), which tempers handoff 8 §5
+
+In mojo-http's VM at four workers, one `SO_REUSEPORT` listener per worker
+served ~5% more connections per second under connection-per-request load,
+with a lower p99, but used ~15% more server CPU per connection; keep-alive
+throughput was no better, and `EPOLLEXCLUSIVE` on a shared listener changed
+nothing measurable. The herd that handoff 8 §5 worried about is small at
+four workers, so treat that suggestion as low priority until someone
+measures it on bare metal with more cores. Also, macOS can't do it at all:
+its `SO_REUSEPORT` sends every connection to the socket bound last.
+`httpload -close` (new connection per request) is in mojo-http's
+`bench/tools/httpload` if you want the same workload.
+

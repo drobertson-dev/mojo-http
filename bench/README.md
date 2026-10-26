@@ -272,6 +272,37 @@ same A/B on a heavily loaded host (load average ~13; unpipelined fell to
 ~90k for both builds), so ratios only: depth 8 went from 167-202k to
 612-621k on one worker and from 286-288k to 582-826k on four.
 
+## Per-worker SO_REUSEPORT listeners (M6.2, 2026-10-26, not adopted)
+
+Linux VM as above, 4 workers, hello world, 3 s runs, interleaved builds
+(all including M6.1): **shared** (one listener for every worker, the
+default), **exclusive** (the shared listener registered with
+`EPOLLEXCLUSIVE`, an experiment) and **reuseport** (one `SO_REUSEPORT`
+listener per worker, branch `m6-reuseport`). The host was busy (the
+compiler lab's tests; load average 4-7), so only the comparison counts.
+
+Connection per request (`httpload -close -c 64`; the client is the limit,
+the server used 1.5-1.9 of its 4 cores). Server CPU from `/proc/<pid>/stat`:
+
+| Listener | Connections/s | Server CPU per connection (user / sys) |
+|---|---|---|
+| shared | 155-157k | 9.8-10.0 us (2.4-2.5 / 7.3-7.5) |
+| exclusive | 150-158k | 9.9-10.4 us (2.4-2.6 / 7.5-7.8) |
+| reuseport | 163-164k | 11.4-11.6 us (2.6-2.8 / 8.6-9.0) |
+
+p99 in a separate interleaved set: shared 3.3-3.9 ms, exclusive 3.2-3.3 ms,
+reuseport 2.8-3.1 ms. Keep-alive (`-c 64`): shared 838-861k, reuseport
+687-814k; reuseport spread CPU over the four worker threads more evenly
+(busiest to least busy 1.2-1.4x, against 1.4-2.2x shared). Under strace,
+accept calls per connection were 1.06 (shared and exclusive) and 1.13
+(reuseport), but strace slows the server until its workers never sleep,
+which hides wake-ups; the CPU figures above are the ones to trust.
+
+Reading: at four workers the thundering herd is small, and spreading
+connections evenly makes every worker sleep and wake more often (as in the
+Milestone 3 measurements). Re-test on bare metal with more cores and a
+separate client before deciding.
+
 ## Ideas queued (measure first)
 
 - Connection placement: all workers wake for every connection (thundering
