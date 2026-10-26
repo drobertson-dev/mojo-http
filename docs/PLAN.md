@@ -307,6 +307,13 @@ Exit met: the same executor serves immediate responses, uploads and slow
 streaming responses with no second execution model.
 Next: request-body streaming for uploads beyond `max_body`, async handlers
 that await before responding, cross-worker messages.
+*Lingering close added 2026-10-26* (R13 follow-up): a response that
+closes the connection while input may be left unread (after an error,
+with pipelined bytes buffered, or with the socket still readable) is
+followed by a half close and a bounded read, so the reset doesn't destroy
+its end; a 2 MB `Connection: close` response had arrived truncated on
+Linux. Only in those cases, as Go and nginx do: always lingering cost
+12-20% more CPU per connection for one request each.
 
 Next after the core: the modularity steps in [`MODULARITY.md`](MODULARITY.md)
 (backend interface, an ASGI-like server/application spec, codec/driver split).
@@ -650,7 +657,10 @@ since the benchmarks below):
   than HTTP/1.1. So the default went on.
 - Possible next steps: indexing repeated response fields in the HPACK
   dynamic table (Go's responses are half the size on the wire), RFC 9218
-  priorities, a TLS `recv` that copies with memcpy.
+  priorities. *Done since:* the TLS `recv` copies with memcpy; the reset
+  ring holds 128 streams (32 was fewer than MAX_STREAMS, so trailers after
+  a burst of 100 resets failed the connection); the lingering read after a
+  GOAWAY starts with a half close (R13 follow-up).
 
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
@@ -767,3 +777,9 @@ since the benchmarks below):
   driver/codec split: one task and one multi-source wait per connection,
   while HTTP/1.1 keeps its state machine. On by default after the
   benchmarks (`H2=0` / `config.h2 = False` turns it off).
+- 2026-10-26: lingering close only when input may be left unread (after an
+  error response, pipelined bytes buffered, the socket still readable), not
+  after every closing response: the unconditional version cost 12-20% more
+  CPU per connection with one request each; the conditional one is within
+  noise (Go and nginx decide similarly). New `Transport.shutdown` (TCP FIN,
+  TLS close_notify then FIN) for it and for HTTP/2's GOAWAY.

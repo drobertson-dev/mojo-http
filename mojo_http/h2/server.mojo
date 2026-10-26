@@ -56,7 +56,7 @@ from mojo_http.http.server import (
     _no_stream,
     _stream_result,
 )
-from mojo_http.net.transport import WANT_READ, WANT_WRITE
+from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_budget_yield, io_wake_check
@@ -140,11 +140,6 @@ comptime _POOL_MAX = 16
 comptime _POOL_BUF_MAX = 64 * 1024
 """A stream context whose input buffer grew past this isn't pooled."""
 comptime _MAX_CONTINUATIONS = 64
-comptime _LINGER_NS = 1_000_000_000
-comptime _LINGER_BYTES = 1 << 20
-"""After a GOAWAY, input is read and dropped for up to this long (or this
-much) before closing, so that unread input doesn't make the kernel reset
-the connection and destroy the GOAWAY on its way (runtime finding R13)."""
 
 # Token buckets (milli-tokens, refilled per second).
 comptime _RESET_BURST = 256
@@ -253,8 +248,11 @@ struct H2(Movable):
     var peer_eof: Bool
     var lost: Bool
     var lingering: Bool
+    """After a GOAWAY: a lingering close (LINGER_NS, LINGER_BYTES)."""
     var linger_until: Int
     var linger_left: Int
+    var shut: Bool
+    """Our sending side is ended (Transport.shutdown)."""
     var starved: Bool
     """A stream window wasn't reopened because of the body budget."""
     var read_want: Int
@@ -325,6 +323,7 @@ struct H2(Movable):
         self.lingering = False
         self.linger_until = 0
         self.linger_left = 0
+        self.shut = False
         self.starved = False
         self.read_want = 0
         self.write_want = 0
@@ -1774,8 +1773,8 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
             if not h[].goaway_sent or h[].lost or h[].peer_eof or _cancelled(h):
                 break
             h[].lingering = True
-            h[].linger_until = _now(h) + _LINGER_NS
-            h[].linger_left = _LINGER_BYTES
+            h[].linger_until = _now(h) + LINGER_NS
+            h[].linger_left = LINGER_BYTES
             continue
         if progress:
             if io_budget_yield(h[].ex):
@@ -1796,9 +1795,21 @@ def _cancelled(h: H2Ptr) -> Bool:
 
 
 def _linger(h: H2Ptr) -> Int:
-    """Drop input until the peer closes, the time or byte budget runs out,
-    or the transport fails: then 0 (close). IO_PENDING while waiting."""
+    """End our sending side (so the peer reads the GOAWAY and then the end
+    of input), then drop input until the peer closes, the time or byte
+    budget runs out, or the transport fails: then 0 (close). IO_PENDING
+    while waiting."""
     var c = _c(h)
+    if not h[].shut:
+        var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
+        if r == WANT_READ or r == WANT_WRITE:
+            if _cancelled(h):
+                return 0
+            h[].write_want = r
+            return _wait(h)
+        if r != 1:
+            return 0
+        h[].shut = True
     while h[].linger_left > 0:
         c[].inbuf.clear()
         var n = _recv(h)

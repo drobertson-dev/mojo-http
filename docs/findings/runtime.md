@@ -149,3 +149,22 @@ in `mojo_http/tls/session.mojo`).
 macOS didn't show it in the same run, which fits a larger receive buffer
 absorbing the rest. The HTTP layer has the same exposure when it answers
 an oversized upload with 413 and closes; not handled yet. (2026-10-26.)
+
+*Follow-up, the same day:* what the reset destroys is mostly what is still
+in *our* send buffer. With a test client that sends 64 kB more after its
+request before reading, data that had already reached it was still
+readable after the reset, on macOS and Linux alike (a 413 and closing
+straight after it got through); but a 2 MB response with `Connection:
+close`, still mostly in the server's send buffer when it closed, arrived as
+126,876 bytes on Linux (`test_close_waits_for_unread_input`; macOS
+delivered it whole). HTTP/1.1 now lingers too (`_begin_linger`), through a
+new `Transport.shutdown` (TCP: the FIN; TLS: close_notify, then the FIN),
+for up to 1 s or 1 MiB, but only when input may be left unread: after an
+error response, with pipelined bytes buffered past the request, or with the
+socket still readable. Lingering after every closing response cost 12-20%
+more server CPU per connection on one worker with one request per
+connection; the conditional version is within noise of closing at once.
+Go's `net/http` lingers only after an unread request body, nginx by
+similar rules. HTTP/2's lingering read after a GOAWAY now starts with
+`Transport.shutdown` as well (the http-mojo lab's approach), so a peer
+waiting for end of input sees it at once.

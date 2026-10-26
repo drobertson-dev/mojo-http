@@ -40,6 +40,8 @@ from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_step, h2_stream_send, h2_tables_free
 from mojo_http.net.tcp import SharedListener
 from mojo_http.net.transport import (
+    LINGER_BYTES,
+    LINGER_NS,
     PROTO_H2,
     PROTO_HTTP11,
     WANT_READ,
@@ -64,6 +66,7 @@ from mojo_http.runtime.io import (
     ERR_CLOSED,
     ERR_TIMED_OUT,
     IO_PENDING,
+    src_at,
 )
 from mojo_http.runtime.io_wait import io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from .buffer import ByteBuf
@@ -168,6 +171,8 @@ comptime S_FLUSH = 8
 """Sending pipelined responses before waiting for more input."""
 comptime S_H2 = 9
 """The connection speaks HTTP/2 (`h2_step` drives it)."""
+comptime S_LINGER = 10
+"""After the last response: a lingering close (see `_begin_linger`)."""
 
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
@@ -216,6 +221,13 @@ struct Conn(Movable):
     connection's."""
     var h2_slot: Int
     """For an HTTP/2 stream's context, its slot; -1 otherwise."""
+    var peer_eof: Bool
+    """The peer ended its sending side."""
+    var unread: Bool
+    """An error was answered before the request was read completely."""
+    var shut: Bool
+    """Our sending side is ended (lingering close)."""
+    var linger_left: Int
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -249,6 +261,10 @@ struct Conn(Movable):
         self.h2_probe = False
         self.h2 = 0
         self.h2_slot = -1
+        self.peer_eof = False
+        self.unread = False
+        self.shut = False
+        self.linger_left = 0
 
 
 comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
@@ -639,6 +655,7 @@ def _assemble_stream_head(c: ConnPtr):
 def _error_response(c: ConnPtr, code: Int):
     """Queue a minimal error response and close afterwards."""
     c[].keep_alive = False
+    c[].unread = True
     c[].status = code
     c[].is_head = False
     c[].resp_headers.clear()
@@ -720,6 +737,7 @@ def _begin_flush(c: ConnPtr):
 
 def _on_eof(c: ConnPtr):
     """The peer finished sending: answer what it already sent, then close."""
+    c[].peer_eof = True
     if c[].out.readable() > 0:
         c[].keep_alive = False
         c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
@@ -749,6 +767,26 @@ def _h2_probe(c: ConnPtr) -> Int:
         if p[unsafe_offset=i] != q[unsafe_offset=i]:
             return -1
     return 1 if avail >= PREFACE_LEN else 0
+
+
+def _begin_linger(c: ConnPtr):
+    """After the last response: if input may be left unread, end our side
+    and drop input until the peer closes (LINGER_NS, LINGER_BYTES; RFC 9112
+    9.6). Closing with it unread (an upload answered with 413, requests
+    pipelined behind a `Connection: close`) would reset the connection and
+    throw away the end of the response. Like Go and nginx, only then: a
+    plain close after a request read completely, with nothing behind it
+    buffered or waiting in the socket, closes at once (lingering every
+    time cost 12-20% more server CPU per connection, one request each, on
+    one worker)."""
+    var maybe_unread = c[].unread or c[].inbuf.readable() > c[].req_end or src_at(c[].src)[].readable
+    if c[].peer_eof or not maybe_unread:
+        c[].state = S_CLOSE
+        return
+    c[].inbuf.clear()
+    c[].linger_left = LINGER_BYTES
+    c[].deadline = _now_ns(c) + LINGER_NS
+    c[].state = S_LINGER
 
 
 def _on_wait_failure(c: ConnPtr, code: Int):
@@ -928,8 +966,11 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 var r = _send_out(c)
                 if r == IO_PENDING:
                     return IO_PENDING
-                if r < 0 or not c[].keep_alive:
+                if r < 0:
                     c[].state = S_CLOSE
+                    continue
+                if not c[].keep_alive:
+                    _begin_linger(c)
                     continue
                 c[].out.clear()
                 _start_next_request(c)
@@ -946,6 +987,31 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             c[].out.clear()
             _set_read_deadline(c)
             c[].state = c[].flush_return
+        elif st == S_LINGER:
+            if not c[].shut:
+                var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
+                if r == WANT_READ or r == WANT_WRITE:
+                    var w: Int
+                    if r == WANT_READ:
+                        w = io_begin_wait[False](c[].src, c[].deadline)
+                    else:
+                        w = io_begin_wait[True](c[].src, c[].deadline)
+                    if w == IO_PENDING:
+                        return IO_PENDING
+                    c[].state = S_CLOSE
+                    continue
+                if r != 1:
+                    c[].state = S_CLOSE
+                    continue
+                c[].shut = True
+            c[].inbuf.clear()
+            var r = _recv(c, 16384)
+            if r == IO_PENDING:
+                return IO_PENDING
+            if r > 0 and r < c[].linger_left:
+                c[].linger_left -= r
+                continue
+            c[].state = S_CLOSE  # the peer closed, the budget ran out, or an error
         else:
             c[].tx.close(c[].src, c[].gen, c[].tx_state)
             return 0

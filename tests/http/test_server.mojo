@@ -50,6 +50,11 @@ def handler(req: Request, res: Response):
         while i < 10_000:
             res.write("0123456789")
             i += 1
+    elif path == "/large":
+        var i = 0
+        while i < 200_000:
+            res.write("0123456789")
+            i += 1
     elif path == "/stream":
         res.text("head;")  # sent as the first piece
         res.stream[slow_ticker]()
@@ -531,6 +536,43 @@ def test_limits() raises:
     assert_true(too_big.startswith("HTTP/1.1 413 "), too_big)
     assert_true(r431.startswith("HTTP/1.1 431 "), r431)
     assert_true(chunk_big.startswith("HTTP/1.1 413 "), chunk_big)
+
+
+def test_close_waits_for_unread_input() raises:
+    # A response that closes the connection while the client is still
+    # sending: closing with that input unread makes the kernel reset the
+    # connection, and the reset throws away whatever of the response is
+    # still in our send buffer (the client wasn't reading yet). The server
+    # must half-close and drain first. Here a 2 MB response with
+    # Connection: close, then a 413 for a declared 600 kB body, each with
+    # 64 kB more sent behind the head: more than the server's first read
+    # takes, little enough that the client's write completes before it
+    # reads (more would deadlock the test, both sides writing).
+    var cfg = ServerConfig.default()
+    cfg.max_body = 100
+    var server = start_server(cfg)
+    var p = server.port()
+    var junk = String()
+    var i = 0
+    while i < 6_400:
+        junk += "0123456789"
+        i += 1
+    var closing = String("GET /large HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n") + junk
+    var upload = String("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 600000\r\n\r\n") + junk
+    var results = List[String]()
+    for _ in range(3):
+        results.append(run_exchange(p, closing))
+        results.append(run_exchange(p, upload))
+    server.stop()
+    _ = server.join()
+    for k in range(len(results)):
+        var r = results[k]
+        var head = String(r[byte = 0 : min(60, r.byte_length())])
+        if k % 2 == 0:
+            assert_true(r.startswith("HTTP/1.1 200 "), String(k, ": ", head))
+            assert_equal(body_of(r).byte_length(), 2_000_000, String(k))
+        else:
+            assert_true(r.startswith("HTTP/1.1 413 "), String(k, ": ", head))
 
 
 def test_http10_and_head() raises:

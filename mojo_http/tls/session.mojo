@@ -28,7 +28,7 @@ protection is needed.
 Not yet: 0-RTT, client certificates.
 """
 
-from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net.tcp import TcpStream
@@ -932,10 +932,11 @@ struct TlsTransport(Transport):
                 return _drain(src, gen, t)
             if t[].plain.readable() > 0:
                 var n = min(room, t[].plain.readable())
-                var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-                var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=t[].plain.read_ptr())
-                for i in range(n):
-                    p[unsafe_offset=i] = q[unsafe_offset=i]
+                unsafe_memcpy(
+                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst),
+                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=t[].plain.read_ptr()),
+                    count=n,
+                )
                 t[].plain.consume(n)
                 return n
             if t[].state == _PEER_CLOSED:
@@ -986,6 +987,13 @@ struct TlsTransport(Transport):
             return r  # WANT_WRITE: the record waits in tx; call again with the same bytes
         t[].pending = 0
         return k
+
+    @staticmethod
+    def shutdown(src: Int, gen: Int, state: Int) -> Int:
+        var r = tls_shutdown(src, gen, state)
+        if r == 1:
+            _ = TcpTransport.shutdown(src, gen, 0)
+        return r
 
     @staticmethod
     def close(src: Int, gen: Int, state: Int):

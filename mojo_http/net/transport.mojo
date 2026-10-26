@@ -24,6 +24,15 @@ comptime WANT_READ = -(1 << 58)
 comptime WANT_WRITE = -(1 << 57)
 """No progress until the socket is writable."""
 
+comptime LINGER_NS = 1_000_000_000
+comptime LINGER_BYTES = 1 << 20
+"""A lingering close: after its last output a connection ends its sending
+side (`Transport.shutdown`), then reads and drops input until the peer
+closes, for up to LINGER_NS or LINGER_BYTES. Closing with input unread
+makes the kernel reset the connection, and the reset throws away what is
+still in our send buffer: the end of a response, a GOAWAY, an alert
+(RFC 9112 9.6, runtime finding R13)."""
+
 comptime PROTO_UNKNOWN = 0
 """The transport didn't negotiate an application protocol (plain TCP, or
 TLS without ALPN, or a handshake still in progress)."""
@@ -54,6 +63,14 @@ trait Transport:
         ...
 
     @staticmethod
+    def shutdown(src: Int, gen: Int, state: Int) -> Int:
+        """End our sending side for a lingering close: what the transport
+        owes first (TLS: close_notify), then the FIN; `recv` keeps working
+        until the peer closes. 1 when done, `WANT_WRITE`/`WANT_READ` (call
+        again), or an error."""
+        ...
+
+    @staticmethod
     def close(src: Int, gen: Int, state: Int):
         """Close the connection and release `state`."""
         ...
@@ -71,12 +88,13 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
     var open: def(Int, Int, Int) thin -> Int
     var recv: def(Int, Int, Int, Int, Int) thin -> Int
     var send: def(Int, Int, Int, Int, Int) thin -> Int
+    var shutdown: def(Int, Int, Int) thin -> Int
     var close: def(Int, Int, Int) thin -> None
     var protocol: def(Int) thin -> Int
 
 
 def transport_ops[T: Transport]() -> TransportOps:
-    return TransportOps(T.open, T.recv, T.send, T.close, T.protocol)
+    return TransportOps(T.open, T.recv, T.send, T.shutdown, T.close, T.protocol)
 
 
 struct TcpTransport(Transport):
@@ -125,6 +143,11 @@ struct TcpTransport(Transport):
                 s[].writable = False
             elif e != EINTR:
                 return errno_code(e)
+
+    @staticmethod
+    def shutdown(src: Int, gen: Int, state: Int) -> Int:
+        TcpStream(src, gen).shutdown_write()
+        return 1
 
     @staticmethod
     def close(src: Int, gen: Int, state: Int):
