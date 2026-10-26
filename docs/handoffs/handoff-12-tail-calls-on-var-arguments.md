@@ -52,14 +52,36 @@ the server itself doesn't seem exposed now. Aside, not investigated:
 `mojo build --emit llvm -O0` of that program fails with "parsed use-list
 orders were invalid", one of C13's messages.
 
+## Update the same day: integer addresses too
+
+The same `tail` marking applies when a stack buffer's address is passed as
+an integer, the way mojo-http's TLS code passes buffers to its FFI
+wrappers (`Int(arr.unsafe_ptr())`, so `ptrtoint` of the alloca at the call):
+
+```llvm
+%40 = ptrtoint ptr %19 to i64            ; %19 = alloca [5 x i8]
+%43 = tail call { ... } @"...RecordKeys::seal(...)"(..., i64 %40, i64 5)
+```
+
+A server-initiated KeyUpdate built this way produced wrong keys (the peer,
+BoGo's runner and tlslite-ng alike, failed to decrypt what followed); the
+same logic with the buffers in heap memory works. mojo-http now scans its
+IR for every `tail call` whose arguments derive from an alloca
+(`tools/tail_alloca_scan.py`, `pixi run tail-scan`): 14 sites in the TLS
+code, all fixed, none elsewhere. The scan is a stopgap; the request below
+covers both forms.
+
 ## Request
 
 A lab patch so that the front end never marks a call `tail` (or
 `musttail`) when any argument is derived from an alloca of the caller,
-including the spill slot of an owned (`var`) argument and
-`stack_allocation` buffers. Acceptance:
+including the spill slot of an owned (`var`) argument, `stack_allocation`
+buffers, and addresses cast to integers (or, simpler, when any alloca's
+address escapes in the function). Acceptance:
 
-- p19 prints OK at the default level and at `-O3`.
+- p19 prints OK at the default level and at `-O3`, and `pixi run
+  tail-scan` finds nothing in p19 (its negative control will then fail:
+  expected, and the sign to retire the scan).
 - #7241's repro prints 42 on all four lines at `-O3`.
 - mojo-http's 144 tests, interop (38) and tlsfuzzer pass on the candidate
   (`pixi run test-candidate`; for the TLS lanes, `MOJO` pointing at the

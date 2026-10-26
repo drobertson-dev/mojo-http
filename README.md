@@ -61,7 +61,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 144 tests
+pixi run check                 # lint + all 151 tests
 pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
@@ -81,6 +81,8 @@ curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
 | `pixi run tls-interop` | HTTPS (TLS 1.3) interop: the hello server against openssl, bssl and curl; `ASAN=1` for an ASAN build |
 | `pixi run tlsfuzzer` | TLS 1.3 conformance: 37 tlsfuzzer scripts against the hello server (fetched at a pinned commit into `build/`); `ASAN=1` for an ASAN build |
+| `pixi run bogo` | TLS 1.3 conformance: BoringSSL's test runner through `tests/tls/bogo/shim.mojo` (pinned commit; needs Go 1.27; `scripts/bogo-linux.sh` for the Linux VM) |
+| `pixi run tail-scan` | Guard for compiler bug C16: no LLVM `tail` call may get a stack address |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |

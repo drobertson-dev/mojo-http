@@ -142,8 +142,10 @@ write fails. tlsfuzzer's padded-Finished probe (192 KB of padding, refused
 at the first record's header) showed it on Linux with the server under
 ASAN: the client's send failed, and its runner never matched our alert.
 The fix is a lingering close, as HTTP servers do it: after the alert,
-`shutdown(SHUT_WR)`, then read and drop until the peer closes, up to 1 MB
-and the connection's deadline (`_drain` in `mojo_http/tls/session.mojo`).
+`shutdown(SHUT_WR)`, then read and drop until the peer closes, up to just
+over 16 MB (the largest handshake message: with a 1 MB cap the 16 MB
+padded-Finished probe still raced) and the connection's deadline (`_drain`
+in `mojo_http/tls/session.mojo`).
 macOS didn't show it in the same run, which fits a larger receive buffer
 absorbing the rest. The HTTP layer has the same exposure when it answers
 an oversized upload with 413 and closes; not handled yet. (2026-10-26.)

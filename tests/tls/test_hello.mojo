@@ -316,7 +316,7 @@ def test_compression_must_be_null() raises:
 def test_duplicate_extension_rejected() raises:
     var e = standard_exts()
     ext(e, 43, versions_13())
-    assert_equal(parse_code(hello(aes128(), e)), ALERT_ILLEGAL_PARAMETER)
+    assert_equal(parse_code(hello(aes128(), e)), ALERT_DECODE_ERROR)
 
 
 def test_bad_x25519_share_rejected() raises:
@@ -410,8 +410,14 @@ def test_pre_shared_key_parsed() raises:
 def test_pre_shared_key_rules() raises:
     assert_equal(parse_code(psk_hello(2, 1)), ALERT_ILLEGAL_PARAMETER)  # one binder per identity
     assert_equal(parse_code(psk_hello(1, 2)), ALERT_ILLEGAL_PARAMETER)
-    assert_equal(parse_code(psk_hello(1, 1, 31)), ALERT_DECODE_ERROR)  # binders are hash-sized
+    assert_equal(parse_code(psk_hello(1, 1, 0)), ALERT_DECODE_ERROR)  # empty binder
+    # A binder of the wrong length parses; checking it fails (decrypt_error).
+    assert_equal(parse_code(psk_hello(1, 1, 31)), 0)
     assert_equal(parse_code(psk_hello(0, 0)), ALERT_DECODE_ERROR)  # empty lists
+    # A PSK needs psk_key_exchange_modes (RFC 8446 4.2.9).
+    var e = standard_exts()
+    ext(e, 41, psk_ext(1, 1))
+    assert_equal(parse_code(hello(aes128(), e)), ALERT_MISSING_EXTENSION)
 
 
 def test_ssl3_legacy_version_refused() raises:
@@ -441,7 +447,7 @@ def test_thousands_of_unknown_extensions_skipped() raises:
     assert_equal(parse_code(msg), 0)
     # A duplicate is still found, however late it comes.
     ext(e, 0x2000 + 3999, List[UInt8]())
-    assert_equal(parse_code(hello(aes128(), e)), ALERT_ILLEGAL_PARAMETER)
+    assert_equal(parse_code(hello(aes128(), e)), ALERT_DECODE_ERROR)
 
 
 def test_key_shares_must_match_supported_groups() raises:

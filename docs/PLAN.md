@@ -541,7 +541,32 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   the first). After a fatal alert the server now half-closes and drains
   what the peer still sends before closing (up to 1 MB), so the close
   doesn't reset the connection before the peer reads the alert; Linux
-  under ASAN showed that one. BoringSSL's runner (BoGo) is the next suite.
+  under ASAN showed that one.
+- *BoGo done 2026-10-26* (`pixi run bogo`, scripts/bogo.sh; on Linux
+  `scripts/bogo-linux.sh`, which cross-builds the Go runner): BoringSSL's
+  own test runner at a pinned commit, through a shim
+  (`tests/tls/bogo/shim.mojo`) that connects out to the runner and serves
+  TLS with our transport. 236 tests pass, none fail, on macOS and Linux,
+  also with the shim under ASAN (whose errors force a failure, so they
+  can't pass as an expected one). The other ~7,600 are client, DTLS or
+  QUIC tests, or need features we don't have (client certificates, ECH,
+  OCSP, external PSKs, BoringSSL's credential API): the shim exits 89 and
+  they're skipped. `tests/tls/bogo/config.json` disables, each with its
+  reason, 224 TLS 1.0-1.2 tests, parsing checks of extensions we ignore,
+  and four disagreements (a garbage record version, which RFC 8446 says to
+  ignore; decode_error for a Finished with trailing bytes, which tlsfuzzer
+  requires; resuming over suite preference; P-384). BoGo found: binder and
+  binder-count alerts, a PSK without psk_key_exchange_modes
+  (missing_extension) and a second ClientHello dropping it, tickets for a
+  client that can't use them, a too-long session id (decode_error), the
+  0-RTT skip limit (now 16 KB, BoringSSL's), and that the server should
+  always send the compatibility ChangeCipherSpec, GREASE its tickets and
+  acknowledge SNI (not on resumption). For the shim, `TlsConfig` gained
+  settings any user may want (group order, signature schemes, tickets on
+  or off, largest record), and sessions gained accessors (SNI, group,
+  HelloRetryRequest), the RFC 8446 exporter, a half close and a KeyUpdate.
+  The KeyUpdate exposed a second form of compiler bug C16; all 14 such call
+  sites in the TLS code are fixed and `pixi run tail-scan` now guards it.
 - *kTLS deferred (2026-10-26).* Measured headroom is small: user-space
   records cost about 0.25 us per keep-alive response here, the most kTLS
   could save for small responses, and its software AES-GCM in the kernel

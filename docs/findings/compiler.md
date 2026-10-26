@@ -243,3 +243,21 @@ comment in [comments-on-existing-issues.md](../upstream-reports/comments-on-exis
 Whether it shows depends on what LLVM can exploit: a hand-written function
 of the same outline didn't fail, and in the reduced repro every one of the
 other branches is needed.
+
+**A second form, the same day.** A server-initiated KeyUpdate (for BoGo)
+built its message in a local `Array` and computed the next traffic secret
+into another, passing both as `Int(arr.unsafe_ptr())` to non-inlined
+functions. Those calls were `tail` too, with the integer from `ptrtoint` of
+the alloca as the argument, and the peer (BoGo's runner, then tlslite-ng)
+couldn't decrypt what followed: the keys came out wrong. The same logic
+with the message as a string constant and the secret in the session's
+heap memory works. This pattern was all over the TLS code (it passes
+buffers as addresses), so `tools/tail_alloca_scan.py` lists every `tail
+call` whose arguments derive from a caller alloca (directly, through GEPs,
+or as integers). It found 14 sites, all in `mojo_http/tls`, none in the
+runtime or HTTP code; they're fixed (heap scratch space for the handshake's
+temporaries, string constants for fixed records, static zeros for the key
+schedule, the nonce helper inlined), and `pixi run tail-scan` fails if one
+comes back, with probe p19 as its negative control. Tests passed with most
+of them in place: LLVM exploited only some, which is what makes a guard
+necessary.

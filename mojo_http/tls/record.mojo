@@ -33,11 +33,11 @@ def append_header(mut buf: ByteBuf, content_type: Int, length: Int):
     buf.append_byte(UInt8(length & 0xFF))
 
 
-def append_plaintext(mut buf: ByteBuf, content_type: Int, data: Int, n: Int):
-    """Plaintext records (before keys), split at MAX_PLAINTEXT."""
+def append_plaintext(mut buf: ByteBuf, content_type: Int, data: Int, n: Int, max_fragment: Int = MAX_PLAINTEXT):
+    """Plaintext records (before keys), split at `max_fragment`."""
     var done = 0
     while done < n:
-        var k = min(n - done, MAX_PLAINTEXT)
+        var k = min(n - done, max_fragment)
         append_header(buf, content_type, k)
         buf.append(data + done, k)
         done += k
@@ -75,6 +75,7 @@ struct RecordKeys(Movable):
         self.seq = 0
         return self._ctx != 0
 
+    @always_inline
     def _nonce(self, dst: Int):
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
         for i in range(IV_LEN):

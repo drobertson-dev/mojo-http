@@ -244,6 +244,19 @@ def test_new_session_ticket_layout() raises:
     _ = ticket^
 
 
+def test_new_session_ticket_grease() raises:
+    var buf = ByteBuf(256)
+    var nonce: List[UInt8] = [0]
+    var ticket: List[UInt8] = [1, 2, 3]
+    build_new_session_ticket(buf, 7200, 0, Int(nonce.unsafe_ptr()), 1, Int(ticket.unsafe_ptr()), 3, 0x3A3A)
+    # Extensions: 4 bytes, one empty extension of the GREASE type.
+    assert_equal(hex_at(buf.read_ptr() + buf.readable() - 6, 6), "00043a3a0000")
+    assert_equal(hex_at(buf.read_ptr(), 4), "04000015")
+    _ = buf^
+    _ = nonce^
+    _ = ticket^
+
+
 def test_server_hello_selects_psk() raises:
     var share = List[UInt8](length=32, fill=9)
     var random = List[UInt8](length=32, fill=1)

@@ -69,6 +69,7 @@ from .messages import (
     ALERT_HANDSHAKE_FAILURE,
     ALERT_ILLEGAL_PARAMETER,
     ALERT_INTERNAL_ERROR,
+    ALERT_MISSING_EXTENSION,
     ALERT_RECORD_OVERFLOW,
     ALERT_UNEXPECTED_MESSAGE,
     HS_CLIENT_HELLO,
@@ -90,6 +91,7 @@ from .messages import (
     build_new_session_ticket,
     build_server_hello,
     certificate_verify_input,
+    GroupPrefs,
     hello_retry_digest,
     negotiate,
     parse_client_hello,
@@ -116,16 +118,25 @@ comptime HTTP11_ALPN = "\x08http/1.1"
 
 
 struct TlsConfig(Movable):
-    """A listener's certificate chain, private key and ALPN preference,
-    shared read-only by its connections."""
+    """A listener's certificate chain, private key and settings, shared
+    read-only by its connections. The defaults are the recommended ones;
+    the other fields can be changed before the listener starts."""
 
     var chain: List[List[UInt8]]
     var key: PrivateKey
     var sig_scheme: Int
     var rsa_pss: Bool
     var alpn: String
-    """ProtocolNameList in wire format, most preferred first."""
+    """ProtocolNameList in wire format, most preferred first; empty: no
+    ALPN (a client's list is ignored)."""
     var tickets: TicketKey
+    var groups: GroupPrefs
+    """Key exchange groups, most preferred first."""
+    var sig_mask: Int
+    """OFFER_SIG bits of the signature schemes the key may sign with."""
+    var issue_tickets: Bool
+    var max_fragment: Int
+    """Largest application data record sent."""
 
     def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan = HTTP11_ALPN) raises:
         """`cert_pem`: the leaf certificate, then any intermediates."""
@@ -144,6 +155,10 @@ struct TlsConfig(Movable):
             raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 bits or more")
         self.alpn = String(alpn)
         self.tickets = TicketKey()
+        self.groups = GroupPrefs.default()
+        self.sig_mask = -1
+        self.issue_tickets = True
+        self.max_fragment = MAX_PLAINTEXT
 
 
 comptime TlsConfigPtr = Pointer[TlsConfig, MutUntrackedOrigin]
@@ -158,11 +173,13 @@ comptime _WAIT_HELLO2 = 5
 
 comptime _TICKET_NONCE = "\x00"
 """Each connection gets one ticket, so its ticket_nonce is a constant."""
-comptime _MAX_EARLY_SKIP = 1 << 15
-"""Bytes of rejected 0-RTT data skipped at most (RFC 8446 4.2.10); more is
-refused, as BoringSSL does."""
-comptime _MAX_DRAIN = 1 << 20
-"""Bytes read and dropped after a fatal alert, at most (see `_drain`)."""
+comptime _MAX_EARLY_SKIP = 1 << 14
+"""Bytes of rejected 0-RTT records skipped at most (RFC 8446 4.2.10); more
+is refused. BoringSSL's limit too."""
+comptime _MAX_DRAIN = (1 << 24) + (1 << 16)
+"""Bytes read and dropped after a fatal alert, at most (see `_drain`):
+enough for the largest handshake message a peer may be sending (2^24),
+within the connection's deadline."""
 comptime _MAX_PSK_TRIED = 4
 """Identities of a pre_shared_key looked at (clients send one)."""
 
@@ -202,6 +219,20 @@ struct TlsConn(Movable):
     match."""
     var ccs_sent: Bool
     var ccs_received: Bool
+    var hello1_psk: Bool
+    """The first ClientHello offered a PSK (so must the second)."""
+    var group: Int
+    """The key exchange group used."""
+    var retried: Bool
+    """A HelloRetryRequest was sent."""
+    var sni: Array[UInt8, 256]
+    var sni_len: Int
+    var exporter: Array[UInt8, MAX_HASH]
+    """exporter_master_secret (RFC 8446 7.5)."""
+    var sent_close: Bool
+    var scratch: Array[UInt8, MAX_HASH]
+    var send_ticket: Bool
+    """The client can use our tickets (psk_dhe_ke, or no modes listed)."""
     var early_skip: Int
     """While > 0: how much more rejected 0-RTT data may be skipped."""
     var draining: Bool
@@ -234,6 +265,15 @@ struct TlsConn(Movable):
         self.hello1 = Array[UInt8, 32](fill=0)
         self.ccs_sent = False
         self.ccs_received = False
+        self.hello1_psk = False
+        self.send_ticket = False
+        self.group = 0
+        self.retried = False
+        self.sni = Array[UInt8, 256](fill=0)
+        self.sni_len = 0
+        self.exporter = Array[UInt8, MAX_HASH](fill=0)
+        self.sent_close = False
+        self.scratch = Array[UInt8, MAX_HASH](fill=0)
         self.early_skip = 0
         self.draining = False
         self.drained = 0
@@ -245,10 +285,50 @@ struct TlsConn(Movable):
         wipe(Int(self.server_secret.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.client_app.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.ticket_psk.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.exporter.unsafe_ptr()), MAX_HASH)
         self.ks.wipe()
 
 
 comptime TlsPtr = Pointer[TlsConn, MutUntrackedOrigin]
+
+
+struct _Scratch(Movable):
+    """The handshake's temporary buffers, on the heap for the length of a
+    ClientHello's handling. Not stack arrays: Mojo 1.2 marks calls that get
+    a stack buffer's address as LLVM `tail` calls, which lets the optimizer
+    drop the stores into it (C16)."""
+
+    var share: Array[UInt8, MAX_SERVER_SHARE]
+    var secret: Array[UInt8, MAX_SHARED]
+    var random: Array[UInt8, 32]
+    var digest: Array[UInt8, 32]
+    var content: Array[UInt8, 160]
+    var h: Array[UInt8, MAX_HASH]
+    var server_hs: Array[UInt8, MAX_HASH]
+    var fkey: Array[UInt8, MAX_HASH]
+    var mac: Array[UInt8, MAX_HASH]
+    var psk: Array[UInt8, MAX_HASH]
+
+    def __init__(out self):
+        self.share = Array[UInt8, MAX_SERVER_SHARE](fill=0)
+        self.secret = Array[UInt8, MAX_SHARED](fill=0)
+        self.random = Array[UInt8, 32](fill=0)
+        self.digest = Array[UInt8, 32](fill=0)
+        self.content = Array[UInt8, 160](fill=0)
+        self.h = Array[UInt8, MAX_HASH](fill=0)
+        self.server_hs = Array[UInt8, MAX_HASH](fill=0)
+        self.fkey = Array[UInt8, MAX_HASH](fill=0)
+        self.mac = Array[UInt8, MAX_HASH](fill=0)
+        self.psk = Array[UInt8, MAX_HASH](fill=0)
+
+    def __deinit__(deinit self):
+        wipe(Int(self.secret.unsafe_ptr()), MAX_SHARED)
+        wipe(Int(self.server_hs.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.fkey.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.psk.unsafe_ptr()), MAX_HASH)
+
+
+comptime ScratchPtr = Pointer[_Scratch, MutUntrackedOrigin]
 
 
 @always_inline
@@ -276,15 +356,15 @@ def _transcript_add(t: TlsPtr, buf: ByteBuf, start: Int):
     _ = t[].transcript.update(buf.ptr() + start, buf.end - start)
 
 
-def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen: Negotiated) -> Int:
+def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen: Negotiated, sc: ScratchPtr) -> Int:
     """Ask for a key share for `chosen.group`. The transcript continues from
     message_hash(ClientHello1) and the HelloRetryRequest (RFC 8446 4.4.1)."""
     t[].s = suite(chosen.suite)
     var s = t[].s
-    var h1 = Array[UInt8, MAX_HASH](fill=0)
+    var h1 = _arr(sc[].h)
     try:
         var first = HashState(s.digest)
-        if not first.update(msg, msg_len) or first.current(_arr(h1)) != s.hash_len:
+        if not first.update(msg, msg_len) or first.current(h1) != s.hash_len:
             return ALERT_INTERNAL_ERROR
     except:
         return ALERT_INTERNAL_ERROR
@@ -293,8 +373,7 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
     message_hash.append_byte(0)
     message_hash.append_byte(0)
     message_hash.append_byte(UInt8(s.hash_len))
-    message_hash.append(_arr(h1), s.hash_len)
-    _ = h1^
+    message_hash.append(h1, s.hash_len)
     if not t[].transcript.start(s.digest):
         return ALERT_INTERNAL_ERROR
     _transcript_add(t, message_hash, 0)
@@ -304,14 +383,15 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
     _transcript_add(t, hrr, 0)
     append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
     _ = hrr^  # keep alive past the copy (R3)
-    if ch.session_id_len > 0:
-        t[].tx.append_str(_CCS_RECORD)
-        t[].ccs_sent = True
+    t[].tx.append_str(_CCS_RECORD)
+    t[].ccs_sent = True
+    t[].hello1_psk = ch.psk_identities_len > 0
     if not hello_retry_digest(msg, msg_len, Int(t[].hello1.unsafe_ptr())):
         return ALERT_INTERNAL_ERROR
     t[].retry_suite = chosen.suite
     t[].retry_group = chosen.group
     t[].early_skip = _MAX_EARLY_SKIP if ch.early_data else 0
+    t[].retried = True
     t[].state = _WAIT_HELLO2
     return 0
 
@@ -362,26 +442,35 @@ def _find_ticket(
     return -1
 
 
-def _binder_ok(t: TlsPtr, msg: Int, ch: ClientHello, offer: PskOffer) -> Int:
+def _binder_ok(t: TlsPtr, msg: Int, ch: ClientHello, offer: PskOffer, sc: ScratchPtr) -> Int:
     """Check the chosen PSK's binder, over the transcript up to and
     including the ClientHello without its binders (RFC 8446 4.2.11.2). 0,
     or the alert."""
     var s = t[].s
     if offer.binder_len != s.hash_len:
         return ALERT_DECRYPT_ERROR
-    var h = Array[UInt8, MAX_HASH](fill=0)
-    var mac = Array[UInt8, MAX_HASH](fill=0)
-    var ok = t[].transcript.current_with(msg, ch.psk_binders_off, _arr(h)) == s.hash_len
-    ok = ok and t[].ks.binder(_arr(h), _arr(mac))
-    var same = ok and ct_equal(msg + offer.binder_off, _arr(mac), s.hash_len)
-    _ = h^
-    _ = mac^
+    var h = _arr(sc[].h)
+    var mac = _arr(sc[].mac)
+    var ok = t[].transcript.current_with(msg, ch.psk_binders_off, h) == s.hash_len
+    ok = ok and t[].ks.binder(h, mac)
+    var same = ok and ct_equal(msg + offer.binder_off, mac, s.hash_len)
     if not ok:
         return ALERT_INTERNAL_ERROR
     return 0 if same else ALERT_DECRYPT_ERROR
 
 
 def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
+    var mem = alloc(Layout[_Scratch].single())
+    mem.unsafe_ptr().unsafe_write(_Scratch())
+    var addr = Int(mem^.unsafe_leak())
+    var code = _client_hello(t, msg, msg_len, ScratchPtr(unsafe_from_address=addr))
+    var sc = ScratchPtr(unsafe_from_address=addr)
+    sc.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sc).unsafe_with_layout(Layout[_Scratch].single()))
+    return code
+
+
+def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
     var second = t[].state == _WAIT_HELLO2
     var ch = ClientHello.empty()
@@ -391,14 +480,17 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     if second:
         # Only the key shares, early_data, cookie, PSK and padding may
         # change after a HelloRetryRequest (RFC 8446 4.1.2).
-        var digest = Array[UInt8, 32](fill=0)
-        var d = Int(digest.unsafe_ptr())
+        var d = Int(sc[].digest.unsafe_ptr())
         var same = hello_retry_digest(msg, msg_len, d) and ct_equal(d, Int(t[].hello1.unsafe_ptr()), 32)
-        _ = digest^
         if not same:
             return ALERT_ILLEGAL_PARAMETER
+        # The PSK may be updated, not dropped or added.
+        if t[].hello1_psk and ch.psk_identities_len == 0:
+            return ALERT_MISSING_EXTENSION
+        if not t[].hello1_psk and ch.psk_identities_len > 0:
+            return ALERT_ILLEGAL_PARAMETER
     var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
-    code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen)
+    code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen, cfg[].groups, cfg[].sig_mask)
     if code != 0 and code != NEED_HELLO_RETRY:
         return code
     if second:
@@ -407,22 +499,19 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
             return ALERT_ILLEGAL_PARAMETER
         chosen.suite = t[].retry_suite
     # A ticket we can resume decides the suite: its PSK's hash must match.
-    var psk = Array[UInt8, MAX_HASH](fill=0)
     var psk_len = 0
     var ticket_suite = 0
     var offer = PskOffer(0, 0, 0, 0, 0)
-    var psk_index = _find_ticket(cfg, msg, ch, chosen.suite if second else 0, _arr(psk), psk_len, ticket_suite, offer)
+    var psk_index = _find_ticket(cfg, msg, ch, chosen.suite if second else 0, _arr(sc[].psk), psk_len, ticket_suite, offer)
     if psk_index >= 0:
         chosen.suite = ticket_suite
     if code == NEED_HELLO_RETRY:
-        wipe(_arr(psk), MAX_HASH)
-        _ = psk^
+        wipe(_arr(sc[].psk), MAX_HASH)
         if second:
             return ALERT_ILLEGAL_PARAMETER  # still no share for the group we asked for
-        return _send_hello_retry(t, msg, msg_len, ch, chosen)
+        return _send_hello_retry(t, msg, msg_len, ch, chosen, sc)
     if second and chosen.group != t[].retry_group:
-        wipe(_arr(psk), MAX_HASH)
-        _ = psk^
+        wipe(_arr(sc[].psk), MAX_HASH)
         return ALERT_ILLEGAL_PARAMETER
     if not second:
         t[].s = suite(chosen.suite)
@@ -430,18 +519,20 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
             return ALERT_INTERNAL_ERROR
     # 0-RTT is never accepted; if offered, its records get skipped.
     t[].early_skip = _MAX_EARLY_SKIP if ch.early_data and not second else 0
+    # No ticket for a client that listed key exchange modes without
+    # psk_dhe_ke: it couldn't use one (RFC 8446 4.2.9).
+    t[].send_ticket = ch.psk_dhe or not ch.psk_modes
     var s = t[].s
     try:
         if psk_index >= 0:
-            t[].ks.start_psk(s, _arr(psk), psk_len)
+            t[].ks.start_psk(s, _arr(sc[].psk), psk_len)
         else:
             t[].ks.start(s)
     except:
         return ALERT_INTERNAL_ERROR
-    wipe(_arr(psk), MAX_HASH)
-    _ = psk^
+    wipe(_arr(sc[].psk), MAX_HASH)
     if psk_index >= 0:
-        code = _binder_ok(t, msg, ch, offer)
+        code = _binder_ok(t, msg, ch, offer, sc)
         if code != 0:
             return code
         t[].resumed = True
@@ -450,119 +541,115 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     for i in range(chosen.alpn_len):
         t[].alpn[i] = UInt8(_byte(msg + chosen.alpn_off + i))
     t[].alpn_len = chosen.alpn_len
+    t[].sni_len = ch.sni_len if ch.sni_len <= 255 else 0
+    for i in range(t[].sni_len):
+        t[].sni[i] = UInt8(_byte(msg + ch.sni_off + i))
+    t[].group = chosen.group
 
     # Key exchange and ServerHello (plaintext, then compatibility CCS).
-    var share = Array[UInt8, MAX_SERVER_SHARE](fill=0)
-    var secret = Array[UInt8, MAX_SHARED](fill=0)
-    var share_len = server_key_exchange(
-        chosen.group, msg + chosen.share_off, chosen.share_len, Int(share.unsafe_ptr()), Int(secret.unsafe_ptr())
-    )
+    var share = Int(sc[].share.unsafe_ptr())
+    var secret = Int(sc[].secret.unsafe_ptr())
+    var share_len = server_key_exchange(chosen.group, msg + chosen.share_off, chosen.share_len, share, secret)
     if share_len < 0:
         return ALERT_ILLEGAL_PARAMETER
-    var random = Array[UInt8, 32](fill=0)
-    if not random_bytes(Int(random.unsafe_ptr()), 32):
+    var random = Int(sc[].random.unsafe_ptr())
+    if not random_bytes(random, 32):
         return ALERT_INTERNAL_ERROR
     var sh = ByteBuf(256 + share_len)
     build_server_hello(
         sh,
-        Int(random.unsafe_ptr()),
+        random,
         msg + ch.session_id_off,
         ch.session_id_len,
         chosen.suite,
         chosen.group,
-        Int(share.unsafe_ptr()),
+        share,
         share_len,
         psk_index,
     )
     _transcript_add(t, sh, 0)
-    append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable())
+    append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable(), cfg[].max_fragment)
     _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (R3)
-    if ch.session_id_len > 0 and not t[].ccs_sent:
+    if not t[].ccs_sent:
+        # Always, as BoringSSL does: every TLS 1.3 client must drop it
+        # (RFC 8446 5), and middleboxes expect it.
         t[].tx.append_str(_CCS_RECORD)
         t[].ccs_sent = True
 
     # Handshake traffic secrets.
-    var ok = t[].ks.to_handshake(Int(secret.unsafe_ptr()), shared_secret_len(chosen.group))
-    wipe(Int(secret.unsafe_ptr()), MAX_SHARED)
-    _ = secret^
-    _ = share^
-    _ = random^
-    var h = Array[UInt8, MAX_HASH](fill=0)
-    var server_hs = Array[UInt8, MAX_HASH](fill=0)
-    ok = ok and t[].transcript.current(_arr(h)) == s.hash_len
-    ok = ok and t[].ks.derive(_arr(server_hs), "s hs traffic", _arr(h))
-    ok = ok and t[].ks.derive(_arr(t[].client_secret), "c hs traffic", _arr(h))
-    ok = ok and t[].write.set(s, _arr(server_hs)) and t[].read.set(s, _arr(t[].client_secret))
+    var ok = t[].ks.to_handshake(secret, shared_secret_len(chosen.group))
+    wipe(secret, MAX_SHARED)
+    var h = _arr(sc[].h)
+    var server_hs = _arr(sc[].server_hs)
+    ok = ok and t[].transcript.current(h) == s.hash_len
+    ok = ok and t[].ks.derive(server_hs, "s hs traffic", h)
+    ok = ok and t[].ks.derive(_arr(t[].client_secret), "c hs traffic", h)
+    ok = ok and t[].write.set(s, server_hs) and t[].read.set(s, _arr(t[].client_secret))
     if not ok:
         return ALERT_INTERNAL_ERROR
 
     # The encrypted flight; a resumption skips the certificate.
     var flight = ByteBuf(4096)
-    build_encrypted_extensions(flight, Int(t[].alpn.unsafe_ptr()), t[].alpn_len)
+    # Acknowledge SNI, except when resuming (RFC 6066 3).
+    build_encrypted_extensions(flight, Int(t[].alpn.unsafe_ptr()), t[].alpn_len, ch.sni_len > 0 and not t[].resumed)
     _transcript_add(t, flight, 0)
     var mark = flight.end
     if not t[].resumed:
         build_certificate(flight, cfg[].chain)
         _transcript_add(t, flight, mark)
-        _ = t[].transcript.current(_arr(h))
-        var content = Array[UInt8, 160](fill=0)
-        var n = certificate_verify_input(Int(content.unsafe_ptr()), _arr(h), s.hash_len)
+        _ = t[].transcript.current(h)
+        var content = Int(sc[].content.unsafe_ptr())
+        var n = certificate_verify_input(content, h, s.hash_len)
         var sig = List[UInt8](length=MAX_SIGNATURE, fill=0)
         var sig_len = cfg[].key.sign(
             _signature_digest(chosen.sig_scheme),
             cfg[].rsa_pss,
-            Int(content.unsafe_ptr()),
+            content,
             n,
             Int(sig.unsafe_ptr()),
             len(sig),
         )
-        _ = content^
         if sig_len <= 0:
             return ALERT_INTERNAL_ERROR
         mark = flight.end
         build_certificate_verify(flight, chosen.sig_scheme, Int(sig.unsafe_ptr()), sig_len)
         _ = sig^
         _transcript_add(t, flight, mark)
-    var fkey = Array[UInt8, MAX_HASH](fill=0)
-    var mac = Array[UInt8, MAX_HASH](fill=0)
-    _ = t[].transcript.current(_arr(h))
-    ok = finished_key(s, _arr(server_hs), _arr(fkey)) and finished_mac(s, _arr(fkey), _arr(h), _arr(mac))
+    var fkey = _arr(sc[].fkey)
+    var mac = _arr(sc[].mac)
+    _ = t[].transcript.current(h)
+    ok = finished_key(s, server_hs, fkey) and finished_mac(s, fkey, h, mac)
     if not ok:
         return ALERT_INTERNAL_ERROR
     mark = flight.end
-    build_finished(flight, _arr(mac), s.hash_len)
+    build_finished(flight, mac, s.hash_len)
     _transcript_add(t, flight, mark)
     var done = 0
     while done < flight.readable():
-        var k = min(flight.readable() - done, MAX_PLAINTEXT)
+        var k = min(flight.readable() - done, cfg[].max_fragment)
         if not t[].write.seal(t[].tx, CT_HANDSHAKE, flight.read_ptr() + done, k):
             return ALERT_INTERNAL_ERROR
         done += k
     _ = flight^
 
     # Application secrets, and the Finished we expect from the client.
-    ok = t[].ks.to_master() and t[].transcript.current(_arr(h)) == s.hash_len
-    ok = ok and t[].ks.derive(_arr(t[].client_app), "c ap traffic", _arr(h))
-    ok = ok and t[].ks.derive(_arr(t[].server_secret), "s ap traffic", _arr(h))
-    ok = ok and finished_key(s, _arr(t[].client_secret), _arr(fkey))
-    ok = ok and finished_mac(s, _arr(fkey), _arr(h), _arr(t[].expected_finished))
+    ok = t[].ks.to_master() and t[].transcript.current(h) == s.hash_len
+    ok = ok and t[].ks.derive(_arr(t[].client_app), "c ap traffic", h)
+    ok = ok and t[].ks.derive(_arr(t[].server_secret), "s ap traffic", h)
+    ok = ok and t[].ks.derive(_arr(t[].exporter), "exp master", h)
+    ok = ok and finished_key(s, _arr(t[].client_secret), fkey)
+    ok = ok and finished_mac(s, fkey, h, _arr(t[].expected_finished))
     ok = ok and t[].write.set(s, _arr(t[].server_secret))
     # Without client certificates the client's Finished is known now, so the
     # resumption secret is too (RFC 8446 4.6.1); the ticket waits for it.
     var fin = ByteBuf(4 + MAX_HASH)
     build_finished(fin, _arr(t[].expected_finished), s.hash_len)
-    ok = ok and t[].transcript.current_with(fin.read_ptr(), fin.readable(), _arr(h)) == s.hash_len
+    ok = ok and t[].transcript.current_with(fin.read_ptr(), fin.readable(), h) == s.hash_len
     _ = fin^
-    ok = ok and t[].ks.derive(_arr(server_hs), "res master", _arr(h))
+    ok = ok and t[].ks.derive(server_hs, "res master", h)
     ok = ok and hkdf_expand_label(
-        _arr(t[].ticket_psk), s.hash_len, s, _arr(server_hs), "resumption", Int(_TICKET_NONCE.ptr()), 1
+        _arr(t[].ticket_psk), s.hash_len, s, server_hs, "resumption", Int(_TICKET_NONCE.ptr()), 1
     )
-    wipe(_arr(server_hs), MAX_HASH)
-    wipe(_arr(fkey), MAX_HASH)
-    _ = server_hs^
-    _ = fkey^
-    _ = mac^
-    _ = h^
     if not ok:
         return ALERT_INTERNAL_ERROR
     t[].ks.wipe()
@@ -573,21 +660,22 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
 def _send_ticket(t: TlsPtr) -> Bool:
     """Queue a NewSessionTicket for the PSK in `ticket_psk`."""
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
-    var ticket = Array[UInt8, TICKET_MAX](fill=0)
+    var ticket = List[UInt8](length=TICKET_MAX, fill=0)  # heap, not stack (C16)
     var n = cfg[].tickets.seal(t[].s.id, now_seconds(), _arr(t[].ticket_psk), t[].s.hash_len, Int(ticket.unsafe_ptr()))
     wipe(_arr(t[].ticket_psk), MAX_HASH)
-    var age_add = Array[UInt8, 4](fill=0)
-    var ok = n > 0 and random_bytes(Int(age_add.unsafe_ptr()), 4)
+    var rnd = List[UInt8](length=5, fill=0)
+    var ok = n > 0 and random_bytes(Int(rnd.unsafe_ptr()), 5)
     if ok:
-        var add = Int(age_add[0]) << 24 | Int(age_add[1]) << 16 | Int(age_add[2]) << 8 | Int(age_add[3])
+        var add = Int(rnd[0]) << 24 | Int(rnd[1]) << 16 | Int(rnd[2]) << 8 | Int(rnd[3])
+        var grease = 0x0A0A + 0x1010 * (Int(rnd[4]) & 15)  # RFC 8701
         var nst = ByteBuf(TICKET_MAX + 32)
         build_new_session_ticket(
-            nst, TICKET_LIFETIME, add, Int(_TICKET_NONCE.ptr()), 1, Int(ticket.unsafe_ptr()), n
+            nst, TICKET_LIFETIME, add, Int(_TICKET_NONCE.ptr()), 1, Int(ticket.unsafe_ptr()), n, grease
         )
         ok = t[].write.seal(t[].tx, CT_HANDSHAKE, nst.read_ptr(), nst.readable())
         _ = nst^
     _ = ticket^
-    _ = age_add^
+    _ = rnd^
     return ok
 
 
@@ -602,13 +690,17 @@ def _handle_finished(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     wipe(_arr(t[].client_app), MAX_HASH)
     if not t[].read.set(t[].s, _arr(t[].client_secret)):
         return ALERT_INTERNAL_ERROR
-    if not _send_ticket(t):
+    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    if cfg[].issue_tickets and t[].send_ticket and not _send_ticket(t):
         return ALERT_INTERNAL_ERROR
     t[].state = _OPEN
     return 0
 
 
+comptime _CLOSE_NOTIFY = "\x01\x00"
+"""A warning-level close_notify alert."""
 comptime _KEY_UPDATE_NOT_REQUESTED = "\x18\x00\x00\x01\x00"
+comptime _KEY_UPDATE_REQUESTED = "\x18\x00\x00\x01\x01"
 
 
 def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
@@ -618,19 +710,18 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var request = _byte(msg + 4)
     if request > 1:
         return ALERT_ILLEGAL_PARAMETER
-    var next = Array[UInt8, MAX_HASH](fill=0)
-    var ok = next_traffic_secret(t[].s, _arr(t[].client_secret), _arr(next))
+    var next = _arr(t[].scratch)  # the session's memory, not the stack (C16)
+    var ok = next_traffic_secret(t[].s, _arr(t[].client_secret), next)
     for i in range(MAX_HASH):
-        t[].client_secret[i] = next[i]
+        t[].client_secret[i] = t[].scratch[i]
     ok = ok and t[].read.set(t[].s, _arr(t[].client_secret))
     if ok and request == 1:
         ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
-        ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), _arr(next))
+        ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), next)
         for i in range(MAX_HASH):
-            t[].server_secret[i] = next[i]
+            t[].server_secret[i] = t[].scratch[i]
         ok = ok and t[].write.set(t[].s, _arr(t[].server_secret))
-    wipe(_arr(next), MAX_HASH)
-    _ = next^
+    wipe(next, MAX_HASH)
     return 0 if ok else ALERT_INTERNAL_ERROR
 
 
@@ -759,14 +850,12 @@ def _process_record(t: TlsPtr) -> Int:
 
 def _fail(t: TlsPtr, alert: Int):
     """Queue a fatal alert (protected once we have keys) and stop."""
-    var body = Array[UInt8, 2](fill=0)
-    body[0] = 2  # fatal
-    body[1] = UInt8(alert)
+    t[].scratch[0] = 2  # fatal (in the session's memory, not the stack: C16)
+    t[].scratch[1] = UInt8(alert)
     if t[].write.active():
-        _ = t[].write.seal(t[].tx, CT_ALERT, Int(body.unsafe_ptr()), 2)
+        _ = t[].write.seal(t[].tx, CT_ALERT, _arr(t[].scratch), 2)
     else:
-        append_plaintext(t[].tx, CT_ALERT, Int(body.unsafe_ptr()), 2)
-    _ = body^
+        append_plaintext(t[].tx, CT_ALERT, _arr(t[].scratch), 2)
     t[].state = _FAILED
 
 
@@ -868,7 +957,9 @@ struct TlsTransport(Transport):
             return k
         if t[].state != _OPEN and t[].state != _PEER_CLOSED:
             return WANT_READ  # the handshake isn't done; reading drives it
-        var k = min(n, MAX_PLAINTEXT)
+        if t[].sent_close:
+            return ERR_TLS
+        var k = min(n, TlsConfigPtr(unsafe_from_address=t[].config)[].max_fragment)
         if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data, k):
             return ERR_TLS
         t[].pending = k
@@ -881,13 +972,9 @@ struct TlsTransport(Transport):
     @staticmethod
     def close(src: Int, gen: Int, state: Int):
         var t = _tls(state)
-        if t[].state == _OPEN or t[].state == _PEER_CLOSED:
-            var body = Array[UInt8, 2](fill=0)
-            body[0] = 1  # warning
-            body[1] = UInt8(ALERT_CLOSE_NOTIFY)
-            if t[].write.seal(t[].tx, CT_ALERT, Int(body.unsafe_ptr()), 2):
+        if (t[].state == _OPEN or t[].state == _PEER_CLOSED) and not t[].sent_close:
+            if t[].write.seal(t[].tx, CT_ALERT, Int(_CLOSE_NOTIFY.ptr()), 2):
                 _ = _flush(src, gen, t)  # best effort: one attempt, no waiting
-            _ = body^
         t.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsConn].single()))
         TcpTransport.close(src, gen, 0)
@@ -905,3 +992,92 @@ def tls_alpn(state: Int) -> String:
 def tls_resumed(state: Int) -> Bool:
     """Whether a session resumed from a ticket."""
     return _tls(state)[].resumed
+
+
+def tls_is_open(state: Int) -> Bool:
+    """Whether the handshake is complete (and the session not failed)."""
+    var st = _tls(state)[].state
+    return st == _OPEN or st == _PEER_CLOSED
+
+
+def tls_server_name(state: Int) -> String:
+    """The host name the client asked for (SNI), or ""."""
+    var t = _tls(state)
+    var out = String()
+    for i in range(t[].sni_len):
+        out += chr(Int(t[].sni[i]))
+    return out^
+
+
+def tls_group(state: Int) -> Int:
+    """The key exchange group used (IANA code)."""
+    return _tls(state)[].group
+
+
+def tls_hello_retried(state: Int) -> Bool:
+    """Whether the handshake needed a HelloRetryRequest."""
+    return _tls(state)[].retried
+
+
+def tls_export(state: Int, label: StringSpan, context: Int, context_len: Int, dst: Int, n: Int) -> Bool:
+    """Keying material exported from the session (RFC 8446 7.5):
+    HKDF-Expand-Label(Derive-Secret(exporter_master_secret, label, ""),
+    "exporter", Hash(context), n). No context and an empty one are the
+    same in TLS 1.3."""
+    var t = _tls(state)
+    if not tls_is_open(state):
+        return False
+    var s = t[].s
+    var buf = List[UInt8](length=3 * MAX_HASH, fill=0)  # heap, not stack (C16)
+    var empty = Int(buf.unsafe_ptr())
+    var ctx = empty + MAX_HASH
+    var secret = ctx + MAX_HASH
+    var ok = False
+    try:
+        var h0 = HashState(s.digest)
+        var h1 = HashState(s.digest)
+        ok = h0.current(empty) == s.hash_len
+        ok = ok and (context_len == 0 or h1.update(context, context_len))
+        ok = ok and h1.current(ctx) == s.hash_len
+    except:
+        ok = False
+    ok = ok and hkdf_expand_label(secret, s.hash_len, s, _arr(t[].exporter), label, empty, s.hash_len)
+    ok = ok and hkdf_expand_label(dst, n, s, secret, "exporter", ctx, s.hash_len)
+    wipe(secret, MAX_HASH)
+    _ = buf^
+    return ok
+
+
+def tls_shutdown(src: Int, gen: Int, state: Int) -> Int:
+    """Send close_notify now, keeping the session open for reading (recv
+    returns 0 once the peer's close_notify arrives). 1, WANT_WRITE (call
+    again), or an error; later sends fail."""
+    var t = _tls(state)
+    if not t[].sent_close:
+        if t[].state != _OPEN and t[].state != _PEER_CLOSED:
+            return ERR_TLS
+        if not t[].write.seal(t[].tx, CT_ALERT, Int(_CLOSE_NOTIFY.ptr()), 2):
+            return ERR_TLS
+        t[].sent_close = True
+    return _flush(src, gen, t)
+
+
+def tls_key_update(state: Int, request_peer: Bool) -> Bool:
+    """Move our sending keys on (RFC 8446 4.6.3): queue a KeyUpdate, sent
+    before the next record, asking the peer to update too if
+    `request_peer`."""
+    var t = _tls(state)
+    if t[].state != _OPEN:
+        return False
+    var ok: Bool
+    if request_peer:
+        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_REQUESTED.ptr()), 5)
+    else:
+        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
+    # The next secret goes through the session (heap) rather than a stack
+    # array: see C16 on passing stack addresses to calls.
+    ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), _arr(t[].scratch))
+    for i in range(MAX_HASH):
+        t[].server_secret[i] = t[].scratch[i]
+    wipe(_arr(t[].scratch), MAX_HASH)
+    return ok and t[].write.set(t[].s, _arr(t[].server_secret))

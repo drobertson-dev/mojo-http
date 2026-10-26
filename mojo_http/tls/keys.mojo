@@ -99,6 +99,11 @@ def derive_secret(dst: Int, s: Suite, secret: Int, label: StringSpan, transcript
     return hkdf_expand_label(dst, s.hash_len, s, secret, label, transcript_hash, s.hash_len)
 
 
+comptime _ZEROS = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+"""MAX_HASH zero bytes, in static memory: the key schedule's zero inputs.
+(A stack array's address passed to a call can be miscompiled: C16.)"""
+
+
 struct KeySchedule(Movable):
     """The chain Early -> Handshake -> Master Secret for one connection."""
 
@@ -120,9 +125,7 @@ struct KeySchedule(Movable):
 
     def start(mut self, s: Suite) raises:
         """Begin at the Early Secret for suite `s`, without a pre-shared key."""
-        var zeros = Array[UInt8, MAX_HASH](fill=0)
-        self.start_psk(s, Int(zeros.unsafe_ptr()), s.hash_len)
-        _ = zeros^
+        self.start_psk(s, Int(_ZEROS.ptr()), s.hash_len)
 
     def start_psk(mut self, s: Suite, psk: Int, psk_len: Int) raises:
         """Begin at the Early Secret HKDF-Extract(0, PSK) of a resumption."""
@@ -130,11 +133,8 @@ struct KeySchedule(Movable):
         var h = HashState(s.digest)
         if h.current(Int(self._empty_hash.unsafe_ptr())) != s.hash_len:
             raise Error("hash of the empty transcript failed")
-        var zeros = Array[UInt8, MAX_HASH](fill=0)
-        var z = Int(zeros.unsafe_ptr())
-        if hkdf_extract(self._secret(), s.digest, psk, psk_len, z, s.hash_len) != s.hash_len:
+        if hkdf_extract(self._secret(), s.digest, psk, psk_len, Int(_ZEROS.ptr()), s.hash_len) != s.hash_len:
             raise Error("HKDF-Extract failed")
-        _ = zeros^
 
     def binder(self, transcript_hash: Int, dst: Int) -> Bool:
         """At the Early Secret of a resumption: the PSK binder for
@@ -179,10 +179,7 @@ struct KeySchedule(Movable):
 
     def to_master(mut self) -> Bool:
         """Handshake -> Master Secret."""
-        var zeros = Array[UInt8, MAX_HASH](fill=0)
-        var ok = self._advance(Int(zeros.unsafe_ptr()), self.s.hash_len)
-        _ = zeros^
-        return ok
+        return self._advance(Int(_ZEROS.ptr()), self.s.hash_len)
 
     def derive(self, dst: Int, label: StringSpan, transcript_hash: Int) -> Bool:
         """Derive-Secret from the current stage: "c hs traffic" and

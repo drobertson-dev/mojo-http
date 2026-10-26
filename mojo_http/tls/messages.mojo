@@ -166,6 +166,8 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
     """The client's 1216-byte X25519MLKEM768 key share, or 0."""
     var p256_share_off: Int
     """The client's 65-byte P-256 key share, or 0."""
+    var psk_modes: Bool
+    """psk_key_exchange_modes was sent."""
     var psk_dhe: Bool
     """psk_key_exchange_modes offered psk_dhe_ke (resumption with a fresh
     key exchange; the only mode this server accepts)."""
@@ -191,7 +193,7 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, 0, 0, 0, 0, 0, 0, 0, False, 0, 0, 0, 0, False, 0, 0, 0, 0, False, False, False, False)
+        return Self(0, 0, 0, 0, 0, 0, 0, 0, False, False, 0, 0, 0, 0, False, 0, 0, 0, 0, False, False, False, False)
 
 
 def _suite_bit(id: Int) -> Int:
@@ -244,13 +246,15 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
     ch.session_id_off = sid.pos
     ch.session_id_len = sid.end - sid.pos
     if ch.session_id_len > 32:
-        return ALERT_ILLEGAL_PARAMETER
+        return ALERT_DECODE_ERROR  # legacy_session_id<0..32>
     var suites = r.sub(2)
     if not suites.ok or (suites.end - suites.pos) % 2 != 0 or suites.end == suites.pos:
         return ALERT_DECODE_ERROR
     while suites.ok and suites.pos < suites.end:
         ch.suites |= _suite_bit(suites.u16())
     var comp = r.sub(1)
+    if r.ok and r.pos == r.end:
+        return ALERT_PROTOCOL_VERSION  # no extensions, so no TLS 1.3
     var exts = r.sub(2)
     if not r.done() or not exts.ok:
         return ALERT_DECODE_ERROR
@@ -269,7 +273,7 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
             return ALERT_DECODE_ERROR
         var bit = UInt64(1) << UInt64(ext_type & 63)
         if (seen[ext_type >> 6] & bit) != 0:
-            return ALERT_ILLEGAL_PARAMETER  # each type at most once
+            return ALERT_DECODE_ERROR  # each type at most once (as BoringSSL answers)
         seen[ext_type >> 6] |= bit
         if ext_type == EXT_PRE_SHARED_KEY and exts.pos != exts.end:
             return ALERT_ILLEGAL_PARAMETER  # must be the last extension
@@ -292,6 +296,8 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
         return ALERT_MISSING_EXTENSION  # each requires the other (RFC 8446 9.2)
     if not ch.saw_key_share:
         return ALERT_MISSING_EXTENSION  # no pre-shared keys: (EC)DHE is required
+    if ch.psk_identities_len > 0 and not ch.psk_modes:
+        return ALERT_MISSING_EXTENSION  # a PSK needs psk_key_exchange_modes (RFC 8446 4.2.9)
     return 0
 
 
@@ -431,6 +437,7 @@ def _parse_extension(ext_type: Int, extension: _Reader, mut ch: ClientHello) -> 
         var modes = body.sub(1)
         if not modes.ok or not body.done() or modes.end == modes.pos:
             return ALERT_DECODE_ERROR
+        ch.psk_modes = True
         while modes.pos < modes.end:
             if modes.u8() == 1:  # psk_dhe_ke
                 ch.psk_dhe = True
@@ -456,15 +463,35 @@ def _parse_extension(ext_type: Int, extension: _Reader, mut ch: ClientHello) -> 
         var n_binders = 0
         while binders.ok and binders.pos < binders.end:
             var b = binders.sub(1)
-            if not b.ok or b.end - b.pos < 32:
+            if not b.ok or b.end == b.pos:
                 return ALERT_DECODE_ERROR
-            n_binders += 1
-        if not binders.ok or n_binders != n_ids:
-            return ALERT_ILLEGAL_PARAMETER
+            n_binders += 1  # (a wrong length fails the binder check: decrypt_error)
+        if not binders.ok or n_binders == 0:
+            return ALERT_DECODE_ERROR
+        if n_binders != n_ids:
+            return ALERT_ILLEGAL_PARAMETER  # one binder per identity
         ch.psk_binders_len = binders.end - ch.psk_binders_off
     # Everything else (GREASE, cookies, ...) is ignored: unknown extensions
     # must be skipped.
     return 0
+
+
+@fieldwise_init
+struct GroupPrefs(ImplicitlyCopyable, TrivialRegisterPassable):
+    """The server's key exchange groups, most preferred first (0 = none)."""
+
+    var first: Int
+    var second: Int
+    var third: Int
+
+    @staticmethod
+    def default() -> Self:
+        return Self(GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1)
+
+    def at(self, i: Int) -> Int:
+        if i == 0:
+            return self.first
+        return self.second if i == 1 else self.third
 
 
 @fieldwise_init
@@ -490,11 +517,14 @@ def negotiate(
     cert_sig_scheme: Int,
     alpn_preference: StringSpan,
     mut chosen: Negotiated,
+    groups: GroupPrefs = GroupPrefs.default(),
+    sig_mask: Int = -1,
 ) -> Int:
     """Choose the suite (AES-128-GCM, then ChaCha20-Poly1305, then
-    AES-256-GCM), the key exchange (the first of X25519MLKEM768, X25519 and
-    P-256 the client sent a share for; with none, a HelloRetryRequest for
-    the first of them it supports), the certificate's signature scheme and an
+    AES-256-GCM), the key exchange (the first of `groups` the client sent a
+    share for; with none, a HelloRetryRequest for the first of them it
+    supports), the certificate's signature scheme (among the OFFER_SIG bits
+    in `sig_mask`) and an
     ALPN protocol from `alpn_preference` (a ProtocolNameList in wire format,
     most preferred first). 0, NEED_HELLO_RETRY, or the alert to send."""
     chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
@@ -506,50 +536,65 @@ def negotiate(
         chosen.suite = 0x1302
     else:
         return ALERT_HANDSHAKE_FAILURE
+    var sigs = ch.sigs & sig_mask
     if cert_sig_scheme == SIG_RSA_PSS_RSAE_SHA256:
         # An RSA key signs RSA-PSS with SHA-256, -384 or -512: the first of
         # those the client takes.
-        if ch.sigs & OFFER_SIG_RSA_PSS_SHA256:
+        if sigs & OFFER_SIG_RSA_PSS_SHA256:
             chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA256
-        elif ch.sigs & OFFER_SIG_RSA_PSS_SHA384:
+        elif sigs & OFFER_SIG_RSA_PSS_SHA384:
             chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA384
-        elif ch.sigs & OFFER_SIG_RSA_PSS_SHA512:
+        elif sigs & OFFER_SIG_RSA_PSS_SHA512:
             chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA512
         else:
             return ALERT_HANDSHAKE_FAILURE
-    elif _sig_bit(cert_sig_scheme) == 0 or (ch.sigs & _sig_bit(cert_sig_scheme)) == 0:
+    elif _sig_bit(cert_sig_scheme) == 0 or (sigs & _sig_bit(cert_sig_scheme)) == 0:
         return ALERT_HANDSHAKE_FAILURE
     else:
         chosen.sig_scheme = cert_sig_scheme
-    if ch.alpn_len > 0:
+    if ch.alpn_len > 0 and alpn_preference.byte_length() > 0:
+        # A server without ALPN ignores the client's list.
         var found = _choose_alpn(msg, ch, alpn_preference, chosen)
         if not found:
             return ALERT_NO_APPLICATION_PROTOCOL
-    if ch.hybrid_share_off != 0:
-        chosen.group = GROUP_X25519MLKEM768
-        chosen.share_off = ch.hybrid_share_off
-        chosen.share_len = _X25519MLKEM768_SHARE
-        return 0
-    if ch.x25519_share_off != 0:
-        chosen.group = GROUP_X25519
-        chosen.share_off = ch.x25519_share_off
-        chosen.share_len = _X25519_SHARE
-        return 0
-    if ch.p256_share_off != 0:
-        chosen.group = GROUP_SECP256R1
-        chosen.share_off = ch.p256_share_off
-        chosen.share_len = _P256_SHARE
-        return 0
-    if ch.groups & OFFER_GROUP_X25519MLKEM768:
-        chosen.group = GROUP_X25519MLKEM768
-        return NEED_HELLO_RETRY
-    if ch.groups & OFFER_GROUP_X25519:
-        chosen.group = GROUP_X25519
-        return NEED_HELLO_RETRY
-    if ch.groups & OFFER_GROUP_SECP256R1:
-        chosen.group = GROUP_SECP256R1
-        return NEED_HELLO_RETRY
+    for i in range(3):
+        var g = groups.at(i)
+        var off = _share_off(ch, g)
+        if off != 0:
+            chosen.group = g
+            chosen.share_off = off
+            chosen.share_len = _share_len(g)
+            return 0
+    for i in range(3):
+        var g = groups.at(i)
+        if g != 0 and (ch.groups & _group_bit(g)) != 0:
+            chosen.group = g
+            return NEED_HELLO_RETRY
     return ALERT_HANDSHAKE_FAILURE
+
+
+def _share_off(ch: ClientHello, group: Int) -> Int:
+    if group == GROUP_X25519MLKEM768:
+        return ch.hybrid_share_off
+    if group == GROUP_X25519:
+        return ch.x25519_share_off
+    return ch.p256_share_off if group == GROUP_SECP256R1 else 0
+
+
+def _share_len(group: Int) -> Int:
+    if group == GROUP_X25519MLKEM768:
+        return _X25519MLKEM768_SHARE
+    return _X25519_SHARE if group == GROUP_X25519 else _P256_SHARE
+
+
+def sig_bit(scheme: Int) -> Int:
+    """The OFFER_SIG bit of a signature scheme (0 if not one of ours)."""
+    return _sig_bit(scheme)
+
+
+def group_bit(group: Int) -> Int:
+    """The OFFER_GROUP bit of a group (0 if not one of ours)."""
+    return _group_bit(group)
 
 
 def _choose_alpn(msg: Int, ch: ClientHello, preference: StringSpan, mut chosen: Negotiated) -> Bool:
@@ -633,13 +678,17 @@ def _append_u24(mut buf: ByteBuf, v: Int):
 # --------------------------------------------------------------------------
 
 
-def build_encrypted_extensions(mut buf: ByteBuf, alpn: Int, alpn_len: Int):
+def build_encrypted_extensions(mut buf: ByteBuf, alpn: Int, alpn_len: Int, sni_ack: Bool = False):
     """EncryptedExtensions (RFC 8446 4.3.1), carrying the chosen ALPN
-    protocol when there is one (`alpn_len` > 0)."""
-    var exts_len = 0 if alpn_len == 0 else 4 + 2 + 1 + alpn_len
+    protocol when there is one (`alpn_len` > 0), and with `sni_ack` an empty
+    server_name, acknowledging the client's (RFC 6066 3)."""
+    var exts_len = (0 if alpn_len == 0 else 4 + 2 + 1 + alpn_len) + (4 if sni_ack else 0)
     buf.append_byte(UInt8(HS_ENCRYPTED_EXTENSIONS))
     _append_u24(buf, 2 + exts_len)
     _append_u16(buf, exts_len)
+    if sni_ack:
+        _append_u16(buf, EXT_SERVER_NAME)
+        _append_u16(buf, 0)
     if alpn_len > 0:
         _append_u16(buf, EXT_ALPN)
         _append_u16(buf, 2 + 1 + alpn_len)
@@ -763,11 +812,21 @@ def psk_offer(msg: Int, ch: ClientHello, index: Int, mut offer: PskOffer) -> Boo
 
 
 def build_new_session_ticket(
-    mut buf: ByteBuf, lifetime: Int, age_add: Int, nonce: Int, nonce_len: Int, ticket: Int, ticket_len: Int
+    mut buf: ByteBuf,
+    lifetime: Int,
+    age_add: Int,
+    nonce: Int,
+    nonce_len: Int,
+    ticket: Int,
+    ticket_len: Int,
+    grease: Int = 0,
 ):
-    """NewSessionTicket (RFC 8446 4.6.1), without extensions (no 0-RTT)."""
+    """NewSessionTicket (RFC 8446 4.6.1). No early_data (no 0-RTT); with
+    `grease` (an RFC 8701 value), one empty extension of that type, so
+    clients keep ignoring extensions they don't know."""
+    var ext_len = 4 if grease != 0 else 0
     buf.append_byte(UInt8(HS_NEW_SESSION_TICKET))
-    _append_u24(buf, 4 + 4 + 1 + nonce_len + 2 + ticket_len + 2)
+    _append_u24(buf, 4 + 4 + 1 + nonce_len + 2 + ticket_len + 2 + ext_len)
     _append_u16(buf, (lifetime >> 16) & 0xFFFF)
     _append_u16(buf, lifetime & 0xFFFF)
     _append_u16(buf, (age_add >> 16) & 0xFFFF)
@@ -776,5 +835,8 @@ def build_new_session_ticket(
     buf.append(nonce, nonce_len)
     _append_u16(buf, ticket_len)
     buf.append(ticket, ticket_len)
-    _append_u16(buf, 0)
+    _append_u16(buf, ext_len)
+    if grease != 0:
+        _append_u16(buf, grease)
+        _append_u16(buf, 0)
 

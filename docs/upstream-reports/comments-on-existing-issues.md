@@ -132,3 +132,10 @@ public links before posting.
 > and Linux arm64: `<this repo>/docs/upstream-reports/repros/var_arg_tail_call.mojo`
 > (prints `binders end 0` instead of 46). Found in a TLS ClientHello
 > parser, where a real client's pre_shared_key extension lost its binders.
+>
+> The same holds when a stack buffer's address reaches the callee as an
+> integer (`ptrtoint` of the alloca, e.g. `Int(array.unsafe_ptr())` passed
+> to an FFI wrapper): the call is still marked `tail`. In our TLS code that
+> produced wrong KeyUpdate keys. A scan of the unoptimized IR for `tail
+> call`s whose arguments derive from an alloca (through GEPs and casts)
+> found 14 such sites in about 3,000 lines of TLS code.
