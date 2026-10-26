@@ -49,6 +49,10 @@ building on them. A second copy of either approach would have found far less.
   tree into the VM's own disk from the macOS side. With `rsync --inplace`:
   rsync's temporary name for `__init__.mojo` starts with `._`, which
   OrbStack's file sharing refuses (macOS AppleDouble files).
+- Check test vectors by computation, not by eye. Reading RFC 8448 through a
+  summarizing page reader garbled three of about thirty hex values (two
+  flipped digits, one dropped byte). Chaining each expected value to the
+  ones before it, in an independent implementation, caught all three.
 - Don't count wake-ups under strace: it slows the server until its workers
   never sleep. Use CPU time from `/proc` instead (performance P10).
 - Write the corrections down (below).

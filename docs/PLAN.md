@@ -434,6 +434,17 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   constant-time compare), passing known-answer tests from the GCM spec,
   RFC 8439, RFC 7748 and RFC 5869 on macOS and Linux, also under ASAN. Test
   binaries link it through `tests/run.sh`.
+- *Step 1 done 2026-10-26:* the key schedule (`mojo_http/tls/keys.mojo`):
+  HKDF-Expand-Label, Derive-Secret, Early/Handshake/Master Secret, traffic
+  keys and IVs, Finished keys and MACs, KeyUpdate, and a running transcript
+  hash with snapshots. Matches every secret, key, IV and Finished value of
+  RFC 8448's 1-RTT trace, plus a SHA-384 schedule and KeyUpdate checked
+  against an independent Python implementation.
+- **Rule for the TLS code:** secrets and buffers live in structs (fixed
+  `Array`s or owned allocations) and are passed as addresses only at the FFI
+  boundary. A test that passed a `List`'s address and didn't use the `List`
+  again read freed memory (runtime R3; the ASAN lane reported it as a
+  heap-use-after-free).
 
 ### Milestone 9: HTTP/2
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;

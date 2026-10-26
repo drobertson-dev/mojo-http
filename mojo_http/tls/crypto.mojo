@@ -131,6 +131,58 @@ def hkdf_expand(dst: Int, out_len: Int, digest: Int, prk: Int, prk_len: Int, inf
     return external_call["HKDF_expand", c_int](dst, out_len, digest, prk, prk_len, info, info_len) == 1
 
 
+def hmac(dst: Int, digest: Int, key: Int, key_len: Int, data: Int, data_len: Int) -> Int:
+    """HMAC of `data` into `dst` (room for the digest size): its length, or
+    -1."""
+    var out_len = UInt32(0)
+    var r = external_call["HMAC", Int](
+        digest, key, key_len, data, data_len, dst, Int(Pointer(to=out_len))
+    )
+    var result = Int(out_len) if r != 0 else -1
+    _ = out_len
+    return result
+
+
+def digest_size(digest: Int) -> Int:
+    return external_call["EVP_MD_size", Int](digest)
+
+
+struct HashState(Movable):
+    """A running hash (`EVP_MD_CTX`) that can report its value at any point
+    and keep going: what the TLS transcript needs."""
+
+    var _ctx: Int
+
+    def __init__(out self, digest: Int) raises:
+        self._ctx = external_call["EVP_MD_CTX_new", Int]()
+        if self._ctx == 0:
+            raise Error("EVP_MD_CTX_new failed")
+        if external_call["EVP_DigestInit_ex", c_int](self._ctx, digest, 0) != 1:
+            external_call["EVP_MD_CTX_free", NoneType](self._ctx)
+            raise Error("EVP_DigestInit_ex failed")
+
+    def __deinit__(deinit self):
+        external_call["EVP_MD_CTX_free", NoneType](self._ctx)
+
+    def update(self, data: Int, n: Int) -> Bool:
+        return external_call["EVP_DigestUpdate", c_int](self._ctx, data, n) == 1
+
+    def current(self, dst: Int) -> Int:
+        """The hash of everything so far, into `dst`, leaving this state
+        unchanged: the length, or -1."""
+        var copy = external_call["EVP_MD_CTX_new", Int]()
+        if copy == 0:
+            return -1
+        var result = -1
+        if external_call["EVP_MD_CTX_copy_ex", c_int](copy, self._ctx) == 1:
+            var out_len = UInt32(0)
+            if external_call["EVP_DigestFinal_ex", c_int](copy, dst, Int(Pointer(to=out_len))) == 1:
+                result = Int(out_len)
+            _ = out_len
+        external_call["EVP_MD_CTX_free", NoneType](copy)
+        return result
+
+
 def random_bytes(dst: Int, n: Int) -> Bool:
     """`n` bytes from AWS-LC's CSPRNG."""
     return external_call["RAND_bytes", c_int](dst, n) == 1
