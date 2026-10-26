@@ -30,7 +30,8 @@ runtime today, and the runtime can be used without HTTP.
 3. **The executor is one concrete type**, with no interface other code could
    implement.
 4. **The HTTP connection loop and HTTP/1.1 are one piece.** The state machine
-   is written for HTTP/1.1 framing specifically.
+   is written for HTTP/1.1 framing specifically. Below it, the byte transport
+   is separate since 2026-10-26 (`mojo_http/net/transport.mojo`).
 
 ## Steps
 
@@ -68,6 +69,11 @@ runtime today, and the runtime can be used without HTTP.
    bodies, serialize responses) separate from a generic connection loop that
    owns buffers, deadlines and backpressure. HTTP/2 or WebSocket then becomes
    another codec.
+   *Status (2026-10-26):* the transport layer under the driver is done
+   (a `Transport` trait, TCP implemented, TLS next). The codec/driver split
+   itself waits for HTTP/2, the second codec, to define its shape; the
+   codec will be selected per connection at runtime (h2c vs HTTP/1.1 on one
+   port, ALPN under TLS).
 5. **Name the executor's contract** (spawn, wait tokens, timers, cancellation,
    I/O registration) as an interface, so a different scheduler could be
    swapped in. Modular's proposal (#7211) plans a standard executor interface;

@@ -59,7 +59,8 @@ mojo_http/platform/   OS bindings: sockets, poller (kqueue, epoll), threads,
                       TLS, clock
 mojo_http/runtime/    coroutine bridge, tasks, executor, timers, channels,
                       I/O driver, worker groups
-mojo_http/net/        nonblocking TCP on top of runtime + platform
+mojo_http/net/        nonblocking TCP on top of runtime + platform; byte
+                      transports under connections (TCP; TLS in M8)
 mojo_http/http/       HTTP/1.1 parsing, connections, handler interface
 
 examples/             runnable servers
@@ -376,6 +377,22 @@ backpressure; a *codec* (HTTP/1.1 now, HTTP/2 in M9) that parses and
 serializes. TLS and HTTP/2 both need these seams; the HTTP/1.1 tests must
 pass unchanged across the split.
 
+*Transport seam done 2026-10-26* (`mojo_http/net/transport.mojo`): a
+`Transport` trait (`open`, `recv`, `send`, `close`; never waits, answers
+`WANT_READ`/`WANT_WRITE` instead, since TLS can need either direction from
+either call), implemented by `TcpTransport`. Each connection holds a table
+of its functions (`TransportOps`), so the code above stays non-generic and
+listeners can differ; no measurable cost. The pipelined-flush rule moved
+out of the socket code into the connection. All tests pass unchanged.
+
+*Driver/codec split moved to M9.* The boundary's shape depends on HTTP/2
+(reading and writing at once, many streams per connection, flow-control
+waits, `Request`/`Response` pointing at a stream instead of the
+connection); designed now for HTTP/1.1 alone it would likely be redone.
+The codec will be chosen per connection at runtime, because h2c and
+HTTP/1.1 share a port and TLS picks the protocol during the handshake
+(ALPN).
+
 ### Milestone 8: TLS 1.3, the rustls model
 - **Protocol in Mojo**, server side: handshake state machine, key schedule,
   record layer in our own buffers (no copy through a library's buffers),
@@ -410,7 +427,8 @@ pass unchanged across the split.
   `IO_PENDING`, like today's TCP operations.
 
 ### Milestone 9: HTTP/2
-A second codec on the M7 driver: h2 over TLS via ALPN, h2c by prior
+First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;
+then a second codec on that driver: h2 over TLS via ALPN, h2c by prior
 knowledge. HPACK, stream states, connection and stream flow control,
 SETTINGS/PING/GOAWAY/RST_STREAM. Limits from the first version: concurrent
 streams, header list size, HPACK table size, reset rate, CONTINUATION
@@ -492,6 +510,9 @@ that wait on flow-control windows with wait tokens.
   OpenSSL's libcrypto stays the fallback. Not vendored, so security fixes
   arrive with a pin bump. The lab takes indirect async calls (C8) next. Lab
   patches 0017/0018 fix envelope rule 10; validated here on both platforms.
+- 2026-10-26: M7 delivers the transport seam (what TLS needs); the
+  driver/codec split moves to M9, to be designed with the second codec
+  rather than guessed from one.
 - 2026-10-26: per-worker `SO_REUSEPORT` listeners not adopted: no clear
   win at four workers in the VM, and more CPU per connection. Parked on
   branch `m6-reuseport` for the bare-metal re-test.

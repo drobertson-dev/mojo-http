@@ -16,6 +16,9 @@ Architecture:
   connection's coroutine only loops `step / suspend` with one Int across the
   suspension, so parsing and connection state never depend on coroutine
   lowering (see docs/PLAN.md, async envelope).
+- Bytes move through the connection's transport (`mojo_http/net/transport.mojo`;
+  plain TCP today), which never waits: the state machine waits on the socket
+  in whichever direction the transport asks for.
 - Requests are parsed in place: `Request` accessors return views into the
   connection's input buffer, valid until the handler returns.
 - Handlers are ordinary synchronous functions run directly on the worker.
@@ -29,8 +32,14 @@ Architecture:
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.net.tcp import SharedListener, TcpStream
-from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
+from mojo_http.net.tcp import SharedListener
+from mojo_http.net.transport import (
+    WANT_READ,
+    WANT_WRITE,
+    TcpTransport,
+    TransportOps,
+    transport_ops,
+)
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, yield_now
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import (
@@ -46,8 +55,6 @@ from mojo_http.runtime.io import (
     ERR_CLOSED,
     ERR_TIMED_OUT,
     IO_PENDING,
-    errno_code,
-    src_at,
 )
 from mojo_http.runtime.io_wait import io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from .buffer import ByteBuf
@@ -114,14 +121,22 @@ struct ServerCtx(Movable):
     var executor: Int
     var connections: Int
     var requests: Int
+    var tx: TransportOps
+    """How connections move bytes (`mojo_http/net/transport.mojo`)."""
+    var tx_config: Int
+    """The transport's listener-wide configuration (0 for plain TCP)."""
 
-    def __init__(out self, handler: Handler, config: ServerConfig, executor: Int):
+    def __init__(
+        out self, handler: Handler, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int
+    ):
         self.handler = handler
         self.config = config
         self.date = DateCache()
         self.executor = executor
         self.connections = 0
         self.requests = 0
+        self.tx = tx
+        self.tx_config = tx_config
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -174,11 +189,15 @@ struct Conn(Movable):
     var stream_out: ByteBuf
     var flush_return: Int
     """State to resume after S_FLUSH."""
+    var tx: TransportOps
+    var tx_state: Int
 
-    def __init__(out self, src: Int, gen: Int, ctx: Int):
+    def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
         self.gen = gen
         self.ctx = ctx
+        self.tx = tx
+        self.tx_state = tx_state
         self.inbuf = ByteBuf(4096)
         self.out = ByteBuf(4096)
         self.resp_headers = ByteBuf(256)
@@ -434,57 +453,40 @@ struct StreamSend:
 
 def _recv(c: ConnPtr, want: Int) -> Int:
     """Read into the input buffer: bytes read, 0 at EOF, IO_PENDING, or an
-    error code. Waits (with the connection's deadline) on EAGAIN, except
-    that it returns _NEED_FLUSH instead while responses to pipelined
-    requests are still pending: those go out before any read wait."""
-    var s = src_at(c[].src)
-    if s[].gen != c[].gen or not s[].open:
-        return ERR_CLOSED
-    while True:
-        if not s[].readable:
-            if c[].out.readable() > 0:
-                return _NEED_FLUSH
-            return io_begin_wait[False](c[].src, c[].deadline)
-        c[].inbuf.reserve(want)
-        var room = c[].inbuf.writable()
-        var n = sys_recv(Int32(s[].fd), c[].inbuf.write_ptr(), room)
-        if n > 0:
-            c[].inbuf.commit(n)
-            if n < room and not s[].hup and not s[].err:
-                s[].readable = False  # drained (edge-triggered; see tcp.mojo)
-            return n
-        if n == 0:
-            return 0
-        var e = errno()
-        if e == EAGAIN:
-            s[].readable = False
-        elif e != EINTR:
-            return errno_code(e)
+    error code. Waits (with the connection's deadline) when the transport
+    needs the socket ready, except that it returns _NEED_FLUSH instead of
+    waiting for input while responses to pipelined requests are still
+    pending: those go out before any read wait."""
+    c[].inbuf.reserve(want)
+    var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
+    if n > 0:
+        c[].inbuf.commit(n)
+        return n
+    if n == WANT_READ:
+        if c[].out.readable() > 0:
+            return _NEED_FLUSH
+        return io_begin_wait[False](c[].src, c[].deadline)
+    if n == WANT_WRITE:
+        return io_begin_wait[True](c[].src, c[].deadline)
+    return n  # 0 (end of input) or an error code
 
 
 def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
     """Send a buffer's pending bytes: 1 when everything is sent, IO_PENDING,
     or an error code."""
-    var s = src_at(c[].src)
-    if s[].gen != c[].gen or not s[].open:
-        return ERR_CLOSED
     while True:
         var left = b[].readable()
         if left == 0:
             return 1
-        if not s[].writable:
-            return io_begin_wait[True](c[].src, c[].deadline)
-        var n = sys_send(Int32(s[].fd), b[].read_ptr(), left)
+        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b[].read_ptr(), left)
         if n >= 0:
             b[].consume(n)
-            if n < left and not s[].hup and not s[].err:
-                s[].writable = False
+        elif n == WANT_WRITE:
+            return io_begin_wait[True](c[].src, c[].deadline)
+        elif n == WANT_READ:
+            return io_begin_wait[False](c[].src, c[].deadline)
         else:
-            var e = errno()
-            if e == EAGAIN:
-                s[].writable = False
-            elif e != EINTR:
-                return errno_code(e)
+            return n
 
 
 @always_inline
@@ -879,7 +881,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             _set_read_deadline(c)
             c[].state = c[].flush_return
         else:
-            TcpStream(c[].src, c[].gen).close()
+            c[].tx.close(c[].src, c[].gen, c[].tx_state)
             return 0
 
 
@@ -890,13 +892,16 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
 
 @no_inline
 def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
+    var cx = _ctx(ctx)
+    var tx_state = cx[].tx.open(src, gen, cx[].tx_config)
     var a = alloc(Layout[Conn].single())
-    a.unsafe_ptr().unsafe_write(Conn(src, gen, ctx))
+    a.unsafe_ptr().unsafe_write(Conn(src, gen, ctx, cx[].tx, tx_state if tx_state > 0 else 0))
     var addr = Int(a^.unsafe_leak())
     var c = _conn(addr)
-    var cx = _ctx(ctx)
     cx[].connections += 1
     c[].deadline = exec_at(cx[].executor)[].now() + cx[].config.idle_timeout_ms * 1_000_000
+    if tx_state < 0:
+        c[].state = S_CLOSE  # the transport refused the connection
     return addr
 
 
@@ -937,7 +942,9 @@ def _ctx_new(args: Int) -> Int:
     var a = _ArgsPtr(unsafe_from_address=args)
     var mem = alloc(Layout[ServerCtx].single())
     mem.unsafe_ptr().unsafe_write(
-        ServerCtx(a[].handler, a[].config, Int(current_executor()))
+        ServerCtx(
+            a[].handler, a[].config, Int(current_executor()), transport_ops[TcpTransport](), 0
+        )
     )
     return Int(mem^.unsafe_leak())
 

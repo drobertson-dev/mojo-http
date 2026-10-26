@@ -121,7 +121,7 @@ caveats in [`bench/README.md`](bench/README.md)):
 mojo_http/platform/   FFI: sockets, poller (kqueue, epoll), pthreads, TLS, clock
 mojo_http/runtime/    coroutine bridge (_coro), tasks, executor, timers,
                       channels, I/O driver, worker groups
-mojo_http/net/        nonblocking TCP: listener, stream, connect
+mojo_http/net/        nonblocking TCP: listener, stream, connect; transports
 mojo_http/http/       parser, chunked coding, server, streaming
 ```
 

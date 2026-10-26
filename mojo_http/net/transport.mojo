@@ -1,0 +1,119 @@
+"""Byte transports under a connection: plain TCP now, TLS later.
+
+A transport moves bytes between a connection's buffers and its socket. It
+never waits: when it can't make progress it says which way the socket must
+become ready (`WANT_READ` or `WANT_WRITE`), and the connection waits for
+that with the runtime (`io_begin_wait`). A TLS transport can need either
+direction from either call (a handshake flight to send while the caller
+wants to read), which is why both answers exist for both calls.
+
+Connections hold a `TransportOps` table of synchronous functions,
+instantiated from a `Transport` at compile time (`transport_ops[T]()`), so
+the code above the transport stays non-generic and each listener can use a
+different transport. The indirect call costs nanoseconds against system
+calls of about half a microsecond.
+"""
+
+from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
+from mojo_http.runtime.io import ERR_CLOSED, errno_code, src_at
+
+from .tcp import TcpStream
+
+comptime WANT_READ = -(1 << 58)
+"""No progress until the socket is readable."""
+comptime WANT_WRITE = -(1 << 57)
+"""No progress until the socket is writable."""
+
+
+trait Transport:
+    """Bytes over one connection's socket (`src`, `gen`: the runtime's
+    source and its generation), with per-connection `state` from `open`."""
+
+    @staticmethod
+    def open(src: Int, gen: Int, config: Int) -> Int:
+        """Per-connection state (an address, or 0 if none), given the
+        listener's transport `config`; -1 if the connection can't be used."""
+        ...
+
+    @staticmethod
+    def recv(src: Int, gen: Int, state: Int, dst: Int, room: Int) -> Int:
+        """Read up to `room` bytes to `dst`: the count (> 0), 0 at end of
+        input, `WANT_READ`/`WANT_WRITE`, or an error code."""
+        ...
+
+    @staticmethod
+    def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
+        """Write up to `n` bytes from `data`: how many were taken (>= 0),
+        `WANT_WRITE`/`WANT_READ`, or an error code."""
+        ...
+
+    @staticmethod
+    def close(src: Int, gen: Int, state: Int):
+        """Close the connection and release `state`."""
+        ...
+
+
+@fieldwise_init
+struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
+    """A `Transport`'s functions, for calling without its type."""
+
+    var open: def(Int, Int, Int) thin -> Int
+    var recv: def(Int, Int, Int, Int, Int) thin -> Int
+    var send: def(Int, Int, Int, Int, Int) thin -> Int
+    var close: def(Int, Int, Int) thin -> None
+
+
+def transport_ops[T: Transport]() -> TransportOps:
+    return TransportOps(T.open, T.recv, T.send, T.close)
+
+
+struct TcpTransport(Transport):
+    """Plain TCP over the runtime's edge-triggered readiness flags."""
+
+    @staticmethod
+    def open(src: Int, gen: Int, config: Int) -> Int:
+        return 0
+
+    @staticmethod
+    def recv(src: Int, gen: Int, state: Int, dst: Int, room: Int) -> Int:
+        var s = src_at(src)
+        if s[].gen != gen or not s[].open:
+            return ERR_CLOSED
+        while True:
+            if not s[].readable:
+                return WANT_READ
+            var n = sys_recv(Int32(s[].fd), dst, room)
+            if n > 0:
+                if n < room and not s[].hup and not s[].err:
+                    s[].readable = False  # drained (edge-triggered; see tcp.mojo)
+                return n
+            if n == 0:
+                return 0
+            var e = errno()
+            if e == EAGAIN:
+                s[].readable = False
+            elif e != EINTR:
+                return errno_code(e)
+
+    @staticmethod
+    def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
+        var s = src_at(src)
+        if s[].gen != gen or not s[].open:
+            return ERR_CLOSED
+        while True:
+            if not s[].writable:
+                return WANT_WRITE
+            var k = sys_send(Int32(s[].fd), data, n)
+            if k >= 0:
+                if k < n and not s[].hup and not s[].err:
+                    s[].writable = False
+                return k
+            var e = errno()
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                return errno_code(e)
+
+    @staticmethod
+    def close(src: Int, gen: Int, state: Int):
+        TcpStream(src, gen).close()
