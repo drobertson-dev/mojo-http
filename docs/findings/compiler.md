@@ -301,3 +301,19 @@ HTTP/2 test server or any test program, out of ~52,000 lifetime markers;
 our `hello_retry_digest` takes the extension list with `r.sub(2)` instead
 of narrowing a reader by hand. `pixi run tail-scan` now runs it too, with
 p20 as its negative control.
+
+## C18. Lab compilers at `-O0`: an initializer frees a pointer never allocated
+
+Found 2026-10-26 running the suite at `-O0` on the lab's 20-patch candidate:
+14 of 16 test files pass, and both HTTP/2 ones abort in tcmalloc ("Attempt to
+free invalid pointer") while `HpackTables.__init__` runs. Reduced to
+`probes/repros/r02_init_nested_loop_O0.mojo` (43 lines, stdlib only): an
+`out self` initializer fills one `List` field from a `for` loop with a
+`while` inside it that reads another field, then initializes a later
+`List` field. Each of those parts is needed. Every lab snapshot on Mojo 1.2
+fails it at `-O0`, from `mojo12-frozen-4280c28f` to
+`tail20-mac2-frozen-c7bf1d7e`; the same snapshots are right at the default
+level, `-O1`, `-O2` and `-O3`, and the Mojo 1.2.0 release is right at `-O0`.
+So it comes from the lab's source build or its early patches, not from
+patch 0020. Our code needs no change (we build at the default level);
+handoff 15.

@@ -22,6 +22,7 @@ compiler patches live in its own repository.
 | [handoff-12](handoff-12-tail-calls-on-var-arguments.md) | finishing M8 (TLS) | C16: calls through a `var` argument marked `tail`, so LLVM drops its stores (upstream #7241, new trigger); patch request with acceptance tests |
 | [handoff-13](handoff-13-review-of-lab-m6-to-m9.md) | the lab's M6.1-M9 | review: 15 latent C16 sites in its TLS (IR scan), HTTP/2 notes (lifetime reset cap, response fields, copies, one frame per write), TLS features each side may take |
 | [handoff-14](handoff-14-http2-notes.md) | finishing mojo-http's M9 | how mojo-http handled handoff 13's HTTP/2 items: resets by rate, a body budget that can't deadlock, GOAWAY lost to a TCP reset, one wait for everything; numbers against Go; the h2spec lane |
+| [handoff-15](handoff-15-lifetime-end-on-release.md) | the lab's handoff 12/13 follow-up and patch 0020 | C17: the lab's premature `lifetime.end` is on the release too (p20, an IR scan, patch request); C18: an initializer at `-O0` on every lab 1.2 snapshot (r02); 0020 checked here; the reset ring and h2spec notes |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

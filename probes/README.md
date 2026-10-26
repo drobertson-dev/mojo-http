@@ -206,6 +206,15 @@ All 70 tests pass under both compilers at the default optimization level.
 fails at those levels (an empty struct stored through a `scalar<index>`
 pointer).
 
+Rechecked 2026-10-26 on the lab's 20-patch candidate
+(`tail20-mac2-frozen-c7bf1d7e`): all 16 test files (163 tests) pass at the
+default level; every probe is correct except p06 (the double free above) and
+p20 (C17, broken on the release too); crashers c01-c09 all build, and run by
+hand each prints its expected result. At `-O0`, 14 of 16 test files pass:
+both HTTP/2 files abort freeing a pointer that was never allocated, in
+`HpackTables.__init__`. `repros/r02_init_nested_loop_O0.mojo` reduces it (C18;
+every lab 1.2 snapshot fails it at `-O0`, the release doesn't).
+
 ## Harness pitfalls (ours, not the compiler's)
 
 - A stack local reached only through `unsafe_origin_cast[MutUntrackedOrigin]()`
