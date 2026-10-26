@@ -112,9 +112,16 @@ of AsyncRT, and on Linux and macOS.
 
 Related: [04](04-optional-before-first-await-crashes.md) (an `Optional`
 before the first `__await` crashes the compiler; with a straight-line body
-instead of the loop above, this repro hits that crash). Unlike that crash,
-this one is not fixed by the http-mojo patch series rebased onto
-`mojo/v1.2.0` (527d069ee1): ASAN reports the same read with it.
+instead of the loop above, this repro hits that crash).
+
+A local patch fixes it: in `LegacyFrameEvaluation.cpp`, a stack allocation
+whose address (through struct/array GEPs, offsets and bitcasts) is used in
+another state, or is stored anywhere, is placed in the coroutine frame
+instead of the resume function's stack
+(`<http-mojo repo URL>/compiler-lab/patches/mojo-1.2/0017-retain-projected-stack-across-suspension.patch`,
+on `mojo/v1.2.0`, 527d069ee1). With it this repro, and the test it was
+reduced from, run clean under ASAN on macOS and Linux, while the release
+compiler still reports the read in the same harness.
 
 Workaround: index such lists in a `@no_inline` synchronous helper.
 

@@ -16,6 +16,7 @@ compiler patches live in its own repository.
 | [handoff-6](handoff-6-mojo-1.2-cheatsheet.md) | after mojo-http's move to Mojo 1.2.0 | cheat sheet for the lab's own 1.2.0 move: keyword rename, source tag, where each patch's code moved |
 | [handoff-7](handoff-7-linux-and-two-new-bugs.md) | after mojo-http's Linux backend | stack-use-after-return in ASAN; a dead stack slot read their patches don't fix (p18); an `Optional` crash they do (c07); epoll and OrbStack notes |
 | [handoff-8](handoff-8-linux-port-review.md) | lab's Linux port | review: benchmark environment, per-event hash lookups, a syscall per close, accept fan-out; what mojo-http adopted |
+| [handoff-9](handoff-9-patch-0017-check.md) | lab's patch 0017 | the stack-lifetime fix checked on macOS and Linux; p07 double free; a question on address flows |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

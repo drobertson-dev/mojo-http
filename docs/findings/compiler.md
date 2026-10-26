@@ -185,7 +185,9 @@ stores the temporary's *stack address* into the frame, and a later resume
 reads through it, into a stack frame that has returned. The output is right
 (the dead bytes still hold `None`), so only ASAN shows it. Clean with
 `-D ASSERT=none` or with the indexing in a `@no_inline` helper, which is what
-the tests now do. Not fixed by any lab build. Probe p18 (own executor),
+the tests now do. Fixed the same evening by lab patch 0017, which keeps
+such storage in the coroutine frame (validated here on macOS and Linux).
+Probe p18 (own executor),
 report draft [05](../upstream-reports/05-stack-temporary-read-after-resume.md)
 (stdlib AsyncRT). The two bugs split by shape on the release compiler: with a
 straight-line body the same indexing hits C13 instead.

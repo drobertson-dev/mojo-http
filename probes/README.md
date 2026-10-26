@@ -130,8 +130,23 @@ lab's next build the same day (`owned12-frozen-75bbbb42`) adds raising await,
 owned `__async` arguments and closure captures: c03 then runs correctly. The
 upstream-report repros 01-04 are all correct on it too. c06 and c07 build and
 run correctly on all three of the lab's 1.2 builds; p18 still reads the dead
-stack slot under ASAN on every one of them. The older tables below are for the lab's builds from
-source of 2026-09-25 (bare `async`/`await` era).
+stack slot under ASAN on every one of them.
+
+Later the same day the lab added patch 0017 (stack storage whose address
+crosses a suspension moves into the frame) and selected
+`lifetime17-mac1-frozen-56bebc73` (macOS) and `lifetime17-linux1-frozen-fcf16559`
+(Linux). Checked here on both platforms (the Linux snapshot copied into
+mojo-http's VM and hash-checked against the lab's manifest): all 71 tests
+pass normally and under ASAN with stack-use-after-return checks; p18, the
+report-05 repro and `tests/net/test_workers.mojo` without its `@no_inline`
+workaround are ASAN-clean, while the release compiler still reports p18 in
+the same harness; all seven crashers build and print correct results.
+Frame sizes in `examples/hello_server.mojo` are unchanged. p06 and p07's
+park section free a child frame the compiler now frees too (since 0004):
+Linux's allocator aborts on the double free in both, macOS's lets p07 pass.
+
+The older tables below are for the lab's builds from source of 2026-09-25
+(bare `async`/`await` era).
 
 `pixi run test-candidate` reruns the tests and probes with the http-mojo
 compiler lab's validated source build: upstream revision `4685fc8` plus their

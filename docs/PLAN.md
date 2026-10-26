@@ -147,9 +147,9 @@ Details and reproductions: `probes/README.md`.
    builds one inside `check_bounds`. Where the indexing builds, on both sides
    of a suspending loop, the coroutine saves the address of that stack
    temporary in its frame and reads it on a later resume (probe p18, found by
-   the ASAN lane's stack-use-after-return check; silent without ASAN; not
-   fixed by any lab build). Do such work in `@no_inline` synchronous helpers,
-   as `tests/net/test_workers.mojo` does.
+   the ASAN lane's stack-use-after-return check; silent without ASAN; fixed
+   by the lab's patch 0017, not yet in a release). Do such work in
+   `@no_inline` synchronous helpers, as `tests/net/test_workers.mojo` does.
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
@@ -171,7 +171,7 @@ this whole suite builds and passes at `-O0` and `-O2`, but the lab's own
 lifetime suite still fails at those levels, so it is not fixed in general.
 Rule 2 (raising helpers) is fixed by the lab's later build of 2026-10-25
 (`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
-Rule 10 is not fixed by any lab build.
+Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.
