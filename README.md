@@ -69,9 +69,7 @@ curl -N http://127.0.0.1:8080/stream
 # HTTPS (TLS 1.3, post-quantum key exchange): port, workers, cert, key
 ./build/hello_server 8443 4 tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem
 curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127.0.0.1 https://example.test:8443/
-# HTTP/2 as well (ServerConfig.h2; off by default until it's benchmarked):
-# h2 over TLS through ALPN, h2c by prior knowledge
-H2=1 ./build/hello_server 8080 4
+# HTTP/2 on the same ports: h2 over TLS through ALPN, h2c by prior knowledge
 curl --http2-prior-knowledge http://127.0.0.1:8080/
 ```
 
@@ -89,6 +87,8 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | `pixi run h2-check` | HTTP/2 conformance: h2spec (pinned commit, built with Go) plus `tests/h2/h2_check.py` and curl against `tests/h2/h2_server.mojo`, cleartext and TLS; `ASAN=1` for an ASAN build |
 | `pixi run tail-scan` | Guard for compiler bug C16: no LLVM `tail` call may get a stack address |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
+| `scripts/bench-h2-linux.sh` | HTTP/2 benchmark there (h2c and h2 against Go, with `bench/tools/h2load`) |
+| `scripts/h2-check-linux.sh` | `pixi run h2-check` in the Linux machine (h2spec built here for it) |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 
@@ -105,7 +105,7 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streaming responses |
 | 5: measured optimization | Ongoing (`bench/README.md`) |
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
-| 9: HTTP/2 | Working, off by default until benchmarked: ALPN h2 and h2c, HPACK, flow control, streaming producers, abuse limits; h2spec 146/146 over TLS |
+| 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK, flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
 
 ## Performance
 
@@ -137,6 +137,11 @@ caveats in [`bench/README.md`](bench/README.md)):
   per response is 1.3-2 us there, against ~4.3 us on macOS. The macOS ceiling
   near 200k is gone, which fits the host diagnosis above. Proper Linux
   numbers still need real machines and a separate client.
+- HTTP/2, same VM (host busy, so comparisons only): ~760-810k req/s h2c and
+  ~650k h2 over TLS on one worker with ten streams per connection (~1 us
+  of server CPU per request), ~1.7-2.1M on four, against Go `net/http` at
+  ~32-42k (one core) and ~75-104k (four), where each request costs Go
+  ~20-35 us.
 
 ## Architecture
 

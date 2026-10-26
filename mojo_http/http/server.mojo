@@ -113,12 +113,12 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var max_requests_per_conn: Int
     """0 = unlimited. With HTTP/2, the number of streams per connection."""
     var h2: Bool
-    """Serve HTTP/2 too: offered first in ALPN over TLS, and accepted with
-    prior knowledge (the connection preface) in cleartext."""
+    """Serve HTTP/2 too (the default): offered first in ALPN over TLS, and
+    accepted with prior knowledge (the connection preface) in cleartext."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, False)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True)
 
 
 # --------------------------------------------------------------------------
@@ -422,13 +422,16 @@ struct Response(TrivialRegisterPassable):
         _conn(self._c)[].resp_body.append(addr, n)
 
     def close_connection(self):
-        """Close the connection after this response."""
+        """Close the connection after this response (HTTP/2: GOAWAY, and
+        the connection closes once its other streams have finished)."""
         _conn(self._c)[].keep_alive = False
 
     def stream[producer: Streamer](self):
         """Send the body incrementally: after this handler returns, the head
-        is sent and `producer(Stream)` runs as a task on this worker. Any
-        body set with `text`/`write` is sent first:
+        is sent and `producer(Stream)` runs as a task on this worker (with
+        HTTP/2, one per stream, sending as DATA frames within the stream's
+        flow-control window). Any body set with `text`/`write` is sent
+        first:
 
             res.stream[ticker]()
         """

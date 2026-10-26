@@ -82,10 +82,15 @@ struct ByteBuf(Movable):
         self.start = 0
         self.end = n
 
+    @always_inline
     def reserve(mut self, n: Int):
         """Ensure at least `n` writable bytes (compacting, then growing)."""
         if self.writable() >= n:
             return
+        self._make_room(n)
+
+    @no_inline
+    def _make_room(mut self, n: Int):
         self.compact()
         if self.writable() >= n:
             return

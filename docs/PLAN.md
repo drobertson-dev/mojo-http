@@ -603,8 +603,8 @@ length. Conformance with h2spec. No compiler patch needed: framing, HPACK and
 flow control are synchronous code; streamed responses are spawned producers
 that wait on flow-control windows with wait tokens.
 
-*Working 2026-10-26* (`mojo_http/h2/`; `ServerConfig.h2`, off by default
-until benchmarked):
+*Done 2026-10-26* (`mojo_http/h2/`; `ServerConfig.h2`, on by default
+since the benchmarks below):
 - HPACK: tables generated from RFC 7541's text (`--check` in `pixi run
   check`), the RFC's 16 examples as tests. The decoder writes field bytes
   into one buffer with `RequestHead`'s 4-int layout, allocation-free per
@@ -642,8 +642,15 @@ until benchmarked):
   against everything at once), and what they share (transport, request
   contexts, handler API, deadlines) is shared already. Server push,
   priorities (RFC 9218), extended CONNECT and h2c upgrade are left out.
-- Next: benchmarks against Go over TLS and h2c, Linux runs, then the
-  default goes on.
+- Linux: `scripts/h2-check-linux.sh` passes the same lanes (plain and
+  ASAN), and all tests pass there.
+- Benchmarks (`scripts/bench-h2-linux.sh`, `bench/README.md`): with ten
+  streams per connection ~0.85-1.1 us of server CPU per request, against
+  ~20-35 us for Go `net/http`; one stream per connection costs 5-10% more
+  than HTTP/1.1. So the default went on.
+- Possible next steps: indexing repeated response fields in the HPACK
+  dynamic table (Go's responses are half the size on the wire), RFC 9218
+  priorities, a TLS `recv` that copies with memcpy.
 
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
@@ -758,4 +765,5 @@ until benchmarked):
   gain is; for small responses the user-space record cost is ~0.25 us.
 - 2026-10-26: HTTP/2 gets its own connection driver instead of the M7
   driver/codec split: one task and one multi-source wait per connection,
-  while HTTP/1.1 keeps its state machine. Off by default until benchmarked.
+  while HTTP/1.1 keeps its state machine. On by default after the
+  benchmarks (`H2=0` / `config.h2 = False` turns it off).

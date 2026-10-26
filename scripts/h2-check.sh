@@ -32,10 +32,15 @@ fetch() { # dir url commit
     fi
     [ "$(git -C "$1" rev-parse HEAD)" = "$3" ] || { echo "$1 is not at $3"; exit 1; }
 }
-fetch "$CONF/h2spec" https://github.com/summerwind/h2spec.git $H2SPEC_REV
-if [ ! -x "$CONF/h2spec-bin" ]; then
-    (cd "$CONF/h2spec" && go build -o "$CONF/h2spec-bin" ./cmd/h2spec) || { echo "building h2spec failed"; exit 1; }
+# H2SPEC_BIN: a prebuilt h2spec, for machines without Go (h2-check-linux.sh).
+H2SPEC=${H2SPEC_BIN:-$CONF/h2spec-bin}
+if [ -z "${H2SPEC_BIN:-}" ]; then
+    fetch "$CONF/h2spec" https://github.com/summerwind/h2spec.git $H2SPEC_REV
+    if [ ! -x "$H2SPEC" ]; then
+        (cd "$CONF/h2spec" && go build -o "$H2SPEC" ./cmd/h2spec) || { echo "building h2spec failed"; exit 1; }
+    fi
 fi
+[ "${H2SPEC_FETCH_ONLY:-0}" = 1 ] && exit 0
 PY=$CONF/h2venv/bin/python3
 if [ ! -x "$PY" ]; then
     python3 -m venv "$CONF/h2venv" && "$CONF/h2venv/bin/pip" install -q hyperframe==6.1.0 hpack==4.1.0 ||
@@ -81,7 +86,7 @@ if [ -z "$FILTER" ]; then
         if [ $lane = tls ]; then args="-p $TLS_PORT -t -k"; else args="-p $PORT"; fi
         log=$LOGS/h2spec-$lane.log
         # shellcheck disable=SC2086
-        perl -e 'alarm 300; exec @ARGV' "$CONF/h2spec-bin" -h 127.0.0.1 $args -o 3 >"$log" 2>&1
+        perl -e 'alarm 300; exec @ARGV' "$H2SPEC" -h 127.0.0.1 $args -o 3 >"$log" 2>&1
         summary=$(grep -E '^[0-9]+ tests' "$log")
         if [ -z "$summary" ]; then
             echo "FAIL h2spec ($lane): no summary (see $log)"

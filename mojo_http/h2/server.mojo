@@ -224,6 +224,9 @@ struct H2(Movable):
     var hb_bad_dep: Bool
     var hbuf: ByteBuf
     """Response header block being encoded."""
+    var date_field: ByteBuf
+    """The encoded `date` field for `date_second`."""
+    var date_second: Int
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
@@ -292,6 +295,8 @@ struct H2(Movable):
         self.hb_frames = 0
         self.hb_bad_dep = False
         self.hbuf = ByteBuf(512)
+        self.date_field = ByteBuf(64)
+        self.date_second = -1
         self.num = ByteBuf(32)
         self.resets = List[Int](length=_RESET_RING, fill=0)
         self.reset_pos = 0
@@ -1068,8 +1073,15 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
     encode_status(hb[], t[], code)
     var cx = _ctx(sc[].ctx)
     cx[].date.refresh(unix_time_seconds())
-    # The cached line is "Date: <29 characters>\r\n".
-    encode_indexed_name(hb[], t[], _DATE_INDEX, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
+    if cx[].date.second != h[].date_second:
+        # The cached line is "Date: <29 characters>\r\n"; its encoding is
+        # kept for the second.
+        h[].date_second = cx[].date.second
+        h[].date_field.clear()
+        encode_indexed_name(
+            h[].date_field, t[], _DATE_INDEX, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8
+        )
+    hb[].append(h[].date_field.read_ptr(), h[].date_field.readable())
     if length >= 0:
         h[].num.clear()
         h[].num.append_int(length)

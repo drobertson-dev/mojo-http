@@ -350,6 +350,48 @@ Resumption saves about 10 us here, mostly the ECDSA signature and the
 certificate's bytes; the post-quantum key exchange, which resumption still
 runs (psk_dhe_ke), and the TCP setup and teardown dominate what remains.
 
+## HTTP/2 against Go's net/http (M9, 2026-10-26)
+
+`scripts/bench-h2-linux.sh`: the Linux VM as above, hello world, h2load
+(`bench/tools/h2load`, raw frames, standard library only) inside the VM, 64
+connections with `m` streams in flight each, 3 s runs, two rounds with the
+servers interleaved; h2 is TLS 1.3 with ALPN (same ECDSA certificate as
+above), h2c is cleartext by prior knowledge. Go 1.27 `net/http`, which
+serves both (h2c through `Protocols`). The host was busy throughout (load
+average 6-10: the compiler lab's compiler build and its own VM), so only the
+comparison counts. Server CPU per request from `/proc/<pid>/stat`; no
+errors in any run.
+
+| Server | Load | Rate | Server CPU each |
+|---|---|---|---|
+| mojo_http, 1 worker | h2c, m=10 | 759-810k req/s | 0.84-0.87 us |
+| Go, GOMAXPROCS=1 | h2c, m=10 | 42k req/s | 20.0-20.1 us |
+| mojo_http, 1 worker | h2, m=10 | 653-660k req/s | 1.01-1.02 us |
+| Go, GOMAXPROCS=1 | h2, m=10 | 32-41k req/s | 20.3-25.7 us |
+| mojo_http, 1 worker | h2, m=1 | 133-167k req/s | 3.99-4.61 us |
+| Go, GOMAXPROCS=1 | h2, m=1 | 28-33k req/s | 23.0-27.9 us |
+| mojo_http, 4 workers | h2, m=10 | 1.71-2.09M req/s | 1.05-1.13 us |
+| Go, GOMAXPROCS=4 | h2, m=10 | 75-104k req/s | 30.3-36.2 us |
+| mojo_http, 4 workers | h2, m=1 | 335-377k req/s | 4.73-4.81 us |
+| Go, GOMAXPROCS=4 | h2, m=1 | 57-59k req/s | 34.3-35.5 us |
+
+Cross-checks:
+- nghttp2's own h2load (1.59, one client thread), h2c, m=10, one worker /
+  GOMAXPROCS=1: mojo_http 558k req/s at 0.73 us (the client is the limit),
+  Go 47k at 17.4 us. So Go's HTTP/2 server does cost about 17-25 us per
+  request here (a goroutine per stream and its write scheduler), against
+  ~5 us for its HTTP/1.1 over TLS in the table above.
+- Against HTTP/1.1 on the same server, back to back (host load 7): one
+  stream per connection costs 5-10% more server CPU (TLS 3.6-4.0 us against
+  3.5-3.6; cleartext 3.0-3.1 against 2.7-3.0), with the same system calls
+  (strace: one `recvfrom` and one `sendto` per request either way). With
+  ten streams per connection, one read and one write carry many requests,
+  and the cost drops to about 1 us.
+- Responses are about twice Go's size on the wire (69 bytes against 33, per
+  h2load): Go indexes `date` and `content-type` in the HPACK dynamic table,
+  while this encoder never adds entries. A possible saving in bandwidth;
+  CPU is not the issue.
+
 ## Ideas queued (measure first)
 
 - Connection placement: all workers wake for every connection (thundering

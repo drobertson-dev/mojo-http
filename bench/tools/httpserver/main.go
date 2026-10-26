@@ -1,5 +1,6 @@
 // Baseline HTTP server (Go net/http), same "Hello, World!" response as
-// examples/hello_server.mojo. Dev tooling only.
+// examples/hello_server.mojo. Dev tooling only. HTTP/2 is served over TLS
+// (ALPN, Go's default) and in cleartext by prior knowledge.
 //
 //	GOMAXPROCS=1 go run httpserver.go 8090
 //	GOMAXPROCS=1 go run httpserver.go 8443 cert.pem key.pem   # HTTPS, TLS 1.3 only
@@ -29,8 +30,11 @@ func main() {
 		}
 		return
 	}
+	srv := &http.Server{Addr: "0.0.0.0:" + port, Protocols: new(http.Protocols)}
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
 	fmt.Println("go net/http listening on", port)
-	if err := http.ListenAndServe("0.0.0.0:"+port, nil); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		panic(err)
 	}
 }

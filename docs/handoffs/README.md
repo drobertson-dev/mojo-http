@@ -21,6 +21,7 @@ compiler patches live in its own repository.
 | [handoff-11](handoff-11-patch-0019-check.md) | lab's patch 0019 | indirect async calls checked on macOS and Linux: c08, new c09 (raising, owned, tables, spawn, no growth), ASAN |
 | [handoff-12](handoff-12-tail-calls-on-var-arguments.md) | finishing M8 (TLS) | C16: calls through a `var` argument marked `tail`, so LLVM drops its stores (upstream #7241, new trigger); patch request with acceptance tests |
 | [handoff-13](handoff-13-review-of-lab-m6-to-m9.md) | the lab's M6.1-M9 | review: 15 latent C16 sites in its TLS (IR scan), HTTP/2 notes (lifetime reset cap, response fields, copies, one frame per write), TLS features each side may take |
+| [handoff-14](handoff-14-http2-notes.md) | finishing mojo-http's M9 | how mojo-http handled handoff 13's HTTP/2 items: resets by rate, a body budget that can't deadlock, GOAWAY lost to a TCP reset, one wait for everything; numbers against Go; the h2spec lane |
 
 Claims later shown wrong, corrected here rather than edited in place:
 
