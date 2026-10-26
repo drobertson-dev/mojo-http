@@ -116,7 +116,12 @@ caveats in [`bench/README.md`](bench/README.md)):
   VM): ~640k req/s on one worker and ~1.2M on four, against Go `net/http` at
   ~210k (one core) and ~320k (four). Pipelined, with the responses to each
   batch sent in one write: x8 ~2.15M on one worker and ~6M on four, x16
-  ~8.3M on four. Server CPU
+  ~8.3M on four.
+- HTTPS (TLS 1.3, post-quantum key exchange), same VM: ~400k req/s
+  keep-alive on one worker against ~160k for Go `net/http` + `crypto/tls`
+  on one core, ~2.1 us of server CPU per response (TLS adds ~0.25 us);
+  ~16k full handshakes/s on four workers against Go's ~8.5k, at ~80 us of
+  server CPU each against ~175 us. Server CPU
   per response is 1.3-2 us there, against ~4.3 us on macOS. The macOS ceiling
   near 200k is gone, which fits the host diagnosis above. Proper Linux
   numbers still need real machines and a separate client.

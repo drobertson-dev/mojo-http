@@ -10,6 +10,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"io"
@@ -61,7 +63,22 @@ func main() {
 	depth := flag.Int("p", 1, "pipeline depth")
 	path := flag.String("path", "/", "request path")
 	closeEach := flag.Bool("close", false, "new connection per request (Connection: close)")
+	caFile := flag.String("tls", "", "connect over TLS 1.3, trusting this CA certificate (server name example.test)")
 	flag.Parse()
+
+	dial := func() (net.Conn, error) { return net.Dial("tcp", *addr) }
+	if *caFile != "" {
+		pem, err := os.ReadFile(*caFile)
+		if err != nil {
+			fmt.Println("reading -tls CA:", err)
+			os.Exit(1)
+		}
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(pem)
+		// No session cache: every connection is a full handshake.
+		conf := &tls.Config{RootCAs: roots, ServerName: "example.test", MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}
+		dial = func() (net.Conn, error) { return tls.Dial("tcp", *addr, conf) }
+	}
 
 	req := []byte("GET " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\n\r\n")
 	batch := bytes.Repeat(req, *depth)
@@ -82,7 +99,7 @@ func main() {
 				var n, bad, e int64
 				for time.Now().Before(deadline) {
 					t0 := time.Now()
-					c, err := net.Dial("tcp", *addr)
+					c, err := dial()
 					if err != nil {
 						e++
 						continue
@@ -92,7 +109,11 @@ func main() {
 					st, rerr := readResponse(r)
 					// Reset instead of a normal close: no TIME_WAIT on the
 					// client, so ephemeral ports don't run out.
-					c.(*net.TCPConn).SetLinger(0)
+					if tc, ok := c.(*net.TCPConn); ok {
+						tc.SetLinger(0)
+					} else if tc, ok := c.(*tls.Conn).NetConn().(*net.TCPConn); ok {
+						tc.SetLinger(0)
+					}
 					c.Close()
 					if werr != nil || rerr != nil {
 						e++
@@ -115,7 +136,7 @@ func main() {
 		}
 		go func() {
 			defer wg.Done()
-			c, err := net.Dial("tcp", *addr)
+			c, err := dial()
 			if err != nil {
 				mu.Lock()
 				errors++

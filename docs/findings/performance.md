@@ -106,3 +106,14 @@ re-test on bare metal with more cores (2026-10-26;
 measurement by slowing the server until workers never slept, which hides
 exactly the wake-ups being measured.
 
+## P11. TLS on top costs little, and the handshake is cheaper than Go's
+
+With the TLS 1.3 server written in Mojo over AWS-LC's primitives, an HTTPS
+keep-alive response costs ~2.1 us of server CPU against ~1.8 us for plain
+HTTP, and one worker serves ~2.5x what Go's `net/http` + `crypto/tls` does
+on one core. A full handshake with X25519MLKEM768 and an ECDSA signature
+costs ~80 us against Go's ~175 us (which includes session tickets). The
+records are sealed and opened in place in the connection's own buffers,
+and the expensive arithmetic is AWS-LC's assembly (2026-10-26;
+[`bench/README.md`](../../bench/README.md)).
+

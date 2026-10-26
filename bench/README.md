@@ -303,6 +303,32 @@ connections evenly makes every worker sleep and wake more often (as in the
 Milestone 3 measurements). Re-test on bare metal with more cores and a
 separate client before deciding.
 
+## HTTPS: TLS 1.3 against Go's crypto/tls (M8, 2026-10-26)
+
+Linux VM as above, hello world, 64 connections, 3 s runs, two rounds
+interleaved with Go `net/http` + `crypto/tls` (Go 1.27, TLS 1.3 only, same
+ECDSA P-256 certificate). The client is `httpload -tls` (Go `crypto/tls`, no
+session cache, so every new connection is a full handshake); both servers
+negotiate X25519MLKEM768 and TLS_AES_128_GCM_SHA256. The host was busy (the
+compiler lab's tests; load average 3-5), so only the comparison counts.
+Server CPU from `/proc/<pid>/stat`.
+
+| Server | Load | Rate | Server CPU each (user) |
+|---|---|---|---|
+| mojo_http, 1 worker | HTTPS keep-alive | 383-411k req/s | 2.00-2.11 us (0.71-0.74) |
+| Go, GOMAXPROCS=1 | HTTPS keep-alive | 155-164k req/s | 4.82-5.06 us (3.35-3.62) |
+| mojo_http, 4 workers | HTTPS keep-alive | 750-819k req/s | 3.30-3.38 us (1.13-1.24) |
+| Go, GOMAXPROCS=4 | HTTPS keep-alive | 222-235k req/s | 7.88-8.91 us (5.51-6.18) |
+| mojo_http, 4 workers | new connection per request | 16-17k handshakes/s | 78-81 us (64-66) |
+| Go, GOMAXPROCS=4 | new connection per request | 8-9k handshakes/s | 175-177 us (156-160) |
+| mojo_http, 1 worker | plain HTTP keep-alive (reference) | 460-467k req/s | 1.79-1.83 us (0.45-0.46) |
+
+TLS adds about 0.25 us of server CPU per keep-alive response here (record
+sealing and opening through AWS-LC). A full handshake with post-quantum key
+exchange and an ECDSA signature costs about 80 us of server CPU, against
+Go's 175 us; Go's figure includes sending session tickets, which this
+server doesn't do yet.
+
 ## Ideas queued (measure first)
 
 - Connection placement: all workers wake for every connection (thundering
