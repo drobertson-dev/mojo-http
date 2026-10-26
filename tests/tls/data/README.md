@@ -21,4 +21,6 @@ and SNI `example.test`; their random values and key shares are one-off.
   and `-newkey rsa:2048`. **Test keys only, published here; never use them
   for anything real.** `*_cert_der.hex` is each certificate's DER from
   `openssl x509 -outform DER`.
-
+- `test_ecdsa_key_encrypted.pem`: `test_ecdsa_key.pem` encrypted with
+  `openssl pkey -aes-256-cbc -passout pass:test`, to check that encrypted keys
+  are refused rather than prompting for a password.

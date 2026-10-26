@@ -163,6 +163,21 @@ EOF
         echo x >>"$LOGS/.failed"
     fi
 done
+# Not a tlsfuzzer script: the server's own KeyUpdate before a key is used
+# up, with tlslite-ng (from the same fetch) as the client.
+case rekey in *"$FILTER"*)
+    # shellcheck disable=SC2086
+    if mojo build -I . $FLAGS $LINK tests/tls/bogo/shim.mojo -o "$CONF/rekey_shim" >"$LOGS/rekey-build.log" 2>&1 &&
+        perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } alarm 60; exec @ARGV' \
+            "$RUN_ENV PYTHONPATH=$CONF/tlslite-ng" "$PY" tests/tls/rekey_check.py \
+            "$CONF/rekey_shim" $D/test_rsa_cert.pem $D/test_rsa_key.pem >"$LOGS/rekey.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "automatic KeyUpdate (rekey_check.py)" "$(tail -1 "$LOGS/rekey.log")"
+    else
+        echo "FAIL automatic KeyUpdate: see $LOGS/rekey.log"
+        echo x >>"$LOGS/.failed"
+    fi
+    ;;
+esac
 for log in "$LOGS"/server-*.log; do
     if grep -q AddressSanitizer "$log"; then
         echo "FAIL server: AddressSanitizer report in $log"

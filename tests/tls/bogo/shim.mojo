@@ -82,6 +82,7 @@ struct Shim(Movable):
     var sig_prefs: List[Int]
     var no_ticket: Bool
     var max_fragment: Int
+    var rekey_after: Int
     var alpn: String
     """ALPN preference in wire format; empty for none."""
     var config: Int
@@ -123,6 +124,7 @@ struct Shim(Movable):
         self.sig_prefs = List[Int]()
         self.no_ticket = False
         self.max_fragment = 0
+        self.rekey_after = 0
         self.alpn = String()
         self.config = 0
         self.executor = 0
@@ -490,6 +492,9 @@ def parse_args(mut s: Shim, mut cert: String, mut key: String) raises -> Int:
             s.check_close_notify = True
         elif a == "-key-update":
             s.key_update = True
+        elif a == "-rekey-after":
+            s.rekey_after = Int(value)  # not a BoGo flag: for the local rekey check
+            i += 1
         else:
             unknown.append(a)  # (a value after it is taken for a flag too: harmless)
         i += 1
@@ -510,6 +515,8 @@ def _configure(s: ShimPtr, config: Int) -> Int:
     c[].issue_tickets = not s[].no_ticket
     if s[].max_fragment > 0:
         c[].max_fragment = min(s[].max_fragment, 16384)
+    if s[].rekey_after > 0:
+        c[].rekey_after = s[].rekey_after
     if len(s[].groups) > 0:
         var g = List[Int]()
         for id in s[].groups:

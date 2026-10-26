@@ -78,6 +78,13 @@ def test_load_keys() raises:
     except:
         failed = True
     assert_true(failed)
+    # An encrypted key is refused at once: no password prompt on a terminal.
+    failed = False
+    try:
+        _ = PrivateKey(read_text("test_ecdsa_key_encrypted.pem"))
+    except:
+        failed = True
+    assert_true(failed)
 
 
 def test_certificate_der_matches_openssl() raises:

@@ -137,6 +137,9 @@ struct TlsConfig(Movable):
     var issue_tickets: Bool
     var max_fragment: Int
     """Largest application data record sent."""
+    var rekey_after: Int
+    """Records sent under one key before a KeyUpdate replaces it. RFC 8446
+    5.5 allows AES-GCM about 2^24.5 records per key."""
 
     def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan = HTTP11_ALPN) raises:
         """`cert_pem`: the leaf certificate, then any intermediates."""
@@ -148,17 +151,18 @@ struct TlsConfig(Movable):
         if kind == KEY_EC and self.key.bits() == 256:
             self.sig_scheme = SIG_ECDSA_SECP256R1_SHA256
             self.rsa_pss = False
-        elif kind == KEY_RSA and self.key.bits() >= 2048:
+        elif kind == KEY_RSA and 2048 <= self.key.bits() <= 8192:
             self.sig_scheme = SIG_RSA_PSS_RSAE_SHA256
             self.rsa_pss = True
         else:
-            raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 bits or more")
+            raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 to 8192 bits")
         self.alpn = String(alpn)
         self.tickets = TicketKey()
         self.groups = GroupPrefs.default()
         self.sig_mask = -1
         self.issue_tickets = True
         self.max_fragment = MAX_PLAINTEXT
+        self.rekey_after = _REKEY_AFTER
 
 
 comptime TlsConfigPtr = Pointer[TlsConfig, MutUntrackedOrigin]
@@ -176,6 +180,7 @@ comptime _TICKET_NONCE = "\x00"
 comptime _MAX_EARLY_SKIP = 1 << 14
 """Bytes of rejected 0-RTT records skipped at most (RFC 8446 4.2.10); more
 is refused. BoringSSL's limit too."""
+comptime _REKEY_AFTER = 1 << 24
 comptime _MAX_DRAIN = (1 << 24) + (1 << 16)
 """Bytes read and dropped after a fatal alert, at most (see `_drain`):
 enough for the largest handshake message a peer may be sending (2^24),
@@ -959,7 +964,10 @@ struct TlsTransport(Transport):
             return WANT_READ  # the handshake isn't done; reading drives it
         if t[].sent_close:
             return ERR_TLS
-        var k = min(n, TlsConfigPtr(unsafe_from_address=t[].config)[].max_fragment)
+        var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+        if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
+            return ERR_TLS  # a fresh key before this one is used up
+        var k = min(n, cfg[].max_fragment)
         if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data, k):
             return ERR_TLS
         t[].pending = k
@@ -1067,7 +1075,7 @@ def tls_key_update(state: Int, request_peer: Bool) -> Bool:
     before the next record, asking the peer to update too if
     `request_peer`."""
     var t = _tls(state)
-    if t[].state != _OPEN:
+    if t[].state != _OPEN and t[].state != _PEER_CLOSED:
         return False
     var ok: Bool
     if request_peer:

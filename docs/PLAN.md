@@ -567,6 +567,11 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   HelloRetryRequest), the RFC 8446 exporter, a half close and a KeyUpdate.
   The KeyUpdate exposed a second form of compiler bug C16; all 14 such call
   sites in the TLS code are fixed and `pixi run tail-scan` now guards it.
+- *From the lab's M8 (2026-10-26):* the server rekeys by itself (KeyUpdate)
+  before a key has sent `TlsConfig.rekey_after` records, 2^24 by default
+  (RFC 8446 5.5's AES-GCM limit is about 2^24.5), checked with tlslite-ng
+  (`tests/tls/rekey_check.py`, in the tlsfuzzer lane); RSA keys are capped
+  at 8192 bits; encrypted PEM keys are refused without a prompt (tested).
 - *kTLS deferred (2026-10-26).* Measured headroom is small: user-space
   records cost about 0.25 us per keep-alive response here, the most kTLS
   could save for small responses, and its software AES-GCM in the kernel
@@ -578,6 +583,17 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   automatic fallback, per the principles).
 
 ### Milestone 9: HTTP/2
+*Reference (2026-10-26):* the compiler lab finished its own HTTP/2 (http-mojo
+`6a2b5eb`, reviewed in handoff 13). To take: the sans-IO codec under a
+driver, the HPACK tables generated from RFC 7541's text with a `--check`
+mode, the RFC 7541 vectors, its bounds table as the starting set of limits,
+its header-validation rules, and its independent client tests on pinned
+python `h2` (with attribution, as the lab did for our TLS). To do
+differently: no per-byte copies or per-field allocations (decode HPACK into
+one buffer with offsets), frames batched into each write, a Rapid Reset
+limit by rate rather than per connection lifetime, and arbitrary response
+fields. Add h2spec, which neither project runs yet.
+
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;
 then a second codec on that driver: h2 over TLS via ALPN, h2c by prior
 knowledge. HPACK, stream states, connection and stream flow control,
