@@ -28,12 +28,20 @@ Architecture:
   `producer(Stream)` as its own task on the same worker, and continues the
   connection when it returns. The producer sends with `__await s.send(...)`
   and may sleep or wait on channels between sends.
+- HTTP/2 (`ServerConfig.h2`): a connection that negotiates `h2` with ALPN,
+  or starts with the HTTP/2 preface in cleartext, is handed to
+  `mojo_http/h2/server.mojo` (same handlers, one request context per
+  stream).
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
+from mojo_http.h2.frame import PREFACE, PREFACE_LEN
+from mojo_http.h2.server import h2_step, h2_stream_send, h2_tables_free
 from mojo_http.net.tcp import SharedListener
 from mojo_http.net.transport import (
+    PROTO_H2,
+    PROTO_HTTP11,
     WANT_READ,
     WANT_WRITE,
     TcpTransport,
@@ -42,7 +50,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, yield_now
 from mojo_http.runtime._coro import suspend_into
-from mojo_http.tls.session import TlsConfig, TlsTransport
+from mojo_http.tls.session import H2_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -103,11 +111,14 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var write_timeout_ms: Int
     """Time allowed to send a response to a slow reader."""
     var max_requests_per_conn: Int
-    """0 = unlimited."""
+    """0 = unlimited. With HTTP/2, the number of streams per connection."""
+    var h2: Bool
+    """Serve HTTP/2 too: offered first in ALPN over TLS, and accepted with
+    prior knowledge (the connection preface) in cleartext."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, False)
 
 
 # --------------------------------------------------------------------------
@@ -126,6 +137,8 @@ struct ServerCtx(Movable):
     """How connections move bytes (`mojo_http/net/transport.mojo`)."""
     var tx_config: Int
     """The transport's listener-wide configuration (0 for plain TCP)."""
+    var h2_tables: Int
+    """HPACK tables (built by the first HTTP/2 connection), or 0."""
 
     def __init__(
         out self, handler: Handler, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int
@@ -138,6 +151,7 @@ struct ServerCtx(Movable):
         self.requests = 0
         self.tx = tx
         self.tx_config = tx_config
+        self.h2_tables = 0
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -152,6 +166,8 @@ comptime S_STREAM_HEAD = 6
 comptime S_STREAM_WAIT = 7
 comptime S_FLUSH = 8
 """Sending pipelined responses before waiting for more input."""
+comptime S_H2 = 9
+"""The connection speaks HTTP/2 (`h2_step` drives it)."""
 
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
@@ -192,6 +208,14 @@ struct Conn(Movable):
     """State to resume after S_FLUSH."""
     var tx: TransportOps
     var tx_state: Int
+    var h2_probe: Bool
+    """Still deciding whether the connection is HTTP/2 (before its first
+    request)."""
+    var h2: Int
+    """The HTTP/2 connection state; for a stream's context, its
+    connection's."""
+    var h2_slot: Int
+    """For an HTTP/2 stream's context, its slot; -1 otherwise."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -222,6 +246,9 @@ struct Conn(Movable):
         self.stream_task = RawTask(0, 0)
         self.stream_out = ByteBuf(256)
         self.flush_return = S_HEAD
+        self.h2_probe = False
+        self.h2 = 0
+        self.h2_slot = -1
 
 
 comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
@@ -295,7 +322,11 @@ struct Request(TrivialRegisterPassable):
         return _view(p + i + 1, n - i - 1)
 
     def version_minor(self) -> Int:
+        """1 for HTTP/1.1 and HTTP/2, 0 for HTTP/1.0."""
         return _conn(self._c)[].head.version_minor
+
+    def is_http2(self) -> Bool:
+        return _conn(self._c)[].h2_slot >= 0
 
     def header_count(self) -> Int:
         return _conn(self._c)[].head.header_count()
@@ -504,6 +535,8 @@ def _conn_executor(ca: Int) -> Int:
 def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     """One step of `Stream.send`: 0 when sent, IO_PENDING, or an error."""
     var c = _conn(ca)
+    if c[].h2_slot >= 0:
+        return h2_stream_send(ca, data, n, resumed)
     if resumed:
         var w = io_wake_check(_ctx(c[].ctx)[].executor)
         if w != 0:
@@ -697,6 +730,24 @@ def _on_eof(c: ConnPtr):
 # --------------------------------------------------------------------------
 
 
+def _h2_probe(c: ConnPtr) -> Int:
+    """Before the first request: 1 if the connection is HTTP/2 (ALPN chose
+    h2, or the bytes so far are the preface), -1 if it isn't, 0 if it can't
+    be told yet."""
+    var proto = c[].tx.protocol(c[].tx_state)
+    if proto == PROTO_H2:
+        return 1
+    if proto == PROTO_HTTP11:
+        return -1
+    var avail = c[].inbuf.readable()
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=c[].inbuf.read_ptr())
+    var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(PREFACE.ptr()))
+    for i in range(min(avail, PREFACE_LEN)):
+        if p[unsafe_offset=i] != q[unsafe_offset=i]:
+            return -1
+    return 1 if avail >= PREFACE_LEN else 0
+
+
 def _on_wait_failure(c: ConnPtr, code: Int):
     """A wait ended by timeout, cancellation or an I/O error."""
     if c[].state == S_STREAM_WAIT:
@@ -716,6 +767,8 @@ def _on_wait_failure(c: ConnPtr, code: Int):
 def _conn_step(ca: Int, resumed: Bool) -> Int:
     """Advance the connection. IO_PENDING to suspend; 0 when finished."""
     var c = _conn(ca)
+    if c[].state == S_H2:
+        return h2_step(ca, resumed)
     var ex = _ctx(c[].ctx)[].executor
     if resumed:
         var w = io_wake_check(ex)
@@ -727,12 +780,21 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
         if st == S_HEAD:
             var p = c[].inbuf.read_ptr()
             var avail = c[].inbuf.readable()
-            var end = find_head_end(p, avail, c[].scan)
+            var undecided = False
+            if c[].h2_probe:
+                var proto = _h2_probe(c)
+                if proto > 0:
+                    c[].h2_probe = False
+                    c[].state = S_H2
+                    return h2_step(ca, False)
+                undecided = proto == 0
+                c[].h2_probe = undecided
+            var end = -1 if undecided else find_head_end(p, avail, c[].scan)
             if end < 0:
                 if avail >= cfg.max_head:
                     _error_response(c, 431)
                     continue
-                c[].scan = avail - 3 if avail > 3 else 0
+                c[].scan = 0 if undecided else (avail - 3 if avail > 3 else 0)
                 var r = _recv(c, 4096)
                 if r == IO_PENDING:
                     return IO_PENDING
@@ -900,6 +962,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     var addr = Int(a^.unsafe_leak())
     var c = _conn(addr)
     cx[].connections += 1
+    c[].h2_probe = cx[].config.h2
     c[].deadline = exec_at(cx[].executor)[].now() + cx[].config.idle_timeout_ms * 1_000_000
     if tx_state < 0:
         c[].state = S_CLOSE  # the transport refused the connection
@@ -956,6 +1019,8 @@ def _ctx_new(args: Int) -> Int:
 @no_inline
 def _ctx_free(addr: Int):
     var p = _ctx(addr)
+    if p[].h2_tables != 0:
+        h2_tables_free(p[].h2_tables)
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[ServerCtx].single()))
 
@@ -1038,10 +1103,11 @@ struct HttpServer(Movable):
     ) raises -> HttpServer:
         """Like `start`, over TLS 1.3 (mojo_http/tls): `cert_pem` holds the
         certificate chain (leaf first), `key_pem` its unencrypted private
-        key (ECDSA P-256 or RSA). ALPN offers http/1.1."""
+        key (ECDSA P-256 or RSA). ALPN offers h2 (with `config.h2`) and
+        http/1.1."""
         var mem = alloc(Layout[TlsConfig].single())
         try:
-            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem))
+            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN))
         except e:
             dealloc(mem^)
             raise e^

@@ -168,10 +168,10 @@ struct HpackTables(Movable):
     def static_entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
         var i = 3 * (index - 1)
         var p = self.static_info.unsafe_ptr()
-        name = self.static_base + p[i]
-        name_len = p[i + 1]
+        name = self.static_base + p[unsafe_offset=i]
+        name_len = p[unsafe_offset=i + 1]
         value = name + name_len + 1
-        value_len = p[i + 2]
+        value_len = p[unsafe_offset=i + 2]
 
     def huffman_decode(self, src: Int, n: Int, mut out: ByteBuf) -> Bool:
         """Append the decoded string; False if malformed (EOS, or padding
@@ -184,14 +184,14 @@ struct HpackTables(Movable):
         var k = 0
         for i in range(n):
             var c = _b(src + i)
-            var e = table[state * 16 + (c >> 4)]
+            var e = table[unsafe_offset=state * 16 + (c >> 4)]
             if e & _FAIL:
                 return False
             if e & _EMIT:
                 w[unsafe_offset=k] = UInt8((e >> 9) & 255)
                 k += 1
             state = Int(e & 255)
-            e = table[state * 16 + (c & 15)]
+            e = table[unsafe_offset=state * 16 + (c & 15)]
             if e & _FAIL:
                 return False
             if e & _EMIT:
@@ -207,7 +207,7 @@ struct HpackTables(Movable):
         var p = self.huff_bits.unsafe_ptr()
         for i in range(n):
             var c = _b(src + i)
-            bits += p[_lower(c) if lower else c]
+            bits += p[unsafe_offset=_lower(c) if lower else c]
         return (bits + 7) // 8
 
     def huffman_encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf):
@@ -220,8 +220,8 @@ struct HpackTables(Movable):
             var c = _b(src + i)
             if lower:
                 c = _lower(c)
-            acc = (acc << UInt64(lens[c])) | UInt64(codes[c])
-            bits += lens[c]
+            acc = (acc << UInt64(lens[unsafe_offset=c])) | UInt64(codes[unsafe_offset=c])
+            bits += lens[unsafe_offset=c]
             while bits >= 8:
                 bits -= 8
                 out.append_byte(UInt8((acc >> UInt64(bits)) & 255))
@@ -234,9 +234,9 @@ struct HpackTables(Movable):
         """The first static entry with this name (compared in lowercase), or 0."""
         var p = self.static_info.unsafe_ptr()
         for i in range(STATIC_ENTRIES):
-            if p[3 * i + 1] != n:
+            if p[unsafe_offset=3 * i + 1] != n:
                 continue
-            var s = self.static_base + p[3 * i]
+            var s = self.static_base + p[unsafe_offset=3 * i]
             var same = True
             for k in range(n):
                 if _lower(_b(name + k)) != _b(s + k):
@@ -291,9 +291,9 @@ struct HpackDecoder(Movable):
         var r = self.ring.unsafe_ptr()
         while self.used > limit and self.count > 0:
             var s = self.oldest
-            var n = r[3 * s + 1] + r[3 * s + 2]
+            var n = r[unsafe_offset=3 * s + 1] + r[unsafe_offset=3 * s + 2]
             self.used -= n + ENTRY_OVERHEAD
-            self.start = r[3 * s] + n
+            self.start = r[unsafe_offset=3 * s] + n
             self.oldest = (self.oldest + 1) % self.slots
             self.count -= 1
         if self.count == 0:
@@ -316,7 +316,7 @@ struct HpackDecoder(Movable):
                 self.data[k] = self.data[self.start + k]
             for i in range(self.count):
                 var s = (self.oldest + i) % self.slots
-                r[3 * s] -= self.start
+                r[unsafe_offset=3 * s] -= self.start
             self.start = 0
             self.end = live
         var at = self.end
@@ -332,9 +332,9 @@ struct HpackDecoder(Movable):
         )
         self.end += n
         var s = (self.oldest + self.count) % self.slots
-        r[3 * s] = at
-        r[3 * s + 1] = name_len
-        r[3 * s + 2] = value_len
+        r[unsafe_offset=3 * s] = at
+        r[unsafe_offset=3 * s + 1] = name_len
+        r[unsafe_offset=3 * s + 2] = value_len
         self.count += 1
         self.used += size
 
@@ -349,10 +349,10 @@ struct HpackDecoder(Movable):
             return False
         var s = self._slot(i)
         var r = self.ring.unsafe_ptr()
-        name = Int(self.data.unsafe_ptr()) + r[3 * s]
-        name_len = r[3 * s + 1]
+        name = Int(self.data.unsafe_ptr()) + r[unsafe_offset=3 * s]
+        name_len = r[unsafe_offset=3 * s + 1]
         value = name + name_len
-        value_len = r[3 * s + 2]
+        value_len = r[unsafe_offset=3 * s + 2]
         return True
 
     def _string(self, t: HpackTables, p: Int, n: Int, mut pos: Int, mut out: ByteBuf) -> Bool:
@@ -375,9 +375,11 @@ struct HpackDecoder(Movable):
         mut self, t: HpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int
     ) -> Int:
         """Decode the header block at `p` (n bytes): field bytes onto `out`,
-        4 ints per field onto `fields`. HPACK_OK, LIST_TOO_LARGE (consistent;
-        over `max_list`, measured as RFC 9113 does: name + value + 32 per
-        field), LIST_ABUSIVE or COMPRESSION_ERROR."""
+        4 ints per field onto `fields` (offsets from `out`'s base, so `out`
+        must have no consumed bytes: growing it would compact them away).
+        HPACK_OK, LIST_TOO_LARGE (consistent; over `max_list`, measured as
+        RFC 9113 does: name + value + 32 per field), LIST_ABUSIVE or
+        COMPRESSION_ERROR."""
         var pos = 0
         var list_size = 0
         var updates_allowed = True
@@ -394,9 +396,9 @@ struct HpackDecoder(Movable):
                 continue
             updates_allowed = False
             var mark = out.end
-            var name_off = 0
+            var name_off: Int
             var name_len = 0
-            var value_off = 0
+            var value_off: Int
             var value_len = 0
             if first & 0x80:
                 var name = 0
@@ -508,4 +510,10 @@ def encode_field(mut out: ByteBuf, t: HpackTables, name: Int, name_len: Int, val
     _append_int(out, index, 4, 0)
     if index == 0:
         _append_string(out, t, name, name_len, True)
+    _append_string(out, t, value, value_len, False)
+
+
+def encode_indexed_name(mut out: ByteBuf, t: HpackTables, index: Int, value: Int, value_len: Int):
+    """A literal field without indexing whose name is static entry `index`."""
+    _append_int(out, index, 4, 0)
     _append_string(out, t, value, value_len, False)

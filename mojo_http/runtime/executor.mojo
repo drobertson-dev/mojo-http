@@ -702,6 +702,27 @@ def raw_join_step(t: RawTask) -> Bool:
 
 
 @no_inline
+def raw_done(t: RawTask) -> Bool:
+    """Whether the task has finished (without registering a joiner)."""
+    var target = rec_at(t.rec)
+    return target[].gen != t.gen or target[].state == TASK_DONE
+
+
+@no_inline
+def raw_set_joiner(t: RawTask, tok: WaitToken):
+    """Make `tok` (a wait the caller has begun) the unfinished task's
+    joiner: its completion ends that wait with WAKE_NOTIFY. Lets one wait
+    cover several tasks and other events (each waker checks that the token
+    is still current)."""
+    var target = rec_at(t.rec)
+    if target[].gen != t.gen or target[].state == TASK_DONE:
+        return
+    target[].joiner = tok.rec
+    target[].joiner_gen = tok.gen
+    target[].joiner_seq = tok.seq
+
+
+@no_inline
 def raw_release[T: AnyType](t: RawTask):
     """Drop a finished task's result and recycle its record."""
     var r = rec_at(t.rec)

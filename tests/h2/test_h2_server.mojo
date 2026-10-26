@@ -1,0 +1,376 @@
+# HTTP/2 through the server, in process over real sockets: prior-knowledge
+# (h2c) connections whose frames are built here with the HPACK encoder, and
+# whose responses are read back with the decoder. The behaviour in detail
+# (limits, timeouts, flow control, TLS) is checked by scripts/h2-check.sh.
+
+from std.testing import assert_equal, assert_true, TestSuite
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
+from mojo_http.h2.frame import (
+    DATA,
+    FLAG_END_HEADERS,
+    FLAG_END_STREAM,
+    GOAWAY,
+    HEADERS,
+    PREFACE,
+    RST_STREAM,
+    SETTINGS,
+    append_frame_header,
+    frame_flags,
+    frame_length,
+    frame_stream,
+    frame_type,
+    u32,
+)
+from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
+from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.net import connect
+from mojo_http.runtime import Runtime, now_ns, sleep_ms
+
+
+# ------------------------------------------------------------ server side
+
+__async def ticker(s: Stream) -> Int:
+    var i = 0
+    while i < 3:
+        if __await s.send(String("t", i, ";")) != 0:
+            return 1
+        _ = __await sleep_ms(20)
+        i += 1
+    return 0
+
+
+__async def endless(s: Stream) -> Int:
+    while True:
+        if __await s.send("data;") != 0:
+            return 1
+        _ = __await sleep_ms(5)
+
+
+def handler(req: Request, res: Response):
+    var path = req.path()
+    if path == "/":
+        res.header("Content-Type", "text/plain")
+        res.text("Hello")
+    elif path == "/echo":
+        res.text(req.body())
+    elif path == "/info":
+        res.text(String(req.method(), " ", req.target(), " ", req.header("host"), " h2=", req.is_http2()))
+    elif path == "/stream":
+        res.text("head;")
+        res.stream[ticker]()
+    elif path == "/endless":
+        res.stream[endless]()
+    else:
+        res.status(404)
+        res.text("missing")
+
+
+def start_server() raises -> HttpServer:
+    var config = ServerConfig.default()
+    config.h2 = True
+    return HttpServer.start(handler, "127.0.0.1", 0, workers=1, config=config)
+
+
+# ------------------------------------------------------------ client side
+
+comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+
+
+@no_inline
+def new_buf() -> Int:
+    var mem = alloc(Layout[ByteBuf].single())
+    mem.unsafe_ptr().unsafe_write(ByteBuf(8192))
+    return Int(mem^.unsafe_leak())
+
+
+@no_inline
+def free_buf(addr: Int):
+    var p = BufPtr(unsafe_from_address=addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[ByteBuf].single()))
+
+
+@no_inline
+def buf_room(addr: Int, n: Int) -> Int:
+    var b = BufPtr(unsafe_from_address=addr)
+    b[].reserve(n)
+    return b[].write_ptr()
+
+
+@no_inline
+def buf_writable(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].writable()
+
+
+@no_inline
+def buf_commit(addr: Int, n: Int):
+    BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def buf_ptr(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].read_ptr()
+
+
+@no_inline
+def buf_len(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].readable()
+
+
+__async def h2_exchange(port: Int, req: Int, deadline_ms: Int, half_close: Bool) -> Int:
+    """Send the bytes of buffer `req`, optionally shut down the sending
+    side, and read until the server closes or the deadline: a buffer of
+    what came back."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    var out = new_buf()
+    if not c.ok():
+        return out
+    _ = __await c.stream.write_all(buf_ptr(req), buf_len(req))
+    if half_close:
+        c.stream.shutdown_write()
+    var deadline = now_ns() + deadline_ms * 1_000_000
+    while True:
+        var w = buf_room(out, 16384)
+        var r = __await c.stream.read_until(w, buf_writable(out), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return out
+        buf_commit(out, r.n)
+
+
+def run(port: Int, req: Int, deadline_ms: Int = 3000, half_close: Bool = True) -> Int:
+    var rt = Runtime()
+    return rt.block_on(h2_exchange(port, req, deadline_ms, half_close))
+
+
+struct Client(Movable):
+    """Builds a client's bytes: the preface and SETTINGS, then requests."""
+
+    var t: HpackTables
+    var addr: Int
+
+    def __init__(out self):
+        self.t = HpackTables()
+        self.addr = new_buf()
+        var b = BufPtr(unsafe_from_address=self.addr)
+        b[].append(Int(PREFACE.ptr()), 24)
+        append_frame_header(b[], 0, SETTINGS, 0, 0)
+
+    def request(mut self, sid: Int, method: StringSpan, path: StringSpan, body: StringSpan = ""):
+        var block = ByteBuf(256)
+        self._field(block, ":method", method)
+        self._field(block, ":scheme", "http")
+        self._field(block, ":authority", "example.test")
+        self._field(block, ":path", path)
+        var b = BufPtr(unsafe_from_address=self.addr)
+        var end = FLAG_END_STREAM if body.byte_length() == 0 else 0
+        append_frame_header(b[], block.readable(), HEADERS, FLAG_END_HEADERS | end, sid)
+        b[].append(block.read_ptr(), block.readable())
+        _ = block^  # alive until the copy is made (runtime finding R3)
+        if body.byte_length() > 0:
+            append_frame_header(b[], body.byte_length(), DATA, FLAG_END_STREAM, sid)
+            b[].append(Int(body.unsafe_ptr()), body.byte_length())
+
+    def _field(self, mut block: ByteBuf, name: StringSpan, value: StringSpan):
+        encode_field(
+            block, self.t, Int(name.unsafe_ptr()), name.byte_length(), Int(value.unsafe_ptr()), value.byte_length()
+        )
+
+
+@fieldwise_init
+struct Reply(Copyable, Movable):
+    var status: String
+    var fields: String
+    """`name: value` lines."""
+    var body: String
+    var reset: Int
+    var ended: Bool
+
+
+def text(p: Int, n: Int) -> String:
+    var out = String()
+    var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+    for i in range(n):
+        out += chr(Int(q[unsafe_offset=i]))
+    return out^
+
+
+def parse(addr: Int, sid: Int, mut goaway: Int) raises -> Reply:
+    """The response on stream `sid` in the bytes the server sent; `goaway`
+    gets the error code of a GOAWAY (-1 if none)."""
+    var t = HpackTables()
+    var d = HpackDecoder()
+    var r = Reply(String(), String(), String(), -1, False)
+    var p = buf_ptr(addr)
+    var end = p + buf_len(addr)
+    goaway = -1
+    while end - p >= 9:
+        var n = frame_length(p)
+        assert_true(end - p >= 9 + n, "truncated frame")
+        var kind = frame_type(p)
+        var s = frame_stream(p)
+        if kind == GOAWAY:
+            goaway = u32(p + 9 + 4)
+        if kind == HEADERS:
+            assert_true((frame_flags(p) & FLAG_END_HEADERS) != 0)
+            var out = ByteBuf(256)
+            var fields = List[Int]()
+            assert_equal(d.decode(t, p + 9, n, out, fields, 1 << 20), HPACK_OK)
+            if s == sid:
+                for k in range(len(fields) // 4):
+                    var name = text(out.ptr() + fields[4 * k], fields[4 * k + 1])
+                    var value = text(out.ptr() + fields[4 * k + 2], fields[4 * k + 3])
+                    if name == ":status":
+                        r.status = value
+                    else:
+                        r.fields += name + ": " + value + "\n"
+            _ = out^
+        if s == sid:
+            if kind == DATA:
+                r.body += text(p + 9, n)
+            if kind == RST_STREAM:
+                r.reset = u32(p + 9)
+            if (kind == DATA or kind == HEADERS) and (frame_flags(p) & FLAG_END_STREAM) != 0:
+                r.ended = True
+        p += 9 + n
+    return r^
+
+
+# ------------------------------------------------------------------ tests
+
+
+def test_h2c_get() raises:
+    var server = start_server()
+    var c = Client()
+    c.request(1, "GET", "/info?x=1")
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var r = parse(resp, 1, goaway)
+    assert_equal(r.status, "200")
+    assert_equal(r.body, "GET /info?x=1 example.test h2=True")
+    assert_true(r.fields.find("content-length: 34\n") != -1, r.fields)
+    assert_true(r.fields.find("date: ") != -1, r.fields)
+    assert_true(r.ended)
+    assert_equal(goaway, 0)  # the peer finished sending: GOAWAY(NO_ERROR)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def test_h2c_streams_side_by_side() raises:
+    var server = start_server()
+    var c = Client()
+    c.request(1, "GET", "/stream")
+    c.request(3, "POST", "/echo", "posted body")
+    c.request(5, "GET", "/")
+    c.request(7, "GET", "/nothing")
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var s1 = parse(resp, 1, goaway)
+    assert_equal(s1.body, "head;t0;t1;t2;")
+    assert_true(s1.ended and s1.fields.find("content-length") == -1, s1.fields)
+    var s3 = parse(resp, 3, goaway)
+    assert_equal(s3.body, "posted body")
+    var s5 = parse(resp, 5, goaway)
+    assert_equal(s5.status, "200")
+    assert_true(s5.fields.find("content-type: text/plain\n") != -1, s5.fields)
+    var s7 = parse(resp, 7, goaway)
+    assert_equal(s7.status, "404")
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def test_h1_on_an_h2_server() raises:
+    var server = start_server()
+    var req = new_buf()
+    var r = "GET /info HTTP/1.1\r\nHost: h1.test\r\nConnection: close\r\n\r\n"
+    BufPtr(unsafe_from_address=req)[].append(Int(r.unsafe_ptr()), r.byte_length())
+    var resp = run(server.port(), req, half_close=False)
+    server.stop()
+    _ = server.join()
+    var s = text(buf_ptr(resp), buf_len(resp))
+    assert_true(s.startswith("HTTP/1.1 200 OK\r\n"), s)
+    assert_true(s.endswith("GET /info h1.test h2=False"), s)
+    free_buf(req)
+    free_buf(resp)
+
+
+comptime ServerPtr = Pointer[HttpServer, MutUntrackedOrigin]
+
+
+@no_inline
+def heap_server() raises -> Int:
+    var server = start_server()
+    var mem = alloc(Layout[HttpServer].single())
+    mem.unsafe_ptr().unsafe_write(server^)
+    return Int(mem^.unsafe_leak())
+
+
+@no_inline
+def server_port(addr: Int) -> Int:
+    return ServerPtr(unsafe_from_address=addr)[].port()
+
+
+@no_inline
+def server_stop(addr: Int):
+    ServerPtr(unsafe_from_address=addr)[].stop()
+
+
+@no_inline
+def server_free(addr: Int) -> Int:
+    var p = ServerPtr(unsafe_from_address=addr)
+    p[].stop()  # (again: the client may not have got that far)
+    var failures = p[].join()
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[HttpServer].single()))
+    return failures
+
+
+__async def stop_while_streaming(server: Int, req: Int) -> Int:
+    """Start an endless stream; once some of it has arrived, stop the
+    server and read on until it closes the connection."""
+    var c = __await connect("127.0.0.1", server_port(server), attempts=5)
+    var out = new_buf()
+    if not c.ok():
+        return out
+    _ = __await c.stream.write_all(buf_ptr(req), buf_len(req))
+    var deadline = now_ns() + 3_000_000_000
+    var stopped = False
+    while True:
+        if not stopped and buf_len(out) >= 200:
+            server_stop(server)
+            stopped = True
+        var w = buf_room(out, 16384)
+        var r = __await c.stream.read_until(w, buf_writable(out), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        buf_commit(out, r.n)
+    c.stream.close()
+    return out
+
+
+def test_stop_with_a_stream_running() raises:
+    # Server shutdown cancels the connection: GOAWAY(NO_ERROR), the producer
+    # is cancelled and collected, the connection closes, and join returns.
+    var server = heap_server()
+    var c = Client()
+    c.request(1, "GET", "/endless")
+    var rt = Runtime()
+    var resp = rt.block_on(stop_while_streaming(server, c.addr))
+    assert_equal(server_free(server), 0)
+    var goaway = -1
+    var r = parse(resp, 1, goaway)
+    assert_true(r.body.startswith("data;data;"), r.body)
+    assert_equal(goaway, 0)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

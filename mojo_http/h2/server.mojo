@@ -1,0 +1,1794 @@
+"""HTTP/2 connections (RFC 9113) for the HTTP server.
+
+A connection that negotiates `h2` through ALPN, or that starts with the
+HTTP/2 preface on cleartext (prior knowledge), leaves the HTTP/1.1 state
+machine for `h2_step`. It stays one task. Each step reads and handles
+frames, runs handlers for complete requests, schedules DATA, writes, and
+then waits once for everything that can move it on: the socket (in
+whichever direction the transport needs), the nearest deadline, a
+streaming producer adding data, or a producer returning. That wait's token
+is registered with each of them, so whichever comes first wakes it.
+
+Streams. Each request gets a pooled context: the same `Conn` struct
+HTTP/1.1 uses, so `Request`, `Response` and `Stream` work unchanged. HPACK
+writes the fields into the context's input buffer with `RequestHead`'s
+layout (pseudo-header fields become the method and target; `:authority`
+becomes `host` when there's none), and the body follows. A handler runs,
+synchronously, once its request is complete. The response is
+HPACK-encoded (`:status`, `date`, `content-length`, then the handler's
+fields, lowercased, without connection-specific ones) and its body goes
+out as DATA within the flow-control windows, round robin between streams
+a frame at a time, batched in the connection's output buffer.
+
+A streaming producer (`Response.stream`) appends to its stream's pending
+body and wakes the connection; it waits while `_STREAM_BUF` bytes are
+unsent and the connection wakes it as they drain. When it returns, the
+stream ends (or is reset if it returned nonzero).
+
+Limits, per connection. At most MAX_STREAMS concurrent streams (more are
+refused), header lists up to `max_head` (431 beyond; a hard cap fails the
+connection), bodies up to `max_body` (413). Request bodies get stream
+windows only while the connection buffers less than `_body_budget`.
+Frames stop being read while `_OUT_HIGH` bytes of output wait, so a peer
+that doesn't read can't make us queue more. Peer resets of unfinished
+streams (Rapid Reset, CVE-2023-44487) and frames that cost work without
+progress (PING, SETTINGS, empty DATA, PRIORITY) are rate limited with
+token buckets; header blocks split into many CONTINUATION frames are
+bounded in size and count. Deadlines: `request_timeout_ms` for a request
+to arrive (408), `write_timeout_ms` for a stalled stream (reset) or
+socket (close), `idle_timeout_ms` with no streams (GOAWAY).
+"""
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.sys import size_of
+
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.parser import eq_ignore_case
+from mojo_http.http.response import reason_phrase, unix_time_seconds
+from mojo_http.http.server import (
+    Conn,
+    ConnPtr,
+    Request,
+    Response,
+    Stream,
+    _conn,
+    _ctx,
+    _no_stream,
+    _stream_result,
+)
+from mojo_http.net.transport import WANT_READ, WANT_WRITE
+from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
+from mojo_http.runtime.io_wait import io_budget_yield, io_wake_check
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+
+from .frame import (
+    CANCEL,
+    CONTINUATION,
+    DATA,
+    DEFAULT_MAX_FRAME,
+    DEFAULT_WINDOW,
+    ENHANCE_YOUR_CALM,
+    FLAG_ACK,
+    FLAG_END_HEADERS,
+    FLAG_END_STREAM,
+    FLAG_PADDED,
+    FLAG_PRIORITY,
+    FLOW_CONTROL_ERROR,
+    FRAME_HEADER,
+    FRAME_SIZE_ERROR,
+    GOAWAY,
+    HEADERS,
+    INTERNAL_ERROR,
+    MAX_WINDOW,
+    NO_ERROR,
+    PING,
+    PREFACE,
+    PREFACE_LEN,
+    PRIORITY,
+    PROTOCOL_ERROR,
+    PUSH_PROMISE,
+    REFUSED_STREAM,
+    RST_STREAM,
+    SETTINGS,
+    SETTINGS_ENABLE_PUSH,
+    SETTINGS_HEADER_TABLE_SIZE,
+    SETTINGS_INITIAL_WINDOW_SIZE,
+    SETTINGS_MAX_CONCURRENT_STREAMS,
+    SETTINGS_MAX_FRAME_SIZE,
+    SETTINGS_MAX_HEADER_LIST_SIZE,
+    STREAM_CLOSED,
+    WINDOW_UPDATE,
+    append_frame_header,
+    append_setting,
+    append_u32,
+    frame_flags,
+    frame_length,
+    frame_stream,
+    frame_type,
+    u32,
+)
+from .frame import COMPRESSION_ERROR as H2_COMPRESSION_ERROR
+from .hpack import (
+    COMPRESSION_ERROR,
+    HPACK_OK,
+    LIST_ABUSIVE,
+    LIST_TOO_LARGE,
+    HpackDecoder,
+    HpackTables,
+    encode_field,
+    encode_indexed_name,
+    encode_status,
+)
+
+comptime MAX_STREAMS = 100
+"""SETTINGS_MAX_CONCURRENT_STREAMS."""
+comptime _SLOTS = 128
+"""Stream slots: a reset stream keeps its slot until its producer returns."""
+comptime _CONN_WINDOW = 1 << 24
+"""Connection receive window; replenished as DATA arrives (memory is bounded
+per stream and by the body budget instead)."""
+comptime _OUT_HIGH = 256 * 1024
+comptime _COALESCE = 64 * 1024
+comptime _STREAM_BUF = 64 * 1024
+comptime _RESET_RING = 32
+"""Streams we reset recently: frames still in flight for them are ignored."""
+comptime _POOL_MAX = 16
+comptime _POOL_BUF_MAX = 64 * 1024
+"""A stream context whose input buffer grew past this isn't pooled."""
+comptime _MAX_CONTINUATIONS = 64
+comptime _LINGER_NS = 1_000_000_000
+comptime _LINGER_BYTES = 1 << 20
+"""After a GOAWAY, input is read and dropped for up to this long (or this
+much) before closing, so that unread input doesn't make the kernel reset
+the connection and destroy the GOAWAY on its way (runtime finding R13)."""
+
+# Token buckets (milli-tokens, refilled per second).
+comptime _RESET_BURST = 256
+comptime _RESET_RATE = 128
+comptime _FLOOD_BURST = 1000
+comptime _FLOOD_RATE = 1000
+
+# Stream slot states.
+comptime _FREE = 0
+comptime _OPEN = 1
+"""Receiving the request (open)."""
+comptime _RESPONDING = 2
+"""The request is complete (half-closed, remote); answering it."""
+comptime _ZOMBIE = 3
+"""Closed, but its producer task hasn't returned yet."""
+
+# Connection close states.
+comptime _RUNNING = 0
+comptime _DRAINING = 1
+"""Finishing the streams we have, then closing (GOAWAY sent, peer EOF or
+peer GOAWAY)."""
+comptime _ABORTING = 2
+"""A connection error, a transport failure or shutdown: streams are
+aborted; close once the producers have returned."""
+
+comptime _DATE_INDEX = 33
+comptime _CONTENT_LENGTH_INDEX = 28
+
+
+@fieldwise_init
+struct _Slot(ImplicitlyCopyable, Movable):
+    var id: Int
+    var state: Int
+    var ctx: Int
+    var recv_window: Int
+    var send_window: Int
+    var body: Int
+    """Request body bytes received."""
+    var expect: Int
+    """The request's content-length, or -1."""
+    var deadline: Int
+    """Request deadline while open; while answering, set when flow control
+    blocks the response and cleared when DATA goes out. -1 if none."""
+    var head_sent: Bool
+    var end_pending: Bool
+    """No more body is coming: END_STREAM goes with the last DATA."""
+    var producing: Bool
+    var is_head: Bool
+    var waiter_rec: Int
+    var waiter_gen: Int
+    var waiter_seq: Int
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, 0, 0, 0)
+
+
+comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
+
+
+struct H2(Movable):
+    var conn: Int
+    var ex: Int
+    var tables: Int
+    var dec: HpackDecoder
+    var slots: List[_Slot]
+    var active: List[Int]
+    """Slot indices in use, in arrival order; freed slots are swept out."""
+    var dirty: Bool
+    var free_slots: List[Int]
+    var pool: List[Int]
+    var fields: List[Int]
+    var scratch: ByteBuf
+    """Decoded fields that are discarded (trailers, refused streams)."""
+    var hblock: ByteBuf
+    """A header block arriving in CONTINUATION frames."""
+    var hb_stream: Int
+    var hb_flags: Int
+    var hb_frames: Int
+    var hb_bad_dep: Bool
+    var hbuf: ByteBuf
+    """Response header block being encoded."""
+    var num: ByteBuf
+    var resets: List[Int]
+    var reset_pos: Int
+    var last_id: Int
+    var open_count: Int
+    var started: Int
+    var peer_max_frame: Int
+    var peer_window: Int
+    var peer_table: Int
+    var table_update: Bool
+    var send_window: Int
+    var recv_window: Int
+    var recv_used: Int
+    var body_bytes: Int
+    var budget: Int
+    var preface_done: Bool
+    var settings_seen: Bool
+    var goaway_sent: Bool
+    var goaway_id: Int
+    var closing: Int
+    var peer_eof: Bool
+    var lost: Bool
+    var lingering: Bool
+    var linger_until: Int
+    var linger_left: Int
+    var starved: Bool
+    """A stream window wasn't reopened because of the body budget."""
+    var read_want: Int
+    var write_want: Int
+    var write_since: Int
+    var idle_since: Int
+    var rr: Int
+    var notify_rec: Int
+    var notify_gen: Int
+    var notify_seq: Int
+    var reset_tokens: Int
+    var reset_at: Int
+    var flood_tokens: Int
+    var flood_at: Int
+    var max_head: Int
+    var max_body: Int
+    var max_requests: Int
+    var request_ns: Int
+    var idle_ns: Int
+    var write_ns: Int
+
+    def __init__(out self, conn: Int, ex: Int, tables: Int, now: Int):
+        var c = _conn(conn)
+        var cfg = _ctx(c[].ctx)[].config
+        self.conn = conn
+        self.ex = ex
+        self.tables = tables
+        self.dec = HpackDecoder()
+        self.slots = List[_Slot](length=_SLOTS, fill=_Slot.empty())
+        self.active = List[Int](capacity=_SLOTS)
+        self.dirty = False
+        self.free_slots = List[Int](capacity=_SLOTS)
+        for i in range(_SLOTS - 1, -1, -1):
+            self.free_slots.append(i)
+        self.pool = List[Int]()
+        self.fields = List[Int](capacity=4 * 32)
+        self.scratch = ByteBuf(1024)
+        self.hblock = ByteBuf(1024)
+        self.hb_stream = 0
+        self.hb_flags = 0
+        self.hb_frames = 0
+        self.hb_bad_dep = False
+        self.hbuf = ByteBuf(512)
+        self.num = ByteBuf(32)
+        self.resets = List[Int](length=_RESET_RING, fill=0)
+        self.reset_pos = 0
+        self.last_id = 0
+        self.open_count = 0
+        self.started = 0
+        self.peer_max_frame = DEFAULT_MAX_FRAME
+        self.peer_window = DEFAULT_WINDOW
+        self.peer_table = 4096
+        self.table_update = False
+        self.send_window = DEFAULT_WINDOW
+        self.recv_window = _CONN_WINDOW
+        self.recv_used = 0
+        self.body_bytes = 0
+        self.budget = max(2 * cfg.max_body, 1 << 20)
+        self.preface_done = False
+        self.settings_seen = False
+        self.goaway_sent = False
+        self.goaway_id = 0
+        self.closing = _RUNNING
+        self.peer_eof = False
+        self.lost = False
+        self.lingering = False
+        self.linger_until = 0
+        self.linger_left = 0
+        self.starved = False
+        self.read_want = 0
+        self.write_want = 0
+        self.write_since = -1
+        self.idle_since = now
+        self.rr = 0
+        self.notify_rec = 0
+        self.notify_gen = 0
+        self.notify_seq = 0
+        self.reset_tokens = _RESET_BURST * 1000
+        self.reset_at = now
+        self.flood_tokens = _FLOOD_BURST * 1000
+        self.flood_at = now
+        self.max_head = cfg.max_head
+        self.max_body = cfg.max_body
+        self.max_requests = cfg.max_requests_per_conn
+        self.request_ns = cfg.request_timeout_ms * 1_000_000
+        self.idle_ns = cfg.idle_timeout_ms * 1_000_000
+        self.write_ns = cfg.write_timeout_ms * 1_000_000
+
+
+comptime H2Ptr = Pointer[H2, MutUntrackedOrigin]
+comptime TablesPtr = Pointer[HpackTables, MutUntrackedOrigin]
+
+
+@always_inline
+def _h2(addr: Int) -> H2Ptr:
+    return H2Ptr(unsafe_from_address=addr)
+
+
+@always_inline
+def _slot(h: H2Ptr, i: Int) -> SlotPtr:
+    return SlotPtr(unsafe_from_address=Int(h[].slots.unsafe_ptr()) + i * size_of[_Slot]())
+
+
+@always_inline
+def _c(h: H2Ptr) -> ConnPtr:
+    return _conn(h[].conn)
+
+
+@always_inline
+def _t(h: H2Ptr) -> TablesPtr:
+    return TablesPtr(unsafe_from_address=h[].tables)
+
+
+@always_inline
+def _now(h: H2Ptr) -> Int:
+    return exec_at(h[].ex)[].now()
+
+
+@always_inline
+def _b(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+def _eq(addr: Int, n: Int, lit: StringSpan) -> Bool:
+    """Exact (case-sensitive) comparison with a literal."""
+    if n != lit.byte_length():
+        return False
+    var q = Int(lit.unsafe_ptr())
+    for i in range(n):
+        if _b(addr + i) != _b(q + i):
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Tables (one per worker) and the connection's lifetime
+# --------------------------------------------------------------------------
+
+
+@no_inline
+def h2_tables_new() -> Int:
+    var mem = alloc(Layout[HpackTables].single())
+    mem.unsafe_ptr().unsafe_write(HpackTables())
+    return Int(mem^.unsafe_leak())
+
+
+@no_inline
+def h2_tables_free(addr: Int):
+    var p = TablesPtr(unsafe_from_address=addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[HpackTables].single()))
+
+
+@no_inline
+def _h2_new(ca: Int) -> Int:
+    var c = _conn(ca)
+    var cx = _ctx(c[].ctx)
+    if cx[].h2_tables == 0:
+        cx[].h2_tables = h2_tables_new()
+    var mem = alloc(Layout[H2].single())
+    mem.unsafe_ptr().unsafe_write(H2(ca, cx[].executor, cx[].h2_tables, exec_at(cx[].executor)[].now()))
+    var addr = Int(mem^.unsafe_leak())
+    var h = _h2(addr)
+    # Our preface: SETTINGS, then the connection window opened up.
+    var out = Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin]()
+    append_frame_header(out[], 12, SETTINGS, 0, 0)
+    append_setting(out[], SETTINGS_MAX_CONCURRENT_STREAMS, MAX_STREAMS)
+    append_setting(out[], SETTINGS_MAX_HEADER_LIST_SIZE, h[].max_head)
+    append_frame_header(out[], 4, WINDOW_UPDATE, 0, 0)
+    append_u32(out[], _CONN_WINDOW - DEFAULT_WINDOW)
+    return addr
+
+
+@no_inline
+def _h2_free(h: H2Ptr):
+    for i in range(_SLOTS):
+        var s = _slot(h, i)
+        if s[].state != _FREE:
+            _ctx_free(s[].ctx)
+            s[].state = _FREE
+    for k in range(len(h[].pool)):
+        _ctx_free(h[].pool[k])
+    h[].pool.clear()
+    h.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=h).unsafe_with_layout(Layout[H2].single()))
+
+
+# --------------------------------------------------------------------------
+# Stream contexts and slots
+# --------------------------------------------------------------------------
+
+
+@no_inline
+def _ctx_get(h: H2Ptr, slot: Int) -> Int:
+    var addr: Int
+    if len(h[].pool) > 0:
+        addr = h[].pool.pop()
+    else:
+        var c = _c(h)
+        var mem = alloc(Layout[Conn].single())
+        mem.unsafe_ptr().unsafe_write(Conn(c[].src, c[].gen, c[].ctx, c[].tx, c[].tx_state))
+        addr = Int(mem^.unsafe_leak())
+    var sc = _conn(addr)
+    sc[].h2 = Int(h)
+    sc[].h2_slot = slot
+    sc[].inbuf.clear()
+    sc[].head.reset()
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].body_len = 0
+    sc[].status = 200
+    sc[].keep_alive = True
+    sc[].is_head = False
+    sc[].streaming = False
+    sc[].streamer = _no_stream
+    sc[].stream_task = RawTask(0, 0)
+    return addr
+
+
+@no_inline
+def _ctx_put(h: H2Ptr, addr: Int):
+    var sc = _conn(addr)
+    if len(h[].pool) < _POOL_MAX and sc[].inbuf.cap <= _POOL_BUF_MAX and sc[].resp_body.cap <= _POOL_BUF_MAX:
+        h[].pool.append(addr)
+    else:
+        _ctx_free(addr)
+
+
+@no_inline
+def _ctx_free(addr: Int):
+    var sc = _conn(addr)
+    sc.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sc).unsafe_with_layout(Layout[Conn].single()))
+
+
+def _find(h: H2Ptr, sid: Int) -> Int:
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if s[].id == sid and s[].state != _FREE:
+            return i
+    return -1
+
+
+def _sweep(h: H2Ptr):
+    if not h[].dirty:
+        return
+    var k = 0
+    for j in range(len(h[].active)):
+        var i = h[].active[j]
+        if _slot(h, i)[].state != _FREE:
+            h[].active[k] = i
+            k += 1
+    while len(h[].active) > k:
+        _ = h[].active.pop()
+    h[].dirty = False
+
+
+def _open_slot(h: H2Ptr, sid: Int) -> Int:
+    """A slot and context for a new stream (counted as open), or -1."""
+    _sweep(h)
+    if h[].open_count >= MAX_STREAMS or len(h[].free_slots) == 0:
+        return -1
+    var i = h[].free_slots.pop()
+    var s = _slot(h, i)
+    s[] = _Slot.empty()
+    s[].id = sid
+    s[].state = _OPEN
+    s[].ctx = _ctx_get(h, i)
+    s[].recv_window = DEFAULT_WINDOW
+    s[].send_window = h[].peer_window
+    s[].deadline = _now(h) + h[].request_ns
+    h[].active.append(i)
+    h[].open_count += 1
+    h[].started += 1
+    return i
+
+
+def _release(h: H2Ptr, i: Int):
+    """Free a slot whose producer (if any) has returned."""
+    var s = _slot(h, i)
+    if s[].state == _OPEN or s[].state == _RESPONDING:
+        h[].open_count -= 1
+    h[].body_bytes -= s[].body
+    s[].body = 0
+    _ctx_put(h, s[].ctx)
+    s[].state = _FREE
+    s[].ctx = 0
+    h[].free_slots.append(i)
+    h[].dirty = True
+    if h[].open_count == 0:
+        h[].idle_since = _now(h)
+
+
+def _remember_reset(h: H2Ptr, sid: Int):
+    h[].resets[h[].reset_pos] = sid
+    h[].reset_pos = (h[].reset_pos + 1) % _RESET_RING
+
+
+def _was_reset(h: H2Ptr, sid: Int) -> Bool:
+    for k in range(_RESET_RING):
+        if h[].resets[k] == sid:
+            return True
+    return False
+
+
+def _wake_waiter(h: H2Ptr, s: SlotPtr):
+    if s[].waiter_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(s[].waiter_rec, s[].waiter_gen, s[].waiter_seq), WAKE_NOTIFY)
+        s[].waiter_rec = 0
+
+
+def _abort(h: H2Ptr, i: Int, code: Int):
+    """Close a stream now: reset it with `code` (none if negative: the peer
+    reset it), drop its pending response, and stop its producer."""
+    var s = _slot(h, i)
+    if code >= 0:
+        _reset_live(h, s[].id, code)
+    var sc = _conn(s[].ctx)
+    sc[].resp_body.clear()
+    if s[].producing:
+        raw_cancel(sc[].stream_task)
+        _wake_waiter(h, s)
+        if s[].state == _OPEN or s[].state == _RESPONDING:
+            h[].open_count -= 1
+            if h[].open_count == 0:
+                h[].idle_since = _now(h)
+        h[].body_bytes -= s[].body
+        s[].body = 0
+        s[].state = _ZOMBIE
+    else:
+        _release(h, i)
+
+
+def _close_slot(h: H2Ptr, i: Int):
+    """The response is complete (END_STREAM sent)."""
+    var s = _slot(h, i)
+    if s[].state == _OPEN:
+        # Answered before the request finished arriving: ask the peer to
+        # stop sending it (RFC 9113 8.1).
+        _reset_live(h, s[].id, NO_ERROR)
+    _release(h, i)
+
+
+# --------------------------------------------------------------------------
+# Output frames
+# --------------------------------------------------------------------------
+
+
+@always_inline
+def _out(h: H2Ptr) -> Pointer[ByteBuf, MutUntrackedOrigin]:
+    return Pointer(to=_c(h)[].out).unsafe_origin_cast[MutUntrackedOrigin]()
+
+
+def _rst(h: H2Ptr, sid: Int, code: Int):
+    var out = _out(h)
+    append_frame_header(out[], 4, RST_STREAM, 0, sid)
+    append_u32(out[], code)
+
+
+def _reset_live(h: H2Ptr, sid: Int, code: Int):
+    """Reset a stream that was open: frames the peer sent before seeing
+    this are ignored (RFC 9113 5.1)."""
+    _rst(h, sid, code)
+    _remember_reset(h, sid)
+
+
+def _window_update(h: H2Ptr, sid: Int, inc: Int):
+    var out = _out(h)
+    append_frame_header(out[], 4, WINDOW_UPDATE, 0, sid)
+    append_u32(out[], inc)
+
+
+def _goaway(h: H2Ptr, code: Int):
+    var out = _out(h)
+    append_frame_header(out[], 8, GOAWAY, 0, 0)
+    append_u32(out[], h[].last_id)
+    append_u32(out[], code)
+    h[].goaway_sent = True
+    h[].goaway_id = h[].last_id
+
+
+def _fail(h: H2Ptr, code: Int):
+    """Connection error: GOAWAY with `code`, abort every stream, close."""
+    if h[].closing == _ABORTING:
+        return
+    _goaway(h, code)
+    _abort_all(h)
+    h[].closing = _ABORTING
+    h[].write_since = -1
+
+
+def _abort_all(h: H2Ptr):
+    _sweep(h)
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if s[].state == _OPEN or s[].state == _RESPONDING:
+            _abort(h, i, -1)
+
+
+def _drain(h: H2Ptr):
+    """Graceful close: no new streams, finish the others."""
+    if h[].closing != _RUNNING:
+        return
+    if not h[].goaway_sent:
+        _goaway(h, NO_ERROR)
+    h[].closing = _DRAINING
+
+
+def _spend(h: H2Ptr, reset: Bool) -> Bool:
+    """Take a token from the reset or the flood bucket; on an empty bucket
+    fail the connection (ENHANCE_YOUR_CALM) and return False."""
+    var now = _now(h)
+    if reset:
+        h[].reset_tokens = min(
+            _RESET_BURST * 1000, h[].reset_tokens + (now - h[].reset_at) * _RESET_RATE // 1_000_000
+        )
+        h[].reset_at = now
+        if h[].reset_tokens < 1000:
+            _fail(h, ENHANCE_YOUR_CALM)
+            return False
+        h[].reset_tokens -= 1000
+    else:
+        h[].flood_tokens = min(
+            _FLOOD_BURST * 1000, h[].flood_tokens + (now - h[].flood_at) * _FLOOD_RATE // 1_000_000
+        )
+        h[].flood_at = now
+        if h[].flood_tokens < 1000:
+            _fail(h, ENHANCE_YOUR_CALM)
+            return False
+        h[].flood_tokens -= 1000
+    return True
+
+
+# --------------------------------------------------------------------------
+# Requests: header blocks
+# --------------------------------------------------------------------------
+
+
+@always_inline
+def _bad_name_byte(c: Int) -> Bool:
+    return c <= 0x20 or (c >= 0x41 and c <= 0x5A) or c >= 0x7F or c == 0x3A
+
+
+def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
+    """RFC 9113 8.2.1, for a regular (non-pseudo) field."""
+    if nl == 0:
+        return False
+    for k in range(nl):
+        if _bad_name_byte(_b(base + no + k)):
+            return False
+    for k in range(vl):
+        var c = _b(base + vo + k)
+        if c == 0 or c == 10 or c == 13:
+            return False
+    if vl > 0:
+        var first = _b(base + vo)
+        var last = _b(base + vo + vl - 1)
+        if first == 32 or first == 9 or last == 32 or last == 9:
+            return False
+    return True
+
+
+def _connection_specific(p: Int, n: Int) -> Bool:
+    return (
+        eq_ignore_case(p, n, "connection")
+        or eq_ignore_case(p, n, "keep-alive")
+        or eq_ignore_case(p, n, "proxy-connection")
+        or eq_ignore_case(p, n, "transfer-encoding")
+        or eq_ignore_case(p, n, "upgrade")
+    )
+
+
+def _decimal(p: Int, n: Int) -> Int:
+    if n == 0 or n > 18:
+        return -1
+    var v = 0
+    for k in range(n):
+        var c = _b(p + k)
+        if c < 48 or c > 57:
+            return -1
+        v = v * 10 + c - 48
+    return v
+
+
+def _build_head(h: H2Ptr, i: Int) -> Bool:
+    """Turn the decoded fields (h.fields, bytes in the context's inbuf) into
+    the context's RequestHead. False if the request is malformed."""
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    var base = sc[].inbuf.ptr()
+    var hd = Pointer(to=sc[].head).unsafe_origin_cast[MutUntrackedOrigin]()
+    hd[].reset()
+    var f = h[].fields.unsafe_ptr()
+    var nf = len(h[].fields) // 4
+    var method = -1
+    var path = -1
+    var scheme = -1
+    var authority = -1
+    var regular = False
+    var host = False
+    var cookies = 0
+    var expect = -1
+    for k in range(nf):
+        var no = f[unsafe_offset=4 * k]
+        var nl = f[unsafe_offset=4 * k + 1]
+        var vo = f[unsafe_offset=4 * k + 2]
+        var vl = f[unsafe_offset=4 * k + 3]
+        if nl > 0 and _b(base + no) == 0x3A:
+            if regular:
+                return False  # pseudo-header after a regular field
+            if _eq(base + no, nl, ":method"):
+                if method >= 0 or vl == 0:
+                    return False
+                method = k
+            elif _eq(base + no, nl, ":path"):
+                if path >= 0 or vl == 0:
+                    return False
+                path = k
+            elif _eq(base + no, nl, ":scheme"):
+                if scheme >= 0:
+                    return False
+                scheme = k
+            elif _eq(base + no, nl, ":authority"):
+                if authority >= 0:
+                    return False
+                authority = k
+            else:
+                return False  # unknown, or a response pseudo-header
+            continue
+        regular = True
+        if not _valid_field(base, no, nl, vo, vl) or _connection_specific(base + no, nl):
+            return False
+        if _eq(base + no, nl, "te"):
+            if not eq_ignore_case(base + vo, vl, "trailers"):
+                return False
+        elif _eq(base + no, nl, "content-length"):
+            var v = _decimal(base + vo, vl)
+            if v < 0 or (expect >= 0 and v != expect):
+                return False
+            expect = v
+        elif _eq(base + no, nl, "host"):
+            host = True
+        elif _eq(base + no, nl, "cookie"):
+            cookies += 1
+        hd[].headers.append(no)
+        hd[].headers.append(nl)
+        hd[].headers.append(vo)
+        hd[].headers.append(vl)
+    if method < 0:
+        return False
+    if _eq(base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3], "CONNECT"):
+        if authority < 0 or scheme >= 0 or path >= 0:
+            return False
+        path = authority
+    elif scheme < 0 or path < 0:
+        return False
+    hd[].method_off = f[unsafe_offset=4 * method + 2]
+    hd[].method_len = f[unsafe_offset=4 * method + 3]
+    hd[].target_off = f[unsafe_offset=4 * path + 2]
+    hd[].target_len = f[unsafe_offset=4 * path + 3]
+    hd[].content_length = expect
+    if not host and authority >= 0:
+        var at = sc[].inbuf.end
+        sc[].inbuf.append_str("host")
+        hd[].headers.append(at)
+        hd[].headers.append(4)
+        hd[].headers.append(f[unsafe_offset=4 * authority + 2])
+        hd[].headers.append(f[unsafe_offset=4 * authority + 3])
+    if cookies > 1:
+        _join_cookies(sc)
+    hd[].head_len = sc[].inbuf.end
+    s[].expect = expect
+    s[].is_head = eq_ignore_case(base + hd[].method_off, hd[].method_len, "HEAD")
+    sc[].is_head = s[].is_head
+    return True
+
+
+def _join_cookies(sc: ConnPtr):
+    """Browsers split `cookie` into one field per pair for compression;
+    join them with "; " (RFC 9113 8.2.3) into the first one."""
+    var hd = Pointer(to=sc[].head).unsafe_origin_cast[MutUntrackedOrigin]()
+    var first = -1
+    var at = sc[].inbuf.end
+    var k = 0
+    while k < hd[].header_count():
+        var base = sc[].inbuf.ptr()
+        var no = hd[].headers[4 * k]
+        var nl = hd[].headers[4 * k + 1]
+        if not _eq(base + no, nl, "cookie"):
+            k += 1
+            continue
+        if first < 0:
+            first = k
+        else:
+            sc[].inbuf.append_str("; ")
+        sc[].inbuf.append(sc[].inbuf.ptr() + hd[].headers[4 * k + 2], hd[].headers[4 * k + 3])
+        if k != first:
+            # Remove field k (keep the order of the rest).
+            for _ in range(4):
+                _ = hd[].headers.pop(4 * k)
+            continue
+        k += 1
+    hd[].headers[4 * first + 2] = at
+    hd[].headers[4 * first + 3] = sc[].inbuf.end - at
+
+
+def _discard_block(h: H2Ptr, blk: Int, n: Int) -> Int:
+    """Decode a block only for the HPACK state: how many pseudo-header
+    fields it had, or -1 if the connection failed."""
+    h[].scratch.clear()
+    h[].fields.clear()
+    var code = h[].dec.decode(_t(h)[], blk, n, h[].scratch, h[].fields, h[].max_head)
+    if code == COMPRESSION_ERROR:
+        _fail(h, H2_COMPRESSION_ERROR)
+        return -1
+    if code == LIST_ABUSIVE:
+        _fail(h, ENHANCE_YOUR_CALM)
+        return -1
+    var pseudo = 0
+    var base = h[].scratch.ptr()
+    for k in range(len(h[].fields) // 4):
+        if h[].fields[4 * k + 1] > 0 and _b(base + h[].fields[4 * k]) == 0x3A:
+            pseudo += 1
+    h[].fields.clear()
+    return pseudo
+
+
+def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int, n: Int):
+    var i = _find(h, sid)
+    if i >= 0:
+        var s = _slot(h, i)
+        var pseudo = _discard_block(h, blk, n)
+        if pseudo < 0:
+            return
+        if s[].state != _OPEN:
+            if s[].state == _RESPONDING:
+                _abort(h, i, STREAM_CLOSED)
+            return
+        # Trailers: decoded for HPACK and dropped. They must end the stream
+        # and carry no pseudo-header fields.
+        if not end_stream or bad_dep or pseudo > 0:
+            _abort(h, i, PROTOCOL_ERROR)
+            return
+        _request_done(h, i)
+        return
+    if sid <= h[].last_id:
+        if _discard_block(h, blk, n) >= 0 and not _was_reset(h, sid):
+            _fail(h, STREAM_CLOSED)
+        return
+    h[].last_id = sid
+    if h[].closing != _RUNNING or (h[].goaway_sent and sid > h[].goaway_id):
+        _ = _discard_block(h, blk, n)  # after GOAWAY: ignored
+        return
+    i = _open_slot(h, sid)
+    if i < 0:
+        if _discard_block(h, blk, n) >= 0:
+            _reset_live(h, sid, REFUSED_STREAM)
+        return
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    h[].fields.clear()
+    var code = h[].dec.decode(_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
+    if code == COMPRESSION_ERROR:
+        _release(h, i)
+        _fail(h, H2_COMPRESSION_ERROR)
+        return
+    if code == LIST_ABUSIVE:
+        _release(h, i)
+        _fail(h, ENHANCE_YOUR_CALM)
+        return
+    if end_stream:
+        s[].state = _RESPONDING
+        s[].deadline = -1
+    if bad_dep:
+        _abort(h, i, PROTOCOL_ERROR)
+        return
+    if code == LIST_TOO_LARGE:
+        _simple(h, i, 431)
+        return
+    if not _build_head(h, i):
+        _abort(h, i, PROTOCOL_ERROR)
+        return
+    if h[].max_requests > 0 and h[].started >= h[].max_requests:
+        _drain(h)  # this one is answered; GOAWAY tells the peer to stop
+    if end_stream:
+        if s[].expect > 0:
+            _abort(h, i, PROTOCOL_ERROR)  # content-length without the body
+            return
+        _dispatch(h, i)
+    elif s[].expect > h[].max_body:
+        _simple(h, i, 413)
+
+
+def _request_done(h: H2Ptr, i: Int):
+    """The request's END_STREAM arrived."""
+    var s = _slot(h, i)
+    s[].state = _RESPONDING
+    if s[].head_sent:
+        return  # answered already (an early error response)
+    s[].deadline = -1
+    if s[].expect >= 0 and s[].body != s[].expect:
+        _abort(h, i, PROTOCOL_ERROR)
+        return
+    _dispatch(h, i)
+
+
+def _grant(h: H2Ptr, i: Int):
+    """Reopen a stream's receive window once half of it is used, while its
+    body is within max_body. Past the connection's body budget only the
+    oldest unfinished request gets more: it can always complete and free
+    its bytes, so concurrent uploads queue instead of stalling each other
+    (memory: the budget, one max_body, a window per stream)."""
+    var s = _slot(h, i)
+    if s[].recv_window >= DEFAULT_WINDOW // 2 or s[].body >= h[].max_body:
+        return
+    if h[].body_bytes >= h[].budget and s[].id != _oldest_receiving(h):
+        h[].starved = True
+        return
+    var inc = DEFAULT_WINDOW - s[].recv_window
+    _window_update(h, s[].id, inc)
+    s[].recv_window += inc
+
+
+def _oldest_receiving(h: H2Ptr) -> Int:
+    var oldest = 0
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if s[].state == _OPEN and not s[].head_sent and (oldest == 0 or s[].id < oldest):
+            oldest = s[].id
+    return oldest
+
+
+def _regrant(h: H2Ptr):
+    """Give windows held back by the budget, once bodies were released or
+    the oldest request changed."""
+    h[].starved = False
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if s[].state == _OPEN and not s[].head_sent:
+            _grant(h, i)
+
+
+# --------------------------------------------------------------------------
+# Responses
+# --------------------------------------------------------------------------
+
+
+def _dispatch(h: H2Ptr, i: Int):
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    var cx = _ctx(sc[].ctx)
+    sc[].status = 200
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].streaming = False
+    sc[].streamer = _no_stream
+    sc[].keep_alive = True
+    sc[].body_len = s[].body
+    cx[].handler(Request(s[].ctx), Response(s[].ctx))
+    cx[].requests += 1
+    h[].body_bytes -= s[].body  # read by now (the bytes stay until the stream ends)
+    s[].body = 0
+    if not sc[].keep_alive:
+        _drain(h)  # Response.close_connection: finish what's in flight, then close
+    _respond(h, i)
+
+
+def _simple(h: H2Ptr, i: Int, code: Int):
+    """An error response from the server itself (408, 413, 431)."""
+    var sc = _conn(_slot(h, i)[].ctx)
+    sc[].status = code
+    sc[].streaming = False
+    sc[].resp_headers.clear()
+    sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
+    sc[].resp_body.clear()
+    sc[].resp_body.append_int(code)
+    sc[].resp_body.append_byte(UInt8(ord(" ")))
+    sc[].resp_body.append_str(reason_phrase(code))
+    sc[].resp_body.append_str("\n")
+    _respond(h, i)
+
+
+def _respond(h: H2Ptr, i: Int):
+    """Send the response's HEADERS; its body follows through _schedule."""
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    var code = sc[].status
+    var bodyless = code == 204 or code == 304
+    var streaming = sc[].streaming and not bodyless and not s[].is_head
+    var length = -1 if streaming or bodyless else sc[].resp_body.readable()
+    var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
+    _send_headers(h, s[].id, sc, code, length, end)
+    s[].head_sent = True
+    s[].deadline = -1
+    if end:
+        sc[].resp_body.clear()
+        _close_slot(h, i)
+        return
+    s[].end_pending = not streaming
+    if streaming:
+        sc[].stream_task = sc[].streamer(Stream(s[].ctx))
+        s[].producing = True
+
+
+def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: Bool):
+    var t = _t(h)
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    hb[].clear()
+    if h[].table_update:
+        # The peer changed SETTINGS_HEADER_TABLE_SIZE: acknowledge it with a
+        # size update (to 0: we never add entries).
+        hb[].append_byte(0x20)
+        h[].table_update = False
+    encode_status(hb[], t[], code)
+    var cx = _ctx(sc[].ctx)
+    cx[].date.refresh(unix_time_seconds())
+    # The cached line is "Date: <29 characters>\r\n".
+    encode_indexed_name(hb[], t[], _DATE_INDEX, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
+    if length >= 0:
+        h[].num.clear()
+        h[].num.append_int(length)
+        encode_indexed_name(hb[], t[], _CONTENT_LENGTH_INDEX, h[].num.read_ptr(), h[].num.readable())
+    # The handler's fields, as Response.header wrote them: "name: value\r\n"
+    # (already free of CR, LF and NUL).
+    var p = sc[].resp_headers.read_ptr()
+    var e = p + sc[].resp_headers.readable()
+    while p < e:
+        var colon = p
+        while colon < e and _b(colon) != 0x3A:
+            colon += 1
+        var v = colon + 1
+        while v < e and (_b(v) == 32 or _b(v) == 9):
+            v += 1
+        var cr = v
+        while cr < e and _b(cr) != 13:
+            cr += 1
+        var ve = cr
+        while ve > v and (_b(ve - 1) == 32 or _b(ve - 1) == 9):
+            ve -= 1
+        if colon > p and colon < e and not _connection_specific(p, colon - p):
+            encode_field(hb[], t[], p, colon - p, v, ve - v)
+        p = cr + 2
+    # HEADERS, then CONTINUATION frames if the block is larger than a frame.
+    var out = _out(h)
+    var total = hb[].readable()
+    var src = hb[].read_ptr()
+    var n = min(total, h[].peer_max_frame)
+    var flags = (FLAG_END_STREAM if end else 0) | (FLAG_END_HEADERS if n == total else 0)
+    append_frame_header(out[], n, HEADERS, flags, sid)
+    out[].append(src, n)
+    var off = n
+    while off < total:
+        var k = min(total - off, h[].peer_max_frame)
+        append_frame_header(out[], k, CONTINUATION, FLAG_END_HEADERS if off + k == total else 0, sid)
+        out[].append(src + off, k)
+        off += k
+
+
+# --------------------------------------------------------------------------
+# Frames
+# --------------------------------------------------------------------------
+
+
+def _on_frame(h: H2Ptr, p: Int, n: Int, kind: Int, flags: Int, sid: Int):
+    if h[].hb_stream != 0 and kind != CONTINUATION:
+        _fail(h, PROTOCOL_ERROR)  # a header block must be contiguous
+        return
+    if not h[].settings_seen:
+        if kind != SETTINGS or (flags & FLAG_ACK) != 0:
+            _fail(h, PROTOCOL_ERROR)  # the preface ends with SETTINGS
+            return
+        h[].settings_seen = True
+    if kind == DATA:
+        _on_data(h, p, n, flags, sid)
+    elif kind == HEADERS:
+        _on_headers(h, p, n, flags, sid)
+    elif kind == CONTINUATION:
+        _on_continuation(h, p, n, flags, sid)
+    elif kind == SETTINGS:
+        _on_settings(h, p, n, flags, sid)
+    elif kind == WINDOW_UPDATE:
+        _on_window_update(h, p, n, sid)
+    elif kind == RST_STREAM:
+        _on_rst(h, n, sid)
+    elif kind == PING:
+        _on_ping(h, p, n, flags, sid)
+    elif kind == PRIORITY:
+        _on_priority(h, p, n, sid)
+    elif kind == GOAWAY:
+        _on_goaway(h, p, n, sid)
+    elif kind == PUSH_PROMISE:
+        _fail(h, PROTOCOL_ERROR)  # clients can't push
+    # Other types are extensions: ignored.
+
+
+def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
+    if sid == 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    var data = p
+    var length = n
+    if flags & FLAG_PADDED:
+        if n < 1:
+            _fail(h, FRAME_SIZE_ERROR)
+            return
+        var pad = _b(p)
+        if pad >= n:
+            _fail(h, PROTOCOL_ERROR)
+            return
+        data = p + 1
+        length = n - 1 - pad
+    var i = _find(h, sid)
+    if i < 0 and sid > h[].last_id:
+        _fail(h, PROTOCOL_ERROR)  # idle stream
+        return
+    # The connection window counts every DATA frame, padding included.
+    if n > h[].recv_window:
+        _fail(h, FLOW_CONTROL_ERROR)
+        return
+    h[].recv_window -= n
+    h[].recv_used += n
+    if h[].recv_used >= _CONN_WINDOW // 2:
+        _window_update(h, 0, h[].recv_used)
+        h[].recv_window += h[].recv_used
+        h[].recv_used = 0
+    if i < 0:
+        if not _was_reset(h, sid) and _spend(h, False):
+            _rst(h, sid, STREAM_CLOSED)
+        return
+    var s = _slot(h, i)
+    if s[].state != _OPEN:
+        if s[].state == _RESPONDING:
+            _abort(h, i, STREAM_CLOSED)  # half-closed (remote)
+        return
+    if n > s[].recv_window:
+        _abort(h, i, FLOW_CONTROL_ERROR)
+        return
+    s[].recv_window -= n
+    var end = (flags & FLAG_END_STREAM) != 0
+    if length == 0 and not end and not _spend(h, False):
+        return
+    if s[].head_sent:
+        # Answered early (413, 408): the rest of the body is dropped.
+        if end:
+            s[].state = _RESPONDING
+        return
+    var total = s[].body + length
+    if s[].expect >= 0 and total > s[].expect:
+        _abort(h, i, PROTOCOL_ERROR)
+        return
+    if total > h[].max_body:
+        _simple(h, i, 413)
+        return
+    _conn(s[].ctx)[].inbuf.append(data, length)
+    s[].body = total
+    h[].body_bytes += length
+    if end:
+        _request_done(h, i)
+    else:
+        _grant(h, i)
+
+
+def _on_headers(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
+    if sid == 0 or sid % 2 == 0:
+        _fail(h, PROTOCOL_ERROR)  # clients use odd stream identifiers
+        return
+    var off = 0
+    var pad = 0
+    if flags & FLAG_PADDED:
+        if n < 1:
+            _fail(h, FRAME_SIZE_ERROR)
+            return
+        pad = _b(p)
+        off = 1
+    var bad_dep = False
+    if flags & FLAG_PRIORITY:
+        if n < off + 5:
+            _fail(h, FRAME_SIZE_ERROR)
+            return
+        bad_dep = (u32(p + off) & 0x7FFFFFFF) == sid
+        off += 5
+    if pad > n - off:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    var length = n - off - pad
+    if flags & FLAG_END_HEADERS:
+        _header_block(h, sid, (flags & FLAG_END_STREAM) != 0, bad_dep, p + off, length)
+        return
+    h[].hblock.clear()
+    h[].hblock.append(p + off, length)
+    h[].hb_stream = sid
+    h[].hb_flags = flags
+    h[].hb_frames = 0
+    h[].hb_bad_dep = bad_dep
+
+
+def _on_continuation(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
+    if h[].hb_stream == 0 or sid != h[].hb_stream:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    h[].hb_frames += 1
+    if h[].hblock.readable() + n > 2 * h[].max_head + DEFAULT_MAX_FRAME or h[].hb_frames > _MAX_CONTINUATIONS:
+        _fail(h, ENHANCE_YOUR_CALM)  # CONTINUATION flood
+        return
+    h[].hblock.append(p, n)
+    if flags & FLAG_END_HEADERS:
+        h[].hb_stream = 0
+        _header_block(
+            h, sid, (h[].hb_flags & FLAG_END_STREAM) != 0, h[].hb_bad_dep, h[].hblock.read_ptr(), h[].hblock.readable()
+        )
+
+
+def _on_settings(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
+    if sid != 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    if flags & FLAG_ACK:
+        if n != 0:
+            _fail(h, FRAME_SIZE_ERROR)
+        return
+    if n % 6 != 0:
+        _fail(h, FRAME_SIZE_ERROR)
+        return
+    if not _spend(h, False):
+        return
+    var k = 0
+    while k < n:
+        var id = _b(p + k) << 8 | _b(p + k + 1)
+        var value = u32(p + k + 2)
+        k += 6
+        if id == SETTINGS_HEADER_TABLE_SIZE:
+            if value != h[].peer_table:
+                h[].peer_table = value
+                h[].table_update = True
+        elif id == SETTINGS_ENABLE_PUSH:
+            if value > 1:
+                _fail(h, PROTOCOL_ERROR)
+                return
+        elif id == SETTINGS_INITIAL_WINDOW_SIZE:
+            if value > MAX_WINDOW:
+                _fail(h, FLOW_CONTROL_ERROR)
+                return
+            var delta = value - h[].peer_window
+            h[].peer_window = value
+            for j in range(len(h[].active)):
+                var s = _slot(h, h[].active[j])
+                if s[].state == _OPEN or s[].state == _RESPONDING:
+                    s[].send_window += delta
+                    if s[].send_window > MAX_WINDOW:
+                        _fail(h, FLOW_CONTROL_ERROR)
+                        return
+        elif id == SETTINGS_MAX_FRAME_SIZE:
+            if value < DEFAULT_MAX_FRAME or value > 16777215:
+                _fail(h, PROTOCOL_ERROR)
+                return
+            h[].peer_max_frame = value
+        # SETTINGS_MAX_CONCURRENT_STREAMS (we start none),
+        # SETTINGS_MAX_HEADER_LIST_SIZE (advisory) and unknown ids: ignored.
+    append_frame_header(_out(h)[], 0, SETTINGS, FLAG_ACK, 0)
+
+
+def _on_window_update(h: H2Ptr, p: Int, n: Int, sid: Int):
+    if n != 4:
+        _fail(h, FRAME_SIZE_ERROR)
+        return
+    var inc = u32(p) & 0x7FFFFFFF
+    if sid == 0:
+        if inc == 0:
+            _fail(h, PROTOCOL_ERROR)
+            return
+        h[].send_window += inc
+        if h[].send_window > MAX_WINDOW:
+            _fail(h, FLOW_CONTROL_ERROR)
+        return
+    var i = _find(h, sid)
+    if i < 0:
+        if sid > h[].last_id:
+            _fail(h, PROTOCOL_ERROR)  # idle stream
+        return
+    var s = _slot(h, i)
+    if s[].state == _ZOMBIE:
+        return
+    if inc == 0:
+        _abort(h, i, PROTOCOL_ERROR)
+        return
+    s[].send_window += inc
+    if s[].send_window > MAX_WINDOW:
+        _abort(h, i, FLOW_CONTROL_ERROR)
+
+
+def _on_rst(h: H2Ptr, n: Int, sid: Int):
+    if sid == 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    if n != 4:
+        _fail(h, FRAME_SIZE_ERROR)
+        return
+    var i = _find(h, sid)
+    if i < 0:
+        if sid > h[].last_id:
+            _fail(h, PROTOCOL_ERROR)  # idle stream
+        return
+    if _slot(h, i)[].state == _ZOMBIE:
+        return
+    # A reset of a stream we're still working on: rate limited (Rapid Reset).
+    if not _spend(h, True):
+        return
+    _abort(h, i, -1)
+
+
+def _on_ping(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
+    if sid != 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    if n != 8:
+        _fail(h, FRAME_SIZE_ERROR)
+        return
+    if flags & FLAG_ACK:
+        return
+    if not _spend(h, False):
+        return
+    var out = _out(h)
+    append_frame_header(out[], 8, PING, FLAG_ACK, 0)
+    out[].append(p, 8)
+
+
+def _on_priority(h: H2Ptr, p: Int, n: Int, sid: Int):
+    if sid == 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    var code = -1
+    if n != 5:
+        code = FRAME_SIZE_ERROR
+    elif (u32(p) & 0x7FFFFFFF) == sid:
+        code = PROTOCOL_ERROR  # depends on itself
+    if not _spend(h, False) or code < 0:
+        return
+    var i = _find(h, sid)
+    if i >= 0:
+        _abort(h, i, code)
+    else:
+        _reset_live(h, sid, code)
+
+
+def _on_goaway(h: H2Ptr, p: Int, n: Int, sid: Int):
+    if sid != 0:
+        _fail(h, PROTOCOL_ERROR)
+        return
+    if n < 8:
+        _fail(h, FRAME_SIZE_ERROR)
+        return
+    if u32(p + 4) == NO_ERROR:
+        _drain(h)  # the peer starts no more streams: finish ours
+    else:
+        _abort_all(h)  # the peer saw an error: it's closing
+        h[].closing = _ABORTING
+
+
+def _frames(h: H2Ptr) -> Bool:
+    """Handle the complete frames in the input buffer (while output isn't
+    congested). True if any were."""
+    var c = _c(h)
+    var progress = False
+    if not h[].preface_done:
+        var avail = c[].inbuf.readable()
+        var q = Int(PREFACE.ptr())
+        for k in range(min(avail, PREFACE_LEN)):
+            if _b(c[].inbuf.read_ptr() + k) != _b(q + k):
+                _fail(h, PROTOCOL_ERROR)
+                return True
+        if avail < PREFACE_LEN:
+            return False
+        c[].inbuf.consume(PREFACE_LEN)
+        h[].preface_done = True
+        progress = True
+    while h[].closing != _ABORTING and c[].out.readable() < _OUT_HIGH:
+        var avail = c[].inbuf.readable()
+        if avail < FRAME_HEADER:
+            break
+        var p = c[].inbuf.read_ptr()
+        var n = frame_length(p)
+        if n > DEFAULT_MAX_FRAME:
+            _fail(h, FRAME_SIZE_ERROR)  # we never raise SETTINGS_MAX_FRAME_SIZE
+            break
+        if avail < FRAME_HEADER + n:
+            break
+        _on_frame(h, p + FRAME_HEADER, n, frame_type(p), frame_flags(p), frame_stream(p))
+        c[].inbuf.consume(FRAME_HEADER + n)
+        progress = True
+    return progress
+
+
+def _frame_ready(h: H2Ptr) -> Bool:
+    var c = _c(h)
+    var avail = c[].inbuf.readable()
+    if not h[].preface_done:
+        return avail >= PREFACE_LEN
+    return avail >= FRAME_HEADER and avail >= FRAME_HEADER + frame_length(c[].inbuf.read_ptr())
+
+
+@always_inline
+def _can_read(h: H2Ptr) -> Bool:
+    return h[].closing != _ABORTING and not h[].peer_eof and _c(h)[].out.readable() < _OUT_HIGH
+
+
+def _recv(h: H2Ptr) -> Int:
+    var c = _c(h)
+    c[].inbuf.reserve(FRAME_HEADER + DEFAULT_MAX_FRAME)
+    var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
+    if n > 0:
+        c[].inbuf.commit(n)
+    return n
+
+
+def _flush(h: H2Ptr) -> Int:
+    """Send the output buffer: 1 when it's empty, WANT_READ/WANT_WRITE, or
+    an error code."""
+    var c = _c(h)
+    while c[].out.readable() > 0:
+        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].out.read_ptr(), c[].out.readable())
+        if n < 0:
+            return n
+        c[].out.consume(n)
+        h[].write_since = -1
+    return 1
+
+
+def _lost(h: H2Ptr):
+    """The transport failed (or the peer stopped reading): no more I/O."""
+    _c(h)[].out.clear()
+    h[].lost = True
+    _abort_all(h)
+    h[].closing = _ABORTING
+
+
+def _on_eof(h: H2Ptr):
+    """The peer finished sending: requests still arriving can't complete;
+    answer the others, then close."""
+    h[].peer_eof = True
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if s[].state == _OPEN and not s[].head_sent:
+            _abort(h, i, CANCEL)
+    _drain(h)
+
+
+# --------------------------------------------------------------------------
+# Producers and DATA
+# --------------------------------------------------------------------------
+
+
+def _reap(h: H2Ptr) -> Bool:
+    """Collect producers that returned. True if any did."""
+    var progress = False
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if not s[].producing:
+            continue
+        var sc = _conn(s[].ctx)
+        if not raw_done(sc[].stream_task):
+            continue
+        var ok = _stream_result(sc[].stream_task)
+        raw_release[Int](sc[].stream_task)
+        sc[].stream_task = RawTask(0, 0)
+        s[].producing = False
+        s[].waiter_rec = 0
+        progress = True
+        if s[].state == _ZOMBIE:
+            _release(h, i)
+        elif ok:
+            s[].end_pending = True
+        else:
+            _abort(h, i, INTERNAL_ERROR)
+    return progress
+
+
+def _schedule(h: H2Ptr) -> Bool:
+    """Move pending bodies into DATA frames, a frame per stream per round,
+    within the flow-control windows, until the output buffer fills."""
+    var n = len(h[].active)
+    if n == 0:
+        return False
+    var out = _out(h)
+    var progress = False
+    var full = False
+    while not full:
+        var sent = False
+        for k in range(n):
+            if out[].readable() >= _COALESCE:
+                full = True
+                break
+            var i = h[].active[(h[].rr + k) % n]
+            var s = _slot(h, i)
+            if s[].state == _FREE or s[].state == _ZOMBIE or not s[].head_sent:
+                continue
+            var sc = _conn(s[].ctx)
+            var pending = sc[].resp_body.readable()
+            if pending == 0:
+                if s[].end_pending:
+                    append_frame_header(out[], 0, DATA, FLAG_END_STREAM, s[].id)
+                    _close_slot(h, i)
+                    sent = True
+                continue
+            var m = min(pending, h[].peer_max_frame, s[].send_window, h[].send_window)
+            if m <= 0:
+                if s[].deadline < 0:
+                    s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
+                continue
+            var last = s[].end_pending and m == pending
+            append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
+            out[].append(sc[].resp_body.read_ptr(), m)
+            sc[].resp_body.consume(m)
+            s[].send_window -= m
+            h[].send_window -= m
+            s[].deadline = -1
+            sent = True
+            if last:
+                _close_slot(h, i)
+            elif s[].waiter_rec != 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
+                _wake_waiter(h, s)
+        if not sent:
+            break
+        progress = True
+    h[].rr = (h[].rr + 1) % n
+    return progress
+
+
+@no_inline
+def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
+    """`Stream.send` on an HTTP/2 stream: 0 once the bytes are buffered
+    (waiting while the stream has _STREAM_BUF unsent), IO_PENDING, or an
+    error (the stream was reset or the connection is closing)."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    if resumed:
+        var w = io_wake_check(h[].ex)
+        if w != 0:
+            return w
+    var s = _slot(h, sc[].h2_slot)
+    if s[].state != _RESPONDING or s[].ctx != ca or h[].closing == _ABORTING:
+        return ERR_CLOSED
+    if not resumed:
+        if n <= 0:
+            return 0
+        sc[].resp_body.append(data, n)
+        if h[].notify_rec != 0:
+            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    if sc[].resp_body.readable() < _STREAM_BUF:
+        return 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var tok = ex[].begin_wait()
+    s[].waiter_rec = tok.rec
+    s[].waiter_gen = tok.gen
+    s[].waiter_seq = tok.seq
+    return IO_PENDING
+
+
+# --------------------------------------------------------------------------
+# Deadlines, waiting, the step
+# --------------------------------------------------------------------------
+
+
+def _next_deadline(h: H2Ptr) -> Int:
+    if h[].lingering:
+        return h[].linger_until
+    var d = -1
+    if h[].write_since >= 0:
+        d = h[].write_since + h[].write_ns
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if (s[].state == _OPEN or s[].state == _RESPONDING) and s[].deadline >= 0:
+            if d < 0 or s[].deadline < d:
+                d = s[].deadline
+    if h[].open_count == 0 and h[].closing == _RUNNING:
+        var idle = h[].idle_since + h[].idle_ns
+        if d < 0 or idle < d:
+            d = idle
+    return d
+
+
+def _on_timer(h: H2Ptr):
+    var now = _now(h)
+    if h[].lingering:
+        h[].linger_left = 0  # long enough
+        return
+    if h[].write_since >= 0 and now >= h[].write_since + h[].write_ns:
+        _lost(h)  # the peer stopped reading
+        return
+    for k in range(len(h[].active)):
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if (s[].state != _OPEN and s[].state != _RESPONDING) or s[].deadline < 0 or now < s[].deadline:
+            continue
+        if s[].state == _OPEN and not s[].head_sent:
+            _simple(h, i, 408)  # the request didn't arrive in time
+        else:
+            _abort(h, i, CANCEL)  # the peer's window stayed shut
+    if h[].open_count == 0 and h[].closing == _RUNNING and now >= h[].idle_since + h[].idle_ns:
+        _drain(h)
+
+
+def _finished(h: H2Ptr) -> Bool:
+    if h[].closing == _RUNNING:
+        return False
+    var out_done = _c(h)[].out.readable() == 0 or h[].lost
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if s[].state != _FREE and (h[].closing == _DRAINING or s[].producing):
+            return False
+    return out_done
+
+
+def _wait(h: H2Ptr) -> Int:
+    """Wait for whatever can move the connection on. IO_PENDING, or 0 if a
+    cancellation was found instead (the caller goes round again)."""
+    var ex = exec_at(h[].ex)
+    if rec_at(ex[].current)[].cancel_requested and h[].closing != _ABORTING:
+        _fail(h, NO_ERROR)  # the server is stopping
+        return 0
+    var tok = ex[].begin_wait()
+    var c = _c(h)
+    var src = src_at(c[].src)
+    if h[].read_want == WANT_READ or h[].write_want == WANT_READ:
+        src[].set_reader(tok)
+    if h[].read_want == WANT_WRITE or h[].write_want == WANT_WRITE:
+        src[].set_writer(tok)
+    h[].notify_rec = tok.rec
+    h[].notify_gen = tok.gen
+    h[].notify_seq = tok.seq
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if s[].producing:
+            raw_set_joiner(_conn(s[].ctx)[].stream_task, tok)
+    var d = _next_deadline(h)
+    if d >= 0:
+        ex[].arm_timer(d, tok)
+    return IO_PENDING
+
+
+@no_inline
+def h2_step(ca: Int, resumed: Bool) -> Int:
+    """Advance an HTTP/2 connection (`ca`: its Conn). IO_PENDING to suspend;
+    0 when the connection is closed."""
+    var c = _conn(ca)
+    if c[].h2 == 0:
+        c[].h2 = _h2_new(ca)
+    var h = _h2(c[].h2)
+    if resumed:
+        var w = io_wake_check(h[].ex)
+        if w == ERR_CANCELLED:
+            _fail(h, NO_ERROR)
+        elif w == ERR_TIMED_OUT:
+            _on_timer(h)
+    while True:
+        h[].read_want = 0
+        h[].write_want = 0
+        if h[].lingering:
+            var r = _linger(h)
+            if r != 0:
+                return r
+            break
+        var progress = _reap(h)
+        var got = 0
+        if _can_read(h):
+            if _frames(h):
+                progress = True
+            if _can_read(h) and not _frame_ready(h):
+                got = _recv(h)
+                if got > 0:
+                    progress = True
+                elif got == WANT_READ or got == WANT_WRITE:
+                    h[].read_want = got
+                elif got == 0:
+                    _on_eof(h)
+                    progress = True
+                else:
+                    _lost(h)
+                    progress = True
+        if h[].starved:
+            _regrant(h)
+        if _schedule(h):
+            progress = True
+        _sweep(h)
+        if c[].out.readable() > 0 and not h[].lost and (got <= 0 or c[].out.readable() >= _COALESCE):
+            var r = _flush(h)
+            if r == 1:
+                progress = True
+            elif r == WANT_WRITE or r == WANT_READ:
+                h[].write_want = r
+                if h[].write_since < 0:
+                    h[].write_since = _now(h)
+            else:
+                _lost(h)
+                progress = True
+        if _finished(h):
+            if not h[].goaway_sent or h[].lost or h[].peer_eof or _cancelled(h):
+                break
+            h[].lingering = True
+            h[].linger_until = _now(h) + _LINGER_NS
+            h[].linger_left = _LINGER_BYTES
+            continue
+        if progress:
+            if io_budget_yield(h[].ex):
+                return IO_PENDING
+            continue
+        if _wait(h) == IO_PENDING:
+            return IO_PENDING
+    c[].tx.close(c[].src, c[].gen, c[].tx_state)
+    _h2_free(h)
+    c[].h2 = 0
+    return 0
+
+
+@always_inline
+def _cancelled(h: H2Ptr) -> Bool:
+    var ex = exec_at(h[].ex)
+    return rec_at(ex[].current)[].cancel_requested
+
+
+def _linger(h: H2Ptr) -> Int:
+    """Drop input until the peer closes, the time or byte budget runs out,
+    or the transport fails: then 0 (close). IO_PENDING while waiting."""
+    var c = _c(h)
+    while h[].linger_left > 0:
+        c[].inbuf.clear()
+        var n = _recv(h)
+        if n > 0:
+            h[].linger_left -= n
+            continue
+        if n != WANT_READ and n != WANT_WRITE:
+            return 0  # end of input or an error
+        if _cancelled(h):
+            return 0
+        h[].read_want = n
+        return _wait(h)
+    return 0

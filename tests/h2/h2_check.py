@@ -1,0 +1,697 @@
+"""HTTP/2 behaviour checks against tests/h2/h2_server.mojo, with a client
+made of raw frames (hyperframe) and HPACK (hpack, from python-hyper), so
+each check controls exactly what is sent: windows, resets, malformed
+requests, floods. h2spec covers the RFC's MUST rules; these check what
+h2spec can't see (exact error codes, limits, timeouts, producers).
+
+    python3 h2_check.py PORT [--tls] [name-filter]
+"""
+
+import socket
+import ssl
+import sys
+import time
+
+import hpack
+from hyperframe.frame import (
+    ContinuationFrame,
+    DataFrame,
+    Frame,
+    GoAwayFrame,
+    HeadersFrame,
+    PingFrame,
+    RstStreamFrame,
+    SettingsFrame,
+    WindowUpdateFrame,
+)
+
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+PATTERN = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
+NO_ERROR, PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED = 0, 1, 3, 5
+REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM = 7, 8, 9, 11
+
+
+def pattern(n):
+    return (PATTERN * (n // 64 + 1))[:n]
+
+
+class Closed(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, port, tls, settings=None, window=None, auto_window=True):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.set_alpn_protocols(["h2"])
+            raw = ctx.wrap_socket(raw, server_hostname="example.test")
+            assert raw.selected_alpn_protocol() == "h2", raw.selected_alpn_protocol()
+        self.sock = raw
+        self.enc = hpack.Encoder()
+        self.dec = hpack.Decoder()
+        self.buf = b""
+        self.auto_window = auto_window
+        self.server_settings = {}
+        self.goaway = None
+        self.eof = False
+        s = SettingsFrame(0)
+        for k, v in (settings or {}).items():
+            s.settings[k] = v
+        self.send(PREFACE, s)
+        if window:
+            self.send(WindowUpdateFrame(0, window))
+
+    def send(self, *items):
+        data = b"".join(i if isinstance(i, bytes) else i.serialize() for i in items)
+        self.sock.sendall(data)
+
+    def send_flood(self, *items):
+        """Send what the server may stop reading partway (it then closes)."""
+        try:
+            self.send(*items)
+        except OSError:
+            pass
+
+    def headers(self, sid, path="/", method="GET", extra=(), end=True, raw_list=None):
+        if raw_list is None:
+            raw_list = [(":method", method), (":scheme", "https"), (":authority", "example.test"), (":path", path)]
+            raw_list += list(extra)
+        f = HeadersFrame(sid, self.enc.encode(raw_list))
+        f.flags.add("END_HEADERS")
+        if end:
+            f.flags.add("END_STREAM")
+        return f
+
+    def frame(self, timeout=5):
+        """The next frame (SETTINGS and PINGs answered, DATA acknowledged
+        if auto_window); None on timeout; raises Closed at EOF."""
+        deadline = time.time() + timeout
+        while True:
+            if len(self.buf) >= 9:
+                f, length = Frame.parse_frame_header(memoryview(self.buf[:9]))
+                if len(self.buf) >= 9 + length:
+                    f.parse_body(memoryview(self.buf[9 : 9 + length]))
+                    self.buf = self.buf[9 + length :]
+                    if isinstance(f, SettingsFrame) and "ACK" not in f.flags:
+                        self.server_settings.update(f.settings)
+                        self.send(SettingsFrame(0, flags=["ACK"]))
+                    if isinstance(f, DataFrame) and self.auto_window and f.flow_controlled_length:
+                        self.send(
+                            WindowUpdateFrame(0, f.flow_controlled_length),
+                            WindowUpdateFrame(f.stream_id, f.flow_controlled_length),
+                        )
+                    if isinstance(f, GoAwayFrame):
+                        self.goaway = f
+                    return f
+            left = deadline - time.time()
+            if left <= 0:
+                return None
+            self.sock.settimeout(left)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                return None
+            except (ConnectionResetError, ssl.SSLError):
+                chunk = b""
+            if not chunk:
+                self.eof = True
+                raise Closed()
+            self.buf += chunk
+
+    def response(self, sid, timeout=5):
+        """Collect stream `sid`: {status, headers, body, rst, trailers}."""
+        r = {"status": None, "headers": [], "body": b"", "rst": None, "frames": []}
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            f = self.frame(deadline - time.time())
+            if f is None:
+                break
+            if f.stream_id != sid:
+                continue
+            r["frames"].append(f)
+            if isinstance(f, HeadersFrame) or isinstance(f, ContinuationFrame):
+                block = f.data
+                while "END_HEADERS" not in f.flags:
+                    f = self.frame(deadline - time.time())
+                    assert isinstance(f, ContinuationFrame) and f.stream_id == sid, f
+                    r["frames"].append(f)
+                    block += f.data
+                fields = self.dec.decode(block)
+                if r["status"] is None:
+                    r["status"] = int(dict(fields)[":status"])
+                    r["headers"] = fields
+                if "END_STREAM" in r["frames"][-1].flags or "END_STREAM" in f.flags:
+                    return r
+            elif isinstance(f, DataFrame):
+                r["body"] += f.data
+                if "END_STREAM" in f.flags:
+                    return r
+            elif isinstance(f, RstStreamFrame):
+                r["rst"] = f.error_code
+                return r
+        r["timeout"] = True
+        return r
+
+    def responses(self, ids, timeout=5):
+        """Statuses (or ("rst", code)) of several streams, in any order."""
+        out = {}
+        deadline = time.time() + timeout
+        while len(out) < len(ids) and time.time() < deadline:
+            f = self.frame(deadline - time.time())
+            if f is None:
+                break
+            if f.stream_id not in ids:
+                continue
+            if isinstance(f, HeadersFrame):
+                assert "END_HEADERS" in f.flags  # our pages' heads fit a frame
+                fields = dict(self.dec.decode(f.data))
+                out.setdefault(f.stream_id, int(fields[":status"]))
+            elif isinstance(f, RstStreamFrame):
+                out.setdefault(f.stream_id, ("rst", f.error_code))
+        return out
+
+    def until(self, pred, timeout=5):
+        """Read frames until pred(frame) holds: that frame, None on timeout
+        or EOF."""
+        deadline = time.time() + timeout
+        try:
+            while time.time() < deadline:
+                f = self.frame(deadline - time.time())
+                if f is None:
+                    return None
+                if pred(f):
+                    return f
+        except Closed:
+            return None
+        return None
+
+    def goaway_code(self, timeout=5):
+        if self.goaway is None:
+            self.until(lambda f: isinstance(f, GoAwayFrame), timeout)
+        return None if self.goaway is None else self.goaway.error_code
+
+    def close(self):
+        self.sock.close()
+
+
+def header(r, name):
+    for k, v in r["headers"]:
+        if k == name:
+            return v
+    return None
+
+
+def get(c, sid, path, **kw):
+    c.send(c.headers(sid, path, **kw))
+    return c.response(sid)
+
+
+# --------------------------------------------------------------------------
+
+CHECKS = []
+
+
+def check(fn):
+    CHECKS.append(fn)
+    return fn
+
+
+@check
+def basic(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/")
+    assert r["status"] == 200 and r["body"] == b"Hello, World!", r
+    assert header(r, "content-length") == "13" and header(r, "content-type") == "text/plain", r["headers"]
+    assert header(r, "date") is not None
+    assert c.server_settings.get(3) == 100, c.server_settings  # MAX_CONCURRENT_STREAMS
+    r = get(c, 3, "/info?x=1")
+    assert r["body"].startswith(b"h2=True method=GET target=/info?x=1 body=0"), r["body"]
+
+
+@check
+def multiplexed(port, tls):
+    c = Client(port, tls)
+    ids = list(range(1, 100, 2))
+    c.send(*[c.headers(i, "/big?n=%d" % (1000 * k)) for k, i in enumerate(ids)])
+    bodies = {i: b"" for i in ids}
+    done = set()
+    while len(done) < len(ids):
+        f = c.frame()
+        assert f is not None, "timed out with %d done" % len(done)
+        if isinstance(f, DataFrame):
+            bodies[f.stream_id] += f.data
+            if "END_STREAM" in f.flags:
+                done.add(f.stream_id)
+        elif isinstance(f, HeadersFrame):
+            c.dec.decode(f.data)
+            if "END_STREAM" in f.flags:
+                done.add(f.stream_id)
+    for k, i in enumerate(ids):
+        assert bodies[i] == pattern(1000 * k), (i, len(bodies[i]))
+
+
+@check
+def large_upload_and_download(port, tls):
+    c = Client(port, tls)
+    body = bytes(range(256)) * 3500  # 896,000 bytes
+    c.send(c.headers(1, "/echo", "POST", [("content-length", str(len(body)))], end=False))
+    # Send within the server's windows: 65,535 per stream until it opens more.
+    sent, window_s, window_c = 0, 65535, 65535
+    while sent < len(body):
+        n = min(16384, len(body) - sent, window_s, window_c)
+        if n > 0:
+            f = DataFrame(1, body[sent : sent + n])
+            if sent + n == len(body):
+                f.flags.add("END_STREAM")
+            c.send(f)
+            sent += n
+            window_s -= n
+            window_c -= n
+            continue
+        f = c.frame()
+        assert f is not None, "no WINDOW_UPDATE after %d bytes" % sent
+        if isinstance(f, WindowUpdateFrame):
+            if f.stream_id == 0:
+                window_c += f.window_increment
+            elif f.stream_id == 1:
+                window_s += f.window_increment
+    r = c.response(1, timeout=10)
+    assert r["status"] == 200 and r["body"] == body, (r["status"], len(r["body"]))
+    assert header(r, "x-body-len") == str(len(body))
+
+
+@check
+def small_client_window(port, tls):
+    # INITIAL_WINDOW_SIZE 1000: DATA never exceeds what was granted.
+    c = Client(port, tls, settings={4: 1000}, auto_window=False)
+    c.send(c.headers(1, "/big?n=20000"))
+    got, granted = b"", 1000
+    while True:
+        f = c.frame()
+        assert f is not None, "stalled at %d" % len(got)
+        if isinstance(f, HeadersFrame):
+            c.dec.decode(f.data)
+        if isinstance(f, DataFrame):
+            got += f.data
+            assert len(got) <= granted, (len(got), granted)
+            if "END_STREAM" in f.flags:
+                break
+            if len(got) == granted:
+                c.send(WindowUpdateFrame(1, 3000))
+                granted += 3000
+    assert got == pattern(20000)
+
+
+@check
+def response_continuation(port, tls):
+    # 200 fields of ~110 bytes: the block needs CONTINUATION frames.
+    c = Client(port, tls)
+    r = get(c, 1, "/headers?n=200")
+    assert r["status"] == 200 and r["body"] == b"headers", r["status"]
+    assert any(isinstance(f, ContinuationFrame) for f in r["frames"])
+    assert header(r, "x-h-199") == pattern(100).decode()
+
+
+@check
+def request_continuation(port, tls):
+    c = Client(port, tls)
+    block = c.enc.encode(
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/info"), ("x-big", "y" * 12000)]
+    )
+    h = HeadersFrame(1, block[:100], flags=["END_STREAM"])
+    c1 = ContinuationFrame(1, block[100:6000])
+    c2 = ContinuationFrame(1, block[6000:], flags=["END_HEADERS"])
+    c.send(h, c1, c2)
+    r = c.response(1)
+    assert r["status"] == 200 and b"headers=2" in r["body"], r  # x-big and host
+
+
+@check
+def host_and_cookies(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/req-header?name=host")
+    assert r["body"] == b"example.test", r["body"]
+    r = get(c, 3, "/req-header?name=cookie", extra=[("cookie", "a=1"), ("x-other", "o"), ("cookie", "b=2")])
+    assert r["body"] == b"a=1; b=2", r["body"]
+
+
+@check
+def head_204_304(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/big?n=5000", method="HEAD")
+    assert r["status"] == 200 and r["body"] == b"" and header(r, "content-length") == "5000", r
+    assert "END_STREAM" in r["frames"][0].flags
+    for sid, code in ((3, 204), (5, 304)):
+        r = get(c, sid, "/status?code=%d" % code)
+        assert r["status"] == code and r["body"] == b"" and header(r, "content-length") is None, r
+    r = get(c, 7, "/status?code=418")
+    assert r["status"] == 418 and r["body"] == b"s"
+
+
+@check
+def connection_specific_response_fields(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/conn-headers")
+    names = [k for k, _ in r["headers"]]
+    for bad in ("connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"):
+        assert bad not in names, names
+    assert header(r, "x-mixed-case") == "padded value", r["headers"]
+
+
+@check
+def too_large_header_list(port, tls):
+    # Past max_head (16 KiB): 431 on the stream, and the connection lives.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/", extra=[("x-a", "a" * 9000), ("x-b", "b" * 9000)]))
+    r = c.response(1)
+    assert r["status"] == 431, r
+    r = get(c, 3, "/")
+    assert r["status"] == 200
+
+
+@check
+def body_too_large(port, tls):
+    c = Client(port, tls)
+    # Declared too large: answered at once, the stream reset with NO_ERROR.
+    c.send(c.headers(1, "/echo", "POST", [("content-length", "2000000")], end=False))
+    r = c.response(1)
+    assert r["status"] == 413, r
+    f = c.until(lambda f: isinstance(f, RstStreamFrame) and f.stream_id == 1)
+    assert f is not None and f.error_code == NO_ERROR
+    # Undeclared: 413 once the body passes max_body (1 MiB), sent within
+    # the windows the server opens.
+    c.send(c.headers(3, "/echo", "POST", end=False))
+    sent, status, window = 0, None, 65535
+    while sent < 1100000 and status is None:
+        n = min(16384, window)
+        if n > 0:
+            c.send(DataFrame(3, b"z" * n))
+            sent += n
+            window -= n
+        f = c.frame(0.001 if window > 0 else 1)
+        while f is not None:
+            if isinstance(f, WindowUpdateFrame) and f.stream_id == 3:
+                window += f.window_increment
+            if isinstance(f, HeadersFrame) and f.stream_id == 3:
+                status = int(dict(c.dec.decode(f.data))[":status"])
+            f = c.frame(0.001)
+    assert status == 413 and sent > 1048576, (sent, status)
+    r = get(c, 5, "/")
+    assert r["status"] == 200
+
+
+@check
+def body_budget(port, tls):
+    # Five 700 kB uploads at once on one connection (3.5 MB, past the 2 MiB
+    # body budget): past the budget only the oldest request gets window, so
+    # they complete one after another instead of stalling each other.
+    c = Client(port, tls)
+    ids = [1, 3, 5, 7, 9]
+    size = 700000
+    c.send(*[c.headers(i, "/echo", "POST", [("content-length", str(size))], end=False) for i in ids])
+    window = {i: 65535 for i in ids}
+    left = {i: size for i in ids}
+    conn_window = 65535
+    status, echoed = {}, {i: 0 for i in ids}
+    deadline = time.time() + 20
+    while len(status) < len(ids) or sum(echoed.values()) < size * len(ids):
+        assert time.time() < deadline, (status, left, echoed)
+        moved = False
+        for i in ids:
+            n = min(16384, window[i], left[i], conn_window)
+            if n > 0:
+                f = DataFrame(i, b"u" * n)
+                left[i] -= n
+                if left[i] == 0:
+                    f.flags.add("END_STREAM")
+                c.send(f)
+                window[i] -= n
+                conn_window -= n
+                moved = True
+        f = c.frame(0.001 if moved else 0.2)
+        while f is not None:
+            if isinstance(f, WindowUpdateFrame):
+                if f.stream_id == 0:
+                    conn_window += f.window_increment
+                elif f.stream_id in window:
+                    window[f.stream_id] += f.window_increment
+            elif isinstance(f, HeadersFrame) and f.stream_id in window:
+                fields = dict(c.dec.decode(f.data))
+                status[f.stream_id] = (int(fields[":status"]), fields.get("x-body-len"))
+            elif isinstance(f, DataFrame) and f.stream_id in window:
+                echoed[f.stream_id] += len(f.data)
+            elif isinstance(f, RstStreamFrame):
+                raise AssertionError(("reset", f.stream_id, f.error_code))
+            f = c.frame(0.001)
+    assert status == {i: (200, str(size)) for i in ids}, status
+    r = get(c, 11, "/")
+    assert r["status"] == 200
+
+
+@check
+def content_length_mismatch(port, tls):
+    c = Client(port, tls)
+    c.send(c.headers(1, "/echo", "POST", [("content-length", "10")], end=False), DataFrame(1, b"abc", flags=["END_STREAM"]))
+    r = c.response(1)
+    assert r["rst"] == PROTOCOL_ERROR, r
+
+
+@check
+def trailers(port, tls):
+    c = Client(port, tls)
+    c.send(c.headers(1, "/echo", "POST", end=False), DataFrame(1, b"payload"))
+    t = HeadersFrame(1, c.enc.encode([("x-checksum", "1234")]), flags=["END_HEADERS", "END_STREAM"])
+    c.send(t)
+    r = c.response(1)
+    assert r["status"] == 200 and r["body"] == b"payload", r
+
+
+@check
+def malformed_requests(port, tls):
+    c = Client(port, tls)
+    cases = [
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("Upper", "x")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("connection", "close")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("te", "gzip")],
+        [(":method", "GET"), (":scheme", "https")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":path", "/")],
+        [(":method", "GET"), ("x", "y"), (":scheme", "https"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x", " leading")],
+    ]
+    sid = 1
+    for fields in cases:
+        c.send(c.headers(sid, raw_list=fields))
+        r = c.response(sid)
+        assert r["rst"] == PROTOCOL_ERROR, (fields, r)
+        sid += 2
+    r = get(c, sid, "/")
+    assert r["status"] == 200
+
+
+@check
+def refused_past_concurrency(port, tls):
+    c = Client(port, tls)
+    # 100 streams left open (no END_STREAM), then one more.
+    c.send(*[c.headers(i, "/", end=False) for i in range(1, 202, 2)])
+    f = c.until(lambda f: isinstance(f, RstStreamFrame))
+    assert f is not None and f.stream_id == 201 and f.error_code == REFUSED_STREAM, f
+    # Finishing one makes room.
+    c.send(DataFrame(1, b"", flags=["END_STREAM"]))
+    r = c.response(1)
+    assert r["status"] == 200
+    r = get(c, 203, "/")
+    assert r["status"] == 200
+
+
+@check
+def rapid_reset(port, tls):
+    # Streams opened and reset at once (CVE-2023-44487).
+    c = Client(port, tls)
+    frames = []
+    for i in range(600):
+        sid = 1 + 2 * i
+        frames += [c.headers(sid, "/", end=False), RstStreamFrame(sid, CANCEL)]
+    c.send_flood(*frames)
+    assert c.goaway_code() == ENHANCE_YOUR_CALM
+
+
+@check
+def resets_at_a_normal_rate(port, tls):
+    # 300 cancelled streams over ~3 s stay under the rate.
+    c = Client(port, tls)
+    for i in range(300):
+        sid = 1 + 2 * i
+        c.send(c.headers(sid, "/slow"), RstStreamFrame(sid, CANCEL))
+        if i % 30 == 29:
+            time.sleep(0.3)
+    r = get(c, 601, "/")
+    assert r["status"] == 200 and c.goaway is None, (r, c.goaway)
+
+
+@check
+def ping_flood(port, tls):
+    c = Client(port, tls)
+    c.send_flood(*[PingFrame(0, b"%08d" % i) for i in range(3000)])
+    assert c.goaway_code(10) == ENHANCE_YOUR_CALM
+
+
+@check
+def ping(port, tls):
+    c = Client(port, tls)
+    c.send(PingFrame(0, b"12345678"))
+    f = c.until(lambda f: isinstance(f, PingFrame))
+    assert f is not None and "ACK" in f.flags and f.opaque_data == b"12345678"
+
+
+@check
+def continuation_flood(port, tls):
+    c = Client(port, tls)
+    block = c.enc.encode([(":method", "GET"), (":scheme", "https"), (":path", "/")])
+    frames = [HeadersFrame(1, block)] + [ContinuationFrame(1, b"\x40\x01x\x01y") for _ in range(500)]
+    c.send_flood(*frames)
+    assert c.goaway_code() == ENHANCE_YOUR_CALM
+
+
+@check
+def table_size_update(port, tls):
+    # After SETTINGS_HEADER_TABLE_SIZE changes, the next block starts with a
+    # dynamic table size update.
+    c = Client(port, tls, settings={1: 0})
+    c.send(c.headers(1, "/"))
+    f = c.until(lambda f: isinstance(f, HeadersFrame))
+    assert f.data[0] & 0xE0 == 0x20, f.data[:4]
+    c.dec.decode(f.data)
+
+
+@check
+def stream_producer(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/stream?n=300&size=4000")
+    assert r["status"] == 200 and header(r, "content-length") is None
+    assert r["body"] == pattern(4000) * 300, len(r["body"])
+
+
+@check
+def stream_producer_slow_reader(port, tls):
+    # A 1 MB stream to a reader granting 8 KB at a time: the producer waits
+    # (the connection buffers at most ~64 KB for it), and the bytes all come.
+    c = Client(port, tls, settings={4: 8192}, auto_window=False)
+    c.send(c.headers(1, "/stream?n=250&size=4000"))
+    got = 0
+    while True:
+        f = c.frame()
+        assert f is not None, "stalled at %d" % got
+        if isinstance(f, HeadersFrame):
+            c.dec.decode(f.data)
+        elif isinstance(f, DataFrame):
+            got += len(f.data)
+            if "END_STREAM" in f.flags:
+                break
+            c.send(WindowUpdateFrame(0, len(f.data)), WindowUpdateFrame(1, len(f.data)))
+    assert got == 1000000, got
+
+
+@check
+def reset_producer(port, tls):
+    c = Client(port, tls)
+    c.send(c.headers(1, "/slow"))
+    f = c.until(lambda f: isinstance(f, DataFrame) and f.stream_id == 1)
+    assert f is not None
+    c.send(RstStreamFrame(1, CANCEL))
+    time.sleep(0.2)
+    r = get(c, 3, "/")
+    assert r["status"] == 200
+
+
+@check
+def close_connection(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/close")
+    assert r["status"] == 200 and r["body"] == b"bye"
+    assert c.goaway_code() == NO_ERROR
+    assert c.goaway.last_stream_id == 1
+
+
+@check
+def idle_timeout(port, tls):
+    c = Client(port, tls)
+    get(c, 1, "/")
+    t = time.time()
+    assert c.goaway_code(5) == NO_ERROR
+    assert 1.5 < time.time() - t < 4, time.time() - t
+
+
+@check
+def request_timeout(port, tls):
+    c = Client(port, tls)
+    c.send(c.headers(1, "/echo", "POST", end=False))
+    r = c.response(1, timeout=5)
+    assert r["status"] == 408, r
+
+
+@check
+def stalled_response(port, tls):
+    # The client never opens the window: the stream is reset (CANCEL)
+    # after the write timeout, and the connection serves others meanwhile.
+    c = Client(port, tls, settings={4: 0}, auto_window=False)
+    c.send(c.headers(1, "/big?n=1000"))
+    f = c.until(lambda f: isinstance(f, RstStreamFrame) and f.stream_id == 1, timeout=5)
+    assert f is not None and f.error_code == CANCEL, f
+
+
+@check
+def frames_on_closed_streams(port, tls):
+    c = Client(port, tls)
+    get(c, 1, "/")
+    c.send(DataFrame(1, b"late"))
+    f = c.until(lambda f: isinstance(f, RstStreamFrame))
+    assert f is not None and f.stream_id == 1 and f.error_code == STREAM_CLOSED, f
+    # A stream the server reset: frames still in flight are ignored.
+    c.send(c.headers(3, "/echo", "POST", [("content-length", "2000000")], end=False))
+    c.until(lambda f: isinstance(f, RstStreamFrame) and f.stream_id == 3)
+    c.send(DataFrame(3, b"in flight"), PingFrame(0, b"pingpong"))
+    f = c.until(lambda f: isinstance(f, (RstStreamFrame, PingFrame)))
+    assert isinstance(f, PingFrame), f
+    # HEADERS on a closed stream: connection error.
+    c.send(c.headers(1, "/"))
+    assert c.goaway_code() == STREAM_CLOSED
+
+
+@check
+def bad_hpack(port, tls):
+    c = Client(port, tls)
+    c.send(HeadersFrame(1, b"\x80", flags=["END_HEADERS", "END_STREAM"]))  # index 0
+    assert c.goaway_code() == COMPRESSION_ERROR
+
+
+@check
+def window_overflow(port, tls):
+    c = Client(port, tls)
+    c.send(WindowUpdateFrame(0, 0x7FFFFFFF))
+    assert c.goaway_code() == FLOW_CONTROL_ERROR
+
+
+def main():
+    port = int(sys.argv[1])
+    tls = "--tls" in sys.argv
+    rest = [a for a in sys.argv[2:] if a != "--tls"]
+    flt = rest[0] if rest else ""
+    failed = 0
+    for fn in CHECKS:
+        if flt not in fn.__name__:
+            continue
+        t = time.time()
+        try:
+            fn(port, tls)
+            print("ok   %-40s %.2fs" % (fn.__name__, time.time() - t), flush=True)
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            print("FAIL %-40s %r" % (fn.__name__, e), flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

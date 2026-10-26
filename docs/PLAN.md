@@ -603,6 +603,48 @@ length. Conformance with h2spec. No compiler patch needed: framing, HPACK and
 flow control are synchronous code; streamed responses are spawned producers
 that wait on flow-control windows with wait tokens.
 
+*Working 2026-10-26* (`mojo_http/h2/`; `ServerConfig.h2`, off by default
+until benchmarked):
+- HPACK: tables generated from RFC 7541's text (`--check` in `pixi run
+  check`), the RFC's 16 examples as tests. The decoder writes field bytes
+  into one buffer with `RequestHead`'s 4-int layout, allocation-free per
+  field, Huffman a nibble at a time; the encoder (responses) uses static
+  indexes and literals without indexing, Huffman when shorter.
+- Detection: ALPN (`TransportOps.protocol`, h2 offered first) or the
+  preface on a cleartext connection's first bytes; anything else stays
+  HTTP/1.1 on the same port.
+- The connection (`h2/server.mojo`) is one task. A step reads and handles
+  frames, runs handlers for complete requests, schedules DATA round robin
+  within both windows, and writes frames batched up to 64 KiB; then it waits
+  once, with one token registered as the socket's reader and/or writer, the
+  deadline timer, the streams' notify slot and each running producer's
+  joiner (`raw_set_joiner`). Stream contexts are pooled `Conn`s, so
+  `Request`/`Response`/`Stream` are unchanged; responses take any handler
+  fields (lowercased, connection-specific ones dropped), plus `date` and
+  `content-length`. Cookie crumbs are joined, `host` comes from
+  `:authority`. Producers append to their stream and wait while 64 KiB are
+  unsent.
+- Limits: 100 concurrent streams (REFUSED_STREAM beyond), header lists to
+  `max_head` (431; a hard cap fails the connection), bodies to `max_body`
+  (413, then RST_STREAM(NO_ERROR)), a per-connection body budget (past it
+  only the oldest request gets window, so concurrent uploads queue instead
+  of deadlocking), no frame reading while 256 KiB of output wait, token
+  buckets for peer resets (Rapid Reset) and for PING/SETTINGS/empty
+  DATA/PRIORITY, CONTINUATION size and count. Request, write-stall and idle
+  deadlines; GOAWAY then a lingering read (R13) before closing.
+- Conformance (`pixi run h2-check`): h2spec 146/146 over TLS and 145/146 in
+  cleartext (the invalid-preface case is HTTP/1.1 on a shared port, listed
+  as expected), 32 behaviour checks on raw frames (`tests/h2/h2_check.py`:
+  exact error codes, limits, timeouts, flow control, producers) on both
+  lanes, curl; also under ASAN. 4 in-process tests in `pixi run test`.
+- Not done: the driver/codec split. HTTP/1.1 keeps its state machine and
+  HTTP/2 has its own driver: they wait differently (one direction at a time
+  against everything at once), and what they share (transport, request
+  contexts, handler API, deadlines) is shared already. Server push,
+  priorities (RFC 9218), extended CONNECT and h2c upgrade are left out.
+- Next: benchmarks against Go over TLS and h2c, Linux runs, then the
+  default goes on.
+
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks
@@ -714,3 +756,6 @@ that wait on flow-control windows with wait tokens.
   send them). ClientHellos up to 128 KB, like OpenSSL.
 - 2026-10-26: kTLS deferred to static-file serving (sendfile), where its
   gain is; for small responses the user-space record cost is ~0.25 us.
+- 2026-10-26: HTTP/2 gets its own connection driver instead of the M7
+  driver/codec split: one task and one multi-source wait per connection,
+  while HTTP/1.1 keeps its state machine. Off by default until benchmarked.

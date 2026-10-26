@@ -4,10 +4,13 @@
 #   ./build/hello_server 8080 4        # port, workers
 #   curl -i http://127.0.0.1:8080/
 #   curl -N http://127.0.0.1:8080/stream     # chunked, one line every 200 ms
+#   H2=1 ./build/hello_server 8080 4   # HTTP/2 as well (h2 over TLS, h2c
+#   curl --http2-prior-knowledge http://127.0.0.1:8080/   # by prior knowledge)
 
+from std.os import getenv
 from std.sys import argv
 
-from mojo_http.http import Request, Response, Stream, serve, serve_tls
+from mojo_http.http import Request, Response, ServerConfig, Stream, serve, serve_tls
 from mojo_http.runtime import sleep_ms
 
 
@@ -56,6 +59,8 @@ def read_file(path: StringSpan) raises -> String:
 
 def main() raises:
     var args = argv()
+    var config = ServerConfig.default()
+    config.h2 = getenv("H2") == "1"
     if len(args) > 4:  # PORT WORKERS CERT.pem KEY.pem: HTTPS (TLS 1.3)
         serve_tls(
             handle,
@@ -64,6 +69,7 @@ def main() raises:
             read_file(args[3]),
             read_file(args[4]),
             workers=arg_int(2, 1),
+            config=config,
         )
     else:
-        serve(handle, "0.0.0.0", arg_int(1, 8080), workers=arg_int(2, 1))
+        serve(handle, "0.0.0.0", arg_int(1, 8080), workers=arg_int(2, 1), config=config)

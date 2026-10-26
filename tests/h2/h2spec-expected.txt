@@ -1,0 +1,7 @@
+# h2spec failures accepted by scripts/h2-check.sh: "<lane> <description>".
+#
+# In cleartext the same port serves HTTP/1.1 and HTTP/2 by prior knowledge,
+# so a connection that doesn't start with the HTTP/2 preface is HTTP/1.1
+# (answered 400 here), not an HTTP/2 PROTOCOL_ERROR. Over TLS, ALPN decides
+# and the test passes.
+h2c Sends invalid connection preface

@@ -3,7 +3,7 @@
 A native Mojo server runtime built from the ground up: compiler-generated Mojo
 coroutines driven by its own cooperative scheduler, one executor per worker
 thread, nonblocking kqueue (macOS) or epoll (Linux) I/O, and an HTTP/1.1
-server on top.
+and HTTP/2 server on top.
 
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
 the operating system's own libraries (sockets, kqueue/epoll, pthreads) through
@@ -61,7 +61,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 151 tests
+pixi run check                 # lint + all 163 tests
 pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
@@ -69,6 +69,10 @@ curl -N http://127.0.0.1:8080/stream
 # HTTPS (TLS 1.3, post-quantum key exchange): port, workers, cert, key
 ./build/hello_server 8443 4 tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem
 curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127.0.0.1 https://example.test:8443/
+# HTTP/2 as well (ServerConfig.h2; off by default until it's benchmarked):
+# h2 over TLS through ALPN, h2c by prior knowledge
+H2=1 ./build/hello_server 8080 4
+curl --http2-prior-knowledge http://127.0.0.1:8080/
 ```
 
 | Task | What it does |
@@ -82,6 +86,7 @@ curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127
 | `pixi run tls-interop` | HTTPS (TLS 1.3) interop: the hello server against openssl, bssl and curl; `ASAN=1` for an ASAN build |
 | `pixi run tlsfuzzer` | TLS 1.3 conformance: 37 tlsfuzzer scripts against the hello server (fetched at a pinned commit into `build/`); `ASAN=1` for an ASAN build |
 | `pixi run bogo` | TLS 1.3 conformance: BoringSSL's test runner through `tests/tls/bogo/shim.mojo` (pinned commit; needs Go 1.27; `scripts/bogo-linux.sh` for the Linux VM) |
+| `pixi run h2-check` | HTTP/2 conformance: h2spec (pinned commit, built with Go) plus `tests/h2/h2_check.py` and curl against `tests/h2/h2_server.mojo`, cleartext and TLS; `ASAN=1` for an ASAN build |
 | `pixi run tail-scan` | Guard for compiler bug C16: no LLVM `tail` call may get a stack address |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
@@ -99,6 +104,8 @@ curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127
 | 3: multicore | Done: worker threads, shared listener, cross-thread stop; cross-worker messages pending |
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streaming responses |
 | 5: measured optimization | Ongoing (`bench/README.md`) |
+| 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
+| 9: HTTP/2 | Working, off by default until benchmarked: ALPN h2 and h2c, HPACK, flow control, streaming producers, abuse limits; h2spec 146/146 over TLS |
 
 ## Performance
 
@@ -139,6 +146,9 @@ mojo_http/runtime/    coroutine bridge (_coro), tasks, executor, timers,
                       channels, I/O driver, worker groups
 mojo_http/net/        nonblocking TCP: listener, stream, connect; transports
 mojo_http/http/       parser, chunked coding, server, streaming
+mojo_http/tls/        TLS 1.3 (handshake, records, tickets) on AWS-LC
+mojo_http/h2/         HTTP/2: frames, HPACK (tables generated from RFC 7541),
+                      connections and streams
 ```
 
 - **Tasks are root coroutines owned by an executor.** Records are pooled with
@@ -156,6 +166,10 @@ mojo_http/http/       parser, chunked coding, server, streaming
 - **HTTP connections run a synchronous state machine** (head, 100-continue,
   body, handler, write, next request). Requests are parsed in place: handler
   views point into the connection buffer, with no copies.
+- **An HTTP/2 connection is one task with one wait** at a time, registered
+  with everything that can move it on (socket, deadline, streaming
+  producers). Each stream decodes into a pooled request context, so
+  handlers are the same for both protocols.
 
 The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md);
 how to make the pieces swappable (an ASGI-like spec for Mojo) is in
@@ -206,7 +220,7 @@ reports for upstream Mojo (with reproductions) are in
 ## Repository layout
 
 ```text
-mojo_http/        the library (platform, runtime, net, http)
+mojo_http/        the library (platform, runtime, net, http, tls, h2)
 examples/         hello_server (HTTP) and echo_server (TCP)
 tests/            behaviour and lifetime tests, one program per file
 probes/           compiler probes, crashers and runtime-level repros

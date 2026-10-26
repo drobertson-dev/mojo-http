@@ -32,7 +32,15 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net.tcp import TcpStream
-from mojo_http.net.transport import WANT_READ, WANT_WRITE, TcpTransport, Transport
+from mojo_http.net.transport import (
+    PROTO_H2,
+    PROTO_HTTP11,
+    PROTO_UNKNOWN,
+    WANT_READ,
+    WANT_WRITE,
+    TcpTransport,
+    Transport,
+)
 from mojo_http.runtime.io import ERR_TLS
 
 from .crypto import (
@@ -115,6 +123,8 @@ from .record import (
 )
 
 comptime HTTP11_ALPN = "\x08http/1.1"
+comptime H2_ALPN = "\x02h2\x08http/1.1"
+"""HTTP/2 preferred, HTTP/1.1 offered too (the server's order decides)."""
 
 
 struct TlsConfig(Movable):
@@ -986,6 +996,13 @@ struct TlsTransport(Transport):
         t.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsConn].single()))
         TcpTransport.close(src, gen, 0)
+
+    @staticmethod
+    def protocol(state: Int) -> Int:
+        var t = _tls(state)
+        if t[].alpn_len == 2 and t[].alpn[0] == UInt8(ord("h")) and t[].alpn[1] == UInt8(ord("2")):
+            return PROTO_H2
+        return PROTO_HTTP11 if t[].alpn_len > 0 else PROTO_UNKNOWN
 
 
 def tls_alpn(state: Int) -> String:

@@ -24,6 +24,12 @@ comptime WANT_READ = -(1 << 58)
 comptime WANT_WRITE = -(1 << 57)
 """No progress until the socket is writable."""
 
+comptime PROTO_UNKNOWN = 0
+"""The transport didn't negotiate an application protocol (plain TCP, or
+TLS without ALPN, or a handshake still in progress)."""
+comptime PROTO_HTTP11 = 1
+comptime PROTO_H2 = 2
+
 
 trait Transport:
     """Bytes over one connection's socket (`src`, `gen`: the runtime's
@@ -52,6 +58,11 @@ trait Transport:
         """Close the connection and release `state`."""
         ...
 
+    @staticmethod
+    def protocol(state: Int) -> Int:
+        """The application protocol negotiated so far (ALPN): PROTO_*."""
+        ...
+
 
 @fieldwise_init
 struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
@@ -61,10 +72,11 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
     var recv: def(Int, Int, Int, Int, Int) thin -> Int
     var send: def(Int, Int, Int, Int, Int) thin -> Int
     var close: def(Int, Int, Int) thin -> None
+    var protocol: def(Int) thin -> Int
 
 
 def transport_ops[T: Transport]() -> TransportOps:
-    return TransportOps(T.open, T.recv, T.send, T.close)
+    return TransportOps(T.open, T.recv, T.send, T.close, T.protocol)
 
 
 struct TcpTransport(Transport):
@@ -117,3 +129,7 @@ struct TcpTransport(Transport):
     @staticmethod
     def close(src: Int, gen: Int, state: Int):
         TcpStream(src, gen).close()
+
+    @staticmethod
+    def protocol(state: Int) -> Int:
+        return PROTO_UNKNOWN
