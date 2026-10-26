@@ -18,7 +18,8 @@ aws-lc = "==5.12.0"
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
 lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo async hazards (__await in for, @no_inline __async def)" }
 probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
-check = { depends-on = ["lint", "test"], description = "Lint + tests" }
+hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", description = "Check mojo_http/h2/tables.mojo and the HPACK test vectors against RFC 7541's text" }
+check = { depends-on = ["lint", "hpack-tables", "test"], description = "Lint, generated tables, tests" }
 sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }
 test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with a candidate (patched) compiler; see scripts/candidate.sh" }
 bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }

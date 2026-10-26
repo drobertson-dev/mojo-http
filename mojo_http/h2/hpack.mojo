@@ -1,0 +1,511 @@
+"""HPACK (RFC 7541): header compression for HTTP/2.
+
+Decoding turns a header block into field bytes appended to a `ByteBuf`, with
+4 ints per field (name offset, name length, value offset, value length, from
+the buffer's base: the layout of `RequestHead.headers`), and no allocation
+per field. The dynamic table keeps its entries' bytes in one buffer, oldest
+first, compacted when the end is reached; eviction drops from the front.
+Huffman strings decode four bits at a time with a state table that
+`HpackTables` builds from the RFC's code (tables.mojo), once per worker.
+
+Encoding is for responses: indexed static entries for the common statuses,
+otherwise literals without indexing, naming a static entry when one
+matches. The peer's dynamic table is never used, so its
+SETTINGS_HEADER_TABLE_SIZE doesn't matter. Strings are Huffman-coded when
+that is shorter.
+"""
+
+from std.memory import unsafe_memcpy
+
+from mojo_http.http.buffer import ByteBuf
+
+from .tables import HUFFMAN_CODES, HUFFMAN_SYMBOLS, STATIC_ENTRIES, STATIC_TABLE
+
+comptime HPACK_OK = 0
+comptime LIST_TOO_LARGE = -1
+"""The block decoded (the table state is consistent) but its header list is
+over the caller's limit: refuse the request, keep the connection."""
+comptime LIST_ABUSIVE = -2
+"""The decoded list passed the hard cap: fail the connection."""
+comptime COMPRESSION_ERROR = 9
+"""A malformed block (HTTP/2 error code COMPRESSION_ERROR)."""
+
+comptime DEFAULT_TABLE_SIZE = 4096
+comptime ENTRY_OVERHEAD = 32
+comptime _HARD_CAP = 256 * 1024
+"""Decoded bytes per block past which decoding stops (an "HPACK bomb":
+small indexes repeating large table entries)."""
+
+comptime _EMIT = UInt32(1 << 8)
+comptime _FAIL = UInt32(1 << 18)
+comptime _ACCEPT = UInt32(1 << 19)
+
+
+@always_inline
+def _b(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+@always_inline
+def _lower(c: Int) -> Int:
+    return c + 32 if 65 <= c <= 90 else c
+
+
+@always_inline
+def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
+    """An integer with an N-bit prefix (RFC 7541 5.1), at most 2^31 - 1."""
+    if pos >= n:
+        return False
+    var mask = (1 << prefix) - 1
+    value = _b(p + pos) & mask
+    pos += 1
+    if value < mask:
+        return True
+    var shift = 0
+    while pos < n:
+        var c = _b(p + pos)
+        pos += 1
+        value += (c & 127) << shift
+        if value > 0x7FFFFFFF:
+            return False
+        if c < 128:
+            return True
+        shift += 7
+    return False
+
+
+struct HpackTables(Movable):
+    """The static table and Huffman code, read only, shared by a worker's
+    connections."""
+
+    var static_base: Int
+    var static_info: List[Int]
+    """3 per entry (index i at 3 * (i - 1)): name offset from static_base,
+    name length, value length; the value follows the name and a NUL."""
+    var huff_code: List[UInt32]
+    var huff_bits: List[Int]
+    var huff_dec: List[UInt32]
+    """256 states x 16 nibbles: next state (8 bits), emit flag, symbol (9
+    bits), fail flag, accepting flag."""
+
+    def __init__(out self):
+        self.static_base = Int(STATIC_TABLE.ptr())
+        self.static_info = List[Int](capacity=3 * STATIC_ENTRIES)
+        var at = 0
+        for _ in range(STATIC_ENTRIES):
+            var name = at
+            while _b(self.static_base + at) != 0:
+                at += 1
+            var name_len = at - name
+            at += 1
+            var value = at
+            while _b(self.static_base + at) != 0:
+                at += 1
+            self.static_info.append(name)
+            self.static_info.append(name_len)
+            self.static_info.append(at - value)
+            at += 1
+        self.huff_code = List[UInt32](capacity=HUFFMAN_SYMBOLS)
+        self.huff_bits = List[Int](capacity=HUFFMAN_SYMBOLS)
+        var hex = Int(HUFFMAN_CODES.ptr())
+        for i in range(HUFFMAN_SYMBOLS):
+            var code = 0
+            for k in range(8):
+                code = code * 16 + _hex(_b(hex + 10 * i + k))
+            self.huff_code.append(UInt32(code))
+            self.huff_bits.append(_hex(_b(hex + 10 * i + 8)) * 16 + _hex(_b(hex + 10 * i + 9)))
+        self.huff_dec = List[UInt32]()
+        self._build_decoder()
+
+    def _build_decoder(mut self):
+        # The code as a tree: internal nodes 0..255 (0 the root), children
+        # 256 + symbol for leaves.
+        var child = List[Int](length=512, fill=-1)
+        var nodes = 1
+        for sym in range(HUFFMAN_SYMBOLS):
+            var code = Int(self.huff_code[sym])
+            var bits = self.huff_bits[sym]
+            var node = 0
+            for k in range(bits - 1, 0, -1):
+                var at = node * 2 + ((code >> k) & 1)
+                if child[at] < 0:
+                    child[at] = nodes
+                    nodes += 1
+                node = child[at]
+            child[node * 2 + (code & 1)] = 256 + sym
+        # Accepting states: the root, and the nodes reached from it by up to
+        # seven 1 bits (valid padding is a prefix of EOS, all ones, < 8 bits).
+        var accept = List[Bool](length=256, fill=False)
+        accept[0] = True
+        var node = 0
+        for _ in range(7):
+            var c = child[node * 2 + 1]
+            if c >= 256:
+                break
+            accept[c] = True
+            node = c
+        self.huff_dec = List[UInt32](capacity=256 * 16)
+        for state in range(256):
+            for nib in range(16):
+                var at = state
+                var entry = UInt32(0)
+                for k in range(3, -1, -1):
+                    var c = child[at * 2 + ((nib >> k) & 1)]
+                    if c >= 256:
+                        if c - 256 == 256:
+                            entry |= _FAIL  # EOS in the data
+                            break
+                        entry |= _EMIT | (UInt32(c - 256) << 9)
+                        at = 0
+                    else:
+                        at = c
+                entry |= UInt32(at)
+                if accept[at]:
+                    entry |= _ACCEPT
+                self.huff_dec.append(entry)
+
+    @always_inline
+    def static_entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
+        var i = 3 * (index - 1)
+        var p = self.static_info.unsafe_ptr()
+        name = self.static_base + p[i]
+        name_len = p[i + 1]
+        value = name + name_len + 1
+        value_len = p[i + 2]
+
+    def huffman_decode(self, src: Int, n: Int, mut out: ByteBuf) -> Bool:
+        """Append the decoded string; False if malformed (EOS, or padding
+        that isn't a short run of 1 bits)."""
+        out.reserve(n * 8 // 5 + 1)
+        var w = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=out.write_ptr())
+        var table = self.huff_dec.unsafe_ptr()
+        var state = 0
+        var accepting = True
+        var k = 0
+        for i in range(n):
+            var c = _b(src + i)
+            var e = table[state * 16 + (c >> 4)]
+            if e & _FAIL:
+                return False
+            if e & _EMIT:
+                w[unsafe_offset=k] = UInt8((e >> 9) & 255)
+                k += 1
+            state = Int(e & 255)
+            e = table[state * 16 + (c & 15)]
+            if e & _FAIL:
+                return False
+            if e & _EMIT:
+                w[unsafe_offset=k] = UInt8((e >> 9) & 255)
+                k += 1
+            state = Int(e & 255)
+            accepting = (e & _ACCEPT) != 0
+        out.commit(k)
+        return accepting
+
+    def huffman_length(self, src: Int, n: Int, lower: Bool) -> Int:
+        var bits = 0
+        var p = self.huff_bits.unsafe_ptr()
+        for i in range(n):
+            var c = _b(src + i)
+            bits += p[_lower(c) if lower else c]
+        return (bits + 7) // 8
+
+    def huffman_encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf):
+        out.reserve(self.huffman_length(src, n, lower))
+        var codes = self.huff_code.unsafe_ptr()
+        var lens = self.huff_bits.unsafe_ptr()
+        var acc = UInt64(0)
+        var bits = 0
+        for i in range(n):
+            var c = _b(src + i)
+            if lower:
+                c = _lower(c)
+            acc = (acc << UInt64(lens[c])) | UInt64(codes[c])
+            bits += lens[c]
+            while bits >= 8:
+                bits -= 8
+                out.append_byte(UInt8((acc >> UInt64(bits)) & 255))
+            acc &= (UInt64(1) << UInt64(bits)) - 1
+        if bits > 0:
+            # Pad with the most significant bits of EOS (all ones).
+            out.append_byte(UInt8(((acc << UInt64(8 - bits)) | ((UInt64(1) << UInt64(8 - bits)) - 1)) & 255))
+
+    def static_name_index(self, name: Int, n: Int) -> Int:
+        """The first static entry with this name (compared in lowercase), or 0."""
+        var p = self.static_info.unsafe_ptr()
+        for i in range(STATIC_ENTRIES):
+            if p[3 * i + 1] != n:
+                continue
+            var s = self.static_base + p[3 * i]
+            var same = True
+            for k in range(n):
+                if _lower(_b(name + k)) != _b(s + k):
+                    same = False
+                    break
+            if same:
+                return i + 1
+        return 0
+
+
+@always_inline
+def _hex(c: Int) -> Int:
+    return c - 48 if c <= 57 else c - 87
+
+
+struct HpackDecoder(Movable):
+    """One connection's decoding state: the dynamic table."""
+
+    var max_size: Int
+    """The limit we advertise (SETTINGS_HEADER_TABLE_SIZE)."""
+    var size: Int
+    """The current limit, set by the peer's size updates (<= max_size)."""
+    var used: Int
+    """Sum of the entries' sizes (name + value + 32)."""
+    var data: List[UInt8]
+    var start: Int
+    var end: Int
+    var ring: List[Int]
+    """3 per slot: offset in data, name length, value length."""
+    var slots: Int
+    var oldest: Int
+    var count: Int
+
+    def __init__(out self, max_size: Int = DEFAULT_TABLE_SIZE):
+        self.max_size = max_size
+        self.size = max_size
+        self.used = 0
+        self.data = List[UInt8](length=2 * max_size + 64, fill=0)
+        self.start = 0
+        self.end = 0
+        self.slots = max_size // ENTRY_OVERHEAD + 1
+        self.ring = List[Int](length=3 * self.slots, fill=0)
+        self.oldest = 0
+        self.count = 0
+
+    @always_inline
+    def _slot(self, i: Int) -> Int:
+        """Ring slot of dynamic entry i (1 = newest)."""
+        return (self.oldest + self.count - i) % self.slots
+
+    def _evict_to(mut self, limit: Int):
+        var r = self.ring.unsafe_ptr()
+        while self.used > limit and self.count > 0:
+            var s = self.oldest
+            var n = r[3 * s + 1] + r[3 * s + 2]
+            self.used -= n + ENTRY_OVERHEAD
+            self.start = r[3 * s] + n
+            self.oldest = (self.oldest + 1) % self.slots
+            self.count -= 1
+        if self.count == 0:
+            self.start = 0
+            self.end = 0
+
+    def _insert(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        var n = name_len + value_len
+        var size = n + ENTRY_OVERHEAD
+        if size > self.size:
+            self._evict_to(0)  # too big for the table: it empties it
+            return
+        self._evict_to(self.size - size)
+        var base = Int(self.data.unsafe_ptr())
+        var r = self.ring.unsafe_ptr()
+        if self.end + n > len(self.data):
+            # Compact: live bytes to the front, offsets with them.
+            var live = self.end - self.start
+            for k in range(live):
+                self.data[k] = self.data[self.start + k]
+            for i in range(self.count):
+                var s = (self.oldest + i) % self.slots
+                r[3 * s] -= self.start
+            self.start = 0
+            self.end = live
+        var at = self.end
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name),
+            count=name_len,
+        )
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at + name_len),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=value),
+            count=value_len,
+        )
+        self.end += n
+        var s = (self.oldest + self.count) % self.slots
+        r[3 * s] = at
+        r[3 * s + 1] = name_len
+        r[3 * s + 2] = value_len
+        self.count += 1
+        self.used += size
+
+    def _lookup(
+        self, t: HpackTables, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int
+    ) -> Bool:
+        if index >= 1 and index <= STATIC_ENTRIES:
+            t.static_entry(index, name, name_len, value, value_len)
+            return True
+        var i = index - STATIC_ENTRIES
+        if i < 1 or i > self.count:
+            return False
+        var s = self._slot(i)
+        var r = self.ring.unsafe_ptr()
+        name = Int(self.data.unsafe_ptr()) + r[3 * s]
+        name_len = r[3 * s + 1]
+        value = name + name_len
+        value_len = r[3 * s + 2]
+        return True
+
+    def _string(self, t: HpackTables, p: Int, n: Int, mut pos: Int, mut out: ByteBuf) -> Bool:
+        """Decode a string literal (5.2) onto the end of `out`."""
+        if pos >= n:
+            return False
+        var huffman = (_b(p + pos) & 128) != 0
+        var length = 0
+        if not _int(p, n, pos, 7, length) or length > n - pos:
+            return False
+        if huffman:
+            if not t.huffman_decode(p + pos, length, out):
+                return False
+        else:
+            out.append(p + pos, length)
+        pos += length
+        return True
+
+    def decode(
+        mut self, t: HpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int
+    ) -> Int:
+        """Decode the header block at `p` (n bytes): field bytes onto `out`,
+        4 ints per field onto `fields`. HPACK_OK, LIST_TOO_LARGE (consistent;
+        over `max_list`, measured as RFC 9113 does: name + value + 32 per
+        field), LIST_ABUSIVE or COMPRESSION_ERROR."""
+        var pos = 0
+        var list_size = 0
+        var updates_allowed = True
+        var hard = max(_HARD_CAP, 4 * max_list)
+        while pos < n:
+            var first = _b(p + pos)
+            var index = 0
+            if (first & 0xE0) == 0x20:
+                # Dynamic table size update: only at the start of a block.
+                if not updates_allowed or not _int(p, n, pos, 5, index) or index > self.max_size:
+                    return COMPRESSION_ERROR
+                self.size = index
+                self._evict_to(index)
+                continue
+            updates_allowed = False
+            var mark = out.end
+            var name_off = 0
+            var name_len = 0
+            var value_off = 0
+            var value_len = 0
+            if first & 0x80:
+                var name = 0
+                var value = 0
+                if not _int(p, n, pos, 7, index) or not self._lookup(t, index, name, name_len, value, value_len):
+                    return COMPRESSION_ERROR
+                name_off = out.end
+                out.append(name, name_len)
+                value_off = out.end
+                out.append(value, value_len)
+            else:
+                var incremental = (first & 0x40) != 0
+                if not _int(p, n, pos, 6 if incremental else 4, index):
+                    return COMPRESSION_ERROR
+                name_off = out.end
+                if index > 0:
+                    var name = 0
+                    var value = 0
+                    if not self._lookup(t, index, name, name_len, value, value_len):
+                        return COMPRESSION_ERROR
+                    out.append(name, name_len)
+                elif not self._string(t, p, n, pos, out):
+                    return COMPRESSION_ERROR
+                name_len = out.end - name_off
+                value_off = out.end
+                if not self._string(t, p, n, pos, out):
+                    return COMPRESSION_ERROR
+                value_len = out.end - value_off
+                if incremental:
+                    self._insert(out.ptr() + name_off, name_len, out.ptr() + value_off, value_len)
+            list_size += name_len + value_len + ENTRY_OVERHEAD
+            if list_size > hard:
+                out.end = mark
+                return LIST_ABUSIVE
+            if list_size > max_list:
+                out.end = mark  # keep decoding for the table; drop the bytes
+            else:
+                fields.append(name_off)
+                fields.append(name_len)
+                fields.append(value_off)
+                fields.append(value_len)
+        return LIST_TOO_LARGE if list_size > max_list else HPACK_OK
+
+
+# --------------------------------------------------------------------------
+# Encoding (responses)
+# --------------------------------------------------------------------------
+
+
+def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
+    var mask = (1 << prefix) - 1
+    if value < mask:
+        out.append_byte(UInt8(flags | value))
+        return
+    out.append_byte(UInt8(flags | mask))
+    var rest = value - mask
+    while rest >= 128:
+        out.append_byte(UInt8((rest & 127) | 128))
+        rest >>= 7
+    out.append_byte(UInt8(rest))
+
+
+def _append_string(mut out: ByteBuf, t: HpackTables, src: Int, n: Int, lower: Bool):
+    var coded = t.huffman_length(src, n, lower)
+    if coded < n:
+        _append_int(out, coded, 7, 0x80)
+        t.huffman_encode(src, n, lower, out)
+        return
+    _append_int(out, n, 7, 0)
+    if not lower:
+        out.append(src, n)
+        return
+    for i in range(n):
+        out.append_byte(UInt8(_lower(_b(src + i))))
+
+
+def encode_status(mut out: ByteBuf, t: HpackTables, status: Int):
+    var index = 0
+    if status == 200:
+        index = 8
+    elif status == 204:
+        index = 9
+    elif status == 206:
+        index = 10
+    elif status == 304:
+        index = 11
+    elif status == 400:
+        index = 12
+    elif status == 404:
+        index = 13
+    elif status == 500:
+        index = 14
+    if index:
+        _append_int(out, index, 7, 0x80)
+        return
+    # Literal without indexing, name :status, three raw digits (written
+    # straight out: no stack buffer passed to a call, see C16).
+    _append_int(out, 8, 4, 0)
+    _append_int(out, 3, 7, 0)
+    out.append_byte(UInt8(48 + status // 100 % 10))
+    out.append_byte(UInt8(48 + status // 10 % 10))
+    out.append_byte(UInt8(48 + status % 10))
+
+
+def encode_field(mut out: ByteBuf, t: HpackTables, name: Int, name_len: Int, value: Int, value_len: Int):
+    """A literal field without indexing; the name is lowercased (HTTP/2
+    field names are lowercase)."""
+    var index = t.static_name_index(name, name_len)
+    _append_int(out, index, 4, 0)
+    if index == 0:
+        _append_string(out, t, name, name_len, True)
+    _append_string(out, t, value, value_len, False)
