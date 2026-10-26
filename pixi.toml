@@ -21,5 +21,6 @@ check = { depends-on = ["lint", "test"], description = "Lint + tests" }
 sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }
 test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with a candidate (patched) compiler; see scripts/candidate.sh" }
 bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }
+bench-linux = { cmd = "sh scripts/bench-linux.sh", description = "HTTP benchmark in the OrbStack Linux machine, with the host load recorded (needs go, orb)" }
 build-examples = { cmd = "mkdir -p build && mojo build -I . examples/hello_server.mojo -o build/hello_server && mojo build -I . examples/echo_server.mojo -o build/echo_server", description = "Build the example servers into build/" }
 build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go load generators/reference servers and the C syscall benchmark (needs go, clang)" }

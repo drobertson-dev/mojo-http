@@ -73,6 +73,7 @@ curl -N http://127.0.0.1:8080/stream
 | `pixi run probes` | Re-check the compiler behaviour the runtime relies on (`probes/`) |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present (needs a build from Mojo source of 2026-10-02 or later, for the `__async` keywords) |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
+| `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 

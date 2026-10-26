@@ -366,7 +366,8 @@ response.
    user-facing switch; at most a diagnostic override.
 4. **Benchmark hygiene:** record the macOS host's load with every VM run
    (neither VM can see the other), and publish numbers only from a separate
-   client machine on bare metal.
+   client machine on bare metal. *First half done 2026-10-26:* `pixi run
+   bench-linux` runs the standard matrix and warns when the host was busy.
 
 ### Milestone 7: transport, connection driver and codec split
 MODULARITY step 4. Three layers: a *transport* (plain TCP now, TLS in M8)
