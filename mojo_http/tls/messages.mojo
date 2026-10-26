@@ -435,3 +435,75 @@ def _append_u16(mut buf: ByteBuf, v: Int):
 def _append_u24(mut buf: ByteBuf, v: Int):
     buf.append_byte(UInt8((v >> 16) & 0xFF))
     _append_u16(buf, v & 0xFFFF)
+
+
+# --------------------------------------------------------------------------
+# The rest of the server's first flight (sent encrypted)
+# --------------------------------------------------------------------------
+
+
+def build_encrypted_extensions(mut buf: ByteBuf, alpn: Int, alpn_len: Int):
+    """EncryptedExtensions (RFC 8446 4.3.1), carrying the chosen ALPN
+    protocol when there is one (`alpn_len` > 0)."""
+    var exts_len = 0 if alpn_len == 0 else 4 + 2 + 1 + alpn_len
+    buf.append_byte(UInt8(HS_ENCRYPTED_EXTENSIONS))
+    _append_u24(buf, 2 + exts_len)
+    _append_u16(buf, exts_len)
+    if alpn_len > 0:
+        _append_u16(buf, EXT_ALPN)
+        _append_u16(buf, 2 + 1 + alpn_len)
+        _append_u16(buf, 1 + alpn_len)
+        buf.append_byte(UInt8(alpn_len))
+        buf.append(alpn, alpn_len)
+
+
+def build_certificate(mut buf: ByteBuf, chain: List[List[UInt8]]):
+    """Certificate (RFC 8446 4.4.2): an empty request context, then each
+    DER certificate (leaf first) with no per-certificate extensions."""
+    var list_len = 0
+    for cert in chain:
+        list_len += 3 + len(cert) + 2
+    buf.append_byte(UInt8(HS_CERTIFICATE))
+    _append_u24(buf, 1 + 3 + list_len)
+    buf.append_byte(0)  # certificate_request_context
+    _append_u24(buf, list_len)
+    for cert in chain:
+        _append_u24(buf, len(cert))
+        buf.append(Int(cert.unsafe_ptr()), len(cert))
+        _append_u16(buf, 0)  # extensions
+
+
+comptime _SERVER_VERIFY_CONTEXT = "TLS 1.3, server CertificateVerify"
+
+
+def certificate_verify_input(dst: Int, transcript_hash: Int, hash_len: Int) -> Int:
+    """What the server signs (RFC 8446 4.4.3): 64 spaces, the context
+    string, a zero byte, the transcript hash. Its length (at most
+    64 + 33 + 1 + 48 = 146 bytes) in `dst`."""
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+    for i in range(64):
+        p[unsafe_offset=i] = 0x20
+    var ctx = _SERVER_VERIFY_CONTEXT.as_bytes()
+    for i in range(len(ctx)):
+        p[unsafe_offset=64 + i] = ctx[i]
+    p[unsafe_offset=64 + len(ctx)] = 0
+    var h = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=transcript_hash)
+    for i in range(hash_len):
+        p[unsafe_offset=65 + len(ctx) + i] = h[unsafe_offset=i]
+    return 65 + len(ctx) + hash_len
+
+
+def build_certificate_verify(mut buf: ByteBuf, scheme: Int, sig: Int, sig_len: Int):
+    """CertificateVerify (RFC 8446 4.4.3)."""
+    buf.append_byte(UInt8(HS_CERTIFICATE_VERIFY))
+    _append_u24(buf, 2 + 2 + sig_len)
+    _append_u16(buf, scheme)
+    _append_u16(buf, sig_len)
+    buf.append(sig, sig_len)
+
+
+def build_finished(mut buf: ByteBuf, verify_data: Int, n: Int):
+    """Finished (RFC 8446 4.4.4)."""
+    buf.append_byte(UInt8(HS_FINISHED))
+    _append_u24(buf, n)
+    buf.append(verify_data, n)

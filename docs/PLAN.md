@@ -455,6 +455,12 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   OpenSSL 3.6 and AWS-LC's bssl (both send an X25519 share next to their
   preferred X25519MLKEM768), hand-built cases for each rule, and every
   truncation and single-byte corruption of a real hello, all ASAN-clean.
+- *Step 2b done 2026-10-26:* EncryptedExtensions (ALPN), Certificate,
+  CertificateVerify and Finished builders; private keys and certificate
+  chains loaded from PEM through AWS-LC; ECDSA P-256 and RSA-PSS signing.
+  Signatures over the CertificateVerify input verify with AWS-LC and,
+  independently, with OpenSSL's command-line tool. Test certificates in
+  `tests/tls/data` (self-signed, test use only).
 - **Open choice: post-quantum key exchange.** Browsers and OpenSSL 3.5+
   prefer the hybrid X25519MLKEM768, and AWS-LC implements ML-KEM. It costs
   about 1.1 KB more in the server's first flight and some CPU per handshake,

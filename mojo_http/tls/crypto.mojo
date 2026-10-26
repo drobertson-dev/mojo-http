@@ -191,3 +191,144 @@ def random_bytes(dst: Int, n: Int) -> Bool:
 def ct_equal(a: Int, b: Int, n: Int) -> Bool:
     """Compare `n` bytes in constant time (for MACs and other secrets)."""
     return external_call["CRYPTO_memcmp", c_int](a, b, n) == 0
+
+
+# --------------------------------------------------------------------------
+# Keys, certificates and signatures
+# --------------------------------------------------------------------------
+
+comptime KEY_RSA = 6
+"""`EVP_PKEY_id` of RSA keys (NID_rsaEncryption)."""
+comptime KEY_EC = 408
+"""`EVP_PKEY_id` of elliptic-curve keys (NID_X9_62_id_ecPublicKey)."""
+comptime MAX_SIGNATURE = 1024
+"""Room for any signature we make (RSA-8192 is 1024 bytes)."""
+
+
+def _mem_bio(text: StringSpan) -> Int:
+    return external_call["BIO_new_mem_buf", Int](Int(text.unsafe_ptr()), text.byte_length())
+
+
+def _free_bio(bio: Int):
+    _ = external_call["BIO_free", c_int](bio)
+
+
+struct PrivateKey(Movable):
+    """A private key (`EVP_PKEY`) for signing the handshake."""
+
+    var _pkey: Int
+
+    def __init__(out self, pem: StringSpan) raises:
+        """Load an unencrypted PEM private key (PKCS#8, or the traditional
+        EC/RSA forms)."""
+        var bio = _mem_bio(pem)
+        if bio == 0:
+            raise Error("BIO_new_mem_buf failed")
+        self._pkey = external_call["PEM_read_bio_PrivateKey", Int](bio, 0, 0, 0)
+        _free_bio(bio)
+        if self._pkey == 0:
+            external_call["ERR_clear_error", NoneType]()
+            raise Error("not a PEM private key")
+
+    def __deinit__(deinit self):
+        external_call["EVP_PKEY_free", NoneType](self._pkey)
+
+    def kind(self) -> Int:
+        """KEY_EC, KEY_RSA, or another `EVP_PKEY_id`."""
+        return Int(external_call["EVP_PKEY_id", c_int](self._pkey))
+
+    def bits(self) -> Int:
+        return Int(external_call["EVP_PKEY_bits", c_int](self._pkey))
+
+    def sign(self, digest: Int, rsa_pss: Bool, data: Int, n: Int, dst: Int, room: Int) -> Int:
+        """Sign `n` bytes, hashing with `digest` (RSA keys with PSS padding
+        and a hash-length salt when `rsa_pss`): the signature's length in
+        `dst`, or -1. ECDSA signatures are DER-encoded, as TLS uses them."""
+        return _digest_sign_verify(True, self._pkey, digest, rsa_pss, data, n, dst, room)
+
+
+struct PublicKey(Movable):
+    """A certificate's public key, for checking signatures."""
+
+    var _pkey: Int
+
+    def __init__(out self, cert_pem: StringSpan) raises:
+        var bio = _mem_bio(cert_pem)
+        if bio == 0:
+            raise Error("BIO_new_mem_buf failed")
+        var x509 = external_call["PEM_read_bio_X509", Int](bio, 0, 0, 0)
+        _free_bio(bio)
+        if x509 == 0:
+            external_call["ERR_clear_error", NoneType]()
+            raise Error("not a PEM certificate")
+        self._pkey = external_call["X509_get_pubkey", Int](x509)
+        external_call["X509_free", NoneType](x509)
+        if self._pkey == 0:
+            raise Error("X509_get_pubkey failed")
+
+    def __deinit__(deinit self):
+        external_call["EVP_PKEY_free", NoneType](self._pkey)
+
+    def verify(self, digest: Int, rsa_pss: Bool, data: Int, n: Int, sig: Int, sig_len: Int) -> Bool:
+        return _digest_sign_verify(False, self._pkey, digest, rsa_pss, data, n, sig, sig_len) == 1
+
+
+def _digest_sign_verify(
+    signing: Bool, pkey: Int, digest: Int, rsa_pss: Bool, data: Int, n: Int, sig: Int, sig_room: Int
+) -> Int:
+    """EVP_DigestSign (the signature length, or -1) or EVP_DigestVerify (1
+    if the signature is valid, else -1)."""
+    var ctx = external_call["EVP_MD_CTX_new", Int]()
+    if ctx == 0:
+        return -1
+    var pctx = 0
+    var result = -1
+    var ok: c_int
+    if signing:
+        ok = external_call["EVP_DigestSignInit", c_int](ctx, Int(Pointer(to=pctx)), digest, 0, pkey)
+    else:
+        ok = external_call["EVP_DigestVerifyInit", c_int](ctx, Int(Pointer(to=pctx)), digest, 0, pkey)
+    if ok == 1 and rsa_pss:
+        ok = external_call["EVP_PKEY_CTX_set_rsa_padding", c_int](pctx, c_int(6))  # RSA_PKCS1_PSS_PADDING
+        if ok == 1:
+            ok = external_call["EVP_PKEY_CTX_set_rsa_pss_saltlen", c_int](pctx, c_int(-1))  # = hash length
+    if ok == 1:
+        if signing:
+            var sig_len = UInt(sig_room)
+            if external_call["EVP_DigestSign", c_int](ctx, sig, Int(Pointer(to=sig_len)), data, n) == 1:
+                result = Int(sig_len)
+            _ = sig_len
+        elif external_call["EVP_DigestVerify", c_int](ctx, sig, sig_room, data, n) == 1:
+            result = 1
+    _ = pctx
+    external_call["EVP_MD_CTX_free", NoneType](ctx)
+    if result < 0:
+        external_call["ERR_clear_error", NoneType]()
+    return result
+
+
+def certificate_chain_der(pem: StringSpan) raises -> List[List[UInt8]]:
+    """Every certificate in a PEM file, in order (leaf first), as DER."""
+    var bio = _mem_bio(pem)
+    if bio == 0:
+        raise Error("BIO_new_mem_buf failed")
+    var chain = List[List[UInt8]]()
+    while True:
+        var x509 = external_call["PEM_read_bio_X509", Int](bio, 0, 0, 0)
+        if x509 == 0:
+            break
+        var n = Int(external_call["i2d_X509", c_int](x509, 0))
+        var der = List[UInt8](length=max(n, 0), fill=0)
+        var p = Int(der.unsafe_ptr())
+        var written = Int(external_call["i2d_X509", c_int](x509, Int(Pointer(to=p))))
+        _ = p
+        external_call["X509_free", NoneType](x509)
+        if n <= 0 or written != n:
+            _free_bio(bio)
+            raise Error("i2d_X509 failed")
+        chain.append(der^)
+    external_call["ERR_clear_error", NoneType]()  # end of input is reported as an error
+    _free_bio(bio)
+    if len(chain) == 0:
+        raise Error("no PEM certificate")
+    return chain^
