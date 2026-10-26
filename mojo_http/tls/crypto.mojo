@@ -56,46 +56,73 @@ def sha384() -> Int:
 # --------------------------------------------------------------------------
 
 
+def aead_new(algorithm: Int, key: Int, key_len: Int) -> Int:
+    """A keyed `EVP_AEAD_CTX` (the key is copied in), or 0."""
+    return external_call["EVP_AEAD_CTX_new", Int](algorithm, key, key_len, AEAD_TAG_LEN)
+
+
+def aead_free(ctx: Int):
+    if ctx != 0:
+        external_call["EVP_AEAD_CTX_free", NoneType](ctx)
+
+
+def aead_seal(
+    ctx: Int, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
+) -> Int:
+    """Encrypt and authenticate `n` bytes into `dst` (ciphertext then tag;
+    `dst` may be `data` itself): the output length, or -1."""
+    var out_len = UInt(0)
+    var ok = external_call["EVP_AEAD_CTX_seal", c_int](
+        ctx, dst, Int(Pointer(to=out_len)), max_out, nonce, nonce_len, data, n, ad, ad_len
+    )
+    var result = Int(out_len) if ok == 1 else -1
+    _ = out_len
+    return result
+
+
+def aead_open(
+    ctx: Int, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
+) -> Int:
+    """Authenticate and decrypt `n` bytes (ciphertext then tag) into `dst`
+    (which may be `data` itself): the plaintext length, or -1 if
+    authentication fails."""
+    var out_len = UInt(0)
+    var ok = external_call["EVP_AEAD_CTX_open", c_int](
+        ctx, dst, Int(Pointer(to=out_len)), max_out, nonce, nonce_len, data, n, ad, ad_len
+    )
+    var result = Int(out_len) if ok == 1 else -1
+    _ = out_len
+    return result
+
+
 struct Aead(Movable):
     """A keyed AEAD context (`EVP_AEAD_CTX`); the key is copied in."""
 
     var _ctx: Int
 
     def __init__(out self, algorithm: Int, key: Int, key_len: Int) raises:
-        self._ctx = external_call["EVP_AEAD_CTX_new", Int](
-            algorithm, key, key_len, AEAD_TAG_LEN
-        )
+        self._ctx = aead_new(algorithm, key, key_len)
         if self._ctx == 0:
             raise Error("EVP_AEAD_CTX_new failed")
 
     def __deinit__(deinit self):
-        external_call["EVP_AEAD_CTX_free", NoneType](self._ctx)
+        aead_free(self._ctx)
 
     def seal(
         self, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
     ) -> Int:
-        """Encrypt and authenticate `n` bytes into `dst` (ciphertext then
-        tag): the output length, or -1."""
-        var out_len = UInt(0)
-        var ok = external_call["EVP_AEAD_CTX_seal", c_int](
-            self._ctx, dst, Int(Pointer(to=out_len)), max_out, nonce, nonce_len, data, n, ad, ad_len
-        )
-        var result = Int(out_len) if ok == 1 else -1
-        _ = out_len
-        return result
+        return aead_seal(self._ctx, dst, max_out, nonce, nonce_len, data, n, ad, ad_len)
 
     def open(
         self, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
     ) -> Int:
-        """Authenticate and decrypt `n` bytes (ciphertext then tag) into
-        `dst`: the plaintext length, or -1 if authentication fails."""
-        var out_len = UInt(0)
-        var ok = external_call["EVP_AEAD_CTX_open", c_int](
-            self._ctx, dst, Int(Pointer(to=out_len)), max_out, nonce, nonce_len, data, n, ad, ad_len
-        )
-        var result = Int(out_len) if ok == 1 else -1
-        _ = out_len
-        return result
+        return aead_open(self._ctx, dst, max_out, nonce, nonce_len, data, n, ad, ad_len)
+
+
+def wipe(p: Int, n: Int):
+    """Overwrite secret bytes (`OPENSSL_cleanse`, which the compiler can't
+    remove as a dead store)."""
+    external_call["OPENSSL_cleanse", NoneType](p, n)
 
 
 # --------------------------------------------------------------------------
@@ -157,12 +184,20 @@ struct HashState(Movable):
         self._ctx = external_call["EVP_MD_CTX_new", Int]()
         if self._ctx == 0:
             raise Error("EVP_MD_CTX_new failed")
-        if external_call["EVP_DigestInit_ex", c_int](self._ctx, digest, 0) != 1:
-            external_call["EVP_MD_CTX_free", NoneType](self._ctx)
+        if not self.start(digest):
             raise Error("EVP_DigestInit_ex failed")
+
+    def __init__(out self):
+        """A state to `start` later, once the hash is known (0 if out of
+        memory; `start` then fails)."""
+        self._ctx = external_call["EVP_MD_CTX_new", Int]()
 
     def __deinit__(deinit self):
         external_call["EVP_MD_CTX_free", NoneType](self._ctx)
+
+    def start(self, digest: Int) -> Bool:
+        """(Re)start hashing with `digest`, from nothing."""
+        return self._ctx != 0 and external_call["EVP_DigestInit_ex", c_int](self._ctx, digest, 0) == 1
 
     def update(self, data: Int, n: Int) -> Bool:
         return external_call["EVP_DigestUpdate", c_int](self._ctx, data, n) == 1

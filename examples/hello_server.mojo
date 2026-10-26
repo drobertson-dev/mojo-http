@@ -7,7 +7,7 @@
 
 from std.sys import argv
 
-from mojo_http.http import Request, Response, Stream, serve
+from mojo_http.http import Request, Response, Stream, serve, serve_tls
 from mojo_http.runtime import sleep_ms
 
 
@@ -49,5 +49,21 @@ def arg_int(i: Int, default: Int) -> Int:
     return default
 
 
+def read_file(path: StringSpan) raises -> String:
+    with open(path, "r") as f:
+        return f.read()
+
+
 def main() raises:
-    serve(handle, "0.0.0.0", arg_int(1, 8080), workers=arg_int(2, 1))
+    var args = argv()
+    if len(args) > 4:  # PORT WORKERS CERT.pem KEY.pem: HTTPS (TLS 1.3)
+        serve_tls(
+            handle,
+            "0.0.0.0",
+            arg_int(1, 8443),
+            read_file(args[3]),
+            read_file(args[4]),
+            workers=arg_int(2, 1),
+        )
+    else:
+        serve(handle, "0.0.0.0", arg_int(1, 8080), workers=arg_int(2, 1))

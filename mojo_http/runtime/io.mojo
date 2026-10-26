@@ -261,6 +261,8 @@ comptime ERR_TIMED_OUT = -3
 """The operation's deadline passed."""
 comptime ERR_BAD_ADDRESS = -4
 """The address could not be parsed."""
+comptime ERR_TLS = -5
+"""A TLS session failed: an alert was sent or received."""
 
 comptime _ERRNO_BASE = 1000
 

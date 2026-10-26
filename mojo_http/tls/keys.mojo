@@ -74,19 +74,19 @@ def hkdf_expand_label(
         return False
     var info = Array[UInt8, 2 + 1 + 255 + 1 + 255](fill=0)
     var p = info.unsafe_ptr()
-    p[0] = UInt8(length >> 8)
-    p[1] = UInt8(length & 0xFF)
-    p[2] = UInt8(label_len)
+    p[unsafe_offset=0] = UInt8(length >> 8)
+    p[unsafe_offset=1] = UInt8(length & 0xFF)
+    p[unsafe_offset=2] = UInt8(label_len)
     var prefix = "tls13 ".as_bytes()
     for i in range(6):
-        p[3 + i] = prefix[i]
+        p[unsafe_offset=3 + i] = prefix[i]
     var lb = label.as_bytes()
     for i in range(label.byte_length()):
-        p[9 + i] = lb[i]
-    p[3 + label_len] = UInt8(context_len)
+        p[unsafe_offset=9 + i] = lb[i]
+    p[unsafe_offset=3 + label_len] = UInt8(context_len)
     var ctx = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=context)
     for i in range(context_len):
-        p[4 + label_len + i] = ctx[unsafe_offset=i]
+        p[unsafe_offset=4 + label_len + i] = ctx[unsafe_offset=i]
     var ok = hkdf_expand(dst, length, s.digest, secret, s.hash_len, Int(p), 4 + label_len + context_len)
     _ = info^  # keep alive: the Int address does not extend its lifetime
     return ok
@@ -108,9 +108,18 @@ struct KeySchedule(Movable):
 
     def __init__(out self, s: Suite) raises:
         """Start at the Early Secret, without a pre-shared key."""
-        self.s = s
+        self = Self()
+        self.start(s)
+
+    def __init__(out self):
+        """A schedule to `start` once the suite is chosen."""
+        self.s = Suite(0, 0, 0, 0, 0)
         self.secret = Array[UInt8, MAX_HASH](fill=0)
         self._empty_hash = Array[UInt8, MAX_HASH](fill=0)
+
+    def start(mut self, s: Suite) raises:
+        """Begin at the Early Secret for suite `s`, without a pre-shared key."""
+        self.s = s
         var h = HashState(s.digest)
         if h.current(Int(self._empty_hash.unsafe_ptr())) != s.hash_len:
             raise Error("hash of the empty transcript failed")
@@ -119,6 +128,11 @@ struct KeySchedule(Movable):
         if hkdf_extract(self._secret(), s.digest, z, s.hash_len, z, s.hash_len) != s.hash_len:
             raise Error("HKDF-Extract failed")
         _ = zeros^
+
+    def wipe(mut self):
+        """Forget the current secret."""
+        for i in range(MAX_HASH):
+            self.secret[i] = 0
 
     @always_inline
     def _secret(self) -> Int:

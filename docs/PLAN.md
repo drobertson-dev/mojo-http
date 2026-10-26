@@ -461,6 +461,19 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   Signatures over the CertificateVerify input verify with AWS-LC and,
   independently, with OpenSSL's command-line tool. Test certificates in
   `tests/tls/data` (self-signed, test use only).
+- *Step 3 done 2026-10-26:* the record layer (`mojo_http/tls/record.mojo`)
+  and the server handshake as a transport (`mojo_http/tls/session.mojo`,
+  `TlsTransport` over `TcpTransport`), behind `HttpServer.start_tls` /
+  `serve_tls`. Middlebox-compatibility ChangeCipherSpec, KeyUpdate, alerts
+  and close_notify are handled; `send` reports bytes only once their record
+  is in the kernel. `pixi run tls-interop` checks 18 cases against OpenSSL
+  3.6's `s_client`, AWS-LC's `bssl` and curl (LibreSSL on macOS, OpenSSL 3.0
+  on Ubuntu): both groups, all three suites, ECDSA and RSA-PSS certificates
+  with chain and host-name verification, and refusal of TLS 1.2-only and
+  unsupported-group clients. All pass on macOS and Linux, also with the
+  server under ASAN. Programs that never call `start_tls` don't link AWS-LC.
+  Not yet: HelloRetryRequest, session tickets and resumption, 0-RTT, client
+  certificates, kTLS.
 - **Post-quantum key exchange by default** (decided 2026-10-26;
   `mojo_http/tls/kex.mojo`): X25519MLKEM768 whenever the client offers it
   (browsers and OpenSSL 3.5+ do, first), else X25519. ML-KEM-768 comes from

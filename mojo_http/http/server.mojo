@@ -42,6 +42,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, yield_now
 from mojo_http.runtime._coro import suspend_into
+from mojo_http.tls.session import TlsConfig, TlsTransport
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -927,11 +928,16 @@ struct _ServeArgs(Movable):
     var fd: Int
     var handler: Handler
     var config: ServerConfig
+    var tx: TransportOps
+    var tx_config: Int
+    """The transport's configuration (a TlsConfig's address, or 0)."""
 
-    def __init__(out self, fd: Int, handler: Handler, config: ServerConfig):
+    def __init__(out self, fd: Int, handler: Handler, config: ServerConfig, tx: TransportOps, tx_config: Int):
         self.fd = fd
         self.handler = handler
         self.config = config
+        self.tx = tx
+        self.tx_config = tx_config
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -942,9 +948,7 @@ def _ctx_new(args: Int) -> Int:
     var a = _ArgsPtr(unsafe_from_address=args)
     var mem = alloc(Layout[ServerCtx].single())
     mem.unsafe_ptr().unsafe_write(
-        ServerCtx(
-            a[].handler, a[].config, Int(current_executor()), transport_ops[TcpTransport](), 0
-        )
+        ServerCtx(a[].handler, a[].config, Int(current_executor()), a[].tx, a[].tx_config)
     )
     return Int(mem^.unsafe_leak())
 
@@ -992,11 +996,25 @@ struct HttpServer(Movable):
     var listener: SharedListener
     var group: WorkerGroup
     var _args: Int
+    var _tls: Int
+    """The TlsConfig shared by every connection (0 without TLS)."""
+    var _tls_free: def(Int) thin -> None
+    """Frees `_tls`. Only `start_tls` sets a real one, so programs that
+    never use TLS don't link the TLS code or AWS-LC."""
 
-    def __init__(out self, listener: SharedListener, var group: WorkerGroup, args: Int):
+    def __init__(
+        out self,
+        listener: SharedListener,
+        var group: WorkerGroup,
+        args: Int,
+        tls: Int = 0,
+        tls_free: def(Int) thin -> None = _no_tls_free,
+    ):
         self.listener = listener
         self.group = group^
         self._args = args
+        self._tls = tls
+        self._tls_free = tls_free
 
     @staticmethod
     def start(
@@ -1006,12 +1024,48 @@ struct HttpServer(Movable):
         workers: Int = 1,
         config: ServerConfig = ServerConfig.default(),
     ) raises -> HttpServer:
+        return HttpServer._start(handler, host, port, workers, config, transport_ops[TcpTransport](), 0)
+
+    @staticmethod
+    def start_tls(
+        handler: Handler,
+        host: StringSpan,
+        port: Int,
+        cert_pem: StringSpan,
+        key_pem: StringSpan,
+        workers: Int = 1,
+        config: ServerConfig = ServerConfig.default(),
+    ) raises -> HttpServer:
+        """Like `start`, over TLS 1.3 (mojo_http/tls): `cert_pem` holds the
+        certificate chain (leaf first), `key_pem` its unencrypted private
+        key (ECDSA P-256 or RSA). ALPN offers http/1.1."""
+        var mem = alloc(Layout[TlsConfig].single())
+        try:
+            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem))
+        except e:
+            dealloc(mem^)
+            raise e^
+        var tls = Int(mem^.unsafe_leak())
+        var server = HttpServer._start(handler, host, port, workers, config, transport_ops[TlsTransport](), tls)
+        server._tls_free = _free_tls_config
+        return server^
+
+    @staticmethod
+    def _start(
+        handler: Handler,
+        host: StringSpan,
+        port: Int,
+        workers: Int,
+        config: ServerConfig,
+        tx: TransportOps,
+        tls: Int,
+    ) raises -> HttpServer:
         var listener = SharedListener.bind(host, port, backlog=4096)
         var a = alloc(Layout[_ServeArgs].single())
-        a.unsafe_ptr().unsafe_write(_ServeArgs(listener.fd, handler, config))
+        a.unsafe_ptr().unsafe_write(_ServeArgs(listener.fd, handler, config, tx, tls))
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start[_http_worker](workers, args)
-        return HttpServer(listener, group^, args)
+        return HttpServer(listener, group^, args, tls)
 
     def port(self) -> Int:
         return self.listener.local_port()
@@ -1029,6 +1083,18 @@ struct HttpServer(Movable):
         var p = _ArgsPtr(unsafe_from_address=self._args)
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
+        if self._tls != 0:
+            self._tls_free(self._tls)
+
+
+def _no_tls_free(addr: Int):
+    pass
+
+
+def _free_tls_config(addr: Int):
+    var t = Pointer[TlsConfig, MutUntrackedOrigin](unsafe_from_address=addr)
+    t.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsConfig].single()))
 
 
 def serve(
@@ -1041,4 +1107,19 @@ def serve(
     """Serve forever with `workers` worker threads."""
     var server = HttpServer.start(handler, host, port, workers, config)
     print("mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
+    _ = server.join()
+
+
+def serve_tls(
+    handler: Handler,
+    host: StringSpan,
+    port: Int,
+    cert_pem: StringSpan,
+    key_pem: StringSpan,
+    workers: Int = 1,
+    config: ServerConfig = ServerConfig.default(),
+) raises:
+    """Serve HTTPS (TLS 1.3) forever; see `HttpServer.start_tls`."""
+    var server = HttpServer.start_tls(handler, host, port, cert_pem, key_pem, workers, config)
+    print("mojo_http (TLS 1.3) listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
     _ = server.join()

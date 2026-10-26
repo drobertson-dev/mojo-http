@@ -39,6 +39,12 @@ freed memory (the allocator's free-list link showed up as the first eight
 "bytes"). Copying through a helper that borrows the owner for the whole
 read avoids the pattern.
 
+And once in library code, despite a written rule against it: the TLS
+ServerHello was copied from a buffer whose last use was the copy call's own
+`sh.readable()` argument, so OpenSSL received zeros and stopped with
+"unexpected message". The first real handshake found it; the ASAN build of
+the interop run reports it as a heap-use-after-free when the fix is removed.
+
 ## R4. Edge-triggered kqueue: never mark a hung-up socket drained
 
 The "short read means the socket is drained" shortcut lost wake-ups when the

@@ -65,6 +65,9 @@ pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
 curl -N http://127.0.0.1:8080/stream
+# HTTPS (TLS 1.3, post-quantum key exchange): port, workers, cert, key
+./build/hello_server 8443 4 tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem
+curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127.0.0.1 https://example.test:8443/
 ```
 
 | Task | What it does |
@@ -75,6 +78,7 @@ curl -N http://127.0.0.1:8080/stream
 | `pixi run probes` | Re-check the compiler behaviour the runtime relies on (`probes/`) |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present (needs a build from Mojo source of 2026-10-02 or later, for the `__async` keywords) |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
+| `pixi run tls-interop` | HTTPS (TLS 1.3) interop: the hello server against openssl, bssl and curl; `ASAN=1` for an ASAN build |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
