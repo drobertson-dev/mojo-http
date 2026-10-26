@@ -461,11 +461,13 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   Signatures over the CertificateVerify input verify with AWS-LC and,
   independently, with OpenSSL's command-line tool. Test certificates in
   `tests/tls/data` (self-signed, test use only).
-- **Open choice: post-quantum key exchange.** Browsers and OpenSSL 3.5+
-  prefer the hybrid X25519MLKEM768, and AWS-LC implements ML-KEM. It costs
-  about 1.1 KB more in the server's first flight and some CPU per handshake,
-  and protects recorded traffic against a future quantum computer. X25519
-  first; decide before M8 ends.
+- **Post-quantum key exchange by default** (decided 2026-10-26;
+  `mojo_http/tls/kex.mojo`): X25519MLKEM768 whenever the client offers it
+  (browsers and OpenSSL 3.5+ do, first), else X25519. ML-KEM-768 comes from
+  AWS-LC's KEM interface, which also applies FIPS 203's check to the
+  client's encapsulation key. Tested by a simulated client reaching the
+  same secret for both groups, by refusal of malformed and out-of-range
+  keys, and by encapsulating to the key a real OpenSSL client sent.
 
 ### Milestone 9: HTTP/2
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;

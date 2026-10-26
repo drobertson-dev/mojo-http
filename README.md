@@ -8,7 +8,8 @@ server on top.
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
 the operating system's own libraries (sockets, kqueue/epoll, pthreads) through
 FFI, plus [AWS-LC](https://github.com/aws/aws-lc) for cryptographic primitives
-only (the TLS code, in progress, is written in Mojo on top of it).
+only (the TLS 1.3 code, in progress, is written in Mojo on top of it, with
+post-quantum X25519MLKEM768 key exchange by default).
 No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
 parser. The pixi dependencies are the pinned toolchain, **Mojo 1.2.0
 (2016d0cd)**, and AWS-LC 5.12.0 (conda-forge `aws-lc`). It runs on the stock release compiler; no patched compiler is

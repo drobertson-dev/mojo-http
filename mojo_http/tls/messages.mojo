@@ -53,8 +53,13 @@ comptime ALERT_MISSING_EXTENSION = 109
 comptime ALERT_NO_APPLICATION_PROTOCOL = 120
 
 comptime NEED_HELLO_RETRY = -1
-"""Not an alert: the client supports X25519 but sent no X25519 key share,
-so the server must ask again with a HelloRetryRequest."""
+"""Not an alert: the client supports a group we use but sent no key share
+for it, so the server must ask again with a HelloRetryRequest (for
+`Negotiated.group`)."""
+
+comptime _X25519_SHARE = 32
+comptime _X25519MLKEM768_SHARE = 1184 + 32
+"""ML-KEM-768 encapsulation key and X25519 value (see kex.mojo)."""
 
 comptime MAX_CLIENT_HELLO = 16 * 1024
 """Largest ClientHello accepted (real ones are 0.5-2 KB, about 1.5 KB with a
@@ -141,6 +146,8 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
     """OFFER_SIG_* bits from signature_algorithms."""
     var x25519_share_off: Int
     """The client's 32-byte X25519 key share, or 0."""
+    var hybrid_share_off: Int
+    """The client's 1216-byte X25519MLKEM768 key share, or 0."""
     var alpn_off: Int
     var alpn_len: Int
     """The ProtocolNameList, if ALPN was offered."""
@@ -154,7 +161,7 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, False, False, False, False)
+        return Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, False, False, False, False)
 
 
 def _suite_bit(id: Int) -> Int:
@@ -286,9 +293,13 @@ def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> I
                 seen_groups[n] = group
                 n += 1
             if group == GROUP_X25519:
-                if key.end - key.pos != 32:
+                if key.end - key.pos != _X25519_SHARE:
                     return ALERT_ILLEGAL_PARAMETER
                 ch.x25519_share_off = key.pos
+            elif group == GROUP_X25519MLKEM768:
+                if key.end - key.pos != _X25519MLKEM768_SHARE:
+                    return ALERT_ILLEGAL_PARAMETER
+                ch.hybrid_share_off = key.pos
         if not shares.ok:
             return ALERT_DECODE_ERROR
     elif ext_type == EXT_ALPN:
@@ -330,6 +341,11 @@ struct Negotiated(ImplicitlyCopyable, TrivialRegisterPassable):
 
     var suite: Int
     """IANA code of the cipher suite."""
+    var group: Int
+    """The key exchange group (also the one to ask for on NEED_HELLO_RETRY)."""
+    var share_off: Int
+    var share_len: Int
+    """The client's key share for `group`, offset into the message."""
     var sig_scheme: Int
     var alpn_off: Int
     var alpn_len: Int
@@ -344,11 +360,11 @@ def negotiate(
     mut chosen: Negotiated,
 ) -> Int:
     """Choose the suite (AES-128-GCM, then ChaCha20-Poly1305, then
-    AES-256-GCM), the X25519 key exchange, the certificate's signature
-    scheme and an ALPN protocol from `alpn_preference` (a ProtocolNameList
-    in wire format, most preferred first). 0, NEED_HELLO_RETRY, or the alert
-    to send."""
-    chosen = Negotiated(0, 0, 0, 0)
+    AES-256-GCM), the key exchange (the post-quantum hybrid X25519MLKEM768
+    whenever offered, else X25519), the certificate's signature scheme and an
+    ALPN protocol from `alpn_preference` (a ProtocolNameList in wire format,
+    most preferred first). 0, NEED_HELLO_RETRY, or the alert to send."""
+    chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     if ch.suites & OFFER_AES_128_GCM:
         chosen.suite = 0x1301
     elif ch.suites & OFFER_CHACHA20:
@@ -364,11 +380,23 @@ def negotiate(
         var found = _choose_alpn(msg, ch, alpn_preference, chosen)
         if not found:
             return ALERT_NO_APPLICATION_PROTOCOL
-    if ch.x25519_share_off == 0:
-        if ch.groups & OFFER_GROUP_X25519:
-            return NEED_HELLO_RETRY
-        return ALERT_HANDSHAKE_FAILURE
-    return 0
+    if ch.hybrid_share_off != 0:
+        chosen.group = GROUP_X25519MLKEM768
+        chosen.share_off = ch.hybrid_share_off
+        chosen.share_len = _X25519MLKEM768_SHARE
+        return 0
+    if ch.x25519_share_off != 0:
+        chosen.group = GROUP_X25519
+        chosen.share_off = ch.x25519_share_off
+        chosen.share_len = _X25519_SHARE
+        return 0
+    if ch.groups & OFFER_GROUP_X25519MLKEM768:
+        chosen.group = GROUP_X25519MLKEM768
+        return NEED_HELLO_RETRY
+    if ch.groups & OFFER_GROUP_X25519:
+        chosen.group = GROUP_X25519
+        return NEED_HELLO_RETRY
+    return ALERT_HANDSHAKE_FAILURE
 
 
 def _choose_alpn(msg: Int, ch: ClientHello, preference: StringSpan, mut chosen: Negotiated) -> Bool:
@@ -402,12 +430,15 @@ def build_server_hello(
     session_id: Int,
     session_id_len: Int,
     suite: Int,
-    x25519_public: Int,
+    group: Int,
+    share: Int,
+    share_len: Int,
 ):
     """Append a ServerHello (RFC 8446 4.1.3) selecting TLS 1.3, `suite` and
-    X25519 with the server's 32-byte `x25519_public` key share, echoing the
-    client's legacy session id."""
-    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + 36) + (4 + 2)
+    `group` with the server's key share, echoing the client's legacy session
+    id."""
+    var key_share_len = 4 + share_len
+    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + key_share_len) + (4 + 2)
     buf.append_byte(UInt8(HS_SERVER_HELLO))
     _append_u24(buf, body_len)
     _append_u16(buf, 0x0303)  # legacy_version
@@ -416,12 +447,12 @@ def build_server_hello(
     buf.append(session_id, session_id_len)
     _append_u16(buf, suite)
     buf.append_byte(0)  # legacy_compression_method
-    _append_u16(buf, (4 + 36) + (4 + 2))
+    _append_u16(buf, (4 + key_share_len) + (4 + 2))
     _append_u16(buf, EXT_KEY_SHARE)
-    _append_u16(buf, 36)
-    _append_u16(buf, GROUP_X25519)
-    _append_u16(buf, 32)
-    buf.append(x25519_public, 32)
+    _append_u16(buf, key_share_len)
+    _append_u16(buf, group)
+    _append_u16(buf, share_len)
+    buf.append(share, share_len)
     _append_u16(buf, EXT_SUPPORTED_VERSIONS)
     _append_u16(buf, 2)
     _append_u16(buf, TLS13)

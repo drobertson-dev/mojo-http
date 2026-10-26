@@ -218,9 +218,12 @@ def test_openssl_client_hello() raises:
     )
     assert_equal(text_at(msg, ch.sni_off, ch.sni_len), "example.test")
     assert_equal(text_at(msg, ch.alpn_off, ch.alpn_len), H2_THEN_HTTP11)
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate(Int(msg.unsafe_ptr()), ch, SIG_ECDSA_SECP256R1_SHA256, HTTP11, chosen), 0)
     assert_equal(chosen.suite, 0x1301)
+    assert_equal(chosen.group, 0x11EC)  # post-quantum hybrid, offered first
+    assert_equal(chosen.share_len, 1216)
+    assert_true(chosen.share_off == ch.hybrid_share_off and ch.hybrid_share_off != 0)
     assert_equal(text_at(msg, chosen.alpn_off, chosen.alpn_len), "http/1.1")
     assert_equal(negotiate(Int(msg.unsafe_ptr()), ch, SIG_ECDSA_SECP256R1_SHA256, H2_THEN_HTTP11, chosen), 0)
     assert_equal(text_at(msg, chosen.alpn_off, chosen.alpn_len), "h2")
@@ -276,7 +279,7 @@ def test_corrupted_bytes_never_crash() raises:
 
 def test_minimal_hello_and_negotiation() raises:
     var msg = hello(aes128(), standard_exts())
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate_code(msg, HTTP11, chosen), 0)
     assert_equal(chosen.suite, 0x1301)
     assert_equal(chosen.sig_scheme, 0x0403)
@@ -320,6 +323,25 @@ def test_bad_x25519_share_rejected() raises:
     assert_equal(parse_code(hello(aes128(), e)), ALERT_ILLEGAL_PARAMETER)
 
 
+def test_bad_hybrid_share_rejected() raises:
+    var e = List[UInt8]()
+    ext(e, 43, versions_13())
+    var groups = List[Int]()
+    groups.append(0x11EC)
+    ext(e, 10, vec16(groups))
+    var sigs = List[Int]()
+    sigs.append(0x0403)
+    ext(e, 13, vec16(sigs))
+    var share = List[UInt8]()  # one byte short of 1184 + 32
+    put16(share, 4 + 1215)
+    put16(share, 0x11EC)
+    put16(share, 1215)
+    for _ in range(1215):
+        share.append(7)
+    ext(e, 51, share)
+    assert_equal(parse_code(hello(aes128(), e)), ALERT_ILLEGAL_PARAMETER)
+
+
 def test_pre_shared_key_must_be_last() raises:
     var e = List[UInt8]()
     var psk = List[UInt8]()
@@ -342,7 +364,7 @@ def test_grease_is_ignored() raises:
     for x in standard_exts():
         e.append(x)
     var msg = hello(suites, e)
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate_code(msg, HTTP11, chosen), 0)
     assert_equal(chosen.suite, 0x1301)
 
@@ -364,7 +386,7 @@ def test_hello_retry_needed_without_x25519_share() raises:
     for _ in range(65):
         share.append(4)
     ext(e, 51, share)
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate_code(hello(aes128(), e), HTTP11, chosen), NEED_HELLO_RETRY)
 
 
@@ -373,14 +395,14 @@ def test_alpn_without_common_protocol() raises:
     for x in standard_exts():
         e.append(x)
     var msg = hello(aes128(), e)
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate_code(msg, "\x02h3", chosen), ALERT_NO_APPLICATION_PROTOCOL)
 
 
 def test_no_common_suite_or_signature() raises:
     var ccm = List[Int]()
     ccm.append(0x1304)  # TLS_AES_128_CCM_SHA256: not supported
-    var chosen = Negotiated(0, 0, 0, 0)
+    var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     assert_equal(negotiate_code(hello(ccm, standard_exts()), HTTP11, chosen), ALERT_HANDSHAKE_FAILURE)
     var e = List[UInt8]()
     ext(e, 43, versions_13())
@@ -415,7 +437,9 @@ def test_server_hello_bytes() raises:
         sid.append(0xAA)
         key.append(UInt8(0x40 + i))
     var out = ByteBuf(256)
-    build_server_hello(out, Int(random.unsafe_ptr()), Int(sid.unsafe_ptr()), 32, 0x1301, Int(key.unsafe_ptr()))
+    build_server_hello(
+        out, Int(random.unsafe_ptr()), Int(sid.unsafe_ptr()), 32, 0x1301, 0x001D, Int(key.unsafe_ptr()), 32
+    )
     var got = bytes_in(out)
     # RFC 8446 4.1.3: type 2, length 118; legacy_version 0303; random;
     # session id echo (32 bytes); suite 1301; compression 00; extensions
