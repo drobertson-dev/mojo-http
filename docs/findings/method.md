@@ -38,6 +38,8 @@ building on them. A second copy of either approach would have found far less.
 - Give the sanitizer lane a deliberate failure to detect before trusting it.
 - Compare performance in interleaved A/B runs on the same machine; check
   whether a ceiling moves for other servers too before blaming one.
+- Before benchmarking, check that nothing else is using the host: VMs
+  share its cores (correction 10).
 - Turn on every sanitizer check that's cheap. Stack-use-after-return was off
   on macOS (Linux checks it by default); enabling it found C14.
 - When a reduction keeps landing on a different bug, keep reducing: the List
@@ -67,3 +69,9 @@ Claims made here that turned out wrong or overstated, in the order found:
 8. Connection buffer footprint as the cause of a slowdown: not the cause.
 9. A crasher "fixed" by Mojo 1.2.0 had simply never run its coroutine
    (compiler C10).
+10. The first Linux benchmark (one worker 159-183k req/s, Go 51-75k) ran
+    while the other project's VM was rebuilding LLVM/MLIR on the same host;
+    on an idle host the same commands give 640k and 210k (performance P8).
+11. "Mojo has no conditional type aliases": the 1.2 standard library's
+    `platform_type_map` is one (it wraps the conditional in `downcast` to a
+    trait); the other project used it first. The poller now does too.

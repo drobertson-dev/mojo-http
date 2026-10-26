@@ -353,11 +353,20 @@ on macOS (thread contention on socket calls; see `bench/README.md`).
   microbenchmarks equal or faster, HTTP throughput unchanged). The
   envelope rules all stay (see above).
 - 2026-10-25: Linux support. The I/O driver talks to a `Poller` facade whose
-  methods pick the backend with `comptime if` (Mojo has no conditional type
-  aliases or top-level `comptime if`); kqueue and epoll are plain function
-  modules over a caller-owned event buffer, with readiness bits shared in
-  `platform/readiness.mojo` (MODULARITY step 1). Linux testing runs in an
+  methods pick the backend with `comptime if`; kqueue and epoll are plain
+  function modules over a caller-owned event buffer, with readiness bits
+  shared in `platform/readiness.mojo` (MODULARITY step 1). (Superseded the
+  same day, below.) Linux testing runs in an
   OrbStack VM rather than Docker. Turning on stack-use-after-return checks
   in the ASAN lane found two compiler bugs (envelope rule 10, probes p18 and
   c07): `Optional`s and bounds-checked indexing stay out of a coroutine's
   first state, in `@no_inline` sync helpers.
+- 2026-10-25: after reviewing the http-mojo lab's Linux port, which selects
+  its backend with the standard library's `platform_type_map`: the facade is
+  replaced by a `PollerBackend` trait (`platform/readiness.mojo`) implemented
+  by `KqueuePoller` and `EpollPoller`, and `Poller` is now
+  `platform_type_map[Trait=PollerBackend, linux=EpollPoller,
+  macos=KqueuePoller]`. Dispatch stays static; throughput unchanged. The
+  earlier note that Mojo has no conditional type aliases was wrong. Linux
+  benchmark numbers were re-measured on an idle host (see bench/README.md,
+  "Corrected").

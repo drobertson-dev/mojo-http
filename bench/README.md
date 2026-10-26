@@ -202,27 +202,51 @@ single run; the timer row now includes the stale-timer bookkeeping.
 
 ## Linux (epoll) sanity check (2026-10-25)
 
-OrbStack VM on the same M4: Ubuntu 24.04 arm64, kernel 7.2, 9 vCPUs. Server,
-`httpload` (cross-compiled, `GOOS=linux GOARCH=arm64`) and Go reference server
-all inside the VM, 64 connections, hello world, 5 s runs. A check that the
-epoll backend performs, not a benchmark: the client competes for the same
-vCPUs and the VM's scheduling is not a dedicated machine's.
+OrbStack VM on the same M4: Ubuntu 24.04 arm64, kernel 7.2, 9 vCPUs, no CPU
+quota. Server, `httpload` (cross-compiled, `GOOS=linux GOARCH=arm64`) and Go
+reference server all inside the VM, hello world, 5 s runs, two passes each,
+with the host otherwise idle. The client shares the VM's vCPUs, so these are
+the limits of this setup, not of the servers.
+
+64 connections, one client process:
 
 | Server | Pipelining | req/s | p50 / p99 |
 |---|---|---|---|
-| Mojo, 1 worker | 1 | 159-183k (4 runs) | 0.27-0.31 / 1.2 ms |
-| Mojo, 1 worker | 8 | 257k | 1.75 / 5.2 ms |
-| Mojo, 4 workers | 1 | 384k | 0.07 / 1.7 ms |
-| Mojo, 4 workers | 8 | 862k | 0.54 / 2.1 ms |
-| Go, GOMAXPROCS=1 | 1 | 51-75k (4 runs) | 0.02-0.09 / 9.4-12 ms |
-| Go, GOMAXPROCS=4 | 1 | 88k | 0.52 / 4.9 ms |
+| Mojo, 1 worker | 1 | 639-651k | 82 / 240 us |
+| Mojo, 1 worker | 8 | 867-873k | 0.54 / 1.4 ms |
+| Mojo, 4 workers | 1 | 1.16-1.23M | 40 / 240-270 us |
+| Mojo, 4 workers | 8 | 2.65-2.72M | 0.19 / 0.48 ms |
+| Go, GOMAXPROCS=1 | 1 | 209-214k | 0.18 / 2.8-3.0 ms |
+| Go, GOMAXPROCS=1 | 8 | 293-299k | 1.6 / 5.1-6.0 ms |
+| Go, GOMAXPROCS=4 | 1 | 320-323k | 0.09 / 3.5-3.6 ms |
+| Go, GOMAXPROCS=4 | 8 | 418-424k | 0.60 / 6.8-7.0 ms |
 
-Four workers go well past the ~200k ceiling every server hits on macOS, which
-supports reading that ceiling as the macOS host's (P1 in
-`docs/findings/performance.md`). Go's numbers here are far below its macOS
-ones (173k at GOMAXPROCS=1) with a steady ~10 ms p99; not investigated, so no
-Linux comparison with Go is claimed until it runs on real machines with a
-separate client.
+Server CPU per response (`/proc/<pid>/stat`), and the http-mojo lab's load
+shape (16 connections from four client processes):
+
+| Workers | Load | req/s | user / sys us per response |
+|---|---|---|---|
+| 1 | 4 x 4 connections | 467k | 0.42 / 1.56 |
+| 1 | 1 x 64 | 680k | 0.38 / 0.91 |
+| 2 | 4 x 4 | 458k | 0.41 / 1.59 |
+| 2 | 1 x 64 | 1.17M | 0.42 / 1.12 |
+| 4 | 4 x 4 | 614k | 0.51 / 1.56 |
+| 4 | 1 x 64 | 1.24M | 0.60 / 1.68 |
+
+Linux's network path is far cheaper than macOS's (~1.3-2 us of server CPU
+per response against ~4.3 us), so the user-space work shows: one Mojo worker
+serves about three times what Go `net/http` does on one core, and four about
+3.8 times Go on four. The lab's server at the 4 x 4 shape spends 2.1 us per
+response (its thread CPU time), about the same as this one. Their published
+throughput is lower, plausibly because their VM's four-core quota is shared
+by client and server and their client verifies every response byte; the two
+were not measured side by side.
+
+**Corrected.** The first version of this section (committed earlier the same
+day) reported 159-183k req/s for one worker, 384k for four and 51-75k for Go:
+those runs overlapped the lab's ~40-minute LLVM/MLIR rebuild in its own VM on
+the same host, so both servers were starved of CPU, Go most of all. Rerun on
+an idle host, the same commands give the numbers above.
 
 ## Ideas queued (measure first)
 

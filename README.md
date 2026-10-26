@@ -104,11 +104,12 @@ caveats in [`bench/README.md`](bench/README.md)):
   req/s for every server tried on one machine, Go included: the shared host
   and loopback stack are the limit there, so multi-worker HTTP scaling needs
   a separate client machine to measure.
-- Linux sanity check (an OrbStack VM on the same M4, 9 vCPUs, load generator
-  inside the VM): ~160-180k req/s on one worker and ~384k on four; pipelined
-  x8 ~257k and ~862k. The macOS ceiling near 200k is not there, which fits
-  the host diagnosis above. Not a benchmark: proper Linux numbers need real
-  machines and a separate client.
+- Linux (an OrbStack VM on the same M4, 9 vCPUs, load generator inside the
+  VM): ~640k req/s on one worker and ~1.2M on four, against Go `net/http` at
+  ~210k (one core) and ~320k (four); pipelined x8 ~870k and ~2.7M. Server CPU
+  per response is 1.3-2 us there, against ~4.3 us on macOS. The macOS ceiling
+  near 200k is gone, which fits the host diagnosis above. Proper Linux
+  numbers still need real machines and a separate client.
 
 ## Architecture
 

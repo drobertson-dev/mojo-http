@@ -1,10 +1,9 @@
-"""epoll backend (Linux) for `Poller` (see `poller.mojo`).
+"""epoll backend (Linux): `EpollPoller` (see `poller.mojo`).
 
-Plain functions over an epoll descriptor and a caller-owned event buffer of
-`EP_EVENT_BYTES`-byte slots. Each socket is registered once, edge-triggered
-(`EPOLLET`) for input, peer half-close (`EPOLLRDHUP`) and, when asked, output,
-matching the kqueue backend's semantics. Cross-thread wakeups use an eventfd
-registered with token 0; `ep_wait` drains it.
+Each socket is registered once, edge-triggered (`EPOLLET`) for input, peer
+half-close (`EPOLLRDHUP`) and, when asked, output, matching the kqueue
+backend's semantics. Cross-thread wakeups use an eventfd
+registered with token 0; `EpollPoller.wait` drains it.
 
 `struct epoll_event` is `{u32 events; u64 data}`: packed (12 bytes) on x86-64
 and naturally aligned (16 bytes, data at offset 8) elsewhere, so fields are
@@ -15,7 +14,7 @@ from std.ffi import external_call, c_int, c_uint
 from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget
 
-from .readiness import READABLE, WRITABLE, HANGUP, ERROR
+from .readiness import READABLE, WRITABLE, HANGUP, ERROR, PollerBackend, EventBuffer
 from .socket import EINTR, errno
 
 comptime EPOLL_CTL_ADD = c_int(1)
@@ -84,82 +83,109 @@ def _ctl(ep: c_int, op: c_int, fd: Int, events: UInt32, data: UInt64) -> c_int:
     return rc
 
 
-def ep_open(mut wake_fd: c_int) -> c_int:
-    """A new epoll instance with its wakeup eventfd registered (token 0), or
-    -1. The eventfd is returned through `wake_fd`."""
-    var ep = external_call["epoll_create1", c_int](EPOLL_CLOEXEC)
-    if ep < 0:
-        return ep
-    wake_fd = external_call["eventfd", c_int](c_uint(0), EFD_CLOEXEC | EFD_NONBLOCK)
-    if wake_fd < 0 or _ctl(ep, EPOLL_CTL_ADD, Int(wake_fd), EPOLLIN, 0) != 0:
-        _ = external_call["close", c_int](ep)
-        return -1
-    return ep
-
-
-def ep_register(ep: c_int, fd: Int, token: Int, want_write: Bool) -> Bool:
-    var events = EPOLLIN | EPOLLRDHUP | EPOLLET
-    if want_write:
-        events |= EPOLLOUT
-    return _ctl(ep, EPOLL_CTL_ADD, fd, events, UInt64(token)) == 0
-
-
-def ep_deregister(ep: c_int, fd: Int):
-    _ = _ctl(ep, EPOLL_CTL_DEL, fd, 0, 0)
-
-
-def ep_wake(wake_fd: c_int):
-    _ = external_call["eventfd_write", c_int](wake_fd, UInt64(1))
-
-
 @fieldwise_init
 struct _TimeSpec(TrivialRegisterPassable):
     var sec: Int64
     var nsec: Int64
 
 
-def ep_wait(ep: c_int, wake_fd: c_int, events: Int, cap: Int, timeout_ns: Int) -> Int:
-    """Wait up to `timeout_ns` (-1 forever, 0 poll). Returns the number of
-    events, 0 on EINTR, or -errno. Wakeup events (token 0) are drained here
-    and still counted; callers skip token 0."""
-    var ts = _TimeSpec(Int64(timeout_ns // 1_000_000_000), Int64(timeout_ns % 1_000_000_000))
-    var ts_addr = 0 if timeout_ns < 0 else Int(Pointer(to=ts))
-    # epoll_pwait2 (Linux 5.11+) takes a timespec; fall back to epoll_wait's
-    # milliseconds, rounded up so short timers don't spin.
-    var n = Int(external_call["epoll_pwait2", c_int](ep, events, c_int(cap), ts_addr, 0))
-    _ = ts  # keep the timespec alive across the call
-    if n < 0 and errno() == ENOSYS:
-        var ms = -1 if timeout_ns < 0 else (timeout_ns + 999_999) // 1_000_000
-        n = Int(external_call["epoll_wait", c_int](ep, events, c_int(cap), c_int(ms)))
-    if n < 0:
-        var e = errno()
-        return 0 if e == EINTR else -e
-    var i = 0
-    while i < n:
-        if ep_token(events, i) == 0:
-            var counter = UInt64(0)
-            _ = external_call["eventfd_read", c_int](wake_fd, Int(Pointer(to=counter)))
-            _ = counter
-        i += 1
-    return n
+struct EpollPoller(PollerBackend):
+    """`PollerBackend` over epoll (Linux)."""
 
+    var fd: c_int
+    var wake_fd: c_int
+    """eventfd registered under token 0; `wait` drains it."""
+    var _events: EventBuffer
+    var _cap: Int
+    var _last_error: Int
 
-@always_inline
-def ep_token(events: Int, i: Int) -> Int:
-    """Token of event `i`, or 0 for the internal wakeup event."""
-    return Int(_load_u64(events + i * EP_EVENT_BYTES + _DATA_OFFSET))
+    def __init__(out self, capacity: Int) raises:
+        var ep = external_call["epoll_create1", c_int](EPOLL_CLOEXEC)
+        if ep < 0:
+            raise Error(String("epoll_create1: errno ", errno()))
+        var wake = external_call["eventfd", c_int](c_uint(0), EFD_CLOEXEC | EFD_NONBLOCK)
+        if wake < 0 or _ctl(ep, EPOLL_CTL_ADD, Int(wake), EPOLLIN, 0) != 0:
+            var e = errno()
+            if wake >= 0:
+                _ = external_call["close", c_int](wake)
+            _ = external_call["close", c_int](ep)
+            raise Error(String("epoll wakeup eventfd: errno ", e))
+        self.fd = ep
+        self.wake_fd = wake
+        self._events = EventBuffer(capacity * EP_EVENT_BYTES)
+        self._cap = capacity
+        self._last_error = 0
 
+    def __deinit__(deinit self):
+        if self.fd >= 0:
+            _ = external_call["close", c_int](self.fd)
+        _ = external_call["close", c_int](self.wake_fd)
 
-@always_inline
-def ep_readiness(events: Int, i: Int) -> Int:
-    var ev = _load_u32(events + i * EP_EVENT_BYTES)
-    var r = 0
-    if (ev & EPOLLIN) != 0:
-        r |= READABLE
-    if (ev & EPOLLOUT) != 0:
-        r |= WRITABLE
-    if (ev & (EPOLLHUP | EPOLLRDHUP)) != 0:
-        r |= HANGUP
-    if (ev & EPOLLERR) != 0:
-        r |= ERROR
-    return r
+    def register(self, fd: Int, token: Int, want_write: Bool) -> Bool:
+        var events = EPOLLIN | EPOLLRDHUP | EPOLLET
+        if want_write:
+            events |= EPOLLOUT
+        return _ctl(self.fd, EPOLL_CTL_ADD, fd, events, UInt64(token)) == 0
+
+    def deregister(self, fd: Int, had_write: Bool):
+        _ = _ctl(self.fd, EPOLL_CTL_DEL, fd, 0, 0)
+
+    def wake(self):
+        _ = external_call["eventfd_write", c_int](self.wake_fd, UInt64(1))
+
+    def wait(mut self, timeout_ns: Int) -> Int:
+        """Wakeup events (token 0) are drained here and still counted;
+        callers skip token 0."""
+        var events = self._events.addr()
+        var ts = _TimeSpec(Int64(timeout_ns // 1_000_000_000), Int64(timeout_ns % 1_000_000_000))
+        var ts_addr = 0 if timeout_ns < 0 else Int(Pointer(to=ts))
+        # epoll_pwait2 (Linux 5.11+) takes a timespec; fall back to
+        # epoll_wait's milliseconds, rounded up so short timers don't spin.
+        var n = Int(external_call["epoll_pwait2", c_int](self.fd, events, c_int(self._cap), ts_addr, 0))
+        _ = ts  # keep the timespec alive across the call
+        if n < 0 and errno() == ENOSYS:
+            var ms = -1 if timeout_ns < 0 else (timeout_ns + 999_999) // 1_000_000
+            n = Int(external_call["epoll_wait", c_int](self.fd, events, c_int(self._cap), c_int(ms)))
+        if n < 0:
+            var e = errno()
+            if e == EINTR:
+                return 0
+            self._last_error = e
+            return -1
+        var i = 0
+        while i < n:
+            if self.token(i) == 0:
+                var counter = UInt64(0)
+                _ = external_call["eventfd_read", c_int](self.wake_fd, Int(Pointer(to=counter)))
+                _ = counter
+            i += 1
+        return n
+
+    def last_error(self) -> Int:
+        return self._last_error
+
+    @always_inline
+    def token(self, i: Int) -> Int:
+        return Int(_load_u64(self._events.addr() + i * EP_EVENT_BYTES + _DATA_OFFSET))
+
+    @always_inline
+    def readiness(self, i: Int) -> Int:
+        var ev = _load_u32(self._events.addr() + i * EP_EVENT_BYTES)
+        var r = 0
+        if (ev & EPOLLIN) != 0:
+            r |= READABLE
+        if (ev & EPOLLOUT) != 0:
+            r |= WRITABLE
+        if (ev & (EPOLLHUP | EPOLLRDHUP)) != 0:
+            r |= HANGUP
+        if (ev & EPOLLERR) != 0:
+            r |= ERROR
+        return r
+
+    def descriptor(self) -> Int:
+        return Int(self.fd)
+
+    def release_descriptor(mut self) -> Int:
+        var fd = Int(self.fd)
+        self.fd = -1
+        return fd

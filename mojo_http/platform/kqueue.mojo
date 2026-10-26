@@ -1,19 +1,18 @@
-"""kqueue backend (macOS/BSD) for `Poller` (see `poller.mojo`).
+"""kqueue backend (macOS/BSD): `KqueuePoller` (see `poller.mojo`).
 
-Plain functions over a kqueue descriptor and a caller-owned event buffer of
-`KQ_EVENT_BYTES`-byte slots. Registration is edge-triggered (`EV_CLEAR`):
-an event is reported once per state change, so the owner tracks readiness and
-only waits after an operation actually returned EAGAIN. Cross-thread wakeups
-use an `EVFILT_USER` event, reported with token 0.
+Registration is edge-triggered (`EV_CLEAR`): an event is reported once per
+state change, so the owner tracks readiness and only waits after an operation
+actually returned EAGAIN. Cross-thread wakeups use an `EVFILT_USER` event,
+reported with token 0.
 
 All calls go through `kevent64`: a kqueue used with `kevent64` rejects the
 plain `kevent` interface, and only `kevent64` offers KEVENT_FLAG_IMMEDIATE
-(see `kq_wait`).
+(see `KqueuePoller.wait`).
 """
 
 from std.ffi import external_call, c_int
 
-from .readiness import READABLE, WRITABLE, HANGUP, ERROR
+from .readiness import READABLE, WRITABLE, HANGUP, ERROR, PollerBackend, EventBuffer
 from .socket import EINTR, errno
 
 comptime EVFILT_READ = Int16(-1)
@@ -102,58 +101,100 @@ def _apply(kq: c_int, ev: KEvent) -> Int:
     return rc
 
 
-def kq_open() -> c_int:
-    """A new kqueue with its wakeup event installed, or -1."""
-    var kq = external_call["kqueue", c_int]()
-    if kq < 0:
-        return kq
-    _ = _apply(kq, KEvent(WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0))
-    return kq
+struct KqueuePoller(PollerBackend):
+    """`PollerBackend` over kqueue (macOS/BSD)."""
 
+    var fd: c_int
+    var _events: EventBuffer
+    var _cap: Int
+    var _last_error: Int
 
-def kq_register(kq: c_int, fd: Int, token: Int, want_write: Bool) -> Bool:
-    """Watch `fd` for readability (and writability), edge-triggered.
+    def __init__(out self, capacity: Int) raises:
+        var kq = external_call["kqueue", c_int]()
+        if kq < 0:
+            raise Error(String("kqueue: errno ", errno()))
+        _ = _apply(kq, KEvent(WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0))
+        self.fd = kq
+        self._events = EventBuffer(capacity * KQ_EVENT_BYTES)
+        self._cap = capacity
+        self._last_error = 0
 
-    macOS rejects EVFILT_WRITE (EINVAL) on a socket that is neither connected
-    nor connecting, e.g. a listening socket, so listeners register read
-    interest only and `connect` registers after connect() has started."""
-    var changes = Array[KEvent, 2](
-        fill=KEvent(UInt64(fd), EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, UInt64(token))
-    )
-    changes[1] = KEvent(UInt64(fd), EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, UInt64(token))
-    var n = 2 if want_write else 1
-    var rc = _kevent(kq, Int(changes.unsafe_ptr()), n, 0, 0, 0)
-    _ = changes^  # keep alive past the call (see _apply)
-    return rc == 0
+    def __deinit__(deinit self):
+        if self.fd >= 0:
+            _ = external_call["close", c_int](self.fd)
 
+    def register(self, fd: Int, token: Int, want_write: Bool) -> Bool:
+        """macOS rejects EVFILT_WRITE (EINVAL) on a socket that is neither
+        connected nor connecting, e.g. a listening socket, so listeners
+        register read interest only and `connect` registers after connect()
+        has started."""
+        var changes = Array[KEvent, 2](
+            fill=KEvent(UInt64(fd), EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, UInt64(token))
+        )
+        changes[1] = KEvent(UInt64(fd), EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, UInt64(token))
+        var n = 2 if want_write else 1
+        var rc = _kevent(self.fd, Int(changes.unsafe_ptr()), n, 0, 0, 0)
+        _ = changes^  # keep alive past the call (see _apply)
+        return rc == 0
 
-def kq_deregister(kq: c_int, fd: Int, had_write: Bool):
-    var changes = Array[KEvent, 2](fill=KEvent(UInt64(fd), EVFILT_READ, EV_DELETE, 0, 0, 0))
-    changes[1] = KEvent(UInt64(fd), EVFILT_WRITE, EV_DELETE, 0, 0, 0)
-    var n = 2 if had_write else 1
-    _ = _kevent(kq, Int(changes.unsafe_ptr()), n, 0, 0, 0)
-    _ = changes^  # keep alive past the call (see _apply)
+    def deregister(self, fd: Int, had_write: Bool):
+        var changes = Array[KEvent, 2](fill=KEvent(UInt64(fd), EVFILT_READ, EV_DELETE, 0, 0, 0))
+        changes[1] = KEvent(UInt64(fd), EVFILT_WRITE, EV_DELETE, 0, 0, 0)
+        var n = 2 if had_write else 1
+        _ = _kevent(self.fd, Int(changes.unsafe_ptr()), n, 0, 0, 0)
+        _ = changes^  # keep alive past the call (see _apply)
 
+    def wake(self):
+        _ = _apply(self.fd, KEvent(WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0))
 
-def kq_wake(kq: c_int):
-    _ = _apply(kq, KEvent(WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0))
+    def wait(mut self, timeout_ns: Int) -> Int:
+        var ts = TimeSpec(Int64(timeout_ns // 1_000_000_000), Int64(timeout_ns % 1_000_000_000))
+        var ts_addr = 0 if timeout_ns <= 0 else Int(Pointer(to=ts))
+        # A zero timespec is not a cheap poll: on macOS 27 an empty queue
+        # still sleeps ~11 us (wall; ~0.8 us CPU). KEVENT_FLAG_IMMEDIATE
+        # returns at once (~0.1 us) and still reports pending events.
+        var flags = KEVENT_FLAG_IMMEDIATE if timeout_ns == 0 else UInt32(0)
+        var n = _kevent(self.fd, 0, 0, self._events.addr(), self._cap, ts_addr, flags)
+        _ = ts  # keep the timespec alive across the call
+        if n < 0:
+            var e = errno()
+            if e == EINTR:
+                return 0
+            self._last_error = e
+            return -1
+        return n
 
+    def last_error(self) -> Int:
+        return self._last_error
 
-def kq_wait(kq: c_int, events: Int, cap: Int, timeout_ns: Int) -> Int:
-    """Wait up to `timeout_ns` (-1 forever, 0 poll). Returns the number of
-    events, 0 on EINTR, or -errno."""
-    var ts = TimeSpec(Int64(timeout_ns // 1_000_000_000), Int64(timeout_ns % 1_000_000_000))
-    var ts_addr = 0 if timeout_ns <= 0 else Int(Pointer(to=ts))
-    # A zero timespec is not a cheap poll: on macOS 27 an empty queue still
-    # sleeps ~11 us (wall; ~0.8 us CPU). KEVENT_FLAG_IMMEDIATE returns at once
-    # (~0.1 us) and still reports pending events.
-    var flags = KEVENT_FLAG_IMMEDIATE if timeout_ns == 0 else UInt32(0)
-    var n = _kevent(kq, 0, 0, events, cap, ts_addr, flags)
-    _ = ts  # keep the timespec alive across the call
-    if n < 0:
-        var e = errno()
-        return 0 if e == EINTR else -e
-    return n
+    @always_inline
+    def token(self, i: Int) -> Int:
+        var ev = _event(self._events.addr(), i)
+        if ev.filter == EVFILT_USER:
+            return 0
+        return Int(ev.udata)
+
+    @always_inline
+    def readiness(self, i: Int) -> Int:
+        var ev = _event(self._events.addr(), i)
+        var r = 0
+        if ev.filter == EVFILT_READ:
+            r |= READABLE
+        elif ev.filter == EVFILT_WRITE:
+            r |= WRITABLE
+        if (ev.flags & EV_EOF) != 0:
+            r |= HANGUP
+        if (ev.flags & EV_ERROR) != 0:
+            r |= ERROR
+        return r
+
+    def descriptor(self) -> Int:
+        return Int(self.fd)
+
+    def release_descriptor(mut self) -> Int:
+        var fd = Int(self.fd)
+        self.fd = -1
+        return fd
 
 
 @always_inline
@@ -161,27 +202,3 @@ def _event(events: Int, i: Int) -> KEvent:
     return Pointer[KEvent, ImmUntrackedOrigin](
         unsafe_from_address=events + i * KQ_EVENT_BYTES
     )[]
-
-
-@always_inline
-def kq_token(events: Int, i: Int) -> Int:
-    """Token of event `i`, or 0 for the internal wakeup event."""
-    var ev = _event(events, i)
-    if ev.filter == EVFILT_USER:
-        return 0
-    return Int(ev.udata)
-
-
-@always_inline
-def kq_readiness(events: Int, i: Int) -> Int:
-    var ev = _event(events, i)
-    var r = 0
-    if ev.filter == EVFILT_READ:
-        r |= READABLE
-    elif ev.filter == EVFILT_WRITE:
-        r |= WRITABLE
-    if (ev.flags & EV_EOF) != 0:
-        r |= HANGUP
-    if (ev.flags & EV_ERROR) != 0:
-        r |= ERROR
-    return r

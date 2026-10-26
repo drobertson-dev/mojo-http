@@ -92,3 +92,7 @@ crash) is probably this too.
   req/s, four 384k, four pipelined x8 862k; no ~200k ceiling as on macOS.
   Go's `net/http` measured oddly low there (66-75k at GOMAXPROCS=1, ~10 ms
   p99); not investigated.
+  **Corrected (same evening):** those runs overlapped your LLVM/MLIR rebuild
+  on the same host. On an idle host: one worker ~640k, four ~1.2M, four
+  pipelined x8 ~2.7M; Go ~210k at GOMAXPROCS=1 and ~320k at 4. See
+  handoff 8.

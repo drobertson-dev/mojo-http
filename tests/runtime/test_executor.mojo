@@ -369,12 +369,12 @@ __async def nap() -> Int:
 
 
 def test_poll_failure_stops_run() raises:
-    # A hard kevent failure must end `run` with the errno, not spin forever.
+    # A hard poll failure must end `run` with the errno, not spin forever.
     var rt = Runtime()
     var ex = rt.executor()
-    var kq = ex[].io.poller.fd
-    _ = external_call["close", c_int](kq)
-    ex[].io.poller.fd = -1  # teardown must not close a reused descriptor
+    # Teardown must not close the descriptor again (it may be reused).
+    var fd = ex[].io.poller.release_descriptor()
+    _ = external_call["close", c_int](c_int(fd))
     rt.spawn(nap()).detach()
     assert_false(rt.run())
     assert_equal(ex[].io_error, 9)  # EBADF

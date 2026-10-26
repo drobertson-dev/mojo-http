@@ -19,10 +19,11 @@ runtime today, and the runtime can be used without HTTP.
 
 ## What is not separate yet
 
-1. **The I/O backend is chosen at compile time only.** Since 2026-10-25
-   `runtime/io.mojo` talks to `platform/poller.mojo`, which selects kqueue or
-   epoll per platform, but `Poller` is a concrete struct, not an interface,
-   and both backends assume edge-triggered readiness.
+1. **The I/O backend is chosen per platform only.** Since 2026-10-25
+   backends implement a `PollerBackend` trait and `platform/poller.mojo`
+   picks kqueue or epoll per platform, but `IoDriver` uses that choice
+   directly rather than taking the backend as a parameter, and both backends
+   assume edge-triggered readiness.
 2. **The application interface is this server's.** A handler is a synchronous
    `def(Request, Response)`; `Request`/`Response` are handles into the
    connection's internals; streaming is a compile-time-selected producer.
@@ -34,12 +35,15 @@ runtime today, and the runtime can be used without HTTP.
 ## Steps
 
 1. **A backend interface inside `runtime/io`.** Register, deregister, wait,
-   and iterate events by token, implemented by kqueue and epoll. *Partly
-   done (2026-10-25):* `Poller` is that interface for readiness backends,
-   with each backend a module of plain functions and the choice made by
-   `comptime if` in each method (Mojo 1.2 has no conditional type aliases).
-   A trait with the backend as a type parameter of the I/O driver would let
-   an application pick one (say, a `poll` fallback). Design it so
+   and iterate events by token, implemented by kqueue and epoll. *Mostly
+   done (2026-10-25):* the `PollerBackend` trait (`platform/readiness.mojo`)
+   is that interface for readiness backends; `KqueuePoller` and
+   `EpollPoller` implement it, and `Poller` picks one with the standard
+   library's `platform_type_map` (an idea from the http-mojo lab's port).
+   What remains is making the backend a type parameter of `IoDriver` (and so
+   of the executor), defaulting to `Poller`, so an application can choose
+   one (say, a `poll` fallback); a default type parameter of that form works
+   on 1.2.0. Design it so
    a completion-based backend (io_uring) can fit later: there the kernel owns
    a buffer while an operation is in flight, so cancellation must wait for the
    completion, or the buffer must move into the operation. Keeping operation

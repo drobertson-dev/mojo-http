@@ -542,7 +542,7 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     False when the poll itself failed (errno recorded in `io_error`)."""
     var n = ex[].io.poller.wait(timeout_ns)
     if n < 0:
-        ex[].io_error = ex[].io.poller.last_error
+        ex[].io_error = ex[].io.poller.last_error()
         return False
     if n == 0:
         return True

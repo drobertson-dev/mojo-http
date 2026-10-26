@@ -64,14 +64,20 @@ noise; spawn + join 82 -> 67 ns, channel round trip 44 -> 27 ns; timer insert
   Shrinking the buffers cut memory 37% and left the slowdown in place.
   **Corrected**: not the cause.
 
-## P8. On Linux the 200k ceiling is gone
+## P8. On Linux the 200k ceiling is gone, and so is most of the kernel cost
 
-First Linux numbers (2026-10-25), in an OrbStack VM on the same M4 with the
-load generator inside the VM: 159-183k req/s on one worker and 384k on
-four for ordinary keep-alive requests, 862k pipelined x8 on four. Four
-workers going well past the ~200k that every server reached on macOS
-supports P1: that ceiling was the macOS host. A sanity check, not a
-benchmark; Go's server measured oddly low in the same VM (66-75k at
-GOMAXPROCS=1, with a steady ~10 ms p99), uninvestigated, so no Linux
-comparison with Go is claimed. Details: [`bench/README.md`](../../bench/README.md).
+In an OrbStack VM on the same M4 (load generator inside the VM, host idle):
+~640k req/s on one worker and ~1.2M on four for ordinary keep-alive
+requests, 2.7M pipelined x8 on four; Go `net/http` ~210k on one core and
+~320k on four. Server CPU per response is 1.3-2 us (0.4-0.6 us of it user
+space), against ~4.3 us on macOS, so the user-space difference between the
+servers becomes the throughput difference. Four workers going far past the
+~200k that every server reached on macOS confirms P1: that ceiling was the
+macOS host. At the same load shape the lab's server costs about the same per
+response (2.1 us against 1.98). Details: [`bench/README.md`](../../bench/README.md).
 
+**Corrected.** The first Linux numbers recorded here (159-183k on one
+worker, 51-75k for Go, with Go called "oddly low") were measured while the
+lab's VM rebuilt LLVM/MLIR on the same host for about 40 minutes. Both
+servers were starved of CPU. The two VMs share the Mac's cores, so a
+benchmark in one is only valid while the other is idle.
