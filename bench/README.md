@@ -327,7 +327,28 @@ TLS adds about 0.25 us of server CPU per keep-alive response here (record
 sealing and opening through AWS-LC). A full handshake with post-quantum key
 exchange and an ECDSA signature costs about 80 us of server CPU, against
 Go's 175 us; Go's figure includes sending session tickets, which this
-server doesn't do yet.
+server didn't do yet.
+
+### Resumption (2026-10-26)
+
+Same VM and method, 4 workers / GOMAXPROCS=4, a new connection per request,
+3 s runs, two rounds interleaved. Both servers now send a session ticket on
+every connection; `httpload -tls CA -close -resume` shares a client session
+cache, so every connection after the first ticket resumes (counted from
+`DidResume`: all but a handful per run). Host load 3.7-5 (the compiler
+lab's machine was running), so compare within this table only; the full
+handshakes ran faster than in the table above.
+
+| Server | Handshake | Rate | Server CPU each (user) |
+|---|---|---|---|
+| mojo_http | full | 19.3-21.8k/s | 62-74 us (52-61) |
+| mojo_http | resumed | 24.1-27.8k/s | 53-61 us (42-48) |
+| Go | full | 9.5-9.6k/s | 144 us (128-129) |
+| Go | resumed | 11.1-11.2k/s | 117-123 us (103-108) |
+
+Resumption saves about 10 us here, mostly the ECDSA signature and the
+certificate's bytes; the post-quantum key exchange, which resumption still
+runs (psk_dhe_ke), and the TCP setup and teardown dominate what remains.
 
 ## Ideas queued (measure first)
 

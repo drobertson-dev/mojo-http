@@ -131,3 +131,19 @@ the kernel hashes each new connection to one of them (400 connections over
 four sockets: 92/99/102/107). On macOS 27 every connection went to the
 socket bound last (40 of 40). So per-worker listeners can only spread load
 on Linux; on macOS workers share one listener. (2026-10-26.)
+
+## R13. Closing with unread input resets the connection, alert and all
+
+A server that sends a fatal TLS alert and closes while the peer is still
+sending leaves unread data in its receive buffer, so the kernel answers the
+close with a reset instead of a FIN. A reset can make the peer's kernel
+drop data it has not read yet, the alert included, and the peer's next
+write fails. tlsfuzzer's padded-Finished probe (192 KB of padding, refused
+at the first record's header) showed it on Linux with the server under
+ASAN: the client's send failed, and its runner never matched our alert.
+The fix is a lingering close, as HTTP servers do it: after the alert,
+`shutdown(SHUT_WR)`, then read and drop until the peer closes, up to 1 MB
+and the connection's deadline (`_drain` in `mojo_http/tls/session.mojo`).
+macOS didn't show it in the same run, which fits a larger receive buffer
+absorbing the rest. The HTTP layer has the same exposure when it answers
+an oversized upload with 413 and closes; not handled yet. (2026-10-26.)

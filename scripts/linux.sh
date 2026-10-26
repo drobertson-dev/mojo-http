@@ -11,6 +11,7 @@
 #   orb create ubuntu:noble mojo-http-linux
 #   orb -m mojo-http-linux sh -c 'curl -fsSL https://pixi.sh/install.sh | sh'
 #   orb -m mojo-http-linux sudo apt-get install -y build-essential
+#   orb -m mojo-http-linux sudo apt-get install -y python3-venv git   # tlsfuzzer
 # (Mojo links through the system C toolchain on Linux.)
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

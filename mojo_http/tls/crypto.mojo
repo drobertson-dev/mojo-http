@@ -30,6 +30,13 @@ def aead_aes_128_gcm() -> Int:
     return external_call["EVP_aead_aes_128_gcm", Int]()
 
 
+def aead_xchacha20_poly1305() -> Int:
+    """ChaCha20-Poly1305 with 24-byte nonces, safe to choose at random
+    (session tickets). AWS-LC allows one context to be used from several
+    threads at once."""
+    return external_call["EVP_aead_xchacha20_poly1305", Int]()
+
+
 def aead_aes_128_gcm_tls13() -> Int:
     """AES-128-GCM that also enforces TLS 1.3's nonce rules."""
     return external_call["EVP_aead_aes_128_gcm_tls13", Int]()
@@ -49,6 +56,10 @@ def sha256() -> Int:
 
 def sha384() -> Int:
     return external_call["EVP_sha384", Int]()
+
+
+def sha512() -> Int:
+    return external_call["EVP_sha512", Int]()
 
 
 # --------------------------------------------------------------------------
@@ -205,11 +216,20 @@ struct HashState(Movable):
     def current(self, dst: Int) -> Int:
         """The hash of everything so far, into `dst`, leaving this state
         unchanged: the length, or -1."""
+        return self.current_with(0, 0, dst)
+
+    def current_with(self, extra: Int, n: Int, dst: Int) -> Int:
+        """The hash of everything so far followed by `n` more bytes, leaving
+        this state unchanged (for a PSK binder over a truncated ClientHello):
+        the length, or -1."""
         var copy = external_call["EVP_MD_CTX_new", Int]()
         if copy == 0:
             return -1
         var result = -1
-        if external_call["EVP_MD_CTX_copy_ex", c_int](copy, self._ctx) == 1:
+        var ok = external_call["EVP_MD_CTX_copy_ex", c_int](copy, self._ctx) == 1
+        if ok and n > 0:
+            ok = external_call["EVP_DigestUpdate", c_int](copy, extra, n) == 1
+        if ok:
             var out_len = UInt32(0)
             if external_call["EVP_DigestFinal_ex", c_int](copy, dst, Int(Pointer(to=out_len))) == 1:
                 result = Int(out_len)

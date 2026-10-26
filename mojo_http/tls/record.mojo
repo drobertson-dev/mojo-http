@@ -110,8 +110,10 @@ struct RecordKeys(Movable):
     def open(mut self, record: Int, length: Int, mut content_type: Int) -> Int:
         """Decrypt the record at `record` (header, then `length` payload
         bytes) in place: the content length at `record + HEADER_LEN`, with
-        its real type in `content_type`; -1 if it doesn't authenticate or
-        is malformed (bad_record_mac), -2 if too long (record_overflow)."""
+        its real type in `content_type`. -1 if it doesn't authenticate
+        (bad_record_mac), -2 if the plaintext with its type and padding is
+        over 2^14 + 1 bytes (record_overflow), -3 if it is all zeros, with no
+        content type (unexpected_message; RFC 8446 5.4)."""
         if length < AEAD_TAG_LEN + 1 or self.seq == ~UInt64(0):
             return -1
         var nonce = Array[UInt8, IV_LEN](fill=0)
@@ -122,14 +124,14 @@ struct RecordKeys(Movable):
         if n < 0:
             return -1
         self.seq += 1
+        if n > MAX_PLAINTEXT + 1:
+            return -2
         # Strip the zero padding; the last non-zero byte is the real type.
         var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=body)
         var i = n - 1
         while i >= 0 and p[unsafe_offset=i] == 0:
             i -= 1
         if i < 0:
-            return -1  # no content type (unexpected_message; treated as bad)
+            return -3
         content_type = Int(p[unsafe_offset=i])
-        if i > MAX_PLAINTEXT:
-            return -2
         return i

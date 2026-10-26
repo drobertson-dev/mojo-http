@@ -1,9 +1,10 @@
-# Server-side key exchange (mojo_http/tls/kex.mojo): X25519 and the
-# post-quantum hybrid X25519MLKEM768. A client is simulated with AWS-LC's
-# ML-KEM key generation and decapsulation and X25519; both sides must reach
-# the same secret. The full interop check is a real handshake with OpenSSL.
+# Server-side key exchange (mojo_http/tls/kex.mojo): X25519, the
+# post-quantum hybrid X25519MLKEM768 and P-256. A client is simulated with
+# AWS-LC's ML-KEM key generation and decapsulation, X25519 and P-256 ECDH;
+# both sides must reach the same secret. The full interop check is a real
+# handshake with OpenSSL.
 
-from std.ffi import external_call
+from std.ffi import c_int, external_call
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
 from mojo_http.tls.crypto import X25519_LEN, ct_equal, x25519, x25519_public
@@ -16,11 +17,19 @@ from mojo_http.tls.kex import (
     MLKEM768_ENCAPS_KEY,
     MLKEM_SHARED,
     MlKem768KeyPair,
+    P256_SECRET,
+    P256_SHARE,
     mlkem768_encapsulate,
     server_key_exchange,
     shared_secret_len,
 )
-from mojo_http.tls.messages import GROUP_X25519, GROUP_X25519MLKEM768, ClientHello, parse_client_hello
+from mojo_http.tls.messages import (
+    GROUP_SECP256R1,
+    GROUP_X25519,
+    GROUP_X25519MLKEM768,
+    ClientHello,
+    parse_client_hello,
+)
 
 
 def addr(b: List[UInt8]) -> Int:
@@ -103,6 +112,55 @@ def test_x25519_exchange_agrees() raises:
     _ = client_secret^
 
 
+struct P256Client(Movable):
+    """A P-256 key pair through AWS-LC, standing in for a client."""
+
+    var key: Int
+
+    def __init__(out self) raises:
+        self.key = external_call["EC_KEY_new_by_curve_name", Int](c_int(415))
+        if self.key == 0 or external_call["EC_KEY_generate_key", c_int](self.key) != 1:
+            raise Error("P-256 key generation failed")
+
+    def __deinit__(deinit self):
+        external_call["EC_KEY_free", NoneType](self.key)
+
+    def public(self, dst: Int):
+        var group = external_call["EC_group_p256", Int]()
+        var point = external_call["EC_KEY_get0_public_key", Int](self.key)
+        _ = external_call["EC_POINT_point2oct", Int](group, point, c_int(4), dst, P256_SHARE, 0)
+
+    def agree(self, peer_share: Int, dst: Int) -> Bool:
+        var group = external_call["EC_group_p256", Int]()
+        var peer = external_call["EC_POINT_new", Int](group)
+        var ok = external_call["EC_POINT_oct2point", c_int](group, peer, peer_share, P256_SHARE, 0) == 1
+        ok = ok and external_call["ECDH_compute_key", c_int](dst, P256_SECRET, peer, self.key, 0) == P256_SECRET
+        external_call["EC_POINT_free", NoneType](peer)
+        return ok
+
+
+def test_p256_exchange_agrees() raises:
+    var client = P256Client()
+    var share = List[UInt8](length=P256_SHARE, fill=0)
+    client.public(addr(share))
+    assert_equal(Int(share[0]), 4)
+    var server_share = List[UInt8](length=MAX_SERVER_SHARE, fill=0)
+    var server_secret = List[UInt8](length=MAX_SHARED, fill=0)
+    assert_equal(
+        server_key_exchange(GROUP_SECP256R1, addr(share), P256_SHARE, addr(server_share), addr(server_secret)),
+        P256_SHARE,
+    )
+    assert_equal(shared_secret_len(GROUP_SECP256R1), 32)
+    assert_equal(Int(server_share[0]), 4)
+    var client_secret = List[UInt8](length=P256_SECRET, fill=0)
+    assert_true(client.agree(addr(server_share), addr(client_secret)))
+    assert_true(ct_equal(addr(server_secret), addr(client_secret), P256_SECRET))
+    _ = share^
+    _ = server_share^
+    _ = server_secret^
+    _ = client_secret^
+
+
 def test_bad_client_shares_rejected() raises:
     var share_dst = List[UInt8](length=MAX_SERVER_SHARE, fill=0)
     var secret = List[UInt8](length=MAX_SHARED, fill=0)
@@ -116,8 +174,23 @@ def test_bad_client_shares_rejected() raises:
     # An all-zero X25519 value gives an all-zero secret: refused.
     var zero = List[UInt8](length=X25519_LEN, fill=0)
     assert_equal(server_key_exchange(GROUP_X25519, addr(zero), 32, addr(share_dst), addr(secret)), -1)
-    # A group we don't implement.
-    assert_equal(server_key_exchange(0x0017, addr(zero), 32, addr(share_dst), addr(secret)), -1)
+    # A group we don't implement (P-384).
+    assert_equal(server_key_exchange(0x0018, addr(zero), 32, addr(share_dst), addr(secret)), -1)
+    # P-256: a point off the curve, a compressed point, a wrong length.
+    var off_curve = List[UInt8](length=P256_SHARE, fill=1)
+    off_curve[0] = 4
+    assert_equal(server_key_exchange(GROUP_SECP256R1, addr(off_curve), P256_SHARE, addr(share_dst), addr(secret)), -1)
+    var p256 = P256Client()
+    var good = List[UInt8](length=P256_SHARE, fill=0)
+    p256.public(addr(good))
+    var compressed = good.copy()
+    compressed[0] = 2 + (compressed[P256_SHARE - 1] & 1)
+    assert_equal(server_key_exchange(GROUP_SECP256R1, addr(compressed), P256_SHARE, addr(share_dst), addr(secret)), -1)
+    assert_equal(server_key_exchange(GROUP_SECP256R1, addr(good), P256_SHARE - 1, addr(share_dst), addr(secret)), -1)
+    assert_equal(server_key_exchange(GROUP_SECP256R1, addr(good), P256_SHARE, addr(share_dst), addr(secret)), P256_SHARE)
+    _ = off_curve^
+    _ = compressed^
+    _ = good^
     _ = short^
     _ = bad^
     _ = zero^

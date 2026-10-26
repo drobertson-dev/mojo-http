@@ -13,6 +13,8 @@ otherwise the alert to send.
 
 from mojo_http.http.buffer import ByteBuf
 
+from .crypto import HashState, sha256
+
 # Handshake message types (RFC 8446 4)
 comptime HS_CLIENT_HELLO = 1
 comptime HS_SERVER_HELLO = 2
@@ -34,6 +36,7 @@ comptime EXT_SUPPORTED_VERSIONS = 43
 comptime EXT_COOKIE = 44
 comptime EXT_PSK_KEY_EXCHANGE_MODES = 45
 comptime EXT_KEY_SHARE = 51
+comptime EXT_PADDING = 21
 
 comptime TLS13 = 0x0304
 comptime GROUP_X25519 = 0x001D
@@ -43,6 +46,8 @@ comptime GROUP_X25519MLKEM768 = 0x11EC
 # Signature schemes (RFC 8446 4.2.3)
 comptime SIG_ECDSA_SECP256R1_SHA256 = 0x0403
 comptime SIG_RSA_PSS_RSAE_SHA256 = 0x0804
+comptime SIG_RSA_PSS_RSAE_SHA384 = 0x0805
+comptime SIG_RSA_PSS_RSAE_SHA512 = 0x0806
 
 # Alerts (RFC 8446 6.2, RFC 7301)
 comptime ALERT_CLOSE_NOTIFY = 0
@@ -66,11 +71,14 @@ for it, so the server must ask again with a HelloRetryRequest (for
 comptime _X25519_SHARE = 32
 comptime _X25519MLKEM768_SHARE = 1184 + 32
 """ML-KEM-768 encapsulation key and X25519 value (see kex.mojo)."""
+comptime _P256_SHARE = 65
+"""An uncompressed point: 0x04, x, y."""
 
-comptime MAX_CLIENT_HELLO = 16 * 1024
-"""Largest ClientHello accepted (real ones are 0.5-2 KB, about 1.5 KB with a
-post-quantum key share)."""
-comptime MAX_EXTENSIONS = 64
+comptime MAX_CLIENT_HELLO = 128 * 1024
+"""Largest ClientHello accepted (OpenSSL's limit is about the same). Real
+ones are 0.5-2 KB (about 1.5 KB with a post-quantum key share); conformance
+suites send up to 64 KB extensions full of unknown values, which must be
+skipped, not refused."""
 
 # Bits for the suites, groups and signature schemes a client offered that
 # this server can use.
@@ -82,6 +90,8 @@ comptime OFFER_GROUP_SECP256R1 = 2
 comptime OFFER_GROUP_X25519MLKEM768 = 4
 comptime OFFER_SIG_ECDSA_P256 = 1
 comptime OFFER_SIG_RSA_PSS_SHA256 = 2
+comptime OFFER_SIG_RSA_PSS_SHA384 = 4
+comptime OFFER_SIG_RSA_PSS_SHA512 = 8
 
 
 struct _Reader(ImplicitlyCopyable, TrivialRegisterPassable):
@@ -154,6 +164,20 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
     """The client's 32-byte X25519 key share, or 0."""
     var hybrid_share_off: Int
     """The client's 1216-byte X25519MLKEM768 key share, or 0."""
+    var p256_share_off: Int
+    """The client's 65-byte P-256 key share, or 0."""
+    var psk_dhe: Bool
+    """psk_key_exchange_modes offered psk_dhe_ke (resumption with a fresh
+    key exchange; the only mode this server accepts)."""
+    var psk_identities_off: Int
+    var psk_identities_len: Int
+    """The PskIdentity list of pre_shared_key, if offered."""
+    var psk_binders_off: Int
+    """Where the binders list (with its length) starts: the ClientHello is
+    hashed up to here for the binders (RFC 8446 4.2.11.2)."""
+    var psk_binders_len: Int
+    var early_data: Bool
+    """early_data offered: 0-RTT data may follow, to be skipped."""
     var alpn_off: Int
     var alpn_len: Int
     """The ProtocolNameList, if ALPN was offered."""
@@ -167,7 +191,7 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, False, False, False, False)
+        return Self(0, 0, 0, 0, 0, 0, 0, 0, False, 0, 0, 0, 0, False, 0, 0, 0, 0, False, False, False, False)
 
 
 def _suite_bit(id: Int) -> Int:
@@ -195,6 +219,10 @@ def _sig_bit(id: Int) -> Int:
         return OFFER_SIG_ECDSA_P256
     if id == SIG_RSA_PSS_RSAE_SHA256:
         return OFFER_SIG_RSA_PSS_SHA256
+    if id == SIG_RSA_PSS_RSAE_SHA384:
+        return OFFER_SIG_RSA_PSS_SHA384
+    if id == SIG_RSA_PSS_RSAE_SHA512:
+        return OFFER_SIG_RSA_PSS_SHA512
     return 0
 
 
@@ -207,7 +235,10 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
     var r = _Reader(msg, 0, msg_len)
     if r.u8() != HS_CLIENT_HELLO or r.u24() != msg_len - 4:
         return ALERT_DECODE_ERROR
-    _ = r.u16()  # legacy_version: 1.3 negotiates through supported_versions
+    # legacy_version: 1.3 negotiates through supported_versions, but SSL 3.0
+    # and below must be refused (RFC 8446 D.5).
+    if r.u16() < 0x0301:
+        return ALERT_PROTOCOL_VERSION
     _ = r.take(32)  # random
     var sid = r.sub(1)
     ch.session_id_off = sid.pos
@@ -226,27 +257,33 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
     # TLS 1.3: exactly one compression method, "null".
     if comp.end - comp.pos != 1 or comp.u8() != 0:
         return ALERT_ILLEGAL_PARAMETER
-    var seen = Array[Int, MAX_EXTENSIONS](fill=0)
-    var count = 0
+    # One bit per extension type: duplicates are found in one pass however
+    # many extensions there are.
+    var seen = Array[UInt64, 1024](fill=0)
+    var groups_ext = _Reader(msg, 0, 0)
+    var shares_ext = _Reader(msg, 0, 0)
     while exts.ok and exts.pos < exts.end:
         var ext_type = exts.u16()
         var body = exts.sub(2)
         if not body.ok:
             return ALERT_DECODE_ERROR
-        if count == MAX_EXTENSIONS:
-            return ALERT_DECODE_ERROR
-        for i in range(count):
-            if seen[i] == ext_type:
-                return ALERT_ILLEGAL_PARAMETER  # each type at most once
-        seen[count] = ext_type
-        count += 1
+        var bit = UInt64(1) << UInt64(ext_type & 63)
+        if (seen[ext_type >> 6] & bit) != 0:
+            return ALERT_ILLEGAL_PARAMETER  # each type at most once
+        seen[ext_type >> 6] |= bit
         if ext_type == EXT_PRE_SHARED_KEY and exts.pos != exts.end:
             return ALERT_ILLEGAL_PARAMETER  # must be the last extension
+        if ext_type == EXT_SUPPORTED_GROUPS:
+            groups_ext = body
+        elif ext_type == EXT_KEY_SHARE:
+            shares_ext = body
         var code = _parse_extension(ext_type, body, ch)
         if code != 0:
             return code
     if not exts.ok:
         return ALERT_DECODE_ERROR
+    if ch.saw_key_share and ch.saw_groups and not _shares_match_groups(shares_ext, groups_ext):
+        return ALERT_ILLEGAL_PARAMETER
     if not ch.tls13:
         return ALERT_PROTOCOL_VERSION  # no TLS 1.3 offered; 1.2 isn't supported
     if not ch.saw_sigs:
@@ -258,7 +295,58 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
     return 0
 
 
-def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> Int:
+def hello_retry_digest(msg: Int, msg_len: Int, dst: Int) -> Bool:
+    """SHA-256 of what a ClientHello must keep after a HelloRetryRequest
+    (RFC 8446 4.1.2): everything but the key shares, early_data, cookie,
+    pre_shared_key and padding, which may change. For an already parsed
+    hello; 32 bytes into `dst`."""
+    var r = _Reader(msg, 4, msg_len)
+    _ = r.u16()
+    _ = r.take(32)
+    _ = r.sub(1)
+    _ = r.sub(2)
+    _ = r.sub(1)
+    var fixed_end = r.pos
+    var h = HashState()
+    var ok = h.start(sha256()) and h.update(msg + 4, fixed_end - 4)
+    var exts = r.sub(2)
+    while ok and exts.ok and exts.pos < exts.end:
+        var start = exts.pos
+        var ext_type = exts.u16()
+        _ = exts.sub(2)
+        if ext_type == EXT_KEY_SHARE:
+            ok = h.update(msg + start, 2)  # its place stays; the shares change
+        elif ext_type != EXT_EARLY_DATA and ext_type != EXT_COOKIE and ext_type != EXT_PRE_SHARED_KEY and ext_type != EXT_PADDING:
+            ok = h.update(msg + start, exts.pos - start)
+    return ok and h.current(dst) == 32
+
+
+def _shares_match_groups(shares_ext: _Reader, groups_ext: _Reader) -> Bool:
+    """Each key share is for a group in supported_groups, at most one per
+    group (RFC 8446 4.2.8). One bit per group: linear in the lists' sizes.
+    Both extensions were validated already."""
+    var shares = shares_ext
+    var groups = groups_ext
+    var offered = Array[UInt64, 1024](fill=0)
+    var g = groups.sub(2)
+    while g.ok and g.pos < g.end:
+        var id = g.u16()
+        offered[id >> 6] |= UInt64(1) << UInt64(id & 63)
+    var list = shares.sub(2)
+    while list.ok and list.pos < list.end:
+        var id = list.u16()
+        _ = list.sub(2)
+        var bit = UInt64(1) << UInt64(id & 63)
+        if (offered[id >> 6] & bit) == 0:
+            return False  # not offered, or a second share for it
+        offered[id >> 6] &= ~bit
+    return True
+
+
+def _parse_extension(ext_type: Int, extension: _Reader, mut ch: ClientHello) -> Int:
+    # A local copy, not a `var` argument: with optimization on, a second
+    # `sub` on a mutated `var` argument here read a stale copy (C16).
+    var body = extension
     if ext_type == EXT_SUPPORTED_VERSIONS:
         var v = body.sub(1)
         if not v.ok or not body.done() or (v.end - v.pos) % 2 != 0 or v.end == v.pos:
@@ -285,19 +373,14 @@ def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> I
         if not shares.ok or not body.done():
             return ALERT_DECODE_ERROR
         ch.saw_key_share = True
-        var seen_groups = Array[Int, 16](fill=0)
-        var n = 0
         while shares.ok and shares.pos < shares.end:
             var group = shares.u16()
             var key = shares.sub(2)
-            if not key.ok or key.end == key.pos:
+            if not key.ok:
                 return ALERT_DECODE_ERROR
-            for i in range(n):
-                if seen_groups[i] == group:
-                    return ALERT_ILLEGAL_PARAMETER  # one share per group
-            if n < 16:
-                seen_groups[n] = group
-                n += 1
+            if key.end == key.pos:
+                return ALERT_ILLEGAL_PARAMETER  # no key: wrong size for any group
+            # (A second share for one group is refused with the groups check.)
             if group == GROUP_X25519:
                 if key.end - key.pos != _X25519_SHARE:
                     return ALERT_ILLEGAL_PARAMETER
@@ -306,6 +389,10 @@ def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> I
                 if key.end - key.pos != _X25519MLKEM768_SHARE:
                     return ALERT_ILLEGAL_PARAMETER
                 ch.hybrid_share_off = key.pos
+            elif group == GROUP_SECP256R1:
+                if key.end - key.pos != _P256_SHARE:
+                    return ALERT_ILLEGAL_PARAMETER
+                ch.p256_share_off = key.pos
         if not shares.ok:
             return ALERT_DECODE_ERROR
     elif ext_type == EXT_ALPN:
@@ -336,8 +423,47 @@ def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> I
                 ch.sni_len = host.end - host.pos
         if not names.ok:
             return ALERT_DECODE_ERROR
-    # Everything else (GREASE, PSK, early data, cookies, ...) is ignored: no
-    # resumption or 0-RTT yet, and unknown extensions must be skipped.
+    elif ext_type == EXT_EARLY_DATA:
+        if not body.done():
+            return ALERT_DECODE_ERROR  # empty in a ClientHello
+        ch.early_data = True
+    elif ext_type == EXT_PSK_KEY_EXCHANGE_MODES:
+        var modes = body.sub(1)
+        if not modes.ok or not body.done() or modes.end == modes.pos:
+            return ALERT_DECODE_ERROR
+        while modes.pos < modes.end:
+            if modes.u8() == 1:  # psk_dhe_ke
+                ch.psk_dhe = True
+    elif ext_type == EXT_PRE_SHARED_KEY:
+        var ids = body.sub(2)
+        if not ids.ok or ids.end == ids.pos:
+            return ALERT_DECODE_ERROR
+        ch.psk_identities_off = ids.pos
+        ch.psk_identities_len = ids.end - ids.pos
+        var n_ids = 0
+        while ids.ok and ids.pos < ids.end:
+            var identity = ids.sub(2)
+            _ = ids.take(4)  # obfuscated_ticket_age
+            if not identity.ok or identity.end == identity.pos:
+                return ALERT_DECODE_ERROR
+            n_ids += 1
+        if not ids.ok:
+            return ALERT_DECODE_ERROR
+        ch.psk_binders_off = body.pos
+        var binders = body.sub(2)
+        if not binders.ok or not body.done():
+            return ALERT_DECODE_ERROR
+        var n_binders = 0
+        while binders.ok and binders.pos < binders.end:
+            var b = binders.sub(1)
+            if not b.ok or b.end - b.pos < 32:
+                return ALERT_DECODE_ERROR
+            n_binders += 1
+        if not binders.ok or n_binders != n_ids:
+            return ALERT_ILLEGAL_PARAMETER
+        ch.psk_binders_len = binders.end - ch.psk_binders_off
+    # Everything else (GREASE, cookies, ...) is ignored: unknown extensions
+    # must be skipped.
     return 0
 
 
@@ -366,8 +492,9 @@ def negotiate(
     mut chosen: Negotiated,
 ) -> Int:
     """Choose the suite (AES-128-GCM, then ChaCha20-Poly1305, then
-    AES-256-GCM), the key exchange (the post-quantum hybrid X25519MLKEM768
-    whenever offered, else X25519), the certificate's signature scheme and an
+    AES-256-GCM), the key exchange (the first of X25519MLKEM768, X25519 and
+    P-256 the client sent a share for; with none, a HelloRetryRequest for
+    the first of them it supports), the certificate's signature scheme and an
     ALPN protocol from `alpn_preference` (a ProtocolNameList in wire format,
     most preferred first). 0, NEED_HELLO_RETRY, or the alert to send."""
     chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
@@ -379,9 +506,21 @@ def negotiate(
         chosen.suite = 0x1302
     else:
         return ALERT_HANDSHAKE_FAILURE
-    if _sig_bit(cert_sig_scheme) == 0 or (ch.sigs & _sig_bit(cert_sig_scheme)) == 0:
+    if cert_sig_scheme == SIG_RSA_PSS_RSAE_SHA256:
+        # An RSA key signs RSA-PSS with SHA-256, -384 or -512: the first of
+        # those the client takes.
+        if ch.sigs & OFFER_SIG_RSA_PSS_SHA256:
+            chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA256
+        elif ch.sigs & OFFER_SIG_RSA_PSS_SHA384:
+            chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA384
+        elif ch.sigs & OFFER_SIG_RSA_PSS_SHA512:
+            chosen.sig_scheme = SIG_RSA_PSS_RSAE_SHA512
+        else:
+            return ALERT_HANDSHAKE_FAILURE
+    elif _sig_bit(cert_sig_scheme) == 0 or (ch.sigs & _sig_bit(cert_sig_scheme)) == 0:
         return ALERT_HANDSHAKE_FAILURE
-    chosen.sig_scheme = cert_sig_scheme
+    else:
+        chosen.sig_scheme = cert_sig_scheme
     if ch.alpn_len > 0:
         var found = _choose_alpn(msg, ch, alpn_preference, chosen)
         if not found:
@@ -396,11 +535,19 @@ def negotiate(
         chosen.share_off = ch.x25519_share_off
         chosen.share_len = _X25519_SHARE
         return 0
+    if ch.p256_share_off != 0:
+        chosen.group = GROUP_SECP256R1
+        chosen.share_off = ch.p256_share_off
+        chosen.share_len = _P256_SHARE
+        return 0
     if ch.groups & OFFER_GROUP_X25519MLKEM768:
         chosen.group = GROUP_X25519MLKEM768
         return NEED_HELLO_RETRY
     if ch.groups & OFFER_GROUP_X25519:
         chosen.group = GROUP_X25519
+        return NEED_HELLO_RETRY
+    if ch.groups & OFFER_GROUP_SECP256R1:
+        chosen.group = GROUP_SECP256R1
         return NEED_HELLO_RETRY
     return ALERT_HANDSHAKE_FAILURE
 
@@ -439,12 +586,15 @@ def build_server_hello(
     group: Int,
     share: Int,
     share_len: Int,
+    psk_identity: Int = -1,
 ):
     """Append a ServerHello (RFC 8446 4.1.3) selecting TLS 1.3, `suite` and
     `group` with the server's key share, echoing the client's legacy session
-    id."""
+    id; and the client's pre-shared key number `psk_identity` when
+    resuming (>= 0)."""
     var key_share_len = 4 + share_len
-    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + key_share_len) + (4 + 2)
+    var psk_ext = 4 + 2 if psk_identity >= 0 else 0
+    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + key_share_len) + (4 + 2) + psk_ext
     buf.append_byte(UInt8(HS_SERVER_HELLO))
     _append_u24(buf, body_len)
     _append_u16(buf, 0x0303)  # legacy_version
@@ -453,7 +603,7 @@ def build_server_hello(
     buf.append(session_id, session_id_len)
     _append_u16(buf, suite)
     buf.append_byte(0)  # legacy_compression_method
-    _append_u16(buf, (4 + key_share_len) + (4 + 2))
+    _append_u16(buf, (4 + key_share_len) + (4 + 2) + psk_ext)
     _append_u16(buf, EXT_KEY_SHARE)
     _append_u16(buf, key_share_len)
     _append_u16(buf, group)
@@ -462,6 +612,10 @@ def build_server_hello(
     _append_u16(buf, EXT_SUPPORTED_VERSIONS)
     _append_u16(buf, 2)
     _append_u16(buf, TLS13)
+    if psk_identity >= 0:
+        _append_u16(buf, EXT_PRE_SHARED_KEY)
+        _append_u16(buf, 2)
+        _append_u16(buf, psk_identity)  # selected_identity
 
 
 def _append_u16(mut buf: ByteBuf, v: Int):
@@ -572,3 +726,55 @@ def build_hello_retry_request(mut buf: ByteBuf, session_id: Int, session_id_len:
     _append_u16(buf, EXT_SUPPORTED_VERSIONS)
     _append_u16(buf, 2)
     _append_u16(buf, TLS13)
+
+
+# --------------------------------------------------------------------------
+# Resumption
+# --------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct PskOffer(ImplicitlyCopyable, TrivialRegisterPassable):
+    """One identity of a ClientHello's pre_shared_key, with its binder
+    (offsets from the start of the message)."""
+
+    var identity_off: Int
+    var identity_len: Int
+    var obfuscated_age: Int
+    var binder_off: Int
+    var binder_len: Int
+
+
+def psk_offer(msg: Int, ch: ClientHello, index: Int, mut offer: PskOffer) -> Bool:
+    """The `index`th identity and binder; False past the last. The lists
+    were validated by the parser."""
+    var ids = _Reader(msg, ch.psk_identities_off, ch.psk_identities_off + ch.psk_identities_len)
+    var binders = _Reader(msg, ch.psk_binders_off + 2, ch.psk_binders_off + ch.psk_binders_len)
+    var i = 0
+    while ids.pos < ids.end and binders.pos < binders.end:
+        var identity = ids.sub(2)
+        var age = ids.u16() << 16 | ids.u16()
+        var binder = binders.sub(1)
+        if i == index:
+            offer = PskOffer(identity.pos, identity.end - identity.pos, age, binder.pos, binder.end - binder.pos)
+            return ids.ok and binders.ok
+        i += 1
+    return False
+
+
+def build_new_session_ticket(
+    mut buf: ByteBuf, lifetime: Int, age_add: Int, nonce: Int, nonce_len: Int, ticket: Int, ticket_len: Int
+):
+    """NewSessionTicket (RFC 8446 4.6.1), without extensions (no 0-RTT)."""
+    buf.append_byte(UInt8(HS_NEW_SESSION_TICKET))
+    _append_u24(buf, 4 + 4 + 1 + nonce_len + 2 + ticket_len + 2)
+    _append_u16(buf, (lifetime >> 16) & 0xFFFF)
+    _append_u16(buf, lifetime & 0xFFFF)
+    _append_u16(buf, (age_add >> 16) & 0xFFFF)
+    _append_u16(buf, age_add & 0xFFFF)
+    buf.append_byte(UInt8(nonce_len))
+    buf.append(nonce, nonce_len)
+    _append_u16(buf, ticket_len)
+    buf.append(ticket, ticket_len)
+    _append_u16(buf, 0)
+

@@ -472,8 +472,8 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   with chain and host-name verification, and refusal of TLS 1.2-only and
   unsupported-group clients. All pass on macOS and Linux, also with the
   server under ASAN. Programs that never call `start_tls` don't link AWS-LC.
-  Not yet: session tickets and resumption, 0-RTT, client certificates,
-  kTLS.
+  Not yet (then): session tickets and resumption, 0-RTT, client
+  certificates, kTLS.
 - *HelloRetryRequest done 2026-10-26:* a client whose shares are all for
   groups we don't use is asked for X25519MLKEM768 or X25519 (transcript
   continued from message_hash of the first ClientHello; one compatibility
@@ -487,6 +487,70 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   client's encapsulation key. Tested by a simulated client reaching the
   same secret for both groups, by refusal of malformed and out-of-range
   keys, and by encapsulating to the key a real OpenSSL client sent.
+- *Session tickets and resumption done 2026-10-26* (`mojo_http/tls/ticket.mojo`):
+  one NewSessionTicket per connection, sent with the first response (the
+  resumption secret is known once the server's flight is built, since no
+  client certificate is asked for). Tickets are sealed with
+  XChaCha20-Poly1305 under a random key made with the `TlsConfig` and
+  shared by its workers (random 24-byte nonces, so no limit on how many
+  are issued); they last 2 hours and die with the process. Resumption
+  needs psk_dhe_ke (a fresh key exchange every time, so a ticket only
+  authenticates), checks the binder, takes the ticket's suite (also
+  through a HelloRetryRequest) and skips Certificate and CertificateVerify;
+  an unusable ticket means a full handshake. No 0-RTT, so nothing to
+  replay. Tested by unit tests (round trip, every single-bit corruption,
+  expiry, another key's ticket) and against OpenSSL's binder from a real
+  resumption hello, recomputed in Python; interop adds `s_client
+  -sess_out/-sess_in` (AES-128 and AES-256 suites, after a
+  HelloRetryRequest, and an unusable ticket) and `bssl -session-out/-in`:
+  32 checks, all passing on macOS and Linux, also under ASAN. Records the
+  session makes itself (ticket, KeyUpdate) now wait in `tx` for the next
+  response or are written before `recv` waits, so the ticket costs no
+  extra write. Found compiler bug C16 on the way.
+- *P-256 key exchange done 2026-10-26* (RFC 8446 9.1 requires it; found
+  missing while preparing the conformance run). A usable share is taken
+  as it is, in the order X25519MLKEM768, X25519, P-256; only a hello with
+  none gets a HelloRetryRequest, for the best group it lists. The client's
+  point must be uncompressed and on the curve (AWS-LC checks). RSA
+  certificates now also sign with RSA-PSS SHA-384 or SHA-512 when a client
+  offers only those.
+- *Conformance done 2026-10-26* (`pixi run tlsfuzzer`, scripts/tlsfuzzer.sh):
+  37 of tlsfuzzer's TLS 1.3 scripts (about 2,100 probes, 1,400 of them
+  passing and the rest expected failures) against both certificate types, at a pinned commit, passing on macOS and Linux, also
+  with the server under ASAN. Every probe that fails is listed in
+  `tests/tls/tlsfuzzer-expected.txt` with its reason: a feature left out
+  on purpose (TLS 1.2, psk_ke, P-384/P-521/X448/FFDHE, AES-CCM, other
+  certificate curves). Scripts for features we don't have at all (client
+  certificates, certificate compression, EdDSA, external PSKs) or that need
+  another kind of server (echo, timing harness) aren't run. The first run
+  found and the code now handles: legacy_version of SSL 3.0 or below
+  (protocol_version); an empty alert (unexpected_message); more than 64
+  extensions, now any number up to a 128 KB ClientHello, with one-pass
+  duplicate detection; key shares for groups not in supported_groups, or
+  two for one group (illegal_parameter); an empty key share
+  (illegal_parameter); records interleaved inside a fragmented handshake
+  message, and a KeyUpdate not ending its record (unexpected_message); a
+  second ChangeCipherSpec; plaintext over 2^14 + 1 with padding, and
+  unprotected records over 2^14 (record_overflow); a record with no
+  content type (unexpected_message, not bad_record_mac); SSL 2.0 hellos
+  (refused at the header instead of waiting for a length that never
+  comes); a plaintext alert from a client that can't use our keys (close
+  quietly); rejected 0-RTT data, skipped as RFC 8446 4.2.10 requires (up
+  to 32 KB, then refused); and a second ClientHello that changes more
+  than RFC 8446 4.1.2 allows (illegal_parameter, by comparing a digest of
+  the first). After a fatal alert the server now half-closes and drains
+  what the peer still sends before closing (up to 1 MB), so the close
+  doesn't reset the connection before the peer reads the alert; Linux
+  under ASAN showed that one. BoringSSL's runner (BoGo) is the next suite.
+- *kTLS deferred (2026-10-26).* Measured headroom is small: user-space
+  records cost about 0.25 us per keep-alive response here, the most kTLS
+  could save for small responses, and its software AES-GCM in the kernel
+  is no faster. Its real win is `sendfile` of large bodies without a copy
+  through user space, which this server doesn't do yet. Also, the kernel
+  loads the `tls` module on demand only for callers with CAP_NET_ADMIN, so
+  most deployments would take the fallback path anyway unless the module
+  is loaded. Revisit with static-file serving, where it belongs (with
+  automatic fallback, per the principles).
 
 ### Milestone 9: HTTP/2
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;
@@ -597,3 +661,15 @@ that wait on flow-control windows with wait tokens.
   compile-time spawn thunks until a Mojo release can call async functions
   through pointers.
 
+- 2026-10-26: session tickets sealed with XChaCha20-Poly1305 (random
+  24-byte nonces: no per-key ticket limit, unlike AES-GCM's 2^32) under a
+  per-process key; resumption only with psk_dhe_ke. One ticket per
+  connection, sent with the first response.
+- 2026-10-26: P-256 key exchange added (RFC 8446 requires it). Shares are
+  taken as sent, X25519MLKEM768 first; a HelloRetryRequest only when no
+  share is usable.
+- 2026-10-26: TLS 1.2-era groups in supported_groups are ignored, not
+  refused (tlsfuzzer's strict default would refuse them; JDK 11 clients
+  send them). ClientHellos up to 128 KB, like OpenSSL.
+- 2026-10-26: kTLS deferred to static-file serving (sendfile), where its
+  gain is; for small responses the user-space record cost is ~0.25 us.

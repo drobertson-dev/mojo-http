@@ -21,6 +21,7 @@ from .crypto import (
     hmac,
     sha256,
     sha384,
+    wipe,
 )
 
 comptime MAX_HASH = 48
@@ -119,15 +120,38 @@ struct KeySchedule(Movable):
 
     def start(mut self, s: Suite) raises:
         """Begin at the Early Secret for suite `s`, without a pre-shared key."""
+        var zeros = Array[UInt8, MAX_HASH](fill=0)
+        self.start_psk(s, Int(zeros.unsafe_ptr()), s.hash_len)
+        _ = zeros^
+
+    def start_psk(mut self, s: Suite, psk: Int, psk_len: Int) raises:
+        """Begin at the Early Secret HKDF-Extract(0, PSK) of a resumption."""
         self.s = s
         var h = HashState(s.digest)
         if h.current(Int(self._empty_hash.unsafe_ptr())) != s.hash_len:
             raise Error("hash of the empty transcript failed")
         var zeros = Array[UInt8, MAX_HASH](fill=0)
         var z = Int(zeros.unsafe_ptr())
-        if hkdf_extract(self._secret(), s.digest, z, s.hash_len, z, s.hash_len) != s.hash_len:
+        if hkdf_extract(self._secret(), s.digest, psk, psk_len, z, s.hash_len) != s.hash_len:
             raise Error("HKDF-Extract failed")
         _ = zeros^
+
+    def binder(self, transcript_hash: Int, dst: Int) -> Bool:
+        """At the Early Secret of a resumption: the PSK binder for
+        `transcript_hash` (of the messages up to the ClientHello's binders),
+        a Finished MAC under the key from Derive-Secret(., "res binder", "")
+        (RFC 8446 4.2.11.2)."""
+        var binder_key = Array[UInt8, MAX_HASH](fill=0)
+        var key = Array[UInt8, MAX_HASH](fill=0)
+        var bk = Int(binder_key.unsafe_ptr())
+        var k = Int(key.unsafe_ptr())
+        var ok = derive_secret(bk, self.s, self._secret(), "res binder", Int(self._empty_hash.unsafe_ptr()))
+        ok = ok and finished_key(self.s, bk, k) and finished_mac(self.s, k, transcript_hash, dst)
+        wipe(bk, MAX_HASH)
+        wipe(k, MAX_HASH)
+        _ = binder_key^
+        _ = key^
+        return ok
 
     def wipe(mut self):
         """Forget the current secret."""

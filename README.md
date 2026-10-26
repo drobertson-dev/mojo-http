@@ -8,8 +8,9 @@ server on top.
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
 the operating system's own libraries (sockets, kqueue/epoll, pthreads) through
 FFI, plus [AWS-LC](https://github.com/aws/aws-lc) for cryptographic primitives
-only (the TLS 1.3 code, in progress, is written in Mojo on top of it, with
-post-quantum X25519MLKEM768 key exchange by default).
+only (the TLS 1.3 code is written in Mojo on top of it, with post-quantum
+X25519MLKEM768 key exchange by default and session resumption from
+tickets).
 No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
 parser. The pixi dependencies are the pinned toolchain, **Mojo 1.2.0
 (2016d0cd)**, and AWS-LC 5.12.0 (conda-forge `aws-lc`). It runs on the stock release compiler; no patched compiler is
@@ -60,7 +61,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 76 tests
+pixi run check                 # lint + all 144 tests
 pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
@@ -79,6 +80,7 @@ curl --cacert tests/tls/data/test_ecdsa_cert.pem --resolve example.test:8443:127
 | `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present (needs a build from Mojo source of 2026-10-02 or later, for the `__async` keywords) |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
 | `pixi run tls-interop` | HTTPS (TLS 1.3) interop: the hello server against openssl, bssl and curl; `ASAN=1` for an ASAN build |
+| `pixi run tlsfuzzer` | TLS 1.3 conformance: 37 tlsfuzzer scripts against the hello server (fetched at a pinned commit into `build/`); `ASAN=1` for an ASAN build |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
@@ -120,8 +122,9 @@ caveats in [`bench/README.md`](bench/README.md)):
 - HTTPS (TLS 1.3, post-quantum key exchange), same VM: ~400k req/s
   keep-alive on one worker against ~160k for Go `net/http` + `crypto/tls`
   on one core, ~2.1 us of server CPU per response (TLS adds ~0.25 us);
-  ~16k full handshakes/s on four workers against Go's ~8.5k, at ~80 us of
-  server CPU each against ~175 us. Server CPU
+  on four workers, ~20k full handshakes/s against Go's ~9.5k (~65 us of
+  server CPU each against ~145 us) and ~25k resumed from a ticket against
+  ~11k (~55 us against ~120 us). Server CPU
   per response is 1.3-2 us there, against ~4.3 us on macOS. The macOS ceiling
   near 200k is gone, which fits the host diagnosis above. Proper Linux
   numbers still need real machines and a separate client.

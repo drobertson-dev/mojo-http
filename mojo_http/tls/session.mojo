@@ -12,17 +12,26 @@ connection takes it, and queues records for the socket in `tx`:
 `send` reports bytes as taken only once their record has been written to
 the socket; after WANT_WRITE the caller sends the same bytes again (the
 connection's send loop does). So when a response counts as sent, it is in
-the kernel, closes included.
+the kernel, closes included. Records the session makes itself (a ticket, a
+KeyUpdate) wait in `tx` for the next response, or are written before
+`recv` waits for input, so they rarely cost a write of their own.
 
 A client whose key shares are all for groups we don't use gets a
 HelloRetryRequest for X25519MLKEM768 or X25519 (RFC 8446 4.1.4).
 
-Not yet: session tickets and resumption, 0-RTT, client certificates.
+After the client's Finished the server sends one NewSessionTicket (see
+ticket.mojo). A client offering a ticket of ours resumes: the PSK's binder
+is checked, the key exchange is still fresh (psk_dhe_ke only), and the
+certificate and its signature are skipped. No 0-RTT, so no replay
+protection is needed.
+
+Not yet: 0-RTT, client certificates.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.net.tcp import TcpStream
 from mojo_http.net.transport import WANT_READ, WANT_WRITE, TcpTransport, Transport
 from mojo_http.runtime.io import ERR_TLS
 
@@ -37,10 +46,21 @@ from .crypto import (
     ct_equal,
     random_bytes,
     sha256,
+    sha384,
+    sha512,
     wipe,
 )
 from .kex import MAX_SERVER_SHARE, MAX_SHARED, server_key_exchange, shared_secret_len
-from .keys import MAX_HASH, KeySchedule, Suite, finished_key, finished_mac, next_traffic_secret, suite
+from .keys import (
+    MAX_HASH,
+    KeySchedule,
+    Suite,
+    finished_key,
+    finished_mac,
+    hkdf_expand_label,
+    next_traffic_secret,
+    suite,
+)
 from .messages import (
     ALERT_BAD_RECORD_MAC,
     ALERT_CLOSE_NOTIFY,
@@ -58,6 +78,8 @@ from .messages import (
     NEED_HELLO_RETRY,
     SIG_ECDSA_SECP256R1_SHA256,
     SIG_RSA_PSS_RSAE_SHA256,
+    SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512,
     ClientHello,
     Negotiated,
     build_certificate,
@@ -65,11 +87,19 @@ from .messages import (
     build_encrypted_extensions,
     build_finished,
     build_hello_retry_request,
+    build_new_session_ticket,
     build_server_hello,
     certificate_verify_input,
+    hello_retry_digest,
     negotiate,
     parse_client_hello,
+    psk_offer,
+    PskOffer,
+    OFFER_AES_128_GCM,
+    OFFER_AES_256_GCM,
+    OFFER_CHACHA20,
 )
+from .ticket import TICKET_LIFETIME, TICKET_MAX, TicketKey, now_seconds
 from .record import (
     CT_ALERT,
     CT_APPLICATION_DATA,
@@ -95,6 +125,7 @@ struct TlsConfig(Movable):
     var rsa_pss: Bool
     var alpn: String
     """ProtocolNameList in wire format, most preferred first."""
+    var tickets: TicketKey
 
     def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan = HTTP11_ALPN) raises:
         """`cert_pem`: the leaf certificate, then any intermediates."""
@@ -112,6 +143,7 @@ struct TlsConfig(Movable):
         else:
             raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 bits or more")
         self.alpn = String(alpn)
+        self.tickets = TicketKey()
 
 
 comptime TlsConfigPtr = Pointer[TlsConfig, MutUntrackedOrigin]
@@ -123,6 +155,16 @@ comptime _PEER_CLOSED = 3
 comptime _FAILED = 4
 comptime _WAIT_HELLO2 = 5
 """After a HelloRetryRequest: waiting for the second ClientHello."""
+
+comptime _TICKET_NONCE = "\x00"
+"""Each connection gets one ticket, so its ticket_nonce is a constant."""
+comptime _MAX_EARLY_SKIP = 1 << 15
+"""Bytes of rejected 0-RTT data skipped at most (RFC 8446 4.2.10); more is
+refused, as BoringSSL does."""
+comptime _MAX_DRAIN = 1 << 20
+"""Bytes read and dropped after a fatal alert, at most (see `_drain`)."""
+comptime _MAX_PSK_TRIED = 4
+"""Identities of a pre_shared_key looked at (clients send one)."""
 
 comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
 """The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
@@ -155,7 +197,18 @@ struct TlsConn(Movable):
     var retry_suite: Int
     var retry_group: Int
     """What a HelloRetryRequest committed to."""
+    var hello1: Array[UInt8, 32]
+    """hello_retry_digest of the first ClientHello, which the second must
+    match."""
     var ccs_sent: Bool
+    var ccs_received: Bool
+    var early_skip: Int
+    """While > 0: how much more rejected 0-RTT data may be skipped."""
+    var draining: Bool
+    var drained: Int
+    var resumed: Bool
+    var ticket_psk: Array[UInt8, MAX_HASH]
+    """The PSK for the ticket sent once the client's Finished arrives."""
 
     def __init__(out self, config: Int):
         self.config = config
@@ -178,12 +231,20 @@ struct TlsConn(Movable):
         self.alpn_len = 0
         self.retry_suite = 0
         self.retry_group = 0
+        self.hello1 = Array[UInt8, 32](fill=0)
         self.ccs_sent = False
+        self.ccs_received = False
+        self.early_skip = 0
+        self.draining = False
+        self.drained = 0
+        self.resumed = False
+        self.ticket_psk = Array[UInt8, MAX_HASH](fill=0)
 
     def __deinit__(deinit self):
         wipe(Int(self.client_secret.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.server_secret.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.client_app.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.ticket_psk.unsafe_ptr()), MAX_HASH)
         self.ks.wipe()
 
 
@@ -220,10 +281,6 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
     message_hash(ClientHello1) and the HelloRetryRequest (RFC 8446 4.4.1)."""
     t[].s = suite(chosen.suite)
     var s = t[].s
-    try:
-        t[].ks.start(s)
-    except:
-        return ALERT_INTERNAL_ERROR
     var h1 = Array[UInt8, MAX_HASH](fill=0)
     try:
         var first = HashState(s.digest)
@@ -250,10 +307,78 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
     if ch.session_id_len > 0:
         t[].tx.append_str(_CCS_RECORD)
         t[].ccs_sent = True
+    if not hello_retry_digest(msg, msg_len, Int(t[].hello1.unsafe_ptr())):
+        return ALERT_INTERNAL_ERROR
     t[].retry_suite = chosen.suite
     t[].retry_group = chosen.group
+    t[].early_skip = _MAX_EARLY_SKIP if ch.early_data else 0
     t[].state = _WAIT_HELLO2
     return 0
+
+
+def _signature_digest(scheme: Int) -> Int:
+    if scheme == SIG_RSA_PSS_RSAE_SHA384:
+        return sha384()
+    if scheme == SIG_RSA_PSS_RSAE_SHA512:
+        return sha512()
+    return sha256()
+
+
+def _offered(ch: ClientHello, suite_id: Int) -> Bool:
+    if suite_id == 0x1301:
+        return (ch.suites & OFFER_AES_128_GCM) != 0
+    if suite_id == 0x1302:
+        return (ch.suites & OFFER_AES_256_GCM) != 0
+    if suite_id == 0x1303:
+        return (ch.suites & OFFER_CHACHA20) != 0
+    return False
+
+
+def _find_ticket(
+    cfg: TlsConfigPtr,
+    msg: Int,
+    ch: ClientHello,
+    need_suite: Int,
+    psk_dst: Int,
+    mut psk_len: Int,
+    mut suite_id: Int,
+    mut offer: PskOffer,
+) -> Int:
+    """The first offered ticket we can resume: one of ours, unexpired, for a
+    suite the client offers (`need_suite` after a HelloRetryRequest). Its
+    index, with its PSK, suite and binder; or -1."""
+    if not ch.psk_dhe or ch.psk_identities_len == 0:
+        return -1
+    var now = now_seconds()
+    var i = 0
+    while i < _MAX_PSK_TRIED and psk_offer(msg, ch, i, offer):
+        var id = 0
+        var n = cfg[].tickets.open(msg + offer.identity_off, offer.identity_len, now, id, psk_dst)
+        if n > 0 and _offered(ch, id) and (need_suite == 0 or id == need_suite) and n == suite(id).hash_len:
+            psk_len = n
+            suite_id = id
+            return i
+        i += 1
+    return -1
+
+
+def _binder_ok(t: TlsPtr, msg: Int, ch: ClientHello, offer: PskOffer) -> Int:
+    """Check the chosen PSK's binder, over the transcript up to and
+    including the ClientHello without its binders (RFC 8446 4.2.11.2). 0,
+    or the alert."""
+    var s = t[].s
+    if offer.binder_len != s.hash_len:
+        return ALERT_DECRYPT_ERROR
+    var h = Array[UInt8, MAX_HASH](fill=0)
+    var mac = Array[UInt8, MAX_HASH](fill=0)
+    var ok = t[].transcript.current_with(msg, ch.psk_binders_off, _arr(h)) == s.hash_len
+    ok = ok and t[].ks.binder(_arr(h), _arr(mac))
+    var same = ok and ct_equal(msg + offer.binder_off, _arr(mac), s.hash_len)
+    _ = h^
+    _ = mac^
+    if not ok:
+        return ALERT_INTERNAL_ERROR
+    return 0 if same else ALERT_DECRYPT_ERROR
 
 
 def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
@@ -263,25 +388,63 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var code = parse_client_hello(msg, msg_len, ch)
     if code != 0:
         return code
+    if second:
+        # Only the key shares, early_data, cookie, PSK and padding may
+        # change after a HelloRetryRequest (RFC 8446 4.1.2).
+        var digest = Array[UInt8, 32](fill=0)
+        var d = Int(digest.unsafe_ptr())
+        var same = hello_retry_digest(msg, msg_len, d) and ct_equal(d, Int(t[].hello1.unsafe_ptr()), 32)
+        _ = digest^
+        if not same:
+            return ALERT_ILLEGAL_PARAMETER
     var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen)
+    if code != 0 and code != NEED_HELLO_RETRY:
+        return code
+    if second:
+        # The retry keeps the suite the HelloRetryRequest named.
+        if not _offered(ch, t[].retry_suite):
+            return ALERT_ILLEGAL_PARAMETER
+        chosen.suite = t[].retry_suite
+    # A ticket we can resume decides the suite: its PSK's hash must match.
+    var psk = Array[UInt8, MAX_HASH](fill=0)
+    var psk_len = 0
+    var ticket_suite = 0
+    var offer = PskOffer(0, 0, 0, 0, 0)
+    var psk_index = _find_ticket(cfg, msg, ch, chosen.suite if second else 0, _arr(psk), psk_len, ticket_suite, offer)
+    if psk_index >= 0:
+        chosen.suite = ticket_suite
     if code == NEED_HELLO_RETRY:
+        wipe(_arr(psk), MAX_HASH)
+        _ = psk^
         if second:
             return ALERT_ILLEGAL_PARAMETER  # still no share for the group we asked for
         return _send_hello_retry(t, msg, msg_len, ch, chosen)
-    if code != 0:
-        return code
-    if second and (chosen.suite != t[].retry_suite or chosen.group != t[].retry_group):
+    if second and chosen.group != t[].retry_group:
+        wipe(_arr(psk), MAX_HASH)
+        _ = psk^
         return ALERT_ILLEGAL_PARAMETER
     if not second:
         t[].s = suite(chosen.suite)
-        try:
-            t[].ks.start(t[].s)
-        except:
-            return ALERT_INTERNAL_ERROR
         if not t[].transcript.start(t[].s.digest):
             return ALERT_INTERNAL_ERROR
+    # 0-RTT is never accepted; if offered, its records get skipped.
+    t[].early_skip = _MAX_EARLY_SKIP if ch.early_data and not second else 0
     var s = t[].s
+    try:
+        if psk_index >= 0:
+            t[].ks.start_psk(s, _arr(psk), psk_len)
+        else:
+            t[].ks.start(s)
+    except:
+        return ALERT_INTERNAL_ERROR
+    wipe(_arr(psk), MAX_HASH)
+    _ = psk^
+    if psk_index >= 0:
+        code = _binder_ok(t, msg, ch, offer)
+        if code != 0:
+            return code
+        t[].resumed = True
     if not t[].transcript.update(msg, msg_len):
         return ALERT_INTERNAL_ERROR
     for i in range(chosen.alpn_len):
@@ -309,6 +472,7 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
         chosen.group,
         Int(share.unsafe_ptr()),
         share_len,
+        psk_index,
     )
     _transcript_add(t, sh, 0)
     append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable())
@@ -332,25 +496,33 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     if not ok:
         return ALERT_INTERNAL_ERROR
 
-    # The encrypted flight.
+    # The encrypted flight; a resumption skips the certificate.
     var flight = ByteBuf(4096)
     build_encrypted_extensions(flight, Int(t[].alpn.unsafe_ptr()), t[].alpn_len)
     _transcript_add(t, flight, 0)
     var mark = flight.end
-    build_certificate(flight, cfg[].chain)
-    _transcript_add(t, flight, mark)
-    _ = t[].transcript.current(_arr(h))
-    var content = Array[UInt8, 160](fill=0)
-    var n = certificate_verify_input(Int(content.unsafe_ptr()), _arr(h), s.hash_len)
-    var sig = List[UInt8](length=MAX_SIGNATURE, fill=0)
-    var sig_len = cfg[].key.sign(sha256(), cfg[].rsa_pss, Int(content.unsafe_ptr()), n, Int(sig.unsafe_ptr()), len(sig))
-    _ = content^
-    if sig_len <= 0:
-        return ALERT_INTERNAL_ERROR
-    mark = flight.end
-    build_certificate_verify(flight, cfg[].sig_scheme, Int(sig.unsafe_ptr()), sig_len)
-    _ = sig^
-    _transcript_add(t, flight, mark)
+    if not t[].resumed:
+        build_certificate(flight, cfg[].chain)
+        _transcript_add(t, flight, mark)
+        _ = t[].transcript.current(_arr(h))
+        var content = Array[UInt8, 160](fill=0)
+        var n = certificate_verify_input(Int(content.unsafe_ptr()), _arr(h), s.hash_len)
+        var sig = List[UInt8](length=MAX_SIGNATURE, fill=0)
+        var sig_len = cfg[].key.sign(
+            _signature_digest(chosen.sig_scheme),
+            cfg[].rsa_pss,
+            Int(content.unsafe_ptr()),
+            n,
+            Int(sig.unsafe_ptr()),
+            len(sig),
+        )
+        _ = content^
+        if sig_len <= 0:
+            return ALERT_INTERNAL_ERROR
+        mark = flight.end
+        build_certificate_verify(flight, chosen.sig_scheme, Int(sig.unsafe_ptr()), sig_len)
+        _ = sig^
+        _transcript_add(t, flight, mark)
     var fkey = Array[UInt8, MAX_HASH](fill=0)
     var mac = Array[UInt8, MAX_HASH](fill=0)
     _ = t[].transcript.current(_arr(h))
@@ -375,6 +547,16 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     ok = ok and finished_key(s, _arr(t[].client_secret), _arr(fkey))
     ok = ok and finished_mac(s, _arr(fkey), _arr(h), _arr(t[].expected_finished))
     ok = ok and t[].write.set(s, _arr(t[].server_secret))
+    # Without client certificates the client's Finished is known now, so the
+    # resumption secret is too (RFC 8446 4.6.1); the ticket waits for it.
+    var fin = ByteBuf(4 + MAX_HASH)
+    build_finished(fin, _arr(t[].expected_finished), s.hash_len)
+    ok = ok and t[].transcript.current_with(fin.read_ptr(), fin.readable(), _arr(h)) == s.hash_len
+    _ = fin^
+    ok = ok and t[].ks.derive(_arr(server_hs), "res master", _arr(h))
+    ok = ok and hkdf_expand_label(
+        _arr(t[].ticket_psk), s.hash_len, s, _arr(server_hs), "resumption", Int(_TICKET_NONCE.ptr()), 1
+    )
     wipe(_arr(server_hs), MAX_HASH)
     wipe(_arr(fkey), MAX_HASH)
     _ = server_hs^
@@ -388,6 +570,27 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     return 0
 
 
+def _send_ticket(t: TlsPtr) -> Bool:
+    """Queue a NewSessionTicket for the PSK in `ticket_psk`."""
+    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    var ticket = Array[UInt8, TICKET_MAX](fill=0)
+    var n = cfg[].tickets.seal(t[].s.id, now_seconds(), _arr(t[].ticket_psk), t[].s.hash_len, Int(ticket.unsafe_ptr()))
+    wipe(_arr(t[].ticket_psk), MAX_HASH)
+    var age_add = Array[UInt8, 4](fill=0)
+    var ok = n > 0 and random_bytes(Int(age_add.unsafe_ptr()), 4)
+    if ok:
+        var add = Int(age_add[0]) << 24 | Int(age_add[1]) << 16 | Int(age_add[2]) << 8 | Int(age_add[3])
+        var nst = ByteBuf(TICKET_MAX + 32)
+        build_new_session_ticket(
+            nst, TICKET_LIFETIME, add, Int(_TICKET_NONCE.ptr()), 1, Int(ticket.unsafe_ptr()), n
+        )
+        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, nst.read_ptr(), nst.readable())
+        _ = nst^
+    _ = ticket^
+    _ = age_add^
+    return ok
+
+
 def _handle_finished(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var n = t[].s.hash_len
     if msg_len != 4 + n:
@@ -398,6 +601,8 @@ def _handle_finished(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
         t[].client_secret[i] = t[].client_app[i]
     wipe(_arr(t[].client_app), MAX_HASH)
     if not t[].read.set(t[].s, _arr(t[].client_secret)):
+        return ALERT_INTERNAL_ERROR
+    if not _send_ticket(t):
         return ALERT_INTERNAL_ERROR
     t[].state = _OPEN
     return 0
@@ -419,7 +624,7 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
         t[].client_secret[i] = next[i]
     ok = ok and t[].read.set(t[].s, _arr(t[].client_secret))
     if ok and request == 1:
-        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.unsafe_ptr()), 5)
+        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
         ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), _arr(next))
         for i in range(MAX_HASH):
             t[].server_secret[i] = next[i]
@@ -452,13 +657,24 @@ def _handshake_bytes(t: TlsPtr, data: Int, n: Int) -> Int:
         if t[].hs.readable() < msg_len:
             break
         var before = t[].state
+        var kind = _byte(p)
         var code = _handle_handshake(t, p, msg_len)
         if code != 0:
             return code
         t[].hs.consume(msg_len)
-        if t[].state != before and t[].hs.readable() > 0:
-            return ALERT_UNEXPECTED_MESSAGE  # handshake messages can't span a key change
+        var key_change = t[].state != before or kind == HS_KEY_UPDATE
+        if key_change and t[].hs.readable() > 0:
+            return ALERT_UNEXPECTED_MESSAGE  # a key change ends its record (RFC 8446 5.1)
     return 0
+
+
+def _skip_early(t: TlsPtr, length: Int) -> Int:
+    """Drop a record of rejected 0-RTT data (RFC 8446 4.2.10)."""
+    if length > t[].early_skip:
+        return -ALERT_UNEXPECTED_MESSAGE  # more than we skip
+    t[].early_skip -= length
+    t[].rx.consume(HEADER_LEN + length)
+    return 1
 
 
 def _process_record(t: TlsPtr) -> Int:
@@ -470,33 +686,50 @@ def _process_record(t: TlsPtr) -> Int:
     var p = t[].rx.read_ptr()
     var outer = _byte(p)
     var length = _byte(p + 3) << 8 | _byte(p + 4)
-    if length > MAX_CIPHERTEXT:
+    if outer < CT_CHANGE_CIPHER_SPEC or outer > CT_APPLICATION_DATA:
+        return -ALERT_UNEXPECTED_MESSAGE  # not a TLS record (an SSL 2.0 hello, say)
+    if length > MAX_CIPHERTEXT or (outer != CT_APPLICATION_DATA and length > MAX_PLAINTEXT):
         return -ALERT_RECORD_OVERFLOW
     if avail < HEADER_LEN + length:
         return 0
+    var content = p + HEADER_LEN
     var content_type = outer
     var content_len = length
     if outer == CT_CHANGE_CIPHER_SPEC:
-        # Compatibility mode: one byte 0x01 after the first ClientHello,
-        # before the second ClientHello or the Finished.
+        # Compatibility mode: one byte 0x01, once, after the first
+        # ClientHello and before the second ClientHello or the Finished.
         var expected = t[].state == _WAIT_FINISHED or t[].state == _WAIT_HELLO2
-        if not expected or length != 1 or _byte(p + HEADER_LEN) != 1:
+        expected = expected and not t[].ccs_received and t[].hs.readable() == 0
+        if not expected or length != 1 or _byte(content) != 1:
             return -ALERT_UNEXPECTED_MESSAGE
+        t[].ccs_received = True
         t[].rx.consume(HEADER_LEN + length)
         return 1
-    if t[].read.active():
+    if outer == CT_APPLICATION_DATA and t[].early_skip > 0 and t[].state == _WAIT_HELLO2:
+        return _skip_early(t, length)  # 0-RTT data after a HelloRetryRequest
+    if outer == CT_ALERT and (not t[].read.active() or t[].state == _WAIT_FINISHED):
+        # A plaintext alert: a client that can't (or won't) use our keys
+        # aborts this way during the handshake.
+        content_type = CT_ALERT
+    elif t[].read.active():
         if outer != CT_APPLICATION_DATA:
             return -ALERT_UNEXPECTED_MESSAGE
         var ct = 0
         content_len = t[].read.open(p, length, ct)
+        if content_len == -1 and t[].early_skip > 0:
+            return _skip_early(t, length)  # 0-RTT data we didn't accept
+        t[].early_skip = 0
         if content_len == -2:
             return -ALERT_RECORD_OVERFLOW
+        if content_len == -3:
+            return -ALERT_UNEXPECTED_MESSAGE  # no content type
         if content_len < 0:
             return -ALERT_BAD_RECORD_MAC
         content_type = ct
-    elif outer != CT_HANDSHAKE or length > MAX_PLAINTEXT or length == 0:
+    elif outer != CT_HANDSHAKE or length == 0:
         return -ALERT_UNEXPECTED_MESSAGE  # only the ClientHello comes unprotected
-    var content = p + HEADER_LEN
+    if t[].hs.readable() > 0 and content_type != CT_HANDSHAKE:
+        return -ALERT_UNEXPECTED_MESSAGE  # inside a fragmented handshake message (RFC 8446 5.1)
     var code = 0
     if content_type == CT_HANDSHAKE:
         if content_len == 0:
@@ -507,9 +740,11 @@ def _process_record(t: TlsPtr) -> Int:
             return -ALERT_UNEXPECTED_MESSAGE
         t[].plain.append(content, content_len)
     elif content_type == CT_ALERT:
+        if content_len == 0:
+            return -ALERT_UNEXPECTED_MESSAGE
         if content_len != 2:
             return -ALERT_DECODE_ERROR
-        if _byte(content + 1) == ALERT_CLOSE_NOTIFY:
+        if _byte(content + 1) == ALERT_CLOSE_NOTIFY and t[].state == _OPEN:
             t[].state = _PEER_CLOSED
         else:
             t[].state = _FAILED  # the peer's error; nothing to answer
@@ -533,6 +768,26 @@ def _fail(t: TlsPtr, alert: Int):
         append_plaintext(t[].tx, CT_ALERT, Int(body.unsafe_ptr()), 2)
     _ = body^
     t[].state = _FAILED
+
+
+def _drain(src: Int, gen: Int, t: TlsPtr) -> Int:
+    """After a fatal alert: half-close, then read and drop whatever the peer
+    still sends until it closes (a lingering close). Closing with its data
+    unread would reset the connection, and a reset can destroy the alert
+    before the peer reads it. WANT_READ while waiting; ERR_TLS when done."""
+    if not t[].draining:
+        t[].draining = True
+        TcpStream(src, gen).shutdown_write()
+    while t[].drained < _MAX_DRAIN:
+        t[].rx.clear()
+        t[].rx.reserve(MAX_PLAINTEXT)
+        var n = TcpTransport.recv(src, gen, 0, t[].rx.write_ptr(), t[].rx.writable())
+        if n == WANT_READ:
+            return WANT_READ
+        if n <= 0:
+            break
+        t[].drained += n
+    return ERR_TLS
 
 
 def _flush(src: Int, gen: Int, t: TlsPtr) -> Int:
@@ -566,12 +821,11 @@ struct TlsTransport(Transport):
     def recv(src: Int, gen: Int, state: Int, dst: Int, room: Int) -> Int:
         var t = _tls(state)
         while True:
-            if t[].tx.readable() > 0:
-                var r = _flush(src, gen, t)
-                if r != 1:
-                    return r
             if t[].state == _FAILED:
-                return ERR_TLS
+                var r = _flush(src, gen, t)  # the alert
+                if r != 1:
+                    return r if r == WANT_WRITE else ERR_TLS
+                return _drain(src, gen, t)
             if t[].plain.readable() > 0:
                 var n = min(room, t[].plain.readable())
                 var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
@@ -588,6 +842,10 @@ struct TlsTransport(Transport):
                 continue
             if step == 1:
                 continue
+            if t[].tx.readable() > 0:
+                var r = _flush(src, gen, t)  # before waiting for the peer
+                if r != 1:
+                    return r
             t[].rx.reserve(HEADER_LEN + MAX_CIPHERTEXT)
             var n = TcpTransport.recv(src, gen, 0, t[].rx.write_ptr(), t[].rx.writable())
             if n > 0:
@@ -600,14 +858,14 @@ struct TlsTransport(Transport):
         var t = _tls(state)
         if t[].state == _FAILED:
             return ERR_TLS
-        if t[].tx.readable() > 0:
+        if t[].pending > 0:
+            # The record for these bytes is already in tx.
             var r = _flush(src, gen, t)
             if r != 1:
                 return r
-            if t[].pending > 0:
-                var k = t[].pending
-                t[].pending = 0
-                return k
+            var k = t[].pending
+            t[].pending = 0
+            return k
         if t[].state != _OPEN and t[].state != _PEER_CLOSED:
             return WANT_READ  # the handshake isn't done; reading drives it
         var k = min(n, MAX_PLAINTEXT)
@@ -642,3 +900,8 @@ def tls_alpn(state: Int) -> String:
     for i in range(t[].alpn_len):
         out += chr(Int(t[].alpn[i]))
     return out^
+
+
+def tls_resumed(state: Int) -> Bool:
+    """Whether a session resumed from a ticket."""
+    return _tls(state)[].resumed

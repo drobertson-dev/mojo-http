@@ -118,5 +118,19 @@ def test_oversized_content_refused() raises:
     _ = buf^
 
 
+def test_record_without_content_type() raises:
+    # All zeros inside: no content type, which RFC 8446 5.4 makes an
+    # unexpected_message (-3), not a bad MAC.
+    var w = keys_for(TLS_AES_128_GCM_SHA256)
+    var r = keys_for(TLS_AES_128_GCM_SHA256)
+    var zeros = List[UInt8](length=5, fill=0)
+    var buf = ByteBuf(64)
+    assert_true(w.seal(buf, 0, Int(zeros.unsafe_ptr()), 5))
+    var ct = 0
+    assert_equal(r.open(buf.read_ptr(), buf.readable() - HEADER_LEN, ct), -3)
+    _ = zeros^
+    _ = buf^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

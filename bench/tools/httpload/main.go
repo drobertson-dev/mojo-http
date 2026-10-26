@@ -4,7 +4,10 @@
 // With -close, each of the -c clients opens a new connection per request
 // ("Connection: close"), measuring connection setup and accept as well.
 //
-//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-close]
+// With -tls, connections use TLS 1.3; with -resume as well, they share a
+// session cache, so after the first ticket a -close connection resumes.
+//
+//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-close] [-tls CA [-resume]]
 package main
 
 import (
@@ -64,6 +67,7 @@ func main() {
 	path := flag.String("path", "/", "request path")
 	closeEach := flag.Bool("close", false, "new connection per request (Connection: close)")
 	caFile := flag.String("tls", "", "connect over TLS 1.3, trusting this CA certificate (server name example.test)")
+	resume := flag.Bool("resume", false, "with -tls: resume sessions from tickets (shared client session cache)")
 	flag.Parse()
 
 	dial := func() (net.Conn, error) { return net.Dial("tcp", *addr) }
@@ -75,8 +79,11 @@ func main() {
 		}
 		roots := x509.NewCertPool()
 		roots.AppendCertsFromPEM(pem)
-		// No session cache: every connection is a full handshake.
+		// Without -resume, no session cache: every connection is a full handshake.
 		conf := &tls.Config{RootCAs: roots, ServerName: "example.test", MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}
+		if *resume {
+			conf.ClientSessionCache = tls.NewLRUClientSessionCache(1024)
+		}
 		dial = func() (net.Conn, error) { return tls.Dial("tcp", *addr, conf) }
 	}
 
@@ -86,7 +93,7 @@ func main() {
 
 	var mu sync.Mutex
 	var lat []time.Duration
-	var total, errors, non200 int64
+	var total, errors, non200, resumed int64
 	var wg sync.WaitGroup
 	deadline := time.Now().Add(*dur)
 	start := time.Now()
@@ -96,7 +103,7 @@ func main() {
 			go func() {
 				defer wg.Done()
 				local := make([]time.Duration, 0, 1<<14)
-				var n, bad, e int64
+				var n, bad, e, res int64
 				for time.Now().Before(deadline) {
 					t0 := time.Now()
 					c, err := dial()
@@ -107,6 +114,9 @@ func main() {
 					r := bufio.NewReaderSize(c, 4096)
 					_, werr := c.Write(closeReq)
 					st, rerr := readResponse(r)
+					if tc, ok := c.(*tls.Conn); ok && tc.ConnectionState().DidResume {
+						res++
+					}
 					// Reset instead of a normal close: no TIME_WAIT on the
 					// client, so ephemeral ports don't run out.
 					if tc, ok := c.(*net.TCPConn); ok {
@@ -130,6 +140,7 @@ func main() {
 				total += n
 				non200 += bad
 				errors += e
+				resumed += res
 				mu.Unlock()
 			}()
 			continue
@@ -191,6 +202,9 @@ func main() {
 	pct := func(p float64) time.Duration { return lat[int(float64(len(lat)-1)*p)] }
 	fmt.Printf("conns=%d depth=%d duration=%.1fs requests=%d non200=%d errors=%d\n",
 		*conns, *depth, el.Seconds(), total, non200, errors)
+	if *caFile != "" && *closeEach {
+		fmt.Printf("resumed: %d of %d connections\n", resumed, total)
+	}
 	fmt.Printf("throughput: %.0f req/s\n", float64(total)/el.Seconds())
 	fmt.Printf("latency: p50=%v p90=%v p99=%v p99.9=%v max=%v\n",
 		pct(0.5), pct(0.9), pct(0.99), pct(0.999), lat[len(lat)-1])

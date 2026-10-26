@@ -1,0 +1,41 @@
+# tlsfuzzer probes that fail on purpose: each is a feature this server
+# leaves out (see docs/PLAN.md, M8). scripts/tlsfuzzer.sh fails on any other
+# failure. Format: script name, then a shell pattern for the probe name.
+
+# TLS 1.3 only: no fallback to TLS 1.2 or older.
+test-tls13-0rtt-garbage handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)
+test-tls13-session-resumption *TLS 1.2*
+test-tls13-version-negotiation fallback from * to 1.[0-2]
+test-tls13-version-negotiation TLS 1.[38] in client hello legacy field
+
+# Resumption needs psk_dhe_ke (a fresh key exchange every time); psk_ke,
+# resumption without one, is refused.
+test-tls13-session-resumption session resumption - PSK_ONLY
+
+# Key exchange: X25519MLKEM768, X25519 and P-256 only (RFC 8446 requires
+# P-256; the others are optional). No P-384, P-521, X448, FFDHE or the
+# NIST-curve ML-KEM hybrids.
+test-tls13-crfg-curves *x448*
+test-tls13-ecdhe-curves *secp384r1*
+test-tls13-ecdhe-curves *secp521r1*
+test-tls13-ecdhe-curves *x448*
+test-tls13-mlkem secp256r1mlkem768*
+test-tls13-mlkem secp384r1mlkem1024*
+test-tls13-no-unknown-groups long list of unknown (between 1 and 257)
+test-tls13-obsolete-curves secp384r1 in supported_groups and key_share
+test-tls13-obsolete-curves secp521r1 in supported_groups and key_share
+test-tls13-obsolete-curves x448 in supported_groups and key_share
+test-tls13-serverhello-random TLS 1.3 with x448
+test-tls13-serverhello-random TLS 1.3 with secp384r1
+test-tls13-serverhello-random TLS 1.3 with secp521r1
+test-tls13-serverhello-random TLS 1.3 with ffdhe*
+test-tls13-unrecognised-groups *ffdhe2048*
+
+# Cipher suites: AES-GCM and ChaCha20-Poly1305; no AES-CCM (optional).
+test-tls13-symetric-ciphers *CCM*
+
+# Certificates: ECDSA P-256 or RSA, one per listener. The ECDSA test server
+# has a P-256 key, so other curves' schemes can't be used.
+test-tls13-ecdsa-support Test with ecdsa_brainpool*
+test-tls13-ecdsa-support Test with ecdsa_secp384r1_sha384
+test-tls13-ecdsa-support Test with ecdsa_secp521r1_sha512
