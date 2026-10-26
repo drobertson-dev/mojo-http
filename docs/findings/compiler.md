@@ -302,6 +302,21 @@ our `hello_retry_digest` takes the extension list with `r.sub(2)` instead
 of narrowing a reader by hand. `pixi run tail-scan` now runs it too, with
 p20 as its negative control.
 
+It is wider than the lab's shape. Probe p21 has five more: the reader as a
+field of a register-passable owner, two field stores in a row, a field
+store in one branch of an `if`, and a field store inside the loop (which
+then never ends) all break on the release at the default level and `-O3`;
+only a reader inside a `Movable` owner (one with a `List`) is right. The
+scan flags exactly those four functions and not the fifth.
+
+**Fixed in the lab's compiler (2026-10-26).** Patch 0021 (in
+`CheckLifetimes.cpp`): when only part of a trivial aggregate dies, because
+a later field store replaces it, the compiler counted that as the whole
+value's death and ended its storage. Now it ends the storage only when
+every field is dead. With the 23-patch candidate (`c17c18-mac3-frozen-f40ea9cf`)
+p20 and all five p21 functions are right at `-O0` to `-O3`, and the scan of
+p21's IR finds nothing. The release still needs the guard.
+
 ## C18. Lab compilers at `-O0`: an initializer frees a pointer never allocated
 
 Found 2026-10-26 running the suite at `-O0` on the lab's 20-patch candidate:
@@ -317,3 +332,12 @@ level, `-O1`, `-O2` and `-O3`, and the Mojo 1.2.0 release is right at `-O0`.
 So it comes from the lab's source build or its early patches, not from
 patch 0020. Our code needs no change (we build at the default level);
 handoff 15.
+
+**Fixed in the lab's compiler (2026-10-26).** In an initializer, `self`
+counts as wholly live on entry, so a use of one field could be widened
+into a use of all of them; in a loop that made the compiler destroy the
+later `List` field, not yet initialized, on the loop's exit. Patch 0022
+keeps such a use to its field. Patch 0023 also starts the storage
+lifetime of a register-passable initializer's local `self` before its
+first field store, which `-O0` IR lacked. With the 23-patch candidate,
+`MOJO_FLAGS=-O0 pixi run test-candidate` passes all 16 test files.

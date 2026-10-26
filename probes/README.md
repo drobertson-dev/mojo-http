@@ -55,6 +55,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | p18_stack_slot_after_resume | `List` indexing through a struct pointer before a suspending loop and again inside it (Mojo 1.2.0) | **Silent stale read**: correct output, but under ASAN (`detect_stack_use_after_return`) the resumed coroutine reads a stack slot of an earlier resume: the bounds check's `Optional[SourceLocation]` temporary, whose address was saved in the frame. Clean with `-D ASSERT=none` or with the indexing in a `@no_inline` helper. Found by the Linux ASAN lane in `tests/net/test_workers.mojo` |
 | p19_var_arg_second_call | A register-passable `var` argument mutated by one method call, a loop, then a second call (Mojo 1.2.0) | **Silent miscompile**: with optimization the second call works on a stale copy (the argument doesn't advance, the result is garbage); `-O0` is right. Workaround: borrowed argument copied into a local. Found in the TLS ClientHello parser; also on the lab's `indirect19e` candidate |
 | p20_field_store_after_mutating_call | A register-passable local: a `mut self` call, a field store, then a loop calling a `mut self` method returning the same type (Mojo 1.2.0) | **Silent miscompile**: the loop never runs; Mojo ends the local's stack-slot lifetime before the field store (C17). `-O0` is right. Workaround: assign a whole new value. Found by the http-mojo lab (its HelloRetryRequest check); also on its 20-patch candidate |
+| p21_field_store_variants | Five more C17 shapes: the reader in a `Movable` owner, in a register-passable owner, two field stores, a field store in a branch, one in the loop (Mojo 1.2.0) | **Silent miscompile** in all but the `Movable` owner; `-O0` is right. `tools/lifetime_scan.py` flags exactly the four broken functions |
 | p16_field_after_suspend | A `String` local's fields, or a struct field, read after an `await` in a loop | **Build failure** `Instruction does not dominate all uses!` (the HTTP test-client failure; workaround: capture addresses/lengths before the first await). With the method as a non-inlined child instead, the release compiler segfaults |
 
 ### Crashers (fail to build)
@@ -207,13 +208,25 @@ fails at those levels (an empty struct stored through a `scalar<index>`
 pointer).
 
 Rechecked 2026-10-26 on the lab's 20-patch candidate
-(`tail20-mac2-frozen-c7bf1d7e`): all 16 test files (163 tests) pass at the
+(`tail20-mac2-frozen-c7bf1d7e`): all 16 test files (157 tests; this said
+163, a miscount the lab caught) pass at the
 default level; every probe is correct except p06 (the double free above) and
 p20 (C17, broken on the release too); crashers c01-c09 all build, and run by
 hand each prints its expected result. At `-O0`, 14 of 16 test files pass:
 both HTTP/2 files abort freeing a pointer that was never allocated, in
 `HpackTables.__init__`. `repros/r02_init_nested_loop_O0.mojo` reduces it (C18;
 every lab 1.2 snapshot fails it at `-O0`, the release doesn't).
+
+And on its 23-patch candidate (`c17c18-mac3-frozen-f40ea9cf`, patches
+0021-0023 for C17 and C18), the same evening: all 16 test files (158 tests)
+pass at the default level and at `-O0`; every probe is correct except p06,
+p20 and p21 included (p21 also at `-O0`, `-O3`; its IR scans clean); c01-c09
+run by hand each print their expected result. The lab also repaired p07
+for its compilers (resume the parked child instead of freeing it): right
+there, but on the release that version leaks every park frame (peak RSS
+654 MB against 12 MB), so ours stays as it is for the release lane. Its
+park figure on a patched compiler includes a double free that macOS's
+allocator lets through.
 
 ## Harness pitfalls (ours, not the compiler's)
 

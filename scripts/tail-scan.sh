@@ -27,6 +27,7 @@ control() { # probe scanner what
 }
 control probes/p19_var_arg_second_call.mojo tools/tail_alloca_scan.py tail-call
 control probes/p20_field_store_after_mutating_call.mojo tools/lifetime_scan.py lifetime
+control probes/p21_field_store_variants.mojo tools/lifetime_scan.py lifetime
 for prog in examples/hello_server.mojo examples/echo_server.mojo tests/tls/bogo/shim.mojo; do
     name=$(basename "$prog" .mojo)
     if ! mojo build --emit llvm -I . "$prog" -o "$OUT/$name.ll" >"$OUT/$name.log" 2>&1; then

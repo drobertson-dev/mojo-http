@@ -61,7 +61,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 164 tests
+pixi run check                 # lint + all 158 tests
 pixi run build-examples        # build/hello_server, build/echo_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/

@@ -128,7 +128,7 @@ whether that was the only site.
 `pixi run test-candidate` with `tail20-mac2-frozen-c7bf1d7e`, artifact
 hashes checked before and after:
 
-- All 16 test files pass (163 tests).
+- All 16 test files pass (157 tests; first written as 163, a miscount).
 - p19 (C16): `binders end 46 (expect 46) -> OK`, where the release and
   the 19-patch candidate fail.
 - The other probes are all correct, and so are crashers c01-c09. The lane
@@ -188,4 +188,4 @@ mojo-http.
 - **Half-close after GOAWAY.** mojo-http half-closes only after fatal TLS
   alerts, not before draining after GOAWAY. The lab's way (FIN first, so a
   peer waiting for end of input closes at once) is better; mojo-http
-  hasn't adopted it yet.
+  adopted it later the same day (`ee5233b`; see handoff 16).
