@@ -445,6 +445,21 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   boundary. A test that passed a `List`'s address and didn't use the `List`
   again read freed memory (runtime R3; the ASAN lane reported it as a
   heap-use-after-free).
+- *Step 2a done 2026-10-26* (`mojo_http/tls/messages.mojo`): a strict
+  ClientHello parser (bounds-checked reader; RFC 8446 rules on versions,
+  compression, duplicate and last extensions, key shares, SNI, ALPN;
+  GREASE and unknown extensions ignored), negotiation (AES-128-GCM, then
+  ChaCha20-Poly1305, then AES-256-GCM; X25519; the certificate's signature
+  scheme; ALPN by server preference; HelloRetryRequest needed when no X25519
+  share came) and the ServerHello. Tested on real ClientHellos captured from
+  OpenSSL 3.6 and AWS-LC's bssl (both send an X25519 share next to their
+  preferred X25519MLKEM768), hand-built cases for each rule, and every
+  truncation and single-byte corruption of a real hello, all ASAN-clean.
+- **Open choice: post-quantum key exchange.** Browsers and OpenSSL 3.5+
+  prefer the hybrid X25519MLKEM768, and AWS-LC implements ML-KEM. It costs
+  about 1.1 KB more in the server's first flight and some CPU per handshake,
+  and protects recorded traffic against a future quantum computer. X25519
+  first; decide before M8 ends.
 
 ### Milestone 9: HTTP/2
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;

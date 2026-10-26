@@ -31,6 +31,14 @@ three ways: a `kevent` change list freed before the call read it (EINVAL), a
 AddressSanitizer lane caught it), and stack counters reused while a test
 still printed them. Keep owners alive explicitly (`_ = owner^`).
 
+Two more in the TLS tests (2026-10-26), both caught by the assertions or
+the ASAN lane: a key `List` passed as `addr(key)` and never used again was
+freed before the call read it, and in `for i in range(buf.readable()): ...
+p[i]` the `range(...)` call was the buffer's last use, so the loop read
+freed memory (the allocator's free-list link showed up as the first eight
+"bytes"). Copying through a helper that borrows the owner for the whole
+read avoids the pattern.
+
 ## R4. Edge-triggered kqueue: never mark a hung-up socket drained
 
 The "short read means the socket is drained" shortcut lost wake-ups when the

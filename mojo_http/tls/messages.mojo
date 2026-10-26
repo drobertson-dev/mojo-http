@@ -1,0 +1,437 @@
+"""TLS 1.3 handshake messages, server side: parsing the ClientHello and
+choosing the connection's parameters, building the ServerHello.
+
+The ClientHello is untrusted input. Every read goes through `_Reader`,
+which never reads past the message and turns any overrun into a sticky
+error, and the parser checks the rules of RFC 8446 4.1.2 and 4.2 that a
+TLS 1.3-only server depends on. Parsed fields are offsets into the message
+(no copies), like the HTTP parser's.
+
+Results and failures are TLS alert codes (RFC 8446 6.2): 0 for success,
+otherwise the alert to send.
+"""
+
+from mojo_http.http.buffer import ByteBuf
+
+# Handshake message types (RFC 8446 4)
+comptime HS_CLIENT_HELLO = 1
+comptime HS_SERVER_HELLO = 2
+comptime HS_NEW_SESSION_TICKET = 4
+comptime HS_ENCRYPTED_EXTENSIONS = 8
+comptime HS_CERTIFICATE = 11
+comptime HS_CERTIFICATE_VERIFY = 15
+comptime HS_FINISHED = 20
+comptime HS_KEY_UPDATE = 24
+
+# Extension types (RFC 8446 4.2, RFC 6066, RFC 7301)
+comptime EXT_SERVER_NAME = 0
+comptime EXT_SUPPORTED_GROUPS = 10
+comptime EXT_SIGNATURE_ALGORITHMS = 13
+comptime EXT_ALPN = 16
+comptime EXT_PRE_SHARED_KEY = 41
+comptime EXT_EARLY_DATA = 42
+comptime EXT_SUPPORTED_VERSIONS = 43
+comptime EXT_COOKIE = 44
+comptime EXT_PSK_KEY_EXCHANGE_MODES = 45
+comptime EXT_KEY_SHARE = 51
+
+comptime TLS13 = 0x0304
+comptime GROUP_X25519 = 0x001D
+comptime GROUP_SECP256R1 = 0x0017
+comptime GROUP_X25519MLKEM768 = 0x11EC
+
+# Signature schemes (RFC 8446 4.2.3)
+comptime SIG_ECDSA_SECP256R1_SHA256 = 0x0403
+comptime SIG_RSA_PSS_RSAE_SHA256 = 0x0804
+
+# Alerts (RFC 8446 6.2, RFC 7301)
+comptime ALERT_HANDSHAKE_FAILURE = 40
+comptime ALERT_ILLEGAL_PARAMETER = 47
+comptime ALERT_DECODE_ERROR = 50
+comptime ALERT_PROTOCOL_VERSION = 70
+comptime ALERT_MISSING_EXTENSION = 109
+comptime ALERT_NO_APPLICATION_PROTOCOL = 120
+
+comptime NEED_HELLO_RETRY = -1
+"""Not an alert: the client supports X25519 but sent no X25519 key share,
+so the server must ask again with a HelloRetryRequest."""
+
+comptime MAX_CLIENT_HELLO = 16 * 1024
+"""Largest ClientHello accepted (real ones are 0.5-2 KB, about 1.5 KB with a
+post-quantum key share)."""
+comptime MAX_EXTENSIONS = 64
+
+# Bits for the suites, groups and signature schemes a client offered that
+# this server can use.
+comptime OFFER_AES_128_GCM = 1
+comptime OFFER_AES_256_GCM = 2
+comptime OFFER_CHACHA20 = 4
+comptime OFFER_GROUP_X25519 = 1
+comptime OFFER_GROUP_SECP256R1 = 2
+comptime OFFER_GROUP_X25519MLKEM768 = 4
+comptime OFFER_SIG_ECDSA_P256 = 1
+comptime OFFER_SIG_RSA_PSS_SHA256 = 2
+
+
+struct _Reader(ImplicitlyCopyable, TrivialRegisterPassable):
+    """Bounds-checked big-endian reads over [pos, end) of a message. Any
+    read past the end returns 0 and leaves `ok` False for good."""
+
+    var base: Int
+    var pos: Int
+    var end: Int
+    var ok: Bool
+
+    def __init__(out self, base: Int, pos: Int, end: Int):
+        self.base = base
+        self.pos = pos
+        self.end = end
+        self.ok = True
+
+    @always_inline
+    def _byte(self, i: Int) -> Int:
+        return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self.base + i)[])
+
+    def take(mut self, n: Int) -> Int:
+        """Skip `n` bytes; their offset, or -1 past the end."""
+        if not self.ok or n < 0 or self.end - self.pos < n:
+            self.ok = False
+            return -1
+        var at = self.pos
+        self.pos += n
+        return at
+
+    def u8(mut self) -> Int:
+        var at = self.take(1)
+        return self._byte(at) if at >= 0 else 0
+
+    def u16(mut self) -> Int:
+        var at = self.take(2)
+        return (self._byte(at) << 8 | self._byte(at + 1)) if at >= 0 else 0
+
+    def u24(mut self) -> Int:
+        var at = self.take(3)
+        return (self._byte(at) << 16 | self._byte(at + 1) << 8 | self._byte(at + 2)) if at >= 0 else 0
+
+    def sub(mut self, len_bytes: Int) -> _Reader:
+        """A reader over the next length-prefixed vector (`len_bytes` 1 or
+        2); this reader moves past it. A bad length fails both."""
+        var n = self.u8() if len_bytes == 1 else self.u16()
+        var at = self.take(n)
+        var r = _Reader(self.base, at if at >= 0 else self.pos, at + n if at >= 0 else self.pos)
+        r.ok = self.ok
+        return r
+
+    def done(self) -> Bool:
+        return self.ok and self.pos == self.end
+
+
+@fieldwise_init
+struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
+    """What the server needs from a ClientHello. Offsets are from the start
+    of the handshake message; lengths 0 mean absent."""
+
+    var session_id_off: Int
+    var session_id_len: Int
+    var suites: Int
+    """OFFER_* suite bits."""
+    var groups: Int
+    """OFFER_GROUP_* bits from supported_groups."""
+    var sigs: Int
+    """OFFER_SIG_* bits from signature_algorithms."""
+    var x25519_share_off: Int
+    """The client's 32-byte X25519 key share, or 0."""
+    var alpn_off: Int
+    var alpn_len: Int
+    """The ProtocolNameList, if ALPN was offered."""
+    var sni_off: Int
+    var sni_len: Int
+    """The host_name, if SNI was sent."""
+    var tls13: Bool
+    var saw_key_share: Bool
+    var saw_groups: Bool
+    var saw_sigs: Bool
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, False, False, False, False)
+
+
+def _suite_bit(id: Int) -> Int:
+    if id == 0x1301:
+        return OFFER_AES_128_GCM
+    if id == 0x1302:
+        return OFFER_AES_256_GCM
+    if id == 0x1303:
+        return OFFER_CHACHA20
+    return 0
+
+
+def _group_bit(id: Int) -> Int:
+    if id == GROUP_X25519:
+        return OFFER_GROUP_X25519
+    if id == GROUP_SECP256R1:
+        return OFFER_GROUP_SECP256R1
+    if id == GROUP_X25519MLKEM768:
+        return OFFER_GROUP_X25519MLKEM768
+    return 0
+
+
+def _sig_bit(id: Int) -> Int:
+    if id == SIG_ECDSA_SECP256R1_SHA256:
+        return OFFER_SIG_ECDSA_P256
+    if id == SIG_RSA_PSS_RSAE_SHA256:
+        return OFFER_SIG_RSA_PSS_SHA256
+    return 0
+
+
+def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
+    """Parse the handshake message at `msg` (type, 24-bit length, body).
+    0, or the alert to send."""
+    ch = ClientHello.empty()
+    if msg_len > MAX_CLIENT_HELLO:
+        return ALERT_DECODE_ERROR
+    var r = _Reader(msg, 0, msg_len)
+    if r.u8() != HS_CLIENT_HELLO or r.u24() != msg_len - 4:
+        return ALERT_DECODE_ERROR
+    _ = r.u16()  # legacy_version: 1.3 negotiates through supported_versions
+    _ = r.take(32)  # random
+    var sid = r.sub(1)
+    ch.session_id_off = sid.pos
+    ch.session_id_len = sid.end - sid.pos
+    if ch.session_id_len > 32:
+        return ALERT_ILLEGAL_PARAMETER
+    var suites = r.sub(2)
+    if not suites.ok or (suites.end - suites.pos) % 2 != 0 or suites.end == suites.pos:
+        return ALERT_DECODE_ERROR
+    while suites.ok and suites.pos < suites.end:
+        ch.suites |= _suite_bit(suites.u16())
+    var comp = r.sub(1)
+    var exts = r.sub(2)
+    if not r.done() or not exts.ok:
+        return ALERT_DECODE_ERROR
+    # TLS 1.3: exactly one compression method, "null".
+    if comp.end - comp.pos != 1 or comp.u8() != 0:
+        return ALERT_ILLEGAL_PARAMETER
+    var seen = Array[Int, MAX_EXTENSIONS](fill=0)
+    var count = 0
+    while exts.ok and exts.pos < exts.end:
+        var ext_type = exts.u16()
+        var body = exts.sub(2)
+        if not body.ok:
+            return ALERT_DECODE_ERROR
+        if count == MAX_EXTENSIONS:
+            return ALERT_DECODE_ERROR
+        for i in range(count):
+            if seen[i] == ext_type:
+                return ALERT_ILLEGAL_PARAMETER  # each type at most once
+        seen[count] = ext_type
+        count += 1
+        if ext_type == EXT_PRE_SHARED_KEY and exts.pos != exts.end:
+            return ALERT_ILLEGAL_PARAMETER  # must be the last extension
+        var code = _parse_extension(ext_type, body, ch)
+        if code != 0:
+            return code
+    if not exts.ok:
+        return ALERT_DECODE_ERROR
+    if not ch.tls13:
+        return ALERT_PROTOCOL_VERSION  # no TLS 1.3 offered; 1.2 isn't supported
+    if not ch.saw_sigs:
+        return ALERT_MISSING_EXTENSION
+    if ch.saw_key_share != ch.saw_groups:
+        return ALERT_MISSING_EXTENSION  # each requires the other (RFC 8446 9.2)
+    if not ch.saw_key_share:
+        return ALERT_MISSING_EXTENSION  # no pre-shared keys: (EC)DHE is required
+    return 0
+
+
+def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> Int:
+    if ext_type == EXT_SUPPORTED_VERSIONS:
+        var v = body.sub(1)
+        if not v.ok or not body.done() or (v.end - v.pos) % 2 != 0 or v.end == v.pos:
+            return ALERT_DECODE_ERROR
+        while v.pos < v.end:
+            if v.u16() == TLS13:
+                ch.tls13 = True
+    elif ext_type == EXT_SUPPORTED_GROUPS:
+        var g = body.sub(2)
+        if not g.ok or not body.done() or (g.end - g.pos) % 2 != 0 or g.end == g.pos:
+            return ALERT_DECODE_ERROR
+        ch.saw_groups = True
+        while g.pos < g.end:
+            ch.groups |= _group_bit(g.u16())
+    elif ext_type == EXT_SIGNATURE_ALGORITHMS:
+        var s = body.sub(2)
+        if not s.ok or not body.done() or (s.end - s.pos) % 2 != 0 or s.end == s.pos:
+            return ALERT_DECODE_ERROR
+        ch.saw_sigs = True
+        while s.pos < s.end:
+            ch.sigs |= _sig_bit(s.u16())
+    elif ext_type == EXT_KEY_SHARE:
+        var shares = body.sub(2)
+        if not shares.ok or not body.done():
+            return ALERT_DECODE_ERROR
+        ch.saw_key_share = True
+        var seen_groups = Array[Int, 16](fill=0)
+        var n = 0
+        while shares.ok and shares.pos < shares.end:
+            var group = shares.u16()
+            var key = shares.sub(2)
+            if not key.ok or key.end == key.pos:
+                return ALERT_DECODE_ERROR
+            for i in range(n):
+                if seen_groups[i] == group:
+                    return ALERT_ILLEGAL_PARAMETER  # one share per group
+            if n < 16:
+                seen_groups[n] = group
+                n += 1
+            if group == GROUP_X25519:
+                if key.end - key.pos != 32:
+                    return ALERT_ILLEGAL_PARAMETER
+                ch.x25519_share_off = key.pos
+        if not shares.ok:
+            return ALERT_DECODE_ERROR
+    elif ext_type == EXT_ALPN:
+        var list = body.sub(2)
+        if not list.ok or not body.done() or list.end == list.pos:
+            return ALERT_DECODE_ERROR
+        ch.alpn_off = list.pos
+        ch.alpn_len = list.end - list.pos
+        while list.ok and list.pos < list.end:
+            var name = list.sub(1)
+            if not name.ok or name.end == name.pos:
+                return ALERT_DECODE_ERROR
+        if not list.ok:
+            return ALERT_DECODE_ERROR
+    elif ext_type == EXT_SERVER_NAME:
+        var names = body.sub(2)
+        if not names.ok or not body.done() or names.end == names.pos:
+            return ALERT_DECODE_ERROR
+        while names.ok and names.pos < names.end:
+            var kind = names.u8()
+            var host = names.sub(2)
+            if not host.ok or host.end == host.pos:
+                return ALERT_DECODE_ERROR
+            if kind == 0:  # host_name; at most one (RFC 6066 3)
+                if ch.sni_len != 0:
+                    return ALERT_ILLEGAL_PARAMETER
+                ch.sni_off = host.pos
+                ch.sni_len = host.end - host.pos
+        if not names.ok:
+            return ALERT_DECODE_ERROR
+    # Everything else (GREASE, PSK, early data, cookies, ...) is ignored: no
+    # resumption or 0-RTT yet, and unknown extensions must be skipped.
+    return 0
+
+
+@fieldwise_init
+struct Negotiated(ImplicitlyCopyable, TrivialRegisterPassable):
+    """The parameters the server chose for a connection."""
+
+    var suite: Int
+    """IANA code of the cipher suite."""
+    var sig_scheme: Int
+    var alpn_off: Int
+    var alpn_len: Int
+    """The chosen protocol name, or length 0 when the client sent no ALPN."""
+
+
+def negotiate(
+    msg: Int,
+    ch: ClientHello,
+    cert_sig_scheme: Int,
+    alpn_preference: StringSpan,
+    mut chosen: Negotiated,
+) -> Int:
+    """Choose the suite (AES-128-GCM, then ChaCha20-Poly1305, then
+    AES-256-GCM), the X25519 key exchange, the certificate's signature
+    scheme and an ALPN protocol from `alpn_preference` (a ProtocolNameList
+    in wire format, most preferred first). 0, NEED_HELLO_RETRY, or the alert
+    to send."""
+    chosen = Negotiated(0, 0, 0, 0)
+    if ch.suites & OFFER_AES_128_GCM:
+        chosen.suite = 0x1301
+    elif ch.suites & OFFER_CHACHA20:
+        chosen.suite = 0x1303
+    elif ch.suites & OFFER_AES_256_GCM:
+        chosen.suite = 0x1302
+    else:
+        return ALERT_HANDSHAKE_FAILURE
+    if _sig_bit(cert_sig_scheme) == 0 or (ch.sigs & _sig_bit(cert_sig_scheme)) == 0:
+        return ALERT_HANDSHAKE_FAILURE
+    chosen.sig_scheme = cert_sig_scheme
+    if ch.alpn_len > 0:
+        var found = _choose_alpn(msg, ch, alpn_preference, chosen)
+        if not found:
+            return ALERT_NO_APPLICATION_PROTOCOL
+    if ch.x25519_share_off == 0:
+        if ch.groups & OFFER_GROUP_X25519:
+            return NEED_HELLO_RETRY
+        return ALERT_HANDSHAKE_FAILURE
+    return 0
+
+
+def _choose_alpn(msg: Int, ch: ClientHello, preference: StringSpan, mut chosen: Negotiated) -> Bool:
+    """The first protocol in our preference that the client also offered.
+    Both lists were validated (the client's by the parser)."""
+    var pref = preference.as_bytes()
+    var p = 0
+    while p < len(pref):
+        var plen = Int(pref[p])
+        var c = ch.alpn_off
+        while c < ch.alpn_off + ch.alpn_len:
+            var clen = Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=msg + c)[])
+            if clen == plen:
+                var same = True
+                for i in range(plen):
+                    var cb = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=msg + c + 1 + i)[]
+                    if cb != pref[p + 1 + i]:
+                        same = False
+                if same:
+                    chosen.alpn_off = c + 1
+                    chosen.alpn_len = clen
+                    return True
+            c += 1 + clen
+        p += 1 + plen
+    return False
+
+
+def build_server_hello(
+    mut buf: ByteBuf,
+    random: Int,
+    session_id: Int,
+    session_id_len: Int,
+    suite: Int,
+    x25519_public: Int,
+):
+    """Append a ServerHello (RFC 8446 4.1.3) selecting TLS 1.3, `suite` and
+    X25519 with the server's 32-byte `x25519_public` key share, echoing the
+    client's legacy session id."""
+    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + 36) + (4 + 2)
+    buf.append_byte(UInt8(HS_SERVER_HELLO))
+    _append_u24(buf, body_len)
+    _append_u16(buf, 0x0303)  # legacy_version
+    buf.append(random, 32)
+    buf.append_byte(UInt8(session_id_len))
+    buf.append(session_id, session_id_len)
+    _append_u16(buf, suite)
+    buf.append_byte(0)  # legacy_compression_method
+    _append_u16(buf, (4 + 36) + (4 + 2))
+    _append_u16(buf, EXT_KEY_SHARE)
+    _append_u16(buf, 36)
+    _append_u16(buf, GROUP_X25519)
+    _append_u16(buf, 32)
+    buf.append(x25519_public, 32)
+    _append_u16(buf, EXT_SUPPORTED_VERSIONS)
+    _append_u16(buf, 2)
+    _append_u16(buf, TLS13)
+
+
+def _append_u16(mut buf: ByteBuf, v: Int):
+    buf.append_byte(UInt8((v >> 8) & 0xFF))
+    buf.append_byte(UInt8(v & 0xFF))
+
+
+def _append_u24(mut buf: ByteBuf, v: Int):
+    buf.append_byte(UInt8((v >> 16) & 0xFF))
+    _append_u16(buf, v & 0xFFFF)
