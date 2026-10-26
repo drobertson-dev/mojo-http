@@ -12,14 +12,18 @@ and `bench/README.md` (performance history).
 ## Dependency rule
 
 > Only Mojo source and Mojo standard-library imports, plus calls to
-> platform-provided operating-system libraries (libc/libSystem) through FFI.
+> platform-provided operating-system libraries (libc/libSystem) through FFI,
+> plus AWS-LC for cryptographic primitives only (since 2026-10-26, M8).
 
 Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `pthread_*`, `clock_gettime`
 via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
 the bundled allocator) is part of the toolchain, not a dependency we added.
 
 Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
-networking packages. The only pixi dependency is the pinned `mojo` toolchain.
+networking packages, any TLS library's protocol layer. The pixi dependencies
+are the pinned `mojo` toolchain and `aws-lc` (conda-forge, installed as
+`libcrypto-awslc` so it doesn't collide with the OpenSSL the toolchain's
+Python brings along).
 
 ## Toolchain
 
@@ -425,6 +429,11 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   runner and tlsfuzzer for conformance; fuzzing of every parser.
 - **Non-blocking fit:** each handshake flight is a step function returning
   `IO_PENDING`, like today's TCP operations.
+- *Step 0 done 2026-10-26:* `aws-lc ==5.12.0` pinned; bindings in
+  `mojo_http/tls/crypto.mojo` (AEAD seal/open, X25519, HKDF, CSPRNG,
+  constant-time compare), passing known-answer tests from the GCM spec,
+  RFC 8439, RFC 7748 and RFC 5869 on macOS and Linux, also under ASAN. Test
+  binaries link it through `tests/run.sh`.
 
 ### Milestone 9: HTTP/2
 First the driver/codec split deferred from M7, shaped by what HTTP/2 needs;
@@ -521,4 +530,7 @@ that wait on flow-control windows with wait tokens.
   with automatic fallbacks (io_uring to epoll, kTLS to user-space records),
   and as few user-facing switches as possible. Bare-metal benchmarks later.
   The AWS-LC primitives get copied into the repo once the TLS code is stable.
+- 2026-10-26: M8 started. `aws-lc ==5.12.0` added (conda-forge builds it as
+  `libcrypto-awslc` beside the toolchain's OpenSSL, so nothing collides);
+  the dependency rule now allows it for cryptographic primitives only.
 

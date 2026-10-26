@@ -6,10 +6,15 @@
 # (e.g. a source-built candidate compiler) work too. MOJO_FLAGS adds build
 # flags and RUN_ENV (VAR=value ...) sets the test processes' environment;
 # scripts/sanitize.sh uses both for its AddressSanitizer lane.
+# Every test links AWS-LC's libcrypto from the pixi environment (for the TLS
+# code; see mojo_http/tls/crypto.mojo).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MOJO=${MOJO:-mojo}
 MOJO_FLAGS=${MOJO_FLAGS:-}
+if [ -n "${CONDA_PREFIX:-}" ]; then
+    MOJO_FLAGS="$MOJO_FLAGS -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
+fi
 RUN_ENV=${RUN_ENV:-}
 OUT=${OUT:-${TMPDIR:-/tmp}/mojo-http-tests}
 mkdir -p "$OUT"

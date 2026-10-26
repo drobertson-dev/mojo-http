@@ -7,10 +7,11 @@ server on top.
 
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
 the operating system's own libraries (sockets, kqueue/epoll, pthreads) through
-FFI.
+FFI, plus [AWS-LC](https://github.com/aws/aws-lc) for cryptographic primitives
+only (the TLS code, in progress, is written in Mojo on top of it).
 No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
-parser. The only pixi dependency is the pinned toolchain, **Mojo 1.2.0
-(2016d0cd)**. It runs on the stock release compiler; no patched compiler is
+parser. The pixi dependencies are the pinned toolchain, **Mojo 1.2.0
+(2016d0cd)**, and AWS-LC 5.12.0 (conda-forge `aws-lc`). It runs on the stock release compiler; no patched compiler is
 required. Mojo 1.2 renamed the experimental async keywords to `__async` and
 `__await`, which this code uses.
 

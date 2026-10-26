@@ -12,6 +12,7 @@ platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 # Pinned toolchain (1.2.0: the __async/__await keyword spelling). Everything
 # else is Mojo stdlib + OS libraries via FFI.
 mojo = "==1.2.0"
+aws-lc = "==5.12.0"
 
 [tasks]
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
