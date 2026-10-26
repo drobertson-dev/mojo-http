@@ -461,7 +461,13 @@ that wait on flow-control windows with wait tokens.
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks
    runtime handler and middleware tables for the server/application spec
    (MODULARITY steps 2-3). Today's workaround, a table of synchronous spawn
-   thunks, costs one task spawn per call.
+   thunks, costs one task spawn per call. *Done by the lab, 2026-10-26*
+   (patch 0019: an async function value points at its frame-allocating
+   entry, and an indirect call lowers to an ordinary indirect call of it).
+   Validated here on macOS and Linux: c08, and c09 for raising callees, owned
+   arguments, tables in structs, spawning on our runtime and a million
+   calls without growth, all also ASAN-clean. Stays a lab feature until a
+   Mojo release has it.
 2. Each newly selected lab build is validated here: the candidate lane on
    macOS, and a hash-checked copy run in mojo-http's VM on Linux.
 3. The release compiler stays the default; envelope workarounds stay until a
@@ -544,4 +550,8 @@ that wait on flow-control windows with wait tokens.
 - 2026-10-26: M8 started. `aws-lc ==5.12.0` added (conda-forge builds it as
   `libcrypto-awslc` beside the toolchain's OpenSSL, so nothing collides);
   the dependency rule now allows it for cryptographic primitives only.
+- 2026-10-26: lab patch 0019 (indirect async calls) validated here on both
+  platforms; the release compiler stays the default, so mojo-http keeps its
+  compile-time spawn thunks until a Mojo release can call async functions
+  through pointers.
 

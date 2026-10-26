@@ -68,6 +68,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | c06_asyncrt_list_index_loop | (Mojo 1.2.0) `List` indexing through a pointer before a `while` loop that awaits AsyncRT tasks, and after it -> compiler crash, message varies (use-list orders, bus error, `pop.store` verifier). Builds with `-D ASSERT=none` |
 | c07_optional_before_first_await | (Mojo 1.2.0) Any `Optional[Int]` used before a coroutine's first `__await` -> compiler crash, message varies. After the `__await` or in a `@no_inline` helper it builds. c06 is this bug reached through `check_bounds`' `Optional[SourceLocation]` argument; c05's `Optional` result may be too |
 | c08_indirect_async_call | Calling an `__async def` through a runtime function value (a table entry) and awaiting it -> `TODO: indirect calls to async functions not yet supported` (finding C8, Modular's MOCO-788). The acceptance test for the lab's implementation: it should print `direct 12 ... table 3 30 ... loop 68` |
+| c09_indirect_async_handler_table | Same error as c08, for the shapes a handler table needs: raising callees, owned `String` arguments, a table in a struct, spawning the returned coroutine on the mojo_http runtime, a million indirect awaits without growth |
 
 c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
 `Channel.recv` API and stopped compiling for an unrelated reason once that API
@@ -149,7 +150,11 @@ Linux's allocator aborts on the double free in both, macOS's lets p07 pass.
 Patch 0018 (same night) follows the address through loop arguments, yields,
 any pointer-typed result and pointer-to-integer casts. Its builds
 (`lifetime18d-mac1-frozen-09068f72`, `lifetime18d-linux1-frozen-1844862a`)
-give the same results as above on both platforms. A `Span` over stack
+give the same results as above on both platforms. Patch 0019 (indirect async
+calls; builds `indirect19e-mac1-frozen-e37753ff` and
+`indirect19e-linux1-frozen-db914ecf`, 2026-10-26) adds c08 and c09 to the
+crashers that build and run correctly; everything else is unchanged, frame
+sizes included. A `Span` over stack
 storage carried across an `__await` (a struct holding the address) is
 correct under ASAN on both the release compiler and 0018. One frame grew:
 the hello server's streaming `ticker`, which formats a `String` before each

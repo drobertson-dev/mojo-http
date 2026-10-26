@@ -18,6 +18,7 @@ compiler patches live in its own repository.
 | [handoff-8](handoff-8-linux-port-review.md) | lab's Linux port | review: benchmark environment, per-event hash lookups, a syscall per close, accept fan-out; what mojo-http adopted |
 | [handoff-9](handoff-9-patch-0017-check.md) | lab's patch 0017 | the stack-lifetime fix checked on macOS and Linux; p07 double free; a question on address flows (answered by 0018, follow-up included) |
 | [handoff-10](handoff-10-next-steps.md) | after agreeing the next milestones | request: indirect async calls (C8) with acceptance test c08; TLS and HTTP/2 plans as they touch the lab |
+| [handoff-11](handoff-11-patch-0019-check.md) | lab's patch 0019 | indirect async calls checked on macOS and Linux: c08, new c09 (raising, owned, tables, spawn, no growth), ASAN |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

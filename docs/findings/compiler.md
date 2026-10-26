@@ -110,6 +110,13 @@ works, so streaming responses use compile-time-instantiated synchronous spawn
 thunks. This is the main limit on runtime-swappable modules; see
 [`../MODULARITY.md`](../MODULARITY.md).
 
+Implemented by the lab on 2026-10-26 (patch 0019; Modular tracks it as
+MOCO-788): the value of an async function is the address of its
+frame-allocating entry point, and an indirect call is an ordinary indirect
+call of that entry followed by the usual await. Direct calls keep their
+inlined path. Checked here with crashers c08 and c09 on macOS and Linux,
+also under ASAN.
+
 ## C9. Open on the release compiler
 
 - Awaiting a raising `__async def` fails to lower (`pop.cast_from_builtin`
