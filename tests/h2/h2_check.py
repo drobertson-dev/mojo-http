@@ -661,6 +661,27 @@ def frames_on_closed_streams(port, tls):
 
 
 @check
+def resets_remembered(port, tls):
+    # Every stream of a full burst of resets is remembered: here all 100
+    # concurrent uploads are refused (413, then RST NO_ERROR), and frames
+    # the client sent before seeing that, trailers included, are ignored.
+    c = Client(port, tls)
+    ids = [1 + 2 * i for i in range(100)]
+    c.send(*[c.headers(sid, "/echo", "POST", [("content-length", "2000000")], end=False) for sid in ids])
+    reset = set()
+    while len(reset) < len(ids):
+        f = c.until(lambda f: isinstance(f, RstStreamFrame))
+        assert f is not None, len(reset)
+        reset.add(f.stream_id)
+    trailers = HeadersFrame(1, c.enc.encode([("x-checksum", "0")]), flags=["END_HEADERS", "END_STREAM"])
+    c.send(trailers, DataFrame(3, b"in flight"), PingFrame(0, b"pingpong"))
+    f = c.until(lambda f: isinstance(f, (RstStreamFrame, PingFrame, GoAwayFrame)))
+    assert isinstance(f, PingFrame), f
+    r = get(c, 201, "/")
+    assert r["status"] == 200 and c.goaway is None, (r, c.goaway)
+
+
+@check
 def bad_hpack(port, tls):
     c = Client(port, tls)
     c.send(HeadersFrame(1, b"\x80", flags=["END_HEADERS", "END_STREAM"]))  # index 0

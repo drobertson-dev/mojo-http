@@ -131,8 +131,11 @@ per stream and by the body budget instead)."""
 comptime _OUT_HIGH = 256 * 1024
 comptime _COALESCE = 64 * 1024
 comptime _STREAM_BUF = 64 * 1024
-comptime _RESET_RING = 32
-"""Streams we reset recently: frames still in flight for them are ignored."""
+comptime _RESET_RING = 128
+"""Streams we reset recently: frames still in flight for them are ignored.
+At least MAX_STREAMS, so a burst that resets every open stream is
+remembered whole (else the peer's trailers on the oldest were a connection
+error). Allocated at a connection's first reset."""
 comptime _POOL_MAX = 16
 comptime _POOL_BUF_MAX = 64 * 1024
 """A stream context whose input buffer grew past this isn't pooled."""
@@ -298,7 +301,7 @@ struct H2(Movable):
         self.date_field = ByteBuf(64)
         self.date_second = -1
         self.num = ByteBuf(32)
-        self.resets = List[Int](length=_RESET_RING, fill=0)
+        self.resets = List[Int]()
         self.reset_pos = 0
         self.last_id = 0
         self.open_count = 0
@@ -549,12 +552,17 @@ def _release(h: H2Ptr, i: Int):
 
 
 def _remember_reset(h: H2Ptr, sid: Int):
+    if len(h[].resets) < _RESET_RING:
+        if len(h[].resets) == 0:
+            h[].resets.reserve(_RESET_RING)
+        h[].resets.append(sid)
+        return
     h[].resets[h[].reset_pos] = sid
     h[].reset_pos = (h[].reset_pos + 1) % _RESET_RING
 
 
 def _was_reset(h: H2Ptr, sid: Int) -> Bool:
-    for k in range(_RESET_RING):
+    for k in range(len(h[].resets)):
         if h[].resets[k] == sid:
             return True
     return False

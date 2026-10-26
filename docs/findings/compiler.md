@@ -2,7 +2,7 @@
 
 Mojo 1.1.0 (8189361e), rechecked on 1.2.0 (2016d0cd). "The lab" is the
 http-mojo project, which patched the compiler source; its patch numbers are
-cited where a patch fixed the bug. Status is as of 2026-10-25.
+cited where a patch fixed the bug. Status is as of 2026-10-26.
 
 ## C1. Real code finds what unit tests miss
 
@@ -261,3 +261,43 @@ schedule, the nonce helper inlined), and `pixi run tail-scan` fails if one
 comes back, with probe p19 as its negative control. Tests passed with most
 of them in place: LLVM exploited only some, which is what makes a guard
 necessary.
+
+**Fixed in the lab's compiler (2026-10-26).** The lab's patch 0020 stops
+the front end from marking ordinary direct and indirect calls `tail` at
+all (its origin-based check was the unsound part), leaving coroutine
+`musttail` transfers and LLVM's own tail-call inference. With that frozen
+candidate, `pixi run test-candidate` passes all 16 test files and p19
+prints OK. The release still needs the workarounds and the guard.
+
+## C17. A field store after a `mut self` call lands on a dead stack slot
+
+Found by the http-mojo lab on 2026-10-26: its HelloRetryRequest check
+(fields the second ClientHello must keep) compared no extensions at all at
+-O3. It reproduces on the Mojo 1.2.0 release at the default optimization
+level, and on the lab's 20-patch candidate. The shape (probe p20,
+stdlib-only):
+
+    var r = Reader(msg, 0, 1 << 16)    # TrivialRegisterPassable, 4 fields
+    var n = r.u16()                    # mut self: by value, written back
+    r.end = r.pos + n                  # field store
+    while r.pos < r.end:               # never runs
+        ...
+        _ = r.sub(2)                   # mut self, returns a Reader
+
+`--emit llvm` shows the cause: right after `u16`'s result is stored back
+into the reader's alloca, Mojo emits `llvm.lifetime.end` for that alloca,
+and the field store, the loop condition's loads and `sub(ptr ...)` all come
+after it with no new `lifetime.start`. To LLVM those are accesses to a dead
+object, so the loads fold to anything. Each part matters: without
+`TrivialRegisterPassable`, without the `sub` call in the loop, with a
+`sub` that reads only a u16, or with `r = Reader(...)` instead of the field
+store, the markers are right. `-O0` is right.
+
+Our code has no such site: `tools/lifetime_scan.py` (a forward
+may-analysis over each function's blocks: any load, store or call through
+an alloca, or a pointer derived from it, while that alloca may be past its
+lifetime.end) finds none in the IR of the examples, the BoGo shim, the
+HTTP/2 test server or any test program, out of ~52,000 lifetime markers;
+our `hello_retry_digest` takes the extension list with `r.sub(2)` instead
+of narrowing a reader by hand. `pixi run tail-scan` now runs it too, with
+p20 as its negative control.

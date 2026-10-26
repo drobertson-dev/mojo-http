@@ -85,7 +85,7 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | `pixi run tlsfuzzer` | TLS 1.3 conformance: 37 tlsfuzzer scripts against the hello server (fetched at a pinned commit into `build/`); `ASAN=1` for an ASAN build |
 | `pixi run bogo` | TLS 1.3 conformance: BoringSSL's test runner through `tests/tls/bogo/shim.mojo` (pinned commit; needs Go 1.27; `scripts/bogo-linux.sh` for the Linux VM) |
 | `pixi run h2-check` | HTTP/2 conformance: h2spec (pinned commit, built with Go) plus `tests/h2/h2_check.py` and curl against `tests/h2/h2_server.mojo`, cleartext and TLS; `ASAN=1` for an ASAN build |
-| `pixi run tail-scan` | Guard for compiler bug C16: no LLVM `tail` call may get a stack address |
+| `pixi run tail-scan` | Guards for compiler bugs C16 and C17: no LLVM `tail` call may get a stack address, and no stack slot may be used after its lifetime ends |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/bench-h2-linux.sh` | HTTP/2 benchmark there (h2c and h2 against Go, with `bench/tools/h2load`) |
 | `scripts/h2-check-linux.sh` | `pixi run h2-check` in the Linux machine (h2spec built here for it) |

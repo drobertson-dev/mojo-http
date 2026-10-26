@@ -14,10 +14,14 @@ executor clock: peer RST_STREAMs of streams still in progress (burst 256,
 SETTINGS, empty DATA, PRIORITY; burst 1000, 1000 per second). An empty
 bucket is GOAWAY(ENHANCE_YOUR_CALM). A test opens and resets 600 streams in
 one write (GOAWAY), and another cancels 300 streams over 3 s (no GOAWAY).
-The list of streams we reset only needs a small ring (32): frames still in
-flight for them are ignored; a stream answered with RST(STREAM_CLOSED)
-because a frame arrived after it closed should *not* go in that ring, or a
-later HEADERS on it is ignored instead of failing the connection.
+The list of streams we reset is a ring: frames still in flight for them are
+ignored. It must hold at least MAX_STREAMS entries, as the lab's 128 does:
+mojo-http first used 32, and a later check (100 uploads refused at once,
+then trailers on the first) failed the connection with STREAM_CLOSED. It
+now uses 128, allocated at a connection's first reset. A stream answered
+with RST(STREAM_CLOSED) because a frame arrived after it closed should
+*not* go in that ring, or a later HEADERS on it is ignored instead of
+failing the connection.
 
 ## Two things the conformance suites didn't catch
 

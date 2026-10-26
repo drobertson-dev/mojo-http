@@ -1,10 +1,13 @@
 #!/bin/sh
-# Guard for compiler bug C16: fail if any program here makes an LLVM `tail`
-# call that receives an address of the caller's stack. Mojo 1.2 emits such
-# calls, and the optimizer may then drop the caller's stores into that
-# memory (it happened to a TLS KeyUpdate: wrong keys). Fix a site by keeping
-# the buffer off the stack (a heap struct, the session) or inlining the
-# callee; see docs/findings/compiler.md C16.
+# Guards for two silent miscompiles of Mojo 1.2, on the IR of the examples
+# and the BoGo shim (docs/findings/compiler.md):
+# - C16: an LLVM `tail` call that receives an address of the caller's stack.
+#   The optimizer may then drop the caller's stores into that memory (it
+#   happened to a TLS KeyUpdate: wrong keys). Fix a site by keeping the
+#   buffer off the stack (a heap struct, the session) or inlining the callee.
+# - C17: a load, store or call on a stack slot after its llvm.lifetime.end
+#   (a field store after a `mut self` call, probe p20). Fix a site by
+#   assigning a whole new value instead of the field.
 #
 #   pixi run tail-scan
 set -u
@@ -13,12 +16,17 @@ cd "$ROOT" || exit 1
 OUT=build/tail-scan
 mkdir -p "$OUT"
 status=0
-# Negative control: probe p19 (the C16 repro) must be flagged.
-mojo build --emit llvm probes/p19_var_arg_second_call.mojo -o "$OUT/p19.ll" >"$OUT/p19.log" 2>&1
-case $(python3 tools/tail_alloca_scan.py "$OUT/p19.ll" | tail -1) in
-"== 0 "* | "") echo "FAIL negative control: the scan finds nothing in probe p19"; exit 1 ;;
-*) echo "negative control: probe p19 flagged (the scan works)" ;;
-esac
+# Negative controls: each scan must flag its probe.
+control() { # probe scanner what
+    name=$(basename "$1" .mojo)
+    mojo build --emit llvm "$1" -o "$OUT/$name.ll" >"$OUT/$name.log" 2>&1
+    case $(python3 "$2" "$OUT/$name.ll" | tail -1) in
+    "== 0 "* | "") echo "FAIL negative control: the $3 scan finds nothing in $name"; exit 1 ;;
+    *) echo "negative control: $name flagged (the $3 scan works)" ;;
+    esac
+}
+control probes/p19_var_arg_second_call.mojo tools/tail_alloca_scan.py tail-call
+control probes/p20_field_store_after_mutating_call.mojo tools/lifetime_scan.py lifetime
 for prog in examples/hello_server.mojo examples/echo_server.mojo tests/tls/bogo/shim.mojo; do
     name=$(basename "$prog" .mojo)
     if ! mojo build --emit llvm -I . "$prog" -o "$OUT/$name.ll" >"$OUT/$name.log" 2>&1; then
@@ -26,14 +34,16 @@ for prog in examples/hello_server.mojo examples/echo_server.mojo tests/tls/bogo/
         status=1
         continue
     fi
-    result=$(python3 tools/tail_alloca_scan.py "$OUT/$name.ll")
-    echo "$prog: $(echo "$result" | tail -1 | sed 's/^== //')"
-    case $(echo "$result" | tail -1) in
-    "== 0 "*) ;;
-    *)
-        echo "$result" | sed '$d' | sed 's/^/    /'
-        status=1
-        ;;
-    esac
+    for scanner in tools/tail_alloca_scan.py tools/lifetime_scan.py; do
+        result=$(python3 "$scanner" "$OUT/$name.ll")
+        echo "$prog: $(echo "$result" | tail -1 | sed 's/^== //')"
+        case $(echo "$result" | tail -1) in
+        "== 0 "*) ;;
+        *)
+            echo "$result" | sed '$d' | sed 's/^/    /'
+            status=1
+            ;;
+        esac
+    done
 done
 exit $status
