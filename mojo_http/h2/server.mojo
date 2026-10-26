@@ -25,6 +25,14 @@ body and wakes the connection; it waits while `_STREAM_BUF` bytes are
 unsent and the connection wakes it as they drain. When it returns, the
 stream ends (or is reset if it returned nonzero).
 
+An async handler (`mojo_http/http/app.mojo`) starts as soon as its
+request's HEADERS are in. DATA is appended to its context and wakes it
+when it waits in `Request.read`; the stream's window reopens only as the
+handler takes the bytes, so a slow reader slows the client down instead
+of filling memory. Its first `Response.send` sends HEADERS (no
+content-length), later ones queue DATA as a producer's do; when it
+returns, the stream ends.
+
 Limits, per connection. At most MAX_STREAMS concurrent streams (more are
 refused), header lists up to `max_head` (431 beyond; a hard cap fails the
 connection), bodies up to `max_body` (413). Request bodies get stream
@@ -39,7 +47,7 @@ to arrive (408), `write_timeout_ms` for a stalled stream (reset) or
 socket (close), `idle_timeout_ms` with no streams (GOAWAY).
 """
 
-from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf
@@ -52,8 +60,10 @@ from mojo_http.http.server import (
     Response,
     Stream,
     _conn,
+    _count_request,
     _ctx,
     _no_stream,
+    _resolve_endpoint,
     _stream_result,
 )
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
@@ -187,6 +197,9 @@ struct _Slot(ImplicitlyCopyable, Movable):
     var end_pending: Bool
     """No more body is coming: END_STREAM goes with the last DATA."""
     var producing: Bool
+    """A task (producer or handler) works on this stream."""
+    var task: Bool
+    """That task is an async handler (it reads the body itself)."""
     var is_head: Bool
     var waiter_rec: Int
     var waiter_gen: Int
@@ -194,7 +207,7 @@ struct _Slot(ImplicitlyCopyable, Movable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, 0, 0, 0)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -472,6 +485,12 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
     sc[].streaming = False
     sc[].streamer = _no_stream
     sc[].stream_task = RawTask(0, 0)
+    sc[].head_out = False
+    sc[].stream_quiet = False
+    sc[].body_streamed = False
+    sc[].body_done = False
+    sc[].chunk_len = 0
+    sc[].params.clear()
     return addr
 
 
@@ -539,7 +558,8 @@ def _release(h: H2Ptr, i: Int):
     var s = _slot(h, i)
     if s[].state == _OPEN or s[].state == _RESPONDING:
         h[].open_count -= 1
-    h[].body_bytes -= s[].body
+    if not s[].task:
+        h[].body_bytes -= s[].body
     s[].body = 0
     _ctx_put(h, s[].ctx)
     s[].state = _FREE
@@ -588,7 +608,8 @@ def _abort(h: H2Ptr, i: Int, code: Int):
             h[].open_count -= 1
             if h[].open_count == 0:
                 h[].idle_since = _now(h)
-        h[].body_bytes -= s[].body
+        if not s[].task:
+            h[].body_bytes -= s[].body
         s[].body = 0
         s[].state = _ZOMBIE
     else:
@@ -947,19 +968,51 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
         return
     if h[].max_requests > 0 and h[].started >= h[].max_requests:
         _drain(h)  # this one is answered; GOAWAY tells the peer to stop
+    if end_stream and s[].expect > 0:
+        _abort(h, i, PROTOCOL_ERROR)  # content-length without the body
+        return
+    _resolve_endpoint(s[].ctx)
+    if sc[].endpoint.is_task():
+        _start_task(h, i, end_stream)
+        return
     if end_stream:
-        if s[].expect > 0:
-            _abort(h, i, PROTOCOL_ERROR)  # content-length without the body
-            return
         _dispatch(h, i)
     elif s[].expect > h[].max_body:
         _simple(h, i, 413)
+
+
+def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
+    """Start an async handler for a stream whose HEADERS are in."""
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    sc[].body_streamed = True
+    sc[].body_done = end_stream
+    sc[].body_len = 0
+    sc[].chunk_len = 0
+    sc[].status = 200
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].keep_alive = True
+    # DATA is appended behind the head while the handler may hold views of
+    # it: room for a whole window keeps the buffer from moving.
+    sc[].inbuf.reserve(DEFAULT_WINDOW + 1024)
+    s[].task = True
+    s[].deadline = -1
+    s[].producing = True
+    sc[].stream_task = sc[].endpoint._spawn(Request(s[].ctx), Response(s[].ctx))
 
 
 def _request_done(h: H2Ptr, i: Int):
     """The request's END_STREAM arrived."""
     var s = _slot(h, i)
     s[].state = _RESPONDING
+    if s[].task:
+        if s[].expect >= 0 and s[].body != s[].expect:
+            _abort(h, i, PROTOCOL_ERROR)
+            return
+        _conn(s[].ctx)[].body_done = True
+        _wake_waiter(h, s)
+        return
     if s[].head_sent:
         return  # answered already (an early error response)
     s[].deadline = -1
@@ -990,7 +1043,7 @@ def _oldest_receiving(h: H2Ptr) -> Int:
     var oldest = 0
     for k in range(len(h[].active)):
         var s = _slot(h, h[].active[k])
-        if s[].state == _OPEN and not s[].head_sent and (oldest == 0 or s[].id < oldest):
+        if s[].state == _OPEN and not s[].head_sent and not s[].task and (oldest == 0 or s[].id < oldest):
             oldest = s[].id
     return oldest
 
@@ -1002,7 +1055,7 @@ def _regrant(h: H2Ptr):
     for k in range(len(h[].active)):
         var i = h[].active[k]
         var s = _slot(h, i)
-        if s[].state == _OPEN and not s[].head_sent:
+        if s[].state == _OPEN and not s[].head_sent and not s[].task:
             _grant(h, i)
 
 
@@ -1022,7 +1075,7 @@ def _dispatch(h: H2Ptr, i: Int):
     sc[].streamer = _no_stream
     sc[].keep_alive = True
     sc[].body_len = s[].body
-    cx[].handler(Request(s[].ctx), Response(s[].ctx))
+    sc[].endpoint._call(Request(s[].ctx), Response(s[].ctx))
     cx[].requests += 1
     h[].body_bytes -= s[].body  # read by now (the bytes stay until the stream ends)
     s[].body = 0
@@ -1053,7 +1106,7 @@ def _respond(h: H2Ptr, i: Int):
     var code = sc[].status
     var bodyless = code == 204 or code == 304
     var streaming = sc[].streaming and not bodyless and not s[].is_head
-    var length = -1 if streaming or bodyless else sc[].resp_body.readable()
+    var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
     var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
     _send_headers(h, s[].id, sc, code, length, end)
     s[].head_sent = True
@@ -1063,7 +1116,7 @@ def _respond(h: H2Ptr, i: Int):
         _close_slot(h, i)
         return
     s[].end_pending = not streaming
-    if streaming:
+    if streaming and not s[].task:
         sc[].stream_task = sc[].streamer(Stream(s[].ctx))
         s[].producing = True
 
@@ -1212,7 +1265,7 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
     var end = (flags & FLAG_END_STREAM) != 0
     if length == 0 and not end and not _spend(h, False):
         return
-    if s[].head_sent:
+    if s[].head_sent and not s[].task:
         # Answered early (413, 408): the rest of the body is dropped.
         if end:
             s[].state = _RESPONDING
@@ -1221,11 +1274,17 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
     if s[].expect >= 0 and total > s[].expect:
         _abort(h, i, PROTOCOL_ERROR)
         return
-    if total > h[].max_body:
+    if not s[].task and total > h[].max_body:
         _simple(h, i, 413)
         return
     _conn(s[].ctx)[].inbuf.append(data, length)
     s[].body = total
+    if s[].task:
+        if end:
+            _request_done(h, i)
+        else:
+            _wake_waiter(h, s)  # a handler waiting in Request.read
+        return
     h[].body_bytes += length
     if end:
         _request_done(h, i)
@@ -1513,7 +1572,7 @@ def _on_eof(h: H2Ptr):
     for k in range(len(h[].active)):
         var i = h[].active[k]
         var s = _slot(h, i)
-        if s[].state == _OPEN and not s[].head_sent:
+        if s[].state == _OPEN and (not s[].head_sent or s[].task):
             _abort(h, i, CANCEL)
     _drain(h)
 
@@ -1540,8 +1599,17 @@ def _reap(h: H2Ptr) -> Bool:
         s[].producing = False
         s[].waiter_rec = 0
         progress = True
+        if s[].task:
+            _count_request(sc)
         if s[].state == _ZOMBIE:
             _release(h, i)
+        elif s[].task and not s[].head_sent:
+            # An async handler that never sent: its response, buffered.
+            if not ok:
+                _simple(h, i, 500)
+            else:
+                sc[].streaming = sc[].stream_quiet
+                _respond(h, i)
         elif ok:
             s[].end_pending = True
         else:
@@ -1613,10 +1681,24 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
         if w != 0:
             return w
     var s = _slot(h, sc[].h2_slot)
-    if s[].state != _RESPONDING or s[].ctx != ca or h[].closing == _ABORTING:
+    var live = s[].state == _RESPONDING or (s[].task and s[].state == _OPEN)
+    if not live or s[].ctx != ca or h[].closing == _ABORTING:
         return ERR_CLOSED
     if not resumed:
-        if n <= 0:
+        if s[].task and not s[].head_sent and not sc[].stream_quiet:
+            var code = sc[].status
+            if s[].is_head or code == 204 or code == 304:
+                sc[].stream_quiet = True  # HEADERS (only) when it returns
+            else:
+                # The handler's first send: HEADERS now, without a length.
+                sc[].streaming = True
+                _send_headers(h, s[].id, sc, code, -1, False)
+                s[].head_sent = True
+                s[].end_pending = False
+                sc[].head_out = True
+                if h[].notify_rec != 0:
+                    _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        if n <= 0 or sc[].stream_quiet:
             return 0
         sc[].resp_body.append(data, n)
         if h[].notify_rec != 0:
@@ -1630,6 +1712,91 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     s[].waiter_gen = tok.gen
     s[].waiter_seq = tok.seq
     return IO_PENDING
+
+
+@no_inline
+def h2_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
+    """`Request.read` (`all`: `read_body`) on an HTTP/2 stream an async
+    handler owns: as there, or IO_PENDING while waiting for DATA. Taking
+    bytes reopens the stream's window."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    if resumed:
+        var w = io_wake_check(h[].ex)
+        if w != 0:
+            return w
+    var s = _slot(h, sc[].h2_slot)
+    var live = s[].state == _OPEN or s[].state == _RESPONDING
+    if not live or s[].ctx != ca or h[].closing == _ABORTING:
+        return ERR_CLOSED
+    var hl = sc[].head.head_len
+    if not resumed:
+        var n = sc[].chunk_len
+        if n > 0:
+            # The last chunk is taken: what came after it moves down.
+            var base = sc[].inbuf.ptr()
+            var rest = sc[].inbuf.end - hl - n
+            if rest > 0:
+                unsafe_memmove(
+                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + hl),
+                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=base + hl + n),
+                    count=rest,
+                )
+            sc[].inbuf.end -= n
+            sc[].chunk_len = 0
+        if all:
+            sc[].body_len = 0
+    var avail = sc[].inbuf.end - hl
+    if all:
+        sc[].body_len = avail
+        if avail > h[].max_body:
+            return -413
+    elif avail > 0:
+        sc[].chunk_len = avail
+    _credit(h, s, sc, all)
+    if not all and avail > 0:
+        return avail
+    if sc[].body_done:
+        return 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var tok = ex[].begin_wait()
+    s[].waiter_rec = tok.rec
+    s[].waiter_gen = tok.gen
+    s[].waiter_seq = tok.seq
+    ex[].arm_timer(_now(h) + h[].request_ns, tok)
+    return IO_PENDING
+
+
+def _credit(h: H2Ptr, s: SlotPtr, sc: ConnPtr, all: Bool):
+    """Reopen a handler's stream window for the bytes it has taken: the
+    unread bytes and the window together stay within one window (for
+    `read_body`, within max_body)."""
+    if s[].state != _OPEN:
+        return
+    var room: Int
+    if all:
+        room = min(DEFAULT_WINDOW, h[].max_body + 1 - sc[].body_len)
+    else:
+        room = DEFAULT_WINDOW - (sc[].inbuf.end - sc[].head.head_len)
+    var inc = room - s[].recv_window
+    if inc <= 0 or s[].recv_window >= room // 2:
+        return
+    _window_update(h, s[].id, inc)
+    s[].recv_window += inc
+    if h[].notify_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+
+
+@no_inline
+def h2_drain(addr: Int):
+    """Graceful shutdown of the server: GOAWAY, finish the streams in
+    progress, then close (called while the connection's task waits)."""
+    var h = _h2(addr)
+    _drain(h)
+    if h[].notify_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
 
 
 # --------------------------------------------------------------------------
@@ -1721,6 +1888,8 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
     var c = _conn(ca)
     if c[].h2 == 0:
         c[].h2 = _h2_new(ca)
+        if _ctx(c[].ctx)[].draining:
+            _drain(_h2(c[].h2))  # the server is shutting down
     var h = _h2(c[].h2)
     if resumed:
         var w = io_wake_check(h[].ex)

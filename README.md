@@ -18,31 +18,41 @@ required. Mojo 1.2 renamed the experimental async keywords to `__async` and
 `__await`, which this code uses.
 
 ```mojo
-from mojo_http.http import Request, Response, Stream, serve
+from mojo_http.http import Request, Response, Router, serve
 from mojo_http.runtime import sleep_ms
 
 
-__async def ticker(s: Stream) -> Int:
+def hello(req: Request, res: Response):  # synchronous: the fastest kind
+    res.header("Content-Type", "text/plain")
+    res.text(String("Hello, ", req.param("name"), "!"))
+
+
+__async def events(req: Request, res: Response) -> Int:  # async: may await
     var i = 0
     while i < 5:
-        var line = String("tick ", i, "\n")
-        if __await s.send(line) != 0:
-            return 1  # client went away
+        if __await res.send(String("event ", i, "\n")) != 0:
+            return 1  # the client went away
         _ = __await sleep_ms(200)
         i += 1
     return 0
 
 
-def handle(req: Request, res: Response):
-    if req.path() == "/stream":
-        res.stream[ticker]()  # chunked, produced by a task on this worker
-    else:
-        res.header("Content-Type", "text/plain")
-        res.text("Hello, World!")
+__async def upload(req: Request, res: Response) -> Int:
+    var total = 0
+    while True:
+        var n = __await req.read()  # the body as it arrives, any size
+        if n <= 0:
+            res.text(String(total, " bytes"))
+            return 0
+        total += n  # req.chunk() holds the n bytes
 
 
 def main() raises:
-    serve(handle, "0.0.0.0", 8080, workers=4)
+    var app = Router()
+    app.get("/hello/:name", hello)
+    app.get[events]("/events")
+    app.post[upload]("/upload")
+    serve(app^, "0.0.0.0", 8080, workers=4)
 ```
 
 **Status:** an experiment in what Mojo can do today, shared as-is. It is not
@@ -61,8 +71,8 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 158 tests
-pixi run build-examples        # build/hello_server, build/echo_server
+pixi run check                 # lint + all 173 tests
+pixi run build-examples        # build/hello_server, echo_server, app_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
 curl -N http://127.0.0.1:8080/stream
@@ -92,6 +102,9 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 
+`examples/app_server.mojo` serves a `Router` with synchronous and async
+handlers, a streamed response and an upload of any size, and shuts down
+gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`).
 `examples/echo_server.mojo` is a TCP echo server (`PORT WORKERS [CPU_PASSES]`).
 
 ## Status
@@ -106,6 +119,7 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | 5: measured optimization | Ongoing (`bench/README.md`) |
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK, flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
+| 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2 |
 
 ## Performance
 
@@ -150,7 +164,8 @@ mojo_http/platform/   FFI: sockets, poller (kqueue, epoll), pthreads, TLS, clock
 mojo_http/runtime/    coroutine bridge (_coro), tasks, executor, timers,
                       channels, I/O driver, worker groups
 mojo_http/net/        nonblocking TCP: listener, stream, connect; transports
-mojo_http/http/       parser, chunked coding, server, streaming
+mojo_http/http/       parser, chunked coding, server, streaming; the
+                      application interface (app) and a router
 mojo_http/tls/        TLS 1.3 (handshake, records, tickets) on AWS-LC
 mojo_http/h2/         HTTP/2: frames, HPACK (tables generated from RFC 7541),
                       connections and streams
@@ -175,6 +190,15 @@ mojo_http/h2/         HTTP/2: frames, HPACK (tables generated from RFC 7541),
   with everything that can move it on (socket, deadline, streaming
   producers). Each stream decodes into a pooled request context, so
   handlers are the same for both protocols.
+- **The application is chosen at compile time** (`serve(app^, ...)` is
+  generic in its type) and asked for an endpoint once a request's head is
+  in: a synchronous handler, called after the body is buffered, or an async
+  one, started at once as its own task on the worker. Release Mojo can't
+  call an async function through a pointer, so an async endpoint is a
+  compile-time thunk that spawns it (`docs/PLAN.md`, Milestone 10).
+- **Shutdown drains**: `shutdown(grace_ms)` stops accepting, closes idle
+  connections, lets requests in progress finish (HTTP/2: GOAWAY) and
+  cancels the rest at the deadline; `stop` cancels at once.
 
 The design, milestones and decisions log are in [`docs/PLAN.md`](docs/PLAN.md);
 how to make the pieces swappable (an ASGI-like spec for Mojo) is in
@@ -204,6 +228,11 @@ the rules for code written on top of it. The important ones:
   a `List` (its bounds check builds one): 1.2.0 crashes, or, with indexing
   on both sides of a suspending loop, silently reads a dead stack slot
   (probes c07, p18). Do it in a `@no_inline` sync helper.
+- Don't read the fields of a `String` local (`var s = "text"` makes one)
+  or of a struct after an `__await` inside a loop: 1.2.0 fails to compile
+  it ("Instruction does not dominate all uses!", probe p16). Build such
+  strings in the loop body before the await, use `comptime` literals, or
+  do the work in a `@no_inline` helper.
 - `spawn` only accepts coroutines that borrow nothing (pass Ints, pointers,
   handles), which turns dangling references into compile errors.
 - A cancelled task's `sleep` returns `CANCELLED` immediately without waiting:
@@ -226,7 +255,7 @@ reports for upstream Mojo (with reproductions) are in
 
 ```text
 mojo_http/        the library (platform, runtime, net, http, tls, h2)
-examples/         hello_server (HTTP) and echo_server (TCP)
+examples/         hello_server and app_server (HTTP), echo_server (TCP)
 tests/            behaviour and lifetime tests, one program per file
 probes/           compiler probes, crashers and runtime-level repros
 bench/            microbenchmarks, results history, load tools (Go, C)

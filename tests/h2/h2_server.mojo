@@ -1,12 +1,14 @@
 # HTTP/2 test server for tests/h2/h2_check.py and scripts/h2-check.sh:
 # HTTP/2 on, short timeouts, and pages that exercise the parts of the server
-# a client can't reach through hello_server.
+# a client can't reach through hello_server; async handlers under /a/.
 #
 #   h2_server PORT [CERT.pem KEY.pem]
 
 from std.sys import argv
 
-from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
+from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Stream
 from mojo_http.runtime import sleep_ms
 
 comptime PATTERN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
@@ -130,6 +132,123 @@ def handle(req: Request, res: Response):
         res.text("not found\n")
 
 
+# Async handlers (under /a/): bodies read as they arrive, responses sent in
+# pieces.
+
+
+@no_inline
+def new_acc() -> Int:
+    var p = alloc(Layout[Int](count=2))
+    p.unsafe_ptr()[unsafe_offset=0] = 0
+    p.unsafe_ptr()[unsafe_offset=1] = 0
+    return Int(p^.unsafe_leak())
+
+
+@no_inline
+def acc_add(acc: Int, p: Int, n: Int):
+    """Length and a hash of the bytes (h2_check.py computes the same)."""
+    var a = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=acc)
+    var b = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+    var h = a[unsafe_offset=1]
+    for i in range(n):
+        h = (h * 131 + Int(b[unsafe_offset=i])) & 0xFFFFFFFFFFFF
+    a[unsafe_offset=1] = h
+    a[] += n
+
+
+@no_inline
+def finish_count(res: Response, acc: Int, code: Int):
+    var a = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=acc)
+    res.text(String(a[], " ", a[unsafe_offset=1], " ", code))
+    dealloc(ThinAllocation(unsafe_owned_ptr=a).unsafe_with_layout(Layout[Int](count=2)))
+
+
+__async def count_body(req: Request, res: Response) -> Int:
+    var acc = new_acc()
+    while True:
+        var n = __await req.read()
+        if n <= 0:
+            finish_count(res, acc, n)
+            return 0
+        acc_add(acc, Int(req.chunk().unsafe_ptr()), n)
+
+
+__async def slow_count(req: Request, res: Response) -> Int:
+    """Reads nothing for 500 ms, then counts the body."""
+    _ = __await sleep_ms(500)
+    var acc = new_acc()
+    while True:
+        var n = __await req.read()
+        if n <= 0:
+            finish_count(res, acc, n)
+            return 0
+        acc_add(acc, Int(req.chunk().unsafe_ptr()), n)
+
+
+__async def echo_all(req: Request, res: Response) -> Int:
+    var r = __await req.read_body()
+    if r == -413:
+        res.status(413)
+        res.text("too large")
+        return 0
+    if r != 0:
+        return 1
+    res.text(req.body())
+    return 0
+
+
+__async def duplex(req: Request, res: Response) -> Int:
+    """Sends each piece of the body back as it arrives."""
+    while True:
+        var n = __await req.read()
+        if n < 0:
+            return 1
+        if n == 0:
+            return 0
+        if __await res.send(req.chunk()) != 0:
+            return 1
+
+
+__async def parts(req: Request, res: Response) -> Int:
+    res.text("p0;")
+    var i = 1
+    while i < 4:
+        if __await res.send(String("p", i, ";")) != 0:
+            return 1
+        _ = __await sleep_ms(10)
+        i += 1
+    return 0
+
+
+__async def later(req: Request, res: Response) -> Int:
+    _ = __await sleep_ms(30)
+    res.text("later")
+    return 0
+
+
+__async def fail(req: Request, res: Response) -> Int:
+    return 1
+
+
+__async def fail_mid(req: Request, res: Response) -> Int:
+    _ = __await res.send("partial;")
+    return 1
+
+
+def app() -> Router:
+    var r = Router()
+    r.post[count_body]("/a/count")
+    r.post[slow_count]("/a/slow-count")
+    r.post[echo_all]("/a/echo")
+    r.post[duplex]("/a/duplex")
+    r.get[parts]("/a/parts")
+    r.get[later]("/a/later")
+    r.get[fail]("/a/fail")
+    r.get[fail_mid]("/a/fail-mid")
+    r.fallback(handle)
+    return r^
+
+
 def read_file(path: StringSpan) raises -> String:
     with open(path, "r") as f:
         return f.read()
@@ -145,8 +264,8 @@ def main() raises:
     config.write_timeout_ms = 1500
     var server: HttpServer
     if len(args) > 3:
-        server = HttpServer.start_tls(handle, "127.0.0.1", port, read_file(args[2]), read_file(args[3]), 1, config)
+        server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(args[2]), read_file(args[3]), 1, config)
     else:
-        server = HttpServer.start(handle, "127.0.0.1", port, 1, config)
+        server = HttpServer.start(app(), "127.0.0.1", port, 1, config)
     print("h2_server listening on port", server.port(), flush=True)
     _ = server.join()

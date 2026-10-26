@@ -24,7 +24,7 @@ from mojo_http.h2.frame import (
     u32,
 )
 from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
-from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
+from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
@@ -68,10 +68,50 @@ def handler(req: Request, res: Response):
         res.text("missing")
 
 
+__async def later(req: Request, res: Response) -> Int:
+    _ = __await sleep_ms(20)
+    res.text(String("later ", req.path()))
+    return 0
+
+
+__async def parts(req: Request, res: Response) -> Int:
+    res.text("p0;")
+    var i = 1
+    while i < 3:
+        if __await res.send(String("p", i, ";")) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+__async def echo_all(req: Request, res: Response) -> Int:
+    if __await req.read_body() != 0:
+        return 1
+    res.text(String("all:", req.body()))
+    return 0
+
+
+__async def fail(req: Request, res: Response) -> Int:
+    return 1
+
+
+__async def sleepy(req: Request, res: Response) -> Int:
+    _ = __await sleep_ms(300)
+    res.text("slept")
+    return 0
+
+
 def start_server() raises -> HttpServer:
     var config = ServerConfig.default()
     config.h2 = True
-    return HttpServer.start(handler, "127.0.0.1", 0, workers=1, config=config)
+    var app = Router()
+    app.get[later]("/a/later")
+    app.get[parts]("/a/parts")
+    app.post[echo_all]("/a/echo")
+    app.get[fail]("/a/fail")
+    app.get[sleepy]("/a/sleepy")
+    app.fallback(handler)
+    return HttpServer.start(app^, "127.0.0.1", 0, workers=1, config=config)
 
 
 # ------------------------------------------------------------ client side
@@ -368,6 +408,79 @@ def test_stop_with_a_stream_running() raises:
     var r = parse(resp, 1, goaway)
     assert_true(r.body.startswith("data;data;"), r.body)
     assert_equal(goaway, 0)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def test_h2c_async_handlers() raises:
+    var server = start_server()
+    var c = Client()
+    c.request(1, "GET", "/a/later")
+    c.request(3, "GET", "/a/parts")
+    c.request(5, "POST", "/a/echo", "posted body")
+    c.request(7, "GET", "/a/fail")
+    c.request(9, "GET", "/")
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var s1 = parse(resp, 1, goaway)
+    assert_equal(s1.status, "200")
+    assert_equal(s1.body, "later /a/later")
+    assert_true(s1.fields.find("content-length: 14\n") != -1, s1.fields)
+    var s3 = parse(resp, 3, goaway)
+    assert_equal(s3.body, "p0;p1;p2;")
+    assert_true(s3.ended and s3.fields.find("content-length") == -1, s3.fields)
+    var s5 = parse(resp, 5, goaway)
+    assert_equal(s5.body, "all:posted body")
+    var s7 = parse(resp, 7, goaway)
+    assert_equal(s7.status, "500")
+    var s9 = parse(resp, 9, goaway)
+    assert_equal(s9.body, "Hello")
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+@no_inline
+def server_shutdown(addr: Int, grace_ms: Int):
+    ServerPtr(unsafe_from_address=addr)[].shutdown(grace_ms)
+
+
+__async def shutdown_while_answering(server: Int, req: Int) -> Int:
+    """Send the requests, start a graceful shutdown, and read until the
+    server closes the connection."""
+    var c = __await connect("127.0.0.1", server_port(server), attempts=5)
+    var out = new_buf()
+    if not c.ok():
+        return out
+    _ = __await c.stream.write_all(buf_ptr(req), buf_len(req))
+    _ = __await sleep_ms(50)  # the request is in its handler
+    server_shutdown(server, 2000)
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(out, 16384)
+        var r = __await c.stream.read_until(w, buf_writable(out), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        buf_commit(out, r.n)
+    c.stream.close()
+    return out
+
+
+def test_graceful_shutdown_h2() raises:
+    # A GOAWAY(NO_ERROR), then the stream in progress still completes.
+    var server = heap_server()
+    var c = Client()
+    c.request(1, "GET", "/a/sleepy")
+    var rt = Runtime()
+    var resp = rt.block_on(shutdown_while_answering(server, c.addr))
+    assert_equal(server_free(server), 0)
+    var goaway = -1
+    var r = parse(resp, 1, goaway)
+    assert_equal(goaway, 0)
+    assert_equal(r.status, "200")
+    assert_equal(r.body, "slept")
+    assert_true(r.ended)
     free_buf(c.addr)
     free_buf(resp)
 

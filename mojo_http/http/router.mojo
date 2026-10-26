@@ -1,0 +1,274 @@
+"""A small router: an application (`app.mojo`) that picks a handler by
+method and path. Written against the application interface only.
+
+    var app = Router()
+    app.get("/", index)                  # a synchronous handler
+    app.get("/users/:id", show_user)     # req.param("id")
+    app.post[upload]("/files/*path")     # an async handler; the rest of the path
+    serve(app^, "0.0.0.0", 8080)
+
+Patterns are split at `/`: a literal segment matches itself, `:name`
+matches one non-empty segment, and a final `*name` (or `*`) matches the
+rest of the path, possibly empty. Matching is exact otherwise (a trailing
+slash is a different path), on the path without the query, and without
+percent-decoding (parameters are the raw bytes). Routes are tried in the
+order they were added; the first match wins. A GET route also answers
+HEAD. A path that some route matches with another method gets 405 with an
+`Allow` field; one that no route matches goes to the fallback (404 unless
+set with `fallback`).
+
+Add every route before serving: the router is shared by the workers and
+read-only from then on.
+"""
+
+from .app import App, AsyncHandler, Endpoint
+from .server import Handler, Request, Response
+
+comptime _LIT = 0
+comptime _PARAM = 1
+comptime _REST = 2
+
+
+@fieldwise_init
+struct _Route(ImplicitlyCopyable, Movable):
+    var method_off: Int
+    var method_len: Int
+    """0: any method."""
+    var pattern_off: Int
+    var pattern_len: Int
+    var seg_first: Int
+    """Index of the first segment in `Router._segs` (3 ints each: kind,
+    offset, length in the arena; for parameters, of the name)."""
+    var seg_count: Int
+    var allow_off: Int
+    var allow_len: Int
+    """The methods of every route with this pattern, for 405's `Allow`."""
+    var endpoint: Endpoint
+
+
+def _not_found(req: Request, res: Response):
+    res.status(404)
+    res.header("Content-Type", "text/plain")
+    res.text("404 Not Found\n")
+
+
+def _method_not_allowed(req: Request, res: Response):
+    res.status(405)
+    res.header("Allow", req.param("*allow"))
+    res.header("Content-Type", "text/plain")
+    res.text("405 Method Not Allowed\n")
+
+
+@always_inline
+def _byte(addr: Int, i: Int) -> UInt8:
+    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i]
+
+
+def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
+    if an != bn:
+        return False
+    for i in range(an):
+        if _byte(a, i) != _byte(b, i):
+            return False
+    return True
+
+
+struct Router(App):
+    var _arena: List[UInt8]
+    """Every string the router keeps: methods, patterns, parameter names,
+    `Allow` values. Requests get views of it (parameter names), which stay
+    valid because the router no longer changes once it serves."""
+    var _routes: List[_Route]
+    var _segs: List[Int]
+    var _fallback: Endpoint
+
+    def __init__(out self):
+        self._arena = List[UInt8](capacity=1024)
+        self._routes = List[_Route]()
+        self._segs = List[Int]()
+        self._fallback = Endpoint.call(_not_found)
+
+    # ---------------------------------------------------------- building
+
+    def route(mut self, method: StringSpan, pattern: StringSpan, h: Handler):
+        """A synchronous handler for `method` ("" for any) and `pattern`."""
+        self._add(method, pattern, Endpoint.call(h))
+
+    def route[h: AsyncHandler](mut self, method: StringSpan, pattern: StringSpan):
+        """An async handler for `method` ("" for any) and `pattern`."""
+        self._add(method, pattern, Endpoint.task[h]())
+
+    def get(mut self, pattern: StringSpan, h: Handler):
+        self._add("GET", pattern, Endpoint.call(h))
+
+    def get[h: AsyncHandler](mut self, pattern: StringSpan):
+        self._add("GET", pattern, Endpoint.task[h]())
+
+    def post(mut self, pattern: StringSpan, h: Handler):
+        self._add("POST", pattern, Endpoint.call(h))
+
+    def post[h: AsyncHandler](mut self, pattern: StringSpan):
+        self._add("POST", pattern, Endpoint.task[h]())
+
+    def put(mut self, pattern: StringSpan, h: Handler):
+        self._add("PUT", pattern, Endpoint.call(h))
+
+    def put[h: AsyncHandler](mut self, pattern: StringSpan):
+        self._add("PUT", pattern, Endpoint.task[h]())
+
+    def patch(mut self, pattern: StringSpan, h: Handler):
+        self._add("PATCH", pattern, Endpoint.call(h))
+
+    def patch[h: AsyncHandler](mut self, pattern: StringSpan):
+        self._add("PATCH", pattern, Endpoint.task[h]())
+
+    def delete(mut self, pattern: StringSpan, h: Handler):
+        self._add("DELETE", pattern, Endpoint.call(h))
+
+    def delete[h: AsyncHandler](mut self, pattern: StringSpan):
+        self._add("DELETE", pattern, Endpoint.task[h]())
+
+    def fallback(mut self, h: Handler):
+        """Requests no route matches (instead of 404)."""
+        self._fallback = Endpoint.call(h)
+
+    def fallback[h: AsyncHandler](mut self):
+        self._fallback = Endpoint.task[h]()
+
+    def _keep(mut self, s: StringSpan) -> Int:
+        """Copy `s` into the arena; its offset."""
+        var off = len(self._arena)
+        for b in s.as_bytes():
+            self._arena.append(b)
+        return off
+
+    def _add(mut self, method: StringSpan, pattern: StringSpan, ep: Endpoint):
+        var m = self._keep(method)
+        var p = self._keep(pattern)
+        var n = pattern.byte_length()
+        var first = len(self._segs) // 3
+        var count = 0
+        var i = 1 if n > 0 and self._arena[p] == UInt8(ord("/")) else 0
+        while i < n:
+            var j = i
+            while j < n and self._arena[p + j] != UInt8(ord("/")):
+                j += 1
+            var lead = self._arena[p + i] if j > i else UInt8(0)
+            if lead == UInt8(ord(":")):
+                self._segs.append(_PARAM)
+                self._segs.append(p + i + 1)
+                self._segs.append(j - i - 1)
+            elif lead == UInt8(ord("*")):
+                self._segs.append(_REST)
+                self._segs.append(p + i + 1)
+                self._segs.append(j - i - 1)
+                count += 1
+                break  # the rest of the pattern is ignored
+            else:
+                self._segs.append(_LIT)
+                self._segs.append(p + i)
+                self._segs.append(j - i)
+            count += 1
+            i = j + 1
+            if j == n - 1 and j > 0:
+                # A pattern ending in "/": its last segment is empty.
+                self._segs.append(_LIT)
+                self._segs.append(p + n)
+                self._segs.append(0)
+                count += 1
+        self._routes.append(_Route(m, method.byte_length(), p, n, first, count, 0, 0, ep))
+        self._update_allow(p, n)
+
+    def _update_allow(mut self, p: Int, n: Int):
+        """Recompute the `Allow` value of every route with this pattern."""
+        var allow = String()
+        var base = Int(self._arena.unsafe_ptr())
+        for k in range(len(self._routes)):
+            var r = self._routes[k]
+            if _same(base + r.pattern_off, r.pattern_len, base + p, n) and r.method_len > 0:
+                if allow.byte_length() > 0:
+                    allow += ", "
+                allow += String(_span(base + r.method_off, r.method_len))
+        var off = self._keep(allow)
+        base = Int(self._arena.unsafe_ptr())
+        for k in range(len(self._routes)):
+            if _same(base + self._routes[k].pattern_off, self._routes[k].pattern_len, base + p, n):
+                self._routes[k].allow_off = off
+                self._routes[k].allow_len = allow.byte_length()
+
+    # ---------------------------------------------------------- matching
+
+    def _match(self, k: Int, path: Int, n: Int, req: Request, record: Bool) -> Bool:
+        """Whether route `k`'s pattern matches the path; with `record`, also
+        add its parameters to `req`."""
+        var r = self._routes[k]
+        var base = Int(self._arena.unsafe_ptr())
+        var pos = 1 if n > 0 and _byte(path, 0) == UInt8(ord("/")) else 0
+        if r.seg_count == 0:
+            return pos >= n
+        for s in range(r.seg_count):
+            var kind = self._segs[3 * (r.seg_first + s)]
+            var off = self._segs[3 * (r.seg_first + s) + 1]
+            var sl = self._segs[3 * (r.seg_first + s) + 2]
+            if kind == _REST:
+                if record and sl > 0:
+                    var rest = min(pos, n)
+                    req.add_param(_span(base + off, sl), _span(path + rest, n - rest))
+                return True
+            if pos > n:
+                return False
+            var j = pos
+            while j < n and _byte(path, j) != UInt8(ord("/")):
+                j += 1
+            if kind == _LIT:
+                if not _same(path + pos, j - pos, base + off, sl):
+                    return False
+            else:
+                if j == pos:
+                    return False
+                if record:
+                    req.add_param(_span(base + off, sl), _span(path + pos, j - pos))
+            pos = j + 1
+        return pos == n + 1
+
+    def _method_ok(self, k: Int, method: Int, mn: Int, head: Bool) -> Bool:
+        var r = self._routes[k]
+        if r.method_len == 0:
+            return True
+        var m = Int(self._arena.unsafe_ptr()) + r.method_off
+        if _same(m, r.method_len, method, mn):
+            return True
+        return head and _same(m, r.method_len, Int("GET".ptr()), 3)
+
+    def endpoint(self, req: Request) -> Endpoint:
+        var path = req.path()
+        var p = Int(path.unsafe_ptr())
+        var n = path.byte_length()
+        var method = req.method()
+        var mp = Int(method.unsafe_ptr())
+        var mn = method.byte_length()
+        var head = _same(mp, mn, Int("HEAD".ptr()), 4)
+        var other = -1
+        for k in range(len(self._routes)):
+            if not self._match(k, p, n, req, False):
+                continue
+            if self._method_ok(k, mp, mn, head):
+                _ = self._match(k, p, n, req, True)
+                return self._routes[k].endpoint
+            if other < 0:
+                other = k
+        if other >= 0:
+            var r = self._routes[other]
+            req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))
+            return Endpoint.call(_method_not_allowed)
+        return self._fallback
+
+
+@always_inline
+def _span(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    return StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+            length=n,
+        )
+    )

@@ -5,6 +5,7 @@
     var group = WorkerGroup.start[serve](4, arg)
     ...
     group.stop()          # from any thread: cancel every worker's tasks
+    group.drain()         # or: wake their tasks waiting in wait_drain()
     var failures = group.join()
 
 Each worker thread runs `serve(worker_id, arg)` as the root task of its own
@@ -18,7 +19,7 @@ from std.os import abort
 
 from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.tls import current_executor_addr
-from .executor import Runtime, exec_at, request_stop
+from .executor import Runtime, exec_at, request_drain, request_stop
 
 comptime WorkerMain = __async def(Int, Int) thin -> Int
 """A worker's root task: `(worker_id, arg) -> exit code` (0 = success)."""
@@ -122,6 +123,15 @@ struct WorkerGroup(Movable):
         var i = 0
         while i < g[].n:
             request_stop(g[].runtime(i)[].executor())
+            i += 1
+
+    def drain(self):
+        """Ask every worker to stop gracefully: their tasks waiting in
+        `wait_drain` return OK (safe from any thread, repeatable)."""
+        var g = _GroupPtr(unsafe_from_address=self._g)
+        var i = 0
+        while i < g[].n:
+            request_drain(g[].runtime(i)[].executor())
             i += 1
 
     def join(mut self) -> Int:

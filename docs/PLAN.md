@@ -306,7 +306,7 @@ disconnects mid-stream. Hello world: 230k req/s on one worker vs 173k for Go
 Exit met: the same executor serves immediate responses, uploads and slow
 streaming responses with no second execution model.
 Next: request-body streaming for uploads beyond `max_body`, async handlers
-that await before responding, cross-worker messages.
+that await before responding (both done in M10), cross-worker messages.
 *Lingering close added 2026-10-26* (R13 follow-up): a response that
 closes the connection while input may be left unread (after an error,
 with pipelined bytes buffered, or with the socket still readable) is
@@ -662,6 +662,84 @@ since the benchmarks below):
   a burst of 100 resets failed the connection); the lingering read after a
   GOAWAY starts with a half close (R13 follow-up).
 
+### Milestone 10: the application interface
+
+Agreed 2026-10-26: what an application needs first, designed as one spec
+(MODULARITY step 2) with a router as its first consumer (step 3).
+
+*Done 2026-10-26* (`mojo_http/http/app.mojo`, `router.mojo`):
+- **The spec.** An application implements `App`: once a request's head is
+  in, `endpoint(req)` returns an `Endpoint`, either `call(handler)` (a
+  synchronous handler, run after the body is buffered, as before) or
+  `task[h]()` (an async handler, started at once). The server is generic in
+  the application's type (`serve(app^, ...)`, `HttpServer.start[A: App]`),
+  owns it on the heap and shares it between the workers through its
+  address and a compile-time thunk; a plain handler is still accepted
+  (`FnApp`), and `Async[h]()` sends everything to one async handler.
+  Per-request scope: path parameters (`req.add_param`, `req.param`), kept
+  as offsets into the input buffer because it can move.
+- **Async handlers**: `__async def(Request, Response) -> Int`. Release
+  Mojo can't call an async function through a pointer (C8), so an endpoint
+  holds a synchronous thunk, instantiated per handler at compile time, that
+  spawns it, as producers already did. The connection waits for the task
+  (`S_TASK_WAIT`; HTTP/2: the stream's task, joined by the connection's one
+  wait). A handler may await anything; the first `res.send` sends the head
+  (chunked on 1.1, close-delimited on 1.0, HEADERS without a length on h2;
+  head only for HEAD, 204, 304); otherwise what it set is sent with a
+  Content-Length when it returns. Nonzero return: 500 if nothing was sent,
+  else the connection closes (1.1) or the stream is reset (h2).
+- **Bodies as they arrive**: `__await req.read()` hands out what has been
+  decoded since the last call (`req.chunk()`), dropping the previous
+  chunk, so memory stays at the head plus one read however large the
+  body; `req.read_body()` collects the rest into `req.body()` up to
+  `max_body` (-413 beyond). On HTTP/1.1 the handler's task reads the socket
+  itself (the connection task is parked on the join), decodes chunked
+  bodies in place, sends `100 Continue` on its first read, and waits up to
+  `request_timeout_ms` for each piece. On HTTP/2 DATA is appended to the
+  stream's context and wakes the handler; its window reopens only as the
+  handler takes bytes (unread bytes plus window stay within one window), so
+  a slow handler slows its client down instead of filling memory. A body
+  the handler leaves unread is skipped if it is already buffered;
+  otherwise the response closes the connection (lingering) on 1.1, or
+  resets the stream with NO_ERROR on h2.
+- **Graceful shutdown**: `HttpServer.shutdown(grace_ms)`. The runtime got a
+  generic signal for it: `request_drain` / `WorkerGroup.drain` wake the
+  tasks waiting in `wait_drain()` (HTTP stays out of the scheduler). Each
+  worker's supervisor task then cancels its accept loop, cancels idle
+  HTTP/1.1 connections, marks the rest so their next response closes them,
+  sends GOAWAY on HTTP/2 connections, waits for the last connection to
+  close or the deadline, and cancels what is left. The last worker to stop
+  accepting closes the listening socket, so new clients are refused rather
+  than left in the backlog. The per-worker context is reference counted
+  (accept loop, supervisor, connections) instead of the accept loop
+  spinning until the connections are gone.
+- **Router**: literal, `:param` and trailing `*rest` segments, first match
+  in registration order, GET answering HEAD, 405 with `Allow`, a fallback
+  (404 by default). Its strings live in one arena, so parameter names handed
+  to requests stay valid. It uses only the public interface.
+- Tests: `tests/http/test_app.mojo` (13: responses after an await,
+  streamed responses then keep-alive, a 1 MB body past a 64 kB `max_body`,
+  a chunked body with extensions and trailers, `read_body` within and over
+  the limit, unread bodies, failures, `100 Continue` on first read, HEAD,
+  the router, a slow handler not holding up its worker, graceful shutdown
+  and its grace period), two in `tests/h2/test_h2_server.mojo` (async
+  streams, shutdown with a stream in progress), and six raw-frame checks in
+  `h2_check.py` (a 2.5 MB upload, a handler that doesn't read keeping the
+  client at one window, `read_body` over the limit, a duplex echo, a reset
+  while reading, failures). All also under ASAN, and on Linux; the IR
+  guards are clean on the new example (`examples/app_server.mojo`) and
+  tests.
+- Cost: none measurable on the synchronous path (interleaved runs against
+  the previous build, hello world, one worker, 64 connections: within the
+  noise of a busy host, ~6.0-6.7 us of server CPU per request either way),
+  and the same for an async hello world, whose spawn (~40-80 ns) is lost in
+  the request's cost.
+- Not done: lifecycle hooks (per-worker startup and shutdown), trailers in
+  responses, middleware, a Python ASGI bridge, signals (an application
+  calls `shutdown` itself). An async handler that waits on a body read
+  gets `request_timeout_ms` per piece, not for the whole body: a slow
+  upload that keeps moving is allowed.
+
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks
@@ -783,3 +861,12 @@ since the benchmarks below):
   CPU per connection with one request each; the conditional one is within
   noise (Go and nginx decide similarly). New `Transport.shutdown` (TCP FIN,
   TLS close_notify then FIN) for it and for HTTP/2's GOAWAY.
+- 2026-10-26: M10, the application interface. The endpoint is chosen when
+  the head arrives, so synchronous handlers keep their buffered body and
+  async ones read theirs as it comes (as Go, hyper and ASGI do); async
+  handlers are spawned through compile-time thunks on the release compiler
+  (C8), one task per request, which costs nothing measurable. HTTP/2 stream
+  windows for async handlers reopen on consumption, not receipt. Graceful
+  shutdown uses a generic executor signal (`wait_drain`) rather than HTTP
+  knowledge in the scheduler, and the per-worker server context became
+  reference counted.

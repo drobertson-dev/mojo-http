@@ -1,0 +1,136 @@
+"""The application interface: what the server calls, and when.
+
+An application implements `App`: for each request, once its head has
+arrived (method, target, fields; no body yet), the server asks it for an
+`Endpoint`, which is one of two kinds of handler:
+
+- **synchronous** (`Handler`, `Endpoint.call(h)`): the server first reads
+  the whole body (up to `max_body`; 413 beyond), then calls `h(req, res)`
+  on the worker and sends the response it built. The fastest kind.
+- **asynchronous** (`AsyncHandler`, `Endpoint.task[h]()`): started at once
+  as its own task on the connection's worker. It may await anything
+  (sleeps, channels, sockets), read the body as it arrives
+  (`__await req.read()`, or all of it with `__await req.read_body()`), and
+  send the response body in pieces (`__await res.send(...)`; the first
+  send sends the head). When it returns 0 the response is finished: what
+  it set with `res.text`/`res.write` is sent with a Content-Length if it
+  never called `send`. A nonzero return aborts: a 500 if nothing was sent
+  yet, else the connection (HTTP/1.1) or the stream (HTTP/2) is reset.
+
+    __async def upload(req: Request, res: Response) -> Int:
+        var total = 0
+        while True:
+            var n = __await req.read()
+            if n <= 0:
+                break
+            total += n          # req.chunk() holds these n bytes
+        res.text(String(total))
+        return 0
+
+A plain synchronous handler is an application too (`serve(hello, ...)`);
+`Async[h]()` makes every request go to one async handler; `Router`
+(`mojo_http/http/router.mojo`) picks handlers by method and path and is
+written against this interface only.
+
+The application is bound at compile time (`serve(app^, ...)` is generic in
+its type) and shared by every worker: `endpoint` must only read it.
+
+Async handlers run within the compiler envelope of `docs/PLAN.md`: `while`
+loops (not `for`) around awaits, at most one value modified in a waiting
+loop used after it, and helper coroutines only as `@always_inline async
+def`. Views returned by `req` stay valid until the handler reads the body;
+copy what you need first.
+"""
+
+from mojo_http.runtime import spawn
+from mojo_http.runtime.executor import RawTask
+
+from .server import Handler, Request, Response
+
+
+comptime AsyncHandler = __async def(Request, Response) thin -> Int
+"""An asynchronous handler (see the module docs). Returns 0, or nonzero to
+abort the response."""
+
+comptime _TaskSpawner = def(Request, Response) thin -> RawTask
+"""Mojo 1.2 cannot call an async function through a runtime pointer, so an
+endpoint holds a synchronous thunk, instantiated per handler at compile
+time, that spawns the handler's task."""
+
+
+def _spawn_handler[h: AsyncHandler](req: Request, res: Response) -> RawTask:
+    return spawn(h(req, res)).into_raw()
+
+
+def _no_spawn(req: Request, res: Response) -> RawTask:
+    return RawTask(0, 0)
+
+
+def _no_handler(req: Request, res: Response):
+    pass
+
+
+@fieldwise_init
+struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
+    """What runs a request: a synchronous handler, or an async handler's
+    task (see the module docs)."""
+
+    var _call: Handler
+    var _spawn: _TaskSpawner
+    var _is_task: Bool
+
+    @staticmethod
+    def call(h: Handler) -> Endpoint:
+        """Read the whole body, then call `h`."""
+        return Endpoint(h, _no_spawn, False)
+
+    @staticmethod
+    def task[h: AsyncHandler]() -> Endpoint:
+        """Start `h` as a task as soon as the head has arrived."""
+        return Endpoint(_no_handler, _spawn_handler[h], True)
+
+    @always_inline
+    def is_task(self) -> Bool:
+        return self._is_task
+
+
+trait App(Deinitable, Movable):
+    """An application: picks the endpoint for each request (see the module
+    docs). Called on the worker that owns the connection; must not modify
+    the application (it is shared by all workers)."""
+
+    def endpoint(self, req: Request) -> Endpoint:
+        """`req` has the head only: method, target, fields. An application
+        that routes by path may record path parameters with
+        `req.add_param`."""
+        ...
+
+
+struct FnApp(App):
+    """A synchronous handler as an application."""
+
+    var handler: Handler
+
+    def __init__(out self, handler: Handler):
+        self.handler = handler
+
+    def endpoint(self, req: Request) -> Endpoint:
+        return Endpoint.call(self.handler)
+
+
+struct Async[h: AsyncHandler](App):
+    """Every request goes to one async handler: `serve(Async[h](), ...)`."""
+
+    def __init__(out self):
+        pass
+
+    def endpoint(self, req: Request) -> Endpoint:
+        return Endpoint.task[Self.h]()
+
+
+comptime Resolver = def(Int, Request) thin -> Endpoint
+"""The server's view of an application: its address and this thunk."""
+
+
+def _resolve[A: App](app: Int, req: Request) -> Endpoint:
+    return Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].endpoint(req)

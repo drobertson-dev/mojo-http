@@ -24,9 +24,10 @@ runtime today, and the runtime can be used without HTTP.
    picks kqueue or epoll per platform, but `IoDriver` uses that choice
    directly rather than taking the backend as a parameter, and both backends
    assume edge-triggered readiness.
-2. **The application interface is this server's.** A handler is a synchronous
-   `def(Request, Response)`; `Request`/`Response` are handles into the
-   connection's internals; streaming is a compile-time-selected producer.
+2. ~~**The application interface is this server's.**~~ *Since 2026-10-26
+   (M10)* an application implements the `App` trait (`mojo_http/http/app.mojo`)
+   and handlers may be async; `Request`/`Response` are still handles into
+   the connection's internals, which is what keeps them allocation-free.
 3. **The executor is one concrete type**, with no interface other code could
    implement.
 4. **The HTTP connection loop and HTTP/1.1 are one piece.** The state machine
@@ -50,7 +51,10 @@ runtime today, and the runtime can be used without HTTP.
    completion, or the buffer must move into the operation. Keeping operation
    state in step-function records with owned buffers (runtime R1) already
    points that way.
-2. **A server/application spec**, the Mojo equivalent of ASGI:
+2. **A server/application spec**, the Mojo equivalent of ASGI. *Done
+   2026-10-26 (M10), except lifecycle hooks and response trailers:* `App`,
+   `Endpoint`, async handlers with bodies read as they arrive and responses
+   sent in pieces, bound at compile time; see `docs/PLAN.md`, Milestone 10.
    - lifecycle hooks (startup, shutdown) and a per-connection scope;
    - a request head view, a body as a stream of chunks, and a response
      written as head, body chunks and end (with trailers);
@@ -64,7 +68,8 @@ runtime today, and the runtime can be used without HTTP.
 3. **Port this server onto the spec, then prove it with a second consumer**:
    a small router or framework written only against the spec, and ideally
    the http-mojo server implementing it too, so either core can run the same
-   application.
+   application. *The router is done (`mojo_http/http/router.mojo`, 2026-10-26);
+   the second server is the open half.*
 4. **Split codec from connection driver:** an HTTP/1.1 codec (parse heads and
    bodies, serialize responses) separate from a generic connection loop that
    owns buffers, deadlines and backpressure. HTTP/2 or WebSocket then becomes

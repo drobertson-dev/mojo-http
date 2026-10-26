@@ -155,6 +155,12 @@ struct Executor(Movable):
     """Set (from any thread) by `request_stop`; the run loop then cancels
     every task and returns once they have all finished."""
     var stop_handled: Bool
+    var drain_flag: Atomic[Int]
+    """Set (from any thread) by `request_drain`: a graceful stop. The run
+    loop then wakes the tasks waiting in `wait_drain`; what they do is up
+    to them (an HTTP server stops accepting and finishes its requests)."""
+    var drain_handled: Bool
+    var drain_waiters: List[WaitToken]
     var stale_timers: Int
     """Heap entries whose wait already ended another way (see `wake`)."""
     # Counters.
@@ -178,6 +184,9 @@ struct Executor(Movable):
         self.io_error = 0
         self.stop_flag = Atomic[Int](0)
         self.stop_handled = False
+        self.drain_flag = Atomic[Int](0)
+        self.drain_handled = False
+        self.drain_waiters = List[WaitToken]()
         self.stale_timers = 0
         self.resumes = 0
         self.spawned = 0
@@ -493,6 +502,11 @@ def run_executor(ex: ExecPtr) -> Bool:
         if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
             ex[].stop_handled = True
             ex[].cancel_all()
+        if not ex[].drain_handled and ex[].drain_flag.load[ordering=Ordering.ACQUIRE]() != 0:
+            ex[].drain_handled = True
+            for tok in ex[].drain_waiters:
+                _ = ex[].wake(tok, WAKE_NOTIFY)
+            ex[].drain_waiters.clear()
         ex[].refresh_clock()
         ex[]._fire_timers()
         var n = 0
@@ -581,6 +595,15 @@ def request_stop(ex: ExecPtr):
     cancellation at their next wait (ERR_CANCELLED / Status.CANCELLED) and must
     return; a task that ignores it keeps the executor running."""
     _ = ex[].stop_flag.fetch_add[ordering=Ordering.RELEASE](1)
+    ex[].io.poller.wake()
+
+
+def request_drain(ex: ExecPtr):
+    """Ask an executor's tasks to stop gracefully: those waiting in
+    `wait_drain` (and any that call it later) return OK. Safe from any
+    thread while the executor's memory is alive; `request_stop` still
+    cancels everything."""
+    _ = ex[].drain_flag.fetch_add[ordering=Ordering.RELEASE](1)
     ex[].io.poller.wake()
 
 

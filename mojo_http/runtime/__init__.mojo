@@ -9,6 +9,7 @@ from .executor import (
     RaisingJoinHandle,
     Runtime,
     current_executor,
+    request_drain,
     request_stop,
     spawn,
     spawn_raising,
@@ -21,6 +22,7 @@ from .ops import (
     sleep_ms,
     sleep_ns,
     sleep_until,
+    wait_drain,
     yield_now,
 )
 from .channel import Channel, Ready, Reserve

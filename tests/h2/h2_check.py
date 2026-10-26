@@ -57,6 +57,9 @@ class Client:
         self.server_settings = {}
         self.goaway = None
         self.eof = False
+        self.window_s = {}
+        self.window_c = 65535
+        self.answered = {}
         s = SettingsFrame(0)
         for k, v in (settings or {}).items():
             s.settings[k] = v
@@ -105,6 +108,11 @@ class Client:
                         )
                     if isinstance(f, GoAwayFrame):
                         self.goaway = f
+                    if isinstance(f, WindowUpdateFrame):
+                        if f.stream_id == 0:
+                            self.window_c += f.window_increment
+                        else:
+                            self.window_s[f.stream_id] = self.window_s.get(f.stream_id, 65535) + f.window_increment
                     return f
             left = deadline - time.time()
             if left <= 0:
@@ -693,6 +701,139 @@ def window_overflow(port, tls):
     c = Client(port, tls)
     c.send(WindowUpdateFrame(0, 0x7FFFFFFF))
     assert c.goaway_code() == FLOW_CONTROL_ERROR
+
+
+# Async handlers (h2_server.mojo's /a/ routes) ------------------------------
+
+
+def acc(data):
+    """Length and hash of a body, as h2_server's acc_add computes them."""
+    h = 0
+    for b in data:
+        h = (h * 131 + b) & 0xFFFFFFFFFFFF
+    return "%d %d" % (len(data), h)
+
+
+def upload(c, sid, body, end=True, until=None):
+    """Send `body` on `sid` within the windows the server opens; with
+    `until`, stop as soon as `until()` holds. Stops too if the server
+    answers the stream first (its status goes to c.answered). Bytes sent."""
+    sent = 0
+    c.window_s.setdefault(sid, 65535)
+    while sent < len(body) and sid not in c.answered:
+        if until is not None and until():
+            break
+        n = min(16384, len(body) - sent, c.window_s[sid], c.window_c)
+        if n > 0:
+            f = DataFrame(sid, body[sent : sent + n])
+            if end and sent + n == len(body):
+                f.flags.add("END_STREAM")
+            c.send(f)
+            sent += n
+            c.window_s[sid] -= n
+            c.window_c -= n
+            continue
+        f = c.frame(0.05 if until is not None else 5)
+        if f is None:
+            if until is None:
+                raise AssertionError("no WINDOW_UPDATE after %d bytes" % sent)
+            continue
+        if isinstance(f, HeadersFrame) and f.stream_id == sid:
+            c.answered[sid] = int(dict(c.dec.decode(f.data))[":status"])
+    return sent
+
+
+@check
+def async_responses(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/a/later")
+    assert r["status"] == 200 and r["body"] == b"later" and header(r, "content-length") == "5", r
+    r = get(c, 3, "/a/parts")
+    assert r["status"] == 200 and r["body"] == b"p0;p1;p2;p3;", r
+    assert header(r, "content-length") is None, r["headers"]
+    r = get(c, 5, "/a/fail")
+    assert r["status"] == 500, r
+    r = get(c, 7, "/a/fail-mid")
+    # Reset with INTERNAL_ERROR; DATA still queued is dropped with it.
+    assert r["status"] == 200 and b"partial;".startswith(r["body"]) and r["rst"] == 2, r
+    r = get(c, 9, "/")
+    assert r["status"] == 200 and c.goaway is None
+
+
+@check
+def async_upload_beyond_max_body(port, tls):
+    # 2.5 MB, past max_body (1 MiB): streamed to the handler, never buffered.
+    c = Client(port, tls)
+    body = bytes((i * 7) & 0xFF for i in range(2_500_000))
+    c.send(c.headers(1, "/a/count", "POST", end=False))
+    upload(c, 1, body)
+    r = c.response(1, timeout=10)
+    assert r["status"] == 200 and r["body"] == (acc(body) + " 0").encode(), r
+
+
+@check
+def async_reader_holds_the_window(port, tls):
+    # The handler reads nothing for 500 ms: meanwhile the client can send no
+    # more than the stream's first window. Then it all gets through.
+    c = Client(port, tls)
+    body = pattern(400_000)
+    c.send(c.headers(1, "/a/slow-count", "POST", end=False))
+    t0 = time.time()
+    early = upload(c, 1, body, until=lambda: time.time() - t0 > 0.3)
+    assert early <= 65535, early
+    rest = upload(c, 1, body[early:])
+    assert early + rest == len(body)
+    r = c.response(1, timeout=10)
+    assert r["status"] == 200 and r["body"] == (acc(body) + " 0").encode(), r
+
+
+@check
+def async_read_body_limit(port, tls):
+    c = Client(port, tls)
+    small = pattern(5000)
+    c.send(c.headers(1, "/a/echo", "POST", end=False))
+    upload(c, 1, small)
+    r = c.response(1)
+    assert r["status"] == 200 and r["body"] == small, r
+    c.send(c.headers(3, "/a/echo", "POST", end=False))
+    sent = upload(c, 3, b"z" * 1_200_000)
+    assert c.answered.get(3) == 413 and 1048576 < sent < 1_200_000, (c.answered, sent)
+    r = get(c, 5, "/")
+    assert r["status"] == 200
+
+
+@check
+def async_duplex(port, tls):
+    # Each piece comes back before the next is sent: the response streams
+    # while the request is still open.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/a/duplex", "POST", end=False))
+    got = b""
+    for k in range(3):
+        piece = b"piece %d;" % k
+        c.send(DataFrame(1, piece))
+        while not got.endswith(piece):
+            f = c.frame()
+            assert f is not None, (k, got)
+            if isinstance(f, HeadersFrame) and f.stream_id == 1:
+                assert dict(c.dec.decode(f.data))[":status"] == "200"
+            elif isinstance(f, DataFrame) and f.stream_id == 1:
+                got += f.data
+    c.send(DataFrame(1, b"", flags=["END_STREAM"]))
+    r = c.response(1)
+    assert r["rst"] is None and got == b"piece 0;piece 1;piece 2;", (r, got)
+
+
+@check
+def async_reset_while_reading(port, tls):
+    c = Client(port, tls)
+    c.send(c.headers(1, "/a/count", "POST", end=False), DataFrame(1, b"x" * 100))
+    time.sleep(0.05)
+    c.send(RstStreamFrame(1, CANCEL), PingFrame(0, b"pingpong"))
+    f = c.until(lambda f: isinstance(f, (PingFrame, GoAwayFrame)))
+    assert isinstance(f, PingFrame), f
+    r = get(c, 3, "/a/later")
+    assert r["status"] == 200 and c.goaway is None, (r, c.goaway)
 
 
 def main():
