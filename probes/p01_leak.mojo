@@ -8,13 +8,17 @@ from std.builtin._coroutine import (
     _coro_resume_fn,
 )
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from std.memory.alloc import alloc, dealloc, Layout
 
 
 def max_rss_kb() -> Int:
-    # struct rusage: 2 timevals (32 bytes) then ru_maxrss (long, bytes on macOS)
+    # struct rusage: two timevals (32 bytes), then ru_maxrss (bytes on macOS,
+    # kilobytes on Linux).
     var ru = Array[Int64, 18](fill=0)
     _ = external_call["getrusage", Int32](Int32(0), ru.unsafe_ptr())
+    comptime if CompilationTarget.is_linux():
+        return Int(ru[4])
     return Int(ru[4]) // 1024
 
 

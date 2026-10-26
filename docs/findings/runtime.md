@@ -1,6 +1,7 @@
 # Runtime and operating-system findings
 
-macOS 27.0 on an Apple M4 unless noted.
+macOS 27.0 on an Apple M4 unless noted; Linux results are from Ubuntu 24.04
+arm64 in an OrbStack VM on the same machine.
 
 ## R1. Keep one integer across each suspension
 
@@ -93,3 +94,19 @@ callers never write a retry loop around `__await` (which would also hit C2).
 Treating a `kevent` failure as "no events" made the executor spin at 100% CPU
 forever. Hard poll errors now end the run with the errno, as the other
 project's design already did; a test closes the kqueue under a sleeping task.
+
+## R11. epoll fits the same model, with three differences
+
+Linux support (2026-10-25) needed no change above the poller: epoll with
+`EPOLLET` gives the same edge-triggered, register-once readiness as kqueue's
+`EV_CLEAR`, so the per-socket readiness flags and R4's rule carry over. The
+differences live in `platform/epoll.mojo`: (1) cross-thread wakeups use an
+eventfd registered under token 0 and drained after each wait, where kqueue
+has a user event; (2) `struct epoll_event` is packed (12 bytes) on x86-64
+and 16 bytes elsewhere, so its fields are copied at per-architecture offsets
+rather than declared as a Mojo struct; (3) `epoll_wait` takes milliseconds,
+so `epoll_pwait2` (nanoseconds, Linux 5.11+) is used, falling back to
+milliseconds rounded up so a short timer can't turn into a busy poll. Peer
+half-close (`EPOLLRDHUP`) and hang-up map to the same `HANGUP` bit as
+`EV_EOF`. All 71 tests passed on Linux arm64 unchanged.
+

@@ -2,6 +2,7 @@
 # frame: peak RSS grows linearly with the number of awaits. The same child
 # marked @always_inline does not grow. Uses only the stdlib AsyncRT.
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from std.runtime._asyncrt import _run, create_task
 
 
@@ -10,6 +11,8 @@ def max_rss_kb() -> Int:
     # kilobytes on Linux).
     var ru = Array[Int64, 18](fill=0)
     _ = external_call["getrusage", Int32](Int32(0), ru.unsafe_ptr())
+    comptime if CompilationTarget.is_linux():
+        return Int(ru[4])
     return Int(ru[4]) // 1024
 
 

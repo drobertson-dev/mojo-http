@@ -37,16 +37,38 @@ def new_shared(fd: Int, n: Int) -> SharedPtr:
     return p
 
 
+# The coroutines below update the shared lists through these sync helpers, not
+# `sh[].counts[worker] = ...` inline: indexing a List through a pointer in
+# a coroutine both before and after a suspension makes the compiler keep the
+# address of a stack temporary in the frame and read it on a later resume
+# (probes/p18_stack_slot_after_resume.mojo; ASAN reports
+# stack-use-after-return).
+
+
+@no_inline
+def set_executor(arg: Int, worker: Int, value: Int):
+    SharedPtr(unsafe_from_address=arg)[].executors[worker] = value
+
+
+@no_inline
+def set_count(arg: Int, worker: Int, value: Int):
+    SharedPtr(unsafe_from_address=arg)[].counts[worker] = value
+
+
+@no_inline
+def add_count(arg: Int, worker: Int):
+    SharedPtr(unsafe_from_address=arg)[].counts[worker] += 1
+
+
 # ------------------------------------------------------------ start / stop
 
 __async def idle_until_stopped(worker: Int, arg: Int) -> Int:
-    var sh = SharedPtr(unsafe_from_address=arg)
-    sh[].executors[worker] = Int(current_executor())
+    set_executor(arg, worker, Int(current_executor()))
     var ticks = 0
     while True:
         var st = __await sleep_ms(1)
         if st == Status.CANCELLED:
-            sh[].counts[worker] = ticks
+            set_count(arg, worker, ticks)
             return 0
         ticks += 1
 
@@ -99,7 +121,7 @@ __async def accept_worker(worker: Int, arg: Int) -> Int:
         if not a.ok():
             l.close()  # detaches this worker; the shared fd stays open
             return 0 if a.err == ERR_CANCELLED else 2
-        sh[].counts[worker] += 1
+        add_count(arg, worker)
         spawn(echo_handler(a.stream)).detach()
 
 

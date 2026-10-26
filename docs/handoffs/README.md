@@ -14,6 +14,7 @@ compiler patches live in its own repository.
 | [handoff-4](handoff-4.md) | lab's M4 | performance review: plateau, per-request CPU, system calls, parser |
 | [handoff-5](handoff-5.md) | lab's M4 round 2 | kernel contention with threads, connection footprint, clocks |
 | [handoff-6](handoff-6-mojo-1.2-cheatsheet.md) | after mojo-http's move to Mojo 1.2.0 | cheat sheet for the lab's own 1.2.0 move: keyword rename, source tag, where each patch's code moved |
+| [handoff-7](handoff-7-linux-and-two-new-bugs.md) | after mojo-http's Linux backend | stack-use-after-return in ASAN; a dead stack slot read their patches don't fix (p18); an `Optional` crash they do (c07); epoll and OrbStack notes |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

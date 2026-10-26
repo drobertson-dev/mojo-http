@@ -19,8 +19,10 @@ runtime today, and the runtime can be used without HTTP.
 
 ## What is not separate yet
 
-1. **The I/O backend is kqueue, hard-wired.** `platform/kqueue.mojo` and
-   `runtime/io.mojo` assume readiness events with edge triggering.
+1. **The I/O backend is chosen at compile time only.** Since 2026-10-25
+   `runtime/io.mojo` talks to `platform/poller.mojo`, which selects kqueue or
+   epoll per platform, but `Poller` is a concrete struct, not an interface,
+   and both backends assume edge-triggered readiness.
 2. **The application interface is this server's.** A handler is a synchronous
    `def(Request, Response)`; `Request`/`Response` are handles into the
    connection's internals; streaming is a compile-time-selected producer.
@@ -32,7 +34,12 @@ runtime today, and the runtime can be used without HTTP.
 ## Steps
 
 1. **A backend interface inside `runtime/io`.** Register, deregister, wait,
-   and iterate events by token, implemented by kqueue and epoll. Design it so
+   and iterate events by token, implemented by kqueue and epoll. *Partly
+   done (2026-10-25):* `Poller` is that interface for readiness backends,
+   with each backend a module of plain functions and the choice made by
+   `comptime if` in each method (Mojo 1.2 has no conditional type aliases).
+   A trait with the backend as a type parameter of the I/O driver would let
+   an application pick one (say, a `poll` fallback). Design it so
    a completion-based backend (io_uring) can fit later: there the kernel owns
    a buffer while an operation is in flight, so cancellation must wait for the
    completion, or the buffer must move into the operation. Keeping operation

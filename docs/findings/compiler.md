@@ -146,5 +146,47 @@ an assertion-enabled compiler around is worth the build time.
 None of the lab's fixes is in Modular's compiler; upstream is replacing the
 coroutine frame construction (new code behind an off-by-default option).
 Independently reported by others: C5's runaway loop (#7368), raising await
-(#7257), the `musttail` failure in raising code (#7361), `-O0` (#6527).
-Reports drafted here for the rest: [`../upstream-reports/`](../upstream-reports/).
+(#7257), the `musttail` failure in raising code (#7361), `-O0` (#6527), and
+probably C13 (#7249, reported for GPU calls). Reports drafted here for the
+rest: [`../upstream-reports/`](../upstream-reports/).
+
+## C13. An `Optional` before the first suspension crashes the compiler
+
+Found 2026-10-25 while reducing C14. On 1.2.0, an `Optional[Int]` (or
+`Optional[StaticString]`, `Optional[SourceLocation]`) used in a coroutine
+before its first `__await` fails the build, even when only an `Int` derived
+from it is used afterwards. The same line after the `__await`, or in a
+`@no_inline` helper, is fine; `Optional[String]` is fine. The message changes
+from run to run and across platforms (use-list orders, a null operand in a
+store or bitcast, a union-bitcast verifier error, a segfault, once a build
+that ran until it was killed), as C6's use-after-free inside the compiler
+did. Bounds-checked `List` indexing reaches it without any visible
+`Optional`: `check_bounds` builds an `Optional[SourceLocation]` for its
+`location` argument, so `-D ASSERT=none` makes those cases build. Every
+variant builds and runs correctly on the lab's 1.2 builds; which patch fixes
+it is not isolated. Crashers c06 and c07; report draft
+[04](../upstream-reports/04-optional-before-first-await-crashes.md).
+
+Reduced by elimination: indexing only before the `__await` crashes, only
+after it does not; an unchecked pointer write does not; a `debug_assert` with
+a formatted message or `location=call_location()` does not; the same assert
+with `location=Optional[SourceLocation](None).or_else(call_location())`
+(what `check_bounds` passes) does; and finally the `Optional` alone, with no
+assert, does.
+
+## C14. A coroutine reads a stack slot of an earlier resume
+
+Found 2026-10-25 when the ASAN lane started checking stack-use-after-return
+(Linux's default; on macOS `detect_stack_use_after_return=1`): one of the
+worker tests failed on both platforms. Indexing a `List` through a pointer
+before a suspending loop and again inside it makes the second bounds check
+reuse the first one's `Optional[SourceLocation]` temporary: the first state
+stores the temporary's *stack address* into the frame, and a later resume
+reads through it, into a stack frame that has returned. The output is right
+(the dead bytes still hold `None`), so only ASAN shows it. Clean with
+`-D ASSERT=none` or with the indexing in a `@no_inline` helper, which is what
+the tests now do. Not fixed by any lab build. Probe p18 (own executor),
+report draft [05](../upstream-reports/05-stack-temporary-read-after-resume.md)
+(stdlib AsyncRT). The two bugs split by shape on the release compiler: with a
+straight-line body the same indexing hits C13 instead.
+

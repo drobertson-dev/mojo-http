@@ -14,7 +14,7 @@ the correspondence with the other project in [`../handoffs/`](../handoffs/).
 | File | About |
 |---|---|
 | [compiler.md](compiler.md) | Mojo compiler bugs and behaviour: what broke, why, what fixed it |
-| [runtime.md](runtime.md) | Runtime and operating-system lessons (kqueue, timers, threads, lifetimes) |
+| [runtime.md](runtime.md) | Runtime and operating-system lessons (kqueue, epoll, timers, threads, lifetimes) |
 | [performance.md](performance.md) | Measurements, what limits them, and measurement mistakes |
 | [method.md](method.md) | Working with two agents on two approaches; every correction in one list |
 | [modular-async-design.md](modular-async-design.md) | This design next to Modular's own async proposal (#7211) |
@@ -44,3 +44,9 @@ The findings that make the best stories, each a short read in the files above:
    ([runtime R8](runtime.md#r8-socket-and-kqueue-calls-contend-across-threads-of-one-process)).
 8. **Designed without consulting Modular, and close to Modular's own async
    proposal** ([comparison](modular-async-design.md)).
+9. **One more sanitizer flag, two new compiler bugs.** Checking
+   stack-use-after-return found a coroutine reading a dead stack slot, and
+   reducing that found that any `Optional` before a coroutine's first
+   suspension crashes the compiler, which List bounds checks trigger
+   invisibly ([C13](compiler.md#c13-an-optional-before-the-first-suspension-crashes-the-compiler),
+   [C14](compiler.md#c14-a-coroutine-reads-a-stack-slot-of-an-earlier-resume)).

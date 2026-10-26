@@ -1,8 +1,10 @@
 # Compiler probes: the compiler/runtime boundary
 
 Written against **Mojo 1.1.0 (8189361e)** and rechecked on **1.2.0
-(2016d0cd)**, macOS 27 arm64 (Apple M4); the "Findings" tables describe 1.1.0
-and "Rechecked on Mojo 1.2.0" lists what changed. Re-run everything with
+(2016d0cd)**, macOS 27 arm64 (Apple M4) and, since 2026-10-25, Linux arm64
+(Ubuntu 24.04), where every probe and crasher behaves the same; the
+"Findings" tables describe 1.1.0 and "Rechecked on Mojo 1.2.0" lists what
+changed. Re-run everything with
 `pixi run probes` after any toolchain change. Crashers in `crashers/` are
 expected to *fail to build*; the runner flags any that start building (then
 check that they also run correctly). `repros/` holds runtime-level
@@ -50,6 +52,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | p14_loop_reassign | Values modified in a suspending loop, used after it | **Silent miscompile**: with two or more such values used after the loop, one reads 0/garbage. One value is fine; `return` from inside the loop is fine. Also: a dead branch passing two loop-carried values to a call and reassigning both corrupts them |
 | p15_multi_def_across_loop | A value reassigned (in or outside `try`) before a suspending loop and read in it | OK |
 | p17_loop_field_condition_dtor | A destructible value reassigned in a `while` loop whose condition (or an early `if ...: return`) reads one of its fields; synchronous code | **Silent double destruction**: 4 copies, 7 destructor calls. A method-call condition or a local copy of the field is fine. Found by the http-mojo lab (HTTP body chunks released twice); not async-related |
+| p18_stack_slot_after_resume | `List` indexing through a struct pointer before a suspending loop and again inside it (Mojo 1.2.0) | **Silent stale read**: correct output, but under ASAN (`detect_stack_use_after_return`) the resumed coroutine reads a stack slot of an earlier resume: the bounds check's `Optional[SourceLocation]` temporary, whose address was saved in the frame. Clean with `-D ASSERT=none` or with the indexing in a `@no_inline` helper. Found by the Linux ASAN lane in `tests/net/test_workers.mojo` |
 | p16_field_after_suspend | A `String` local's fields, or a struct field, read after an `await` in a loop | **Build failure** `Instruction does not dominate all uses!` (the HTTP test-client failure; workaround: capture addresses/lengths before the first await). With the method as a non-inlined child instead, the release compiler segfaults |
 
 ### Crashers (fail to build)
@@ -61,6 +64,9 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | c03_await_raising_helper | `await` of any `async def ... raises` (even `@always_inline`) -> `'pop.cast_from_builtin' op cannot convert to scalar dtype bool` |
 | c04_nested_noinline_after_suspend | Nested `@no_inline` awaits with a capturing suspension body -> compiler crash |
 | c05_optional_result_wait_loop | A channel-receive-shaped inline awaitable (suspending wait loop with early returns) whose result struct holds an `Optional`, awaited in a loop -> `'pop.store' op failed to verify that pointer element type` (an index stored through a ui8 frame pointer; the same error the http-mojo lab gets at `-O0`). With an `Int` result it lowers |
+
+| c06_asyncrt_list_index_loop | (Mojo 1.2.0) `List` indexing through a pointer before a `while` loop that awaits AsyncRT tasks, and after it -> compiler crash, message varies (use-list orders, bus error, `pop.store` verifier). Builds with `-D ASSERT=none` |
+| c07_optional_before_first_await | (Mojo 1.2.0) Any `Optional[Int]` used before a coroutine's first `__await` -> compiler crash, message varies. After the `__await` or in a `@no_inline` helper it builds. c06 is this bug reached through `check_bounds`' `Optional[SourceLocation]` argument; c05's `Optional` result may be too |
 
 c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
 `Channel.recv` API and stopped compiling for an unrelated reason once that API
@@ -110,7 +116,9 @@ Upstream status the same day: none of the compiler lab's patches is in
 Modular's open-source compiler; the coroutine frame construction is being
 replaced (new code behind an off-by-default option). Independently reported:
 #7257 (c03), #7361 (c02 in a raising coroutine), #6527 (`-O0`). Not reported
-by anyone yet: p14/r01, p04, p08, p16, p17.
+by anyone yet: p14/r01, p04, p08, p16, p17, and the two found on 1.2.0, p18
+and c06/c07 (drafts 04 and 05 in `docs/upstream-reports/`; #7249 may be
+c07).
 
 ## Candidate compiler lane
 
@@ -119,8 +127,10 @@ Current (2026-10-25): the lab's series rebased onto the `mojo/v1.2.0` tag
 With it all 71 tests pass, and every probe and crasher is correct except c03
 (awaited raising helper) and p06 (double free, expected after 0004). The
 lab's next build the same day (`owned12-frozen-75bbbb42`) adds raising await,
-owned `__async` arguments and closure captures: c03 then runs correctly. The upstream-report repros are all
-correct on it too. The older tables below are for the lab's builds from
+owned `__async` arguments and closure captures: c03 then runs correctly. The
+upstream-report repros 01-04 are all correct on it too. c06 and c07 build and
+run correctly on all three of the lab's 1.2 builds; p18 still reads the dead
+stack slot under ASAN on every one of them. The older tables below are for the lab's builds from
 source of 2026-09-25 (bare `async`/`await` era).
 
 `pixi run test-candidate` reruns the tests and probes with the http-mojo

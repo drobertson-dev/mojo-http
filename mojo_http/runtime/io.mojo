@@ -19,7 +19,8 @@ the edge is applied afterwards and finds the waiter. No readiness is lost.
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 
-from mojo_http.platform.kqueue import Poller, READABLE, WRITABLE, HANGUP, ERROR
+from mojo_http.platform.poller import Poller
+from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
 from mojo_http.platform.socket import sys_close
 from .task import WaitToken, WAKE_NOTIFY
 

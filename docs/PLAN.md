@@ -41,7 +41,12 @@ networking packages. The only pixi dependency is the pinned `mojo` toolchain.
 - ASAN lane: `pixi run sanitize` builds and runs every test with
   `--sanitize address` on the release compiler, linking an upstream
   compiler-rt ASAN runtime (the http-mojo lab's approach; Apple's runtime has
-  a different ABI marker). Run it after touching raw-pointer code.
+  a different ABI marker; on Linux the toolchain's runtime works as is). It
+  checks stack-use-after-return too (`detect_stack_use_after_return=1`,
+  Linux's default). Run it after touching raw-pointer code.
+- Linux lane: `scripts/linux.sh CMD...` runs any command in an OrbStack
+  Linux machine (`mojo-http-linux`, Ubuntu 24.04 arm64), after copying the
+  working tree into the machine's own disk.
 - All private coroutine imports live in exactly one module:
   `mojo_http/runtime/_coro.mojo`. A toolchain change should only touch it.
 - `probes/` pins the compiler behaviour we depend on. Re-run them on every
@@ -50,7 +55,8 @@ networking packages. The only pixi dependency is the pinned `mojo` toolchain.
 ## Layering
 
 ```text
-mojo_http/platform/   OS bindings: sockets, kqueue, threads, TLS, clock
+mojo_http/platform/   OS bindings: sockets, poller (kqueue, epoll), threads,
+                      TLS, clock
 mojo_http/runtime/    coroutine bridge, tasks, executor, timers, channels,
                       I/O driver, worker groups
 mojo_http/net/        nonblocking TCP on top of runtime + platform
@@ -135,6 +141,15 @@ Details and reproductions: `probes/README.md`.
    through a method (`chunk.is_done()`) or keep it in a local (`done`).
    Found by the http-mojo compiler lab; this code base has no such loop (the
    loop conditions that read fields go through pointers).
+10. No `Optional` and no bounds-checked indexing before a coroutine's first
+   suspension (found 2026-10-25). An `Optional[Int]` there crashes the 1.2.0
+   compiler (crasher c07; fixed by the lab's builds), and `List` indexing
+   builds one inside `check_bounds`. Where the indexing builds, on both sides
+   of a suspending loop, the coroutine saves the address of that stack
+   temporary in its frame and reads it on a later resume (probe p18, found by
+   the ASAN lane's stack-use-after-return check; silent without ASAN; not
+   fixed by any lab build). Do such work in `@no_inline` synchronous helpers,
+   as `tests/net/test_workers.mojo` does.
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
@@ -151,9 +166,12 @@ above still apply to this code base): rules 1, 6 (field addresses after a
 suspension, p16) and 7 are fixed, and the c05 reduction of rule 5 builds; for
 rule 3 the frame leak, the nested-child loop and the crash on destructibles
 before the first suspension (0011) and a child that can finish without
-suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4: this whole suite builds and passes at `-O0` and `-O2`,
-but the lab's own lifetime suite still fails at those levels, so it is not
-fixed in general. Rule 2 (raising helpers) is unchanged.
+suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4:
+this whole suite builds and passes at `-O0` and `-O2`, but the lab's own
+lifetime suite still fails at those levels, so it is not fixed in general.
+Rule 2 (raising helpers) is fixed by the lab's later build of 2026-10-25
+(`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
+Rule 10 is not fixed by any lab build.
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.
@@ -232,11 +250,12 @@ Exit met: 10k concurrently waiting tasks on one thread with no scanning
 (timer heap + waiter queues); round-robin fairness and budget-forced yields
 are tested.
 
-### Milestone 2: asynchronous TCP (kqueue done; epoll pending)
-kqueue driver with edge-triggered registration and per-fd readiness flags;
-nonblocking accept/read/write_all/connect (with built-in retry) as step-based
-awaitables; deadlines and cancellation on every wait. 11 TCP tests: 200
-concurrent echo clients, 8 MB transfer with partial writes verified byte by
+### Milestone 2: asynchronous TCP (done)
+Readiness driver (kqueue on macOS, epoll on Linux, behind `Poller`) with
+edge-triggered registration and per-fd readiness flags; nonblocking
+accept/read/write_all/connect (with built-in retry) as step-based awaitables;
+deadlines and cancellation on every wait. 11 TCP tests: 200 concurrent echo
+clients, 8 MB transfer with partial writes verified byte by
 byte, split reads, EOF, write-after-peer-close without SIGPIPE, refused
 connects, read timeouts, close/cancel waking a blocked reader, slow-reader
 isolation. `examples/echo_server.mojo`; single-thread echo roughly matches
@@ -244,12 +263,15 @@ Go `GOMAXPROCS=1` (`bench/README.md`).
 Bug found by the stress tests: a readiness shortcut ("short read => drained")
 lost the EOF when the peer's FIN had already arrived in an earlier event;
 fixed by never marking a hung-up source drained.
-Remaining: epoll backend behind the same interface (Linux via Docker).
+The epoll backend landed 2026-10-25: same edge-triggered, register-once
+semantics (`EPOLLIN|EPOLLRDHUP|EPOLLET`, plus `EPOLLOUT`), an eventfd for
+cross-thread wakeups, `epoll_pwait2` for nanosecond timeouts with an
+`epoll_wait` fallback. All tests pass on Linux arm64 unchanged.
 
 ### Milestone 3: multicore (done, cross-worker messages pending)
 `WorkerGroup.start[main](n, arg)`: one native thread and one executor per
 worker; the group owns the runtimes, so `stop()` (from any thread: atomic flag
-+ kqueue user-event wake, then cooperative `cancel_all`) can never reach a
++ poller wake, then cooperative `cancel_all`) can never reach a
 destroyed executor. `SharedListener`: one listening fd attached to every
 worker's poller as a *borrowed* source (detaching never closes it); whichever
 worker's accept wins owns the connection for its lifetime. Tests: distinct
@@ -279,7 +301,7 @@ disconnects mid-stream. Hello world: 230k req/s on one worker vs 173k for Go
 Exit met: the same executor serves immediate responses, uploads and slow
 streaming responses with no second execution model.
 Next: request-body streaming for uploads beyond `max_body`, async handlers
-that await before responding, epoll, cross-worker messages.
+that await before responding, cross-worker messages.
 
 Next after the core: the modularity steps in [`MODULARITY.md`](MODULARITY.md)
 (backend interface, an ASGI-like server/application spec, codec/driver split).
@@ -330,3 +352,12 @@ on macOS (thread contention on socket calls; see `bench/README.md`).
   tests pass, ASAN clean, no performance change beyond noise (scheduler
   microbenchmarks equal or faster, HTTP throughput unchanged). The
   envelope rules all stay (see above).
+- 2026-10-25: Linux support. The I/O driver talks to a `Poller` facade whose
+  methods pick the backend with `comptime if` (Mojo has no conditional type
+  aliases or top-level `comptime if`); kqueue and epoll are plain function
+  modules over a caller-owned event buffer, with readiness bits shared in
+  `platform/readiness.mojo` (MODULARITY step 1). Linux testing runs in an
+  OrbStack VM rather than Docker. Turning on stack-use-after-return checks
+  in the ASAN lane found two compiler bugs (envelope rule 10, probes p18 and
+  c07): `Optional`s and bounds-checked indexing stay out of a coroutine's
+  first state, in `@no_inline` sync helpers.

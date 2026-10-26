@@ -4,11 +4,15 @@
 
 from std.builtin._coroutine import AnyCoroutine, Coroutine, _suspend_async, _coro_resume_fn
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 
 
 def max_rss() -> Int:
+    """Peak RSS in bytes (ru_maxrss is bytes on macOS, kilobytes on Linux)."""
     var ru = Array[Int64, 18](fill=0)
     _ = external_call["getrusage", Int32](Int32(0), ru.unsafe_ptr())
+    comptime if CompilationTarget.is_linux():
+        return Int(ru[4]) * 1024
     return Int(ru[4])
 
 

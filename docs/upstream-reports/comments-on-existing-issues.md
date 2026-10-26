@@ -84,3 +84,27 @@ public links before posting.
 > `-O0` case: a larger lifetime suite still fails at `-O0`/`-O2` with an
 > empty struct stored through a `scalar<index>` pointer, which is the exact
 > message in this issue.
+
+## modular/modular#7249 (`enqueue_copy`/`enqueue_function` directly inside an `async def` crashes the compiler)
+
+> Possibly not specific to `DeviceContext`: on Mojo 1.2.0 the same
+> `parsed use-list orders were invalid` crash (or, depending on the run,
+> `failed to lower module to LLVM IR` / `'pop.pointer.bitcast' has a null
+> operand`) happens with nothing but an `Optional[Int]` used before the
+> first `__await`, on CPU, with the stdlib AsyncRT:
+>
+> ```mojo
+> __async def run(n: Int) -> Int:
+>     var v = Optional[Int](None).or_else(n)
+>     var t = __await create_task(one())
+>     return t + v
+> ```
+>
+> Bounds-checked indexing hits it too, since `check_bounds` builds an
+> `Optional[SourceLocation]`. As in your workaround, it builds when the
+> `Optional` is used after the first `__await` or inside a `@no_inline`
+> helper. If `enqueue_copy`/`enqueue_function` build an `Optional` argument
+> or bounds-check, `-D ASSERT=none` might also make your repro build (for
+> the `List` case it does). Details:
+> `<this repo>/docs/upstream-reports/04-optional-before-first-await-crashes.md`.
+

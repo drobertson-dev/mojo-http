@@ -372,9 +372,9 @@ def test_poll_failure_stops_run() raises:
     # A hard kevent failure must end `run` with the errno, not spin forever.
     var rt = Runtime()
     var ex = rt.executor()
-    var kq = ex[].io.poller.kq
+    var kq = ex[].io.poller.fd
     _ = external_call["close", c_int](kq)
-    ex[].io.poller.kq = -1  # teardown must not close a reused descriptor
+    ex[].io.poller.fd = -1  # teardown must not close a reused descriptor
     rt.spawn(nap()).detach()
     assert_false(rt.run())
     assert_equal(ex[].io_error, 9)  # EBADF

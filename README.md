@@ -2,10 +2,12 @@
 
 A native Mojo server runtime built from the ground up: compiler-generated Mojo
 coroutines driven by its own cooperative scheduler, one executor per worker
-thread, nonblocking kqueue I/O, and an HTTP/1.1 server on top.
+thread, nonblocking kqueue (macOS) or epoll (Linux) I/O, and an HTTP/1.1
+server on top.
 
 **Dependency rule:** Mojo source and the Mojo standard library, plus calls into
-the operating system's own libraries (sockets, kqueue, pthreads) through FFI.
+the operating system's own libraries (sockets, kqueue/epoll, pthreads) through
+FFI.
 No Python, no libuv or Tokio, no bundled task scheduler, no third-party HTTP
 parser. The only pixi dependency is the pinned toolchain, **Mojo 1.2.0
 (2016d0cd)**. It runs on the stock release compiler; no patched compiler is
@@ -48,8 +50,11 @@ in production.
 
 ## Quick start
 
-Requires [pixi](https://pixi.sh) on macOS with Apple silicon. Linux support
-(epoll) is not implemented yet.
+Requires [pixi](https://pixi.sh) on macOS with Apple silicon or on Linux
+(kqueue and epoll backends respectively). On Linux Mojo links through the
+system C toolchain (e.g. `apt-get install build-essential`). Tested on Linux
+arm64 (Ubuntu 24.04); x86-64 needs the packed `epoll_event` layout, which is
+written but has not been built or run.
 
 ```sh
 pixi install
@@ -64,10 +69,11 @@ curl -N http://127.0.0.1:8080/stream
 |---|---|
 | `pixi run check` | Async-hazard lint plus every test (`tests/`) |
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
-| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (needs an upstream compiler-rt; see `scripts/sanitize.sh`) |
+| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (on macOS this needs an upstream compiler-rt; see `scripts/sanitize.sh`) |
 | `pixi run probes` | Re-check the compiler behaviour the runtime relies on (`probes/`) |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from the http-mojo lab, if present (needs a build from Mojo source of 2026-10-02 or later, for the `__async` keywords) |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
+| `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 
 `examples/echo_server.mojo` is a TCP echo server (`PORT WORKERS [CPU_PASSES]`).
@@ -78,7 +84,7 @@ curl -N http://127.0.0.1:8080/stream
 |---|---|
 | 0: compiler/runtime boundary | Done: 17 probes, 5 compiler crashers, runtime-level repros (`probes/`) |
 | 1: single-worker executor | Done: tasks, join, yield, timers, cancellation, bounded channels |
-| 2: asynchronous TCP | kqueue done; epoll (Linux) pending |
+| 2: asynchronous TCP | Done: kqueue (macOS) and epoll (Linux) behind one `Poller` |
 | 3: multicore | Done: worker threads, shared listener, cross-thread stop; cross-worker messages pending |
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streaming responses |
 | 5: measured optimization | Ongoing (`bench/README.md`) |
@@ -98,11 +104,16 @@ caveats in [`bench/README.md`](bench/README.md)):
   req/s for every server tried on one machine, Go included: the shared host
   and loopback stack are the limit there, so multi-worker HTTP scaling needs
   a separate client machine to measure.
+- Linux sanity check (an OrbStack VM on the same M4, 9 vCPUs, load generator
+  inside the VM): ~160-180k req/s on one worker and ~384k on four; pipelined
+  x8 ~257k and ~862k. The macOS ceiling near 200k is not there, which fits
+  the host diagnosis above. Not a benchmark: proper Linux numbers need real
+  machines and a separate client.
 
 ## Architecture
 
 ```text
-mojo_http/platform/   FFI: sockets, kqueue, pthreads, TLS, clock
+mojo_http/platform/   FFI: sockets, poller (kqueue, epoll), pthreads, TLS, clock
 mojo_http/runtime/    coroutine bridge (_coro), tasks, executor, timers,
                       channels, I/O driver, worker groups
 mojo_http/net/        nonblocking TCP: listener, stream, connect
@@ -116,9 +127,9 @@ mojo_http/http/       parser, chunked coding, server, streaming
 - **Every wait is a step-function awaitable**: a `@no_inline` synchronous
   step makes one attempt and returns `IO_PENDING` when it registered a wait;
   the coroutine keeps only that Int across its suspension.
-- **Edge-triggered kqueue, registered once per socket**, with per-socket
-  readiness flags; events are applied only between task resumptions, so
-  readiness cannot be lost.
+- **Edge-triggered readiness (kqueue or epoll), registered once per
+  socket**, with per-socket readiness flags; events are applied only between
+  task resumptions, so readiness cannot be lost.
 - **One executor per worker thread**, shared-nothing. Workers share one
   listening socket; a connection stays on the worker that accepted it.
 - **HTTP connections run a synchronous state machine** (head, 100-continue,
@@ -149,6 +160,10 @@ the rules for code written on top of it. The important ones:
 - In a loop that reassigns a value with a destructor, don't read its fields
   directly before the reassignment (`while not chunk.done:`): 1.1.0 destroys
   it twice. Use a method or a local flag (probe p17; synchronous code too).
+- Before a coroutine's first suspension, don't create an `Optional` or index
+  a `List` (its bounds check builds one): 1.2.0 crashes, or, with indexing
+  on both sides of a suspending loop, silently reads a dead stack slot
+  (probes c07, p18). Do it in a `@no_inline` sync helper.
 - `spawn` only accepts coroutines that borrow nothing (pass Ints, pointers,
   handles), which turns dangling references into compile errors.
 - A cancelled task's `sleep` returns `CANCELLED` immediately without waiting:

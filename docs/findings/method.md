@@ -38,6 +38,13 @@ building on them. A second copy of either approach would have found far less.
 - Give the sanitizer lane a deliberate failure to detect before trusting it.
 - Compare performance in interleaved A/B runs on the same machine; check
   whether a ceiling moves for other servers too before blaming one.
+- Turn on every sanitizer check that's cheap. Stack-use-after-return was off
+  on macOS (Linux checks it by default); enabling it found C14.
+- When a reduction keeps landing on a different bug, keep reducing: the List
+  crash in C13 turned out not to involve Lists or asserts at all.
+- Run in a VM from a copy, not a shared mount: OrbStack's view of a macOS
+  file edited moments earlier can be stale, so `scripts/linux.sh` copies the
+  tree into the VM's own disk from the macOS side.
 - Write the corrections down (below).
 
 ## Corrections

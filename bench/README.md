@@ -200,6 +200,30 @@ two trials each:
 Unchanged from 1.1.0 within noise. The 1.2.0 microbenchmark column above is a
 single run; the timer row now includes the stale-timer bookkeeping.
 
+## Linux (epoll) sanity check (2026-10-25)
+
+OrbStack VM on the same M4: Ubuntu 24.04 arm64, kernel 7.2, 9 vCPUs. Server,
+`httpload` (cross-compiled, `GOOS=linux GOARCH=arm64`) and Go reference server
+all inside the VM, 64 connections, hello world, 5 s runs. A check that the
+epoll backend performs, not a benchmark: the client competes for the same
+vCPUs and the VM's scheduling is not a dedicated machine's.
+
+| Server | Pipelining | req/s | p50 / p99 |
+|---|---|---|---|
+| Mojo, 1 worker | 1 | 159-183k (4 runs) | 0.27-0.31 / 1.2 ms |
+| Mojo, 1 worker | 8 | 257k | 1.75 / 5.2 ms |
+| Mojo, 4 workers | 1 | 384k | 0.07 / 1.7 ms |
+| Mojo, 4 workers | 8 | 862k | 0.54 / 2.1 ms |
+| Go, GOMAXPROCS=1 | 1 | 51-75k (4 runs) | 0.02-0.09 / 9.4-12 ms |
+| Go, GOMAXPROCS=4 | 1 | 88k | 0.52 / 4.9 ms |
+
+Four workers go well past the ~200k ceiling every server hits on macOS, which
+supports reading that ceiling as the macOS host's (P1 in
+`docs/findings/performance.md`). Go's numbers here are far below its macOS
+ones (173k at GOMAXPROCS=1) with a steady ~10 ms p99; not investigated, so no
+Linux comparison with Go is claimed until it runs on real machines with a
+separate client.
+
 ## Ideas queued (measure first)
 
 - Connection placement: all workers wake for every connection (thundering
