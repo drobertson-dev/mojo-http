@@ -14,9 +14,10 @@ the socket; after WANT_WRITE the caller sends the same bytes again (the
 connection's send loop does). So when a response counts as sent, it is in
 the kernel, closes included.
 
-Not yet: HelloRetryRequest (a client without an X25519 or X25519MLKEM768
-share gets handshake_failure; browsers and OpenSSL send both), session
-tickets and resumption, 0-RTT, client certificates.
+A client whose key shares are all for groups we don't use gets a
+HelloRetryRequest for X25519MLKEM768 or X25519 (RFC 8446 4.1.4).
+
+Not yet: session tickets and resumption, 0-RTT, client certificates.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -32,6 +33,7 @@ from .crypto import (
     HashState,
     PrivateKey,
     certificate_chain_der,
+    certificate_matches_key,
     ct_equal,
     random_bytes,
     sha256,
@@ -62,6 +64,7 @@ from .messages import (
     build_certificate_verify,
     build_encrypted_extensions,
     build_finished,
+    build_hello_retry_request,
     build_server_hello,
     certificate_verify_input,
     negotiate,
@@ -97,6 +100,8 @@ struct TlsConfig(Movable):
         """`cert_pem`: the leaf certificate, then any intermediates."""
         self.chain = certificate_chain_der(cert_pem)
         self.key = PrivateKey(key_pem)
+        if not certificate_matches_key(cert_pem, self.key):
+            raise Error("the private key doesn't match the (first) certificate")
         var kind = self.key.kind()
         if kind == KEY_EC and self.key.bits() == 256:
             self.sig_scheme = SIG_ECDSA_SECP256R1_SHA256
@@ -116,6 +121,8 @@ comptime _WAIT_FINISHED = 1
 comptime _OPEN = 2
 comptime _PEER_CLOSED = 3
 comptime _FAILED = 4
+comptime _WAIT_HELLO2 = 5
+"""After a HelloRetryRequest: waiting for the second ClientHello."""
 
 comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
 """The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
@@ -145,6 +152,10 @@ struct TlsConn(Movable):
     var alpn: Array[UInt8, 256]
     var alpn_len: Int
     """The ALPN protocol chosen, if any."""
+    var retry_suite: Int
+    var retry_group: Int
+    """What a HelloRetryRequest committed to."""
+    var ccs_sent: Bool
 
     def __init__(out self, config: Int):
         self.config = config
@@ -165,6 +176,9 @@ struct TlsConn(Movable):
         self.expected_finished = Array[UInt8, MAX_HASH](fill=0)
         self.alpn = Array[UInt8, 256](fill=0)
         self.alpn_len = 0
+        self.retry_suite = 0
+        self.retry_group = 0
+        self.ccs_sent = False
 
     def __deinit__(deinit self):
         wipe(Int(self.client_secret.unsafe_ptr()), MAX_HASH)
@@ -201,8 +215,50 @@ def _transcript_add(t: TlsPtr, buf: ByteBuf, start: Int):
     _ = t[].transcript.update(buf.ptr() + start, buf.end - start)
 
 
+def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen: Negotiated) -> Int:
+    """Ask for a key share for `chosen.group`. The transcript continues from
+    message_hash(ClientHello1) and the HelloRetryRequest (RFC 8446 4.4.1)."""
+    t[].s = suite(chosen.suite)
+    var s = t[].s
+    try:
+        t[].ks.start(s)
+    except:
+        return ALERT_INTERNAL_ERROR
+    var h1 = Array[UInt8, MAX_HASH](fill=0)
+    try:
+        var first = HashState(s.digest)
+        if not first.update(msg, msg_len) or first.current(_arr(h1)) != s.hash_len:
+            return ALERT_INTERNAL_ERROR
+    except:
+        return ALERT_INTERNAL_ERROR
+    var message_hash = ByteBuf(64)
+    message_hash.append_byte(254)  # message_hash
+    message_hash.append_byte(0)
+    message_hash.append_byte(0)
+    message_hash.append_byte(UInt8(s.hash_len))
+    message_hash.append(_arr(h1), s.hash_len)
+    _ = h1^
+    if not t[].transcript.start(s.digest):
+        return ALERT_INTERNAL_ERROR
+    _transcript_add(t, message_hash, 0)
+    _ = message_hash^
+    var hrr = ByteBuf(128)
+    build_hello_retry_request(hrr, msg + ch.session_id_off, ch.session_id_len, chosen.suite, chosen.group)
+    _transcript_add(t, hrr, 0)
+    append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
+    _ = hrr^  # keep alive past the copy (R3)
+    if ch.session_id_len > 0:
+        t[].tx.append_str(_CCS_RECORD)
+        t[].ccs_sent = True
+    t[].retry_suite = chosen.suite
+    t[].retry_group = chosen.group
+    t[].state = _WAIT_HELLO2
+    return 0
+
+
 def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    var second = t[].state == _WAIT_HELLO2
     var ch = ClientHello.empty()
     var code = parse_client_hello(msg, msg_len, ch)
     if code != 0:
@@ -210,16 +266,23 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
     code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen)
     if code == NEED_HELLO_RETRY:
-        return ALERT_HANDSHAKE_FAILURE  # HelloRetryRequest isn't implemented yet
+        if second:
+            return ALERT_ILLEGAL_PARAMETER  # still no share for the group we asked for
+        return _send_hello_retry(t, msg, msg_len, ch, chosen)
     if code != 0:
         return code
-    t[].s = suite(chosen.suite)
+    if second and (chosen.suite != t[].retry_suite or chosen.group != t[].retry_group):
+        return ALERT_ILLEGAL_PARAMETER
+    if not second:
+        t[].s = suite(chosen.suite)
+        try:
+            t[].ks.start(t[].s)
+        except:
+            return ALERT_INTERNAL_ERROR
+        if not t[].transcript.start(t[].s.digest):
+            return ALERT_INTERNAL_ERROR
     var s = t[].s
-    try:
-        t[].ks.start(s)
-    except:
-        return ALERT_INTERNAL_ERROR
-    if not t[].transcript.start(s.digest) or not t[].transcript.update(msg, msg_len):
+    if not t[].transcript.update(msg, msg_len):
         return ALERT_INTERNAL_ERROR
     for i in range(chosen.alpn_len):
         t[].alpn[i] = UInt8(_byte(msg + chosen.alpn_off + i))
@@ -250,8 +313,9 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     _transcript_add(t, sh, 0)
     append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable())
     _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (R3)
-    if ch.session_id_len > 0:
+    if ch.session_id_len > 0 and not t[].ccs_sent:
         t[].tx.append_str(_CCS_RECORD)
+        t[].ccs_sent = True
 
     # Handshake traffic secrets.
     var ok = t[].ks.to_handshake(Int(secret.unsafe_ptr()), shared_secret_len(chosen.group))
@@ -367,7 +431,7 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
 
 def _handle_handshake(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var kind = _byte(msg)
-    if t[].state == _WAIT_HELLO and kind == HS_CLIENT_HELLO:
+    if (t[].state == _WAIT_HELLO or t[].state == _WAIT_HELLO2) and kind == HS_CLIENT_HELLO:
         return _handle_client_hello(t, msg, msg_len)
     if t[].state == _WAIT_FINISHED and kind == HS_FINISHED:
         return _handle_finished(t, msg, msg_len)
@@ -413,8 +477,10 @@ def _process_record(t: TlsPtr) -> Int:
     var content_type = outer
     var content_len = length
     if outer == CT_CHANGE_CIPHER_SPEC:
-        # Compatibility mode: one byte 0x01 between ClientHello and Finished.
-        if t[].state != _WAIT_FINISHED or length != 1 or _byte(p + HEADER_LEN) != 1:
+        # Compatibility mode: one byte 0x01 after the first ClientHello,
+        # before the second ClientHello or the Finished.
+        var expected = t[].state == _WAIT_FINISHED or t[].state == _WAIT_HELLO2
+        if not expected or length != 1 or _byte(p + HEADER_LEN) != 1:
             return -ALERT_UNEXPECTED_MESSAGE
         t[].rx.consume(HEADER_LEN + length)
         return 1

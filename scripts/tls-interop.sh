@@ -106,6 +106,12 @@ for KEY in ecdsa rsa; do
         s_client -tls1_3 -ciphersuites "$SUITE"
         check "$KEY: openssl, $SUITE" "Hello, World!" "Cipher is $SUITE"
     done
+    # Only a P-256 key share (a group we don't use): HelloRetryRequest
+    # (an 88-byte ServerHello with OpenSSL's 32-byte session id).
+    s_client -tls1_3 -groups P-256:X25519 -msg
+    check "$KEY: openssl, HelloRetryRequest to X25519" "Hello, World!" "Handshake \[length 0058\], ServerHello" "Peer Temp Key: X25519, 253 bits"
+    s_client -tls1_3 -groups P-256:X25519MLKEM768 -msg
+    check "$KEY: openssl, HelloRetryRequest to X25519MLKEM768" "Hello, World!" "Handshake \[length 0058\], ServerHello" "Negotiated TLS1.3 group: X25519MLKEM768"
     s_client -tls1_2
     refused "$KEY: openssl, TLS 1.2 only, refused" "alert protocol version"
     s_client -tls1_3 -groups P-256

@@ -544,3 +544,31 @@ def build_finished(mut buf: ByteBuf, verify_data: Int, n: Int):
     buf.append_byte(UInt8(HS_FINISHED))
     _append_u24(buf, n)
     buf.append(verify_data, n)
+
+
+def _append_hrr_random(mut buf: ByteBuf):
+    """SHA-256("HelloRetryRequest"): the random value that marks a
+    ServerHello as a HelloRetryRequest (RFC 8446 4.1.3)."""
+    for b in [0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]:
+        buf.append_byte(UInt8(b))
+
+
+def build_hello_retry_request(mut buf: ByteBuf, session_id: Int, session_id_len: Int, suite: Int, group: Int):
+    """A HelloRetryRequest (RFC 8446 4.1.4) asking for a key share for
+    `group`, with the cipher suite already chosen."""
+    var body_len = 2 + 32 + 1 + session_id_len + 2 + 1 + 2 + (4 + 2) + (4 + 2)
+    buf.append_byte(UInt8(HS_SERVER_HELLO))
+    _append_u24(buf, body_len)
+    _append_u16(buf, 0x0303)
+    _append_hrr_random(buf)
+    buf.append_byte(UInt8(session_id_len))
+    buf.append(session_id, session_id_len)
+    _append_u16(buf, suite)
+    buf.append_byte(0)
+    _append_u16(buf, (4 + 2) + (4 + 2))
+    _append_u16(buf, EXT_KEY_SHARE)
+    _append_u16(buf, 2)
+    _append_u16(buf, group)  # selected_group
+    _append_u16(buf, EXT_SUPPORTED_VERSIONS)
+    _append_u16(buf, 2)
+    _append_u16(buf, TLS13)

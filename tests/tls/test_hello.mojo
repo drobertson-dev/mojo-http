@@ -9,6 +9,7 @@ from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.tls.messages import (
+    build_hello_retry_request,
     ALERT_DECODE_ERROR,
     ALERT_HANDSHAKE_FAILURE,
     ALERT_ILLEGAL_PARAMETER,
@@ -461,6 +462,27 @@ def test_server_hello_bytes() raises:
     _ = random^
     _ = sid^
     _ = key^
+
+
+def test_hello_retry_request_bytes() raises:
+    var sid = List[UInt8](length=32, fill=0x5A)
+    var out = ByteBuf(128)
+    build_hello_retry_request(out, Int(sid.unsafe_ptr()), 32, 0x1301, 0x001D)
+    var want = (
+        String("02000054")
+        + "0303"
+        + "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"  # SHA-256("HelloRetryRequest")
+        + "20"
+        + "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        + "1301"
+        + "00"
+        + "000c"
+        + "00330002001d"  # key_share: selected_group X25519
+        + "002b00020304"  # supported_versions: TLS 1.3
+    )
+    var got = bytes_in(out)
+    assert_equal(hex_at(got, 0, len(got)), want)
+    _ = sid^
 
 
 def main() raises:

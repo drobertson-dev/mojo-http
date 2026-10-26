@@ -199,3 +199,12 @@ report draft [05](../upstream-reports/05-stack-temporary-read-after-resume.md)
 (stdlib AsyncRT). The two bugs split by shape on the release compiler: with a
 straight-line body the same indexing hits C13 instead.
 
+## C15. `"\xHH"` in a Mojo string literal is a code point, not a byte
+
+Mojo strings are UTF-8, so `"\xcf"` is U+00CF, encoded as two bytes:
+`"\xcf\x21".byte_length()` is 3 on Mojo 1.2.0. Byte strings with values
+below 0x80 (`"\x14\x03\x03..."`) are unaffected, which is why it went
+unnoticed until the TLS HelloRetryRequest random (32 arbitrary bytes)
+needed one. Bytes of 0x80 and above are now appended from integers
+(2026-10-26).
+

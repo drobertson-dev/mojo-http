@@ -472,8 +472,14 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   with chain and host-name verification, and refusal of TLS 1.2-only and
   unsupported-group clients. All pass on macOS and Linux, also with the
   server under ASAN. Programs that never call `start_tls` don't link AWS-LC.
-  Not yet: HelloRetryRequest, session tickets and resumption, 0-RTT, client
-  certificates, kTLS.
+  Not yet: session tickets and resumption, 0-RTT, client certificates,
+  kTLS.
+- *HelloRetryRequest done 2026-10-26:* a client whose shares are all for
+  groups we don't use is asked for X25519MLKEM768 or X25519 (transcript
+  continued from message_hash of the first ClientHello; one compatibility
+  ChangeCipherSpec). Interop: `openssl s_client -groups P-256:X25519` and
+  `P-256:X25519MLKEM768` (22 checks now). `TlsConfig` also refuses a
+  private key that doesn't match the certificate.
 - **Post-quantum key exchange by default** (decided 2026-10-26;
   `mojo_http/tls/kex.mojo`): X25519MLKEM768 whenever the client offers it
   (browsers and OpenSSL 3.5+ do, first), else X25519. ML-KEM-768 comes from

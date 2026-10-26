@@ -367,3 +367,19 @@ def certificate_chain_der(pem: StringSpan) raises -> List[List[UInt8]]:
     if len(chain) == 0:
         raise Error("no PEM certificate")
     return chain^
+
+
+def certificate_matches_key(cert_pem: StringSpan, key: PrivateKey) -> Bool:
+    """Whether the first certificate in `cert_pem` is for `key`."""
+    var bio = _mem_bio(cert_pem)
+    if bio == 0:
+        return False
+    var x509 = external_call["PEM_read_bio_X509", Int](bio, 0, 0, 0)
+    _free_bio(bio)
+    if x509 == 0:
+        external_call["ERR_clear_error", NoneType]()
+        return False
+    var ok = external_call["X509_check_private_key", c_int](x509, key._pkey) == 1
+    external_call["X509_free", NoneType](x509)
+    external_call["ERR_clear_error", NoneType]()
+    return ok
