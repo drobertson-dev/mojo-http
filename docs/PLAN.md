@@ -315,6 +315,89 @@ is ~55% of parsing a 645-byte head), coalescing pipelined responses into one
 write, request-body streaming, a timing wheel, and a one-process-per-core mode
 on macOS (thread contention on socket calls; see `bench/README.md`).
 
+## Next milestones (agreed 2026-10-25)
+
+Order: 6.1-6.2, then 7, 8, 9. 6.3 is a research spike that can run any
+time. The compiler lab works its own track in parallel. Linux is the
+production target; macOS stays the development platform (plain HTTP on
+localhost).
+
+### Milestone 6: Linux performance
+Baseline (OrbStack VM, client inside it, idle host): one worker ~640k req/s
+at 1.3 us of server CPU per response, exactly one `recv` and one `send` per
+response.
+1. **Coalesce pipelined responses into one write.** When the read buffer
+   holds several complete requests, run each handler and append its response
+   to the write buffer, then send once. Measure at pipeline depths 8 and 16.
+2. **One `SO_REUSEPORT` listener per worker on Linux**, so the kernel spreads
+   connections and only one worker wakes per connection. macOS keeps the
+   shared listener (as far as we know its `SO_REUSEPORT` doesn't balance;
+   check before relying on it). Compare against the
+   shared listener with `EPOLLEXCLUSIVE`, on a connection-churn workload
+   (`Connection: close`) as well as keep-alive.
+3. **io_uring spike** (Linux kernel interface, raw syscalls and `mmap`, no
+   liburing). It's completion-based: the kernel owns a buffer while an
+   operation is in flight, so it is a second I/O driver behind the same
+   awaitables, not another `PollerBackend`. Prototype multishot accept,
+   `recv` with provided buffers, and `send`; adopt only if syscalls and CPU
+   per response drop measurably. epoll stays the default and the fallback:
+   some container runtimes and hardened hosts disable io_uring.
+4. **Benchmark hygiene:** record the macOS host's load with every VM run
+   (neither VM can see the other), and publish numbers only from a separate
+   client machine on bare metal.
+
+### Milestone 7: transport, connection driver and codec split
+MODULARITY step 4. Three layers: a *transport* (plain TCP now, TLS in M8)
+that moves bytes; a *connection driver* that owns buffers, deadlines and
+backpressure; a *codec* (HTTP/1.1 now, HTTP/2 in M9) that parses and
+serializes. TLS and HTTP/2 both need these seams; the HTTP/1.1 tests must
+pass unchanged across the split.
+
+### Milestone 8: TLS 1.3, the rustls model
+- **Protocol in Mojo**, server side: handshake state machine, key schedule,
+  record layer in our own buffers (no copy through a library's buffers),
+  ALPN (`h2`, `http/1.1`) and SNI. TLS 1.3 only, AES-128/256-GCM and
+  ChaCha20-Poly1305, X25519 and P-256 key exchange, ECDSA P-256 and RSA-PSS
+  certificates. Not at first: TLS 1.2, 0-RTT, client certificates. A server
+  doesn't validate certificate chains, so that part of TLS is out of scope.
+- **Primitives from AWS-LC**, pinned through pixi (conda-forge `aws-lc`,
+  built for osx-arm64, linux-aarch64 and linux-64; Apache-2.0/ISC): AEAD
+  seal/open, X25519, ECDH, signatures, HKDF, SHA-2, and constant-time
+  compares for every secret comparison. No cryptography written in Mojo:
+  this compiler has silent miscompiles, and nothing guarantees it keeps code
+  constant-time. Not vendored for now, so security fixes arrive by bumping
+  the pin.
+- **The dependency rule changes when this starts**: Mojo source and stdlib,
+  OS libraries through FFI, plus AWS-LC for cryptographic primitives only.
+- **Linux option:** after our handshake, hand the record keys to kTLS so the
+  kernel encrypts and decrypts, and the existing `recv`/`send` steps carry
+  plain bytes. Measure against record crypto in user space.
+- **Testing:** RFC 8448's example handshakes as byte-exact test vectors;
+  interop with curl, OpenSSL's `s_client` and browsers; BoringSSL's test
+  runner and tlsfuzzer for conformance; fuzzing of every parser.
+- **Non-blocking fit:** each handshake flight is a step function returning
+  `IO_PENDING`, like today's TCP operations.
+
+### Milestone 9: HTTP/2
+A second codec on the M7 driver: h2 over TLS via ALPN, h2c by prior
+knowledge. HPACK, stream states, connection and stream flow control,
+SETTINGS/PING/GOAWAY/RST_STREAM. Limits from the first version: concurrent
+streams, header list size, HPACK table size, reset rate, CONTINUATION
+length. Conformance with h2spec. No compiler patch needed: framing, HPACK and
+flow control are synchronous code; streamed responses are spawned producers
+that wait on flow-control windows with wait tokens.
+
+### Compiler lab track (parallel)
+1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
+   acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks
+   runtime handler and middleware tables for the server/application spec
+   (MODULARITY steps 2-3). Today's workaround, a table of synchronous spawn
+   thunks, costs one task spawn per call.
+2. Each newly selected lab build is validated here: the candidate lane on
+   macOS, and a hash-checked copy run in mojo-http's VM on Linux.
+3. The release compiler stays the default; envelope workarounds stay until a
+   Mojo release includes the fixes.
+
 ## Decisions log
 
 - 2026-09-25: pinned Mojo 1.1.0. Chose inline awaitables over a "park
@@ -370,3 +453,12 @@ on macOS (thread contention on socket calls; see `bench/README.md`).
   earlier note that Mojo has no conditional type aliases was wrong. Linux
   benchmark numbers were re-measured on an idle host (see bench/README.md,
   "Corrected").
+- 2026-10-25: next milestones agreed (see "Next milestones"): Linux
+  performance (pipelined write coalescing, per-worker `SO_REUSEPORT`, an
+  io_uring spike), then the transport/driver/codec split, TLS 1.3 written in
+  Mojo on AWS-LC primitives (the rustls model), and HTTP/2. AWS-LC over
+  OpenSSL: formally verified pieces, tuned for ARM and x86, rustls's default;
+  OpenSSL's libcrypto stays the fallback. Not vendored, so security fixes
+  arrive with a pin bump. The lab takes indirect async calls (C8) next. Lab
+  patches 0017/0018 fix envelope rule 10; validated here on both platforms.
+

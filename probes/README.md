@@ -67,6 +67,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 
 | c06_asyncrt_list_index_loop | (Mojo 1.2.0) `List` indexing through a pointer before a `while` loop that awaits AsyncRT tasks, and after it -> compiler crash, message varies (use-list orders, bus error, `pop.store` verifier). Builds with `-D ASSERT=none` |
 | c07_optional_before_first_await | (Mojo 1.2.0) Any `Optional[Int]` used before a coroutine's first `__await` -> compiler crash, message varies. After the `__await` or in a `@no_inline` helper it builds. c06 is this bug reached through `check_bounds`' `Optional[SourceLocation]` argument; c05's `Optional` result may be too |
+| c08_indirect_async_call | Calling an `__async def` through a runtime function value (a table entry) and awaiting it -> `TODO: indirect calls to async functions not yet supported` (finding C8, Modular's MOCO-788). The acceptance test for the lab's implementation: it should print `direct 12 ... table 3 30 ... loop 68` |
 
 c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
 `Channel.recv` API and stopped compiling for an unrelated reason once that API
@@ -144,6 +145,16 @@ the same harness; all seven crashers build and print correct results.
 Frame sizes in `examples/hello_server.mojo` are unchanged. p06 and p07's
 park section free a child frame the compiler now frees too (since 0004):
 Linux's allocator aborts on the double free in both, macOS's lets p07 pass.
+
+Patch 0018 (same night) follows the address through loop arguments, yields,
+any pointer-typed result and pointer-to-integer casts. Its builds
+(`lifetime18d-mac1-frozen-09068f72`, `lifetime18d-linux1-frozen-1844862a`)
+give the same results as above on both platforms. A `Span` over stack
+storage carried across an `__await` (a struct holding the address) is
+correct under ASAN on both the release compiler and 0018. One frame grew:
+the hello server's streaming `ticker`, which formats a `String` before each
+`__await`, from 184 to 208 bytes; the runtime's and the TCP tests' frames are
+unchanged.
 
 The older tables below are for the lab's builds from source of 2026-09-25
 (bare `async`/`await` era).

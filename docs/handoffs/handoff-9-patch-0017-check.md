@@ -35,3 +35,19 @@ pointer bitcasts. Can an address reach a later state through anything else
 at that stage, such as a block argument, a `select`, or a call that returns
 its pointer argument? If so, a variant of p18 might still slip through.
 That's a question, not a finding: we found no such case.
+
+## Follow-up after patch 0018 (same night)
+
+0018 answers the question above: it follows loop arguments, yields, every
+pointer-typed result and pointer-to-integer casts. Rechecked on
+`lifetime18d-mac1-frozen-09068f72` and a hash-checked copy of
+`lifetime18d-linux1-frozen-1844862a`: the same results as for 0017 on both
+platforms (71/71 normally and under ASAN, p18 and the report-05 repro clean
+with the release control still failing, c01-c07 correct). An address inside
+a struct value (a `Span` over a stack array, created before an `__await` and
+read after it, straight-line and in a loop) is ASAN-clean on both the
+release compiler and 0018, so that route seems fine already. Frame cost: only
+`examples/hello_server.mojo`'s `ticker` grew (184 to 208 bytes; it formats a
+`String` before each `__await`); the runtime's and the TCP tests' frames are
+unchanged.
+
