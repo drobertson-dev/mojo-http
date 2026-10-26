@@ -35,11 +35,36 @@ is a table of synchronous spawn thunks, at one task spawn (~80 ns) per call.
   its follow-up). mojo-http keeps its `@no_inline` workaround until a Mojo
   release has the fix, since the release compiler stays our default.
 - **TLS:** mojo-http will write TLS 1.3 in Mojo on top of AWS-LC's primitives
-  (conda-forge `aws-lc`, pinned through pixi), the rustls model. No
-  cryptography in Mojo. Whatever compiler issues the protocol code hits will
+  (conda-forge `aws-lc`, pinned through pixi; copied into the repo once
+  stable), the rustls model. No cryptography in Mojo. **TLS 1.3 only, no
+  1.2**, by choice. Whatever compiler issues the protocol code hits will
   come to you as probes, as before.
+- **Principles** (also in `docs/PLAN.md`): no legacy compatibility without a
+  concrete need; the fastest option is the default, with automatic fallback
+  when the platform refuses it (io_uring to epoll, kTLS to user-space
+  records); as few user-facing switches as possible.
 - **HTTP/2** needs no compiler patch; it follows the same
   synchronous-state-machine design as our HTTP/1.1.
 - **Linux performance work** (pipelined write coalescing, per-worker
   `SO_REUSEPORT`, an io_uring spike) is in mojo-http's runtime only. Results
   will come over as before, measured with the host idle.
+
+## FYI: the 24 bytes 0018 adds to one frame
+
+`examples/hello_server.mojo`'s `ticker` frame grows from 184 to 208 bytes
+under `lifetime18d`. The new field is `{ ptr, i64, i64 }`: the `String`
+`line` (stored inline, being short) built before `__await s.send(line)`.
+`Stream.send` turns the span's pointer into an `Int`
+(`Int(text.unsafe_ptr())`), and 0018 counts pointer-to-integer casts as
+escapes.
+
+In this case it's overhead, not a fix: the first `_stream_send_step` copies
+the bytes into the connection, and the resumed calls never read `data`. But
+the integer does cross the suspension (the awaitable passes `self.data` to
+the resumed step too), and the compiler can't see that a `@no_inline`
+callee never dereferences it. So a sound narrowing seems to need
+interprocedural knowledge, something like LLVM's `nocapture`. Narrowing the
+rule to "the integer is used in a later state" wouldn't help here, since it
+is. Our view: 24 bytes per streaming task isn't worth much effort, but over
+to you. We can also stop passing `data` to the resumed step on our side.
+

@@ -322,6 +322,15 @@ time. The compiler lab works its own track in parallel. Linux is the
 production target; macOS stays the development platform (plain HTTP on
 localhost).
 
+Principles for all of it:
+- **No legacy compatibility** unless there's a reason beyond completeness
+  (TLS 1.3 only, for example). Every old mode is more surface area.
+- **The fastest option is the default.** When the platform refuses it, the
+  runtime falls back on its own, with no setting for anyone to choose
+  (io_uring to epoll, kTLS to user-space records).
+- **As few switches as possible.** At most a diagnostic override where a
+  fallback exists; no "this or that" options for the user or builder.
+
 ### Milestone 6: Linux performance
 Baseline (OrbStack VM, client inside it, idle host): one worker ~640k req/s
 at 1.3 us of server CPU per response, exactly one `recv` and one `send` per
@@ -339,9 +348,11 @@ response.
    liburing). It's completion-based: the kernel owns a buffer while an
    operation is in flight, so it is a second I/O driver behind the same
    awaitables, not another `PollerBackend`. Prototype multishot accept,
-   `recv` with provided buffers, and `send`; adopt only if syscalls and CPU
-   per response drop measurably. epoll stays the default and the fallback:
-   some container runtimes and hardened hosts disable io_uring.
+   `recv` with provided buffers, and `send`. If syscalls and CPU per
+   response drop measurably, it becomes the Linux default, and the runtime
+   falls back to epoll by itself when `io_uring_setup` fails or a needed
+   feature is missing (old kernel, or a host that disables io_uring). No
+   user-facing switch; at most a diagnostic override.
 4. **Benchmark hygiene:** record the macOS host's load with every VM run
    (neither VM can see the other), and publish numbers only from a separate
    client machine on bare metal.
@@ -356,22 +367,30 @@ pass unchanged across the split.
 ### Milestone 8: TLS 1.3, the rustls model
 - **Protocol in Mojo**, server side: handshake state machine, key schedule,
   record layer in our own buffers (no copy through a library's buffers),
-  ALPN (`h2`, `http/1.1`) and SNI. TLS 1.3 only, AES-128/256-GCM and
-  ChaCha20-Poly1305, X25519 and P-256 key exchange, ECDSA P-256 and RSA-PSS
-  certificates. Not at first: TLS 1.2, 0-RTT, client certificates. A server
-  doesn't validate certificate chains, so that part of TLS is out of scope.
+  ALPN (`h2`, `http/1.1`) and SNI. AES-128/256-GCM and ChaCha20-Poly1305,
+  X25519 and P-256 key exchange, ECDSA P-256 and RSA-PSS certificates. Not
+  at first: 0-RTT, client certificates. A server doesn't validate
+  certificate chains, so that part of TLS is out of scope.
+- **TLS 1.3 only, deliberately.** Clients that can't speak 1.3 (IE 11,
+  Android 9 and older, Java 8 before 8u261, OpenSSL 1.0-era tools, some old
+  devices and inspection proxies) get a handshake failure. Most of TLS's
+  historical attacks live in 1.2's options (cipher-suite choice,
+  renegotiation, RSA key exchange), and 1.3-only means there is nothing to
+  downgrade to. Revisit only for a concrete need, not for completeness.
 - **Primitives from AWS-LC**, pinned through pixi (conda-forge `aws-lc`,
   built for osx-arm64, linux-aarch64 and linux-64; Apache-2.0/ISC): AEAD
   seal/open, X25519, ECDH, signatures, HKDF, SHA-2, and constant-time
   compares for every secret comparison. No cryptography written in Mojo:
   this compiler has silent miscompiles, and nothing guarantees it keeps code
   constant-time. Not vendored for now, so security fixes arrive by bumping
-  the pin.
+  the pin. Once our implementation is stable, copy in just the primitives we
+  use (what Rust's `ring` did with BoringSSL's code), license permitting.
 - **The dependency rule changes when this starts**: Mojo source and stdlib,
   OS libraries through FFI, plus AWS-LC for cryptographic primitives only.
-- **Linux option:** after our handshake, hand the record keys to kTLS so the
-  kernel encrypts and decrypts, and the existing `recv`/`send` steps carry
-  plain bytes. Measure against record crypto in user space.
+- **kTLS on Linux:** after our handshake, hand the record keys to the
+  kernel so it encrypts and decrypts, and the existing `recv`/`send` steps
+  carry plain bytes. If it measures faster it's the default, falling back to
+  user-space records by itself when the kernel lacks TLS support.
 - **Testing:** RFC 8448's example handshakes as byte-exact test vectors;
   interop with curl, OpenSSL's `s_client` and browsers; BoringSSL's test
   runner and tlsfuzzer for conformance; fuzzing of every parser.
@@ -461,4 +480,9 @@ that wait on flow-control windows with wait tokens.
   OpenSSL's libcrypto stays the fallback. Not vendored, so security fixes
   arrive with a pin bump. The lab takes indirect async calls (C8) next. Lab
   patches 0017/0018 fix envelope rule 10; validated here on both platforms.
+- 2026-10-26: principles for the next milestones: no legacy compatibility
+  without a concrete need (TLS 1.3 only), the fastest option as the default
+  with automatic fallbacks (io_uring to epoll, kTLS to user-space records),
+  and as few user-facing switches as possible. Bare-metal benchmarks later.
+  The AWS-LC primitives get copied into the repo once the TLS code is stable.
 
