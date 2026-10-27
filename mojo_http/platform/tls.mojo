@@ -1,6 +1,6 @@
 """Worker-local state via pthread thread-specific data.
 
-Mojo 1.1.0 has no module-level `var`s and no thread-local facility, so the
+Mojo (1.1.0, 1.2.0) has no module-level `var`s and no thread-local facility, so the
 key lives in a process-wide `_Global` and values are read with
 `pthread_getspecific`. A full lookup costs ~7 ns (probe p12); hot paths get
 their executor from the object they operate on instead.

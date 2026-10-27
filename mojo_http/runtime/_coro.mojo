@@ -1,6 +1,6 @@
 """Coroutine bridge: the only module that touches Mojo's private coroutine API.
 
-Everything here depends on Mojo 1.1.0 internals from `std.builtin._coroutine`.
+Everything here depends on Mojo 1.1.0/1.2.0 internals from `std.builtin._coroutine`.
 The behaviour relied on is pinned by `probes/` (see `probes/README.md`):
 
 - Calling an `__async def` returns an unstarted frame. We install a result slot

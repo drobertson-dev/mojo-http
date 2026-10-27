@@ -712,7 +712,7 @@ def connect(
 
     With `attempts > 1`, refused/reset attempts (e.g. a full listen backlog)
     are retried after `retry_delay_ms`. Prefer this over a retry loop in the
-    caller: on Mojo 1.1.0 a struct result reassigned inside a suspending loop
+    caller: on Mojo 1.1.0 and 1.2.0 a struct result reassigned inside a suspending loop
     can come back corrupted (probes/repros/r01)."""
     return Connect(
         parse_ipv4(host),

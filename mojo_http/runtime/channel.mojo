@@ -13,7 +13,7 @@ Both directions are "__await readiness, then transfer synchronously":
 
 With one executor per thread nothing can run between the __await returning and
 the synchronous call, so the transfer cannot fail. This shape is forced by
-Mojo 1.1.0: awaitables that carry a generic value across their suspension,
+Mojo 1.1.0 and 1.2.0: awaitables that carry a generic value across their suspension,
 or return one wrapped in an `Optional`, do not lower (crashers c05, c06).
 
 Receivers and senders park on waiter queues with their wait token; a woken
@@ -204,7 +204,7 @@ struct Channel[T: Movable & Deinitable](TrivialRegisterPassable):
             if (__await ch.reserve()).ok():
                 ch.push(v^)
 
-        (Mojo 1.1.0 cannot lower an awaitable that carries the value across
+        (Mojo 1.1.0 and 1.2.0 cannot lower an awaitable that carries the value across
         its suspension point, so there is no one-step `send`.)
         """
         return Reserve[Self.T](self._state)
@@ -254,7 +254,7 @@ def _wait_for_item[T: Movable & Deinitable](state: Int, deadline: Int) -> Status
 
 @always_inline
 def _wait_for_space[T: Movable & Deinitable](state: Int) -> Status:
-    # Shape matters on Mojo 1.1.0: every exit is inside the loop. A loop with a
+    # Shape matters on Mojo 1.1.0 and 1.2.0: every exit is inside the loop. A loop with a
     # suspension followed by a conditional `return` fails to lower ("operand
     # does not dominate this use"); see tests/envelope.
     var st = Pointer[_ChanState[T], MutUntrackedOrigin](unsafe_from_address=state)

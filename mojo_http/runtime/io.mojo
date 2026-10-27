@@ -246,7 +246,7 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
 #         suspend_into(slot); code = step(resumed)
 #
 # so a single Int is the only value live across the suspension. This keeps
-# every awaitable out of the Mojo 1.1.0 lowering bugs around state in
+# every awaitable out of the Mojo 1.1.0/1.2.0 lowering bugs around state in
 # suspending loops (probes p14, r01); all progress lives in the IoSource.
 # --------------------------------------------------------------------------
 

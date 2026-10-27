@@ -1,25 +1,22 @@
 # Probe 07: what do the coroutine primitives cost?
 #   (a) baseline non-inlined call
 #   (b) root coroutine lifecycle: create, resume to completion, destroy
-#   (c) park/wake round trip (includes park-frame alloc + free)
+#   (e) inline suspend + resume (what every runtime wait costs)
 #   (d) raw 64-byte alloc/free through Mojo's allocator (for scale)
+# A section (c) timed p06's park pattern (a child frame freed by hand); it
+# was removed with p06 on 2026-10-27: compilers that free completed child
+# frames themselves (the http-mojo lab's, since its patch 0004) free that
+# frame twice. It measured ~42 ns per park on the release.
 
 from std.builtin._coroutine import AnyCoroutine, Coroutine, _suspend_async, _coro_resume_fn
 from std.memory.alloc import alloc, dealloc, Layout, ThinAllocation
 from std.time import perf_counter_ns
 
 
-struct _ChildCtx(TrivialRegisterPassable):
-    var resume_fn: def(AnyCoroutine) thin -> None
-    var parent: AnyCoroutine
-
-
 struct Waiter(TrivialRegisterPassable):
-    var park: Int
     var parent: Int
 
     def __init__(out self):
-        self.park = 0
         self.parent = 0
 
 
@@ -36,30 +33,6 @@ def _addr(h: AnyCoroutine) -> Int:
 def _handle(addr: Int) -> AnyCoroutine:
     var cell = addr
     return Pointer(to=cell).unsafe_bitcast[AnyCoroutine]()[]
-
-
-@no_inline
-__async def _park(w: WaiterPtr):
-    @always_inline
-    def body(hdl: AnyCoroutine) {var}:
-        var ctx = Pointer[_ChildCtx, MutUntrackedOrigin](
-            _mlir_value=__mlir_op.`co.get_callback_ptr`[
-                _type=__mlir_type[`!kgen.pointer<`, _ChildCtx, `>`]
-            ](hdl)
-        )
-        w[].park = _addr(hdl)
-        w[].parent = _addr(ctx[].parent)
-
-    _suspend_async(body)
-
-
-@always_inline
-def wake(w: WaiterPtr):
-    var park = w[].park
-    var parent = w[].parent
-    w[].park = 0
-    __mlir_op.`co.destroy`(_handle(park))
-    _coro_resume_fn(_handle(parent))
 
 
 @no_inline
@@ -120,14 +93,6 @@ def opaque_free(p: Int):
     dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](count=64)))
 
 
-__async def parker(n: Int, w: WaiterPtr) -> Int:
-    var i = 0
-    while i < n:
-        __await _park(w)
-        i += 1
-    return i
-
-
 def main():
     comptime N = 10_000_000
 
@@ -153,25 +118,12 @@ def main():
     t1 = perf_counter_ns()
     print("(b) root create/run/destroy  :", Float64(t1 - t0) / N, "ns   (", s, ")")
 
-    # (c)
+    # (e)
     var wa = alloc(Layout[Waiter].single())
     var w = wa.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     w.unsafe_write(Waiter())
     var result = 0
-    var coro = parker(N, w)
-    coro._set_result_slot(Pointer(to=result))
-    coro._set_noop_callback()
-    t0 = perf_counter_ns()
-    _coro_resume_fn(coro._handle)
-    while w[].park != 0:
-        wake(w)
-    t1 = perf_counter_ns()
-    coro^._unsafe_force_deinit()
-    print("(c) park + wake round trip   :", Float64(t1 - t0) / N, "ns   (", result, ")")
-
-    # (e)
-    w[].parent = 0
-    coro = inline_parker(N, w)
+    var coro = inline_parker(N, w)
     coro._set_result_slot(Pointer(to=result))
     coro._set_noop_callback()
     t0 = perf_counter_ns()

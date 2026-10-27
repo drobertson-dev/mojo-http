@@ -111,15 +111,17 @@ gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`).
 
 | Milestone | Status |
 |---|---|
-| 0: compiler/runtime boundary | Done: 17 probes, 5 compiler crashers, runtime-level repros (`probes/`) |
+| 0: compiler/runtime boundary | Done: 20 probes, 10 compiler crashers, 2 runtime-level repros (`probes/`), rechecked on every toolchain and on the lab's patched compilers |
 | 1: single-worker executor | Done: tasks, join, yield, timers, cancellation, bounded channels |
 | 2: asynchronous TCP | Done: kqueue (macOS) and epoll (Linux) behind one `Poller` |
 | 3: multicore | Done: worker threads, shared listener, cross-thread stop; cross-worker messages pending |
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streaming responses |
 | 5: measured optimization | Ongoing (`bench/README.md`) |
+| 6: Linux performance | Partly: pipelined responses coalesced into one write; per-worker `SO_REUSEPORT` listeners measured (no win on a shared VM; kept on a branch for bare metal); io_uring left to a spike; benchmark hygiene; bare-metal numbers with a separate client still to do |
+| 7: transport and codec split | Transport seam done (TCP, TLS behind one interface); HTTP/1.1 and HTTP/2 keep their own connection drivers (`docs/PLAN.md`, M9) |
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
-| 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK, flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
-| 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2 |
+| 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK (response fields indexed, as compact as Go's), flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
+| 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2. The contract shared with the http-mojo lab is `docs/APP-CONTRACT.md` (v1, agreed) |
 
 ## Performance
 
@@ -255,6 +257,7 @@ reports for upstream Mojo (with reproductions) are in
 
 ```text
 mojo_http/        the library (platform, runtime, net, http, tls, h2)
+http_app/         the portable application facade (docs/APP-CONTRACT.md)
 examples/         hello_server and app_server (HTTP), echo_server (TCP)
 tests/            behaviour and lifetime tests, one program per file
 probes/           compiler probes, crashers and runtime-level repros

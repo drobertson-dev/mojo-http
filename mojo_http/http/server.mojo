@@ -102,7 +102,7 @@ with `Response.stream[producer]()`. Return 0 normally; any other value closes
 the connection after the stream ends."""
 
 comptime _StreamSpawner = def(Stream) thin -> RawTask
-"""Mojo 1.1.0 cannot call an async function through a runtime pointer
+"""Mojo 1.1.0 and 1.2.0 cannot call an async function through a runtime pointer
 ("indirect calls to async functions not yet supported"), so the connection
 stores a synchronous thunk, instantiated per producer at compile time, that
 spawns the producer's task."""
