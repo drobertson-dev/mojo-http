@@ -23,7 +23,11 @@ comptime SO_ERROR = c_int(platform_map["SO_ERROR", linux=4, macos=0x1007]())
 comptime SO_NOSIGPIPE = c_int(0x1022)  # macOS only
 comptime SO_SNDBUF = c_int(platform_map["SO_SNDBUF", linux=7, macos=0x1001]())
 comptime SO_RCVBUF = c_int(platform_map["SO_RCVBUF", linux=8, macos=0x1002]())
-comptime MSG_NOSIGNAL = c_int(platform_map["MSG_NOSIGNAL", linux=0x4000, macos=0]())
+comptime MSG_NOSIGNAL = c_int(platform_map["MSG_NOSIGNAL", linux=0x4000, macos=0x80000]())
+"""No SIGPIPE from this send. Set on every send because SO_NOSIGPIPE alone
+isn't enough on macOS: XNU refuses socket options (EINVAL) on a socket
+already shut down both ways, so a client that resets before it is accepted
+leaves a socket without the option."""
 comptime F_GETFL = c_int(3)
 comptime F_SETFL = c_int(4)
 comptime O_NONBLOCK = c_int(platform_map["O_NONBLOCK", linux=0o4000, macos=4]())
@@ -206,7 +210,8 @@ def set_nonblocking(fd: c_int) -> Bool:
 
 
 def prepare_stream_socket(fd: c_int) -> Bool:
-    """Nonblocking, no SIGPIPE on write to a closed peer, no Nagle delay."""
+    """Nonblocking, no Nagle delay, and on macOS SO_NOSIGPIPE as well
+    (best effort: sends pass MSG_NOSIGNAL, which is what's relied on)."""
     if not set_nonblocking(fd):
         return False
     comptime if CompilationTarget.is_macos():

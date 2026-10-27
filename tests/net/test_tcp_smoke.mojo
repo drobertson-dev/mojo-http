@@ -1,8 +1,23 @@
 from std.memory.alloc import unsafe_alloc
 from std.testing import assert_equal, assert_true, TestSuite
+from std.time import sleep
 
 from mojo_http.runtime import Runtime, spawn
 from mojo_http.net import TcpListener, TcpStream, connect
+from mojo_http.platform.socket import (
+    ECONNRESET,
+    EPIPE,
+    SockAddrIn,
+    errno,
+    sys_accept,
+    sys_bind,
+    sys_close,
+    sys_connect,
+    sys_getsockname,
+    sys_listen,
+    sys_send,
+    sys_socket,
+)
 
 
 __async def echo_once(l: TcpListener) -> Int:
@@ -53,6 +68,34 @@ __async def main_task() -> Int:
 def test_echo_once() raises:
     var rt = Runtime()
     assert_equal(rt.block_on(main_task()), 51 * 1000 + 5)
+
+
+def test_send_to_closed_peer_fails_without_a_signal() raises:
+    # A socket accepted without prepare_stream_socket, so without
+    # SO_NOSIGPIPE: what a client that resets before it is accepted leaves
+    # on macOS. Sending to it after the peer has gone must fail with an
+    # error, not raise SIGPIPE and end the process.
+    var l = sys_socket()
+    assert_equal(Int(sys_bind(l, SockAddrIn.ipv4(0x7F000001, 0))), 0)
+    assert_equal(Int(sys_listen(l, 4)), 0)
+    var c = sys_socket()
+    assert_equal(Int(sys_connect(c, SockAddrIn.ipv4(0x7F000001, sys_getsockname(l).port()))), 0)
+    var a = sys_accept(l)
+    assert_true(a >= 0)
+    _ = sys_close(c)
+    var msg = String("x")
+    var r = 0
+    var e = 0
+    for _ in range(200):
+        r = sys_send(a, Int(msg.unsafe_ptr()), 1)
+        if r < 0:
+            e = errno()
+            break
+        sleep(0.005)
+    _ = msg
+    _ = sys_close(a)
+    _ = sys_close(l)
+    assert_true(r < 0 and (e == EPIPE or e == ECONNRESET), String(r, " ", e))
 
 
 def main() raises:
