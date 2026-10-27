@@ -41,7 +41,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | p02_loop_suspend | Loop state across suspension | **`for` + suspension in the body is miscompiled**; `while` is fine |
 | p03_live_state | What state survives suspension in a root? | `String`, structs, `List` (indexed), `if`/`else`, nested `while`: OK. Every `for` shape (`range`, `List`): BROKEN |
 | p04_frame_reclaim | Non-inlined child that suspends | Works, but **leaks ~64 B per await**: nobody frees the child frame |
-| p06_park_pattern (retired 2026-10-27) | Route suspension through a `@no_inline` park coroutine | Correct and leak-free when we free the park frame and resume the parent directly, but ~42 ns per park and still broken in `for`. Rejected |
+| p06_park_pattern (retired 2026-10-26) | Route suspension through a `@no_inline` park coroutine | Correct and leak-free when we free the park frame and resume the parent directly, but ~42 ns per park and still broken in `for`. Rejected |
 | p07_costs | Costs | Inline suspend+resume **~1.9 ns**. Root create/run/destroy ~40 ns. 64 B alloc+free ~37-39 ns. Non-inlined call ~0.9 ns. (Its park section, p06's pattern, was removed with p06.) |
 | p08_nested_noinline_loop | root -> `@no_inline` middle -> `@no_inline` leaf | **Runaway loop**: middle's resume path never stores the next state index before re-awaiting leaf |
 | p09_always_inline_compose | `@always_inline async def` helpers | Works, including `String`/`List` locals before the first suspension, conditional suspension and nested awaits; no child frames |
@@ -253,7 +253,7 @@ coroutines we own; every wait is an inline awaitable; composition uses
 helpers; the executor records the current task before each resume instead of
 walking frames or comparing callback pointers.
 
-## Retired probes (2026-10-27)
+## Retired probes (2026-10-26)
 
 p06_park_pattern routed each suspension through a `@no_inline` park
 coroutine whose frame the caller freed by hand. That was correct on the

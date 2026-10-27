@@ -11,6 +11,12 @@ and this text includes the wording settled there. mojo-http implements all
 of it; child work (section 7) is out of v1. The lab's implementation is in
 progress.
 
+**v1.1** (2026-10-26): `Response.content_length` (section 5) and
+`App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
+Proposed in handoff 20; the lab is in favour, with the definitions written
+here, from its reply (handoff 21 answers that reply). It becomes agreed
+once the lab confirms the wording.
+
 ## 1. Portable surface
 
 An application imports the shared names from one facade package,
@@ -18,6 +24,7 @@ An application imports the shared names from one facade package,
 - the handler types, `Handler` and `AsyncHandler`;
 - `App`, `Endpoint` and the `Async[h]()` wrapper;
 - `Request`, `Response` and `Context`;
+- `ResponseInfo` (v1.1);
 - `Router` and `serve`;
 - `Status` (`Status.OK`, `Status.CANCELLED`);
 - the result names `ERR_CLOSED`, `ERR_TIMED_OUT`, `ERR_CANCELLED`,
@@ -149,11 +156,29 @@ path parameters with `req.add_param(name, value)`; handlers read them with
     `ERR_CANCELLED`, `ERR_BUSY`.
 - **Framing.**
   - HTTP/1.1 uses chunked coding; HTTP/1.0 delimits the body by closing the
-    connection; HTTP/2 sends HEADERS without a content-length.
+    connection; HTTP/2 sends HEADERS without a content-length. A declared
+    length (below) replaces all three.
   - HEAD, 204 and 304 responses send the head only; anything sent after it
     is dropped.
   - When the handler returns 0 the core ends the body exactly once. If it
     never sent, the buffered response goes out with a Content-Length.
+- **Declared length (v1.1).** `content_length(n)` before commitment
+  declares a body's length:
+  - HTTP/1.1 frames it with Content-Length instead of chunked coding, and
+    keep-alive goes on; HTTP/2 sends the content-length field.
+  - The first send is checked whole: the buffered body plus the new bytes
+    must fit in `n`, or the send is refused (`ERR_TOO_LARGE`). A refused
+    send accepts nothing, commits nothing, and leaves the response as it
+    was.
+  - Later sends past `n` are refused the same way.
+  - Returning after fewer than `n` bytes went out aborts the response:
+    the HTTP/1.1 connection closes, or the HTTP/2 stream is reset
+    (INTERNAL_ERROR), and the response is not complete (section 5a).
+  - A response never sent (buffered) whose body length isn't `n` becomes
+    a 500.
+  - HEAD, 204 and 304 carry the declared length without a body.
+  - `n` = 0 is a valid empty body.
+  - Called after commitment, it has no effect.
 - **Failure.**
   - A nonzero return before commitment is a 500.
   - After commitment, it closes the HTTP/1.1 connection or resets the
@@ -162,6 +187,33 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   - A failure caused by cancellation, or by the client leaving, sends
     nothing at all: no 500. The connection closes, or the stream is
     already gone.
+
+## 5a. The response hook (v1.1)
+
+`App.on_response(req, info)` is optional (the default does nothing).
+- **When it runs:** on the request's worker, exactly once per request,
+  when the core is done with it: the response was handed to the
+  connection, or the request was aborted. Error responses the core sends
+  itself (400, 408, 413, 431) count.
+- **What it may do:** it is synchronous and non-raising. `req`'s views
+  stay valid until it returns.
+- **`ResponseInfo` fields:**
+  - `status`: the status of the response head produced, or 0 if none was
+    (the client left, or the request was cancelled, before one).
+  - `body_bytes`: body bytes accepted by the connection, not counting
+    framing. It doesn't confirm the client received them.
+  - `duration_ns`: from the request's head being parsed. Its resolution is
+    each core's own (mojo-http reads the worker's clock once per
+    scheduling tick).
+  - `complete`: the response was fully produced and framed, with no known
+    request failure when the hook ran.
+- **What it can't report:** the hook can run before the socket write, so a
+  later disconnect can't show in it.
+- **When `complete` is false:**
+  - the client left, or the connection failed or was cancelled, before the
+    response was produced;
+  - the handler failed after commitment;
+  - fewer bytes than a declared length were sent.
 
 ## 6. Handles
 
@@ -292,6 +344,8 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A17 body-idle-and-deadline | a stalled body read fails with `ERR_TIMED_OUT` after the idle limit; a trickling body is fine; `body_deadline_ms` cuts a slow one |
 | A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |
 | A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
+| A20 declared-length (v1.1) | exact (Content-Length framing, keep-alive goes on); a send past it refused, the response complete; short (aborted, connection closed); a first send whose buffered prefix already exceeds it refused with nothing committed; zero length; HEAD carries it; a change after commitment has no effect; a buffered body contradicting it is a 500 |
+| A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete) |
 | R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`; GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |
 | S2 shutdown-grace | past the grace period the handler is cancelled and the connection closes without a 500 |
@@ -302,6 +356,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | H3 duplex | each piece of the body comes back before the next is sent |
 | H4 reset-while-reading | RST_STREAM while the handler reads; the connection stays healthy |
 | H5 graceful-shutdown (HTTP/2) | GOAWAY(NO_ERROR); the stream in progress completes |
+| H6 declared-length (HTTP/2, v1.1) | A20's cases over streams; short is RST_STREAM(INTERNAL_ERROR) |
 
 ## 12. Not in v1
 

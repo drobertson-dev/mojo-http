@@ -28,6 +28,7 @@ compiler patches live in its own repository.
 | [handoff-18](handoff-18-application-contract-v1.md) | the lab's response to handoff 17 | application contract v1 (`docs/APP-CONTRACT.md`): worker-local apps, a request context, bytes vs text, generation-checked handles, response commitment, idle and total body limits, drain admission; what is left to agree |
 | [handoff-19](handoff-19-contract-v1-settled.md) | the lab's response to handoff 18 | contract v1 agreed; its wording settled; fixed here: a stale context's sleep, worker copies made before the workers start, a grace deadline fixed at `shutdown` (later calls only shorten it); admission rules stated and tested |
 | [handoff-20](handoff-20-contract-v1-1-proposals.md) | mojo-http's production basics and static files | proposals for contract v1.1: `App.on_response` with `ResponseInfo`, `Response.content_length`; cases A20, A21, H6; core-specific additions for information (connection cap, stats, access log, static files) |
+| [handoff-21](handoff-21-v1-1-adopted-and-soak.md) | the lab's review of handoff 20 | contract v1.1 text with the lab's hook definitions; the first-send `content_length` bug fixed; A20/A21/H6 edges; weak static ETags; a soak lane; a macOS SIGPIPE crash it found (fixed with `MSG_NOSIGNAL`) and the same EINVAL likely stopping the lab's accept loop; `examples/portable_app.mojo` as the shared first app |
 
 Claims later shown wrong, corrected here rather than edited in place:
 

@@ -11,15 +11,18 @@ application. A directory is served by its `index.html`.
 
 What it sends:
 - `Content-Type` from the extension (`application/octet-stream` if
-  unknown), `Content-Length`, `Last-Modified`, a strong `ETag` (file
-  modification time and size), `Accept-Ranges: bytes`,
+  unknown), `Content-Length`, `Last-Modified`, a weak `ETag` (modification
+  time and size: a same-size edit within the timestamp's resolution would
+  keep both, so it can't be a strong validator), `Accept-Ranges: bytes`,
   `X-Content-Type-Options: nosniff`, and `Cache-Control` if one was given.
-- 304 Not Modified for `If-None-Match` (any listed tag, or `*`) or, failing
-  that, an exactly matching `If-Modified-Since`.
-- 206 Partial Content for one byte range (`bytes=a-b`, `a-`, `-n`; honoured
-  only if `If-Range`, when present, still matches), 416 for a range that
-  starts past the end. Several ranges get the whole file (200), as RFC 9110
-  allows.
+- 304 Not Modified for `If-None-Match` (weak comparison: any listed tag, or
+  `*`) or, failing that, an exactly matching `If-Modified-Since`.
+- 206 Partial Content for one byte range (`bytes=a-b`, `a-`, `-n`), 416 for
+  a range that starts past the end. Several ranges get the whole file
+  (200), as RFC 9110 allows. With `If-Range` the range is honoured only on
+  a strong match: never an ETag (they are weak), and a date only if it is
+  the file's `Last-Modified` and that is at least a second old (RFC 9110
+  8.8.2.2).
 
 What it refuses (the request goes to the wrapped application instead, as
 for a missing file): paths with `..`, empty or `.`-prefixed segments
@@ -38,7 +41,7 @@ from mojo_http.platform.fs import FileInfo, S_IFDIR, S_IFREG, close_file, file_i
 
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
-from .response import append_http_date
+from .response import append_http_date, unix_time_seconds
 from .server import Request, Response
 
 comptime _CHUNK = 64 * 1024
@@ -259,15 +262,21 @@ struct _Plan(ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 def _etag(info: FileInfo) -> String:
-    return String('"', hex(info.mtime)[byte=2:], "-", hex(info.size)[byte=2:], '"')
+    """A weak validator: modification time and size."""
+    return String('W/"', hex(info.mtime)[byte=2:], "-", hex(info.size)[byte=2:], '"')
+
+
+def _opaque(tag: String) -> String:
+    return String(tag[byte=2:]) if tag.startswith("W/") else tag
 
 
 def _etag_matches(header: StringSpan, etag: String) -> Bool:
-    """If-None-Match / If-Range: `*` or any listed tag (weak tags compare
-    by their opaque part, as If-None-Match does)."""
+    """If-None-Match: `*` or any listed tag, compared weakly (by the opaque
+    part, `W/` or not)."""
+    var mine = _opaque(etag)
     for part in String(header).split(","):
         var t = String(part.strip())
-        if t == "*" or t == etag or (t.startswith("W/") and String(t[byte=2:]) == etag):
+        if t == "*" or _opaque(t) == mine:
             return True
     return False
 
@@ -342,8 +351,11 @@ def _prepare(req: Request, res: Response) -> _Plan:
     var ranged = 0
     var range = req.header("range")
     if range.byte_length() > 0:
+        # If-Range needs a strong match: our ETags are weak, so only a date
+        # equal to Last-Modified that is at least a second old counts.
         var if_range = req.header("if-range")
-        if if_range.byte_length() == 0 or if_range == etag or if_range == last_modified:
+        var strong_date = if_range == last_modified and info.mtime < unix_time_seconds() - 1
+        if if_range.byte_length() == 0 or strong_date:
             ranged = _parse_range(range, info.size, start, end)
     if ranged < 0:
         close_file(fd)

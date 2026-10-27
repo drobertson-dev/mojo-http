@@ -4,7 +4,7 @@
 #   (e) inline suspend + resume (what every runtime wait costs)
 #   (d) raw 64-byte alloc/free through Mojo's allocator (for scale)
 # A section (c) timed p06's park pattern (a child frame freed by hand); it
-# was removed with p06 on 2026-10-27: compilers that free completed child
+# was removed with p06 on 2026-10-26: compilers that free completed child
 # frames themselves (the http-mojo lab's, since its patch 0004) free that
 # frame twice. It measured ~42 ns per park on the release.
 

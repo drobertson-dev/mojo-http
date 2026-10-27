@@ -121,11 +121,11 @@ trait App(Copyable, Deinitable, Movable):
         pass
 
     def on_response(mut self, req: Request, info: ResponseInfo):
-        """On the worker, once per request when the server is done with it:
-        the response was handed to the connection, or the request was
-        aborted. `req`'s views are still valid here. For access logs and
-        metrics; worker-local, so counters need no locks. (A mojo-http
-        extension, proposed for the shared contract.)"""
+        """On the worker, exactly once per request when the server is done
+        with it: the response was handed to the connection, or the request
+        was aborted. Synchronous and non-raising; `req`'s views stay valid
+        until it returns. For access logs and metrics; worker-local, so
+        counters need no locks (contract v1.1)."""
         pass
 
 
@@ -153,21 +153,27 @@ struct Async[h: AsyncHandler](App):
 
 @fieldwise_init
 struct ResponseInfo(ImplicitlyCopyable, TrivialRegisterPassable):
-    """What became of a request (see `App.on_response`)."""
+    """What became of a request (see `App.on_response`), as far as the server
+    knows when the hook runs: that is when the response was handed to the
+    connection, which can be before the socket write, so a later disconnect
+    can't show here."""
 
     var status: Int
-    """The status sent (or that would have been); 0 if none was chosen."""
+    """The status of the response head produced, or 0 if none was (the
+    client left or the request was cancelled before one)."""
     var body_bytes: Int
-    """Body bytes handed to the connection (not counting framing)."""
+    """Body bytes accepted by the connection, not counting framing; not a
+    confirmation that the client received them."""
     var duration_ns: Int
     """From the request's head being parsed to now, on the worker's clock,
     which is read once per scheduling tick: a request answered within one
     tick shows 0, longer ones are accurate to the tick. (Two clock reads
     per request would cost about 4% on HTTP/2 hello world.)"""
     var complete: Bool
-    """The whole response was produced. False if the request was aborted:
-    the client left, the connection failed or was cancelled, or the
-    handler failed after the head went out."""
+    """The response was fully produced and framed, with no known request
+    failure when the hook ran. False if the client left or the connection
+    failed or was cancelled before that, the handler failed after the head
+    went out, or fewer bytes than a declared length were sent."""
 
 
 comptime Resolver = def(Int, Request) thin -> Endpoint

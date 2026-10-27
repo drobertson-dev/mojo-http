@@ -306,6 +306,34 @@ __async def declared(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def declared_edges(req: Request, res: Response) -> Int:
+    """?overflow: a first send whose buffered prefix already exceeds the
+    declared length is refused, nothing committed, and the handler answers
+    within it. ?zero: an empty body declared. ?late: content_length after
+    commitment changes nothing. ?mismatch: a buffered body contradicting
+    the declared length becomes a 500."""
+    var q = req.query()
+    if q == "overflow":
+        res.content_length(1)
+        res.write("ab")
+        var r = __await res.send("")
+        res.header("X-Send", String(r))
+        res.text("a")
+        return 0
+    if q == "zero":
+        res.content_length(0)
+        return 0 if __await res.send("") == 0 else 1
+    if q == "late":
+        res.content_length(10)
+        if __await res.send("01234") != 0:
+            return 1
+        res.content_length(5)  # committed: no effect
+        return 0 if __await res.send("56789") == 0 else 1
+    res.content_length(10)
+    res.text("short")
+    return 0
+
+
 def build_app() -> Router:
     var r = Router()
     r.get("/", index)
@@ -330,6 +358,7 @@ def build_app() -> Router:
     r.post("/bytes", bytes_info)
     r.get[flood]("/flood")
     r.get[declared]("/declared")
+    r.get[declared_edges]("/declared-edges")
     return r^
 
 
@@ -1322,6 +1351,95 @@ def test_declared_content_length() raises:
     assert_true(long.find("\r\n\r\n0123456789HTTP/1.1 200 OK") != -1 and long.endswith("index"), long)
     # Short: the 5 bytes, then the connection closes (no second response).
     assert_true(short.endswith("\r\n\r\n01234"), short)
+
+
+def test_declared_length_edges() raises:
+    var server = start_app()
+    var p = server.port()
+    var overflow = run_exchange(p, "GET /declared-edges?overflow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var zero = run_exchange(p, "GET /declared-edges?zero HTTP/1.1\r\nHost: t\r\n\r\n" + INDEX_CLOSE)
+    var late = run_exchange(p, "GET /declared-edges?late HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var mismatch = run_exchange(p, "GET /declared-edges?mismatch HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var head = run_exchange(p, "HEAD /declared?exact HTTP/1.1\r\nHost: t\r\n\r\n" + INDEX_CLOSE)
+    server.stop()
+    _ = server.join()
+    # The refused first send committed nothing: the handler's later
+    # fields and body went out, framed by what it declared.
+    assert_true(overflow.find(String("X-Send: ", ERR_TOO_LARGE, "\r\n")) != -1, overflow)
+    assert_true(overflow.find("Content-Length: 1\r\n") != -1 and body_of(overflow) == "a", overflow)
+    assert_true(zero.find("Content-Length: 0\r\n\r\nHTTP/1.1 200 OK") != -1 and zero.endswith("index"), zero)
+    assert_true(late.find("Content-Length: 10\r\n") != -1 and body_of(late) == "0123456789", late)
+    assert_true(mismatch.startswith("HTTP/1.1 500 "), mismatch)
+    assert_true(head.find("Content-Length: 10\r\n\r\nHTTP/1.1 200 OK") != -1 and head.endswith("index"), head)
+
+
+comptime PARTIAL_HEAD = "GET /x HTTP/1.1\r\nHost"
+comptime STALLED_BODY = "POST /count HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabcde"
+
+
+__async def disconnecting_reader(port: Int, req: Int, n: Int) -> Int:
+    """Sends a request, reads a little of the response, then leaves."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -1
+    _ = __await c.stream.write_all(req, n)
+    var buf = alloc_buf()
+    var w = buf_room(buf, 4096)
+    _ = __await c.stream.read_until(w, buf_writable(buf), now_ns() + 2_000_000_000)
+    _ = take_buf(buf)
+    c.stream.close()
+    return 0
+
+
+__async def hook_paths(server: Int, port: Int, flood_req: Int, flood_n: Int) -> Int:
+    _ = __await spawn(exchange(port, Int(PARTIAL_HEAD.ptr()), PARTIAL_HEAD.byte_length(), 3000)).join()
+    _ = __await spawn(exchange(port, Int(STALLED_BODY.ptr()), STALLED_BODY.byte_length(), 3000)).join()
+    _ = __await spawn(disconnecting_reader(port, flood_req, flood_n)).join()
+    _ = __await sleep_ms(200)  # the flood handler notices
+    var slow = spawn(exchange(port, Int(FOREVER.ptr()), FOREVER.byte_length(), 5000))
+    _ = __await sleep_ms(50)
+    shutdown_server(server, 200)
+    _ = __await slow^.join()
+    return 0
+
+
+def test_response_hook_paths() raises:
+    # Timeout, stalled body, disconnect and cancellation each reach the
+    # hook exactly once, with the status and completion they ended in.
+    var mem = alloc(Layout[List[String]].single())
+    mem.unsafe_ptr().unsafe_write(List[String]())
+    var sink = mem^.unsafe_leak()
+    var cmem = alloc(Layout[Int](count=1))
+    cmem.unsafe_ptr()[unsafe_offset=0] = 0
+    var cell = cmem^.unsafe_leak()
+    var cfg = ServerConfig.default()
+    cfg.request_timeout_ms = 300
+    cfg.body_idle_timeout_ms = 300
+    var server = HttpServer.start(Recording(Int(sink)), "127.0.0.1", 0, workers=1, config=cfg)
+    var flood = String("GET /flood?cell=", Int(cell), " HTTP/1.1\r\nHost: t\r\n\r\n")
+    var rt = Runtime()
+    _ = rt.block_on(hook_paths(Int(Pointer(to=server)), server.port(), Int(flood.unsafe_ptr()), flood.byte_length()))
+    _ = flood
+    _ = server.join()
+    var lines = sink[].copy()
+    sink.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sink).unsafe_with_layout(Layout[List[String]].single()))
+    dealloc(ThinAllocation(unsafe_owned_ptr=cell).unsafe_with_layout(Layout[Int](count=1)))
+    var all = String()
+    for k in range(len(lines)):
+        all += lines[k] + "\n"
+    assert_equal(len(lines), 4, all)
+    assert_true(all.find("  408 ") != -1 and all.find("  408 0 False") == -1, all)  # the server's own 408: complete
+    assert_true(all.find(String("POST /count 200 ")) != -1 and all.find(" -3 True") == -1, all)
+    var flood_line = String()
+    var forever_line = String()
+    for k in range(len(lines)):
+        if lines[k].startswith("GET /flood "):
+            flood_line = lines[k]
+        if lines[k].startswith("GET /forever "):
+            forever_line = lines[k]
+    assert_true(flood_line.startswith("GET /flood 200 ") and flood_line.endswith(" False"), all)
+    assert_equal(forever_line, "GET /forever 0 0 False")  # cancelled before any head
 
 
 def now_ns_outside() -> Int:

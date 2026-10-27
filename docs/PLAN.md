@@ -656,7 +656,7 @@ since the benchmarks below):
   ~20-35 us for Go `net/http`; one stream per connection costs 5-10% more
   than HTTP/1.1. So the default went on.
 - Possible next steps: RFC 9218 priorities. *Indexing response fields*
-  was done 2026-10-27: each connection's `HpackEncoder` keeps the fields it
+  was done 2026-10-26: each connection's `HpackEncoder` keeps the fields it
   sent (date, content-length, a non-static status and the handler's
   fields) in the HPACK dynamic table. Cookie and authorization values are
   never indexed, and values over a quarter of the table aren't added. Size
@@ -789,11 +789,11 @@ of handoff 17; reply in handoff 18):
 
 ### Milestone 11: production basics
 
-Agreed 2026-10-27, after M10: what running it behind something real needs
+Agreed 2026-10-26, after M10: what running it behind something real needs
 first. Order: HPACK response indexing (done; M9 notes), these basics,
 then static files.
 
-*Done 2026-10-27:*
+*Done 2026-10-26:*
 - **`ServerConfig.max_connections`** (0: no limit) is shared out evenly
   between the workers. A worker at its share stops accepting, so further
   clients wait in the listen backlog instead of being accepted and
@@ -810,8 +810,8 @@ then static files.
   when the server is done with it, with the request's views still valid.
   `ResponseInfo` holds status, body bytes, duration from the parsed head,
   and whether the response completed. Applications are worker-local, so
-  metrics need no locks. It is a mojo-http extension, to propose for the
-  shared contract.
+  metrics need no locks. Proposed for the shared contract in handoff 20
+  (contract v1.1, below).
 - **`AccessLog[A]`** wraps any application and writes a line per request
   (method, target, protocol, status, bytes, milliseconds, "aborted") from a
   per-worker buffer. The buffer is written out at 16 kB, a second after the
@@ -831,13 +831,16 @@ then static files.
   no listings.
 - **What it sends:**
   - `Content-Type` by extension, `Content-Length`, `Last-Modified`, a
-    strong `ETag` (modification time and size), `Accept-Ranges`,
+    weak `ETag` (modification time and size; first sent strong, made weak
+    in v1.1), `Accept-Ranges`,
     `X-Content-Type-Options: nosniff`, and `Cache-Control` if one is
     given.
   - 304 for `If-None-Match` (any tag, weak compared by its opaque part),
     else an exact `If-Modified-Since`.
-  - 206 for one byte range (`a-b`, `a-`, `-n`; `If-Range` honoured), 416
-    for a range past the end; several ranges get the whole file.
+  - 206 for one byte range (`a-b`, `a-`, `-n`), 416 for a range past the
+    end; several ranges get the whole file. `If-Range` needs a strong
+    validator, so only a Last-Modified date at least a second older than
+    now matches it; an ETag never does.
 - **Refused paths go to the wrapped application:** `..`, empty or
   dotfile segments, NUL or an encoded `/`, malformed escapes, and any
   canonical path (`realpath`) outside the root (symlinks).
@@ -861,6 +864,39 @@ then static files.
 - **The example:** `examples/app_server.mojo` serves `examples/public/`
   (its page and stylesheet are files now) in front of its routes, with an
   access log.
+
+*Contract v1.1 and a soak lane, the same evening* (handoff 21, replying to
+the lab's review of handoff 20):
+- **The hook's definitions** are the lab's. `complete` means the response
+  was produced locally: fully produced and framed, with no known request
+  failure when the hook ran. `body_bytes` counts what the connection
+  accepted. The hook is synchronous, non-raising, and runs exactly once.
+  `status` is 0 when no head was produced.
+- **The first send of a declared length** used to check only the new
+  bytes: `content_length(1); write("ab"); send("")` sent 2 bytes (the lab
+  found it). The buffered prefix plus the new bytes are checked now, before
+  anything commits, and a refused send accepts nothing. A buffered
+  response whose body contradicts its declared length becomes a 500.
+- **Static ETags are weak** (mtime and size can't promise byte identity),
+  so `If-Range` never matches one.
+- **Cases:** A20 and A21 in the contract with the lab's edges (first-send
+  overflow, zero length, HEAD, a change after commitment; timeout,
+  stalled body, a client leaving mid-stream, cancellation before a head),
+  and H6 for HTTP/2.
+- **`pixi run soak [SECONDS] [PROFILES]`** (`scripts/soak.sh`,
+  `tests/soak/`) runs every handler kind behind an access log and static
+  files. The client mixes keep-alive, connection churn, uploads,
+  pipelining, slow readers and writers, resets and malformed requests, and
+  HTTP/2 over TLS in its second profile. RSS and descriptors are sampled
+  each second, and the drain starts with four requests in flight, which
+  must finish. `ASAN=1` builds the server with AddressSanitizer.
+- **What it found:** on macOS, a client that resets before it is accepted
+  leaves a socket XNU refuses options on (EINVAL), so `SO_NOSIGPIPE` was
+  never set and the next send ended the process with SIGPIPE. Sends now
+  pass `MSG_NOSIGNAL` on macOS too (decisions log).
+- **`examples/portable_app.mojo`** imports only `http_app`: the lab's
+  proposed first shared application (routing, a buffered endpoint, an
+  async stream with a Context sleep, an upload read as it arrives).
 
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
@@ -992,3 +1028,9 @@ then static files.
   shutdown uses a generic executor signal (`wait_drain`) rather than HTTP
   knowledge in the scheduler, and the per-worker server context became
   reference counted.
+- 2026-10-26: every send passes `MSG_NOSIGNAL`, on macOS as well
+  (0x80000), rather than relying on `SO_NOSIGPIPE`. XNU refuses socket
+  options with EINVAL on a socket already shut down both ways, which is
+  what a client that resets before it is accepted leaves; the soak lane's
+  ASAN run died of SIGPIPE from one. The process's signal disposition is
+  left alone, as a library should.

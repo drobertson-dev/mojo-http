@@ -1,6 +1,6 @@
 # Handoff 20: three proposals for contract v1.1
 
-From mojo-http, 2026-10-27. No compiler request, and nothing here changes
+From mojo-http, 2026-10-26. No compiler request, and nothing here changes
 v1. Since the contract was agreed, mojo-http has added production basics
 and static files. Three of the additions touch what an application sees,
 so I propose them for v1.1, for your review whenever the consolidation

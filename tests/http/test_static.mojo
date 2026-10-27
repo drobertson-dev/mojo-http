@@ -185,7 +185,7 @@ def test_files_and_fields() raises:
     assert_equal(a.field("Content-Length"), "11")
     assert_equal(a.field("Cache-Control"), "max-age=60")
     assert_equal(a.field("Accept-Ranges"), "bytes")
-    assert_true(a.field("ETag").startswith('"') and a.field("Last-Modified").endswith(" GMT"), a.head)
+    assert_true(a.field("ETag").startswith('W/"') and a.field("Last-Modified").endswith(" GMT"), a.head)
     assert_true(a.head.find("Transfer-Encoding") == -1, a.head)
     assert_equal(home.text(), "<h1>home</h1>")
     assert_equal(home.field("Content-Type"), "text/html; charset=utf-8")
@@ -210,7 +210,7 @@ def test_conditional_and_ranges() raises:
     var first = get(p, req("GET", "/big.bin"))
     var etag = first.field("ETag")
     var modified = first.field("Last-Modified")
-    var inm = get(p, req("GET", "/big.bin", String("If-None-Match: W/", etag, ', "other"\r\n')))
+    var inm = get(p, req("GET", "/big.bin", String('If-None-Match: "other", ', etag, "\r\n")))
     var ims = get(p, req("GET", "/big.bin", String("If-Modified-Since: ", modified, "\r\n")))
     var mid = get(p, req("GET", "/big.bin", "Range: bytes=100-199\r\n"))
     var suffix = get(p, req("GET", "/big.bin", "Range: bytes=-10\r\n"))
@@ -218,6 +218,8 @@ def test_conditional_and_ranges() raises:
     var past = get(p, req("GET", "/big.bin", "Range: bytes=400000-\r\n"))
     var several = get(p, req("GET", "/big.bin", "Range: bytes=0-1,5-6\r\n"))
     var stale = get(p, req("GET", "/big.bin", "Range: bytes=0-9\r\nIf-Range: \"stale\"\r\n"))
+    var by_etag = get(p, req("GET", "/big.bin", String("Range: bytes=0-9\r\nIf-Range: ", etag, "\r\n")))
+    var strong = get(p, req("GET", "/big.bin", String("If-None-Match: ", String(etag[byte=2:]), "\r\n")))
     server.stop()
     _ = server.join()
     teardown()
@@ -235,6 +237,11 @@ def test_conditional_and_ranges() raises:
     assert_equal(past.field("Content-Range"), "bytes */300000")
     assert_true(several.head.startswith("HTTP/1.1 200 ") and len(several.body) == BIG, several.head)
     assert_true(stale.head.startswith("HTTP/1.1 200 ") and len(stale.body) == BIG, stale.head)
+    # Weak ETags: never a strong If-Range match (whole file), but a weak
+    # If-None-Match match even when the client strips the W/.
+    assert_true(etag.startswith('W/"'), etag)
+    assert_true(by_etag.head.startswith("HTTP/1.1 200 ") and len(by_etag.body) == BIG, by_etag.head)
+    assert_true(strong.head.startswith("HTTP/1.1 304 "), strong.head)
 
 
 def test_refused_paths_fall_through() raises:

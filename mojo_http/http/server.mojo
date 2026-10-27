@@ -426,6 +426,8 @@ struct Conn(Movable):
     """The response was produced completely (`ResponseInfo.complete`)."""
     var declared_len: Int
     """`Response.content_length` (-1: not declared)."""
+    var head_made: Bool
+    """A response head was produced (else `ResponseInfo.status` is 0)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -489,6 +491,7 @@ struct Conn(Movable):
         self.resp_bytes = 0
         self.resp_done = False
         self.declared_len = -1
+        self.head_made = False
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -600,6 +603,7 @@ def _req_begin(ca: Int):
     c[].resp_bytes = 0
     c[].resp_done = False
     c[].declared_len = -1
+    c[].head_made = False
 
 
 @no_inline
@@ -611,7 +615,10 @@ def _req_end(ca: Int):
         return
     var cx = _ctx(c[].ctx)
     var info = ResponseInfo(
-        c[].status, c[].resp_bytes, exec_at(cx[].executor)[].now() - c[].req_start, c[].resp_done
+        c[].status if c[].head_made else 0,
+        c[].resp_bytes,
+        exec_at(cx[].executor)[].now() - c[].req_start,
+        c[].resp_done,
     )
     var st = _StatsPtr(unsafe_from_address=cx[].stats)
     _bump(st[].requests, 1)
@@ -1274,6 +1281,14 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
         if w != 0:
             return w
     else:
+        if not c[].head_out and c[].declared_len >= 0:
+            # Check the whole first send (buffered prefix + these bytes)
+            # against the declared length before committing anything: a
+            # refused send leaves the response as it was.
+            var code = c[].status
+            var quiet = c[].is_head or code == 204 or code == 304 or code < 200
+            if not quiet and c[].resp_body.readable() + max(n, 0) > c[].declared_len:
+                return ERR_TOO_LARGE
         c[].stream_out.clear()
         if not c[].head_out:
             # An async handler's first send: the head goes first.
@@ -1509,6 +1524,7 @@ def _now_ns(c: ConnPtr) -> Int:
 def _begin_response(c: ConnPtr, code: Int):
     """Start a response in `out`, after any pipelined responses still
     pending there."""
+    c[].head_made = True
     var ctx = _ctx(c[].ctx)
     ctx[].date.refresh(unix_time_seconds())
     c[].out.append_str("HTTP/1.1 ")
@@ -1628,7 +1644,7 @@ def _dispatch(ca: Int):
     c[].resp_body.clear()
     c[].endpoint._call(_req(ca), _res(ca))
     _count_request(c)
-    if c[].resp_overflow:
+    if c[].resp_overflow or (not c[].streaming and _declared_mismatch(c)):
         _error_response(c, 500)
         return
     c[].deadline = _now_ns(c) + ctx[].config.write_timeout_ms * 1_000_000
@@ -1644,6 +1660,15 @@ def _dispatch(ca: Int):
         c[].streaming = False
         _assemble(c)
         c[].state = S_WRITE
+
+
+def _declared_mismatch(c: ConnPtr) -> Bool:
+    """A buffered response whose body contradicts `content_length` (HEAD,
+    204 and 304 carry no body, so they can't)."""
+    var code = c[].status
+    if c[].declared_len < 0 or c[].is_head or code == 204 or code == 304 or code < 200:
+        return False
+    return c[].resp_body.readable() != c[].declared_len
 
 
 def _count_request(c: ConnPtr):
@@ -1713,7 +1738,7 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
             c[].keep_alive = False
             c[].state = S_CLOSE
             return
-    if ok and not c[].head_out and c[].resp_overflow:
+    if ok and not c[].head_out and (c[].resp_overflow or _declared_mismatch(c)):
         ok = False
     if _ctx(c[].ctx)[].draining:
         c[].keep_alive = False
@@ -2031,6 +2056,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 if r == IO_PENDING:
                     return IO_PENDING
                 if r < 0:
+                    c[].resp_done = False  # known to have failed before the hook runs
                     c[].state = S_CLOSE
                     continue
                 if not c[].keep_alive or _ctx(c[].ctx)[].draining:

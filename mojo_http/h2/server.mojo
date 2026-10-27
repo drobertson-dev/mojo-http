@@ -60,6 +60,7 @@ from mojo_http.http.server import (
     Response,
     Stream,
     ERR_TOO_LARGE,
+    _declared_mismatch,
     _buf,
     _collect_begin,
     _conn,
@@ -1098,7 +1099,7 @@ def _dispatch(h: H2Ptr, i: Int):
     sc[].body_len = s[].body
     sc[].endpoint._call(_req(s[].ctx), _res(s[].ctx))
     cx[].requests += 1
-    if sc[].resp_overflow:
+    if sc[].resp_overflow or (not sc[].streaming and _declared_mismatch(sc)):
         h[].body_bytes -= s[].body
         s[].body = 0
         _simple(h, i, 500)
@@ -1152,6 +1153,7 @@ def _respond(h: H2Ptr, i: Int):
 
 
 def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: Bool):
+    sc[].head_made = True
     var t = _t(h)
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     hb[].clear()
@@ -1633,7 +1635,7 @@ def _reap(h: H2Ptr) -> Bool:
             _release(h, i)
         elif s[].task and not s[].head_sent:
             # An async handler that never sent: its response, buffered.
-            if not ok or sc[].resp_overflow:
+            if not ok or sc[].resp_overflow or _declared_mismatch(sc):
                 _simple(h, i, 500)
             else:
                 sc[].streaming = sc[].stream_quiet
@@ -1717,7 +1719,10 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     if not resumed:
         if s[].task and not s[].head_sent and not sc[].stream_quiet:
             var code = sc[].status
-            if s[].is_head or code == 204 or code == 304:
+            var quiet = s[].is_head or code == 204 or code == 304
+            if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
+                return ERR_TOO_LARGE  # nothing committed: the response is as it was
+            if quiet:
                 sc[].stream_quiet = True  # HEADERS (only) when it returns
             else:
                 # The handler's first send: HEADERS now, without a length.

@@ -932,6 +932,16 @@ def declared_length(port, tls):
     assert r["status"] == 200 and r["body"] == b"0123456789" and r["rst"] is None, r
     r = get(c, 5, "/a/declared?short")
     assert r["rst"] == 2, r  # fewer bytes than declared: INTERNAL_ERROR
+    # A first send over the declared length commits nothing.
+    r = get(c, 7, "/a/declared-edges?overflow")
+    assert r["status"] == 200 and r["body"] == b"a" and header(r, "content-length") == "1", r
+    assert int(header(r, "x-send")) < 0, r["headers"]
+    r = get(c, 9, "/a/declared-edges?zero")
+    assert r["status"] == 200 and r["body"] == b"" and header(r, "content-length") == "0", r
+    r = get(c, 11, "/a/declared-edges?mismatch")
+    assert r["status"] == 500, r  # a buffered body contradicting it
+    r = get(c, 13, "/a/declared?exact", method="HEAD")
+    assert r["status"] == 200 and r["body"] == b"" and header(r, "content-length") == "10", r
 
 
 @check
@@ -946,6 +956,7 @@ def static_files(port, tls):
     r = get(c, 3, "/s/rfc7541.txt", extra=[("range", "bytes=10-19")])
     assert r["status"] == 206 and r["body"] == data[10:20], r["status"]
     assert header(r, "content-range") == "bytes 10-19/%d" % len(data)
+    assert etag.startswith('W/"'), etag  # mtime + size: a weak validator
     r = get(c, 5, "/s/rfc7541.txt", extra=[("if-none-match", etag)])
     assert r["status"] == 304 and r["body"] == b"", r
     r = get(c, 7, "/s/rfc7541.txt", method="HEAD")

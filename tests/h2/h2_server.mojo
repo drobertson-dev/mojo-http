@@ -251,6 +251,23 @@ __async def declared(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def declared_edges(req: Request, res: Response) -> Int:
+    var q = req.query()
+    if q == "overflow":
+        res.content_length(1)
+        res.write("ab")
+        var r = __await res.send("")
+        res.header("X-Send", String(r))
+        res.text("a")
+        return 0
+    if q == "zero":
+        res.content_length(0)
+        return 0 if __await res.send("") == 0 else 1
+    res.content_length(10)
+    res.text("short")
+    return 0
+
+
 def app() -> Router:
     var r = Router()
     r.post[count_body]("/a/count")
@@ -262,6 +279,7 @@ def app() -> Router:
     r.get[fail]("/a/fail")
     r.get[fail_mid]("/a/fail-mid")
     r.get[declared]("/a/declared")
+    r.get[declared_edges]("/a/declared-edges")
     r.fallback(handle)
     return r^
 

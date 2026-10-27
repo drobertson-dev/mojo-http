@@ -71,8 +71,8 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 193 tests
-pixi run build-examples        # build/hello_server, echo_server, app_server
+pixi run check                 # lint + all 196 tests
+pixi run build-examples        # build/hello_server, echo_server, app_server, portable_app
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
 curl -N http://127.0.0.1:8080/stream
@@ -95,6 +95,7 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | `pixi run tlsfuzzer` | TLS 1.3 conformance: 37 tlsfuzzer scripts against the hello server (fetched at a pinned commit into `build/`); `ASAN=1` for an ASAN build |
 | `pixi run bogo` | TLS 1.3 conformance: BoringSSL's test runner through `tests/tls/bogo/shim.mojo` (pinned commit; needs Go 1.27; `scripts/bogo-linux.sh` for the Linux VM) |
 | `pixi run h2-check` | HTTP/2 conformance: h2spec (pinned commit, built with Go) plus `tests/h2/h2_check.py` and curl against `tests/h2/h2_server.mojo`, cleartext and TLS; `ASAN=1` for an ASAN build |
+| `pixi run soak [SECONDS] [PROFILES]` | Soak: mixed HTTP/1.1 and HTTP/2-over-TLS clients (keep-alive, churn, uploads, pipelining, slow readers and writers, resets, malformed requests) for SECONDS per profile, sampling memory and descriptors and shutting down under load; `ASAN=1` for an ASAN build |
 | `pixi run tail-scan` | Guards for compiler bugs C16 and C17: no LLVM `tail` call may get a stack address, and no stack slot may be used after its lifetime ends |
 | `pixi run bench-linux` | Standard HTTP benchmark in the OrbStack Linux machine; records the Mac's load and warns when the host was busy |
 | `scripts/bench-h2-linux.sh` | HTTP/2 benchmark there (h2c and h2 against Go, with `bench/tools/h2load`) |
@@ -107,6 +108,9 @@ front of a `Router` with synchronous and async handlers, a streamed
 response and an upload of any size, logs each request, and shuts down
 gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`):
 run it from the repository root and open http://127.0.0.1:8080/.
+`examples/portable_app.mojo` imports only the `http_app` facade, so it is
+meant to run unchanged on this core and on the lab's: routing, a buffered
+endpoint, an async stream with a Context sleep, an upload (`PORT`).
 `examples/echo_server.mojo` is a TCP echo server (`PORT WORKERS [CPU_PASSES]`).
 
 ## Status
@@ -123,8 +127,8 @@ run it from the repository root and open http://127.0.0.1:8080/.
 | 7: transport and codec split | Transport seam done (TCP, TLS behind one interface); HTTP/1.1 and HTTP/2 keep their own connection drivers (`docs/PLAN.md`, M9) |
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK (response fields indexed, as compact as Go's), flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
-| 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2. The contract shared with the http-mojo lab is `docs/APP-CONTRACT.md` (v1, agreed) |
-| 11: production basics | Done: a connection cap, server statistics, a per-request hook for metrics and logs, an access log, static files (conditional requests, ranges, safe paths) |
+| 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2. The contract shared with the http-mojo lab is `docs/APP-CONTRACT.md` (v1 agreed; v1.1 proposed) |
+| 11: production basics | Done: a connection cap, server statistics, a per-request hook for metrics and logs, an access log, static files (conditional requests, ranges, safe paths), a soak lane (macOS and Linux, normal and ASAN) |
 
 ## Performance
 

@@ -408,7 +408,7 @@ Cross-checks:
 - Timer heap: 1M live timers is a cache-miss-heavy workload; a hierarchical
   timing wheel would make insert O(1) for connection timeouts (M5).
 
-## HPACK response indexing (2026-10-27)
+## HPACK response indexing (2026-10-26)
 
 macOS (M4, host load 3-6), `examples/hello_server.mojo` h2c, one worker,
 `bench/tools/h2load -c 16 -m 10 -d 3s`, interleaved with the previous
