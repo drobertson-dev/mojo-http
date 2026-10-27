@@ -424,6 +424,8 @@ struct Conn(Movable):
     """Response body bytes handed to the connection so far."""
     var resp_done: Bool
     """The response was produced completely (`ResponseInfo.complete`)."""
+    var declared_len: Int
+    """`Response.content_length` (-1: not declared)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -486,6 +488,7 @@ struct Conn(Movable):
         self.req_start = 0
         self.resp_bytes = 0
         self.resp_done = False
+        self.declared_len = -1
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -596,6 +599,7 @@ def _req_begin(ca: Int):
     c[].req_start = exec_at(cx[].executor)[].now()
     c[].resp_bytes = 0
     c[].resp_done = False
+    c[].declared_len = -1
 
 
 @no_inline
@@ -1096,6 +1100,17 @@ struct Response(TrivialRegisterPassable):
             return
         c[].resp_body.append(addr, n)
 
+    def content_length(self, n: Int):
+        """Declare the length of a body sent with `send` (async handlers):
+        HTTP/1.1 then sends it with a Content-Length instead of chunked
+        coding, and HTTP/2 with a content-length field. Sends past `n` are
+        refused (ERR_TOO_LARGE); returning before `n` bytes were sent
+        aborts the response. A HEAD response carries it without a body.
+        Before commitment only."""
+        var a = self._open()
+        if a != 0 and n >= 0:
+            _conn(a)[].declared_len = n
+
     def close_connection(self):
         """Close the connection after this response (HTTP/2: GOAWAY, and
         the connection closes once its other streams have finished)."""
@@ -1268,6 +1283,9 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
         elif n <= 0 or c[].stream_quiet:
             return 0  # an empty chunk would terminate the body
         if n > 0 and not c[].stream_quiet:
+            if c[].declared_len >= 0 and c[].resp_bytes + n > c[].declared_len:
+                c[].stream_out.clear()
+                return ERR_TOO_LARGE
             c[].resp_bytes += n
             if c[].stream_chunked:
                 c[].stream_out.append_hex(n)
@@ -1507,7 +1525,11 @@ def _assemble(c: ConnPtr):
     var bodyless = code == 204 or code == 304 or code < 200
     if not bodyless:
         c[].out.append_str("Content-Length: ")
-        c[].out.append_int(c[].resp_body.readable())
+        if c[].declared_len >= 0 and (c[].is_head or c[].head_out):
+            # Declared: a HEAD (what a GET would send) or a sent body.
+            c[].out.append_int(c[].declared_len)
+        else:
+            c[].out.append_int(c[].resp_body.readable())
         c[].out.append_str("\r\n")
     if not c[].keep_alive:
         c[].out.append_str("Connection: close\r\n")
@@ -1570,6 +1592,11 @@ def _begin_streamed_response(c: ConnPtr):
         _assemble(c)
         return
     c[].stream_quiet = c[].is_head
+    if c[].declared_len >= 0:
+        # A declared length: Content-Length framing, no chunks.
+        _assemble(c)
+        c[].stream_chunked = False
+        return
     _assemble_stream_head(c)
 
 
@@ -1696,11 +1723,13 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
     c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
     if c[].head_out:
         c[].streaming = False
-        if not ok or not (c[].stream_chunked or c[].stream_quiet):
-            c[].keep_alive = False  # failed, or a close-delimited body
-        if ok and c[].stream_chunked and not c[].stream_quiet:
+        var declared = c[].declared_len >= 0
+        var complete = ok and (not declared or c[].stream_quiet or c[].resp_bytes == c[].declared_len)
+        if not complete or not (c[].stream_chunked or c[].stream_quiet or declared):
+            c[].keep_alive = False  # failed, short, or a close-delimited body
+        if complete and c[].stream_chunked and not c[].stream_quiet:
             c[].out.append_str("0\r\n\r\n")
-        c[].resp_done = ok
+        c[].resp_done = complete
         c[].state = S_WRITE
     elif not ok:
         _error_response(c, 500)

@@ -160,7 +160,10 @@ struct ResponseInfo(ImplicitlyCopyable, TrivialRegisterPassable):
     var body_bytes: Int
     """Body bytes handed to the connection (not counting framing)."""
     var duration_ns: Int
-    """From the request's head being parsed to now."""
+    """From the request's head being parsed to now, on the worker's clock,
+    which is read once per scheduling tick: a request answered within one
+    tick shows 0, longer ones are accurate to the tick. (Two clock reads
+    per request would cost about 4% on HTTP/2 hello world.)"""
     var complete: Bool
     """The whole response was produced. False if the request was aborted:
     the client left, the connection failed or was cancelled, or the

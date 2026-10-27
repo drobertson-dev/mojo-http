@@ -905,6 +905,37 @@ def async_binary_body(port, tls):
 
 
 @check
+def declared_length(port, tls):
+    c = Client(port, tls)
+    r = get(c, 1, "/a/declared?exact")
+    assert r["status"] == 200 and r["body"] == b"0123456789" and header(r, "content-length") == "10", r
+    r = get(c, 3, "/a/declared?long")
+    assert r["status"] == 200 and r["body"] == b"0123456789" and r["rst"] is None, r
+    r = get(c, 5, "/a/declared?short")
+    assert r["rst"] == 2, r  # fewer bytes than declared: INTERNAL_ERROR
+
+
+@check
+def static_files(port, tls):
+    with open(__file__.replace("h2_check.py", "data/rfc7541.txt"), "rb") as f:
+        data = f.read()
+    c = Client(port, tls)
+    r = get(c, 1, "/s/rfc7541.txt")
+    assert r["status"] == 200 and r["body"] == data, (r["status"], len(r["body"]))
+    assert header(r, "content-length") == str(len(data)) and header(r, "content-type") == "text/plain; charset=utf-8"
+    etag = header(r, "etag")
+    r = get(c, 3, "/s/rfc7541.txt", extra=[("range", "bytes=10-19")])
+    assert r["status"] == 206 and r["body"] == data[10:20], r["status"]
+    assert header(r, "content-range") == "bytes 10-19/%d" % len(data)
+    r = get(c, 5, "/s/rfc7541.txt", extra=[("if-none-match", etag)])
+    assert r["status"] == 304 and r["body"] == b"", r
+    r = get(c, 7, "/s/rfc7541.txt", method="HEAD")
+    assert r["status"] == 200 and r["body"] == b"" and header(r, "content-length") == str(len(data)), r
+    r = get(c, 9, "/s/../h2_check.py")
+    assert r["status"] == 404, r["status"]
+
+
+@check
 def async_reset_while_reading(port, tls):
     c = Client(port, tls)
     c.send(c.headers(1, "/a/count", "POST", end=False), DataFrame(1, b"x" * 100))

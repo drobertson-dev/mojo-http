@@ -14,6 +14,7 @@ from mojo_http.http import (
     App,
     Endpoint,
     ERR_BUSY,
+    ERR_TOO_LARGE,
     HttpServer,
     Request,
     Response,
@@ -290,6 +291,21 @@ __async def flood(req: Request, res: Response) -> Int:
             return 1
 
 
+__async def declared(req: Request, res: Response) -> Int:
+    """A 10-byte body declared up front: ?exact sends it, ?short stops at
+    5, ?long tries an 11th byte (refused)."""
+    res.content_length(10)
+    if __await res.send("01234") != 0:
+        return 1
+    if req.query() == "short":
+        return 0
+    if __await res.send("56789") != 0:
+        return 1
+    if req.query() == "long":
+        return 0 if __await res.send("X") == ERR_TOO_LARGE else 1
+    return 0
+
+
 def build_app() -> Router:
     var r = Router()
     r.get("/", index)
@@ -313,6 +329,7 @@ def build_app() -> Router:
     r.get[ctx_sleep]("/ctx")
     r.post("/bytes", bytes_info)
     r.get[flood]("/flood")
+    r.get[declared]("/declared")
     return r^
 
 
@@ -1289,6 +1306,22 @@ def test_max_connections() raises:
     # The second connection waited in the backlog until the first closed.
     assert_true(resp.startswith("HTTP/1.1 200 OK") and resp.endswith("index"), resp)
     assert_true(ms >= 200, String(ms))
+
+
+def test_declared_content_length() raises:
+    var server = start_app()
+    var p = server.port()
+    var exact = run_exchange(p, "GET /declared?exact HTTP/1.1\r\nHost: t\r\n\r\n" + INDEX_CLOSE)
+    var long = run_exchange(p, "GET /declared?long HTTP/1.1\r\nHost: t\r\n\r\n" + INDEX_CLOSE)
+    var short = run_exchange(p, "GET /declared?short HTTP/1.1\r\nHost: t\r\n\r\n" + INDEX_CLOSE)
+    server.stop()
+    _ = server.join()
+    # Content-Length framing (no chunks), and keep-alive goes on.
+    assert_true(exact.find("Content-Length: 10\r\n") != -1 and exact.find("Transfer-Encoding") == -1, exact)
+    assert_true(exact.find("\r\n\r\n0123456789HTTP/1.1 200 OK") != -1 and exact.endswith("index"), exact)
+    assert_true(long.find("\r\n\r\n0123456789HTTP/1.1 200 OK") != -1 and long.endswith("index"), long)
+    # Short: the 5 bytes, then the connection closes (no second response).
+    assert_true(short.endswith("\r\n\r\n01234"), short)
 
 
 def now_ns_outside() -> Int:

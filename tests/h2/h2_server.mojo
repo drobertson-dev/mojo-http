@@ -8,7 +8,7 @@ from std.sys import argv
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Stream
+from mojo_http.http import ERR_TOO_LARGE, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.runtime import sleep_ms
 
 comptime PATTERN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
@@ -238,6 +238,19 @@ __async def fail_mid(req: Request, res: Response) -> Int:
     return 1
 
 
+__async def declared(req: Request, res: Response) -> Int:
+    res.content_length(10)
+    if __await res.send("01234") != 0:
+        return 1
+    if req.query() == "short":
+        return 0
+    if __await res.send("56789") != 0:
+        return 1
+    if req.query() == "long":
+        return 0 if __await res.send("X") == ERR_TOO_LARGE else 1
+    return 0
+
+
 def app() -> Router:
     var r = Router()
     r.post[count_body]("/a/count")
@@ -248,6 +261,7 @@ def app() -> Router:
     r.get[later]("/a/later")
     r.get[fail]("/a/fail")
     r.get[fail_mid]("/a/fail-mid")
+    r.get[declared]("/a/declared")
     r.fallback(handle)
     return r^
 
@@ -267,8 +281,10 @@ def main() raises:
     config.write_timeout_ms = 1500
     var server: HttpServer
     if len(args) > 3:
-        server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(args[2]), read_file(args[3]), 1, config)
+        server = HttpServer.start_tls(
+            Static(app(), "tests/h2/data", prefix="/s/"), "127.0.0.1", port, read_file(args[2]), read_file(args[3]), 1, config
+        )
     else:
-        server = HttpServer.start(app(), "127.0.0.1", port, 1, config)
+        server = HttpServer.start(Static(app(), "tests/h2/data", prefix="/s/"), "127.0.0.1", port, 1, config)
     print("h2_server listening on port", server.port(), flush=True)
     _ = server.join()

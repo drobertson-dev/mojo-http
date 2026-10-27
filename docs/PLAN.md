@@ -822,6 +822,46 @@ then static files.
 - Tests: hook and stats, access log and cap in `test_app.mojo`; HTTP/2
   stats in `test_h2_server.mojo`.
 
+*Static files, the same day* (`mojo_http/http/static.mojo`,
+`mojo_http/platform/fs.mojo`):
+- **`Static(app, root, prefix="/", cache_control="")`** wraps any
+  application. A GET or HEAD for a file under the root is served from it,
+  and everything else goes to the wrapped application, so files and routes
+  share a path space. A directory is served by its `index.html`; there are
+  no listings.
+- **What it sends:**
+  - `Content-Type` by extension, `Content-Length`, `Last-Modified`, a
+    strong `ETag` (modification time and size), `Accept-Ranges`,
+    `X-Content-Type-Options: nosniff`, and `Cache-Control` if one is
+    given.
+  - 304 for `If-None-Match` (any tag, weak compared by its opaque part),
+    else an exact `If-Modified-Since`.
+  - 206 for one byte range (`a-b`, `a-`, `-n`; `If-Range` honoured), 416
+    for a range past the end; several ranges get the whole file.
+- **Refused paths go to the wrapped application:** `..`, empty or
+  dotfile segments, NUL or an encoded `/`, malformed escapes, and any
+  canonical path (`realpath`) outside the root (symlinks).
+- **Reading the file:** it is read with `pread` 64 kB at a time and sent
+  with `send`, the same over HTTP/1.1, HTTP/2 and TLS. A cold-disk read
+  blocks the worker while it lasts. `sendfile` for plain HTTP/1.1, and
+  asynchronous file I/O (io_uring), are later optimisations.
+- **`Response.content_length(n)`** (new, for any async handler) declares
+  a streamed body's length: HTTP/1.1 frames it with Content-Length rather
+  than chunked coding (keep-alive goes on), and HTTP/2 sends the field.
+  Sends past `n` are refused with ERR_TOO_LARGE. Stopping short aborts
+  the response: the HTTP/1.1 connection closes, or the HTTP/2 stream is
+  reset with INTERNAL_ERROR. A HEAD carries the length without a body.
+- **The file module** reads `struct stat` with per-platform offsets, each
+  checked with a C program on macOS arm64 and Linux arm64.
+- **Tests:** `tests/http/test_static.mojo` uses a fixture directory with a
+  300 kB binary, a dotfile and a symlink out of the root. It checks
+  fields, conditional requests and ranges, ten refused paths, and
+  keep-alive across files. `test_app.mojo` checks declared lengths;
+  `h2_check.py` adds `static_files` and `declared_length` over HTTP/2.
+- **The example:** `examples/app_server.mojo` serves `examples/public/`
+  (its page and stylesheet are files now) in front of its routes, with an
+  access log.
+
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks

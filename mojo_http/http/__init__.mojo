@@ -3,6 +3,7 @@
 from .access_log import AccessLog
 from .app import App, Async, AsyncHandler, Endpoint, FnApp, ResponseInfo
 from .router import Router
+from .static import Static
 from .server import (
     ERR_BUSY,
     ERR_MALFORMED,

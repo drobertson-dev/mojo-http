@@ -1133,6 +1133,8 @@ def _respond(h: H2Ptr, i: Int):
     var bodyless = code == 204 or code == 304
     var streaming = sc[].streaming and not bodyless and not s[].is_head
     var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
+    if s[].is_head and not bodyless and sc[].declared_len >= 0:
+        length = sc[].declared_len  # what a GET would send
     var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
     if not bodyless and not s[].is_head:
         sc[].resp_bytes = sc[].resp_body.readable()
@@ -1634,6 +1636,8 @@ def _reap(h: H2Ptr) -> Bool:
             else:
                 sc[].streaming = sc[].stream_quiet
                 _respond(h, i)
+        elif ok and s[].task and sc[].declared_len >= 0 and sc[].resp_bytes != sc[].declared_len:
+            _abort(h, i, INTERNAL_ERROR)  # fewer bytes than declared
         elif ok:
             s[].end_pending = True
         else:
@@ -1716,7 +1720,7 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
             else:
                 # The handler's first send: HEADERS now, without a length.
                 sc[].streaming = True
-                _send_headers(h, s[].id, sc, code, -1, False)
+                _send_headers(h, s[].id, sc, code, sc[].declared_len, False)
                 s[].head_sent = True
                 s[].end_pending = False
                 sc[].head_out = True
@@ -1725,6 +1729,8 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
                     _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
         if n <= 0 or sc[].stream_quiet:
             return 0
+        if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
+            return ERR_TOO_LARGE
         sc[].resp_body.append(data, n)
         sc[].resp_bytes += n
         if h[].notify_rec != 0:

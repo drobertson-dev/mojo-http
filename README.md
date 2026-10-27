@@ -71,7 +71,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 183 tests
+pixi run check                 # lint + all 193 tests
 pixi run build-examples        # build/hello_server, echo_server, app_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/
@@ -102,9 +102,11 @@ curl --http2-prior-knowledge http://127.0.0.1:8080/
 | `scripts/linux.sh CMD...` | From macOS, run a command (e.g. `pixi run check`) in an OrbStack Linux machine; setup in the script header |
 | `pixi run build-tools` | Go load generators and reference servers, C syscall benchmark (needs `go`, `clang`) |
 
-`examples/app_server.mojo` serves a `Router` with synchronous and async
-handlers, a streamed response and an upload of any size, and shuts down
-gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`).
+`examples/app_server.mojo` serves `examples/public/` (static files) in
+front of a `Router` with synchronous and async handlers, a streamed
+response and an upload of any size, logs each request, and shuts down
+gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`):
+run it from the repository root and open http://127.0.0.1:8080/.
 `examples/echo_server.mojo` is a TCP echo server (`PORT WORKERS [CPU_PASSES]`).
 
 ## Status
@@ -122,7 +124,7 @@ gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`).
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK (response fields indexed, as compact as Go's), flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
 | 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2. The contract shared with the http-mojo lab is `docs/APP-CONTRACT.md` (v1, agreed) |
-| 11: production basics | Done: a connection cap, server statistics, a per-request hook for metrics and logs, an access log; static files next |
+| 11: production basics | Done: a connection cap, server statistics, a per-request hook for metrics and logs, an access log, static files (conditional requests, ranges, safe paths) |
 
 ## Performance
 
