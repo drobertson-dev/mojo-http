@@ -109,6 +109,9 @@ def handle(req: Request, res: Response):
         res.stream[fast]()
     elif path == "/slow":
         res.stream[slow]()
+    elif path == "/cookie":
+        res.header("Set-Cookie", "session=s3cr3t")
+        res.text("c")
     elif path == "/close":
         res.close_connection()
         res.text("bye")

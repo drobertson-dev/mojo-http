@@ -655,9 +655,15 @@ since the benchmarks below):
   streams per connection ~0.85-1.1 us of server CPU per request, against
   ~20-35 us for Go `net/http`; one stream per connection costs 5-10% more
   than HTTP/1.1. So the default went on.
-- Possible next steps: indexing repeated response fields in the HPACK
-  dynamic table (Go's responses are half the size on the wire), RFC 9218
-  priorities. *Done since:* the TLS `recv` copies with memcpy; the reset
+- Possible next steps: RFC 9218 priorities. *Indexing response fields*
+  was done 2026-10-27: each connection's `HpackEncoder` keeps the fields it
+  sent (date, content-length, a non-static status and the handler's
+  fields) in the HPACK dynamic table. Cookie and authorization values are
+  never indexed, and values over a quarter of the table aren't added. Size
+  updates the peer asks for are signalled (smallest first). Hello world's
+  header block drops from 41 bytes per response to 38 for the first and 4
+  for the rest, as Go's does (72 to 35 bytes per response on the wire), at
+  no measurable CPU cost once lookups search the dynamic table first. *Done since:* the TLS `recv` copies with memcpy; the reset
   ring holds 128 streams (32 was fewer than MAX_STREAMS, so trailers after
   a burst of 100 resets failed the connection); the lingering read after a
   GOAWAY starts with a half close (R13 follow-up).

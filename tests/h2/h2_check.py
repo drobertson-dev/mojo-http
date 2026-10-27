@@ -60,6 +60,7 @@ class Client:
         self.window_s = {}
         self.window_c = 65535
         self.answered = {}
+        self.pending, self.pending_frame = b"", None
         s = SettingsFrame(0)
         for k, v in (settings or {}).items():
             s.settings[k] = v
@@ -108,6 +109,19 @@ class Client:
                         )
                     if isinstance(f, GoAwayFrame):
                         self.goaway = f
+                    # Every header block is decoded here, in order: the
+                    # server's HPACK dynamic table depends on it. A block's
+                    # fields go on its last frame (and its HEADERS frame).
+                    if isinstance(f, HeadersFrame):
+                        if "END_HEADERS" in f.flags:
+                            f.fields = self.dec.decode(f.data)
+                        else:
+                            self.pending, self.pending_frame = f.data, f
+                    elif isinstance(f, ContinuationFrame):
+                        self.pending += f.data
+                        if "END_HEADERS" in f.flags:
+                            f.fields = self.dec.decode(self.pending)
+                            self.pending_frame.fields = f.fields
                     if isinstance(f, WindowUpdateFrame):
                         if f.stream_id == 0:
                             self.window_c += f.window_increment
@@ -147,7 +161,7 @@ class Client:
                     assert isinstance(f, ContinuationFrame) and f.stream_id == sid, f
                     r["frames"].append(f)
                     block += f.data
-                fields = self.dec.decode(block)
+                fields = f.fields
                 if r["status"] is None:
                     r["status"] = int(dict(fields)[":status"])
                     r["headers"] = fields
@@ -175,7 +189,7 @@ class Client:
                 continue
             if isinstance(f, HeadersFrame):
                 assert "END_HEADERS" in f.flags  # our pages' heads fit a frame
-                fields = dict(self.dec.decode(f.data))
+                fields = dict(f.fields)
                 out.setdefault(f.stream_id, int(fields[":status"]))
             elif isinstance(f, RstStreamFrame):
                 out.setdefault(f.stream_id, ("rst", f.error_code))
@@ -254,7 +268,7 @@ def multiplexed(port, tls):
             if "END_STREAM" in f.flags:
                 done.add(f.stream_id)
         elif isinstance(f, HeadersFrame):
-            c.dec.decode(f.data)
+            pass  # decoded by the client
             if "END_STREAM" in f.flags:
                 done.add(f.stream_id)
     for k, i in enumerate(ids):
@@ -301,7 +315,7 @@ def small_client_window(port, tls):
         f = c.frame()
         assert f is not None, "stalled at %d" % len(got)
         if isinstance(f, HeadersFrame):
-            c.dec.decode(f.data)
+            pass  # decoded by the client
         if isinstance(f, DataFrame):
             got += f.data
             assert len(got) <= granted, (len(got), granted)
@@ -404,7 +418,7 @@ def body_too_large(port, tls):
             if isinstance(f, WindowUpdateFrame) and f.stream_id == 3:
                 window += f.window_increment
             if isinstance(f, HeadersFrame) and f.stream_id == 3:
-                status = int(dict(c.dec.decode(f.data))[":status"])
+                status = int(dict(f.fields)[":status"])
             f = c.frame(0.001)
     assert status == 413 and sent > 1048576, (sent, status)
     r = get(c, 5, "/")
@@ -447,7 +461,7 @@ def body_budget(port, tls):
                 elif f.stream_id in window:
                     window[f.stream_id] += f.window_increment
             elif isinstance(f, HeadersFrame) and f.stream_id in window:
-                fields = dict(c.dec.decode(f.data))
+                fields = dict(f.fields)
                 status[f.stream_id] = (int(fields[":status"]), fields.get("x-body-len"))
             elif isinstance(f, DataFrame) and f.stream_id in window:
                 echoed[f.stream_id] += len(f.data)
@@ -571,7 +585,48 @@ def table_size_update(port, tls):
     c.send(c.headers(1, "/"))
     f = c.until(lambda f: isinstance(f, HeadersFrame))
     assert f.data[0] & 0xE0 == 0x20, f.data[:4]
-    c.dec.decode(f.data)
+
+
+@check
+def response_fields_indexed(port, tls):
+    # Response fields go into the HPACK dynamic table: a repeated response
+    # costs a few bytes of header block. The client's decoder must stay in
+    # step through eviction (big header sets) and a table size change made
+    # mid-connection.
+    c = Client(port, tls)
+    sizes = []
+    for k in range(4):
+        sid = 1 + 2 * k
+        c.send(c.headers(sid, "/"))
+        f = c.until(lambda f: isinstance(f, HeadersFrame) and f.stream_id == sid)
+        sizes.append(len(f.data))
+        fields = dict(f.fields)
+        assert fields[":status"] == "200" and fields["content-type"] == "text/plain", fields
+        c.response(sid)
+    assert sizes[0] > 20 and max(sizes[1:]) <= 6, sizes
+    for k in range(4):  # 40 fields of 100 bytes each: the table churns
+        sid = 9 + 2 * k
+        r = get(c, sid, "/headers?n=40")
+        assert r["status"] == 200 and r["body"] == b"headers" and len(r["headers"]) >= 42, r["status"]
+    c.send(SettingsFrame(0, settings={1: 256}))
+    r = get(c, 17, "/headers?n=3")
+    assert r["status"] == 200 and header(r, "x-h-2") is not None, r
+    r = get(c, 19, "/")
+    assert r["status"] == 200 and r["body"] == b"Hello, World!", r
+    assert c.goaway is None
+
+
+@check
+def cookies_never_indexed(port, tls):
+    c = Client(port, tls)
+    for sid in (1, 3):
+        c.send(c.headers(sid, "/cookie"))
+        f = c.until(lambda f: isinstance(f, HeadersFrame) and f.stream_id == sid)
+        raw = f.data
+        fields = f.fields
+        assert ("set-cookie", "session=s3cr3t") in fields, fields
+        c.response(sid)
+    assert all(e[0] != b"set-cookie" for e in c.dec.header_table.dynamic_entries), "set-cookie indexed"
 
 
 @check
@@ -593,7 +648,7 @@ def stream_producer_slow_reader(port, tls):
         f = c.frame()
         assert f is not None, "stalled at %d" % got
         if isinstance(f, HeadersFrame):
-            c.dec.decode(f.data)
+            pass  # decoded by the client
         elif isinstance(f, DataFrame):
             got += len(f.data)
             if "END_STREAM" in f.flags:
@@ -739,7 +794,7 @@ def upload(c, sid, body, end=True, until=None):
                 raise AssertionError("no WINDOW_UPDATE after %d bytes" % sent)
             continue
         if isinstance(f, HeadersFrame) and f.stream_id == sid:
-            c.answered[sid] = int(dict(c.dec.decode(f.data))[":status"])
+            c.answered[sid] = int(dict(f.fields)[":status"])
     return sent
 
 
@@ -818,7 +873,7 @@ def async_duplex(port, tls):
             f = c.frame()
             assert f is not None, (k, got)
             if isinstance(f, HeadersFrame) and f.stream_id == 1:
-                assert dict(c.dec.decode(f.data))[":status"] == "200"
+                assert dict(f.fields)[":status"] == "200"
             elif isinstance(f, DataFrame) and f.stream_id == 1:
                 got += f.data
     c.send(DataFrame(1, b"", flags=["END_STREAM"]))

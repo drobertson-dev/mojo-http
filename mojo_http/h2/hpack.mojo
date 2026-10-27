@@ -517,3 +517,207 @@ def encode_indexed_name(mut out: ByteBuf, t: HpackTables, index: Int, value: Int
     """A literal field without indexing whose name is static entry `index`."""
     _append_int(out, index, 4, 0)
     _append_string(out, t, value, value_len, False)
+
+
+# --------------------------------------------------------------------------
+# Encoding with a dynamic table (responses)
+# --------------------------------------------------------------------------
+
+
+def _never_indexed(name: Int, n: Int) -> Bool:
+    """Fields whose values are secrets: kept out of the compression state
+    (RFC 7541 7.1.3)."""
+    return (
+        _eq_lower(name, n, "set-cookie")
+        or _eq_lower(name, n, "cookie")
+        or _eq_lower(name, n, "authorization")
+        or _eq_lower(name, n, "proxy-authorization")
+    )
+
+
+def _eq_lower(p: Int, n: Int, lit: StringSpan) -> Bool:
+    if n != lit.byte_length():
+        return False
+    var q = Int(lit.unsafe_ptr())
+    for i in range(n):
+        if _lower(_b(p + i)) != _b(q + i):
+            return False
+    return True
+
+
+struct HpackEncoder(Movable):
+    """One connection's encoding state: a dynamic table of the fields sent
+    so far (RFC 7541 2.3.2), so that a field repeated in a later response
+    (the date within a second, a content type, a length) costs one byte.
+    Names are stored lowercased. Secrets (`_never_indexed`) and values
+    larger than a quarter of the table aren't added, so one large field
+    can't push everything else out."""
+
+    var cap: Int
+    """The most this encoder will use, whatever the peer allows."""
+    var limit: Int
+    """The table size in effect: min(cap, the peer's
+    SETTINGS_HEADER_TABLE_SIZE)."""
+    var used: Int
+    var data: List[UInt8]
+    var start: Int
+    var end: Int
+    var ring: List[Int]
+    """3 per slot: offset in data, name length, value length."""
+    var slots: Int
+    var oldest: Int
+    var count: Int
+    var update_low: Int
+    """Size updates owed at the start of the next block (RFC 7541 4.2):
+    the smallest limit since the last block, and the current one; -1 if
+    none is owed."""
+    var update_to: Int
+
+    def __init__(out self, cap: Int = DEFAULT_TABLE_SIZE):
+        self.cap = cap
+        self.limit = min(cap, DEFAULT_TABLE_SIZE)
+        self.used = 0
+        self.data = List[UInt8](length=2 * cap + 64, fill=0)
+        self.start = 0
+        self.end = 0
+        self.slots = cap // ENTRY_OVERHEAD + 1
+        self.ring = List[Int](length=3 * self.slots, fill=0)
+        self.oldest = 0
+        self.count = 0
+        self.update_low = -1
+        self.update_to = -1
+
+    def set_peer_limit(mut self, peer: Int):
+        """The peer's SETTINGS_HEADER_TABLE_SIZE changed."""
+        var n = min(self.cap, peer)
+        if n == self.limit:
+            return
+        self.limit = n
+        self._evict_to(n)
+        self.update_low = n if self.update_low < 0 else min(self.update_low, n)
+        self.update_to = n
+
+    def begin_block(mut self, mut out: ByteBuf):
+        """Start a header block: any size updates owed come first."""
+        if self.update_to < 0:
+            return
+        if self.update_low < self.update_to:
+            _append_int(out, self.update_low, 5, 0x20)
+        _append_int(out, self.update_to, 5, 0x20)
+        self.update_low = -1
+        self.update_to = -1
+
+    def field(
+        mut self,
+        mut out: ByteBuf,
+        t: HpackTables,
+        name: Int,
+        name_len: Int,
+        value: Int,
+        value_len: Int,
+        static_name: Int = -1,
+    ):
+        """Encode one field: an index if this name and value were sent
+        before, else a literal (added to the table when it fits).
+        `static_name`, if known, is the name's static index (0: none),
+        which saves looking it up."""
+        if _never_indexed(name, name_len):
+            var si = t.static_name_index(name, name_len) if static_name < 0 else static_name
+            _append_int(out, si, 4, 0x10)
+            if si == 0:
+                _append_string(out, t, name, name_len, True)
+            _append_string(out, t, value, value_len, False)
+            return
+        var dynamic_name = 0
+        var r = self.ring.unsafe_ptr()
+        var base = Int(self.data.unsafe_ptr())
+        for i in range(1, self.count + 1):
+            var s = (self.oldest + self.count - i) % self.slots
+            var nl = r[unsafe_offset=3 * s + 1]
+            if nl != name_len:
+                continue
+            var at = base + r[unsafe_offset=3 * s]
+            if not _same_lower(name, at, nl):
+                continue
+            if r[unsafe_offset=3 * s + 2] == value_len and _same(value, at + nl, value_len):
+                _append_int(out, STATIC_ENTRIES + i, 7, 0x80)  # indexed
+                return
+            if dynamic_name == 0:
+                dynamic_name = STATIC_ENTRIES + i
+        # Not sent before: a literal, its name by index if there is one.
+        var name_index = t.static_name_index(name, name_len) if static_name < 0 else static_name
+        if name_index == 0:
+            name_index = dynamic_name
+        var size = name_len + value_len + ENTRY_OVERHEAD
+        if size > self.limit // 4:
+            # Literal without indexing.
+            _append_int(out, name_index, 4, 0)
+            if name_index == 0:
+                _append_string(out, t, name, name_len, True)
+            _append_string(out, t, value, value_len, False)
+            return
+        # Literal with incremental indexing, then the same entry here.
+        _append_int(out, name_index, 6, 0x40)
+        if name_index == 0:
+            _append_string(out, t, name, name_len, True)
+        _append_string(out, t, value, value_len, False)
+        self._insert(name, name_len, value, value_len)
+
+    def _evict_to(mut self, limit: Int):
+        var r = self.ring.unsafe_ptr()
+        while self.used > limit and self.count > 0:
+            var s = self.oldest
+            var n = r[unsafe_offset=3 * s + 1] + r[unsafe_offset=3 * s + 2]
+            self.used -= n + ENTRY_OVERHEAD
+            self.start = r[unsafe_offset=3 * s] + n
+            self.oldest = (self.oldest + 1) % self.slots
+            self.count -= 1
+        if self.count == 0:
+            self.start = 0
+            self.end = 0
+
+    def _insert(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        var n = name_len + value_len
+        self._evict_to(self.limit - n - ENTRY_OVERHEAD)
+        var r = self.ring.unsafe_ptr()
+        if self.end + n > len(self.data):
+            # Compact: live bytes to the front, offsets with them.
+            var live = self.end - self.start
+            for k in range(live):
+                self.data[k] = self.data[self.start + k]
+            for i in range(self.count):
+                var s = (self.oldest + i) % self.slots
+                r[unsafe_offset=3 * s] -= self.start
+            self.start = 0
+            self.end = live
+        var base = Int(self.data.unsafe_ptr())
+        var at = self.end
+        var d = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at)
+        for k in range(name_len):
+            d[unsafe_offset=k] = UInt8(_lower(_b(name + k)))
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at + name_len),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=value),
+            count=value_len,
+        )
+        self.end += n
+        var s = (self.oldest + self.count) % self.slots
+        r[unsafe_offset=3 * s] = at
+        r[unsafe_offset=3 * s + 1] = name_len
+        r[unsafe_offset=3 * s + 2] = value_len
+        self.count += 1
+        self.used += n + ENTRY_OVERHEAD
+
+
+def _same_lower(a: Int, lowered: Int, n: Int) -> Bool:
+    for k in range(n):
+        if _lower(_b(a + k)) != _b(lowered + k):
+            return False
+    return True
+
+
+def _same(a: Int, b: Int, n: Int) -> Bool:
+    for k in range(n):
+        if _b(a + k) != _b(b + k):
+            return False
+    return True

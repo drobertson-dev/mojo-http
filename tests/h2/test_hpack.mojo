@@ -10,10 +10,11 @@ from mojo_http.http.buffer import ByteBuf
 from mojo_http.h2.hpack import (
     COMPRESSION_ERROR,
     HPACK_OK,
+    HpackDecoder,
+    HpackEncoder,
+    HpackTables,
     LIST_ABUSIVE,
     LIST_TOO_LARGE,
-    HpackDecoder,
-    HpackTables,
     encode_field,
     encode_status,
 )
@@ -272,6 +273,90 @@ def test_encoder_round_trip() raises:
     assert_equal(d.used, 0)  # nothing indexed
     _ = out^
     _ = dec^
+
+
+def enc_block(mut e: HpackEncoder, t: HpackTables, names: List[String], values: List[String]) -> ByteBuf:
+    var out = ByteBuf(256)
+    e.begin_block(out)
+    for i in range(len(names)):
+        e.field(
+            out, t, Int(names[i].unsafe_ptr()), names[i].byte_length(), Int(values[i].unsafe_ptr()), values[i].byte_length()
+        )
+    return out^
+
+
+def dec_block(mut d: HpackDecoder, t: HpackTables, block: ByteBuf) raises -> String:
+    var out = ByteBuf(256)
+    var fields = List[Int]()
+    assert_equal(d.decode(t, block.read_ptr(), block.readable(), out, fields, 1 << 20), HPACK_OK)
+    return listing(out, fields)
+
+
+def test_encoder_dynamic_table() raises:
+    # Blocks encoded by one encoder decode with one decoder (the same
+    # connection's state), and a field already sent costs one byte.
+    var t = HpackTables()
+    var e = HpackEncoder()
+    var d = HpackDecoder()
+    var names: List[String] = ["Content-Type", "date", "X-Request", "Set-Cookie"]
+    var values: List[String] = ["text/html", "Mon, 26 Oct 2026 12:00:00 GMT", "one", "id=secret"]
+    var first = enc_block(e, t, names, values)
+    var expect = "content-type: text/html\ndate: Mon, 26 Oct 2026 12:00:00 GMT\nx-request: one\nset-cookie: id=secret\n"
+    assert_equal(dec_block(d, t, first), expect)
+    var second = enc_block(e, t, names, values)
+    assert_equal(dec_block(d, t, second), expect)
+    # Three indexed fields; the cookie is a never-indexed literal again.
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=second.read_ptr())
+    for k in range(3):
+        assert_true(Int(p[unsafe_offset=k]) >= 0x80, String(k))
+    assert_equal(Int(p[unsafe_offset=3]) & 0xF0, 0x10)
+    assert_true(second.readable() < first.readable() // 2, String(second.readable(), " vs ", first.readable()))
+    # A changed value: a new literal, the name taken from the table.
+    values[2] = "two"
+    assert_equal(dec_block(d, t, enc_block(e, t, names, values)), expect.replace("x-request: one", "x-request: two"))
+    assert_equal(e.used, d.used)
+    _ = first^
+    _ = second^
+
+
+def test_encoder_eviction_and_size_updates() raises:
+    var t = HpackTables()
+    var e = HpackEncoder()
+    var d = HpackDecoder()
+    var names = List[String]()
+    var values = List[String]()
+    for i in range(60):
+        names.append(String("x-field-", i))
+        values.append(String("value number ", i))
+    # 60 fields of ~60 bytes each through a 4096-byte table: older ones
+    # are evicted while the decoder follows.
+    var expect = String()
+    for i in range(60):
+        expect += String("x-field-", i, ": value number ", i, "\n")
+    for _ in range(3):
+        assert_equal(dec_block(d, t, enc_block(e, t, names, values)), expect)
+        assert_equal(e.used, d.used)
+    # The peer shrinks the table, then grows it: both updates are owed, the
+    # smaller first (RFC 7541 4.2).
+    e.set_peer_limit(100)
+    e.set_peer_limit(1000)
+    var block = enc_block(e, t, names, values)
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=block.read_ptr())
+    assert_equal(Int(p[]) & 0xE0, 0x20)
+    assert_equal(dec_block(d, t, block), expect)
+    assert_true(e.used <= 1000 and e.used == d.used, String(e.used, " ", d.used))
+    # A value too large for a quarter of the table isn't added.
+    var big = List[String]()
+    big.append(String("x-big"))
+    var bv = List[String]()
+    bv.append(String("v") * 400)
+    var before = e.used
+    assert_equal(dec_block(d, t, enc_block(e, t, big, bv)), String("x-big: ", String("v") * 400, "\n"))
+    assert_equal(e.used, before)
+    e.set_peer_limit(0)
+    assert_equal(dec_block(d, t, enc_block(e, t, names, values)), expect)
+    assert_equal(d.used, 0)
+    _ = block^
 
 
 def main() raises:

@@ -132,8 +132,7 @@ from .hpack import (
     LIST_TOO_LARGE,
     HpackDecoder,
     HpackTables,
-    encode_field,
-    encode_indexed_name,
+    HpackEncoder,
     encode_status,
 )
 
@@ -181,8 +180,6 @@ comptime _ABORTING = 2
 """A connection error, a transport failure or shutdown: streams are
 aborted; close once the producers have returned."""
 
-comptime _DATE_INDEX = 33
-comptime _CONTENT_LENGTH_INDEX = 28
 
 
 @fieldwise_init
@@ -241,9 +238,8 @@ struct H2(Movable):
     var hb_bad_dep: Bool
     var hbuf: ByteBuf
     """Response header block being encoded."""
-    var date_field: ByteBuf
-    """The encoded `date` field for `date_second`."""
-    var date_second: Int
+    var enc: HpackEncoder
+    """Response fields already sent on this connection (RFC 7541 2.3.2)."""
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
@@ -253,7 +249,6 @@ struct H2(Movable):
     var peer_max_frame: Int
     var peer_window: Int
     var peer_table: Int
-    var table_update: Bool
     var send_window: Int
     var recv_window: Int
     var recv_used: Int
@@ -315,8 +310,7 @@ struct H2(Movable):
         self.hb_frames = 0
         self.hb_bad_dep = False
         self.hbuf = ByteBuf(512)
-        self.date_field = ByteBuf(64)
-        self.date_second = -1
+        self.enc = HpackEncoder()
         self.num = ByteBuf(32)
         self.resets = List[Int]()
         self.reset_pos = 0
@@ -326,7 +320,6 @@ struct H2(Movable):
         self.peer_max_frame = DEFAULT_MAX_FRAME
         self.peer_window = DEFAULT_WINDOW
         self.peer_table = 4096
-        self.table_update = False
         self.send_window = DEFAULT_WINDOW
         self.recv_window = _CONN_WINDOW
         self.recv_used = 0
@@ -1157,27 +1150,23 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
     var t = _t(h)
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     hb[].clear()
-    if h[].table_update:
-        # The peer changed SETTINGS_HEADER_TABLE_SIZE: acknowledge it with a
-        # size update (to 0: we never add entries).
-        hb[].append_byte(0x20)
-        h[].table_update = False
-    encode_status(hb[], t[], code)
+    var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
+    enc[].begin_block(hb[])
+    var num = Pointer(to=h[].num).unsafe_origin_cast[MutUntrackedOrigin]()
+    if code == 200 or code == 204 or code == 206 or code == 304 or code == 400 or code == 404 or code == 500:
+        encode_status(hb[], t[], code)  # a static entry: one byte
+    else:
+        num[].clear()
+        num[].append_int(code)
+        enc[].field(hb[], t[], Int(":status".ptr()), 7, num[].read_ptr(), num[].readable(), 8)
     var cx = _ctx(sc[].ctx)
     cx[].date.refresh(unix_time_seconds())
-    if cx[].date.second != h[].date_second:
-        # The cached line is "Date: <29 characters>\r\n"; its encoding is
-        # kept for the second.
-        h[].date_second = cx[].date.second
-        h[].date_field.clear()
-        encode_indexed_name(
-            h[].date_field, t[], _DATE_INDEX, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8
-        )
-    hb[].append(h[].date_field.read_ptr(), h[].date_field.readable())
+    # The cached line is "Date: <29 characters>\r\n".
+    enc[].field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, 33)
     if length >= 0:
-        h[].num.clear()
-        h[].num.append_int(length)
-        encode_indexed_name(hb[], t[], _CONTENT_LENGTH_INDEX, h[].num.read_ptr(), h[].num.readable())
+        num[].clear()
+        num[].append_int(length)
+        enc[].field(hb[], t[], Int("content-length".ptr()), 14, num[].read_ptr(), num[].readable(), 28)
     # The handler's fields, as Response.header wrote them: "name: value\r\n"
     # (already free of CR, LF and NUL).
     var p = sc[].resp_headers.read_ptr()
@@ -1196,7 +1185,7 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         while ve > v and (_b(ve - 1) == 32 or _b(ve - 1) == 9):
             ve -= 1
         if colon > p and colon < e and not _connection_specific(p, colon - p):
-            encode_field(hb[], t[], p, colon - p, v, ve - v)
+            enc[].field(hb[], t[], p, colon - p, v, ve - v)
         p = cr + 2
     # HEADERS, then CONTINUATION frames if the block is larger than a frame.
     var out = _out(h)
@@ -1395,7 +1384,7 @@ def _on_settings(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
         if id == SETTINGS_HEADER_TABLE_SIZE:
             if value != h[].peer_table:
                 h[].peer_table = value
-                h[].table_update = True
+                h[].enc.set_peer_limit(value)
         elif id == SETTINGS_ENABLE_PUSH:
             if value > 1:
                 _fail(h, PROTOCOL_ERROR)

@@ -407,3 +407,20 @@ Cross-checks:
   known executor pointer avoids it.
 - Timer heap: 1M live timers is a cache-miss-heavy workload; a hierarchical
   timing wheel would make insert O(1) for connection timeouts (M5).
+
+## HPACK response indexing (2026-10-27)
+
+macOS (M4, host load 3-6), `examples/hello_server.mojo` h2c, one worker,
+`bench/tools/h2load -c 16 -m 10 -d 3s`, interleaved with the previous
+build (`ea98830`), three rounds:
+
+| Build | req/s | Server CPU per request |
+|---|---|---|
+| before (literals, never indexed) | 943k / 1,022k / 1,075k | 1.03 / 0.94 / 0.92 us |
+| after (dynamic table) | 1,033k / 975k / 1,058k | 0.96 / 0.99 / 0.92 us |
+
+Header block per response: 41 bytes every time before; 38 then 4 after
+(Go `net/http`: 38 then 4). A first version that looked each name up in
+the static table before searching the dynamic one cost 2-13% throughput;
+searching the dynamic table first removed that.
+
