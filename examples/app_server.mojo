@@ -70,7 +70,7 @@ __async def upload(req: Request, res: Response) -> Int:
         if n <= 0:
             report(res, total, n)
             return 0
-        total = add_bytes(total, n)  # req.chunk() holds the n bytes
+        total = add_bytes(total, n)  # req.chunk_bytes() holds the n bytes
 
 
 def arg_int(i: Int, default: Int) -> Int:

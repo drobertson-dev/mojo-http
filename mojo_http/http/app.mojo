@@ -23,7 +23,7 @@ arrived (method, target, fields; no body yet), the server asks it for an
             var n = __await req.read()
             if n <= 0:
                 break
-            total += n          # req.chunk() holds these n bytes
+            total += n          # req.chunk_bytes() holds these n bytes
         res.text(String(total))
         return 0
 
@@ -33,7 +33,7 @@ A plain synchronous handler is an application too (`serve(hello, ...)`);
 written against this interface only.
 
 The application is bound at compile time (`serve(app^, ...)` is generic in
-its type) and shared by every worker: `endpoint` must only read it.
+its type). Each worker serves its own copy (see `App`).
 
 Async handlers run within the compiler envelope of `docs/PLAN.md`: `while`
 loops (not `for`) around awaits, at most one value modified in a waiting
@@ -94,16 +94,27 @@ struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
         return self._is_task
 
 
-trait App(Deinitable, Movable):
+trait App(Copyable, Deinitable, Movable):
     """An application: picks the endpoint for each request (see the module
-    docs). Called on the worker that owns the connection; must not modify
-    the application (it is shared by all workers)."""
+    docs). Each worker serves its own copy, made on that worker before it
+    accepts and destroyed there after its last connection, so an instance
+    is only ever used by one thread and may keep worker-local state. Data
+    meant to be shared between the workers instead must be immutable, and
+    outlive the server (the application's own responsibility)."""
 
-    def endpoint(self, req: Request) -> Endpoint:
+    def endpoint(mut self, req: Request) -> Endpoint:
         """`req` has the head only: method, target, fields. An application
         that routes by path may record path parameters with
         `req.add_param`."""
         ...
+
+    def start(mut self, worker: Int):
+        """On the worker, before it accepts (per-worker setup)."""
+        pass
+
+    def stop(mut self):
+        """On the worker, after its last connection is done."""
+        pass
 
 
 struct FnApp(App):
@@ -114,7 +125,7 @@ struct FnApp(App):
     def __init__(out self, handler: Handler):
         self.handler = handler
 
-    def endpoint(self, req: Request) -> Endpoint:
+    def endpoint(mut self, req: Request) -> Endpoint:
         return Endpoint.call(self.handler)
 
 
@@ -124,7 +135,7 @@ struct Async[h: AsyncHandler](App):
     def __init__(out self):
         pass
 
-    def endpoint(self, req: Request) -> Endpoint:
+    def endpoint(mut self, req: Request) -> Endpoint:
         return Endpoint.task[Self.h]()
 
 

@@ -46,6 +46,7 @@ Architecture:
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.sys import size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_step, h2_stream_send, h2_tables_free
@@ -79,8 +80,8 @@ from mojo_http.runtime.io import (
     IO_PENDING,
     src_at,
 )
-from mojo_http.runtime.io_wait import io_begin_wait, io_budget_yield, io_slot, io_wake_check
-from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
 from .app import App, Endpoint, FnApp, Resolver, _resolve
 from .buffer import ByteBuf
 from .parser import (
@@ -89,6 +90,7 @@ from .parser import (
     eq_ignore_case,
     find_head_end,
     parse_complete_head,
+    utf8_valid,
 )
 from .response import DateCache, reason_phrase, unix_time_seconds
 
@@ -128,9 +130,9 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var idle_timeout_ms: Int
     """How long a keep-alive connection may sit idle between requests."""
     var request_timeout_ms: Int
-    """Time allowed to receive a whole request once its first byte arrived
-    (slow-client protection). Beyond: 408. For an async handler, the time
-    each body read may wait for more."""
+    """Time allowed to receive a request's head, and for a synchronous
+    handler its whole body, once its first byte arrived (slow-client
+    protection). Beyond: 408."""
     var write_timeout_ms: Int
     """Time allowed to send a response to a slow reader."""
     var max_requests_per_conn: Int
@@ -138,10 +140,17 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var h2: Bool
     """Serve HTTP/2 too (the default): offered first in ALPN over TLS, and
     accepted with prior knowledge (the connection preface) in cleartext."""
+    var body_idle_timeout_ms: Int
+    """An async handler's body read fails (ERR_TIMED_OUT) after waiting this
+    long with no body bytes arriving. Time the handler spends between reads
+    doesn't count: the client can't send while it isn't read."""
+    var body_deadline_ms: Int
+    """If nonzero, an async handler's body must be complete this long after
+    its head arrived; reads fail after that (ERR_TIMED_OUT)."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0)
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +187,10 @@ struct ServerCtx(Movable):
     var watch: WaitToken
     """The supervisor's wait for the last connection to close (rec 0 if
     none)."""
+    var ctl_pool: Int
+    """This worker's request control records (owned by `_ServeArgs`)."""
+    var app_drop: def(Int) thin -> None
+    """Stops and frees this worker's application instance."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -198,6 +211,8 @@ struct ServerCtx(Movable):
         self.draining = False
         self.accept_task = RawTask(0, 0)
         self.watch = WaitToken(0, 0, 0)
+        self.ctl_pool = 0
+        self.app_drop = _no_app_drop
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -305,6 +320,25 @@ struct Conn(Movable):
     """This connection's own task (cancelled to close it while draining)."""
     var reg: Int
     """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
+    var ctl: Int
+    """The current request's control record (see "Request / Response
+    handles"), or 0 between requests."""
+    var ctl_gen: Int
+    var body_buf: Int
+    """A heap ByteBuf for `read_body` (0 until first needed), so collecting
+    a body never moves the head that views point into."""
+    var body_collected: Bool
+    """`body_bytes()` is in `body_buf`."""
+    var resp_overflow: Bool
+    """The buffered response outgrew its bounds: it becomes a 500."""
+    var read_busy: Bool
+    var send_busy: Bool
+    """A task is waiting in a read (send) on this request."""
+    var wait_since: Int
+    """When the current body read started waiting for bytes (-1: not
+    waiting)."""
+    var body_start: Int
+    """When an async handler's request head arrived (for body_deadline_ms)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -355,6 +389,21 @@ struct Conn(Movable):
         self.params = List[Int]()
         self.task = RawTask(0, 0)
         self.reg = -1
+        self.ctl = 0
+        self.ctl_gen = 0
+        self.body_buf = 0
+        self.body_collected = False
+        self.resp_overflow = False
+        self.read_busy = False
+        self.send_busy = False
+        self.wait_since = -1
+        self.body_start = 0
+
+    def __deinit__(deinit self):
+        if self.body_buf != 0:
+            var b = _buf(self.body_buf)
+            b.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=b).unsafe_with_layout(Layout[ByteBuf].single()))
 
 
 comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
@@ -371,8 +420,125 @@ def _ctx(addr: Int) -> CtxPtr:
 
 
 # --------------------------------------------------------------------------
-# Request / Response handles (valid only during the handler call)
+# Request / Response handles
 # --------------------------------------------------------------------------
+#
+# A handle is a control record and its generation. Each request takes a
+# record from its worker's pool when its head is parsed and gives it back
+# (generation bumped) when it is over; records are only freed with the
+# server, after its workers have stopped. So a handle kept past its request
+# finds a newer generation and gets empty views and ERR_CLOSED instead of
+# reaching a connection that was freed or now serves another request.
+# Handles belong to their worker: using one on another thread is not
+# supported.
+
+comptime ERR_MALFORMED = -400
+"""`Request.read`: the body's framing (chunked coding) is malformed."""
+comptime ERR_TOO_LARGE = -413
+"""`Request.read_body`: the body is longer than `max_body`."""
+comptime ERR_BUSY = -409
+"""Another task is already reading (or sending) on this request."""
+
+comptime _MAX_RESPONSE_BODY = 64 * 1024 * 1024
+"""A buffered response body (`text`/`write`) beyond this becomes a 500:
+stream larger responses with `send`."""
+comptime _MAX_RESPONSE_FIELDS = 64 * 1024
+"""Bytes of response fields; more becomes a 500."""
+
+
+struct _Ctl(Movable):
+    var gen: Int
+    var conn: Int
+    """The request's context while it lasts, else 0."""
+    var ex: Int
+    """Its worker's executor (handles suspend on it)."""
+    var next: Int
+
+    def __init__(out self, ex: Int):
+        self.gen = 1
+        self.conn = 0
+        self.ex = ex
+        self.next = 0
+
+
+comptime _CtlPtr = Pointer[_Ctl, MutUntrackedOrigin]
+
+
+@always_inline
+def _ctl(addr: Int) -> _CtlPtr:
+    return _CtlPtr(unsafe_from_address=addr)
+
+
+struct _CtlPool(Movable):
+    """One worker's control records (see above)."""
+
+    var free: Int
+    var all: List[Int]
+
+    def __init__(out self):
+        self.free = 0
+        self.all = List[Int]()
+
+    def __deinit__(deinit self):
+        for k in range(len(self.all)):
+            var p = _ctl(self.all[k])
+            p.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Ctl].single()))
+
+
+@no_inline
+def _req_begin(ca: Int):
+    """A request starts on context `ca`: give it a control record."""
+    var c = _conn(ca)
+    if c[].ctl != 0:
+        return
+    var cx = _ctx(c[].ctx)
+    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=cx[].ctl_pool)
+    var k = pool[].free
+    if k != 0:
+        pool[].free = _ctl(k)[].next
+    else:
+        var mem = alloc(Layout[_Ctl].single())
+        mem.unsafe_ptr().unsafe_write(_Ctl(cx[].executor))
+        k = Int(mem^.unsafe_leak())
+        pool[].all.append(k)
+    _ctl(k)[].conn = ca
+    c[].ctl = k
+    c[].ctl_gen = _ctl(k)[].gen
+
+
+@no_inline
+def _req_end(ca: Int):
+    """The request on context `ca` is over: its handles go stale."""
+    var c = _conn(ca)
+    var k = c[].ctl
+    if k == 0:
+        return
+    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=_ctx(c[].ctx)[].ctl_pool)
+    _ctl(k)[].gen += 1
+    _ctl(k)[].conn = 0
+    _ctl(k)[].next = pool[].free
+    pool[].free = k
+    c[].ctl = 0
+
+
+@always_inline
+def _live(h: Int, g: Int) -> Int:
+    """The context of a handle's request, or 0 if the request is over."""
+    var k = _ctl(h)
+    return k[].conn if k[].gen == g else 0
+
+
+@always_inline
+def _req(ca: Int) -> Request:
+    var c = _conn(ca)
+    return Request(c[].ctl, c[].ctl_gen)
+
+
+@always_inline
+def _res(ca: Int) -> Response:
+    var c = _conn(ca)
+    return Response(c[].ctl, c[].ctl_gen)
 
 
 @always_inline
@@ -385,42 +551,71 @@ def _view(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
     )
 
 
+@always_inline
+def _bytes(addr: Int, n: Int) -> Span[UInt8, ImmUntrackedOrigin]:
+    return Span[UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+        length=n,
+    )
+
+
+@always_inline
+def _empty() -> StringSpan[ImmUntrackedOrigin]:
+    return _view(Int("".ptr()), 0)
+
+
+def _text(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    """The bytes as text if they are UTF-8, else empty."""
+    if utf8_valid(addr, n):
+        return _view(addr, n)
+    return _empty()
+
+
 @fieldwise_init
 struct Request(TrivialRegisterPassable):
-    """The request being handled. Returned views point into the connection's
-    input buffer and must not be kept after the handler returns."""
+    """The request being handled (a handle; see "Request / Response
+    handles"). Views of the head (method, target, fields, parameters) are
+    text and stay valid until the request is over; body views as stated on
+    each method. After the request, every view is empty."""
 
-    var _c: Int
+    var _h: Int
+    var _g: Int
 
     @always_inline
-    def _base(self) -> Int:
-        return _conn(self._c)[].inbuf.ptr()
+    def _c(self) -> Int:
+        return _live(self._h, self._g)
 
     def method(self) -> StringSpan[ImmUntrackedOrigin]:
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.method_off, c[].head.method_len)
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        return _view(c[].inbuf.ptr() + c[].head.method_off, c[].head.method_len)
 
     def target(self) -> StringSpan[ImmUntrackedOrigin]:
         """The request target as sent (path and query)."""
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.target_off, c[].head.target_len)
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        return _view(c[].inbuf.ptr() + c[].head.target_off, c[].head.target_len)
 
     def path(self) -> StringSpan[ImmUntrackedOrigin]:
-        var c = _conn(self._c)
-        var p = self._base() + c[].head.target_off
-        var n = c[].head.target_len
+        var t = self.target()
+        var p = Int(t.unsafe_ptr())
+        var n = t.byte_length()
         var i = 0
-        var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
+        var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
         while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
             i += 1
         return _view(p, i)
 
     def query(self) -> StringSpan[ImmUntrackedOrigin]:
-        var c = _conn(self._c)
-        var p = self._base() + c[].head.target_off
-        var n = c[].head.target_len
+        var t = self.target()
+        var p = Int(t.unsafe_ptr())
+        var n = t.byte_length()
         var i = 0
-        var bp = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
+        var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
         while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
             i += 1
         if i >= n:
@@ -429,36 +624,55 @@ struct Request(TrivialRegisterPassable):
 
     def version_minor(self) -> Int:
         """1 for HTTP/1.1 and HTTP/2, 0 for HTTP/1.0."""
-        return _conn(self._c)[].head.version_minor
+        var a = self._c()
+        return _conn(a)[].head.version_minor if a != 0 else 1
 
     def is_http2(self) -> Bool:
-        return _conn(self._c)[].h2_slot >= 0
+        var a = self._c()
+        return a != 0 and _conn(a)[].h2_slot >= 0
+
+    def is_live(self) -> Bool:
+        """Whether the request is still in progress (this handle valid)."""
+        return self._c() != 0
 
     def header_count(self) -> Int:
-        return _conn(self._c)[].head.header_count()
+        var a = self._c()
+        return _conn(a)[].head.header_count() if a != 0 else 0
 
     def header_name(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.headers[4 * i], c[].head.headers[4 * i + 1])
+        var a = self._c()
+        if a == 0 or i < 0 or i >= _conn(a)[].head.header_count():
+            return _empty()
+        var c = _conn(a)
+        return _view(c[].inbuf.ptr() + c[].head.headers[4 * i], c[].head.headers[4 * i + 1])
 
     def header_value(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+        var a = self._c()
+        if a == 0 or i < 0 or i >= _conn(a)[].head.header_count():
+            return _empty()
+        var c = _conn(a)
+        return _view(c[].inbuf.ptr() + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
 
     def header(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """First field value with this name (case-insensitive), else empty."""
-        var c = _conn(self._c)
-        var base = self._base()
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        var base = c[].inbuf.ptr()
         var i = 0
         while i < c[].head.header_count():
             if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], name):
                 return _view(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
             i += 1
-        return _view(base, 0)
+        return _empty()
 
     def has_header(self, name: StringSpan) -> Bool:
-        var c = _conn(self._c)
-        var base = self._base()
+        var a = self._c()
+        if a == 0:
+            return False
+        var c = _conn(a)
+        var base = c[].inbuf.ptr()
         var i = 0
         while i < c[].head.header_count():
             if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], name):
@@ -466,77 +680,111 @@ struct Request(TrivialRegisterPassable):
             i += 1
         return False
 
+    def body_bytes(self) -> Span[UInt8, ImmUntrackedOrigin]:
+        """The (de-chunked) body: a synchronous handler's, or what an async
+        handler's `read_body` collected. Valid until the request is over."""
+        var a = self._c()
+        if a == 0:
+            return _bytes(Int("".ptr()), 0)
+        var c = _conn(a)
+        if c[].body_buf != 0 and c[].body_collected:
+            var b = _buf(c[].body_buf)
+            return _bytes(b[].read_ptr(), b[].readable())
+        return _bytes(c[].inbuf.ptr() + c[].head.head_len, c[].body_len)
+
     def body(self) -> StringSpan[ImmUntrackedOrigin]:
-        """The (de-chunked) request body. Bytes, viewed as a string span."""
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.head_len, c[].body_len)
+        """`body_bytes()` as text if they are valid UTF-8, else empty."""
+        var b = self.body_bytes()
+        return _text(Int(b.unsafe_ptr()), len(b))
 
     def body_len(self) -> Int:
-        return _conn(self._c)[].body_len
+        return len(self.body_bytes())
 
     def body_ptr(self) -> Int:
-        var c = _conn(self._c)
-        return self._base() + c[].head.head_len
+        return Int(self.body_bytes().unsafe_ptr())
 
     def read(self) -> BodyRead:
         """Awaitable: the next piece of the body (async handlers). Returns
-        how many bytes `chunk()` now holds, 0 at the end of the body, or a
-        negative error: the client went away or reset the stream, a read
-        timed out (`request_timeout_ms` without progress), the task was
-        cancelled, or chunked framing was malformed (-400). Each call
-        replaces the previous chunk. A synchronous handler's (buffered)
-        body comes back whole, as one chunk.
+        how many bytes `chunk_bytes()` now holds, 0 at the end of the body,
+        or a negative error, each distinct from the end: ERR_CLOSED (the
+        client went away, reset the stream, or closed before the body
+        ended), ERR_TIMED_OUT (`body_idle_timeout_ms` without body bytes, or
+        `body_deadline_ms`), ERR_CANCELLED, ERR_MALFORMED (bad chunked
+        framing), ERR_BUSY (another task is reading this request). Each call
+        replaces the previous chunk. A buffered body (a synchronous
+        endpoint's) comes back whole, as one chunk.
 
             while True:
                 var n = __await req.read()
                 if n <= 0:
                     break
-                ...  # req.chunk()
+                ...  # req.chunk_bytes()
         """
-        return BodyRead(self._c, False)
+        return BodyRead(self._h, self._g, False)
 
     def read_body(self) -> BodyRead:
-        """Awaitable: read the rest of the body into `body()` (async
-        handlers). Returns 0, -413 if it is longer than `max_body` (then
-        answer 413: the connection closes afterwards), or an error as for
-        `read`. A buffered body is already there: 0."""
-        return BodyRead(self._c, True)
+        """Awaitable: collect the rest of the body (what `read` hasn't handed
+        out) into `body_bytes()` (async handlers). Returns 0, ERR_TOO_LARGE
+        if that rest is longer than `max_body` (answer 413; the connection
+        then closes, or the stream is reset), or an error as for `read`. A
+        buffered body is already there: 0."""
+        return BodyRead(self._h, self._g, True)
+
+    def chunk_bytes(self) -> Span[UInt8, ImmUntrackedOrigin]:
+        """The bytes of the last `read`: valid until the next `read` or
+        `read_body`, or the end of the request."""
+        var a = self._c()
+        if a == 0:
+            return _bytes(Int("".ptr()), 0)
+        var c = _conn(a)
+        return _bytes(c[].inbuf.ptr() + c[].head.head_len, c[].chunk_len)
 
     def chunk(self) -> StringSpan[ImmUntrackedOrigin]:
-        """The bytes of the last `read` (valid until the next read)."""
-        var c = _conn(self._c)
-        return _view(self._base() + c[].head.head_len, c[].chunk_len)
+        """`chunk_bytes()` as text if they are valid UTF-8, else empty (a
+        chunk can end inside a character)."""
+        var b = self.chunk_bytes()
+        return _text(Int(b.unsafe_ptr()), len(b))
 
     def param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """A path parameter the application recorded (`add_param`; the
         router's `:name` segments), else empty."""
-        var c = _conn(self._c)
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
         var k = 0
         while k < len(c[].params):
             if c[].params[k + 1] == name.byte_length() and _same_bytes(c[].params[k], Int(name.unsafe_ptr()), c[].params[k + 1]):
                 var n = c[].params[k + 3]
                 if n < 0:
-                    return _view(self._base() + c[].params[k + 2], -n - 1)
+                    return _view(c[].inbuf.ptr() + c[].params[k + 2], -n - 1)
                 return _view(c[].params[k + 2], n)
             k += 4
-        return _view(self._base(), 0)
+        return _empty()
 
     def add_param(self, name: StringSpan, value: StringSpan):
-        """Record a path parameter for `param`. `name` must stay valid as
-        long as the server runs (an application's own strings); `value`
-        is usually a view of `path()`."""
-        var c = _conn(self._c)
+        """Record a path parameter for `param` (at most 32). `name` must stay
+        valid as long as the application does (its own strings); `value` is
+        usually a view of `path()`."""
+        var a = self._c()
+        if a == 0 or len(_conn(a)[].params) >= 4 * 32:
+            return
+        var c = _conn(a)
         var v = Int(value.unsafe_ptr())
         var n = value.byte_length()
         c[].params.append(Int(name.unsafe_ptr()))
         c[].params.append(name.byte_length())
-        var base = self._base()
+        var base = c[].inbuf.ptr()
         if v >= base and v + n <= base + c[].inbuf.cap:
             c[].params.append(v - base)
             c[].params.append(-n - 1)
         else:
             c[].params.append(v)
             c[].params.append(n)
+
+    def context(self) -> Context:
+        """Runtime services for this request, from its own worker."""
+        return Context(self._h, self._g)
 
 
 def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
@@ -550,21 +798,95 @@ def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
     return True
 
 
+@fieldwise_init
+struct Context(TrivialRegisterPassable):
+    """What a handler may ask of the runtime, without reaching for a worker
+    or executor: time, sleeping and cancellation, on the request's own
+    worker (`req.context()`)."""
+
+    var _h: Int
+    var _g: Int
+
+    def now_ns(self) -> Int:
+        """The worker's clock (monotonic, cached per scheduler tick)."""
+        return exec_at(_ctl(self._h)[].ex)[].now()
+
+    def sleep_ms(self, ms: Int) -> CtxSleep:
+        """Awaitable: OK after `ms`, or CANCELLED."""
+        return CtxSleep(_ctl(self._h)[].ex, self.now_ns() + ms * 1_000_000)
+
+    def sleep_until(self, deadline_ns: Int) -> CtxSleep:
+        return CtxSleep(_ctl(self._h)[].ex, deadline_ns)
+
+    def cancelled(self) -> Bool:
+        """The task was asked to stop (the server is shutting down past its
+        grace period, the stream was reset), or the request is over."""
+        var ex = exec_at(_ctl(self._h)[].ex)
+        return _live(self._h, self._g) == 0 or (ex[].current != 0 and rec_at(ex[].current)[].cancel_requested)
+
+
+struct CtxSleep:
+    var ex: Int
+    var deadline: Int
+
+    def __init__(out self, ex: Int, deadline: Int):
+        self.ex = ex
+        self.deadline = deadline
+
+    @always_inline
+    def __await__(self) -> Status:
+        var code = _sleep_step(self.ex, self.deadline, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(self.ex))
+            code = _sleep_step(self.ex, self.deadline, True)
+        return Status.OK if code == 0 else Status.CANCELLED
+
+
+@no_inline
+def _sleep_step(ex: Int, deadline: Int, resumed: Bool) -> Int:
+    var e = exec_at(ex)
+    if resumed:
+        var w = io_wake_check(ex)
+        if w == ERR_CANCELLED:
+            return w
+        if w == ERR_TIMED_OUT:
+            return 0
+    if rec_at(e[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline <= e[].now():
+        return 0
+    return io_begin_sleep(ex, deadline)
+
+
 struct BodyRead:
-    var c: Int
+    var h: Int
+    var g: Int
     var all: Bool
 
-    def __init__(out self, c: Int, all: Bool):
-        self.c = c
+    def __init__(out self, h: Int, g: Int, all: Bool):
+        self.h = h
+        self.g = g
         self.all = all
 
     @always_inline
     def __await__(self) -> Int:
-        var code = _body_step(self.c, self.all, False)
+        var code = _body_step(self.h, self.g, self.all, False)
         while code == IO_PENDING:
-            suspend_into(io_slot(_conn_executor(self.c)))
-            code = _body_step(self.c, self.all, True)
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _body_step(self.h, self.g, self.all, True)
         return code
+
+
+def _server_field(p: Int, n: Int) -> Bool:
+    """A response field only the server sets (framing and connection)."""
+    return (
+        eq_ignore_case(p, n, "content-length")
+        or eq_ignore_case(p, n, "transfer-encoding")
+        or eq_ignore_case(p, n, "connection")
+        or eq_ignore_case(p, n, "keep-alive")
+        or eq_ignore_case(p, n, "upgrade")
+        or eq_ignore_case(p, n, "proxy-connection")
+    )
 
 
 @always_inline
@@ -580,45 +902,88 @@ def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
 
 @fieldwise_init
 struct Response(TrivialRegisterPassable):
-    """The response being built. Content-Length, Date and Connection are
-    added by the server."""
+    """The response being built (a handle, like `Request`). Content-Length,
+    Date and Connection are added by the server.
 
-    var _c: Int
+    Until the response is committed, status, fields and a buffered body
+    (bounded: a larger one becomes a 500) may change. The first `send`
+    commits it: the head and the buffered body go out, and from then on
+    `status`, `header`, `text` and `write` have no effect (`committed()`
+    tells); only `send` adds to the body. When the request is over every
+    call has no effect."""
+
+    var _h: Int
+    var _g: Int
+
+    @always_inline
+    def _open(self) -> Int:
+        """The context, if the response can still change; else 0."""
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].head_out:
+            return 0
+        return a
+
+    def committed(self) -> Bool:
+        """Whether the head has been sent (or the request is over)."""
+        return self._open() == 0
 
     def status(self, code: Int):
-        if code >= 200 and code <= 999:
-            _conn(self._c)[].status = code
+        var a = self._open()
+        if a != 0 and code >= 200 and code <= 999:
+            _conn(a)[].status = code
 
     def header(self, name: StringSpan, value: StringSpan):
         """Add a response field. Fields containing CR/LF/NUL (or a non-token
-        name) are dropped: they would allow response splitting."""
+        name) are refused: they would allow response splitting. So are the
+        ones the server owns: Content-Length and the connection-specific
+        fields (Connection, Transfer-Encoding, Keep-Alive, Upgrade,
+        Proxy-Connection; use `close_connection`)."""
+        var a = self._open()
+        if a == 0:
+            return
         if not _safe_field_bytes(name, True) or not _safe_field_bytes(value, False):
             return
-        if eq_ignore_case(Int(name.unsafe_ptr()), name.byte_length(), "content-length"):
-            return  # always computed by the server
-        var c = _conn(self._c)
+        if _server_field(Int(name.unsafe_ptr()), name.byte_length()):
+            return
+        var c = _conn(a)
+        if c[].resp_headers.readable() + name.byte_length() + value.byte_length() + 4 > _MAX_RESPONSE_FIELDS:
+            c[].resp_overflow = True
+            return
         c[].resp_headers.append_str(name)
         c[].resp_headers.append_str(": ")
         c[].resp_headers.append_str(value)
         c[].resp_headers.append_str("\r\n")
 
     def text(self, s: StringSpan):
-        """Replace the body."""
-        var c = _conn(self._c)
-        c[].resp_body.clear()
-        c[].resp_body.append_str(s)
+        """Replace the buffered body."""
+        var a = self._open()
+        if a != 0:
+            _conn(a)[].resp_body.clear()
+            self.write_bytes(Int(s.unsafe_ptr()), s.byte_length())
 
     def write(self, s: StringSpan):
-        """Append to the body."""
-        _conn(self._c)[].resp_body.append_str(s)
+        """Append to the buffered body."""
+        self.write_bytes(Int(s.unsafe_ptr()), s.byte_length())
+
+    def write_bytes(self, b: Span[UInt8, _]):
+        self.write_bytes(Int(b.unsafe_ptr()), len(b))
 
     def write_bytes(self, addr: Int, n: Int):
-        _conn(self._c)[].resp_body.append(addr, n)
+        var a = self._open()
+        if a == 0:
+            return
+        var c = _conn(a)
+        if c[].resp_body.readable() + n > _MAX_RESPONSE_BODY:
+            c[].resp_overflow = True
+            return
+        c[].resp_body.append(addr, n)
 
     def close_connection(self):
         """Close the connection after this response (HTTP/2: GOAWAY, and
         the connection closes once its other streams have finished)."""
-        _conn(self._c)[].keep_alive = False
+        var a = _live(self._h, self._g)
+        if a != 0:
+            _conn(a)[].keep_alive = False
 
     def stream[producer: Streamer](self):
         """Send the body incrementally: after this handler returns, the head
@@ -631,53 +996,65 @@ struct Response(TrivialRegisterPassable):
 
         For synchronous handlers; an async handler sends itself (`send`).
         """
-        var c = _conn(self._c)
-        if c[].endpoint.is_task():
+        var a = self._open()
+        if a == 0 or _conn(a)[].endpoint.is_task():
             return
-        c[].streaming = True
-        c[].streamer = _spawn_stream[producer]
+        _conn(a)[].streaming = True
+        _conn(a)[].streamer = _spawn_stream[producer]
 
     def send(self, text: StringSpan) -> StreamSend:
         """Awaitable (async handlers): send `text` as the next piece of the
-        body. The first call sends the head: the status and fields set so
-        far, chunked transfer coding on HTTP/1.1 (HTTP/1.0: the body ends
-        when the connection closes), and any body set with `text`/`write`
-        as the first piece; `send("")` sends just the head. Returns 0, or a
-        negative error (the client went away, the stream was reset): stop
-        then and return nonzero."""
-        return StreamSend(self._c, Int(text.unsafe_ptr()), text.byte_length())
+        body. The first call commits the response: the status and fields
+        set so far go out, with chunked transfer coding on HTTP/1.1
+        (HTTP/1.0: the body ends when the connection closes), then any
+        buffered body, then `text`; `send("")` commits without adding
+        anything. The bytes are copied before the call can wait, so they
+        needn't outlive it. Returns 0, or a negative error: ERR_CLOSED (the
+        client went away, the stream was reset), ERR_TIMED_OUT
+        (`write_timeout_ms`), ERR_CANCELLED, ERR_BUSY (another task is
+        sending on this request). Stop then and return nonzero."""
+        return StreamSend(self._h, self._g, Int(text.unsafe_ptr()), text.byte_length())
+
+    def send_bytes(self, b: Span[UInt8, _]) -> StreamSend:
+        return StreamSend(self._h, self._g, Int(b.unsafe_ptr()), len(b))
 
     def send_bytes(self, addr: Int, n: Int) -> StreamSend:
-        return StreamSend(self._c, addr, n)
+        return StreamSend(self._h, self._g, addr, n)
 
 
 @fieldwise_init
 struct Stream(TrivialRegisterPassable):
     """Handle given to a streaming producer (see `Response.stream`)."""
 
-    var _c: Int
+    var _h: Int
+    var _g: Int
 
     def send(self, text: StringSpan) -> StreamSend:
-        """Awaitable: send `text` as the next piece of the body. Returns 0,
-        or a negative error (e.g. the client went away): stop producing then.
-        """
-        return StreamSend(self._c, Int(text.unsafe_ptr()), text.byte_length())
+        """Awaitable: send `text` as the next piece of the body (copied
+        before the call can wait). Returns 0, or a negative error (e.g. the
+        client went away): stop producing then."""
+        return StreamSend(self._h, self._g, Int(text.unsafe_ptr()), text.byte_length())
+
+    def send_bytes(self, b: Span[UInt8, _]) -> StreamSend:
+        return StreamSend(self._h, self._g, Int(b.unsafe_ptr()), len(b))
 
     def send_bytes(self, addr: Int, n: Int) -> StreamSend:
-        return StreamSend(self._c, addr, n)
+        return StreamSend(self._h, self._g, addr, n)
 
     def request(self) -> Request:
         """The request being answered (valid until the producer returns)."""
-        return Request(self._c)
+        return Request(self._h, self._g)
 
 
 struct StreamSend:
-    var c: Int
+    var h: Int
+    var g: Int
     var data: Int
     var n: Int
 
-    def __init__(out self, c: Int, data: Int, n: Int):
-        self.c = c
+    def __init__(out self, h: Int, g: Int, data: Int, n: Int):
+        self.h = h
+        self.g = g
         self.data = data
         self.n = n
 
@@ -685,11 +1062,19 @@ struct StreamSend:
     def __await__(self) -> Int:
         # The bytes are copied into the connection by the first step (before
         # any suspension), so the caller's buffer may be a temporary.
-        var code = _stream_send_step(self.c, self.data, self.n, False)
+        var code = _send_step(self.h, self.g, self.data, self.n, False)
         while code == IO_PENDING:
-            suspend_into(io_slot(_conn_executor(self.c)))
-            code = _stream_send_step(self.c, self.data, self.n, True)
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _send_step(self.h, self.g, self.data, self.n, True)
         return code
+
+
+comptime _BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+
+
+@always_inline
+def _buf(addr: Int) -> _BufPtr:
+    return _BufPtr(unsafe_from_address=addr)
 
 
 # --------------------------------------------------------------------------
@@ -783,82 +1168,144 @@ comptime _NO_LIMIT = 1 << 62
 
 
 @no_inline
-def _body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
-    """One step of `Request.read` (`all`: `read_body`): see there for the
-    results; IO_PENDING to wait."""
+def _send_step(h: Int, g: Int, data: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send` / `Stream.send` through a handle: ERR_CLOSED once the
+    request is over, ERR_BUSY if another task is sending on it."""
+    var ca = _live(h, g)
+    if ca == 0:
+        return ERR_CLOSED
     var c = _conn(ca)
+    if not resumed and c[].send_busy:
+        return ERR_BUSY
+    var r = _stream_send_step(ca, data, n, resumed)
+    c[].send_busy = r == IO_PENDING
+    return r
+
+
+@no_inline
+def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
+    """`Request.read` (`all`: `read_body`) through a handle: see there for
+    the results; IO_PENDING to wait."""
+    var ca = _live(h, g)
+    if ca == 0:
+        return ERR_CLOSED
+    var c = _conn(ca)
+    if not resumed and c[].read_busy:
+        return ERR_BUSY
+    var r: Int
     if not c[].body_streamed:
         # Buffered before the handler ran: the whole body is one chunk.
         if all or c[].body_done:
             c[].chunk_len = 0
-            return 0
+            r = 0
+        else:
+            c[].body_done = True
+            c[].chunk_len = c[].body_len
+            r = c[].body_len
+    elif c[].h2_slot >= 0:
+        r = h2_body_step(ca, all, resumed)
+    else:
+        r = _h1_body_step(c, all, resumed)
+    c[].read_busy = r == IO_PENDING
+    return r
+
+
+def _collect_begin(c: ConnPtr):
+    """`read_body` starts: the rest of the body goes into `body_buf`."""
+    if c[].body_buf == 0:
+        var mem = alloc(Layout[ByteBuf].single())
+        mem.unsafe_ptr().unsafe_write(ByteBuf(4096))
+        c[].body_buf = Int(mem^.unsafe_leak())
+    _buf(c[].body_buf)[].clear()
+    c[].body_collected = True
+    c[].body_len = 0
+
+
+def _collect(c: ConnPtr, n: Int, max_body: Int) -> Bool:
+    """Move the chunk just decoded into `body_buf`; False past max_body."""
+    var hl = c[].head.head_len
+    if c[].body_len + n > max_body:
+        return False
+    _buf(c[].body_buf)[].append(c[].inbuf.ptr() + hl, n)
+    c[].body_len += n
+    c[].chunk_len = n
+    _drop_chunk(c)
+    return True
+
+
+def _decode_available(c: ConnPtr) -> Int:
+    """Decode what is buffered into a chunk at the end of the head: its
+    length (0 if nothing), or ERR_MALFORMED. Sets `body_done` at the end."""
+    var hl = c[].head.head_len
+    var p = c[].inbuf.read_ptr()
+    var end = c[].inbuf.readable()
+    if c[].head.chunked:
+        var before = c[].dec.body_len
+        var r = c[].dec.feed(p, hl - before, c[].raw_pos, end, _NO_LIMIT)
+        if r < 0:
+            return ERR_MALFORMED
+        c[].raw_pos = r
+        if c[].dec.done():
+            c[].body_done = True
+            c[].req_end = r
+        return c[].dec.body_len - before
+    var n = min(end - c[].raw_pos, c[].cl_left)
+    c[].cl_left -= n
+    c[].raw_pos += n
+    if c[].cl_left == 0:
         c[].body_done = True
-        c[].chunk_len = c[].body_len
-        return c[].body_len
-    if c[].h2_slot >= 0:
-        return h2_body_step(ca, all, resumed)
+        c[].req_end = c[].raw_pos
+    return n
+
+
+def _h1_body_step(c: ConnPtr, all: Bool, resumed: Bool) -> Int:
+    var cfg = _ctx(c[].ctx)[].config
     if resumed:
         var w = io_wake_check(_ctx(c[].ctx)[].executor)
         if w != 0:
             return w
-    var hl = c[].head.head_len
-    var cfg = _ctx(c[].ctx)[].config
-    if not resumed:
+    else:
         _drop_chunk(c)
         if all:
-            c[].body_len = 0
-            c[].dec_base = hl - c[].dec.body_len
+            _collect_begin(c)
             if not c[].head.chunked and c[].cl_left > cfg.max_body:
-                return -413
+                return ERR_TOO_LARGE
     while True:
         if c[].out.readable() > 0:
             # The 100 Continue owed to the client before it sends the body.
-            var s = _send_out(c)
-            if s != 1:
-                return s
+            var sent = _send_out(c)
+            if sent != 1:
+                return sent
             c[].out.clear()
-        if c[].body_done:
-            return 0
-        var p = c[].inbuf.read_ptr()
-        var end = c[].inbuf.readable()
-        if c[].head.chunked:
-            var before = c[].dec.body_len
-            var dst = c[].dec_base if all else hl - before
-            var r = c[].dec.feed(p, dst, c[].raw_pos, end, _NO_LIMIT)
-            if r < 0:
-                return r
-            c[].raw_pos = r
-            var n = c[].dec.body_len - before
-            if c[].dec.done():
-                c[].body_done = True
-                c[].req_end = r
-            if all:
-                c[].body_len += n
-                if c[].body_len > cfg.max_body:
-                    return -413
-            elif n > 0:
+        var n = _decode_available(c)
+        if n < 0:
+            return n
+        if n > 0:
+            c[].wait_since = -1  # progress
+            if not all:
                 c[].chunk_len = n
                 return n
-        else:
-            var n = min(end - c[].raw_pos, c[].cl_left)
-            c[].cl_left -= n
-            c[].raw_pos += n
-            if c[].cl_left == 0:
-                c[].body_done = True
-                c[].req_end = c[].raw_pos
-            if all:
-                c[].body_len += n
-            elif n > 0:
-                c[].chunk_len = n
-                return n
+            if not _collect(c, n, cfg.max_body):
+                return ERR_TOO_LARGE
+            continue
         if c[].body_done:
             return 0
         if c[].continue_due:
             c[].continue_due = False
             c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
             continue
-        c[].deadline = _now_ns(c) + cfg.request_timeout_ms * 1_000_000
-        var got = _recv(c, 16384)
+        # Wait for body bytes: the idle limit runs from when this wait began
+        # (framing alone doesn't renew it), within the optional deadline.
+        var now = _now_ns(c)
+        if c[].wait_since < 0:
+            c[].wait_since = now
+        var deadline = c[].wait_since + cfg.body_idle_timeout_ms * 1_000_000
+        if cfg.body_deadline_ms > 0:
+            deadline = min(deadline, c[].body_start + cfg.body_deadline_ms * 1_000_000)
+        if deadline <= now:
+            return ERR_TIMED_OUT
+        c[].deadline = deadline
+        var got = _recv(c, 1)
         if got == IO_PENDING:
             return IO_PENDING
         if got == 0:
@@ -1027,8 +1474,11 @@ def _dispatch(ca: Int):
     c[].status = 200
     c[].resp_headers.clear()
     c[].resp_body.clear()
-    c[].endpoint._call(Request(ca), Response(ca))
+    c[].endpoint._call(_req(ca), _res(ca))
     _count_request(c)
+    if c[].resp_overflow:
+        _error_response(c, 500)
+        return
     c[].deadline = _now_ns(c) + ctx[].config.write_timeout_ms * 1_000_000
     var code = c[].status
     if c[].streaming and not (code == 204 or code == 304):
@@ -1057,8 +1507,10 @@ def _resolve_endpoint(ca: Int):
     """Ask the application what runs this request (its head is parsed)."""
     var c = _conn(ca)
     var ctx = _ctx(c[].ctx)
+    _req_begin(ca)
     c[].params.clear()
-    c[].endpoint = ctx[].resolve(ctx[].app, Request(ca))
+    c[].resp_overflow = False
+    c[].endpoint = ctx[].resolve(ctx[].app, _req(ca))
     if ctx[].draining:
         c[].keep_alive = False
 
@@ -1074,6 +1526,11 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
     c[].cl_left = 0
     c[].dec.reset()
     c[].body_done = not h[].has_body()
+    c[].body_collected = False
+    c[].wait_since = -1
+    c[].body_start = _now_ns(c)
+    # Room for body reads, so they never move the head views point into.
+    c[].inbuf.reserve(32 * 1024)
     if c[].body_done:
         c[].req_end = end
     else:
@@ -1091,9 +1548,21 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         _begin_flush(c)  # earlier pipelined responses go out first
 
 
-def _task_done(c: ConnPtr, ok: Bool):
-    """An async handler returned: finish its response."""
+def _task_done(c: ConnPtr, returned_ok: Bool):
+    """An async handler returned: finish its response. A failure before the
+    head went out is a 500, unless the connection itself is going away (the
+    client left, or the connection was cancelled: shutdown's deadline,
+    `stop`): then it just closes."""
+    var ok = returned_ok
     _count_request(c)
+    if not ok and not c[].head_out:
+        var ex = exec_at(_ctx(c[].ctx)[].executor)
+        if c[].peer_eof or rec_at(ex[].current)[].cancel_requested:
+            c[].keep_alive = False
+            c[].state = S_CLOSE
+            return
+    if ok and not c[].head_out and c[].resp_overflow:
+        ok = False
     if _ctx(c[].ctx)[].draining:
         c[].keep_alive = False
     if not _finish_body(c):
@@ -1118,6 +1587,7 @@ def _task_done(c: ConnPtr, ok: Bool):
 def _start_next_request(c: ConnPtr):
     """Drop the finished request's bytes; pipelined bytes move to the front
     so every request head starts at offset 0."""
+    _req_end(Int(c))
     c[].inbuf.consume(c[].req_end)
     c[].inbuf.compact()
     c[].head.reset()
@@ -1137,6 +1607,11 @@ def _start_next_request(c: ConnPtr):
     c[].chunk_len = 0
     c[].cl_left = 0
     c[].continue_due = False
+    c[].body_collected = False
+    c[].resp_overflow = False
+    c[].read_busy = False
+    c[].send_busy = False
+    c[].wait_since = -1
     c[].request_started = c[].inbuf.readable() > 0
     _set_read_deadline(c)
     c[].state = S_HEAD
@@ -1263,6 +1738,9 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].scan = 0 if undecided else (avail - 3 if avail > 3 else 0)
                 var r = _recv(c, 4096)
                 if r == IO_PENDING:
+                    if _ctx(c[].ctx)[].draining and not c[].request_started and avail == 0:
+                        c[].state = S_CLOSE  # shutting down: no request here
+                        continue
                     return IO_PENDING
                 if r == _NEED_FLUSH:
                     _begin_flush(c)
@@ -1365,7 +1843,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 continue
             c[].out.clear()
             c[].head_out = True
-            c[].stream_task = c[].streamer(Stream(ca))
+            c[].stream_task = c[].streamer(Stream(c[].ctl, c[].ctl_gen))
             c[].state = S_STREAM_WAIT
         elif st == S_STREAM_WAIT:
             if not raw_join_step(c[].stream_task):
@@ -1418,7 +1896,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             _set_read_deadline(c)
             c[].state = c[].flush_return
         elif st == S_SPAWN:
-            c[].stream_task = c[].endpoint._spawn(Request(ca), Response(ca))
+            c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
             if not raw_join_step(c[].stream_task):
@@ -1489,6 +1967,7 @@ def _conn_free(addr: Int):
     var ctx = c[].ctx
     var cx = _ctx(ctx)
     cx[].connections -= 1
+    _req_end(addr)
     var last = cx[].conns.pop()
     if last != addr:
         cx[].conns[c[].reg] = last
@@ -1514,7 +1993,14 @@ __async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
 struct _ServeArgs(Movable):
     var fd: Int
     var app: Int
+    """The application as passed to `start`; each worker serves a copy."""
+    var app_new: def(Int, Int) thin -> Int
+    """Copies the application for a worker (on that worker) and starts it."""
+    var app_drop: def(Int) thin -> None
     var resolve: Resolver
+    var workers: Int
+    var pools: Int
+    """`workers` _CtlPools, one per worker, freed after the workers stop."""
     var config: ServerConfig
     var tx: TransportOps
     var tx_config: Int
@@ -1527,11 +2013,27 @@ struct _ServeArgs(Movable):
     var fd_closed: Bool
 
     def __init__(
-        out self, fd: Int, app: Int, resolve: Resolver, config: ServerConfig, tx: TransportOps, tx_config: Int, workers: Int
+        out self,
+        fd: Int,
+        app: Int,
+        app_new: def(Int, Int) thin -> Int,
+        app_drop: def(Int) thin -> None,
+        resolve: Resolver,
+        config: ServerConfig,
+        tx: TransportOps,
+        tx_config: Int,
+        workers: Int,
     ):
         self.fd = fd
         self.app = app
+        self.app_new = app_new
+        self.app_drop = app_drop
         self.resolve = resolve
+        self.workers = workers
+        var m = alloc(Layout[_CtlPool](count=workers))
+        for i in range(workers):
+            m.unsafe_ptr().unsafe_offset(i).unsafe_write(_CtlPool())
+        self.pools = Int(m^.unsafe_leak())
         self.config = config
         self.tx = tx
         self.tx_config = tx_config
@@ -1552,12 +2054,17 @@ def _stop_accepting(args: Int):
 
 
 @no_inline
-def _ctx_new(args: Int) -> Int:
+def _ctx_new(args: Int, worker: Int) -> Int:
+    """The worker's context, with its own copy of the application."""
     var a = _ArgsPtr(unsafe_from_address=args)
+    var app = a[].app_new(a[].app, worker)
     var mem = alloc(Layout[ServerCtx].single())
     mem.unsafe_ptr().unsafe_write(
-        ServerCtx(a[].app, a[].resolve, a[].config, Int(current_executor()), a[].tx, a[].tx_config, args)
+        ServerCtx(app, a[].resolve, a[].config, Int(current_executor()), a[].tx, a[].tx_config, args)
     )
+    var cx = _ctx(Int(mem.unsafe_ptr()))
+    cx[].app_drop = a[].app_drop
+    cx[].ctl_pool = a[].pools + worker * size_of[_CtlPool]()
     return Int(mem^.unsafe_leak())
 
 
@@ -1566,6 +2073,7 @@ def _ctx_free(addr: Int):
     var p = _ctx(addr)
     if p[].h2_tables != 0:
         h2_tables_free(p[].h2_tables)
+    p[].app_drop(p[].app)
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[ServerCtx].single()))
 
@@ -1602,16 +2110,20 @@ def _begin_drain(ctx: Int) -> Int:
 
 
 def _drain_conn(addr: Int):
-    """Idle HTTP/1.1 connections close now; one with a request in progress
-    closes after its response (`draining` is checked then); HTTP/2 sends a
-    GOAWAY and finishes its streams."""
+    """An HTTP/1.1 connection waiting for its next request is woken: it
+    reads once more and serves a request whose bytes are already there
+    (closing afterwards), or closes. One with a request in progress closes
+    after its response (`draining` is checked then). HTTP/2 sends a GOAWAY
+    and finishes its streams."""
     var c = _conn(addr)
     if c[].state == S_H2:
         if c[].h2 != 0:
             h2_drain(c[].h2)
         return
-    if c[].state == S_HEAD and not c[].request_started and c[].inbuf.readable() == 0 and c[].out.readable() == 0:
-        raw_cancel(c[].task)
+    if c[].state == S_HEAD and not c[].request_started:
+        var src = src_at(c[].src)
+        if src[].r_rec != 0:
+            _ = exec_at(_ctx(c[].ctx)[].executor)[].wake(WaitToken(src[].r_rec, src[].r_gen, src[].r_seq), WAKE_NOTIFY)
 
 
 @no_inline
@@ -1677,7 +2189,7 @@ __async def _http_supervisor(ctx: Int) -> Int:
 
 
 __async def _http_worker(worker: Int, args: Int) -> Int:
-    var ctx = _ctx_new(args)
+    var ctx = _ctx_new(args, worker)
     var l = SharedListener(_ArgsPtr(unsafe_from_address=args)[].fd).attach()
     if l.src == 0:
         _stop_accepting(args)
@@ -1705,6 +2217,27 @@ def _free_app[A: App](addr: Int):
     var p = Pointer[A, MutUntrackedOrigin](unsafe_from_address=addr)
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[A].single()))
+
+
+def _app_new[A: App](template: Int, worker: Int) -> Int:
+    """A worker's own instance: a copy made on that worker, then started."""
+    var t = Pointer[A, MutUntrackedOrigin](unsafe_from_address=template)
+    var mem = alloc(Layout[A].single())
+    mem.unsafe_ptr().unsafe_write(t[].copy())
+    var addr = Int(mem^.unsafe_leak())
+    Pointer[A, MutUntrackedOrigin](unsafe_from_address=addr)[].start(worker)
+    return addr
+
+
+def _app_drop[A: App](addr: Int):
+    """Stop and free a worker's instance (on its worker, once its last
+    connection is done)."""
+    Pointer[A, MutUntrackedOrigin](unsafe_from_address=addr)[].stop()
+    _free_app[A](addr)
+
+
+def _no_app_drop(addr: Int):
+    pass
 
 
 struct HttpServer(Movable):
@@ -1818,7 +2351,9 @@ struct HttpServer(Movable):
         m.unsafe_ptr().unsafe_write(app^)
         var app_addr = Int(m^.unsafe_leak())
         var a = alloc(Layout[_ServeArgs].single())
-        a.unsafe_ptr().unsafe_write(_ServeArgs(listener.fd, app_addr, _resolve[A], config, tx, tls, workers))
+        a.unsafe_ptr().unsafe_write(
+            _ServeArgs(listener.fd, app_addr, _app_new[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
+        )
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -1848,6 +2383,11 @@ struct HttpServer(Movable):
         var p = _ArgsPtr(unsafe_from_address=self._args)
         if not p[].fd_closed:
             self.listener.close()
+        # The workers are done: no handle can reach the control records now.
+        var pools = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=p[].pools)
+        for i in range(p[].workers):
+            pools.unsafe_offset(i).unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=pools).unsafe_with_layout(Layout[_CtlPool](count=p[].workers)))
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
         self._app_free(self._app)

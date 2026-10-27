@@ -36,7 +36,7 @@ def handle(req: Request, res: Response):
         res.stream[ticker]()
     elif req.path() == "/echo":
         res.header("Content-Type", "application/octet-stream")
-        res.text(req.body())
+        res.write_bytes(req.body_bytes())
     else:
         res.status(404)
         res.text("not found\n")

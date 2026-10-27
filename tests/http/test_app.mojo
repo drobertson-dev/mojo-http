@@ -3,11 +3,12 @@
 # arrive), the router, and graceful shutdown. Raw TCP clients, as in
 # test_server.mojo.
 
+from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep
 
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig
+from mojo_http.http import App, Endpoint, ERR_BUSY, HttpServer, Request, Response, Router, ServerConfig
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
 from mojo_http.net import connect
@@ -105,7 +106,7 @@ __async def count_body(req: Request, res: Response) -> Int:
         if n <= 0:
             finish_count(res, acc, n)
             return 0
-        acc_add(acc, Int(req.chunk().unsafe_ptr()), n)
+        acc_add(acc, Int(req.chunk_bytes().unsafe_ptr()), n)
 
 
 __async def echo_all(req: Request, res: Response) -> Int:
@@ -116,7 +117,7 @@ __async def echo_all(req: Request, res: Response) -> Int:
         return 0
     if r != 0:
         return 1
-    res.text(req.body())
+    res.write_bytes(req.body_bytes())
     return 0
 
 
@@ -147,6 +148,133 @@ __async def forever(req: Request, res: Response) -> Int:
     return 0 if st.ok() else 1
 
 
+# Contract rules (docs/APP-CONTRACT.md) ------------------------------------
+
+
+@no_inline
+def query_cell(req: Request) -> Int:
+    """The address passed as `?cell=N` (test plumbing)."""
+    try:
+        return Int(String(req.query())[byte=5:])
+    except:
+        return 0
+
+
+@no_inline
+def cell_put(cell: Int, i: Int, v: Int):
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[unsafe_offset=i] = v
+
+
+@no_inline
+def probe_stale(cell: Int, req: Request, res: Response):
+    """What a handle sees once its request is over."""
+    var bits = 0
+    if req.path().byte_length() == 0:
+        bits |= 1
+    if not req.is_live():
+        bits |= 2
+    if res.committed():
+        bits |= 4
+    if req.header("host").byte_length() == 0:
+        bits |= 8
+    res.text("must not reach anything")
+    cell_put(cell, 0, bits)
+
+
+__async def late_use(req: Request, res: Response, cell: Int) -> Int:
+    _ = __await sleep_ms(80)  # the request is over; the connection serves the next
+    probe_stale(cell, req, res)
+    var sent = __await res.send("late")
+    var got = __await req.read()
+    cell_put(cell, 1, sent)
+    cell_put(cell, 2, got)
+    return 0
+
+
+__async def stale(req: Request, res: Response) -> Int:
+    spawn(late_use(req, res, query_cell(req))).detach()
+    res.text("started")
+    return 0
+
+
+__async def second_reader(req: Request) -> Int:
+    _ = __await sleep_ms(20)
+    return __await req.read()
+
+
+__async def busy_read(req: Request, res: Response) -> Int:
+    var j = spawn(second_reader(req))
+    var n = __await req.read()
+    var other = __await j^.join()
+    res.text(String(n, " ", other))
+    return 0
+
+
+__async def commit_rules(req: Request, res: Response) -> Int:
+    res.status(201)
+    res.header("X-A", "1")
+    res.header("Transfer-Encoding", "gzip")  # the server's own: refused
+    res.header("Connection", "upgrade")
+    res.text("pre;")
+    var before = res.committed()
+    if __await res.send("") != 0:
+        return 1
+    res.status(500)
+    res.header("X-B", "2")
+    res.text("replaced")
+    res.write("appended")
+    var after = res.committed()
+    if __await res.send(String("post;", before, ";", after)) != 0:
+        return 1
+    return 0
+
+
+def too_big(req: Request, res: Response):
+    var block = List[UInt8](length=1 << 20, fill=97)
+    for _ in range(65):
+        res.write_bytes(Span(block))
+
+
+__async def ctx_sleep(req: Request, res: Response) -> Int:
+    var cx = req.context()
+    var t0 = cx.now_ns()
+    var st = __await cx.sleep_ms(30)
+    res.text(String(st.ok(), " ", (cx.now_ns() - t0) // 1_000_000 >= 25, " ", cx.cancelled()))
+    return 0
+
+
+def bytes_info(req: Request, res: Response):
+    res.header("X-Len", String(req.body_len()))
+    res.header("X-Text-Len", String(req.body().byte_length()))
+    res.write_bytes(req.body_bytes())
+
+
+@no_inline
+def flood_block() -> Int:
+    var m = alloc(Layout[UInt8](count=65536))
+    for i in range(65536):
+        m.unsafe_ptr()[unsafe_offset=i] = 120
+    return Int(m^.unsafe_leak())
+
+
+@no_inline
+def free_block(addr: Int):
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](count=65536)))
+
+
+__async def flood(req: Request, res: Response) -> Int:
+    """Sends until a send fails; records why."""
+    var cell = query_cell(req)
+    var block = flood_block()
+    while True:
+        var r = __await res.send_bytes(block, 65536)
+        if r != 0:
+            free_block(block)
+            cell_put(cell, 0, r)
+            return 1
+
+
 def build_app() -> Router:
     var r = Router()
     r.get("/", index)
@@ -163,6 +291,13 @@ def build_app() -> Router:
     r.get[fail_mid]("/fail-mid")
     r.get[sleepy]("/sleepy")
     r.get[forever]("/forever")
+    r.get[stale]("/stale")
+    r.post[busy_read]("/busy")
+    r.get[commit_rules]("/commit")
+    r.get("/too-big", too_big)
+    r.get[ctx_sleep]("/ctx")
+    r.post("/bytes", bytes_info)
+    r.get[flood]("/flood")
     return r^
 
 
@@ -639,10 +774,262 @@ def test_shutdown_cancels_after_grace() raises:
     var ms = Int(String(r[byte=:bar]))
     var resp = String(r[byte = bar + 1 :])
     assert_true(ms >= 150 and ms < 1500, r)
-    # The handler was cancelled: it returned nonzero, so a 500 (or nothing,
-    # if the connection was already closing).
-    assert_true(resp == "" or resp.startswith("HTTP/1.1 500 "), resp)
+    # The handler was cancelled: the connection just closes (no 500 for a
+    # failure the cancellation caused).
+    assert_equal(resp, "")
     assert_true(join_ms < 1000, String(join_ms))
+
+
+def test_stale_handles_fail_safely() raises:
+    # A handle kept past its request, used while the same connection serves
+    # the next one: empty views, refused changes, ERR_CLOSED.
+    var server = start_app(workers=1)
+    var cell = alloc(Layout[Int](count=3))
+    for i in range(3):
+        cell.unsafe_ptr()[unsafe_offset=i] = 99
+    var addr = Int(cell.unsafe_ptr())
+    var req = String("GET /stale?cell=", addr, " HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "GET /sleepy HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    var bits = cell.unsafe_ptr()[unsafe_offset=0]
+    var sent = cell.unsafe_ptr()[unsafe_offset=1]
+    var got = cell.unsafe_ptr()[unsafe_offset=2]
+    dealloc(cell^)
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 2, resp)
+    assert_true(resp.find("must not reach") == -1, resp)
+    assert_true(resp.endswith("slept"), resp)
+    assert_equal(bits, 15)
+    assert_equal(sent, -2)  # ERR_CLOSED
+    assert_equal(got, -2)
+
+
+__async def head_then_body(port: Int, head: Int, hn: Int, body: Int, bn: Int, delay_ms: Int, piece: Int) -> String:
+    """Send the head, then the body `piece` bytes at a time, `delay_ms`
+    apart (the first after `delay_ms`); read until the server closes."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(head, hn)
+    var sent = 0
+    while sent < bn:
+        _ = __await sleep_ms(delay_ms)
+        var k = min(piece, bn - sent)
+        _ = __await c.stream.write_all(body + sent, k)
+        sent += k
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def run_head_then_body(port: Int, head: String, body: String, delay_ms: Int, piece: Int) -> String:
+    var rt = Runtime()
+    var s = rt.block_on(
+        head_then_body(
+            port, Int(head.unsafe_ptr()), head.byte_length(), Int(body.unsafe_ptr()), body.byte_length(), delay_ms, piece
+        )
+    )
+    _ = head
+    _ = body
+    return s
+
+
+def test_concurrent_reads_rejected() raises:
+    var server = start_app()
+    var resp = run_head_then_body(
+        server.port(), "POST /busy HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 5\r\n\r\n", "hello", 150, 5
+    )
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), String("5 ", ERR_BUSY))
+
+
+def test_commitment_rules() raises:
+    var server = start_app()
+    var resp = run_exchange(server.port(), "GET /commit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var big = run_exchange(server.port(), "GET /too-big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 201 "), resp)
+    assert_true(resp.find("X-A: 1\r\n") != -1, resp)
+    assert_true(resp.find("X-B") == -1, resp)
+    assert_equal(count(resp, "Transfer-Encoding"), 1, resp)  # ours: chunked
+    assert_true(resp.find("upgrade") == -1 and resp.find("gzip") == -1, resp)
+    assert_equal(dechunk(body_of(resp)), "pre;post;False;True")
+    assert_true(big.startswith("HTTP/1.1 500 "), String(big[byte = 0 : min(100, big.byte_length())]))
+
+
+def test_request_context() raises:
+    var server = start_app()
+    var resp = run_exchange(server.port(), "GET /ctx HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), "True True False")
+
+
+def raw_request(head: String, body: List[UInt8]) -> List[UInt8]:
+    var out = List[UInt8]()
+    for b in head.as_bytes():
+        out.append(b)
+    for b in body:
+        out.append(b)
+    return out^
+
+
+def sandwich(prefix: String, mid: List[UInt8], suffix: String) -> List[UInt8]:
+    var out = raw_request(prefix, mid)
+    for b in suffix.as_bytes():
+        out.append(b)
+    return out^
+
+
+def run_raw(port: Int, req: List[UInt8]) -> String:
+    var rt = Runtime()
+    var s = rt.block_on(exchange(port, Int(req.unsafe_ptr()), len(req), 3000))
+    _ = req
+    return s
+
+
+def test_bodies_are_bytes_and_heads_are_text() raises:
+    var server = start_app()
+    var p = server.port()
+    var bin: List[UInt8] = [0xFF, 0x00, 0x61]
+    var ff: List[UInt8] = [0xFF]
+    var e_acute: List[UInt8] = [0xC3, 0xA9]
+    var overlong: List[UInt8] = [0xC0, 0xAF]
+    var tail = String(" HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var head = String("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nX-V: ")
+    var bytes = run_raw(p, raw_request("POST /bytes HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 3\r\n\r\n", bin))
+    var bad_target = run_raw(p, sandwich("GET /", ff, tail))
+    var good_target = run_raw(p, sandwich("GET /caf", e_acute, tail))
+    var bad_field = run_raw(p, sandwich(head, overlong, "\r\n\r\n"))
+    var good_field = run_raw(p, sandwich(head, e_acute, "\r\n\r\n"))
+    server.stop()
+    _ = server.join()
+    assert_true(bytes.find("X-Len: 3\r\n") != -1, bytes)
+    assert_true(bytes.find("X-Text-Len: 0\r\n") != -1, bytes)
+    var raw = bytes.as_bytes()
+    var n = len(raw)
+    assert_true(n >= 3 and raw[n - 3] == 0xFF and raw[n - 2] == 0x00 and raw[n - 1] == 0x61, bytes)
+    assert_true(bad_target.startswith("HTTP/1.1 400 "), bad_target)
+    assert_true(good_target.startswith("HTTP/1.1 404 "), good_target)  # parsed, no such route
+    assert_true(bad_field.startswith("HTTP/1.1 400 "), bad_field)
+    assert_true(good_field.startswith("HTTP/1.1 200 "), good_field)
+
+
+def test_body_idle_timeout_and_deadline() raises:
+    var cfg = ServerConfig.default()
+    cfg.body_idle_timeout_ms = 200
+    var idle_server = HttpServer.start(build_app(), "127.0.0.1", 0, workers=1, config=cfg)
+    # Five of ten bytes, then nothing: the read gives up after 200 ms.
+    var t0 = now_ns_outside()
+    var stalled = run_head_then_body(
+        idle_server.port(), "POST /count HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabcde", "", 0, 1
+    )
+    var stalled_ms = (now_ns_outside() - t0) // 1_000_000
+    # A body trickling in a byte every 100 ms keeps the idle timer happy.
+    var slow = run_head_then_body(
+        idle_server.port(), "POST /count HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 6\r\n\r\n", "abcdef", 100, 1
+    )
+    idle_server.stop()
+    _ = idle_server.join()
+    cfg.body_idle_timeout_ms = 1000
+    cfg.body_deadline_ms = 300
+    var deadline_server = HttpServer.start(build_app(), "127.0.0.1", 0, workers=1, config=cfg)
+    var cut = run_head_then_body(
+        deadline_server.port(), "POST /count HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n", "abcdefghij", 100, 1
+    )
+    deadline_server.stop()
+    _ = deadline_server.join()
+    assert_equal(body_of(stalled), String(expected_acc("abcde"), " -3"))  # ERR_TIMED_OUT
+    assert_true(stalled_ms >= 150 and stalled_ms < 1500, String(stalled_ms))
+    assert_equal(body_of(slow), String(expected_acc("abcdef"), " 0"))
+    var b = body_of(cut)
+    assert_true(b.endswith(" -3") and not b.startswith("10 "), cut)
+
+
+struct WorkerApp(App):
+    """Worker-local state: its worker's name (set in `start`), and a shared
+    counter of `stop` calls."""
+
+    var name: String
+    var stops: Int
+
+    def __init__(out self, stops: Int):
+        self.name = String()
+        self.stops = stops
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        req.add_param("worker", self.name)
+        return Endpoint.call(which_worker)
+
+    def start(mut self, worker: Int):
+        self.name = String("w", worker)
+
+    def stop(mut self):
+        _ = Pointer[Atomic[Int], MutUntrackedOrigin](unsafe_from_address=self.stops)[].fetch_add(1)
+
+
+def which_worker(req: Request, res: Response):
+    res.text(req.param("worker"))
+
+
+def test_worker_local_applications() raises:
+    var mem = alloc(Layout[Atomic[Int]].single())
+    mem.unsafe_ptr().unsafe_write(Atomic[Int](0))
+    var stops = mem^.unsafe_leak()
+    var addr = Int(stops)
+    var server = HttpServer.start(WorkerApp(addr), "127.0.0.1", 0, workers=2)
+    var names = List[String]()
+    for _ in range(12):
+        names.append(body_of(run_exchange(server.port(), "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")))
+    server.stop()
+    _ = server.join()
+    var stopped = stops[].load()
+    stops.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=stops).unsafe_with_layout(Layout[Atomic[Int]].single()))
+    for k in range(len(names)):
+        assert_true(names[k] == "w0" or names[k] == "w1", names[k])
+    assert_equal(stopped, 2)
+
+
+__async def no_reader(port: Int, req: Int, n: Int) -> Int:
+    """Sends a request, never reads the response."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -1
+    _ = __await c.stream.write_all(req, n)
+    _ = __await sleep_ms(1500)
+    c.stream.close()
+    return 0
+
+
+__async def blocked_send_scenario(server: Int, port: Int, req: Int, n: Int) -> Int:
+    var client = spawn(no_reader(port, req, n))
+    _ = __await sleep_ms(200)  # the send is blocked by now
+    shutdown_server(server, 200)
+    return __await client^.join()
+
+
+def test_cancel_during_blocked_send() raises:
+    var server = start_app(workers=1)
+    var cell = alloc(Layout[Int](count=1))
+    cell.unsafe_ptr()[unsafe_offset=0] = 99
+    var req = String("GET /flood?cell=", Int(cell.unsafe_ptr()), " HTTP/1.1\r\nHost: t\r\n\r\n")
+    var rt = Runtime()
+    _ = rt.block_on(blocked_send_scenario(Int(Pointer(to=server)), server.port(), Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    _ = server.join()
+    var why = cell.unsafe_ptr()[unsafe_offset=0]
+    dealloc(cell^)
+    assert_equal(why, -1)  # ERR_CANCELLED: the grace period ended mid-send
 
 
 def now_ns_outside() -> Int:

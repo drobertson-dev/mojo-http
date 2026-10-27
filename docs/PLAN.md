@@ -734,11 +734,42 @@ Agreed 2026-10-26: what an application needs first, designed as one spec
   noise of a busy host, ~6.0-6.7 us of server CPU per request either way),
   and the same for an async hello world, whose spawn (~40-80 ns) is lost in
   the request's cost.
-- Not done: lifecycle hooks (per-worker startup and shutdown), trailers in
-  responses, middleware, a Python ASGI bridge, signals (an application
-  calls `shutdown` itself). An async handler that waits on a body read
-  gets `request_timeout_ms` per piece, not for the whole body: a slow
-  upload that keeps moving is allowed.
+- Not done: trailers in responses, middleware, a Python ASGI bridge,
+  signals (an application calls `shutdown` itself).
+
+*Contract v1, the same day* (`docs/APP-CONTRACT.md`, after the lab's review
+of handoff 17; reply in handoff 18):
+- **Worker-local applications.** `App` is `Copyable`; each worker serves
+  its own copy, made and destroyed on that worker, with optional
+  `start(worker)`/`stop()` hooks. Sharing between workers is left to
+  immutable data the application keeps alive.
+- **`req.context()`**: `now_ns`, `sleep_ms`/`sleep_until`, `cancelled`, on
+  the request's worker, without the ambient executor. Child work waits for
+  v2.
+- **Bytes and text.** `body_bytes()`/`chunk_bytes()` are canonical, and
+  `body()`/`chunk()` are checked text. The parsers reject targets and field
+  values that aren't UTF-8 (400; HTTP/2: malformed), so every head view is
+  text. Head views last until the request is over: HTTP/1.1 body reads use
+  space reserved when the handler starts, HTTP/2 DATA stays within a
+  pre-reserved window, and `read_body` collects into a separate buffer.
+- **Handles** are control records with generations, from per-worker pools
+  freed only after the workers are joined. A handle kept past its request
+  gets empty views and ERR_CLOSED, even while its connection serves the
+  next request.
+- **Responses.** The first send commits. Afterwards status, fields and the
+  buffered body can't change (`committed()`). Buffered bodies (64 MiB) and
+  fields (64 KiB) are bounded, and a larger one becomes a 500. A second
+  concurrent reader or sender gets ERR_BUSY. A failure caused by
+  cancellation or a departed client sends no 500.
+- **Time limits.** `body_idle_timeout_ms` covers time waiting with no body
+  bytes, renewed by data only. `body_deadline_ms` (optional) bounds the
+  whole body. `request_timeout_ms` now means admission only (and a
+  buffered body).
+- **Drain admission.** An idle connection is woken, not cancelled: it
+  serves a request whose bytes reached the socket, or closes.
+- **Tests**: 8 more in `test_app.mojo` (21), and 2 more HTTP/2 checks
+  (`fields_must_be_utf8`, `async_binary_body`). The contract's 27
+  behaviour cases are for both cores.
 
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):

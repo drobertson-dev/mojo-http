@@ -81,7 +81,7 @@ def handle(req: Request, res: Response):
     elif path == "/echo":
         res.header("Content-Type", "application/octet-stream")
         res.header("X-Body-Len", String(req.body_len()))
-        res.text(req.body())
+        res.write_bytes(req.body_bytes())
     elif path == "/big":
         write_pattern(res, query_int(req, "n", 100000))
     elif path == "/headers":
@@ -170,7 +170,7 @@ __async def count_body(req: Request, res: Response) -> Int:
         if n <= 0:
             finish_count(res, acc, n)
             return 0
-        acc_add(acc, Int(req.chunk().unsafe_ptr()), n)
+        acc_add(acc, Int(req.chunk_bytes().unsafe_ptr()), n)
 
 
 __async def slow_count(req: Request, res: Response) -> Int:
@@ -182,7 +182,7 @@ __async def slow_count(req: Request, res: Response) -> Int:
         if n <= 0:
             finish_count(res, acc, n)
             return 0
-        acc_add(acc, Int(req.chunk().unsafe_ptr()), n)
+        acc_add(acc, Int(req.chunk_bytes().unsafe_ptr()), n)
 
 
 __async def echo_all(req: Request, res: Response) -> Int:
@@ -193,7 +193,7 @@ __async def echo_all(req: Request, res: Response) -> Int:
         return 0
     if r != 0:
         return 1
-    res.text(req.body())
+    res.write_bytes(req.body_bytes())
     return 0
 
 
@@ -205,7 +205,7 @@ __async def duplex(req: Request, res: Response) -> Int:
             return 1
         if n == 0:
             return 0
-        if __await res.send(req.chunk()) != 0:
+        if __await res.send_bytes(req.chunk_bytes()) != 0:
             return 1
 
 

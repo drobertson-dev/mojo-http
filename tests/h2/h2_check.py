@@ -774,13 +774,15 @@ def async_upload_beyond_max_body(port, tls):
 @check
 def async_reader_holds_the_window(port, tls):
     # The handler reads nothing for 500 ms: meanwhile the client can send no
-    # more than the stream's first window. Then it all gets through.
+    # more than the stream's initial window as the server advertised it
+    # (SETTINGS_INITIAL_WINDOW_SIZE, 65,535 if absent): no credit before
+    # consumption. Then it all gets through.
     c = Client(port, tls)
     body = pattern(400_000)
     c.send(c.headers(1, "/a/slow-count", "POST", end=False))
     t0 = time.time()
     early = upload(c, 1, body, until=lambda: time.time() - t0 > 0.3)
-    assert early <= 65535, early
+    assert early <= c.server_settings.get(4, 65535), (early, c.server_settings)
     rest = upload(c, 1, body[early:])
     assert early + rest == len(body)
     r = c.response(1, timeout=10)
@@ -822,6 +824,29 @@ def async_duplex(port, tls):
     c.send(DataFrame(1, b"", flags=["END_STREAM"]))
     r = c.response(1)
     assert r["rst"] is None and got == b"piece 0;piece 1;piece 2;", (r, got)
+
+
+@check
+def fields_must_be_utf8(port, tls):
+    # Request views are text: a field value that isn't UTF-8 makes the
+    # request malformed (RST_STREAM PROTOCOL_ERROR); valid UTF-8 is fine.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/req-header?name=x-v", extra=[("x-v", b"\xc0\xaf")]))
+    r = c.response(1)
+    assert r["rst"] == PROTOCOL_ERROR, r
+    c.send(c.headers(3, "/req-header?name=x-v", extra=[("x-v", "caf\u00e9")]))
+    r = c.response(3)
+    assert r["status"] == 200 and r["body"] == "caf\u00e9".encode(), r
+
+
+@check
+def async_binary_body(port, tls):
+    c = Client(port, tls)
+    body = bytes(range(256)) * 10
+    c.send(c.headers(1, "/a/echo", "POST", end=False))
+    upload(c, 1, body)
+    r = c.response(1)
+    assert r["status"] == 200 and r["body"] == body, (r["status"], len(r["body"]))
 
 
 @check

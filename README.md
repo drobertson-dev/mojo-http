@@ -44,7 +44,7 @@ __async def upload(req: Request, res: Response) -> Int:
         if n <= 0:
             res.text(String(total, " bytes"))
             return 0
-        total += n  # req.chunk() holds the n bytes
+        total += n  # req.chunk_bytes() holds the n bytes
 
 
 def main() raises:
@@ -71,7 +71,7 @@ written but has not been built or run.
 
 ```sh
 pixi install
-pixi run check                 # lint + all 173 tests
+pixi run check                 # lint + all 181 tests
 pixi run build-examples        # build/hello_server, echo_server, app_server
 ./build/hello_server 8080 4    # port, workers
 curl -i http://127.0.0.1:8080/

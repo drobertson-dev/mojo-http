@@ -1,0 +1,275 @@
+# Application contract, v1
+
+What an application may rely on, whichever server core runs it: mojo-http
+(release Mojo) or the http-mojo lab (its patched compiler). Each core
+implements it its own way; the user-visible behaviour, and the behaviour
+cases at the end, are shared.
+
+Status: proposed by mojo-http on 2026-10-26, after the lab's
+response to handoff 17. mojo-http implements all of it except child work
+(section 7). Points marked **(to agree)** wait for the lab.
+
+## 1. Portable surface
+
+An application imports the shared names from one facade package,
+**`http_app`** (the name is still **(to agree)**). It provides:
+- the handler types, `Handler` and `AsyncHandler`;
+- `App` and `Endpoint`;
+- `Request`, `Response` and `Context`;
+- `Router` and `serve`;
+- the result names `ERR_CLOSED`, `ERR_TIMED_OUT`, `ERR_CANCELLED`,
+  `ERR_MALFORMED`, `ERR_TOO_LARGE` and `ERR_BUSY`.
+
+Anything imported from elsewhere is specific to one core and needs an
+adapter. That covers runtime modules, sockets, channels, task spawning and
+server configuration.
+
+Handlers return status values: `Handler` returns nothing; `AsyncHandler`
+returns 0 for success, or nonzero to abort. Raising handlers and owned
+requests are allowed as extensions of one core. They must keep the same
+wire behaviour, and they don't change the shared signatures.
+
+## 2. Applications and their state
+
+- An application is a value whose type implements `App`. The server owns it
+  from `serve(app^, ...)` on.
+- **Each worker serves its own copy.** The copy is made on that worker before
+  it accepts, and destroyed there after its last connection. An instance is
+  therefore only ever touched by one thread: it may keep worker-local state,
+  and `endpoint` may change it.
+- `start(worker)` runs on the worker after the copy; `stop()` runs there at
+  the end. Both are optional.
+- Data shared between workers instead (a large immutable table, say) must
+  be immutable, and must outlive the server. That is the application's own
+  responsibility: the server doesn't check it, and `self` can't enforce it.
+  A core may share frozen route data internally as an optimisation, if the
+  result is indistinguishable.
+
+## 3. Endpoints
+
+`endpoint(req)` is called once per request, after its head and before its
+body. It returns one of two endpoints:
+- `Endpoint.call(h)`: the core buffers the whole body (up to `max_body`,
+  413 beyond), then calls `h(req, res)`. When `h` returns, the response is
+  sent with a Content-Length.
+- `Endpoint.task[h]()`: `h` starts at once, concurrently with the body
+  still arriving. It reads the body itself (section 4) and may send in
+  pieces (section 5).
+
+A synchronous endpoint's buffering counts as demanding the body, so
+`100 Continue` is sent when buffering starts. For an async endpoint it is
+sent on the handler's first read. An application that routes may record
+path parameters with `req.add_param(name, value)`; handlers read them with
+`req.param(name)`.
+
+## 4. Requests
+
+- **The head is text.** Method, target, path, query, field names and values,
+  and parameters are valid UTF-8. A request whose target or field values
+  aren't UTF-8 is rejected: 400 on HTTP/1.1, a malformed-request
+  RST_STREAM(PROTOCOL_ERROR) on HTTP/2.
+- **Head views stay valid until the request is over**, across body reads
+  included.
+- **The body is bytes.** `body_bytes()` and `chunk_bytes()` are the
+  canonical views. `body()` and `chunk()` return the same bytes as text,
+  but only if they are valid UTF-8; otherwise they are empty. A chunk can
+  end inside a character.
+- **`read()`** returns n > 0 when `chunk_bytes()` holds the next n bytes,
+  0 at the end of the body, or an error:
+
+  | Result | Meaning |
+  |---|---|
+  | `ERR_CLOSED` | the client closed or reset before the body ended (premature end included) |
+  | `ERR_TIMED_OUT` | section 8 |
+  | `ERR_CANCELLED` | the handler's task was cancelled |
+  | `ERR_MALFORMED` | bad chunked framing |
+  | `ERR_BUSY` | another task is reading this request |
+
+  Every error is distinct from the clean end. Each `read` replaces the
+  previous chunk.
+- **`read_body()`** collects the rest of the body: whatever `read` hasn't
+  handed out. It goes into `body_bytes()`. It returns 0, `ERR_TOO_LARGE` if
+  that rest is longer than `max_body` (only the rest counts), or an error
+  as for `read`. On a buffered body it returns 0 at once.
+- **Invalidation:**
+  - a chunk lasts until the next `read` or `read_body`, or the end of the
+    request;
+  - `body_bytes()` lasts until the end of the request;
+  - a `Request` kept past the end has no views (section 6).
+- **An unread body:**
+  - On HTTP/1.1 it is skipped if it is already buffered, and the
+    connection goes on to the next request. Otherwise the response closes
+    the connection, with a lingering close. Discarded bytes are never
+    parsed as another request.
+  - On HTTP/2 the stream is reset with RST_STREAM(NO_ERROR) once the
+    response is complete.
+
+## 5. Responses
+
+- **Open.** Until the response is committed, the handler may change it:
+  status 200 by default, fields, and a buffered body (`text` replaces it,
+  `write` and `write_bytes` append).
+  - The buffered body and the fields are bounded. mojo-http allows 64 MiB
+    and 64 KiB; the numbers are each core's own. Exceeding a bound turns
+    the response into a 500.
+  - Content-Length and connection-specific fields are the core's: a
+    handler's are refused. So are fields that would allow response
+    splitting.
+- **Committed.** The first `send` commits the response: the head goes out,
+  then the buffered body, then the sent bytes.
+  - `send("")` commits without adding anything; the buffered body still
+    goes out.
+  - After commitment, `status`, `header`, `text` and `write` have no
+    effect. `committed()` reports the state.
+  - Later sends are awaited and go out in order. Each send copies its
+    bytes before it can wait, so the source needn't outlive the call.
+  - A second task sending while one is waiting gets `ERR_BUSY`.
+  - Send errors: `ERR_CLOSED`, `ERR_TIMED_OUT` (the output stall limit),
+    `ERR_CANCELLED`, `ERR_BUSY`.
+- **Framing.**
+  - HTTP/1.1 uses chunked coding; HTTP/1.0 delimits the body by closing the
+    connection; HTTP/2 sends HEADERS without a content-length.
+  - HEAD, 204 and 304 responses send the head only; anything sent after it
+    is dropped.
+  - When the handler returns 0 the core ends the body exactly once. If it
+    never sent, the buffered response goes out with a Content-Length.
+- **Failure.**
+  - A nonzero return before commitment is a 500.
+  - After commitment, it closes the HTTP/1.1 connection or resets the
+    HTTP/2 stream (INTERNAL_ERROR). DATA still queued may be dropped
+    with the reset.
+  - A failure caused by cancellation, or by the client leaving, sends
+    nothing at all: no 500. The connection closes, or the stream is
+    already gone.
+
+## 6. Handles
+
+`Request`, `Response` and `Context` are small copyable handles.
+- A handle stays valid until its request is over: until the handler (or a
+  synchronous handler's producer) has returned and the response is done.
+- Used after that, it fails safely:
+  - views are empty;
+  - changes have no effect;
+  - `read` and `send` return `ERR_CLOSED`;
+  - `is_live()` is False, `committed()` is True, `context().cancelled()`
+    is True.
+- That holds even while the same connection, or a reused stream context,
+  serves another request. Each core keeps its control state alive long
+  enough to check, so the check never reads freed memory. mojo-http's
+  records live until the server is destroyed.
+- Handles are bound to their worker. Using one on another thread, or after
+  the server is destroyed, is not supported.
+
+## 7. Context
+
+`req.context()` provides runtime services on the request's own worker,
+without exposing a worker, executor or task ID:
+- `now_ns()`;
+- `__await sleep_ms(ms)` and `__await sleep_until(ns)`, which return
+  OK, or CANCELLED if the task was cancelled;
+- `cancelled()`.
+
+**Child work (to agree, v2):** structured child tasks scoped to the
+request, cancelled and joined when it ends. Both cores are building child
+scopes now. Until then, spawning is core-specific.
+
+## 8. Time limits
+
+| Name | Meaning |
+|---|---|
+| `request_timeout_ms` | admission: the head (and a synchronous endpoint's whole body) must arrive within this, once the first byte arrived; 408 beyond |
+| `body_idle_timeout_ms` | an async body read fails with `ERR_TIMED_OUT` after waiting this long with no body bytes arriving |
+| `body_deadline_ms` | optional (0: none): the whole body must arrive within this, counted from the head; reads fail with `ERR_TIMED_OUT` after it |
+| `write_timeout_ms` | output: a send, or the response, stalled this long fails (`ERR_TIMED_OUT`; the connection closes, or the stream is reset) |
+| `idle_timeout_ms` | a keep-alive connection with no request in progress |
+| shutdown `grace_ms` | section 10 |
+
+More on the body idle timer:
+- The idle limit runs while a read waits. It is renewed by body data
+  arriving, not by framing alone and not by calling `read` again.
+- Time the handler spends between reads doesn't count: the client can't
+  send while it isn't read (flow control).
+- The names of the configuration fields are **(to agree)**; the meanings
+  are the contract. A handler deadline (cancel after a time) is not in v1.
+
+## 9. Flow control and bounds
+
+- **HTTP/2 credit follows consumption.** A stream's window reopens as its
+  handler takes bytes. Unread bytes plus the open window stay within the
+  stream's window size; for `read_body`, within `max_body`. Tests use the
+  windows the server advertised, never a fixed size.
+- **Every queue is bounded:**
+  - concurrent streams (MAX_STREAMS, refused beyond);
+  - request fields (`max_head`), and response fields and buffered bodies
+    (section 5);
+  - unsent response data per stream (a send waits);
+  - path parameters (32 per request);
+  - one chunk per read, and one connection-wide body budget for buffered
+    bodies.
+
+## 10. Shutdown
+
+- **`shutdown(grace_ms)` drains the server:**
+  - It stops admission, and the listening socket closes once every worker
+    has stopped accepting.
+  - Connections with no request in progress close.
+  - Admitted requests finish: their responses close the connection, and
+    HTTP/2 connections get GOAWAY(NO_ERROR) and finish their streams.
+  - At the deadline, the remaining work is cancelled cooperatively, and the
+    core joins its cleanup.
+  - A handler that never reaches a wait can't be stopped by either core.
+- **The admission boundary:**
+  - On HTTP/1.1, a request whose bytes have reached the server's socket
+    when its connection notices the drain is admitted. A connection that
+    finds nothing closes.
+  - On HTTP/2, streams up to GOAWAY's last-stream-id are admitted; later
+    ones are ignored.
+- **The drain signal is not cancellation.** Admitted requests aren't
+  cancelled until the deadline.
+- `stop()` cancels everything at once.
+
+## 11. Shared behaviour cases
+
+Each core runs these with its own tests, under the same names. mojo-http's
+are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
+(HTTP/2, raw frames; `async_*`, `fields_must_be_utf8`).
+
+| Case | Behaviour |
+|---|---|
+| A1 response-after-await | an async handler awaits, then answers with a Content-Length; keep-alive continues |
+| A2 streamed-response | first send commits with the buffered prefix; pieces in order; then the next request on the connection |
+| A3 large-body-streamed | a body many times `max_body`, read piece by piece, length and hash exact |
+| A4 chunked-body-streamed | chunked with extensions and trailers, read piece by piece; the pipelined request after it is answered |
+| A5 read-body-limits | `read_body` within `max_body` echoes; past it `ERR_TOO_LARGE` (413) for Content-Length and chunked |
+| A6 unread-body | buffered remainder skipped (keep-alive goes on); remainder in flight closes (HTTP/1.1) / resets with NO_ERROR (HTTP/2) |
+| A7 handler-failure | nonzero before commit: 500; after: the connection closes or the stream is reset |
+| A8 continue-on-first-read | `100 Continue` precedes the response, sent at the handler's first read |
+| A9 head-of-streamed | HEAD of a streamed resource: the head only, then keep-alive |
+| A10 worker-not-blocked | an async handler waiting doesn't delay other connections on its worker |
+| A11 commitment | after `send("")`, status/field/body changes have no effect; `committed()` False then True |
+| A12 response-bounds | a buffered body past the bound becomes a 500 |
+| A13 concurrent-ops | a second reader while one waits gets `ERR_BUSY` |
+| A14 stale-handles | a handle used after its request (while the connection serves the next) sees nothing and gets `ERR_CLOSED` |
+| A15 bytes-and-text | a non-UTF-8 body comes back intact through `body_bytes()`, `body()` is empty; a non-UTF-8 target or field value is rejected, valid UTF-8 is accepted |
+| A16 context | `context().sleep_ms` waits, `cancelled()` is False during the request |
+| A17 body-idle-and-deadline | a stalled body read fails with `ERR_TIMED_OUT` after the idle limit; a trickling body is fine; `body_deadline_ms` cuts a slow one |
+| A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |
+| A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
+| R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`; GET answers HEAD |
+| S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |
+| S2 shutdown-grace | past the grace period the handler is cancelled and the connection closes without a 500 |
+| H1 async-responses (HTTP/2) | A1, A2 and A7 over streams; the connection stays up |
+| H2 window-follows-consumption | a handler that doesn't read keeps the client within the advertised initial stream window |
+| H3 duplex | each piece of the body comes back before the next is sent |
+| H4 reset-while-reading | RST_STREAM while the handler reads; the connection stays healthy |
+| H5 graceful-shutdown (HTTP/2) | GOAWAY(NO_ERROR); the stream in progress completes |
+
+## 12. Not in v1
+
+These are left for later:
+- child work (section 7);
+- response trailers;
+- a handler deadline;
+- middleware;
+- an event-style adapter (ASGI-like messages);
+- WebSockets and extended CONNECT.

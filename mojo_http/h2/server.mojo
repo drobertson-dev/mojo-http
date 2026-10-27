@@ -51,7 +51,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.parser import eq_ignore_case
+from mojo_http.http.parser import eq_ignore_case, utf8_valid
 from mojo_http.http.response import reason_phrase, unix_time_seconds
 from mojo_http.http.server import (
     Conn,
@@ -59,10 +59,16 @@ from mojo_http.http.server import (
     Request,
     Response,
     Stream,
+    ERR_TOO_LARGE,
+    _buf,
+    _collect_begin,
     _conn,
     _count_request,
     _ctx,
     _no_stream,
+    _req,
+    _req_end,
+    _res,
     _resolve_endpoint,
     _stream_result,
 )
@@ -489,6 +495,11 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
     sc[].stream_quiet = False
     sc[].body_streamed = False
     sc[].body_done = False
+    sc[].body_collected = False
+    sc[].resp_overflow = False
+    sc[].read_busy = False
+    sc[].send_busy = False
+    sc[].wait_since = -1
     sc[].chunk_len = 0
     sc[].params.clear()
     return addr
@@ -497,7 +508,14 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
 @no_inline
 def _ctx_put(h: H2Ptr, addr: Int):
     var sc = _conn(addr)
-    if len(h[].pool) < _POOL_MAX and sc[].inbuf.cap <= _POOL_BUF_MAX and sc[].resp_body.cap <= _POOL_BUF_MAX:
+    _req_end(addr)
+    var collected = _buf(sc[].body_buf)[].cap if sc[].body_buf != 0 else 0
+    if (
+        len(h[].pool) < _POOL_MAX
+        and sc[].inbuf.cap <= _POOL_BUF_MAX
+        and sc[].resp_body.cap <= _POOL_BUF_MAX
+        and collected <= _POOL_BUF_MAX
+    ):
         h[].pool.append(addr)
     else:
         _ctx_free(addr)
@@ -505,6 +523,7 @@ def _ctx_put(h: H2Ptr, addr: Int):
 
 @no_inline
 def _ctx_free(addr: Int):
+    _req_end(addr)
     var sc = _conn(addr)
     sc.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=sc).unsafe_with_layout(Layout[Conn].single()))
@@ -734,10 +753,14 @@ def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
     for k in range(nl):
         if _bad_name_byte(_b(base + no + k)):
             return False
+    var high = False
     for k in range(vl):
         var c = _b(base + vo + k)
         if c == 0 or c == 10 or c == 13:
             return False
+        high = high or c >= 0x80
+    if high and not utf8_valid(base + vo, vl):
+        return False  # request views are text
     if vl > 0:
         var first = _b(base + vo)
         var last = _b(base + vo + vl - 1)
@@ -794,6 +817,8 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
         if nl > 0 and _b(base + no) == 0x3A:
             if regular:
                 return False  # pseudo-header after a regular field
+            if not utf8_valid(base + vo, vl):
+                return False
             if _eq(base + no, nl, ":method"):
                 if method >= 0 or vl == 0:
                     return False
@@ -999,7 +1024,9 @@ def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
     s[].task = True
     s[].deadline = -1
     s[].producing = True
-    sc[].stream_task = sc[].endpoint._spawn(Request(s[].ctx), Response(s[].ctx))
+    sc[].wait_since = -1
+    sc[].body_start = _now(h)
+    sc[].stream_task = sc[].endpoint._spawn(_req(s[].ctx), _res(s[].ctx))
 
 
 def _request_done(h: H2Ptr, i: Int):
@@ -1075,8 +1102,13 @@ def _dispatch(h: H2Ptr, i: Int):
     sc[].streamer = _no_stream
     sc[].keep_alive = True
     sc[].body_len = s[].body
-    sc[].endpoint._call(Request(s[].ctx), Response(s[].ctx))
+    sc[].endpoint._call(_req(s[].ctx), _res(s[].ctx))
     cx[].requests += 1
+    if sc[].resp_overflow:
+        h[].body_bytes -= s[].body
+        s[].body = 0
+        _simple(h, i, 500)
+        return
     h[].body_bytes -= s[].body  # read by now (the bytes stay until the stream ends)
     s[].body = 0
     if not sc[].keep_alive:
@@ -1117,7 +1149,7 @@ def _respond(h: H2Ptr, i: Int):
         return
     s[].end_pending = not streaming
     if streaming and not s[].task:
-        sc[].stream_task = sc[].streamer(Stream(s[].ctx))
+        sc[].stream_task = sc[].streamer(Stream(sc[].ctl, sc[].ctl_gen))
         s[].producing = True
 
 
@@ -1605,7 +1637,7 @@ def _reap(h: H2Ptr) -> Bool:
             _release(h, i)
         elif s[].task and not s[].head_sent:
             # An async handler that never sent: its response, buffered.
-            if not ok:
+            if not ok or sc[].resp_overflow:
                 _simple(h, i, 500)
             else:
                 sc[].streaming = sc[].stream_quiet
@@ -1746,26 +1778,38 @@ def h2_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
             sc[].inbuf.end -= n
             sc[].chunk_len = 0
         if all:
-            sc[].body_len = 0
+            _collect_begin(sc)
     var avail = sc[].inbuf.end - hl
-    if all:
-        sc[].body_len = avail
-        if avail > h[].max_body:
-            return -413
-    elif avail > 0:
-        sc[].chunk_len = avail
+    if avail > 0:
+        sc[].wait_since = -1  # progress
+        if not all:
+            sc[].chunk_len = avail
+            _credit(h, s, sc, all)
+            return avail
+        if sc[].body_len + avail > h[].max_body:
+            return ERR_TOO_LARGE
+        _buf(sc[].body_buf)[].append(sc[].inbuf.ptr() + hl, avail)
+        sc[].body_len += avail
+        sc[].inbuf.end = hl
     _credit(h, s, sc, all)
-    if not all and avail > 0:
-        return avail
     if sc[].body_done:
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
+    var cfg = _ctx(sc[].ctx)[].config
+    var now = _now(h)
+    if sc[].wait_since < 0:
+        sc[].wait_since = now
+    var deadline = sc[].wait_since + cfg.body_idle_timeout_ms * 1_000_000
+    if cfg.body_deadline_ms > 0:
+        deadline = min(deadline, sc[].body_start + cfg.body_deadline_ms * 1_000_000)
+    if deadline <= now:
+        return ERR_TIMED_OUT
     var tok = ex[].begin_wait()
     s[].waiter_rec = tok.rec
     s[].waiter_gen = tok.gen
     s[].waiter_seq = tok.seq
-    ex[].arm_timer(_now(h) + h[].request_ns, tok)
+    ex[].arm_timer(deadline, tok)
     return IO_PENDING
 
 

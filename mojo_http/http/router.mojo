@@ -17,8 +17,8 @@ HEAD. A path that some route matches with another method gets 405 with an
 `Allow` field; one that no route matches goes to the fallback (404 unless
 set with `fallback`).
 
-Add every route before serving: the router is shared by the workers and
-read-only from then on.
+Add every route before serving: each worker serves its own copy, so a
+route added to the original afterwards reaches no worker.
 """
 
 from .app import App, AsyncHandler, Endpoint
@@ -77,7 +77,7 @@ struct Router(App):
     var _arena: List[UInt8]
     """Every string the router keeps: methods, patterns, parameter names,
     `Allow` values. Requests get views of it (parameter names), which stay
-    valid because the router no longer changes once it serves."""
+    valid because a worker's copy no longer changes once it serves."""
     var _routes: List[_Route]
     var _segs: List[Int]
     var _fallback: Endpoint
@@ -240,7 +240,7 @@ struct Router(App):
             return True
         return head and _same(m, r.method_len, Int("GET".ptr()), 3)
 
-    def endpoint(self, req: Request) -> Endpoint:
+    def endpoint(mut self, req: Request) -> Endpoint:
         var path = req.path()
         var p = Int(path.unsafe_ptr())
         var n = path.byte_length()

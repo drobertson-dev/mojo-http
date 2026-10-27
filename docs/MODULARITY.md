@@ -52,9 +52,11 @@ runtime today, and the runtime can be used without HTTP.
    state in step-function records with owned buffers (runtime R1) already
    points that way.
 2. **A server/application spec**, the Mojo equivalent of ASGI. *Done
-   2026-10-26 (M10), except lifecycle hooks and response trailers:* `App`,
-   `Endpoint`, async handlers with bodies read as they arrive and responses
-   sent in pieces, bound at compile time; see `docs/PLAN.md`, Milestone 10.
+   2026-10-26 (M10), except response trailers and child work:* `App`
+   (worker-local copies with start/stop hooks), `Endpoint`, async handlers
+   with bodies read as they arrive and responses sent in pieces, a request
+   context, bound at compile time. The contract both server cores implement
+   is `docs/APP-CONTRACT.md`; see `docs/PLAN.md`, Milestone 10.
    - lifecycle hooks (startup, shutdown) and a per-connection scope;
    - a request head view, a body as a stream of chunks, and a response
      written as head, body chunks and end (with trailers);

@@ -33,6 +33,49 @@ def _byte(p: Int, i: Int) -> UInt8:
 
 
 @always_inline
+def utf8_valid(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p` are well-formed UTF-8 (RFC 3629: no
+    overlong forms, surrogates or code points past U+10FFFF)."""
+    var i = 0
+    while i < n:
+        var c = Int(_byte(p, i))
+        if c < 0x80:
+            i += 1
+            continue
+        var need: Int
+        var lo = 0x80
+        var hi = 0xBF
+        if c >= 0xC2 and c <= 0xDF:
+            need = 1
+        elif c >= 0xE0 and c <= 0xEF:
+            need = 2
+            if c == 0xE0:
+                lo = 0xA0
+            elif c == 0xED:
+                hi = 0x9F
+        elif c >= 0xF0 and c <= 0xF4:
+            need = 3
+            if c == 0xF0:
+                lo = 0x90
+            elif c == 0xF4:
+                hi = 0x8F
+        else:
+            return False
+        if i + need >= n:
+            return False
+        var k = 1
+        while k <= need:
+            var d = Int(_byte(p, i + k))
+            if k == 1:
+                if d < lo or d > hi:
+                    return False
+            elif d < 0x80 or d > 0xBF:
+                return False
+            k += 1
+        i += need + 1
+    return True
+
+
 def _is_tchar(c: UInt8) -> Bool:
     """RFC 9110 token character."""
     if c >= UInt8(ord("a")) and c <= UInt8(ord("z")):
@@ -234,15 +277,19 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     h.method_len = i
     i += 1
     var t0 = i
+    var high = False
     while i < end:
         var c = _byte(p, i)
         if c == SP:
             break
         if c < UInt8(33) or c == UInt8(127):
             return -400
+        high = high or c >= UInt8(128)
         i += 1
     if i == t0 or i >= end:
         return -400
+    if high and not utf8_valid(p + t0, i - t0):
+        return -400  # views of the target are text
     h.target_off = t0
     h.target_len = i - t0
     i += 1
@@ -286,11 +333,15 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         i += 1
         # value up to CRLF
         var v0 = i
+        var vhigh = False
         while i < end and _byte(p, i) != CR:
             var c = _byte(p, i)
             if (c < UInt8(32) and c != HTAB) or c == UInt8(127):
                 return -400
+            vhigh = vhigh or c >= UInt8(128)
             i += 1
+        if vhigh and not utf8_valid(p + v0, i - v0):
+            return -400  # obs-text that isn't UTF-8: field views are text
         if i + 1 >= end or _byte(p, i + 1) != LF:
             return -400
         var v_off = v0

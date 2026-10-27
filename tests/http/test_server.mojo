@@ -38,7 +38,7 @@ def handler(req: Request, res: Response):
         res.header("Content-Type", "text/plain")
         res.text("Hello")
     elif path == "/echo":
-        res.text(req.body())
+        res.write_bytes(req.body_bytes())
     elif path == "/query":
         res.text(req.query())
     elif path == "/header":
