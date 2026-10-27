@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "app_server",
+      "runtimeExecutable": "./build/app_server",
+      "runtimeArgs": ["8080", "2"],
+      "port": 8080
+    }
+  ]
+}

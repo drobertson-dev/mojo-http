@@ -3,7 +3,7 @@
 # graceful shutdown.
 #
 #   pixi run mojo build -I . examples/app_server.mojo -o build/app_server
-#   ./build/app_server 8080 4          # port, workers
+#   ./build/app_server 8080 4          # port, workers; then open http://127.0.0.1:8080/
 #   ./build/app_server 8080 4 30       # ...then shut down gracefully after 30 s
 #   curl http://127.0.0.1:8080/users/42
 #   curl http://127.0.0.1:8080/slow                  # answered after 100 ms
@@ -18,9 +18,40 @@ from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, 
 from mojo_http.runtime import sleep_ms
 
 
+comptime INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mojo-http</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; color: #1d1d1f; background: #fff; }
+  code { background: #f2f2f2; padding: 0 .3em; border-radius: 4px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #eee; }
+    code { background: #222; }
+    a { color: #8ab4f8; }
+  }
+</style>
+</head>
+<body>
+<h1>Hello from mojo-http</h1>
+<p>This page comes from a native Mojo server: its own scheduler, kqueue or
+epoll I/O, HTTP/1.1 and HTTP/2, TLS 1.3. No Python, no libuv.</p>
+<ul>
+  <li><a href="/users/42">/users/42</a>: a route with a parameter</li>
+  <li><a href="/slow">/slow</a>: an async handler that waits 100 ms first</li>
+  <li><a href="/events">/events</a>: a streamed response, a line every 200 ms</li>
+</ul>
+<p>Uploads of any size: <code>curl --data-binary @file http://127.0.0.1:8080/upload</code></p>
+</body>
+</html>
+"""
+
+
 def index(req: Request, res: Response):
-    res.header("Content-Type", "text/plain")
-    res.text("Hello, World!")
+    res.header("Content-Type", "text/html; charset=utf-8")
+    res.text(INDEX_HTML)
 
 
 def user(req: Request, res: Response):
