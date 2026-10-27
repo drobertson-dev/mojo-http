@@ -83,7 +83,7 @@ from mojo_http.runtime.io import (
 )
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
-from .app import App, Endpoint, FnApp, Resolver, _resolve
+from .app import App, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
 from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
@@ -148,15 +148,82 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var body_deadline_ms: Int
     """If nonzero, an async handler's body must be complete this long after
     its head arrived; reads fail after that (ERR_TIMED_OUT)."""
+    var max_connections: Int
+    """If nonzero, at most this many open connections, shared out evenly
+    between the workers (a worker at its share stops accepting; further
+    clients wait in the listen backlog)."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0)
 
 
 # --------------------------------------------------------------------------
 # Per-worker context and per-connection state
 # --------------------------------------------------------------------------
+
+
+struct _Stats(Movable):
+    """One worker's counters: written by that worker, read by `stats()`
+    from any thread (relaxed atomics)."""
+
+    var accepted: Atomic[Int]
+    var closed: Atomic[Int]
+    var requests: Atomic[Int]
+    var aborted: Atomic[Int]
+    var body_bytes: Atomic[Int]
+    var s1xx: Atomic[Int]
+    var s2xx: Atomic[Int]
+    var s3xx: Atomic[Int]
+    var s4xx: Atomic[Int]
+    var s5xx: Atomic[Int]
+
+    def __init__(out self):
+        self.accepted = Atomic[Int](0)
+        self.closed = Atomic[Int](0)
+        self.requests = Atomic[Int](0)
+        self.aborted = Atomic[Int](0)
+        self.body_bytes = Atomic[Int](0)
+        self.s1xx = Atomic[Int](0)
+        self.s2xx = Atomic[Int](0)
+        self.s3xx = Atomic[Int](0)
+        self.s4xx = Atomic[Int](0)
+        self.s5xx = Atomic[Int](0)
+
+
+comptime _StatsPtr = Pointer[_Stats, MutUntrackedOrigin]
+
+
+@always_inline
+def _bump(mut a: Atomic[Int], n: Int):
+    _ = a.fetch_add[ordering=Ordering.RELAXED](n)
+
+
+@fieldwise_init
+struct ServerStats(ImplicitlyCopyable, Writable):
+    """Totals over every worker since the server started (`HttpServer.stats`)."""
+
+    var connections: Int
+    """Open now."""
+    var accepted: Int
+    var requests: Int
+    """Requests finished (complete or aborted)."""
+    var aborted: Int
+    var body_bytes: Int
+    """Response body bytes handed to connections."""
+    var s1xx: Int
+    var s2xx: Int
+    var s3xx: Int
+    var s4xx: Int
+    var s5xx: Int
+    """Complete responses by status class."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "connections=", self.connections, " accepted=", self.accepted, " requests=", self.requests,
+            " 2xx=", self.s2xx, " 3xx=", self.s3xx, " 4xx=", self.s4xx, " 5xx=", self.s5xx,
+            " aborted=", self.aborted, " body_bytes=", self.body_bytes,
+        )
 
 
 struct ServerCtx(Movable):
@@ -192,6 +259,13 @@ struct ServerCtx(Movable):
     """This worker's request control records (owned by `_ServeArgs`)."""
     var app_drop: def(Int) thin -> None
     """Stops and frees this worker's application instance."""
+    var response_hook: ResponseHook
+    var stats: Int
+    """This worker's `_Stats` (owned by `_ServeArgs`)."""
+    var conn_cap: Int
+    """This worker's share of max_connections (0: no limit)."""
+    var slot_wait: WaitToken
+    """The accept loop waiting for a connection to close (at the cap)."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -214,6 +288,10 @@ struct ServerCtx(Movable):
         self.watch = WaitToken(0, 0, 0)
         self.ctl_pool = 0
         self.app_drop = _no_app_drop
+        self.response_hook = _no_hook
+        self.stats = 0
+        self.conn_cap = 0
+        self.slot_wait = WaitToken(0, 0, 0)
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -340,6 +418,12 @@ struct Conn(Movable):
     waiting)."""
     var body_start: Int
     """When an async handler's request head arrived (for body_deadline_ms)."""
+    var req_start: Int
+    """When the request's head was parsed (`ResponseInfo.duration_ns`)."""
+    var resp_bytes: Int
+    """Response body bytes handed to the connection so far."""
+    var resp_done: Bool
+    """The response was produced completely (`ResponseInfo.complete`)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -399,6 +483,9 @@ struct Conn(Movable):
         self.send_busy = False
         self.wait_since = -1
         self.body_start = 0
+        self.req_start = 0
+        self.resp_bytes = 0
+        self.resp_done = False
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -506,6 +593,9 @@ def _req_begin(ca: Int):
     _ctl(k)[].conn = ca
     c[].ctl = k
     c[].ctl_gen = _ctl(k)[].gen
+    c[].req_start = exec_at(cx[].executor)[].now()
+    c[].resp_bytes = 0
+    c[].resp_done = False
 
 
 @no_inline
@@ -515,7 +605,27 @@ def _req_end(ca: Int):
     var k = c[].ctl
     if k == 0:
         return
-    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=_ctx(c[].ctx)[].ctl_pool)
+    var cx = _ctx(c[].ctx)
+    var info = ResponseInfo(
+        c[].status, c[].resp_bytes, exec_at(cx[].executor)[].now() - c[].req_start, c[].resp_done
+    )
+    var st = _StatsPtr(unsafe_from_address=cx[].stats)
+    _bump(st[].requests, 1)
+    _bump(st[].body_bytes, c[].resp_bytes)
+    if not c[].resp_done:
+        _bump(st[].aborted, 1)
+    elif c[].status < 200:
+        _bump(st[].s1xx, 1)
+    elif c[].status < 300:
+        _bump(st[].s2xx, 1)
+    elif c[].status < 400:
+        _bump(st[].s3xx, 1)
+    elif c[].status < 500:
+        _bump(st[].s4xx, 1)
+    else:
+        _bump(st[].s5xx, 1)
+    cx[].response_hook(cx[].app, Request(k, c[].ctl_gen), info)
+    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=cx[].ctl_pool)
     _ctl(k)[].gen += 1
     _ctl(k)[].conn = 0
     _ctl(k)[].next = pool[].free
@@ -1158,6 +1268,7 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
         elif n <= 0 or c[].stream_quiet:
             return 0  # an empty chunk would terminate the body
         if n > 0 and not c[].stream_quiet:
+            c[].resp_bytes += n
             if c[].stream_chunked:
                 c[].stream_out.append_hex(n)
                 c[].stream_out.append_str("\r\n")
@@ -1406,6 +1517,8 @@ def _assemble(c: ConnPtr):
     c[].out.append_str("\r\n")
     if not bodyless and not c[].is_head:
         c[].out.append(c[].resp_body.read_ptr(), c[].resp_body.readable())
+        c[].resp_bytes = c[].resp_body.readable()
+    c[].resp_done = not c[].streaming
 
 
 @no_inline
@@ -1431,6 +1544,8 @@ def _assemble_stream_head(c: ConnPtr):
     c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
     c[].out.append_str("\r\n")
     var first = c[].resp_body.readable()
+    if not c[].is_head:
+        c[].resp_bytes = first
     if first > 0 and not c[].is_head:
         if c[].stream_chunked:
             c[].out.append_hex(first)
@@ -1460,6 +1575,8 @@ def _begin_streamed_response(c: ConnPtr):
 
 def _error_response(c: ConnPtr, code: Int):
     """Queue a minimal error response and close afterwards."""
+    if c[].ctl == 0:
+        _req_begin(Int(c))  # counted and reported like any request
     c[].keep_alive = False
     c[].unread = True
     c[].status = code
@@ -1583,6 +1700,7 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
             c[].keep_alive = False  # failed, or a close-delimited body
         if ok and c[].stream_chunked and not c[].stream_quiet:
             c[].out.append_str("0\r\n\r\n")
+        c[].resp_done = ok
         c[].state = S_WRITE
     elif not ok:
         _error_response(c, 500)
@@ -1866,6 +1984,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].out.append_str("0\r\n\r\n")
             else:
                 c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
+            c[].resp_done = ok
             c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
             c[].state = S_WRITE
         elif st == S_WRITE:
@@ -1957,8 +2076,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     var addr = Int(a^.unsafe_leak())
     var c = _conn(addr)
     var ex = exec_at(cx[].executor)
-    cx[].connections += 1
-    cx[].holders += 1
+    _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].accepted, 1)
     c[].reg = len(cx[].conns)
     cx[].conns.append(addr)
     c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
@@ -1976,6 +2094,10 @@ def _conn_free(addr: Int):
     var cx = _ctx(ctx)
     cx[].connections -= 1
     _req_end(addr)
+    _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
+    if cx[].slot_wait.rec != 0 and cx[].connections < cx[].conn_cap:
+        _ = exec_at(cx[].executor)[].wake(cx[].slot_wait, WAKE_NOTIFY)
+        cx[].slot_wait = WaitToken(0, 0, 0)
     var last = cx[].conns.pop()
     if last != addr:
         cx[].conns[c[].reg] = last
@@ -2011,6 +2133,9 @@ struct _ServeArgs(Movable):
     var workers: Int
     var pools: Int
     """`workers` _CtlPools, one per worker, freed after the workers stop."""
+    var stats: Int
+    """`workers` _Stats, one per worker."""
+    var response_hook: ResponseHook
     var config: ServerConfig
     var tx: TransportOps
     var tx_config: Int
@@ -2047,6 +2172,11 @@ struct _ServeArgs(Movable):
         for i in range(workers):
             m.unsafe_ptr().unsafe_offset(i).unsafe_write(_CtlPool())
         self.pools = Int(m^.unsafe_leak())
+        var st = alloc(Layout[_Stats](count=workers))
+        for i in range(workers):
+            st.unsafe_ptr().unsafe_offset(i).unsafe_write(_Stats())
+        self.stats = Int(st^.unsafe_leak())
+        self.response_hook = _no_hook
         self.config = config
         self.tx = tx
         self.tx_config = tx_config
@@ -2079,6 +2209,11 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     var cx = _ctx(Int(mem.unsafe_ptr()))
     cx[].app_drop = a[].app_drop
     cx[].ctl_pool = a[].pools + worker * size_of[_CtlPool]()
+    cx[].stats = a[].stats + worker * size_of[_Stats]()
+    cx[].response_hook = a[].response_hook
+    var cap = a[].config.max_connections
+    if cap > 0:
+        cx[].conn_cap = max(1, (cap + a[].workers - 1) // a[].workers)
     return Int(mem^.unsafe_leak())
 
 
@@ -2108,6 +2243,49 @@ def _ctx_start(ctx: Int):
     var ex = exec_at(cx[].executor)
     cx[].accept_task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
     cx[].holders += 1
+
+
+@no_inline
+def _admit(ctx: Int):
+    """A connection was accepted: it counts (and holds the context) from
+    now, before its task first runs, so the next cap check sees it."""
+    var cx = _ctx(ctx)
+    cx[].connections += 1
+    cx[].holders += 1
+
+
+@no_inline
+def _slot_step(ctx: Int, resumed: Bool) -> Int:
+    """0 when this worker may accept another connection (under its share of
+    max_connections), ERR_CANCELLED, or IO_PENDING (woken when one closes)."""
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    if resumed:
+        cx[].slot_wait = WaitToken(0, 0, 0)
+        var w = io_wake_check(cx[].executor)
+        if w == ERR_CANCELLED:
+            return w
+    if cx[].conn_cap == 0 or cx[].connections < cx[].conn_cap:
+        return 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    cx[].slot_wait = ex[].begin_wait()
+    return IO_PENDING
+
+
+struct _ConnSlot:
+    var ctx: Int
+
+    def __init__(out self, ctx: Int):
+        self.ctx = ctx
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _slot_step(self.ctx, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_ctx(self.ctx)[].executor))
+            code = _slot_step(self.ctx, True)
+        return code
 
 
 @no_inline
@@ -2213,8 +2391,14 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
     _ctx_start(ctx)
     spawn(_http_supervisor(ctx)).detach()
     while True:
+        if __await _ConnSlot(ctx) != 0:
+            l.close()  # cancelled while at the connection cap
+            _stop_accepting(args)
+            _ctx_release(ctx)
+            return 0
         var a = __await l.accept()
         if a.ok():
+            _admit(ctx)
             spawn(_serve_conn(a.stream.src, a.stream.gen, ctx)).detach()
         elif a.err == ERR_CANCELLED:
             # `stop` (everything is cancelled) or `shutdown` (the
@@ -2255,6 +2439,10 @@ def _app_drop[A: App](addr: Int):
 
 
 def _no_app_drop(addr: Int):
+    pass
+
+
+def _no_hook(app: Int, req: Request, info: ResponseInfo):
     pass
 
 
@@ -2375,6 +2563,7 @@ struct HttpServer(Movable):
         a.unsafe_ptr().unsafe_write(
             _ServeArgs(listener.fd, app_addr, apps^, _app_start[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
         )
+        a.unsafe_ptr()[].response_hook = _on_response[A]
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -2402,6 +2591,28 @@ struct HttpServer(Movable):
                 break
         self.group.drain()
 
+    def stats(self) -> ServerStats:
+        """Totals over every worker so far (safe from any thread while the
+        server is alive; each counter is read on its own, so a snapshot
+        taken under load may be off by the requests in flight)."""
+        var p = _ArgsPtr(unsafe_from_address=self._args)
+        var t = ServerStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var closed = 0
+        for i in range(p[].workers):
+            var st = _StatsPtr(unsafe_from_address=p[].stats).unsafe_offset(i)
+            t.accepted += st[].accepted.load[ordering=Ordering.RELAXED]()
+            closed += st[].closed.load[ordering=Ordering.RELAXED]()
+            t.requests += st[].requests.load[ordering=Ordering.RELAXED]()
+            t.aborted += st[].aborted.load[ordering=Ordering.RELAXED]()
+            t.body_bytes += st[].body_bytes.load[ordering=Ordering.RELAXED]()
+            t.s1xx += st[].s1xx.load[ordering=Ordering.RELAXED]()
+            t.s2xx += st[].s2xx.load[ordering=Ordering.RELAXED]()
+            t.s3xx += st[].s3xx.load[ordering=Ordering.RELAXED]()
+            t.s4xx += st[].s4xx.load[ordering=Ordering.RELAXED]()
+            t.s5xx += st[].s5xx.load[ordering=Ordering.RELAXED]()
+        t.connections = t.accepted - closed
+        return t
+
     def join(mut self) -> Int:
         var failures = self.group.join()
         return failures
@@ -2416,6 +2627,10 @@ struct HttpServer(Movable):
         for i in range(p[].workers):
             pools.unsafe_offset(i).unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=pools).unsafe_with_layout(Layout[_CtlPool](count=p[].workers)))
+        var stats = _StatsPtr(unsafe_from_address=p[].stats)
+        for i in range(p[].workers):
+            stats.unsafe_offset(i).unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=stats).unsafe_with_layout(Layout[_Stats](count=p[].workers)))
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
         self._app_free(self._app)

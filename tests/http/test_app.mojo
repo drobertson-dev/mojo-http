@@ -4,11 +4,23 @@
 # test_server.mojo.
 
 from std.atomic import Atomic, Ordering
+from std.os import remove
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep
 
-from mojo_http.http import App, Endpoint, ERR_BUSY, HttpServer, Request, Response, Router, ServerConfig
+from mojo_http.http import (
+    AccessLog,
+    App,
+    Endpoint,
+    ERR_BUSY,
+    HttpServer,
+    Request,
+    Response,
+    ResponseInfo,
+    Router,
+    ServerConfig,
+)
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
 from mojo_http.net import connect
@@ -1151,6 +1163,132 @@ def test_repeated_shutdown_only_shortens() raises:
     assert_true(shortened >= 200 and shortened < 1500, String(shortened))
     # 200 ms, then 5 s: the first deadline stands.
     assert_true(kept >= 150 and kept < 1500, String(kept))
+
+
+struct Recording(App):
+    """The test app, recording what `on_response` sees (one worker)."""
+
+    var router: Router
+    var sink: Int
+    """A List[String] on the heap."""
+
+    def __init__(out self, sink: Int):
+        self.router = build_app()
+        self.sink = sink
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        return self.router.endpoint(req)
+
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=self.sink)[].append(
+            String(req.method(), " ", req.path(), " ", info.status, " ", info.body_bytes, " ", info.complete)
+        )
+
+
+def test_response_hook_and_stats() raises:
+    var mem = alloc(Layout[List[String]].single())
+    mem.unsafe_ptr().unsafe_write(List[String]())
+    var sink = mem^.unsafe_leak()
+    var addr = Int(sink)
+    var server = HttpServer.start(Recording(addr), "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    _ = run_exchange(p, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /parts HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /fail HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /fail-mid HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "BLAH\r\n\r\n")
+    sleep(0.1)
+    var st = server.stats()
+    server.stop()
+    _ = server.join()
+    var lines = sink[].copy()
+    sink.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sink).unsafe_with_layout(Layout[List[String]].single()))
+    var all = String()
+    for k in range(len(lines)):
+        all += lines[k] + "\n"
+    assert_equal(
+        all,
+        "GET / 200 5 True\nGET /nope 404 14 True\nGET /parts 200 12 True\nGET /fail 500 26 True\n"
+        + "GET /fail-mid 200 8 False\n  400 16 True\n",
+    )
+    assert_equal(st.accepted, 6, String(st))
+    assert_equal(st.connections, 0, String(st))
+    assert_equal(st.requests, 6, String(st))
+    assert_equal(st.s2xx, 2, String(st))
+    assert_equal(st.s4xx, 2, String(st))
+    assert_equal(st.s5xx, 1, String(st))
+    assert_equal(st.aborted, 1, String(st))
+
+
+def test_access_log() raises:
+    var path = String("/tmp/mojo-http-access-test.log")
+    try:
+        remove(path)
+    except:
+        pass
+    var server = HttpServer.start(AccessLog(build_app(), path), "127.0.0.1", 0, workers=1)
+    _ = run_exchange(server.port(), "GET /users/7?x=1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(server.port(), "POST /count HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc")
+    server.shutdown(grace_ms=1000)
+    _ = server.join()
+    var text: String
+    with open(path, "r") as f:
+        text = f.read()
+    var lines = text.split("\n")
+    assert_true(String(lines[0]).startswith("GET /users/7?x=1 HTTP/1.1 200 6B "), text)
+    assert_true(String(lines[0]).endswith("ms"), text)
+    assert_true(String(lines[1]).startswith("POST /count HTTP/1.0 200 "), text)
+
+
+__async def holder(port: Int) -> Int:
+    """One keep-alive request, then keeps the connection for 300 ms."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -1
+    _ = __await c.stream.write_all(Int(INDEX.ptr()), INDEX.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while not buf_contains(buf, "index"):
+        var w = buf_room(buf, 1024)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        buf_commit(buf, r.n)
+    _ = take_buf(buf)
+    _ = __await sleep_ms(300)
+    c.stream.close()
+    return 0
+
+
+comptime INDEX_CLOSE = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+
+
+__async def capped_scenario(port: Int) -> String:
+    var first = spawn(holder(port))
+    _ = __await sleep_ms(50)  # the first holds the only connection now
+    var t0 = now_ns()
+    var r = __await spawn(exchange(port, Int(INDEX_CLOSE.ptr()), INDEX_CLOSE.byte_length(), 3000)).join()
+    var ms = (now_ns() - t0) // 1_000_000
+    _ = __await first^.join()
+    return String(ms, "|", r)
+
+
+def test_max_connections() raises:
+    var cfg = ServerConfig.default()
+    cfg.max_connections = 1
+    var server = HttpServer.start(build_app(), "127.0.0.1", 0, workers=1, config=cfg)
+    var rt = Runtime()
+    var r = rt.block_on(capped_scenario(server.port()))
+    server.stop()
+    _ = server.join()
+    var bar = r.find("|")
+    var ms = Int(String(r[byte=:bar]))
+    var resp = String(r[byte = bar + 1 :])
+    # The second connection waited in the backlog until the first closed.
+    assert_true(resp.startswith("HTTP/1.1 200 OK") and resp.endswith("index"), resp)
+    assert_true(ms >= 200, String(ms))
 
 
 def now_ns_outside() -> Int:

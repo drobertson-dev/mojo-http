@@ -631,6 +631,7 @@ def _abort(h: H2Ptr, i: Int, code: Int):
 def _close_slot(h: H2Ptr, i: Int):
     """The response is complete (END_STREAM sent)."""
     var s = _slot(h, i)
+    _conn(s[].ctx)[].resp_done = True
     if s[].state == _OPEN:
         # Answered before the request finished arriving: ask the peer to
         # stop sending it (RFC 9113 8.1).
@@ -1133,6 +1134,8 @@ def _respond(h: H2Ptr, i: Int):
     var streaming = sc[].streaming and not bodyless and not s[].is_head
     var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
     var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
+    if not bodyless and not s[].is_head:
+        sc[].resp_bytes = sc[].resp_body.readable()
     _send_headers(h, s[].id, sc, code, length, end)
     s[].head_sent = True
     s[].deadline = -1
@@ -1717,11 +1720,13 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
                 s[].head_sent = True
                 s[].end_pending = False
                 sc[].head_out = True
+                sc[].resp_bytes = sc[].resp_body.readable()  # the buffered prefix
                 if h[].notify_rec != 0:
                     _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
         if n <= 0 or sc[].stream_quiet:
             return 0
         sc[].resp_body.append(data, n)
+        sc[].resp_bytes += n
         if h[].notify_rec != 0:
             _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
     if sc[].resp_body.readable() < _STREAM_BUF:

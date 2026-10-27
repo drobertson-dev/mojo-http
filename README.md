@@ -122,6 +122,7 @@ gracefully after an optional number of seconds (`PORT WORKERS [SECONDS]`).
 | 8: TLS 1.3 | Done: the rustls model on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK (response fields indexed, as compact as Go's), flow control, streaming producers, abuse limits; h2spec 146/146 over TLS, on macOS and Linux |
 | 10: application interface | Done: an `App` spec bound at compile time, async handlers (await anything, stream the response, read the body as it arrives, beyond `max_body`), a router, graceful shutdown; HTTP/1.1 and HTTP/2. The contract shared with the http-mojo lab is `docs/APP-CONTRACT.md` (v1, agreed) |
+| 11: production basics | Done: a connection cap, server statistics, a per-request hook for metrics and logs, an access log; static files next |
 
 ## Performance
 

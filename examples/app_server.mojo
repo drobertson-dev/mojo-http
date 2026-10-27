@@ -14,7 +14,7 @@
 from std.sys import argv
 from std.time import sleep
 
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, serve
+from mojo_http.http import AccessLog, HttpServer, Request, Response, Router, ServerConfig, serve
 from mojo_http.runtime import sleep_ms
 
 
@@ -125,11 +125,12 @@ def main() raises:
     var workers = arg_int(2, 1)
     var seconds = arg_int(3, 0)
     if seconds <= 0:
-        serve(app^, "0.0.0.0", port, workers)
+        serve(AccessLog(app^), "0.0.0.0", port, workers)  # a line per request on stdout
         return
-    var server = HttpServer.start(app^, "0.0.0.0", port, workers)
+    var server = HttpServer.start(AccessLog(app^), "0.0.0.0", port, workers)
     print("app_server listening on port", server.port(), "for", seconds, "s", flush=True)
     sleep(Float64(seconds))
     print("shutting down: finishing requests in progress (5 s at most)", flush=True)
     server.shutdown(grace_ms=5000)
     _ = server.join()
+    print(server.stats())

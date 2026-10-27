@@ -787,6 +787,41 @@ of handoff 17; reply in handoff 18):
   - **The HTTP/1.1 admission rules** are stated and tested.
   - The cases are now 29, and `test_app.mojo` has 23 tests.
 
+### Milestone 11: production basics
+
+Agreed 2026-10-27, after M10: what running it behind something real needs
+first. Order: HPACK response indexing (done; M9 notes), these basics,
+then static files.
+
+*Done 2026-10-27:*
+- **`ServerConfig.max_connections`** (0: no limit) is shared out evenly
+  between the workers. A worker at its share stops accepting, so further
+  clients wait in the listen backlog instead of being accepted and
+  dropped. A connection counts from the moment it is accepted, before its
+  task first runs: counting it in that task let a second connection slip
+  in while the accept loop waited (the test caught it).
+- **`HttpServer.stats()`** totals per-worker counters: open and accepted
+  connections, requests finished, complete responses by status class,
+  aborted ones, response body bytes. Each worker writes its own counters
+  (relaxed atomics), so reading them from any thread is safe. Error
+  responses the server sends itself (400, 408, 413, 431) count as
+  requests.
+- **`App.on_response(req, info)`** runs once per request on its worker
+  when the server is done with it, with the request's views still valid.
+  `ResponseInfo` holds status, body bytes, duration from the parsed head,
+  and whether the response completed. Applications are worker-local, so
+  metrics need no locks. It is a mojo-http extension, to propose for the
+  shared contract.
+- **`AccessLog[A]`** wraps any application and writes a line per request
+  (method, target, protocol, status, bytes, milliseconds, "aborted") from a
+  per-worker buffer. The buffer is written out at 16 kB, a second after the
+  last write, and when the worker stops: a memory copy per request, not a
+  system call. `examples/app_server.mojo` uses it.
+- No measurable cost: interleaved hello-world runs against the previous
+  build on HTTP/1.1 and h2c are within noise.
+- Tests: hook and stats, access log and cap in `test_app.mojo`; HTTP/2
+  stats in `test_h2_server.mojo`.
+
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks

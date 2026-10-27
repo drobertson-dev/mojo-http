@@ -120,6 +120,14 @@ trait App(Copyable, Deinitable, Movable):
         """On the worker, after its last connection is done."""
         pass
 
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        """On the worker, once per request when the server is done with it:
+        the response was handed to the connection, or the request was
+        aborted. `req`'s views are still valid here. For access logs and
+        metrics; worker-local, so counters need no locks. (A mojo-http
+        extension, proposed for the shared contract.)"""
+        pass
+
 
 struct FnApp(App):
     """A synchronous handler as an application."""
@@ -143,9 +151,36 @@ struct Async[h: AsyncHandler](App):
         return Endpoint.task[Self.h]()
 
 
+@fieldwise_init
+struct ResponseInfo(ImplicitlyCopyable, TrivialRegisterPassable):
+    """What became of a request (see `App.on_response`)."""
+
+    var status: Int
+    """The status sent (or that would have been); 0 if none was chosen."""
+    var body_bytes: Int
+    """Body bytes handed to the connection (not counting framing)."""
+    var duration_ns: Int
+    """From the request's head being parsed to now."""
+    var complete: Bool
+    """The whole response was produced. False if the request was aborted:
+    the client left, the connection failed or was cancelled, or the
+    handler failed after the head went out."""
+
+
 comptime Resolver = def(Int, Request) thin -> Endpoint
 """The server's view of an application: its address and this thunk."""
 
 
 def _resolve[A: App](app: Int, req: Request) -> Endpoint:
     return Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].endpoint(req)
+
+
+comptime ResponseHook = def(Int, Request, ResponseInfo) thin -> None
+
+
+def _on_response[A: App](app: Int, req: Request, info: ResponseInfo):
+    Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].on_response(req, info)
+
+
+def _no_response_hook(app: Int, req: Request, info: ResponseInfo):
+    pass
