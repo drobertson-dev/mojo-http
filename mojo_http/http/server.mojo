@@ -62,6 +62,7 @@ from mojo_http.net.transport import (
     TransportOps,
     transport_ops,
 )
+from mojo_http.platform.clock import monotonic_ns
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.tls.session import H2_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
@@ -812,11 +813,13 @@ struct Context(TrivialRegisterPassable):
         return exec_at(_ctl(self._h)[].ex)[].now()
 
     def sleep_ms(self, ms: Int) -> CtxSleep:
-        """Awaitable: OK after `ms`, or CANCELLED."""
-        return CtxSleep(_ctl(self._h)[].ex, self.now_ns() + ms * 1_000_000)
+        """Awaitable: `Status.OK` after `ms`, or `Status.CANCELLED` if the
+        task is cancelled or the request is (or gets) over: a stale context
+        doesn't wait at all."""
+        return CtxSleep(self._h, self._g, self.now_ns() + ms * 1_000_000)
 
     def sleep_until(self, deadline_ns: Int) -> CtxSleep:
-        return CtxSleep(_ctl(self._h)[].ex, deadline_ns)
+        return CtxSleep(self._h, self._g, deadline_ns)
 
     def cancelled(self) -> Bool:
         """The task was asked to stop (the server is shutting down past its
@@ -826,25 +829,30 @@ struct Context(TrivialRegisterPassable):
 
 
 struct CtxSleep:
-    var ex: Int
+    var h: Int
+    var g: Int
     var deadline: Int
 
-    def __init__(out self, ex: Int, deadline: Int):
-        self.ex = ex
+    def __init__(out self, h: Int, g: Int, deadline: Int):
+        self.h = h
+        self.g = g
         self.deadline = deadline
 
     @always_inline
     def __await__(self) -> Status:
-        var code = _sleep_step(self.ex, self.deadline, False)
+        var code = _sleep_step(self.h, self.g, self.deadline, False)
         while code == IO_PENDING:
-            suspend_into(io_slot(self.ex))
-            code = _sleep_step(self.ex, self.deadline, True)
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _sleep_step(self.h, self.g, self.deadline, True)
         return Status.OK if code == 0 else Status.CANCELLED
 
 
 @no_inline
-def _sleep_step(ex: Int, deadline: Int, resumed: Bool) -> Int:
+def _sleep_step(h: Int, g: Int, deadline: Int, resumed: Bool) -> Int:
+    var ex = _ctl(h)[].ex
     var e = exec_at(ex)
+    if _live(h, g) == 0:
+        return ERR_CANCELLED  # the request is over
     if resumed:
         var w = io_wake_check(ex)
         if w == ERR_CANCELLED:
@@ -1994,8 +2002,10 @@ struct _ServeArgs(Movable):
     var fd: Int
     var app: Int
     """The application as passed to `start`; each worker serves a copy."""
-    var app_new: def(Int, Int) thin -> Int
-    """Copies the application for a worker (on that worker) and starts it."""
+    var apps: List[Int]
+    """Each worker's copy, made here one after another before the workers
+    start; the worker starts, uses and destroys it."""
+    var app_start: def(Int, Int) thin -> None
     var app_drop: def(Int) thin -> None
     var resolve: Resolver
     var workers: Int
@@ -2005,18 +2015,20 @@ struct _ServeArgs(Movable):
     var tx: TransportOps
     var tx_config: Int
     """The transport's configuration (a TlsConfig's address, or 0)."""
-    var grace_ms: Int
-    """Set by `HttpServer.shutdown` before it signals the workers."""
     var accepting: Atomic[Int]
     """Workers still accepting. The last one to stop closes the listening
     socket, so new clients are refused rather than left in the backlog."""
     var fd_closed: Bool
+    var drain_deadline: Atomic[Int]
+    """When a graceful shutdown's grace period ends (monotonic ns), fixed
+    when `shutdown` is called; a later call can only bring it forward."""
 
     def __init__(
         out self,
         fd: Int,
         app: Int,
-        app_new: def(Int, Int) thin -> Int,
+        var apps: List[Int],
+        app_start: def(Int, Int) thin -> None,
         app_drop: def(Int) thin -> None,
         resolve: Resolver,
         config: ServerConfig,
@@ -2026,7 +2038,8 @@ struct _ServeArgs(Movable):
     ):
         self.fd = fd
         self.app = app
-        self.app_new = app_new
+        self.apps = apps^
+        self.app_start = app_start
         self.app_drop = app_drop
         self.resolve = resolve
         self.workers = workers
@@ -2037,9 +2050,9 @@ struct _ServeArgs(Movable):
         self.config = config
         self.tx = tx
         self.tx_config = tx_config
-        self.grace_ms = 0
         self.accepting = Atomic[Int](workers)
         self.fd_closed = False
+        self.drain_deadline = Atomic[Int](_NO_LIMIT)
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -2057,7 +2070,8 @@ def _stop_accepting(args: Int):
 def _ctx_new(args: Int, worker: Int) -> Int:
     """The worker's context, with its own copy of the application."""
     var a = _ArgsPtr(unsafe_from_address=args)
-    var app = a[].app_new(a[].app, worker)
+    var app = a[].apps[worker]
+    a[].app_start(app, worker)
     var mem = alloc(Layout[ServerCtx].single())
     mem.unsafe_ptr().unsafe_write(
         ServerCtx(app, a[].resolve, a[].config, Int(current_executor()), a[].tx, a[].tx_config, args)
@@ -2097,8 +2111,8 @@ def _ctx_start(ctx: Int):
 
 
 @no_inline
-def _begin_drain(ctx: Int) -> Int:
-    """Start a graceful shutdown on this worker; returns its deadline."""
+def _begin_drain(ctx: Int):
+    """Start a graceful shutdown on this worker."""
     var cx = _ctx(ctx)
     cx[].draining = True
     raw_cancel(cx[].accept_task)
@@ -2106,7 +2120,6 @@ def _begin_drain(ctx: Int) -> Int:
     while k < len(cx[].conns):
         _drain_conn(cx[].conns[k])
         k += 1
-    return exec_at(cx[].executor)[].now() + _ArgsPtr(unsafe_from_address=cx[].args)[].grace_ms * 1_000_000
 
 
 def _drain_conn(addr: Int):
@@ -2136,41 +2149,43 @@ def _cancel_conns(ctx: Int):
 
 
 @no_inline
-def _conns_closed_step(ctx: Int, deadline: Int, resumed: Bool) -> Int:
-    """0 once every connection has closed, ERR_TIMED_OUT at the deadline,
-    ERR_CANCELLED, or IO_PENDING."""
+def _conns_closed_step(ctx: Int, resumed: Bool) -> Int:
+    """0 once every connection has closed, ERR_TIMED_OUT at the grace
+    deadline, ERR_CANCELLED, or IO_PENDING. The deadline is read again at
+    every wake: a later `shutdown` may have brought it forward (it also
+    wakes this wait)."""
     var cx = _ctx(ctx)
     var ex = exec_at(cx[].executor)
     if resumed:
         var w = io_wake_check(cx[].executor)
-        if w != 0:
-            cx[].watch = WaitToken(0, 0, 0)
+        cx[].watch = WaitToken(0, 0, 0)
+        if w == ERR_CANCELLED:
             return w
     if cx[].connections == 0:
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
+    var deadline = _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
     if deadline <= ex[].now():
         return ERR_TIMED_OUT
     cx[].watch = ex[].begin_wait()
     ex[].arm_timer(deadline, cx[].watch)
+    ex[].drain_waiters.append(cx[].watch)
     return IO_PENDING
 
 
 struct _ConnsClosed:
     var ctx: Int
-    var deadline: Int
 
-    def __init__(out self, ctx: Int, deadline: Int):
+    def __init__(out self, ctx: Int):
         self.ctx = ctx
-        self.deadline = deadline
 
     @always_inline
     def __await__(self) -> Int:
-        var code = _conns_closed_step(self.ctx, self.deadline, False)
+        var code = _conns_closed_step(self.ctx, False)
         while code == IO_PENDING:
             suspend_into(io_slot(_ctx(self.ctx)[].executor))
-            code = _conns_closed_step(self.ctx, self.deadline, True)
+            code = _conns_closed_step(self.ctx, True)
         return code
 
 
@@ -2180,8 +2195,8 @@ __async def _http_supervisor(ctx: Int) -> Int:
     it is cancelled with everything else."""
     var st = __await wait_drain()
     if st.ok():
-        var deadline = _begin_drain(ctx)
-        var code = __await _ConnsClosed(ctx, deadline)
+        _begin_drain(ctx)
+        var code = __await _ConnsClosed(ctx)
         if code == ERR_TIMED_OUT:
             _cancel_conns(ctx)
     _ctx_release(ctx)
@@ -2219,14 +2234,17 @@ def _free_app[A: App](addr: Int):
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[A].single()))
 
 
-def _app_new[A: App](template: Int, worker: Int) -> Int:
-    """A worker's own instance: a copy made on that worker, then started."""
+def _app_copy[A: App](template: Int) -> Int:
+    """A worker's own instance (made on the starting thread)."""
     var t = Pointer[A, MutUntrackedOrigin](unsafe_from_address=template)
     var mem = alloc(Layout[A].single())
     mem.unsafe_ptr().unsafe_write(t[].copy())
-    var addr = Int(mem^.unsafe_leak())
+    return Int(mem^.unsafe_leak())
+
+
+def _app_start[A: App](addr: Int, worker: Int):
+    """Start a worker's instance, on that worker."""
     Pointer[A, MutUntrackedOrigin](unsafe_from_address=addr)[].start(worker)
-    return addr
 
 
 def _app_drop[A: App](addr: Int):
@@ -2351,8 +2369,11 @@ struct HttpServer(Movable):
         m.unsafe_ptr().unsafe_write(app^)
         var app_addr = Int(m^.unsafe_leak())
         var a = alloc(Layout[_ServeArgs].single())
+        var apps = List[Int](capacity=workers)
+        for _ in range(workers):
+            apps.append(_app_copy[A](app_addr))
         a.unsafe_ptr().unsafe_write(
-            _ServeArgs(listener.fd, app_addr, _app_new[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
+            _ServeArgs(listener.fd, app_addr, apps^, _app_start[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
         )
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start[_http_worker](workers, args)
@@ -2369,9 +2390,16 @@ struct HttpServer(Movable):
         """Graceful shutdown: stop accepting, close idle connections, let
         requests in progress finish (each response closes its connection;
         HTTP/2 connections get a GOAWAY and finish their streams), and
-        cancel whatever is still open after `grace_ms`. Returns at once;
-        `join` waits. Safe from any thread."""
-        _ArgsPtr(unsafe_from_address=self._args)[].grace_ms = grace_ms
+        cancel whatever is still open `grace_ms` after this call. Calling
+        it again can bring that deadline forward, never push it back;
+        `stop` cancels at once. Returns at once; `join` waits. Safe from any
+        thread."""
+        var a = _ArgsPtr(unsafe_from_address=self._args)
+        var deadline = monotonic_ns() + grace_ms * 1_000_000
+        var current = a[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+        while deadline < current:
+            if a[].drain_deadline.compare_exchange(current, deadline):
+                break
         self.group.drain()
 
     def join(mut self) -> Int:

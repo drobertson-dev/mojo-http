@@ -92,7 +92,7 @@ def _drain_step() -> Int:
     var ex = current_executor()
     if rec_at(ex[].current)[].cancel_requested:
         return 1
-    if ex[].drain_handled:
+    if ex[].drain_seen != 0:
         return 0
     ex[].drain_waiters.append(ex[].begin_wait())
     return 2

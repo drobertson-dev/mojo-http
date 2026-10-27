@@ -188,6 +188,9 @@ __async def late_use(req: Request, res: Response, cell: Int) -> Int:
     var got = __await req.read()
     cell_put(cell, 1, sent)
     cell_put(cell, 2, got)
+    var t0 = now_ns()
+    var st = __await req.context().sleep_ms(1000)  # must not wait at all
+    cell_put(cell, 3, 1 if not st.ok() and now_ns() - t0 < 50_000_000 else 0)
     return 0
 
 
@@ -336,6 +339,11 @@ def buf_writable(addr: Int) -> Int:
 @no_inline
 def buf_commit(addr: Int, n: Int):
     BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def buf_clear(addr: Int):
+    BufPtr(unsafe_from_address=addr)[].clear()
 
 
 @no_inline
@@ -784,8 +792,8 @@ def test_stale_handles_fail_safely() raises:
     # A handle kept past its request, used while the same connection serves
     # the next one: empty views, refused changes, ERR_CLOSED.
     var server = start_app(workers=1)
-    var cell = alloc(Layout[Int](count=3))
-    for i in range(3):
+    var cell = alloc(Layout[Int](count=4))
+    for i in range(4):
         cell.unsafe_ptr()[unsafe_offset=i] = 99
     var addr = Int(cell.unsafe_ptr())
     var req = String("GET /stale?cell=", addr, " HTTP/1.1\r\nHost: t\r\n\r\n")
@@ -796,6 +804,7 @@ def test_stale_handles_fail_safely() raises:
     var bits = cell.unsafe_ptr()[unsafe_offset=0]
     var sent = cell.unsafe_ptr()[unsafe_offset=1]
     var got = cell.unsafe_ptr()[unsafe_offset=2]
+    var slept = cell.unsafe_ptr()[unsafe_offset=3]
     dealloc(cell^)
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2, resp)
     assert_true(resp.find("must not reach") == -1, resp)
@@ -803,6 +812,7 @@ def test_stale_handles_fail_safely() raises:
     assert_equal(bits, 15)
     assert_equal(sent, -2)  # ERR_CLOSED
     assert_equal(got, -2)
+    assert_equal(slept, 1)  # a stale context's sleep: CANCELLED at once
 
 
 __async def head_then_body(port: Int, head: Int, hn: Int, body: Int, bn: Int, delay_ms: Int, piece: Int) -> String:
@@ -1030,6 +1040,117 @@ def test_cancel_during_blocked_send() raises:
     var why = cell.unsafe_ptr()[unsafe_offset=0]
     dealloc(cell^)
     assert_equal(why, -1)  # ERR_CANCELLED: the grace period ended mid-send
+
+
+comptime PART1 = "GET /sleepy HTTP/1.1\r\nHost: t\r\n"
+comptime PART2 = "\r\n"
+comptime PIPELINED = "GET /sleepy HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"
+
+
+__async def partial_head_client(port: Int) -> String:
+    """Half a head before the shutdown, the rest after it."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(Int(PART1.ptr()), PART1.byte_length())
+    _ = __await sleep_ms(150)
+    _ = __await c.stream.write_all(Int(PART2.ptr()), PART2.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+__async def late_request_client(port: Int) -> String:
+    """A request answered before the shutdown, then another sent after it
+    on the same (by then idle) connection: what came after the first."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(Int(INDEX.ptr()), INDEX.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while not buf_contains(buf, "index"):
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return String("EARLY-CLOSE:", take_buf(buf))
+        buf_commit(buf, r.n)
+    buf_clear(buf)
+    _ = __await sleep_ms(150)
+    _ = __await c.stream.write_all(Int(INDEX.ptr()), INDEX.byte_length())
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+__async def admission_scenario(server: Int, port: Int) -> String:
+    var partial = spawn(partial_head_client(port))
+    var piped = spawn(exchange(port, Int(PIPELINED.ptr()), PIPELINED.byte_length(), 3000))
+    var late = spawn(late_request_client(port))
+    _ = __await sleep_ms(50)
+    shutdown_server(server, 2000)
+    var a = __await partial^.join()
+    var b = __await piped^.join()
+    var c = __await late^.join()
+    return String(a, "|||", b, "|||", c)
+
+
+def test_shutdown_admission_boundary() raises:
+    # Admitted: a head partly read when the drain is noticed, and the first
+    # of several pipelined requests (the rest are dropped). Not admitted: a
+    # request sent on an idle connection after the drain closed it.
+    var server = start_app(workers=1)
+    var rt = Runtime()
+    var r = rt.block_on(admission_scenario(Int(Pointer(to=server)), server.port()))
+    _ = server.join()
+    var parts = r.split("|||")
+    var partial = String(parts[0])
+    var piped = String(parts[1])
+    var late = String(parts[2])
+    assert_true(partial.startswith("HTTP/1.1 200 OK") and partial.endswith("slept"), partial)
+    assert_true(partial.find("Connection: close\r\n") != -1, partial)
+    assert_equal(count(piped, "HTTP/1.1 "), 1, piped)
+    assert_true(piped.endswith("slept") and piped.find("Connection: close\r\n") != -1, piped)
+    assert_true(late.find("HTTP/1.1") == -1, late)
+
+
+__async def repeated_shutdown(server: Int, port: Int, first_ms: Int, second_ms: Int) -> Int:
+    """A request that never finishes; two shutdown calls 50 ms apart: how
+    long (ms) until its connection closed."""
+    var slow = spawn(exchange(port, Int(FOREVER.ptr()), FOREVER.byte_length(), 8000))
+    _ = __await sleep_ms(50)
+    var t0 = now_ns()
+    shutdown_server(server, first_ms)
+    _ = __await sleep_ms(50)
+    shutdown_server(server, second_ms)
+    _ = __await slow^.join()
+    return (now_ns() - t0) // 1_000_000
+
+
+def test_repeated_shutdown_only_shortens() raises:
+    var server = start_app(workers=2)
+    var rt = Runtime()
+    var shortened = rt.block_on(repeated_shutdown(Int(Pointer(to=server)), server.port(), 5000, 200))
+    _ = server.join()
+    var server2 = start_app(workers=2)
+    var rt2 = Runtime()
+    var kept = rt2.block_on(repeated_shutdown(Int(Pointer(to=server2)), server2.port(), 200, 5000))
+    _ = server2.join()
+    # 5 s, then 200 ms 50 ms later: cancelled ~250 ms after the first call.
+    assert_true(shortened >= 200 and shortened < 1500, String(shortened))
+    # 200 ms, then 5 s: the first deadline stands.
+    assert_true(kept >= 150 and kept < 1500, String(kept))
 
 
 def now_ns_outside() -> Int:

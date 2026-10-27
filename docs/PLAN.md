@@ -770,6 +770,16 @@ of handoff 17; reply in handoff 18):
 - **Tests**: 8 more in `test_app.mojo` (21), and 2 more HTTP/2 checks
   (`fields_must_be_utf8`, `async_binary_body`). The contract's 27
   behaviour cases are for both cores.
+- *Agreed with the lab, the same evening (handoff 19):*
+  - **The facade** is `http_app`; error names are shared, values aren't.
+  - **Contexts:** a stale context's sleep returns CANCELLED at once.
+  - **App copies** are made on the starting thread before the workers
+    start.
+  - **The grace deadline** is fixed when `shutdown` is called; a later
+    call can only bring it forward, and wakes the supervisors to re-read
+    it.
+  - **The HTTP/1.1 admission rules** are stated and tested.
+  - The cases are now 29, and `test_app.mojo` has 23 tests.
 
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):

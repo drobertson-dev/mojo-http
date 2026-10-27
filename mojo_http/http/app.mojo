@@ -35,11 +35,15 @@ written against this interface only.
 The application is bound at compile time (`serve(app^, ...)` is generic in
 its type). Each worker serves its own copy (see `App`).
 
-Async handlers run within the compiler envelope of `docs/PLAN.md`: `while`
-loops (not `for`) around awaits, at most one value modified in a waiting
-loop used after it, and helper coroutines only as `@always_inline async
-def`. Views returned by `req` stay valid until the handler reads the body;
-copy what you need first.
+Views of the request head (method, target, fields, parameters) and
+`body_bytes()` stay valid until the request is over. A chunk
+(`chunk_bytes()`) is replaced by the next `read` or `read_body`. Handles
+kept past the request fail safely (`docs/APP-CONTRACT.md`, section 6).
+
+On release Mojo, async handlers run within the compiler envelope of
+`docs/PLAN.md`: `while` loops (not `for`) around awaits, at most one value
+modified in a waiting loop used after it, and helper coroutines only as
+`@always_inline async def`.
 """
 
 from mojo_http.runtime import spawn

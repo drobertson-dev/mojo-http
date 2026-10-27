@@ -5,20 +5,31 @@ What an application may rely on, whichever server core runs it: mojo-http
 implements it its own way; the user-visible behaviour, and the behaviour
 cases at the end, are shared.
 
-Status: proposed by mojo-http on 2026-10-26, after the lab's
-response to handoff 17. mojo-http implements all of it except child work
-(section 7). Points marked **(to agree)** wait for the lab.
+Status: **agreed v1**, 2026-10-26. mojo-http proposed it after the lab's
+review of handoff 17; the lab accepted it in its response to handoff 18,
+and this text includes the wording settled there. mojo-http implements all
+of it; child work (section 7) is out of v1. The lab's implementation is in
+progress.
 
 ## 1. Portable surface
 
 An application imports the shared names from one facade package,
-**`http_app`** (the name is still **(to agree)**). It provides:
+**`http_app`**. It provides:
 - the handler types, `Handler` and `AsyncHandler`;
-- `App` and `Endpoint`;
+- `App`, `Endpoint` and the `Async[h]()` wrapper;
 - `Request`, `Response` and `Context`;
 - `Router` and `serve`;
+- `Status` (`Status.OK`, `Status.CANCELLED`);
 - the result names `ERR_CLOSED`, `ERR_TIMED_OUT`, `ERR_CANCELLED`,
   `ERR_MALFORMED`, `ERR_TOO_LARGE` and `ERR_BUSY`.
+
+Names and meanings are shared; numeric values are each core's own.
+Portable code compares the imported constants, never literals. The value
+classes are shared:
+- `read` returns a positive byte count, 0 at the clean end, or a negative
+  error;
+- `read_body` and sends return 0 or a negative error;
+- an async handler returns 0, or nonzero to abort.
 
 Anything imported from elsewhere is specific to one core and needs an
 adapter. That covers runtime modules, sockets, channels, task spawning and
@@ -33,10 +44,20 @@ wire behaviour, and they don't change the shared signatures.
 
 - An application is a value whose type implements `App`. The server owns it
   from `serve(app^, ...)` on.
-- **Each worker serves its own copy.** The copy is made on that worker before
-  it accepts, and destroyed there after its last connection. An instance is
-  therefore only ever touched by one thread: it may keep worker-local state,
-  and `endpoint` may change it.
+- **Each worker serves its own copy.** Each copy is used and destroyed on
+  its own worker, after its last connection. An instance is therefore only
+  ever touched by one thread: it may keep worker-local state, and
+  `endpoint` may change it.
+  - mojo-http makes the copies one after another on the starting thread,
+    before the workers start. The original is destroyed with the server.
+- **Copies must be independent.** Each copy needs its own mutable state.
+  Copying and destroying the copies must also be safe across workers:
+  immutable shared payloads alone don't make shared ownership metadata
+  (non-atomic reference counts, say) safe.
+  - `Copyable` doesn't prove any of this; it is the application's own
+    obligation.
+  - A safe pattern: copy immutable configuration, and build worker-local
+    state in `start`.
 - `start(worker)` runs on the worker after the copy; `stop()` runs there at
   the end. Both are optional.
 - Data shared between workers instead (a large immutable table, say) must
@@ -166,12 +187,16 @@ path parameters with `req.add_param(name, value)`; handlers read them with
 without exposing a worker, executor or task ID:
 - `now_ns()`;
 - `__await sleep_ms(ms)` and `__await sleep_until(ns)`, which return
-  OK, or CANCELLED if the task was cancelled;
+  `Status.OK`, or `Status.CANCELLED` if the task was cancelled or the
+  request is (or gets) over;
 - `cancelled()`.
 
-**Child work (to agree, v2):** structured child tasks scoped to the
-request, cancelled and joined when it ends. Both cores are building child
-scopes now. Until then, spawning is core-specific.
+A stale context's sleep returns `Status.CANCELLED` at once. It never
+registers a wait, so it can't attach to a request running later.
+
+**Child work (v2):** structured child tasks scoped to the request,
+cancelled and joined when it ends. It will be specified once both cores
+have child scopes; until then, spawning is core-specific.
 
 ## 8. Time limits
 
@@ -189,8 +214,9 @@ More on the body idle timer:
   arriving, not by framing alone and not by calling `read` again.
 - Time the handler spends between reads doesn't count: the client can't
   send while it isn't read (flow control).
-- The names of the configuration fields are **(to agree)**; the meanings
-  are the contract. A handler deadline (cancel after a time) is not in v1.
+- `read_body` after `read` counts only the unread remainder against its
+  bound.
+- A handler deadline (cancel after a time) is not in v1.
 
 ## 9. Flow control and bounds
 
@@ -218,15 +244,26 @@ More on the body idle timer:
   - At the deadline, the remaining work is cancelled cooperatively, and the
     core joins its cleanup.
   - A handler that never reaches a wait can't be stopped by either core.
-- **The admission boundary:**
-  - On HTTP/1.1, a request whose bytes have reached the server's socket
-    when its connection notices the drain is admitted. A connection that
-    finds nothing closes.
-  - On HTTP/2, streams up to GOAWAY's last-stream-id are admitted; later
-    ones are ignored.
+- **The deadline:**
+  - It is `grace_ms` after the call, computed once then, not when each
+    worker notices.
+  - A later call can bring it forward, never push it back.
+  - `stop()` cancels everything at once.
+- **HTTP/1.1 admission:**
+  - A request already in progress (head partly or fully read, handler
+    running, response going out) finishes, and its response closes the
+    connection.
+  - A connection waiting for its next request decides once, when it
+    notices the drain. It looks at its buffered input and does at most one
+    nonblocking read. If there is input, it admits only the first pending
+    request; a partial head may finish within the head and grace limits.
+    If there is none, it closes.
+  - Requests pipelined behind the admitted one are discarded, not
+    admitted. Bytes that arrive afterwards never reopen admission.
+- **HTTP/2 admission:** streams up to GOAWAY's last-stream-id are admitted;
+  later ones are ignored.
 - **The drain signal is not cancellation.** Admitted requests aren't
   cancelled until the deadline.
-- `stop()` cancels everything at once.
 
 ## 11. Shared behaviour cases
 
@@ -249,7 +286,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A11 commitment | after `send("")`, status/field/body changes have no effect; `committed()` False then True |
 | A12 response-bounds | a buffered body past the bound becomes a 500 |
 | A13 concurrent-ops | a second reader while one waits gets `ERR_BUSY` |
-| A14 stale-handles | a handle used after its request (while the connection serves the next) sees nothing and gets `ERR_CLOSED` |
+| A14 stale-handles | a handle used after its request (while the connection serves the next) sees nothing and gets `ERR_CLOSED`; its context's sleep returns `Status.CANCELLED` at once |
 | A15 bytes-and-text | a non-UTF-8 body comes back intact through `body_bytes()`, `body()` is empty; a non-UTF-8 target or field value is rejected, valid UTF-8 is accepted |
 | A16 context | `context().sleep_ms` waits, `cancelled()` is False during the request |
 | A17 body-idle-and-deadline | a stalled body read fails with `ERR_TIMED_OUT` after the idle limit; a trickling body is fine; `body_deadline_ms` cuts a slow one |
@@ -258,6 +295,8 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`; GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |
 | S2 shutdown-grace | past the grace period the handler is cancelled and the connection closes without a 500 |
+| S3 admission-boundary | a head partly read at the drain is admitted and completes; only the first of several pipelined requests is answered; a request sent on an idle connection after the drain gets nothing |
+| S4 repeated-shutdown | a second `shutdown` with a shorter grace brings the deadline forward; one with a longer grace doesn't push it back |
 | H1 async-responses (HTTP/2) | A1, A2 and A7 over streams; the connection stays up |
 | H2 window-follows-consumption | a handler that doesn't read keeps the client within the advertised initial stream window |
 | H3 duplex | each piece of the body comes back before the next is sent |

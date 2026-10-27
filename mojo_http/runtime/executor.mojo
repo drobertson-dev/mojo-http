@@ -159,7 +159,10 @@ struct Executor(Movable):
     """Set (from any thread) by `request_drain`: a graceful stop. The run
     loop then wakes the tasks waiting in `wait_drain`; what they do is up
     to them (an HTTP server stops accepting and finishes its requests)."""
-    var drain_handled: Bool
+    var drain_seen: Int
+    """`drain_flag` as the run loop last saw it (0: no drain yet). Every
+    new `request_drain` wakes the waiters again, so a later call (a
+    shorter grace period, say) is noticed too."""
     var drain_waiters: List[WaitToken]
     var stale_timers: Int
     """Heap entries whose wait already ended another way (see `wake`)."""
@@ -185,7 +188,7 @@ struct Executor(Movable):
         self.stop_flag = Atomic[Int](0)
         self.stop_handled = False
         self.drain_flag = Atomic[Int](0)
-        self.drain_handled = False
+        self.drain_seen = 0
         self.drain_waiters = List[WaitToken]()
         self.stale_timers = 0
         self.resumes = 0
@@ -502,8 +505,9 @@ def run_executor(ex: ExecPtr) -> Bool:
         if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
             ex[].stop_handled = True
             ex[].cancel_all()
-        if not ex[].drain_handled and ex[].drain_flag.load[ordering=Ordering.ACQUIRE]() != 0:
-            ex[].drain_handled = True
+        var drains = ex[].drain_flag.load[ordering=Ordering.ACQUIRE]()
+        if drains != ex[].drain_seen:
+            ex[].drain_seen = drains
             for tok in ex[].drain_waiters:
                 _ = ex[].wake(tok, WAKE_NOTIFY)
             ex[].drain_waiters.clear()
@@ -600,7 +604,8 @@ def request_stop(ex: ExecPtr):
 
 def request_drain(ex: ExecPtr):
     """Ask an executor's tasks to stop gracefully: those waiting in
-    `wait_drain` (and any that call it later) return OK. Safe from any
+    `wait_drain` (and any that call it later) return OK, and each later
+    call wakes the tasks waiting in `drain_waiters` again. Safe from any
     thread while the executor's memory is alive; `request_stop` still
     cancels everything."""
     _ = ex[].drain_flag.fetch_add[ordering=Ordering.RELEASE](1)

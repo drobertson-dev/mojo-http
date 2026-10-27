@@ -1,8 +1,9 @@
-"""The portable application surface (docs/APP-CONTRACT.md): what an
+"""The portable application surface (docs/APP-CONTRACT.md, v1): what an
 application imports to run on either server core. This one maps it onto
-mojo_http; the http-mojo lab provides the same names over its own runtime.
-Anything imported from elsewhere (mojo_http.runtime, sockets, channels) is
-specific to this core."""
+mojo_http. The http-mojo lab is to provide the same names over its own
+runtime; that is a target until its behaviour cases pass there. Anything
+imported from elsewhere (mojo_http.runtime, sockets, channels) is specific
+to this core."""
 
 from mojo_http.http import (
     App,

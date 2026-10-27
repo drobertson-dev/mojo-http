@@ -26,6 +26,7 @@ compiler patches live in its own repository.
 | [handoff-16](handoff-16-patches-21-23-checked.md) | the lab's patches 0021-0023 | no new request: C17 and C18 fixed, checked here at default and `-O0`; p21 (five more C17 shapes, four broken on the release); the P07 repair leaks on the release; our HTTP/2 non-progress rate limit; HTTP/1.1 close with unread input (our R13) likely affects the lab's plain-TCP server |
 | [handoff-17](handoff-17-application-spec.md) | mojo-http's M10 | the application spec (`App`, `Endpoint`, async handlers, bodies read as they arrive, graceful shutdown, a router) for the lab's server to implement too; what release Mojo forces and the lab's compiler needn't |
 | [handoff-18](handoff-18-application-contract-v1.md) | the lab's response to handoff 17 | application contract v1 (`docs/APP-CONTRACT.md`): worker-local apps, a request context, bytes vs text, generation-checked handles, response commitment, idle and total body limits, drain admission; what is left to agree |
+| [handoff-19](handoff-19-contract-v1-settled.md) | the lab's response to handoff 18 | contract v1 agreed; its wording settled; fixed here: a stale context's sleep, worker copies made before the workers start, a grace deadline fixed at `shutdown` (later calls only shorten it); admission rules stated and tested |
 
 Claims later shown wrong, corrected here rather than edited in place:
 
