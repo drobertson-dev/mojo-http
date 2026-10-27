@@ -1276,6 +1276,8 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
         h[].recv_window += h[].recv_used
         h[].recv_used = 0
     if i < 0:
+        if h[].goaway_sent and sid > h[].goaway_id:
+            return  # a stream after our GOAWAY: counted above, else ignored (RFC 9113 6.8)
         if not _was_reset(h, sid) and _spend(h, False):
             _rst(h, sid, STREAM_CLOSED)
         return

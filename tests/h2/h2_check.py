@@ -679,6 +679,25 @@ def close_connection(port, tls):
 
 
 @check
+def frames_after_goaway_ignored(port, tls):
+    # After a GOAWAY, a stream the peer opens anyway gets no response and no
+    # RST_STREAM: its header block still updates HPACK and its DATA still
+    # counts against the connection window (RFC 9113 6.8).
+    # Stream 1 (an endless producer) keeps the connection open after the
+    # GOAWAY that /close on stream 3 causes.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/slow"))
+    assert c.until(lambda f: isinstance(f, DataFrame) and f.stream_id == 1) is not None
+    r = get(c, 3, "/close")
+    assert r["status"] == 200, r
+    assert c.goaway_code() == NO_ERROR and c.goaway.last_stream_id == 3, c.goaway
+    c.send(c.headers(5, "/echo", "POST", end=False), DataFrame(5, b"late", flags=["END_STREAM"]), PingFrame(0, b"pingpong"))
+    f = c.until(lambda f: f.stream_id == 5 or isinstance(f, PingFrame))
+    assert isinstance(f, PingFrame), f
+    c.send(RstStreamFrame(1, CANCEL))
+
+
+@check
 def idle_timeout(port, tls):
     c = Client(port, tls)
     get(c, 1, "/")
