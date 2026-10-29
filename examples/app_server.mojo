@@ -1,6 +1,6 @@
 # An application on the router: static files (examples/public/), synchronous
 # and async handlers, path parameters, a streamed response, an upload read
-# as it arrives, an access log, and a graceful shutdown.
+# as it arrives, a WebSocket, an access log, and a graceful shutdown.
 #
 #   pixi run mojo build -I . examples/app_server.mojo -o build/app_server
 #   ./build/app_server 8080 4          # port, workers; then open http://127.0.0.1:8080/
@@ -10,11 +10,12 @@
 #   curl -N http://127.0.0.1:8080/events             # one line every 200 ms
 #   curl --data-binary @big.iso http://127.0.0.1:8080/upload   # any size
 #   curl --http2-prior-knowledge http://127.0.0.1:8080/slow
+#   (the page at / talks to the WebSocket at /ws)
 
 from std.sys import argv
 from std.time import sleep
 
-from mojo_http.http import AccessLog, HttpServer, Request, Response, Router, ServerConfig, Static, serve
+from mojo_http.http import WS_TEXT, AccessLog, HttpServer, Request, Response, Router, ServerConfig, Static, serve
 from mojo_http.runtime import sleep_ms
 
 
@@ -47,6 +48,29 @@ __async def events(req: Request, res: Response) -> Int:
         _ = __await sleep_ms(200)
         i += 1
     return 0
+
+
+__async def echo(req: Request, res: Response) -> Int:
+    """A WebSocket that answers each message (the page at / uses it)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0  # not an upgrade: the 400 accept set goes out
+    if __await ws.send_text("connected: say something") != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0  # closed
+        if kind == WS_TEXT:
+            if __await ws.send_text(echo_line(ws.message())) != 0:
+                return 0
+        elif __await ws.send_binary(ws.message_bytes()) != 0:
+            return 0
+
+
+@no_inline
+def echo_line(text: StringSpan) -> String:
+    return String("echo: ", text)
 
 
 @no_inline
@@ -91,6 +115,7 @@ def main() raises:
     app.get[slow]("/slow")
     app.get[events]("/events")
     app.post[upload]("/upload")
+    app.get[echo]("/ws")
     var port = arg_int(1, 8080)
     var workers = arg_int(2, 1)
     var seconds = arg_int(3, 0)

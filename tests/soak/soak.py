@@ -12,6 +12,8 @@ doesn't exit cleanly, open connections at the end, descriptors not given
 back, or memory still growing in the second half of the run.
 """
 
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -248,6 +250,103 @@ def malformed(run):
         s.close()
 
 
+# -- WebSockets (both profiles) ---------------------------------------------
+
+
+class WsClient:
+    """A minimal RFC 6455 client over `run.raw()` (TLS in the h2tls profile)."""
+
+    def __init__(self, run):
+        self.s = run.raw()
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall(
+            (
+                "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key
+            ).encode()
+        )
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            d = self.s.recv(65536)
+            if not d:
+                raise Unexpected("websocket handshake: closed")
+            self.buf += d
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        expect(head.startswith(b"HTTP/1.1 101 ") and want in head, "websocket handshake: %r" % head[:60])
+
+    def send(self, op, payload=b"", fin=True):
+        m = os.urandom(4)
+        n = len(payload)
+        if n < 126:
+            h = bytes([(0x80 if fin else 0) | op, 0x80 | n])
+        elif n < 65536:
+            h = bytes([(0x80 if fin else 0) | op, 0x80 | 126]) + struct.pack("!H", n)
+        else:
+            h = bytes([(0x80 if fin else 0) | op, 0x80 | 127]) + struct.pack("!Q", n)
+        mask = (m * (n // 4 + 1))[:n]
+        self.s.sendall(h + m + bytes(a ^ b for a, b in zip(payload, mask)))
+
+    def frame(self):
+        def need(n):
+            while len(self.buf) < n:
+                d = self.s.recv(65536)
+                if not d:
+                    raise Unexpected("websocket: closed early")
+                self.buf += d
+
+        need(2)
+        op, n, h = self.buf[0] & 15, self.buf[1] & 127, 2
+        if n == 126:
+            need(4)
+            n, h = struct.unpack("!H", self.buf[2:4])[0], 4
+        elif n == 127:
+            need(10)
+            n, h = struct.unpack("!Q", self.buf[2:10])[0], 10
+        need(h + n)
+        p, self.buf = self.buf[h : h + n], self.buf[h + n :]
+        return op, p
+
+    def close(self, code=1000):
+        self.send(8, struct.pack("!H", code))
+        while True:
+            op, p = self.frame()
+            if op == 8:
+                expect(p[:2] == struct.pack("!H", code), "websocket close echo %r" % p)
+                break
+        self.s.settimeout(5)
+        expect(self.s.recv(10) == b"", "websocket: the server kept the connection")
+        self.s.close()
+
+
+def websocket(run):
+    """An echo session: messages of random kinds and sizes (some
+    fragmented), pings between them, then a clean close; sometimes the
+    client just goes away instead."""
+    ws = WsClient(run)
+    try:
+        for _ in range(random.randint(1, 30)):
+            size = random.choice([0, 1, 125, 126, 4000, 70000])
+            text = random.random() < 0.5
+            payload = (b"t" * size) if text else os.urandom(size)
+            op = 1 if text else 2
+            if size > 1000 and random.random() < 0.3:
+                ws.send(op, payload[: size // 2], fin=False)
+                ws.send(9, b"mid")
+                ws.send(0, payload[size // 2 :])
+                expect(ws.frame() == (10, b"mid"), "websocket pong")
+            else:
+                ws.send(op, payload)
+            got = ws.frame()
+            expect(got == (op, payload), "websocket echo of %d bytes: op %d, %d bytes" % (size, got[0], len(got[1])))
+        if random.random() < 0.15:
+            run.count(run.expected, "websocket_abandoned")
+            return  # no close frame: the server sees the connection end
+        ws.close()
+    finally:
+        ws.s.close()
+
+
 # -- HTTP/2 behaviours (TLS profile) ----------------------------------------
 
 
@@ -294,8 +393,8 @@ def h2_mix(run):
         c.close()
 
 
-HTTP1 = [(keepalive, 30), (churn, 12), (uploads, 8), (pipelined, 8), (slow_reader, 5), (slow_writer, 4), (reset, 6), (malformed, 3)]
-H2TLS = [(h2_mix, 40), (keepalive, 20), (churn, 8), (uploads, 5), (slow_reader, 4), (reset, 4)]
+HTTP1 = [(keepalive, 30), (churn, 12), (uploads, 8), (pipelined, 8), (slow_reader, 5), (slow_writer, 4), (reset, 6), (malformed, 3), (websocket, 8)]
+H2TLS = [(h2_mix, 40), (keepalive, 20), (churn, 8), (uploads, 5), (slow_reader, 4), (reset, 4), (websocket, 6)]
 
 
 def client(run, behaviours):
@@ -381,6 +480,15 @@ def main():
     drained = [threading.Thread(target=in_flight, args=(k,)) for k in range(4)]
     for d in drained:
         d.start()
+    # And an open WebSocket: the drain closes it with 1001.
+    ws_final = []
+    try:
+        open_ws = WsClient(run)
+        open_ws.send(1, b"before")
+        expect(open_ws.frame() == (1, b"before"), "websocket before the drain")
+    except Exception as e:  # noqa: BLE001
+        open_ws = None
+        ws_final.append(repr(e))
     # Drain once the four requests are sent and inside their 1.5 s sleeps:
     # they finish during the drain. (A request whose bytes reached the
     # socket is served even if its handler hadn't started.)
@@ -388,6 +496,17 @@ def main():
         e.wait(timeout=10)
     time.sleep(0.3)
     open(drain_file, "w").close()
+    if open_ws is not None:
+        try:
+            while True:
+                op, p = open_ws.frame()
+                if op == 8:
+                    ws_final.append(struct.unpack("!H", p[:2])[0])
+                    open_ws.send(8, p[:2])
+                    break
+        except Exception as e:  # noqa: BLE001
+            ws_final.append(repr(e))
+        open_ws.s.close()
     for d in drained:
         d.join(timeout=15)
     try:
@@ -416,6 +535,8 @@ def main():
         problems.append("descriptors: %d before, %d idle after the load" % (base_fds, idle_fds))
     if len(finals) != 4 or any(f[0] != 200 or f[1] != b"slept" or (f[2] or "").lower() != "close" for f in finals):
         problems.append("requests in flight at shutdown: %r" % finals)
+    if ws_final != [1001]:
+        problems.append("websocket open at shutdown: %r" % ws_final)
     summary = {
         "profile": profile,
         "seconds": seconds,

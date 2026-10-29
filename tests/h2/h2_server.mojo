@@ -251,6 +251,14 @@ __async def declared(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def ws_route(req: Request, res: Response) -> Int:
+    """A WebSocket route reached over HTTP/2: `accept` sets a 400."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    return 1
+
+
 __async def declared_edges(req: Request, res: Response) -> Int:
     var q = req.query()
     if q == "overflow":
@@ -280,6 +288,7 @@ def app() -> Router:
     r.get[fail_mid]("/a/fail-mid")
     r.get[declared]("/a/declared")
     r.get[declared_edges]("/a/declared-edges")
+    r.get[ws_route]("/a/ws")
     r.fallback(handle)
     return r^
 

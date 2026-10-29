@@ -1,0 +1,227 @@
+# WebSockets (`mojo_http/http/websocket.mojo`): the handshake's helpers
+# against published vectors, and a few sessions over raw TCP in the
+# style of test_static.mojo. The client sends its frames right behind the
+# handshake and reads until the server closes. The deeper conformance checks
+# are tests/ws/ws_check.py (`pixi run ws-check`).
+
+from std.testing import assert_equal, assert_true, assert_false, TestSuite
+
+from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.websocket import accept_value, base64, close_code_ok, has_token, sha1
+from mojo_http.net import connect
+from mojo_http.runtime import Runtime, now_ns
+
+
+def hex(b: List[UInt8]) -> String:
+    var digits = "0123456789abcdef"
+    var out = String()
+    for i in range(len(b)):
+        out += digits[byte = Int(b[i]) >> 4]
+        out += digits[byte = Int(b[i]) & 15]
+    return out
+
+
+def sha1_hex(s: StringSpan) -> String:
+    return hex(sha1(Int(s.unsafe_ptr()), s.byte_length()))
+
+
+def b64(s: StringSpan) -> String:
+    return base64(Int(s.unsafe_ptr()), s.byte_length())
+
+
+def test_sha1_vectors() raises:
+    # FIPS 180-2, appendix A (one block, two blocks), and the empty message.
+    assert_equal(sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert_equal(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    assert_equal(
+        sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+    )
+
+
+def test_base64_vectors() raises:
+    # RFC 4648, section 10.
+    assert_equal(b64(""), "")
+    assert_equal(b64("f"), "Zg==")
+    assert_equal(b64("fo"), "Zm8=")
+    assert_equal(b64("foo"), "Zm9v")
+    assert_equal(b64("foob"), "Zm9vYg==")
+    assert_equal(b64("fooba"), "Zm9vYmE=")
+    assert_equal(b64("foobar"), "Zm9vYmFy")
+
+
+def test_accept_value() raises:
+    # RFC 6455, section 1.3.
+    assert_equal(accept_value("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+
+def test_tokens_and_codes() raises:
+    assert_true(has_token("keep-alive, Upgrade", "upgrade"))
+    assert_true(has_token("\tUpgrade ", "upgrade"))
+    assert_true(has_token("a,,upgrade", "upgrade"))
+    assert_false(has_token("upgrade-insecure", "upgrade"))
+    assert_false(has_token("", "upgrade"))
+    for code in [1000, 1001, 1003, 1007, 1011, 1014, 3000, 4999]:
+        assert_true(close_code_ok(code), String(code))
+    for code in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000]:
+        assert_false(close_code_ok(code), String(code))
+
+
+# ------------------------------------------------------------ the server
+
+
+__async def echo(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+        if kind == WS_TEXT:
+            if __await ws.send_text(ws.message()) != 0:
+                return 0
+        elif __await ws.send_binary(ws.message_bytes()) != 0:
+            return 0
+
+
+def start() raises -> HttpServer:
+    var r = Router()
+    r.get[echo]("/ws")
+    return HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+
+
+# ------------------------------------------------------------ client side
+
+comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+
+
+@no_inline
+def alloc_buf() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[ByteBuf](1)
+    p.unsafe_write(ByteBuf(8192))
+    return Int(p)
+
+
+@no_inline
+def buf_room(addr: Int, n: Int) -> Int:
+    var b = BufPtr(unsafe_from_address=addr)
+    b[].reserve(n)
+    return b[].write_ptr()
+
+
+@no_inline
+def buf_writable(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].writable()
+
+
+@no_inline
+def buf_commit(addr: Int, n: Int):
+    BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def take_bytes(addr: Int) -> List[UInt8]:
+    var p = BufPtr(unsafe_from_address=addr)
+    var out = List[UInt8](capacity=p[].readable())
+    var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p[].read_ptr())
+    for i in range(p[].readable()):
+        out.append(q[unsafe_offset=i])
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+    return out^
+
+
+__async def exchange(port: Int, p: Int, n: Int) -> List[UInt8]:
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return List[UInt8]()
+    _ = __await c.stream.write_all(p, n)
+    var buf = alloc_buf()
+    var deadline = now_ns() + 5_000_000_000
+    while True:
+        var w = buf_room(buf, 65536)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_bytes(buf)
+        buf_commit(buf, r.n)
+
+
+comptime HANDSHAKE = "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+
+def session(port: Int, frames: List[UInt8]) -> Tuple[String, List[UInt8]]:
+    """Send the handshake and `frames`; the 101 head and the frames back."""
+    var req = List[UInt8]()
+    for b in HANDSHAKE.as_bytes():
+        req.append(b)
+    for i in range(len(frames)):
+        req.append(frames[i])
+    var rt = Runtime()
+    var raw = rt.block_on(exchange(port, Int(req.unsafe_ptr()), len(req)))
+    _ = req^
+    var end = -1
+    for i in range(len(raw) - 3):
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10:
+            end = i + 4
+            break
+    if end < 0:
+        return (String(unsafe_from_utf8=Span(raw)), List[UInt8]())
+    var rest = List[UInt8]()
+    for i in range(end, len(raw)):
+        rest.append(raw[i])
+    return (String(unsafe_from_utf8=Span(raw)[0:end]), rest^)
+
+
+def bytes_of(xs: List[Int]) -> List[UInt8]:
+    var out = List[UInt8]()
+    for i in range(len(xs)):
+        out.append(UInt8(xs[i]))
+    return out^
+
+
+def test_echo_and_close() raises:
+    var server = start()
+    # RFC 6455, 5.7: a masked "Hello"; then a masked close with 1000.
+    var frames = bytes_of([0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58, 0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
+    var r = session(server.port(), frames)
+    server.stop()
+    _ = server.join()
+    assert_true(r[0].startswith("HTTP/1.1 101 Switching Protocols\r\n"), r[0])
+    assert_true(r[0].find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != -1, r[0])
+    var want = bytes_of([0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x88, 0x02, 0x03, 0xE8])
+    assert_equal(len(r[1]), len(want))
+    for i in range(len(want)):
+        assert_equal(Int(r[1][i]), Int(want[i]), String("byte ", i))
+
+
+def test_unmasked_frame_fails_1002() raises:
+    var server = start()
+    var r = session(server.port(), bytes_of([0x81, 0x02, 0x68, 0x69]))
+    server.stop()
+    _ = server.join()
+    assert_true(r[0].startswith("HTTP/1.1 101 "), r[0])
+    var want = bytes_of([0x88, 0x02, 0x03, 0xEA])  # close, 1002
+    assert_equal(len(r[1]), len(want))
+    for i in range(len(want)):
+        assert_equal(Int(r[1][i]), Int(want[i]), String("byte ", i))
+
+
+def test_plain_get_is_400() raises:
+    var server = start()
+    var req = String("GET /ws HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var rt = Runtime()
+    var raw = rt.block_on(exchange(server.port(), Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    server.stop()
+    _ = server.join()
+    var text = String(unsafe_from_utf8=Span(raw))
+    assert_true(text.startswith("HTTP/1.1 400 Bad Request\r\n"), text)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

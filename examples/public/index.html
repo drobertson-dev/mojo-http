@@ -17,5 +17,23 @@ Python, no libuv.</p>
   <li><a href="/events">/events</a>: a streamed response, a line every 200 ms</li>
 </ul>
 <p>Uploads of any size: <code>curl --data-binary @file http://127.0.0.1:8080/upload</code></p>
+<h2>WebSocket</h2>
+<form id="ws-form"><input id="ws-text" autocomplete="off" placeholder="a message" aria-label="Message">
+<button>Send</button> <span id="ws-state">connecting...</span></form>
+<ul id="ws-log"></ul>
+<script>
+const log = document.getElementById("ws-log");
+const state = document.getElementById("ws-state");
+const add = (t) => { const li = document.createElement("li"); li.textContent = t; log.prepend(li); };
+const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+ws.onopen = () => { state.textContent = "open"; };
+ws.onmessage = (e) => add(e.data);
+ws.onclose = (e) => { state.textContent = "closed (" + e.code + ")"; };
+document.getElementById("ws-form").onsubmit = (e) => {
+  e.preventDefault();
+  const input = document.getElementById("ws-text");
+  if (input.value && ws.readyState === WebSocket.OPEN) { ws.send(input.value); input.value = ""; }
+};
+</script>
 </body>
 </html>

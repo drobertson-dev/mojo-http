@@ -898,6 +898,67 @@ the lab's review of handoff 20):
   proposed first shared application (routing, a buffered endpoint, an
   async stream with a Context sleep, an upload read as it arrives).
 
+### Milestone 12: WebSockets
+
+Agreed 2026-10-28, as the first step towards a complete framework (then a
+FastAPI-shaped layer in pure Mojo, then an ASGI bridge).
+
+*Done 2026-10-28* (`mojo_http/http/websocket.mojo`):
+- **RFC 6455 over HTTP/1.1, in cleartext and over TLS.** There is no new
+  handler type: any async handler calls `res.websocket()` and
+  `__await ws.accept(protocol)`.
+  - A handler that refuses just answers (403, say) without accepting:
+    ASGI's accept/close-before-accept flow maps onto this directly.
+  - An invalid handshake makes `accept` set a 400 (426 for another
+    version). While the server drains, it sets a 503.
+  - The 101 carries the fields the handler set (cookies) and its chosen
+    subprotocol.
+- **After the 101,** the handler's task decodes frames from the input
+  buffer behind the request head, whose views stay valid for the session.
+  It sends whole frames through `stream_out`. The connection task waits as
+  for any async handler.
+- **The core handles the protocol.** Messages are joined up to
+  `ServerConfig.ws_max_message` (1 MiB by default), text is checked as
+  UTF-8, pings are answered and pongs dropped. Masking, reserved bits and
+  opcodes, fragment order, control-frame size and close codes are
+  enforced.
+  - Breaches close with 1002, 1007 or 1009.
+  - After a breach the core drops input until the peer closes, so closing
+    doesn't reset the connection and lose its close frame.
+- **Pongs and closes the reader queues** go out without waiting. Frames
+  enter `stream_out` whole, so one queued while a sender is mid-frame
+  can't interleave with it. A sender in progress flushes them, otherwise
+  the reader tries at once and again on its next pass.
+- **Closing.** When the handler returns, the core sends a close if none
+  went out: 1000 after a return of 0, 1011 otherwise. It waits up to 2 s
+  for the peer's close and closes first (RFC 6455, 7.1.1). A peer's close
+  is echoed with its code.
+- **Draining** wakes a WebSocket waiting in `receive`, which closes with
+  1001. A handler busy elsewhere notices at its next send or receive, so
+  open WebSockets don't hold a shutdown for its grace period.
+- **Not here:**
+  - WebSockets over HTTP/2 (RFC 8441's extended CONNECT is not offered,
+    so browsers use HTTP/1.1 for them). `accept` on an HTTP/2 stream sets
+    a 400.
+  - permessage-deflate.
+  - Server-initiated pings.
+- **The accept value's SHA-1 is written in Mojo.** It protects nothing, and
+  this keeps AWS-LC out of servers that don't use TLS.
+- **Tests:**
+  - `tests/http/test_websocket.mojo` (in `check`): SHA-1, base64 and the
+    accept value against published vectors, field tokens, close codes,
+    and three sessions over raw TCP.
+  - `pixi run ws-check`: 37 raw-frame checks in `tests/ws/ws_check.py`
+    (standard library only), in cleartext and over TLS, each with a drain
+    server for the 1001; `ASAN=1` for ASAN.
+  - The soak lane has a WebSocket behaviour in both profiles, and a
+    WebSocket open at the drain must get its 1001.
+  - `h2_check.py` checks the 400 over HTTP/2.
+- **The example:** `examples/app_server.mojo` has an echo at `/ws`, and
+  its page talks to it, checked in a browser.
+- **Contract:** WebSockets are mojo-http's own for now (contract section
+  12). They are the natural first item for a v1.2 proposal to the lab.
+
 ### Compiler lab track (parallel)
 1. **Indirect async calls** (finding C8; Modular's `TODO(MOCO-788)`):
    acceptance test `probes/crashers/c08_indirect_async_call.mojo`. Unlocks
@@ -1034,3 +1095,8 @@ the lab's review of handoff 20):
   what a client that resets before it is accepted leaves; the soak lane's
   ASAN run died of SIGPIPE from one. The process's signal disposition is
   left alone, as a library should.
+- 2026-10-28: WebSockets (M12) without a new handler type: an async
+  handler accepts the upgrade itself, which keeps refusal an ordinary
+  response (as ASGI needs) and reuses the async handler's task, handles
+  and drain. HTTP/1.1 only, no compression, SHA-1 in Mojo rather than
+  AWS-LC for the accept value.

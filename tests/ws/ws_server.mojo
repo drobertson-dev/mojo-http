@@ -1,0 +1,157 @@
+# WebSocket test server for tests/ws/ws_check.py and scripts/ws-check.sh:
+# one route per behaviour, and a 64 KiB message limit so 1009 is quick to
+# reach. It drains (the 1001 check) once DRAIN_FILE appears; "-" for never.
+#
+#   ws_server PORT DRAIN_FILE [CERT.pem KEY.pem]
+
+from std.os.path import exists
+from std.sys import argv
+from std.time import sleep
+
+from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router, ServerConfig
+
+
+__async def echo(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+        if kind == WS_TEXT:
+            if __await ws.send_text(ws.message()) != 0:
+                return 0
+        elif __await ws.send_binary(ws.message_bytes()) != 0:
+            return 0
+
+
+@no_inline
+def first_protocol(req: Request) -> String:
+    """The first subprotocol the client offered."""
+    var offered = String(req.header("sec-websocket-protocol"))
+    var comma = offered.find(",")
+    return String(offered[byte=:comma]) if comma >= 0 else offered
+
+
+__async def proto(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept(first_protocol(req)) != 0:
+        return 0
+    _ = __await ws.send_text("picked")
+    return 0
+
+
+def refuse(req: Request, res: Response):
+    res.status(403)
+    res.text("no\n")
+
+
+__async def refuse_ws(req: Request, res: Response) -> Int:
+    """Refuses without accepting: a 403 goes out instead of the 101."""
+    res.status(403)
+    res.text("no\n")
+    return 0
+
+
+__async def goodbye(req: Request, res: Response) -> Int:
+    """Sends one message, then closes with 4000 "done"."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    if __await ws.send_text("bye") != 0:
+        return 0
+    _ = __await ws.close(4000, "done")
+    return 0
+
+
+__async def count(req: Request, res: Response) -> Int:
+    """Five messages, then returns 0: the core closes with 1000."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    var i = 0
+    while i < 5:
+        if __await ws.send_text(String("n", i)) != 0:
+            return 0
+        i += 1
+    return 0
+
+
+__async def fail(req: Request, res: Response) -> Int:
+    """Accepts, then fails: the core closes with 1011."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    return 1
+
+
+@no_inline
+def info_text(req: Request) -> String:
+    return String(req.path(), " ", req.header("x-probe"))
+
+
+__async def info(req: Request, res: Response) -> Int:
+    """A cookie in the 101; the request's views still valid after it."""
+    res.header("Set-Cookie", "ws=1")
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    _ = __await ws.send_text(info_text(req))
+    return 0
+
+
+__async def hold(req: Request, res: Response) -> Int:
+    """Waits for messages until closed (the drain check)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+
+
+
+
+def plain(req: Request, res: Response):
+    res.text(String("plain ", "ws" if req.is_websocket() else "http"))
+
+
+def app() -> Router:
+    var r = Router()
+    r.get[echo]("/echo")
+    r.get[proto]("/proto")
+    r.get[refuse_ws]("/refuse")
+    r.get[goodbye]("/goodbye")
+    r.get[count]("/count")
+    r.get[fail]("/fail")
+    r.get[info]("/info")
+    r.get[hold]("/hold")
+    r.get("/plain", plain)
+    return r^
+
+
+def read_file(path: StringSpan) raises -> String:
+    with open(path, "r") as f:
+        return f.read()
+
+
+def main() raises:
+    var args = argv()
+    var port = Int(String(args[1]))
+    var drain_file = String(args[2])
+    var config = ServerConfig.default()
+    config.ws_max_message = 64 * 1024
+    var server: HttpServer
+    if len(args) > 4:
+        server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(args[3]), read_file(args[4]), 2, config)
+    else:
+        server = HttpServer.start(app(), "127.0.0.1", port, 2, config)
+    print("READY", server.port(), flush=True)
+    if drain_file != "-":
+        while not exists(drain_file):
+            sleep(0.05)
+        server.shutdown(grace_ms=3000)
+    _ = server.join()
+    print("STOPPED", server.stats(), flush=True)

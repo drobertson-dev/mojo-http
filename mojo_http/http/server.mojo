@@ -94,6 +94,7 @@ from .parser import (
     utf8_valid,
 )
 from .response import DateCache, reason_phrase, unix_time_seconds
+from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 
 comptime Handler = def(Request, Response) thin -> None
 comptime Streamer = __async def(Stream) thin -> Int
@@ -152,10 +153,13 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     """If nonzero, at most this many open connections, shared out evenly
     between the workers (a worker at its share stops accepting; further
     clients wait in the listen backlog)."""
+    var ws_max_message: Int
+    """Largest WebSocket message received, bytes (fragments joined).
+    Beyond: the connection closes with 1009 (`websocket.mojo`)."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024)
 
 
 # --------------------------------------------------------------------------
@@ -314,6 +318,9 @@ comptime S_SPAWN = 11
 """Starting an async handler's task."""
 comptime S_TASK_WAIT = 12
 """An async handler's task is running; waiting for it to return."""
+comptime S_WS_CLOSE = 13
+"""A WebSocket's handler returned: the closing handshake
+(`websocket.mojo`)."""
 
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
@@ -428,6 +435,9 @@ struct Conn(Movable):
     """`Response.content_length` (-1: not declared)."""
     var head_made: Bool
     """A response head was produced (else `ResponseInfo.status` is 0)."""
+    var ws: Int
+    """The request's WebSocket state once its handler accepted one, else 0
+    (`websocket.mojo`)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -492,6 +502,7 @@ struct Conn(Movable):
         self.resp_done = False
         self.declared_len = -1
         self.head_made = False
+        self.ws = 0
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -642,6 +653,7 @@ def _req_end(ca: Int):
     _ctl(k)[].next = pool[].free
     pool[].free = k
     c[].ctl = 0
+    ws_free(c)
 
 
 @always_inline
@@ -908,6 +920,11 @@ struct Request(TrivialRegisterPassable):
         """Runtime services for this request, from its own worker."""
         return Context(self._h, self._g)
 
+    def is_websocket(self) -> Bool:
+        """The request asks for a WebSocket (a GET with `Upgrade: websocket`
+        over HTTP/1.1); see `Response.websocket`."""
+        return is_upgrade(self)
+
 
 def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
     var pa = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
@@ -1161,6 +1178,12 @@ struct Response(TrivialRegisterPassable):
     def send_bytes(self, addr: Int, n: Int) -> StreamSend:
         return StreamSend(self._h, self._g, addr, n)
 
+    def websocket(self) -> WebSocket:
+        """This request as a WebSocket (async handlers; HTTP/1.1): accept it
+        with `__await ws.accept()`, which checks the handshake and sends
+        the 101 (`mojo_http/http/websocket.mojo`)."""
+        return WebSocket(self._h, self._g)
+
 
 @fieldwise_init
 struct Stream(TrivialRegisterPassable):
@@ -1327,6 +1350,8 @@ def _send_step(h: Int, g: Int, data: Int, n: Int, resumed: Bool) -> Int:
     if ca == 0:
         return ERR_CLOSED
     var c = _conn(ca)
+    if c[].ws != 0:
+        return ERR_CLOSED  # the response became a WebSocket
     if not resumed and c[].send_busy:
         return ERR_BUSY
     var r = _stream_send_step(ca, data, n, resumed)
@@ -1732,6 +1757,9 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
     `stop`): then it just closes."""
     var ok = returned_ok
     _count_request(c)
+    if c[].ws != 0:
+        ws_finish(c, ok)
+        return
     if not ok and not c[].head_out:
         var ex = exec_at(_ctx(c[].ctx)[].executor)
         if c[].peer_eof or rec_at(ex[].current)[].cancel_requested:
@@ -2112,6 +2140,10 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].linger_left -= r
                 continue
             c[].state = S_CLOSE  # the peer closed, the budget ran out, or an error
+        elif st == S_WS_CLOSE:
+            if ws_closing_step(c) == IO_PENDING:
+                return IO_PENDING
+            c[].state = S_CLOSE
         else:
             c[].tx.close(c[].src, c[].gen, c[].tx_state)
             return 0
@@ -2365,6 +2397,9 @@ def _drain_conn(addr: Int):
     if c[].state == S_H2:
         if c[].h2 != 0:
             h2_drain(c[].h2)
+        return
+    if c[].ws != 0:
+        ws_drain(c)  # a WebSocket closes with 1001
         return
     if c[].state == S_HEAD and not c[].request_started:
         var src = src_at(c[].src)

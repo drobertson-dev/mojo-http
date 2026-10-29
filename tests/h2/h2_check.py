@@ -945,6 +945,17 @@ def declared_length(port, tls):
 
 
 @check
+def websocket_route_is_400(port, tls):
+    # No WebSockets over HTTP/2 here (RFC 8441 isn't offered): a WebSocket
+    # route's accept answers 400 on the stream, and the connection goes on.
+    c = Client(port, tls)
+    r = get(c, 1, "/a/ws")
+    assert r["status"] == 400, r["status"]
+    r = get(c, 3, "/a/ws")
+    assert r["status"] == 400, r["status"]
+
+
+@check
 def static_files(port, tls):
     with open(__file__.replace("h2_check.py", "data/rfc7541.txt"), "rb") as f:
         data = f.read()

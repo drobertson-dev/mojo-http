@@ -10,7 +10,7 @@ from std.os.path import exists
 from std.sys import argv
 from std.time import sleep
 
-from mojo_http.http import AccessLog, HttpServer, Request, Response, Router, ServerConfig, Static
+from mojo_http.http import WS_TEXT, AccessLog, HttpServer, Request, Response, Router, ServerConfig, Static
 from mojo_http.runtime import sleep_ms
 
 comptime BIG = 1 << 20
@@ -123,6 +123,21 @@ __async def fail(req: Request, res: Response) -> Int:
     return 1
 
 
+__async def ws_echo(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+        if kind == WS_TEXT:
+            if __await ws.send_text(ws.message()) != 0:
+                return 0
+        elif __await ws.send_binary(ws.message_bytes()) != 0:
+            return 0
+
+
 def app() -> Router:
     var r = Router()
     r.get("/hello", hello)
@@ -133,6 +148,7 @@ def app() -> Router:
     r.get[big]("/big")
     r.get[slow]("/slow")
     r.get[fail]("/fail")
+    r.get[ws_echo]("/ws")
     return r^
 
 

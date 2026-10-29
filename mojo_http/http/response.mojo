@@ -8,6 +8,8 @@ from .buffer import ByteBuf
 def reason_phrase(code: Int) -> StaticString:
     if code == 100:
         return "Continue"
+    if code == 101:
+        return "Switching Protocols"
     if code == 200:
         return "OK"
     if code == 201:
@@ -56,6 +58,8 @@ def reason_phrase(code: Int) -> StaticString:
         return "Expectation Failed"
     if code == 422:
         return "Unprocessable Content"
+    if code == 426:
+        return "Upgrade Required"
     if code == 429:
         return "Too Many Requests"
     if code == 431:
