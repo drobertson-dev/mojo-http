@@ -7,19 +7,28 @@
 #   pixi run test-candidate [FILTER]
 #   MOJO_CANDIDATE=/path/to/mojo-launcher pixi run test-candidate
 #
-# Default: the validated source build of the http-mojo compiler lab, found in
-# a sibling checkout (../http-mojo; override with COMPILER_LAB=path). Its launchers
-# point at mutable Bazel outputs, so (following ../http-mojo's
-# scripts/candidate-mojo.py) this lane checks the compiler, runtime libraries
-# and stdlib against compiler-lab/validated-candidate.json before and after
+# Default: the validated source build in sibling ../mojo-native-http
+# (override with COMPILER_LAB=path). The historical ../http-mojo checkout is
+# a fallback. This lane checks the frozen compiler, runtime libraries
+# and stdlib against the selected manifest before and after
 # the run, and holds a shared lock on the lock file the manifest names
 # (`lock_file`: the frozen snapshot's use.lock since the lab's M3; older
 # manifests: source-work.lock) so a rebuild or re-freeze cannot swap the
 # toolchain mid-run. If one is in progress, the lane skips instead of waiting.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-LAB=${COMPILER_LAB:-$(cd "$ROOT/.." && pwd)/http-mojo}
-MANIFEST=$LAB/compiler-lab/validated-candidate.json
+if [ -n "${COMPILER_LAB:-}" ]; then
+    LAB=$COMPILER_LAB
+elif [ -d "$ROOT/../mojo-native-http" ]; then
+    LAB=$(cd "$ROOT/../mojo-native-http" && pwd)
+else
+    LAB=$(cd "$ROOT/.." && pwd)/http-mojo
+fi
+if [ -f "$LAB/build/toolchain/selected.json" ]; then
+    MANIFEST=$LAB/build/toolchain/selected.json
+else
+    MANIFEST=$LAB/compiler-lab/validated-candidate.json
+fi
 LOCK=$LAB/$(perl -MJSON::PP -e '
     open(my $fh, "<", shift) or exit;
     my $m = decode_json(do { local $/; <$fh> });
