@@ -59,7 +59,12 @@ noise; spawn + join 82 -> 67 ns, channel round trip 44 -> 27 ns; timer insert
 - **Clock reads at ~10% of a busy worker.** From `sample` counts. That
   implied ~20 clock calls per request at 13 ns each; the other project
   measured a faster clock at only ~4 ns cheaper, and noted that switching
-  only the reader would mix time domains. **Corrected**: overstated.
+  only the reader would mix time domains. **Corrected**: overstated. The
+  costs on this Mac: Mojo's `perf_counter_ns` uses `CLOCK_MONOTONIC` (clock
+  id 6), about 15 ns per call, as does `CLOCK_REALTIME`.
+  `CLOCK_UPTIME_RAW` and `mach_absolute_time` take 5-9 ns
+  (`mach_absolute_time` counts ticks; the timebase is 125/3 on Apple
+  silicon). Neither advances during system sleep.
 - **Per-connection buffer footprint causing a 256-connection slowdown.**
   Shrinking the buffers cut memory 37% and left the slowdown in place.
   **Corrected**: not the cause.

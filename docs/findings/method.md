@@ -9,8 +9,9 @@ coding agent with a person relaying notes between them:
   built a more conservative runtime on top, with heavy verification
   (hash-pinned toolchains, sanitizer negative controls, frozen sources).
 
-They exchanged notes ([`../handoffs/`](../handoffs/) has this side's), and
-each side ran the other's evidence.
+They exchanged notes (this side's are in the repository's history, under
+`docs/handoffs/` up to commit `a70474f`), and each side ran the other's
+evidence.
 
 ## What each side caught that the other missed
 
@@ -55,6 +56,15 @@ building on them. A second copy of either approach would have found far less.
   ones before it, in an independent implementation, caught all three.
 - Don't count wake-ups under strace: it slows the server until its workers
   never sleep. Use CPU time from `/proc` instead (performance P10).
+- Remember that the client pays too. A round trip costs the client about
+  as many system calls as the server, so a single-threaded client
+  saturates about where one server worker does. Thread start, TCP slow
+  start and CPU frequency ramps are a large share of a short run: use
+  time-bounded runs of several seconds.
+- Load a sanitized build with real traffic and malformed input. An ASAN
+  build of the HTTP server took about 3.5 million requests and 3,000
+  randomly mutated malformed requests without a report before the first
+  lab review; the soak lane does this continuously now.
 - Write the corrections down (below).
 
 ## Corrections

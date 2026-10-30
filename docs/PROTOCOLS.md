@@ -1,0 +1,195 @@
+# Protocols
+
+What mojo-http implements, its limits and defaults, and what it leaves out
+on purpose. None of this is a claim of production readiness
+([security](../SECURITY.md)). The checks behind each protocol are listed
+with it.
+
+## HTTP/1.1 (RFC 9112)
+
+- **Parsing:** a strict head parser over the connection's buffer (offsets,
+  no copies).
+  - It rejects request-smuggling vectors: Content-Length together with
+    Transfer-Encoding, repeated or HTTP/1.0 Transfer-Encoding, conflicting
+    or non-decimal Content-Length, whitespace before a colon, folded lines,
+    bare CR or LF, and a missing or repeated Host.
+  - Targets and field values must be valid UTF-8.
+  - Errors are answered with 400, 408, 413, 431, 501 or 505.
+- **Bodies:** Content-Length and chunked coding (an incremental, in-place
+  decoder with size limits), and `Expect: 100-continue`. A synchronous
+  handler gets the body buffered up to `max_body`. An async handler reads
+  it as it arrives, with no size limit.
+- **Connections:**
+  - Keep-alive and pipelining. Responses to pipelined requests are
+    coalesced into one write, of up to 64 KiB.
+  - When input may be left unread, closing is lingering: a half close, then
+    a bounded read.
+  - HTTP/1.0 keeps a connection alive only when asked, and a streamed body
+    there ends when the connection closes.
+- **Responses:**
+  - Buffered responses go out with a Content-Length.
+  - Streamed responses are chunked, or use Content-Length when the handler
+    declares one (`Response.content_length`).
+  - Handlers can't set framing or connection fields, nor fields that would
+    split the response.
+  - A Date field comes from a per-second cache.
+
+| Setting (`ServerConfig`) | Default | Beyond it |
+|---|---|---|
+| `max_head` | 16 KiB | 431 |
+| `max_body` | 1 MiB | 413 |
+| `idle_timeout_ms` (between requests) | 5 s | close |
+| `request_timeout_ms` (head; synchronous handler's body) | 10 s | 408 |
+| `write_timeout_ms` (a stalled reader) | 10 s | close |
+| `body_idle_timeout_ms` (async read waiting with no bytes) | 10 s | `ERR_TIMED_OUT` |
+| `body_deadline_ms` (whole async body) | off | `ERR_TIMED_OUT` |
+| `max_requests_per_conn` | unlimited | close after the response |
+| `max_connections` (whole server) | unlimited | wait in the listen backlog |
+| Buffered response body / fields | 64 MiB / 64 KiB | 500 |
+
+**Not implemented:**
+- the `Upgrade: h2c` upgrade (prior knowledge works; see HTTP/2);
+- response trailers;
+- compression;
+- CONNECT tunnels.
+
+**Checked by:** `tests/http/` (in `pixi run check`) and the soak.
+
+## HTTP/2 (RFC 9113)
+
+- **Getting there:** ALPN `h2` over TLS, offered first; or the connection
+  preface in cleartext (prior knowledge). Both share their port with
+  HTTP/1.1.
+- **HPACK** (RFC 7541): decoding into one buffer without allocating per
+  field. Responses are indexed in the dynamic table, except cookie and
+  authorization values. Huffman coding is used when it's shorter.
+- **Flow control:**
+  - Connection and stream windows. Windows reopen as the handler consumes
+    the body, not as it arrives.
+  - A per-connection body budget, so concurrent uploads queue instead of
+    deadlocking.
+  - DATA is scheduled round robin, and frames are batched into writes of up
+    to 64 KiB.
+- **Limits:**
+  - 100 concurrent streams (REFUSED_STREAM beyond).
+  - Header lists up to `max_head` (431, and a hard cap that fails the
+    connection); bodies up to `max_body` (413, then RST_STREAM(NO_ERROR)).
+  - No reading while 256 KiB of output is waiting.
+  - Rate limits (token buckets) on peer resets (Rapid Reset) and on PING,
+    SETTINGS, empty DATA and PRIORITY frames.
+  - Caps on CONTINUATION size and count (at most 64).
+  - Request, write-stall and idle deadlines.
+- **Shutdown:** a GOAWAY, then the streams in progress finish. DATA for
+  streams above our GOAWAY's last stream ID is dropped (RFC 9113, 6.8).
+
+**Not implemented:**
+- server push;
+- priorities (RFC 9218);
+- extended CONNECT (RFC 8441), so no WebSockets over HTTP/2;
+- the h2c upgrade.
+
+**Checked by:**
+- `pixi run h2-check`: h2spec passes 146 of 146 over TLS and 145 of 146 in
+  cleartext (the invalid-preface case is HTTP/1.1 on a shared port, as
+  expected).
+- About 50 raw-frame behaviour checks (`tests/h2/h2_check.py`), in both
+  modes and under ASAN.
+
+## TLS 1.3 (RFC 8446), server side
+
+- **The protocol is written in Mojo:** the handshake state machine, key
+  schedule, and a record layer in the connection's own buffers. AWS-LC
+  supplies the primitives only (AEADs, key exchange, signatures, HKDF,
+  SHA-2, constant-time compares). No cryptography is written in Mojo.
+- **TLS 1.3 only, deliberately.** Clients that can't speak it get a
+  handshake failure, and there is nothing to downgrade to.
+- **Suites,** in preference order: AES-128-GCM, ChaCha20-Poly1305,
+  AES-256-GCM.
+- **Key exchange:** X25519MLKEM768 (post-quantum hybrid, preferred), X25519,
+  P-256. A HelloRetryRequest is sent only when no offered share is usable.
+- **Certificates:** one chain per server, ECDSA P-256 or RSA, signing with
+  RSA-PSS SHA-256/384/512, and RSA keys up to 8192 bits. Encrypted PEM keys
+  are refused.
+- **ALPN** `h2` and `http/1.1`. SNI is acknowledged.
+- **Resumption:**
+  - One session ticket per connection, sent with the first response, sealed
+    with XChaCha20-Poly1305 under a per-process key.
+  - Tickets last 2 hours and die with the process.
+  - Resumption is `psk_dhe_ke` only: there's a fresh key exchange every
+    time.
+- **0-RTT is not accepted.** Early data is skipped up to 16 KiB, then the
+  connection is refused.
+- **KeyUpdate** is handled both ways. The server rekeys by itself before
+  2^24 records (`TlsConfig.rekey_after`).
+- **The ClientHello** may be up to 128 KiB. After a fatal alert, the server
+  half-closes and drains, so the peer can read the alert.
+
+**Not implemented:**
+- TLS 1.2 and earlier;
+- client certificates;
+- `psk_ke` and external PSKs;
+- 0-RTT;
+- ECH, OCSP stapling and certificate compression;
+- the P-384, P-521, X448 and FFDHE groups, AES-CCM, and EdDSA certificates;
+- kTLS.
+
+**Checked by:**
+- `pixi run tlsfuzzer`: 37 TLS 1.3 scripts, about 2,100 probes. Probes for
+  features left out on purpose are listed in
+  `tests/tls/tlsfuzzer-expected.txt`.
+- `pixi run bogo`: BoringSSL's runner, 236 server tests passing; disabled
+  ones are listed with reasons in `tests/tls/bogo/config.json`.
+- `pixi run tls-interop`: 32 checks against OpenSSL, AWS-LC's `bssl` and
+  curl.
+- RFC 8448's traces, as test vectors in `tests/tls/`.
+
+## WebSockets (RFC 6455)
+
+- **Over HTTP/1.1, in cleartext and over TLS.** Any async handler accepts
+  with `res.websocket()` and `__await ws.accept(protocol)`, or refuses by
+  answering normally.
+  - An invalid handshake gets a 400, or a 426 for a protocol version other
+    than 13.
+  - The 101 carries the handler's fields and the chosen subprotocol.
+- **Messages:** text (checked as UTF-8) and binary. Fragments are joined up
+  to `ws_max_message` (1 MiB by default). Pings are answered, and pongs
+  dropped.
+- **Protocol errors** close the connection:
+  - 1002: unmasked or reserved frames, fragments out of order, oversized or
+    fragmented control frames, invalid close codes;
+  - 1007: invalid UTF-8;
+  - 1009: a message over the limit.
+- **Closing:** a peer's close is echoed. When the handler returns, the core
+  sends a close (1000, or 1011 after a failure), waits up to 2 s for the
+  peer's, and closes first. A graceful shutdown sends 1001.
+
+**Not implemented:**
+- WebSockets over HTTP/2;
+- permessage-deflate and other extensions;
+- server-initiated pings.
+
+**Checked by:**
+- `pixi run ws-check`: 37 raw-frame checks, in cleartext and over TLS, and
+  under ASAN.
+- `tests/http/test_websocket.mojo`, and the soak.
+
+## Static files
+
+`Static(app, root, prefix, cache_control)` serves files from under a root
+for GET and HEAD, and passes everything else to the wrapped application.
+- **Refused paths go to the application:**
+  - `..`;
+  - empty or dotfile segments;
+  - NUL or an encoded `/`;
+  - malformed escapes;
+  - any path whose canonical form (`realpath`) is outside the root.
+- **Fields:** Content-Type by extension, Content-Length, Last-Modified, a
+  weak ETag (modification time and size), Accept-Ranges, and
+  `X-Content-Type-Options: nosniff`.
+- **Conditional requests:** `If-None-Match` (weak comparison), else an exact
+  `If-Modified-Since`, gives a 304.
+- **Ranges:** one byte range gives a 206, and a range past the end gives a
+  416. Several ranges give the whole file. `If-Range` matches only a strong
+  Last-Modified date, never an ETag.
+- **Reading:** files are read with `pread`, 64 KiB at a time. No `sendfile`
+  yet.

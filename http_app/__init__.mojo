@@ -1,7 +1,7 @@
 """The portable application surface (docs/APP-CONTRACT.md, v1): what an
 application imports to run on either server core. This one maps it onto
-mojo_http. The http-mojo lab is to provide the same names over its own
-runtime; that is a target until its behaviour cases pass there. Anything
+mojo_http. mojo-native-http provides the same names over its own
+runtime and patched compiler. Anything
 imported from elsewhere (mojo_http.runtime, sockets, channels) is specific
 to this core."""
 

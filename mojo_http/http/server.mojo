@@ -15,7 +15,7 @@ Architecture:
   call the handler -> write the response -> next request or close. The
   connection's coroutine only loops `step / suspend` with one Int across the
   suspension, so parsing and connection state never depend on coroutine
-  lowering (see docs/PLAN.md, async envelope).
+  lowering (see docs/ASYNC-ENVELOPE.md).
 - Bytes move through the connection's transport (`mojo_http/net/transport.mojo`;
   plain TCP today), which never waits: the state machine waits on the socket
   in whichever direction the transport asks for.

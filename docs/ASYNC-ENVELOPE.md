@@ -1,0 +1,136 @@
+# The async envelope (Mojo 1.2.0)
+
+Mojo's async support is experimental, and the release compiler lowers some
+coroutine shapes wrongly. This is the subset of the language that mojo-http
+stays inside on the stock release, and the rules that follow from it. The
+probes in [`probes/`](../probes/README.md) keep each claim executable: rerun
+them (`pixi run probes`) on every toolchain change. Code contributed here
+must stay inside this envelope, and `pixi run lint` and `pixi run tail-scan`
+check part of it.
+
+The patched compiler in mojo-native-http fixes most of these defects (the
+status sections below say which); this repository doesn't depend on it.
+
+Milestone 0 established what the 1.1.0 compiler lowers correctly; every rule
+was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
+
+**Works (verified):**
+- Root coroutines created by calling an `async def` and driven by us: result
+  slot, completion callback, resume, destroy. Including `raises` roots: an
+  error raised after a suspension is delivered to our error slot.
+- Inline awaitables: a struct with `@always_inline def __await__` calling
+  `_suspend_async`. ~1.9 ns suspend+resume. May return a value, may raise
+  after resuming, may suspend conditionally or in a `while` loop.
+- `String`/`List`/struct locals, `mut` struct params, `if`/`else`, nested
+  `while` loops across suspension points in root coroutines.
+- `@always_inline async def` helpers (non-raising), including helpers with
+  destructible locals and conditional suspension: they inline into the root
+  frame, so there are no child frames and no per-await allocation.
+- Running and resuming coroutines on native pthreads, including resuming on a
+  different thread than the one that created the coroutine.
+
+**Broken (avoid):**
+1. `await` inside a `for` loop body: loop state is silently corrupted after
+   resumption. Use `while`. Enforced by `pixi run lint` (`tools/lint.mojo`).
+2. Awaiting an `async def ... raises` (even inlined): fails to lower. Raising
+   is fine in roots and in awaitables' `__await__`, not in awaited helpers.
+3. Awaiting a non-inlined child coroutine (`@no_inline async def`, or a helper
+   the compiler declines to inline): compiler crashes if the child creates
+   destructible values or awaits before its first suspension, verifier error
+   if any path completes without suspending, infinite loop when it awaits
+   another non-inlined child after a suspension, and its frame leaks after it
+   completes. Compose with `@always_inline async def`, or `spawn` + `join`.
+4. `-O0` builds crash the compiler (1.1.0: stdlib bytecode use-list error;
+   1.2.0: a segfault).
+5. Keeping a generic/union value (e.g. an `Optional` returned by an
+   awaitable) in the coroutine frame across a later suspension: compiler
+   crash or `'pop.union.bitcast' op operand #0 must be pointer to a
+   parameterized union type`, or a frame-store verifier error
+   (crashers/c05). Awaitables return `Status`/plain values;
+   generic data moves through synchronous calls (`push`/`pop`).
+6. Control-flow shapes around inlined suspension points that fail to lower
+   ("operand does not dominate this use"): a wait loop followed by a
+   conditional early `return`; the same call in both arms of an `if`/`else`
+   after an `await`; fields of a `String` local or of `self` read after an
+   `await` in a loop ("Instruction does not dominate all uses!", probe p16;
+   capture addresses and lengths before the first await). Awaitables use one canonical shape:
+   optional budget yield, then a `while True` wait loop whose exits are all
+   inside the loop, then straight-line code with a single return.
+7. Silent miscompile (probe p14): in a `while` loop that suspends, if two
+   or more variables modified in the loop are used after the loop exits,
+   one of them is read from a frame slot that was never written (0 or
+   garbage). One live-out value is fine. Leave such loops with a `return`
+   from inside the loop (or store results to memory inside it). This is
+   probably the same bug as rule 1, and it is why every runtime awaitable
+   exits from inside its loop. A related shape: a branch after the
+   suspension that passes two loop-carried values to a call and then
+   reassigns both corrupts them on the other paths.
+8. Pointers turned into `Int` for FFI do not keep the pointee alive: Mojo
+   ends a local's lifetime at its last *typed* use, so the stores that filled
+   it can be dropped before the call reads them. Keep such locals alive
+   explicitly (`_ = local^` after the call). Seen with `kevent` change lists.
+9. Silent double destruction (probe p17, synchronous code): a value with a
+   non-trivial destructor, reassigned inside a `while` loop, whose field is
+   read directly earlier in the same iteration (typically the loop condition,
+   `while not chunk.done:`) is destroyed twice per iteration. Read the field
+   through a method (`chunk.is_done()`) or keep it in a local (`done`).
+   Found by mojo-native-http's compiler work; this code base has no such loop (the
+   loop conditions that read fields go through pointers).
+10. No `Optional` and no bounds-checked indexing before a coroutine's first
+   suspension (found 2026-10-25). An `Optional[Int]` there crashes the 1.2.0
+   compiler (crasher c07; fixed by mojo-native-http's patches), and `List` indexing
+   builds one inside `check_bounds`. Where the indexing builds, on both sides
+   of a suspending loop, the coroutine saves the address of that stack
+   temporary in its frame and reads it on a later resume (probe p18, found by
+   the ASAN lane's stack-use-after-return check; silent without ASAN; fixed
+   by mojo-native-http's patch 0017, not yet in a release). Do such work in
+   `@no_inline` synchronous helpers, as `tests/net/test_workers.mojo` does.
+
+**Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
+1 is partly fixed (`for i in range(n)` around an `__await` now works;
+`range(a, b)` and iterating a `List` are still miscompiled, so the rule
+stands); rules 2-7 and 9 are unchanged, with p14 now reading garbage instead
+of 0 in one case. 1.2.0 also inlines fewer awaited children by itself:
+probes/p00 now hits crashers/c01 unless its child is `@always_inline`.
+Upstream has started replacing the coroutine frame construction (behind an
+off-by-default pass option as of October); none of mojo-native-http's patches has
+landed.
+
+**Status on mojo-native-http's patched compiler** (not a release yet, so the rules
+above still apply to this code base): rules 1, 6 (field addresses after a
+suspension, p16) and 7 are fixed, and the c05 reduction of rule 5 builds; for
+rule 3 the frame leak, the nested-child loop and the crash on destructibles
+before the first suspension (0011) and a child that can finish without
+suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4:
+this whole suite builds and passes at `-O0` and `-O2`, but its own
+lifetime suite still fails at those levels, so it is not fixed in general.
+Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
+(`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
+Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
+
+**Runtime rules that follow:**
+- Tasks are always root coroutines owned by an executor.
+- Every runtime operation that can wait is an inline awaitable built from a
+  `@no_inline` synchronous *step* function (pattern adopted from the parallel
+  mojo-native-http runtime). The step makes one attempt and, if it would block,
+  registers the wait and returns `IO_PENDING`; the awaitable body is only
+  `code = step(); while code == IO_PENDING: suspend; code = step()`. One Int
+  is the only value live across the suspension; operation progress lives in
+  runtime-owned records (`IoSource`, a heap op record for connect).
+- Awaitable results are plain values/status structs; cancellation is observed
+  as a status (and as a raise only where the caller is a raising root).
+- Coroutine bodies stay thin: parsing and buffer work live in ordinary `def`s
+  over runtime-owned state; frames mostly hold pointers and integers.
+- Never hold a `mut` borrow of runtime state across a call that resumes
+  coroutines. `mut` arguments (including `mut self`) lower to `noalias`, and
+  resumed tasks reach the same state through raw pointers; LLVM then drops
+  or caches stores (observed: `current` was never set). The run loop is a free
+  function over `ExecPtr` for this reason.
+- Values that hold raw runtime addresses (join handles) do not keep the
+  `Runtime` alive under ASAP destruction; collect results via `block_on`.
+- `spawn` only accepts `Coroutine[T, NoOrigins]`: coroutines that borrow
+  nothing. An `imm` `String` argument is a reference into the spawner's frame
+  and would dangle once the task outlives it; the origin set makes that a
+  compile error. Owned (`var`) arguments to `async def` do not compile in
+  1.1.0 at all, so tasks take `Int`s, pointers and trivially copyable handles;
+  resources are handed over as handles with explicit close/free.

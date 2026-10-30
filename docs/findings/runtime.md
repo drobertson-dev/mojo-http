@@ -12,7 +12,7 @@ across its suspension, and all operation state lives in ordinary memory.
 This keeps almost everything the buggy coroutine lowering has to handle out
 of the coroutine. The pattern came from the http-mojo project; adopting it
 for all TCP operations cost no measurable throughput.
-([`../PLAN.md`](../PLAN.md), "Runtime rules".)
+([`../ASYNC-ENVELOPE.md`](../ASYNC-ENVELOPE.md), "Runtime rules that follow".)
 
 ## R2. `mut self` across a resume drops stores
 
@@ -124,6 +124,18 @@ milliseconds rounded up so a short timer can't turn into a busy poll. Peer
 half-close (`EPOLLRDHUP`) and hang-up map to the same `HANGUP` bit as
 `EV_EOF`. All 71 tests passed on Linux arm64 unchanged.
 
+Two more things to know about the epoll backend:
+- **`epoll_pwait2` comes through glibc,** which has had it only since 2.35. A
+  binary built here therefore needs glibc 2.35 or later to link and to run:
+  Ubuntu 22.04 or Debian 12 and later, but not RHEL 9 (2.34). The ENOSYS
+  fallback can't help with that. Calling `syscall(441, ...)` would need only
+  the kernel (5.11 or later), and is on the plan.
+- **Closing a descriptor doesn't remove its epoll interest** while another
+  descriptor for the same open file is alive (a `dup`), because the
+  registration belongs to the open file description. kqueue drops a
+  descriptor's events when it closes. Sources here are never duplicated; a
+  backend that duplicates them must `EPOLL_CTL_DEL` first.
+
 ## R12. `SO_REUSEPORT` balances on Linux, not on macOS
 
 Several listening sockets bound to one port with `SO_REUSEPORT`: on Linux
@@ -168,3 +180,18 @@ Go's `net/http` lingers only after an unread request body, nginx by
 similar rules. HTTP/2's lingering read after a GOAWAY now starts with
 `Transport.shutdown` as well (the http-mojo lab's approach), so a peer
 waiting for end of input sees it at once.
+
+## R14. On macOS, a client that resets before it is accepted can SIGPIPE the server
+
+XNU refuses socket options (EINVAL) on a socket already shut down in both
+directions. A client that connects, sends, and resets (SO_LINGER 0) before the
+server accepts it leaves exactly such a socket: `accept` succeeds, then
+`setsockopt(SO_NOSIGPIPE)` fails, and so does `TCP_NODELAY`. This server
+used to ignore that failure and rely on `SO_NOSIGPIPE` alone, so its next
+`send` to that socket raised SIGPIPE and ended the process. The soak's ASAN
+run found it (2026-10-26): the slower build let resets pile up in the accept
+backlog. Every `send` now passes `MSG_NOSIGNAL` (0x80000, in the macOS
+SDK's `sys/socket.h` and honoured by the kernel), and `SO_NOSIGPIPE` stays as
+a best effort. `test_send_to_closed_peer_fails_without_a_signal` dies of
+SIGPIPE (exit 141) without the flag. On Linux, after the same sequence,
+socket options can still be set, and sends always passed `MSG_NOSIGNAL`.

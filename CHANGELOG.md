@@ -1,0 +1,67 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first public release. It runs on the stock Mojo 1.2.0 release, and is
+tested on Apple silicon macOS and Linux ARM64.
+
+**Runtime**
+- Worker-local executors on native threads.
+- Tasks with join, yield and cooperative cancellation.
+- Timers and bounded channels.
+- Nonblocking TCP over kqueue (macOS) and epoll (Linux).
+
+**HTTP/1.1**
+- Strict request parsing (heads, bodies and chunked framing), with bounded
+  heads, bodies and connection counts.
+- Keep-alive, and pipelined responses coalesced into one write.
+- `100-continue`, streamed responses, and lingering close.
+- Idle, request, write, body-idle and body-deadline timeouts.
+
+**HTTP/2**
+- ALPN `h2` and cleartext prior knowledge.
+- HPACK with response fields indexed in the dynamic table.
+- Flow control and streamed responses.
+- Abuse limits and a GOAWAY drain.
+- h2spec: 146 of 146 cases over TLS.
+
+**TLS 1.3**
+- The protocol is written in Mojo; cryptographic primitives come from
+  AWS-LC's `libcrypto`.
+- Key exchange: X25519MLKEM768, X25519 and P-256.
+- ECDSA and RSA certificates, ALPN, session tickets and resumption.
+- Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients.
+
+**WebSockets**
+- RFC 6455 over HTTP/1.1, in cleartext and over TLS.
+- Accept or refuse from any async handler.
+- The core handles fragments, UTF-8, pings and close codes, and closes open
+  WebSockets with 1001 during a graceful shutdown.
+
+**Applications**
+- An `App` interface bound at compile time, with synchronous handlers and
+  async handlers. Async handlers await, stream, and read bodies as they
+  arrive.
+- `Router` (path parameters, a rest segment, 405 with `Allow`).
+- Generation-checked request handles, and a per-request `Context`.
+- `Static` file serving: conditional requests, single ranges, safe paths.
+- `AccessLog`, server statistics, a per-request response hook.
+- A connection cap, and graceful shutdown with a fixed deadline.
+- The portable `http_app` facade shared with mojo-native-http
+  ([contract](docs/APP-CONTRACT.md)).
+
+**Tooling**
+- Conformance lanes: `h2-check`, `tlsfuzzer`, `bogo`, `tls-interop`,
+  `ws-check`.
+- AddressSanitizer lanes, and a mixed-traffic soak.
+- IR scans that guard against two known compiler bugs.
+- Compiler-behaviour probes, and an async-hazard lint.
+
+**Known limits**
+- Linux x86-64 is not validated (its `epoll` and `stat` layouts have not
+  run).
+- No signal handling: a graceful shutdown needs `HttpServer.shutdown`.
+- No response compression, WebSockets over HTTP/2, or HTTP/3.
+- The parsers have not been fuzzed.
+
+[Protocols](docs/PROTOCOLS.md) lists the full profile and its limits.

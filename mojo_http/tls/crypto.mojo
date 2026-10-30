@@ -1,8 +1,8 @@
 """Cryptographic primitives for TLS 1.3, from AWS-LC.
 
 No cryptography is written in Mojo: this compiler has silent miscompiles,
-and nothing guarantees it keeps code constant-time (docs/PLAN.md, Milestone
-8). These are thin bindings over AWS-LC's libcrypto, which conda-forge's
+and nothing guarantees it keeps code constant-time (docs/PROTOCOLS.md,
+TLS 1.3). These are thin bindings over AWS-LC's libcrypto, which conda-forge's
 `aws-lc` package (pinned in pixi.toml) installs as `libcrypto-awslc`, next
 to and separate from OpenSSL. Programs using them link it with
 `-Xlinker -lcrypto-awslc` plus its directory and an rpath (tests/run.sh

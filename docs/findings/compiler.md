@@ -150,8 +150,10 @@ an assertion-enabled compiler around is worth the build time.
 
 ## C12. Upstream status (2026-10-25)
 
-None of the lab's fixes is in Modular's compiler; upstream is replacing the
-coroutine frame construction (new code behind an off-by-default option).
+None of the lab's fixes is in Modular's compiler. Upstream is replacing the
+coroutine frame construction: the new code (`FrameData`,
+`LegacyFrameEvaluation`, `FrameEvaluation`) sits behind the off-by-default
+`use-liveness-frame-evaluation` option.
 Independently reported by others: C5's runaway loop (#7368), raising await
 (#7257), the `musttail` failure in raising code (#7361), `-O0` (#6527), and
 probably C13 (#7249, reported for GPU calls). Reports drafted here for the
@@ -235,7 +237,7 @@ entry. With the argument copied into a local first, the same calls are
 plain `call`s and everything is right, which is the workaround now in
 `messages.mojo` (`var body = extension`, the parameter borrowed);
 `@always_inline` on the method also avoids it (no call left). Probe p19
-(75 lines, stdlib only); handoff 12. Upstream it is modular/modular#7241
+(75 lines, stdlib only). Upstream it is modular/modular#7241
 (`tail` calls passing caller allocas, reported for `stack_allocation`
 pointers at `-O3`); this is a new, safe-code way to reach it, drafted as a
 comment in [comments-on-existing-issues.md](../upstream-reports/comments-on-existing-issues.md).
@@ -261,6 +263,12 @@ schedule, the nonce helper inlined), and `pixi run tail-scan` fails if one
 comes back, with probe p19 as its negative control. Tests passed with most
 of them in place: LLVM exploited only some, which is what makes a guard
 necessary.
+
+Keeping the owners alive doesn't neutralise this. R3's `_ = x^` after the
+call keeps a value from being destroyed early, but the `tail` marker is
+still there, and LLVM may still drop the stores into the buffer. The
+server-initiated KeyUpdate had `_ = msg^` and `_ = next^` after its calls
+and still produced wrong keys.
 
 **Fixed in the lab's compiler (2026-10-26).** The lab's patch 0020 stops
 the front end from marking ordinary direct and indirect calls `tail` at
@@ -330,8 +338,7 @@ fails it at `-O0`, from `mojo12-frozen-4280c28f` to
 `tail20-mac2-frozen-c7bf1d7e`; the same snapshots are right at the default
 level, `-O1`, `-O2` and `-O3`, and the Mojo 1.2.0 release is right at `-O0`.
 So it comes from the lab's source build or its early patches, not from
-patch 0020. Our code needs no change (we build at the default level);
-handoff 15.
+patch 0020. Our code needs no change (we build at the default level).
 
 **Fixed in the lab's compiler (2026-10-26).** In an initializer, `self`
 counts as wholly live on entry, so a use of one field could be widened

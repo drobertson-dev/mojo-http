@@ -1,7 +1,7 @@
 [workspace]
 name = "mojo-http"
-version = "0.0.1"
-description = "A native Mojo server runtime: coroutines, scheduler, I/O reactor, HTTP/1.1"
+version = "0.1.0"
+description = "Native Mojo HTTP server and runtime on the stock Mojo release: HTTP/1.1, HTTP/2, TLS 1.3, WebSockets"
 authors = ["David Robertson <info@drobertson.pro>"]
 license = "Apache-2.0 WITH LLVM-exception"
 license-file = "LICENSE"
@@ -15,6 +15,7 @@ mojo = "==1.2.0"
 aws-lc = "==5.12.0"
 
 [tasks]
+check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
 lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo async hazards (__await in for, @no_inline __async def)" }
 probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }

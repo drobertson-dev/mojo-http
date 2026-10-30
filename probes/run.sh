@@ -2,7 +2,7 @@
 # Rebuild and run every probe; re-run after any toolchain bump. Crashers are
 # expected NOT to build on the pinned release; a crasher that starts building
 # is good news (check its output: it should also run correctly) and means the
-# envelope in docs/PLAN.md can widen.
+# envelope in docs/ASYNC-ENVELOPE.md can widen.
 # MOJO selects the compiler (default: `mojo` on PATH). Paths are absolute so
 # directory-changing launcher scripts work.
 set -u

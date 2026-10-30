@@ -52,7 +52,7 @@ struct IoSource(Movable):
     var w_done: Int
     """Bytes of the current `write_all` already sent. Operation progress lives
     here, not in coroutine locals: awaitables carry only a status code across
-    their suspension (docs/PLAN.md, async envelope)."""
+    their suspension (docs/ASYNC-ENVELOPE.md)."""
 
     def __init__(out self):
         self.gen = 1

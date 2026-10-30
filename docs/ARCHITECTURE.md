@@ -1,0 +1,179 @@
+# Architecture
+
+How mojo-http is built: what it depends on, how it is layered, and how a
+connection is served. The module docstrings hold the detail; this is the
+map. Several choices here follow from the compiler limits described in
+[the async envelope](ASYNC-ENVELOPE.md).
+
+## Dependency rule
+
+> Only Mojo source and Mojo standard-library imports, plus calls to
+> platform-provided operating-system libraries (libc/libSystem) through FFI,
+> plus AWS-LC for cryptographic primitives only.
+
+Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `pthread_*`, `clock_gettime`
+via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
+the bundled allocator) is part of the toolchain, not an added dependency.
+
+Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
+networking packages, or any TLS library's protocol layer. The only Pixi
+dependencies are the pinned `mojo` toolchain and `aws-lc`, installed as
+`libcrypto-awslc`, so it doesn't collide with the OpenSSL the toolchain's
+Python brings along. A program that never calls `start_tls` doesn't link
+AWS-LC.
+
+## Layering
+
+```text
+mojo_http/platform/   OS bindings: sockets, kqueue and epoll, threads, clock, files
+mojo_http/runtime/    coroutine bridge, tasks, executor, timers, channels,
+                      I/O driver, worker groups
+mojo_http/net/        nonblocking TCP; byte transports under connections
+mojo_http/tls/        TLS 1.3: messages, key schedule, records, sessions,
+                      tickets (primitives from AWS-LC)
+mojo_http/http/       HTTP/1.1 connections, the application interface, router,
+                      static files, access log, WebSockets
+mojo_http/h2/         HTTP/2: frames, HPACK, the connection driver
+http_app/             the portable application facade (APP-CONTRACT.md)
+```
+
+HTTP never reaches into the scheduler: `runtime/` knows nothing about it,
+and HTTP uses only the runtime's public awaitables and handles. Python
+enters no layer. All private coroutine imports live in one module,
+`mojo_http/runtime/_coro.mojo`, so a toolchain change should only touch it.
+[Modularity](MODULARITY.md) covers what is already separate and what isn't
+yet.
+
+## The runtime
+
+- **Tasks and coroutines.** A coroutine is the compiler's resumable frame.
+  A task is the runtime's record: its owner executor, state, cancel flag,
+  wait sequence number, continuation, result cell and joiner. Records are
+  pooled per executor and never returned to the allocator while the
+  executor lives. A record pointer plus a generation (`TaskId`) can
+  therefore always be checked for staleness.
+- **Finding the task at a suspension.** The executor sets `current` before
+  every resume, so a suspending awaitable only needs its executor.
+  - Objects that can wait (streams, channels, join handles, timers) carry a
+    pointer to their owning executor.
+  - Free functions (`sleep`, `yield_now`, `spawn`) use a thread-local
+    lookup (about 7 ns).
+- **Waits.** Each suspension bumps the task's `wait_seq`. Wakers hold
+  `(record, generation, wait_seq)` and are ignored when stale. Registering
+  one `wait_seq` with several sources gives "message or deadline" selects
+  without any cancellation bookkeeping.
+- **Operations are steps.** Every operation that can wait is an inline
+  awaitable around a `@no_inline` synchronous step function. The step makes
+  one attempt, and if it would block, it registers the wait and returns
+  `IO_PENDING`. The awaitable only loops "step, suspend, step". One `Int` is
+  the only value live across a suspension; progress lives in runtime-owned
+  records.
+- **The executor tick:**
+  1. check the cross-thread stop flag;
+  2. fire expired timers;
+  3. resume a bounded batch of ready tasks, each with a cooperative budget;
+  4. poll for I/O, blocking only when nothing is ready.
+
+  Already-ready I/O never goes through the scheduler.
+- **Cancellation is cooperative.** A request wakes the task with reason
+  `CANCELLED`, the task sees it at its next suspension and unwinds normally,
+  and only then are its frame and record reclaimed. A suspended frame with
+  live owned values is never destroyed.
+- **Worker-local ownership.** There is one executor per native thread. A
+  connection's task is created on its worker and never leaves it. The I/O
+  driver uses edge-triggered kqueue (macOS) or epoll (Linux) behind one
+  `Poller`, with an eventfd or user event for cross-thread wakes.
+
+## Serving a connection
+
+1. **Accepting.** One listening socket is attached to every worker's poller
+   (`SharedListener`). Whichever worker accepts a connection owns it, and
+   runs it as one task. A connection cap, if set, is shared out between the
+   workers; a worker at its share stops accepting.
+2. **Transports.** Each connection holds a table of transport functions
+   (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
+   TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and
+   the connection waits on the socket in that direction.
+3. **Choosing the protocol.** ALPN `h2`, or the HTTP/2 preface as the first
+   bytes in cleartext, hands the connection to the HTTP/2 driver
+   (`mojo_http/h2/server.mojo`). Everything else stays HTTP/1.1 on the same
+   port.
+4. **HTTP/1.1** is a synchronous state machine (`_conn_step` in
+   `mojo_http/http/server.mojo`), driven by a three-line step/suspend
+   coroutine:
+   1. read the head;
+   2. answer 100-continue if it was asked for;
+   3. read the body;
+   4. run the handler;
+   5. write the response;
+   6. go on to the next request, or close.
+
+   Requests are parsed in place: views point into the input buffer.
+   Responses to pipelined requests are coalesced into one write.
+5. **HTTP/2** is one task per connection, with a single wait registered on
+   everything it needs at once: the socket in either direction, its
+   deadline, the streams' notifications, and each running producer. Stream
+   contexts are pooled connection records, so handlers see the same
+   `Request` and `Response` under both protocols.
+6. **Applications.** An application implements `App`
+   (`mojo_http/http/app.mojo`) and is bound at compile time. Each worker
+   serves its own copy, so application state is worker-local and needs no
+   locks. Once a request's head arrives, the application picks an endpoint:
+   - **a synchronous handler** runs after the body (up to `max_body`) is
+     buffered;
+   - **an async handler** starts at once, as its own task on the same
+     worker. It can await, read the body as it arrives, and stream the
+     response, while the connection waits for it.
+
+   The release compiler shapes this interface. On it:
+   - awaiting a handler as a child coroutine is broken (envelope rule 3),
+     so each async request is its own task;
+   - awaits of raising functions don't lower (rule 2), so handlers return
+     status codes rather than raising;
+   - owned arguments to async functions don't compile, so handlers get
+     handles rather than owned requests;
+   - async functions can't be called through a pointer (compiler C8), so
+     endpoints hold synchronous spawn thunks, instantiated per handler at
+     compile time.
+
+   mojo-native-http's patches lift each of these limits, so its
+   implementation of the same [contract](APP-CONTRACT.md) is free to await
+   handlers directly.
+7. **Handles.** `Request`, `Response`, `Context` and `WebSocket` are a
+   control record from a per-worker pool, plus its generation. When a
+   request ends, its generation moves on. A handle kept too long then gets
+   empty views and `ERR_CLOSED`, instead of reaching a connection that now
+   serves someone else.
+8. **WebSockets** (`mojo_http/http/websocket.mojo`). After the 101, the
+   handler's task decodes frames from the input buffer, behind the request
+   head (whose views stay valid), and sends whole frames through the
+   connection's output buffer. When the handler returns, the connection
+   finishes the closing handshake.
+9. **Shutdown.**
+   - `HttpServer.stop()` cancels everything at once.
+   - `HttpServer.shutdown(grace_ms)` drains instead. It fixes a deadline,
+     stops accepting, and closes idle connections. Requests in progress
+     finish, with `Connection: close`. HTTP/2 connections get a GOAWAY, and
+     open WebSockets a 1001. Whatever remains at the deadline is cancelled.
+
+   The per-worker context is freed by whichever holder finishes last.
+10. **Observability.** Each worker keeps its own counters (relaxed
+    atomics), totalled by `HttpServer.stats()`. `App.on_response` sees every
+    request's status, bytes, duration and completion. `AccessLog` is an
+    application wrapper built on that hook.
+
+## Where things are
+
+| Topic | Code |
+|---|---|
+| Executor, tasks, timers | `mojo_http/runtime/executor.mojo`, `task.mojo`, `timer.mojo` |
+| I/O waits and the poller | `mojo_http/runtime/io.mojo`, `io_wait.mojo`, `mojo_http/platform/poller.mojo` |
+| Worker threads | `mojo_http/runtime/workers.mojo` |
+| TCP and transports | `mojo_http/net/tcp.mojo`, `transport.mojo` |
+| HTTP/1.1 parsing | `mojo_http/http/parser.mojo` |
+| Connections, handles, shutdown | `mojo_http/http/server.mojo` |
+| Applications, router | `mojo_http/http/app.mojo`, `router.mojo` |
+| Static files, access log | `mojo_http/http/static.mojo`, `access_log.mojo` |
+| WebSockets | `mojo_http/http/websocket.mojo` |
+| HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
+| TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |

@@ -1,4 +1,4 @@
-# Project lint for Mojo async hazards (see docs/PLAN.md, "The async envelope").
+# Project lint for Mojo async hazards (see docs/ASYNC-ENVELOPE.md).
 # Usage: mojo run tools/lint.mojo [paths...]
 #
 #   E1  `__await` inside a `for` loop body (silently miscompiled; use `while`)

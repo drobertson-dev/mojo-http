@@ -8,8 +8,11 @@ project keeps its own findings; these are the ones made, or checked, here.
 Each entry states the finding, the evidence (a file in this repo you can run
 or read), when it was established, and whether it held up. Several did not:
 corrected entries stay, marked **Corrected**, because how a claim failed is
-often the most useful part. The design itself is in [`../PLAN.md`](../PLAN.md),
-the correspondence with the other project in [`../handoffs/`](../handoffs/).
+often the most useful part. The design itself is in
+[`../ARCHITECTURE.md`](../ARCHITECTURE.md), and the order of events in the
+[development log](../history/development-log.md). The notes sent to the
+other project are in the repository's history (`docs/handoffs/`, up to
+commit `a70474f`).
 
 | File | About |
 |---|---|

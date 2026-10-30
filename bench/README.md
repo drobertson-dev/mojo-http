@@ -252,7 +252,7 @@ an idle host, the same commands give the numbers above.
 
 While more pipelined requests are already buffered, the server appends each
 response to its output buffer and sends the batch once it would otherwise
-wait for input (`docs/PLAN.md`, Milestone 6). Linux VM as above, 64
+wait for input (`docs/history/development-log.md`, Milestone 6). Linux VM as above, 64
 connections, hello world, 3 s runs, before and after builds interleaved
 (three rounds each). A Bazel build was using about one host core
 throughout, so absolute numbers are a little low; the comparison is fair.
@@ -277,8 +277,9 @@ same A/B on a heavily loaded host (load average ~13; unpipelined fell to
 Linux VM as above, 4 workers, hello world, 3 s runs, interleaved builds
 (all including M6.1): **shared** (one listener for every worker, the
 default), **exclusive** (the shared listener registered with
-`EPOLLEXCLUSIVE`, an experiment) and **reuseport** (one `SO_REUSEPORT`
-listener per worker, branch `m6-reuseport`). The host was busy (the
+`EPOLLEXCLUSIVE`, an experiment; the flag is allowed only with
+`EPOLL_CTL_ADD`, and combines with `EPOLLET`) and **reuseport** (one
+`SO_REUSEPORT` listener per worker, branch `m6-reuseport`). The host was busy (the
 compiler lab's tests; load average 4-7), so only the comparison counts.
 
 Connection per request (`httpload -close -c 64`; the client is the limit,
@@ -424,3 +425,34 @@ Header block per response: 41 bytes every time before; 38 then 4 after
 the static table before searching the dynamic one cost 2-13% throughput;
 searching the dynamic table first removed that.
 
+## Soak (2026-10-26)
+
+`pixi run soak 30` (`scripts/soak.sh`, `tests/soak/`): 30 s of mixed client
+behaviours per profile, then a drain with requests in flight. `http1` is
+cleartext HTTP/1.1. `h2tls` is HTTP/2 and HTTP/1.1 over TLS. Both include
+WebSocket sessions since M12. The macOS runs are on the M4; the Linux runs
+are in the OrbStack VM.
+
+| Run | Profile | Requests | RSS, middle → end | Descriptors |
+|---|---|---|---|---|
+| macOS | http1 | 83,904 | 17.9 → 17.9 MB | 15 → 15 |
+| macOS | h2tls | 159,946 | 27.5 → 28.1 MB | 15 → 15 |
+| macOS, ASAN | http1 | 86,282 | 372.6 → 376.9 MB | 16 → 16 |
+| macOS, ASAN | h2tls | 163,899 | 324.6 → 327.0 MB | 16 → 16 |
+| Linux | http1 | 74,853 | 17.8 → 17.9 MB | 10 → 10 |
+| Linux | h2tls | 46,712 | 28.2 → 28.4 MB | 10 → 10 |
+| Linux, ASAN | http1 | 76,967 | 370.5 → 377.0 MB | 10 → 10 |
+| Linux, ASAN | h2tls | 47,493 | 318.7 → 317.7 MB | 10 → 10 |
+
+- **Requests** are the server's own count. The Python client sets the rate,
+  and in the VM it is slower over TLS.
+- **ASAN's RSS** is mostly shadow memory and its quarantine; what matters is
+  that it stays flat.
+- **Every run ended clean:** no connections open, no unexpected client
+  errors, and the four requests in flight at the drain finished.
+- **A harness fix:** the drain used to start on the server's own countdown.
+  On Linux under ASAN, the client threads took longer to stop than that
+  allowed, so the in-flight requests arrived after the listener had closed.
+  The client now triggers the drain itself.
+- **What it found:** a macOS SIGPIPE crash
+  ([runtime R14](../docs/findings/runtime.md)).

@@ -1,21 +1,23 @@
 # Application contract, v1
 
 What an application may rely on, whichever server core runs it: mojo-http
-(release Mojo) or the http-mojo lab (its patched compiler). Each core
+(release Mojo) or mojo-native-http (its patched compiler; formerly
+http-mojo, "the lab" below). Each core
 implements it its own way; the user-visible behaviour, and the behaviour
 cases at the end, are shared.
 
-Status: **agreed v1**, 2026-10-26. mojo-http proposed it after the lab's
-review of handoff 17; the lab accepted it in its response to handoff 18,
-and this text includes the wording settled there. mojo-http implements all
+Status: **agreed v1**, 2026-10-26. mojo-http proposed it after the lab
+reviewed a first application spec; the lab accepted it, and this text
+includes the wording settled in that exchange. mojo-http implements all
 of it; child work (section 7) is out of v1. The lab's implementation is in
 progress.
 
 **v1.1** (2026-10-26): `Response.content_length` (section 5) and
 `App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
-Proposed in handoff 20; the lab is in favour, with the definitions written
-here, from its reply (handoff 21 answers that reply). It becomes agreed
-once the lab confirms the wording.
+The lab is in favour, with the definitions written here, taken from its
+reply. It becomes agreed once the lab confirms the wording: its review
+asked for two corrections, the bodyless Content-Length wording (fixed in
+section 5) and the date-based If-Range rule (open).
 
 ## 1. Portable surface
 
@@ -176,7 +178,9 @@ path parameters with `req.add_param(name, value)`; handlers read them with
     (INTERNAL_ERROR), and the response is not complete (section 5a).
   - A response never sent (buffered) whose body length isn't `n` becomes
     a 500.
-  - HEAD, 204 and 304 carry the declared length without a body.
+  - A HEAD response carries the declared length without a body. 204 and
+    304 responses send no Content-Length at all (RFC 9110, 8.6 and 15.4.5),
+    whatever was declared.
   - `n` = 0 is a valid empty body.
   - Called after commitment, it has no effect.
 - **Failure.**

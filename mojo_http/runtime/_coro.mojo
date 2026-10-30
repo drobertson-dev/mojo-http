@@ -29,7 +29,7 @@ comptime CompletionFn = def(Int) thin -> None
 comptime NoOrigins = origin_of()._mlir_origin
 """The empty origin set. A coroutine typed `Coroutine[T, NoOrigins]` borrows
 nothing from its caller (all arguments were passed by value), so it may
-outlive the caller's frame. `spawn` requires this; see docs/PLAN.md."""
+outlive the caller's frame. `spawn` requires this; see docs/ASYNC-ENVELOPE.md."""
 
 
 struct _Ctx(TrivialRegisterPassable):

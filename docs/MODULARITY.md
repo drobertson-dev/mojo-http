@@ -41,7 +41,7 @@ runtime today, and the runtime can be used without HTTP.
    done (2026-10-25):* the `PollerBackend` trait (`platform/readiness.mojo`)
    is that interface for readiness backends; `KqueuePoller` and
    `EpollPoller` implement it, and `Poller` picks one with the standard
-   library's `platform_type_map` (an idea from the http-mojo lab's port).
+   library's `platform_type_map` (an idea from mojo-native-http's port).
    What remains is making the backend a type parameter of `IoDriver` (and so
    of the executor), defaulting to `Poller`, so an application can choose
    one (say, a `poll` fallback); a default type parameter of that form works
@@ -56,7 +56,7 @@ runtime today, and the runtime can be used without HTTP.
    (worker-local copies with start/stop hooks), `Endpoint`, async handlers
    with bodies read as they arrive and responses sent in pieces, a request
    context, bound at compile time. The contract both server cores implement
-   is `docs/APP-CONTRACT.md`; see `docs/PLAN.md`, Milestone 10.
+   is `docs/APP-CONTRACT.md`; see `docs/history/development-log.md`, Milestone 10.
    - lifecycle hooks (startup, shutdown) and a per-connection scope;
    - a request head view, a body as a stream of chunks, and a response
      written as head, body chunks and end (with trailers);
@@ -69,9 +69,10 @@ runtime today, and the runtime can be used without HTTP.
    optional package.
 3. **Port this server onto the spec, then prove it with a second consumer**:
    a small router or framework written only against the spec, and ideally
-   the http-mojo server implementing it too, so either core can run the same
-   application. *The router is done (`mojo_http/http/router.mojo`, 2026-10-26);
-   the second server is the open half.*
+   mojo-native-http implementing it too, so either core can run the same
+   application. *The router is done (`mojo_http/http/router.mojo`, 2026-10-26),
+   and mojo-native-http provides the facade too: its validation runs a
+   portable application's wire cases.*
 4. **Split codec from connection driver:** an HTTP/1.1 codec (parse heads and
    bodies, serialize responses) separate from a generic connection loop that
    owns buffers, deadlines and backpressure. HTTP/2 or WebSocket then becomes
@@ -90,11 +91,11 @@ runtime today, and the runtime can be used without HTTP.
 
 | Feature | What it would allow |
 |---|---|
-| Calling an `__async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on the http-mojo lab's compiler (patch 0019, 2026-10-26), not yet in a release |
+| Calling an `__async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on mojo-native-http's compiler (patch 0019, 2026-10-26), not yet in a release |
 | Owned (`var`) arguments to `__async` functions | Tasks that own their buffers and requests, instead of integer handles |
 | Awaiting raising functions | Handlers and middleware using ordinary `raises` |
 | Async methods in traits, and type erasure for coroutines | Runtime-swappable applications and middleware stacks |
 | A thread-safety model (`Send`/`Sync`-like) | Checked handoff of values between worker threads |
 
-The http-mojo project is working on the first three as compiler patches; a
+mojo-native-http fixes the first three with compiler patches; a
 spec written now can keep their absence behind small adapters.

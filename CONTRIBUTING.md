@@ -13,7 +13,7 @@ ownership or wait-registration changes. For performance claims, include raw
 before/after measurements and the workload, not only a throughput number.
 
 The stock compiler is this project's default. Preserve the validated source
-shapes described in [the async envelope](docs/PLAN.md#the-async-envelope-mojo-110-rechecked-on-120).
+shapes described in [the async envelope](docs/ASYNC-ENVELOPE.md).
 An optional candidate-compiler pass does not replace release-compiler checks.
 
 Keep generated environments, binaries and local results out of commits.

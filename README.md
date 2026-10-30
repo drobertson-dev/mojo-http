@@ -57,7 +57,7 @@ def main() raises:
 ```
 
 [app_server.mojo](examples/app_server.mojo) demonstrates static files, routing,
-async streaming, uploads, access logging and graceful shutdown.
+async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 [portable_app.mojo](examples/portable_app.mojo) imports only the shared
 `http_app` facade and is intended to run unchanged on both companion cores.
 
@@ -67,6 +67,7 @@ async streaming, uploads, access logging and graceful shutdown.
   timers, bounded channels and native threads.
 - Nonblocking TCP, HTTP/1.1 persistence and streaming, HTTP/2 with HPACK and flow
   control, and graceful service shutdown.
+- WebSockets (RFC 6455) over HTTP/1.1 and TLS.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
   X25519MLKEM768 exchange and ticket resumption.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
@@ -75,8 +76,8 @@ Application dependencies are Mojo/stdlib and platform system libraries, plus
 pinned AWS-LC cryptographic primitives. There is no Python, external scheduler,
 event loop, third-party HTTP parser or libssl in the application.
 
-The [plan](docs/PLAN.md) records the implementation, protocol limits and open
-work. The [benchmark history](bench/README.md) includes workloads and measured
+The [protocol profile](docs/PROTOCOLS.md) records the implemented bounds and
+omissions, and the [plan](docs/PLAN.md) the status and open work. The [benchmark history](bench/README.md) includes workloads and measured
 limits; local loopback results are not deployment performance guarantees.
 
 ## Development commands
@@ -84,19 +85,23 @@ limits; local loopback results are not deployment performance guarantees.
 | Command | Purpose |
 |---|---|
 | `pixi run check` | Async-hazard lint, generated-table check and tests |
+| `pixi run check-repo` | Repository hygiene and documentation links |
 | `pixi run test FILTER` | Tests selected by path substring |
 | `pixi run sanitize FILTER` | AddressSanitizer checks; see `scripts/sanitize.sh` |
 | `pixi run probes` | Compiler behavior and retained failure reproducers |
 | `pixi run tls-interop` | Independent TLS clients |
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
 | `pixi run h2-check` | h2spec and independent H2 checks |
+| `pixi run ws-check` | WebSocket (RFC 6455) checks, cleartext and TLS |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |
 | `pixi run bench-runtime` | Runtime microbenchmarks |
 | `pixi run build-tools` | Go reference/load tools and the C syscall benchmark |
 | `pixi run test-candidate` | Optional companion compiler checks; not a release-gate substitute |
 
+[Building and testing](docs/BUILDING.md) has every task and its prerequisites.
+
 Mojo async support is experimental. Code on the stock compiler must respect
-the [async envelope](docs/PLAN.md#the-async-envelope-mojo-110-rechecked-on-120):
+the [async envelope](docs/ASYNC-ENVELOPE.md):
 in particular, awaited helper and ownership shapes need care, and cancellation
 results must be checked in loops. The probes keep those constraints executable.
 
@@ -113,11 +118,16 @@ scripts/    build, sanitizer and conformance commands
 docs/       design, contracts and findings
 ```
 
-- [Design and status](docs/PLAN.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Building and testing](docs/BUILDING.md)
+- [Protocols, limits and omissions](docs/PROTOCOLS.md)
+- [The async envelope](docs/ASYNC-ENVELOPE.md)
+- [Status and next work](docs/PLAN.md)
 - [Portable application contract](docs/APP-CONTRACT.md)
 - [Modularity](docs/MODULARITY.md)
 - [Compiler probes](probes/README.md)
 - [Companion projects](docs/COMPANIONS.md)
+- [Security](SECURITY.md), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md)
 
 ## License
 

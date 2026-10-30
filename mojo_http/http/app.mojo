@@ -41,7 +41,7 @@ Views of the request head (method, target, fields, parameters) and
 kept past the request fail safely (`docs/APP-CONTRACT.md`, section 6).
 
 On release Mojo, async handlers run within the compiler envelope of
-`docs/PLAN.md`: `while` loops (not `for`) around awaits, at most one value
+`docs/ASYNC-ENVELOPE.md`: `while` loops (not `for`) around awaits, at most one value
 modified in a waiting loop used after it, and helper coroutines only as
 `@always_inline async def`.
 """

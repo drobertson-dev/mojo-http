@@ -92,6 +92,10 @@ yet reduced to standalone files):
   temporary).
 - Owned (`var`) parameters on an `async def`: `use of uninitialized value
   '(expression temporary)'`, even for spawned roots.
+- A raising root that calls a raising function with a string-literal
+  argument and then awaits: `'pop.store' op failed to verify that pointer
+  element type` at `-O3` (`tests/net/test_tcp_smoke.mojo` works around it
+  with a non-raising root).
 
 Also observed: `mojo build --no-optimization` crashes on these programs
 ("parsed use-list orders were invalid"), so there is no `-O0` escape hatch on
@@ -162,7 +166,14 @@ storage carried across an `__await` (a struct holding the address) is
 correct under ASAN on both the release compiler and 0018. One frame grew:
 the hello server's streaming `ticker`, which formats a `String` before each
 `__await`, from 184 to 208 bytes; the runtime's and the TCP tests' frames are
-unchanged.
+unchanged. The new field is that `String` (`{ ptr, i64, i64 }`, stored
+inline). `Stream.send` turns its pointer into an `Int`, and 0018 counts a
+pointer-to-integer cast as an escape. Here that is overhead, not a fix: the
+first send step copies the bytes, and the resumed steps never read the
+address. But the integer does cross the suspension, and the compiler can't
+see that a `@no_inline` callee never dereferences it. A sound narrowing
+seems to need interprocedural knowledge, something like LLVM's
+`nocapture`.
 
 The older tables below are for the lab's builds from source of 2026-09-25
 (bare `async`/`await` era).
@@ -244,10 +255,12 @@ allocator lets through.
   index from the optimizer (`@no_inline` reader, runtime-dependent offset).
 - LLVM elides coroutine frames and alloc/free pairs when creation and
   destruction are both visible; hide them behind `@no_inline` when measuring.
+- Under ASAN, set `quarantine_size_mb=0` before reading RSS for a leak. With
+  the default quarantine, RSS grew 428 MB without any leak.
 
 ## What the runtime takes from this
 
-See "The async envelope" in `docs/PLAN.md`. In short: tasks are root
+See `docs/ASYNC-ENVELOPE.md`. In short: tasks are root
 coroutines we own; every wait is an inline awaitable; composition uses
 `@always_inline async def`; no `await` inside `for`; no awaited raising
 helpers; the executor records the current task before each resume instead of

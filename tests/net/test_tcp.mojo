@@ -1,6 +1,6 @@
 # TCP behaviour on the kqueue/epoll driver (Milestone 2).
 #
-# Written inside the Mojo 1.1.0 async envelope (docs/PLAN.md): non-raising
+# Written inside the Mojo 1.1.0 async envelope (docs/ASYNC-ENVELOPE.md): non-raising
 # root tasks, `while` loops, early returns on error paths, no Optional values
 # across awaits, results collected through a Channel.
 

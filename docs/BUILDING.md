@@ -1,0 +1,95 @@
+# Building and testing
+
+## Hosts
+
+Tested on macOS (Apple silicon) and Linux ARM64 (Ubuntu 24.04). Linux x86-64
+is listed in `pixi.toml` so the environment resolves, but it has not been
+built or validated: its `epoll_event` and `struct stat` layouts have not run.
+
+## Prerequisites
+
+- **[Pixi](https://pixi.sh/latest/installation/).** It installs the pinned
+  toolchain: Mojo 1.2.0 and AWS-LC 5.12.0 (`pixi.toml`, `pixi.lock`).
+- **On Linux,** the system C toolchain (`build-essential` on Ubuntu), which
+  Mojo links through.
+- **Only for some lanes:**
+  - Go, to build h2spec, BoringSSL's test runner and the benchmark tools;
+  - Python 3, for the checkers (lanes that need packages make their own
+    virtualenv under `build/`);
+  - curl, used by `tls-interop` and `h2-check` if present;
+  - [OrbStack](https://orbstack.dev), for the Linux lanes run from macOS.
+
+  Each script's header lists what it needs.
+
+## Building
+
+```sh
+pixi install --locked
+pixi run build-examples      # build/hello_server, echo_server, app_server, portable_app
+./build/app_server 8080 2    # then open http://127.0.0.1:8080/
+```
+
+To build your own program against the library, pass the repository root as
+an import path. A program that serves TLS also links AWS-LC:
+
+```sh
+pixi run mojo build -I . my_server.mojo -o build/my_server
+pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
+    -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_tls_server.mojo -o build/my_tls_server'
+```
+
+## Tasks
+
+| Command | What it does |
+|---|---|
+| `pixi run check` | The async-hazard lint, the generated HPACK tables check, and every test (`tests/`) |
+| `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
+| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (see below for macOS) |
+| `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
+| `pixi run probes` | Re-checks the compiler behaviour the runtime relies on (`probes/`) |
+| `pixi run tail-scan` | Scans the examples' LLVM IR for two known compiler bugs (C16, C17) |
+| `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS |
+| `pixi run ws-check` | WebSockets: raw-frame checks, cleartext and TLS |
+| `pixi run tls-interop` | TLS 1.3 against OpenSSL's `s_client`, AWS-LC's `bssl` and curl |
+| `pixi run tlsfuzzer` | TLS 1.3 conformance with tlsfuzzer's scripts |
+| `pixi run bogo` | TLS 1.3 conformance with BoringSSL's test runner |
+| `pixi run soak [SECONDS] [PROFILES]` | Mixed HTTP/1.1, HTTP/2-over-TLS and WebSocket traffic, with memory and descriptor samples and a shutdown under load |
+| `pixi run bench-runtime` | Scheduler microbenchmarks |
+| `pixi run bench-linux` | The standard HTTP benchmark in the OrbStack Linux machine |
+| `pixi run build-tools` | Go load generators and reference servers, and a C syscall benchmark |
+| `pixi run build-examples` | The example servers, into `build/` |
+| `pixi run test-candidate` | Tests and probes with a patched compiler from mojo-native-http, if one is validated there |
+
+The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
+lanes), building the server under test with AddressSanitizer. Generated
+output goes to the ignored `build/` directory, and lane logs to
+`build/conformance/logs`.
+
+## AddressSanitizer on macOS
+
+On Linux, `pixi run sanitize` uses the toolchain's own ASAN runtime. On
+macOS, Mojo needs an upstream compiler-rt build of
+`libclang_rt.asan_osx_dynamic.dylib`, because Apple's has a different ABI
+marker. Point `ASAN_RT` at one; `scripts/sanitize.sh` explains which
+versions work and where it looks by default.
+
+## Linux from macOS
+
+`scripts/linux.sh CMD...` runs a command in an OrbStack Linux machine
+(`mojo-http-linux` by default, Ubuntu 24.04 ARM64), after copying the
+working tree onto the machine's own disk:
+
+```sh
+sh scripts/linux.sh pixi run check
+sh scripts/linux.sh env ASAN=1 pixi run ws-check
+```
+
+The script's header has the one-time machine setup. OrbStack forwards the
+machine's ports to the Mac, so don't run network lanes on both at once.
+`scripts/h2-check-linux.sh` and `scripts/bogo-linux.sh` cross-build the Go
+tools for those lanes.
+
+## Benchmarks
+
+[bench/README.md](../bench/README.md) has the methods, raw results and their
+limits. Loopback results on one machine are not deployment estimates.

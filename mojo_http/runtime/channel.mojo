@@ -296,7 +296,7 @@ struct Ready[T: Movable & Deinitable]:
 
     @always_inline
     def __await__(self) -> Status:
-        # Canonical awaitable shape (docs/PLAN.md): budget yield first, then
+        # Canonical awaitable shape (docs/ASYNC-ENVELOPE.md): budget yield first, then
         # the wait loop with all exits inside it.
         var st = Pointer[_ChanState[Self.T], MutUntrackedOrigin](
             unsafe_from_address=self.state
