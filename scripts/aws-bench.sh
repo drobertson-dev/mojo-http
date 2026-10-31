@@ -1,11 +1,12 @@
 #!/bin/sh
 # HTTP benchmark on two temporary AWS instances in one cluster placement
-# group: a server (examples/hello_server.mojo, and Go net/http as the
-# reference) and a load generator, talking over the private network so the
-# network isn't the bottleneck.
+# group: a server (examples/hello_server.mojo, with Rust hyper and Go
+# net/http as references) and a load generator, talking over the private
+# network so the network isn't the bottleneck.
 #
 #   AWS_PROFILE=name scripts/aws-bench.sh
 #   AWS_PROFILE=name SERVER_TYPE=c8g.2xlarge CLIENT_TYPE=c8g.4xlarge SECONDS_PER_RUN=10 scripts/aws-bench.sh
+#   AWS_PROFILE=name RUST=0 scripts/aws-bench.sh      # without the Rust reference
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
@@ -26,6 +27,7 @@ export AWS_PROFILE
 SERVER_TYPE=${SERVER_TYPE:-c8g.2xlarge}
 CLIENT_TYPE=${CLIENT_TYPE:-c8g.4xlarge}
 DUR=${SECONDS_PER_RUN:-10}
+RUST=${RUST:-1}
 STAMP=$(date +%Y%m%d-%H%M%S)
 NAME=mojo-http-bench-$STAMP
 OUT=$ROOT/build/aws-bench/$STAMP
@@ -140,6 +142,17 @@ on_srv 'set -e
     cd ~/mojo-http && ~/.pixi/bin/pixi install --locked >/dev/null 2>&1
     ~/.pixi/bin/pixi run -q build-examples >/dev/null 2>&1 && test -x build/hello_server'
 on_srv 'cat > ~/httpserver && chmod +x ~/httpserver' <"$OUT/httpserver"
+if [ "$RUST" = 1 ]; then
+    # bench/tools/rust-hyper, from its Cargo.lock, for the server's own CPU
+    # (Mojo also builds for the host CPU by default).
+    echo "== building the Rust reference (hyper) on $SERVER_TYPE"
+    COPYFILE_DISABLE=1 tar --no-mac-metadata -C bench/tools -cf - rust-hyper/Cargo.toml rust-hyper/Cargo.lock rust-hyper/src |
+        on_srv 'tar -x -C ~ 2>/dev/null'
+    on_srv 'set -e
+        curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
+        cd ~/rust-hyper && RUSTFLAGS="-C target-cpu=native" ~/.cargo/bin/cargo build --release --locked --quiet
+        test -x target/release/rust-hyper'
+fi
 for t in httpload h2load; do
     on_cli "cat > ~/$t && chmod +x ~/$t" <"$OUT/$t"
 done
@@ -150,6 +163,10 @@ NSRV=$(on_srv nproc)
     echo "- commit \`$COMMIT\`; $DUR s per run; $AZ, one cluster placement group, private network"
     echo "- server: $SERVER_TYPE, $NSRV vCPUs, $(on_srv "lscpu | sed -n 's/^Model name: *//p' | head -1"), $(on_srv 'uname -r')"
     echo "- client: $CLIENT_TYPE, $(on_cli nproc) vCPUs, \`httpload\` / \`h2load\` (bench/tools)"
+    echo "- mojo-http: Mojo $(pixi run -q mojo --version 2>/dev/null | awk '{print $2}'); Go reference: $(go version | awk '{print $3}') \`net/http\`"
+    if [ "$RUST" = 1 ]; then
+        echo "- Rust reference: hyper $(grep -A1 '^name = "hyper"$' bench/tools/rust-hyper/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p'), tokio $(grep -A1 '^name = "tokio"$' bench/tools/rust-hyper/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p'), $(on_srv '~/.cargo/bin/rustc --version' | awk '{print $1, $2}'), target-cpu=native; 1 worker = current-thread runtime"
+    fi
     echo "- server CPU per request from /proc/<pid>/stat (user + system)"
     echo
     echo "| Server | Load | req/s | p99 | server CPU per request (us) | errors |"
@@ -174,11 +191,17 @@ run() { # server-label start-command port load-label load-command...
     echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
-    for s in mojo go; do
+    servers="mojo go"
+    [ "$RUST" = 1 ] && servers="mojo rust go"
+    for s in $servers; do
         if [ $s = mojo ]; then
             label="mojo-http, $w worker(s)"
             start="~/mojo-http/build/hello_server 8080 $w"
             port=8080
+        elif [ $s = rust ]; then
+            label="Rust hyper, $w worker(s)"
+            start="~/rust-hyper/target/release/rust-hyper 8070 $w"
+            port=8070
         else
             label="Go net/http, GOMAXPROCS=$w"
             start="env GOMAXPROCS=$w ~/httpserver 8090"

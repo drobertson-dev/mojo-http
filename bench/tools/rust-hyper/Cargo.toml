@@ -1,0 +1,17 @@
+[package]
+name = "rust-hyper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reference server for the benchmarks: hyper on tokio, Hello, World!, HTTP/1.1 and cleartext HTTP/2"
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
