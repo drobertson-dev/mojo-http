@@ -499,3 +499,39 @@ world, 10 s per run, no errors in any run. Server CPU per request comes from
 - `net/http` is Go's standard server, not its fastest (fasthttp wasn't
   measured), and this is hello world: a real handler's own work narrows
   every gap.
+
+## Against Rust: hyper on tokio (2026-10-31)
+
+The same pair of machines and the same matrix, with a Rust reference
+added (`bench/tools/rust-hyper`): hyper 1.12.0 on tokio 1.54.1, rustc
+1.99.1, built with `target-cpu=native`, fat LTO, one codegen unit. One
+worker runs tokio's current-thread runtime, four its multi-thread runtime
+with four worker threads. Commit `d530966`, 10 s per run, no errors in any
+run.
+
+| Load | mojo-http | hyper | Go `net/http` | mojo-http / hyper |
+|---|---|---|---|---|
+| **1 worker,** HTTP/1.1, 64 conns | 391k, p99 260 us, 2.53 us CPU | 319k, 286 us, 3.12 us | 118k, 1.10 ms, 8.45 us | 1.23 |
+| HTTP/1.1, 256 conns | 377k, 790 us, 2.63 us | 297k, 954 us, 3.35 us | 106k, 4.24 ms, 9.45 us | 1.27 |
+| pipelined x8, 64 conns | 1.58M, 481 us, 0.63 us | 1.06M, 659 us, 0.94 us | 160k, 6.11 ms, 6.24 us | 1.49 |
+| h2c, 64 conns x 10 streams | 1.39M, 574 us, 0.71 us | 303k, 2.37 ms, 3.29 us | 56k, 26.9 ms, 17.9 us | 4.6 |
+| **4 workers,** HTTP/1.1, 64 conns | 549k, 225 us, 4.51 us | 463k, 256 us, 6.27 us | 293k, 733 us, 12.4 us | 1.18 |
+| HTTP/1.1, 256 conns | 919k, 560 us, 4.20 us | 650k, 687 us, 5.61 us | 293k, 2.67 ms, 13.0 us | 1.41 |
+| pipelined x8, 64 conns | 3.68M, 263 us, 0.89 us | 2.81M, 299 us, 1.32 us | 457k, 3.72 ms, 8.27 us | 1.31 |
+| h2c, 64 conns x 10 streams | 3.82M, 326 us, 0.90 us | 629k, 2.18 ms, 6.23 us | 159k, 9.31 ms, 24.6 us | 6.1 |
+
+- **HTTP/1.1:** mojo-http serves 18-49% more requests than hyper, with
+  19-33% less server CPU per request, and a lower p99 in every row.
+  hyper is the fastest mainstream Rust HTTP library and the base of axum,
+  so this is the comparison that matters most.
+- **h2c:** hyper's HTTP/2 (the `h2` crate) is far behind its HTTP/1.1: 3.3
+  us of CPU per request against 0.94 us pipelined. mojo-http's HTTP/2 costs
+  about what its pipelined HTTP/1.1 costs, because it reads and writes a
+  connection's streams in batches and indexes the response fields (HPACK).
+- **Between runs:** Go's rows are 3-6% above the previous section's, and
+  mojo-http's range from 4% below to 9% above. The server code didn't
+  change between the two commits, so that is the spread between runs on
+  fresh instances.
+- The caveats above still hold: hello world, a client that may be the limit
+  at the top rates, and a bare library rather than a framework with routing
+  and middleware.
