@@ -8,12 +8,18 @@
 #   AWS_PROFILE=name SERVER_TYPE=c8g.2xlarge CLIENT_TYPE=c8g.4xlarge SECONDS_PER_RUN=10 scripts/aws-bench.sh
 #   AWS_PROFILE=name RUST=0 scripts/aws-bench.sh      # without the Rust reference
 #   AWS_PROFILE=name MODE=api scripts/aws-bench.sh    # the API benchmark
+#   AWS_PROFILE=name MODE=asgi scripts/aws-bench.sh   # the ASGI bridge
 #
 # MODE=api measures bench/api_server.mojo (mojo_http.api) against the same
 # two endpoints written with axum and serde (bench/tools/rust-axum) and with
 # FastAPI on uvicorn (bench/tools/fastapi-bench, uvloop and httptools):
 # a GET with a path and a query input, and a POST of a JSON body validated
 # into a model; both answer with a model as JSON.
+#
+# MODE=asgi serves bench/tools/fastapi-bench (FastAPI) three ways, all on
+# CPython from uv: uvicorn (N worker processes), mojo-http's ASGI bridge on
+# CPython 3.14 (one event loop), and the bridge on free-threaded 3.14t (one
+# event loop per worker), with MODE=api's loads.
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
@@ -157,6 +163,7 @@ on_srv 'set -e
 on_srv 'cat > ~/httpserver && chmod +x ~/httpserver' <"$OUT/httpserver"
 CRATE=rust-hyper
 [ "$MODE" = api ] && CRATE=rust-axum
+[ "$MODE" = asgi ] && RUST=0
 if [ "$RUST" = 1 ]; then
     # The crate, from its Cargo.lock, for the server's own CPU (Mojo also
     # builds for the host CPU by default).
@@ -168,13 +175,26 @@ if [ "$RUST" = 1 ]; then
         cd ~/$CRATE && RUSTFLAGS='-C target-cpu=native' ~/.cargo/bin/cargo build --release --locked --quiet
         test -x target/release/$CRATE"
 fi
-if [ "$MODE" = api ]; then
+if [ "$MODE" = api ] || [ "$MODE" = asgi ]; then
     echo "== installing FastAPI on $SERVER_TYPE"
     on_srv "set -e
         curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
         ~/.local/bin/uv venv -q --python $PYTHON ~/fastapi-venv
         ~/.local/bin/uv pip install -q --python ~/fastapi-venv/bin/python '$FASTAPI' '$UVICORN'
         ~/fastapi-venv/bin/python -c 'import fastapi, uvloop, httptools'"
+fi
+if [ "$MODE" = asgi ]; then
+    # The bridge's CPythons: FastAPI and uvloop installed for each, and the
+    # path of each one's libpython.
+    echo "== installing CPython $PYTHON and ${PYTHON}t for the bridge"
+    on_srv "set -e
+        for v in $PYTHON ${PYTHON}t; do
+            ~/.local/bin/uv python install -q \$v
+            py=\$(~/.local/bin/uv python find \$v)
+            ~/.local/bin/uv pip install -q --target ~/site-\$v --python \$py '$FASTAPI' uvloop
+            \$py -c 'import os, sysconfig; print(os.path.join(sysconfig.get_config_var(\"LIBDIR\"), \"libpython\" + sysconfig.get_config_var(\"LDVERSION\") + \".so\"))' > ~/lib-\$v
+            test -f \$(cat ~/lib-\$v)
+        done"
 fi
 for t in httpload h2load; do
     on_cli "cat > ~/$t && chmod +x ~/$t" <"$OUT/$t"
@@ -187,7 +207,11 @@ NSRV=$(on_srv nproc)
     echo "- server: $SERVER_TYPE, $NSRV vCPUs, $(on_srv "lscpu | sed -n 's/^Model name: *//p' | head -1"), $(on_srv 'uname -r')"
     echo "- client: $CLIENT_TYPE, $(on_cli nproc) vCPUs, \`httpload\` / \`h2load\` (bench/tools)"
     echo "- mojo-http: Mojo $(pixi run -q mojo --version 2>/dev/null | awk '{print $2}'); Go reference: $(go version | awk '{print $3}') \`net/http\`"
-    if [ "$MODE" = api ]; then
+    if [ "$MODE" = asgi ]; then
+        echo "- ASGI benchmark: \`bench/tools/fastapi-bench\` (FastAPI, \`async def\` endpoints); POST body \`$BODY\`"
+        echo "- uvicorn: $(on_srv "~/fastapi-venv/bin/python -c 'import sys, fastapi, pydantic, uvicorn, uvloop; print(\"CPython\", sys.version.split()[0] + \", FastAPI\", fastapi.__version__ + \", Pydantic\", pydantic.__version__ + \", uvicorn\", uvicorn.__version__, \"with uvloop\", uvloop.__version__)'"), no access log; N workers = N processes"
+        echo "- bridge: \`examples/asgi_server.mojo\` on $(on_srv "~/.local/bin/uv python find $PYTHON | xargs -I{} {} -VV | head -1") (one event loop) and $(on_srv "~/.local/bin/uv python find ${PYTHON}t | xargs -I{} {} -VV | head -1") (one event loop per worker), uvloop"
+    elif [ "$MODE" = api ]; then
         lock=bench/tools/rust-axum/Cargo.lock
         ver() { grep -A1 "^name = \"$1\"\$" $lock | sed -n 's/version = "\(.*\)"/\1/p'; }
         echo "- API benchmark: \`bench/api_server.mojo\` and its equivalents; POST body \`$BODY\`"
@@ -225,6 +249,26 @@ run() { # server-label start-command port load-label load-command...
     echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
+    if [ "$MODE" = asgi ]; then
+        for s in uvicorn bridge bridge-ft; do
+            if [ $s = uvicorn ]; then
+                label="uvicorn, $w worker(s)"
+                start="~/fastapi-venv/bin/uvicorn --app-dir ~/mojo-http/bench/tools/fastapi-bench app:app --host 0.0.0.0 --port 8050 --workers $w --no-access-log --log-level warning"
+                port=8050
+            else
+                v=$PYTHON
+                [ $s = bridge-ft ] && v=${PYTHON}t
+                label="mojo-http bridge, CPython $v, $w worker(s)"
+                start="env MOJO_PYTHON_LIBRARY=\$(cat ~/lib-$v) PYTHONPATH=\$HOME/site-$v ~/mojo-http/build/asgi_server app:app 8030 $w \$HOME/mojo-http/bench/tools/fastapi-bench"
+                port=8030
+            fi
+            run "$label" "$start" $port "GET /items/{id}?q, 64 conns" "./httpload -c 64 -path '/items/42?q=hello'"
+            run "$label" "$start" $port "GET /items/{id}?q, 256 conns" "./httpload -c 256 -path '/items/42?q=hello'"
+            run "$label" "$start" $port "POST /items, 64 conns" "./httpload -c 64 -path /items -body '$BODY'"
+            run "$label" "$start" $port "POST /items, 256 conns" "./httpload -c 256 -path /items -body '$BODY'"
+        done
+        continue
+    fi
     if [ "$MODE" = api ]; then
         servers="mojo python"
         [ "$RUST" = 1 ] && servers="mojo rust python"
