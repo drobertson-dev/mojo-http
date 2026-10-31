@@ -1,6 +1,8 @@
 """The Python half of the ASGI bridge (`bridge.mojo`), run by the embedded
-interpreter on the main thread. It calls back into Mojo through the
-`_mojo_http_asgi` module: `take`, `respond`, `shutdown`, `connections`.
+interpreter: the main event loop on the main thread (lifespan, signals,
+the drain), and any further loops on threads of their own. It calls back
+into Mojo through the `_mojo_http_asgi` module: `take`, `respond`,
+`shutdown`, `connections`.
 
 Kept free of backslashes, so the Mojo string literal holds it unchanged.
 """
@@ -11,6 +13,7 @@ import importlib
 import os
 import signal
 import sys
+import threading
 import traceback
 from urllib.parse import unquote
 
@@ -84,22 +87,37 @@ class Lifespan:
 
 
 class Bridge:
-    def __init__(self, app, bridge, fd, server):
+    # One event loop's side: its queue in Mojo, the pipe that wakes it.
+
+    def __init__(self, app, queue, fd, server, state):
         self.app = app
-        self.bridge = bridge
+        self.queue = queue
         self.fd = fd
         self.server = server
-        self.state = {}
+        self.state = state
         self.tasks = set()
         self.loop = None
         self.closing = None
+
+    def start(self):
+        self.loop = asyncio.get_running_loop()
+        self.closing = self.loop.create_future()
+        self.loop.add_reader(self.fd, self.wake)
+        self.wake()
+
+    def finish(self):
+        self.loop.remove_reader(self.fd)
+        if not self.closing.done():
+            self.closing.set_result(None)
+        for task in list(self.tasks):
+            task.cancel()
 
     def wake(self):
         try:
             os.read(self.fd, 4096)
         except (BlockingIOError, InterruptedError):
             pass
-        for call in _m.take(self.bridge):
+        for call in _m.take(self.queue):
             task = self.loop.create_task(self.handle(call))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
@@ -168,46 +186,81 @@ class Bridge:
         if not done:
             _m.respond(cid, status if started else 500, fields, b"".join(chunks))
 
-    async def main(self, grace_ms):
-        self.loop = asyncio.get_running_loop()
-        self.closing = self.loop.create_future()
-        lifespan = Lifespan(self.app, self.state)
-        await lifespan.startup()
-        self.loop.add_reader(self.fd, self.wake)
-        self.wake()
-        stop = asyncio.Event()
-        signals = []
-
-        def on_signal(number):
-            signals.append(number)
-            if len(signals) > 1:
-                os._exit(1)
-            stop.set()
-
-        for number in (signal.SIGINT, signal.SIGTERM):
-            self.loop.add_signal_handler(number, on_signal, number)
-        await stop.wait()
-        print("mojo_http: signal %d - finishing requests in progress (%d s at most)" % (signals[0], grace_ms // 1000), flush=True)
-        _m.shutdown(self.bridge, grace_ms)
-        deadline = self.loop.time() + grace_ms / 1000 + 1
-        while _m.connections(self.bridge) > 0 and self.loop.time() < deadline:
-            await asyncio.sleep(0.02)
-        self.loop.remove_reader(self.fd)
-        self.closing.set_result(None)
-        for task in list(self.tasks):
-            task.cancel()
-        await lifespan.shutdown()
 
 
-def serve(app, bridge, fd, host, port, grace_ms):
+def new_loop():
     try:
         import uvloop
-        loop = uvloop.new_event_loop()
+        return uvloop.new_event_loop()
     except ImportError:
-        loop = asyncio.new_event_loop()
+        return asyncio.new_event_loop()
+
+
+def run_extra(bridge, started, stops):
+    # A further event loop, on its own thread (free-threaded CPython).
+    loop = new_loop()
+    asyncio.set_event_loop(loop)
+
+    async def main():
+        bridge.start()
+        stop = loop.create_future()
+        stops.append((loop, stop))
+        started.set()
+        await stop
+        bridge.finish()
+
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
+
+
+async def run_main(app, handles, server_addr, server, grace_ms):
+    state = {}
+    lifespan = Lifespan(app, state)
+    await lifespan.startup()
+    bridges = [Bridge(app, queue, fd, server, state) for queue, fd in handles]
+    threads = []
+    stops = []
+    for bridge in bridges[1:]:
+        started = threading.Event()
+        thread = threading.Thread(target=run_extra, args=(bridge, started, stops), daemon=True)
+        thread.start()
+        started.wait()
+        threads.append(thread)
+    main = bridges[0]
+    main.start()
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    signals = []
+
+    def on_signal(number):
+        signals.append(number)
+        if len(signals) > 1:
+            os._exit(1)
+        stop.set()
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(number, on_signal, number)
+    await stop.wait()
+    print("mojo_http: signal %d - finishing requests in progress (%d s at most)" % (signals[0], grace_ms // 1000), flush=True)
+    _m.shutdown(server_addr, grace_ms)
+    deadline = loop.time() + grace_ms / 1000 + 1
+    while _m.connections(server_addr) > 0 and loop.time() < deadline:
+        await asyncio.sleep(0.02)
+    main.finish()
+    for other, done in stops:
+        other.call_soon_threadsafe(done.set_result, None)
+    for thread in threads:
+        thread.join(5)
+    await lifespan.shutdown()
+
+
+def serve(app, handles, server_addr, host, port, grace_ms):
+    loop = new_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(Bridge(app, bridge, fd, (host, port)).main(grace_ms))
+        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms))
     finally:
         loop.close()
         sys.stdout.flush()

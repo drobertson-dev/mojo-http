@@ -33,6 +33,25 @@ whatever CPython it finds:
 `scripts/asgi-check.sh` shows a complete setup with the Pixi environment's
 CPython 3.14.
 
+### Free-threaded CPython
+
+On a free-threaded CPython (3.14t), the application runs on every core: the
+bridge starts one event loop per worker, each on its own thread. This
+build has no GIL. To use it:
+- point `MOJO_PYTHON_LIBRARY` at its `libpython3.14t`;
+- install the application's packages for it. FastAPI, pydantic-core (which
+  has a `cp314t` wheel) and uvloop all keep the GIL off.
+
+`serve_asgi(loops=...)` overrides the count; with the GIL on, one loop is
+the default, since more would only take turns. `ASGI_PYTHON=$(uv python
+find 3.14t) pixi run asgi-check` runs the checks this way.
+
+Mojo 1.2's `PythonModuleBuilder` crashes on free-threaded CPython: it lays
+out CPython's module struct with the default build's object header, and
+this build's header is larger. So the bridge builds its functions from
+`PyMethodDef`s, whose layout is the same in both builds, and sets them on a
+plain `types.ModuleType`.
+
 ## How it works
 
 Worker threads never touch a Python object, and Python never touches a
@@ -41,9 +60,11 @@ connection. The two sides meet in plain memory:
    record. It queues the record, and waits for the record's `Notice`
    (`mojo_http/runtime/notice.mojo`). The first record into an empty queue
    writes a byte to a pipe the event loop watches.
-2. **The main thread** runs the application on an asyncio event loop
-   (uvloop if it is installed). The loop takes the queued records, builds
-   each ASGI scope, and runs the application on it.
+2. **The event loops** run the application on asyncio (uvloop if it is
+   installed): the main thread's loop, plus one per further worker on a
+   free-threaded CPython. Each worker queues to one loop. The loop takes
+   its queued records, builds each ASGI scope, and runs the application on
+   it.
 3. **The response:** once the application has sent all of it, the bridge
    copies it into the record and posts the notice. That wakes the worker
    through its executor's inbox (`remote_wake`), and the worker sends the
@@ -79,12 +100,17 @@ ASGI 3.0, the HTTP and lifespan protocols:
 
 ## Limits
 
-- **One interpreter, so one GIL.** The application runs on one thread
-  however many workers serve HTTP. FastAPI's own code (about 70 us per
-  request) is then the ceiling: on one core the bridge serves about what
-  uvicorn serves. `uvicorn --workers N` runs N interpreters; the bridge's
-  answer will be one process per core sharing the port, or free-threaded
-  CPython, neither of which is done yet.
+- **With the GIL, one thread runs the application.** However many workers
+  serve HTTP, FastAPI's own code is then the ceiling: on one core the
+  bridge serves about what uvicorn serves. Free-threaded CPython lifts
+  this, though FastAPI doesn't scale linearly across threads (it shares
+  objects between them; about 1.8 times on two threads in a local test).
+  One process per core, as `uvicorn --workers N` does, isn't done yet.
+- **Several event loops in one process:** the lifespan runs on the main
+  loop. A resource it creates that is bound to that loop (an asyncio
+  connection pool, say) can't be used from requests on the other loops.
+  Pass `loops=1` for such an application, or create those resources per
+  loop.
 - **No streaming:** request bodies arrive whole and responses are
   buffered, so server-sent events and long downloads don't stream.
 - **No WebSocket scopes** yet.

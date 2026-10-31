@@ -7,20 +7,24 @@
 #
 #   pixi run asgi-check
 #   ASAN=1 pixi run asgi-check      # the server built with AddressSanitizer
+#   ASGI_PYTHON=$(uv python find 3.14t) pixi run asgi-check
+#                                   # free-threaded CPython: two event loops
 #
-# The bridge loads the Pixi environment's CPython (MOJO_PYTHON_LIBRARY), and
-# FastAPI is installed for it into build/asgi-site (with uv if present, else
-# pip). Logs: build/conformance/logs.
+# The bridge loads the Pixi environment's CPython, or ASGI_PYTHON's
+# (MOJO_PYTHON_LIBRARY), and FastAPI is installed for it into
+# build/asgi-site-<version> (with uv if present, else pip). The servers run
+# two workers, so a free-threaded CPython gets two event loops. Logs:
+# build/conformance/logs.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 : "${CONDA_PREFIX:?run through pixi}"
 CONF=$ROOT/build/conformance
 LOGS=$CONF/logs
-SITE=$ROOT/build/asgi-site
 PORT=${ASGI_PORT:-18590}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
-PY=$CONDA_PREFIX/bin/python3
+PY=${ASGI_PYTHON:-$CONDA_PREFIX/bin/python3}
+SITE=$ROOT/build/asgi-site-$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
 
 RUN_ENV=""
 FLAGS=""
@@ -38,9 +42,9 @@ fi
 mkdir -p "$LOGS"
 
 # The shared libpython (LDLIBRARY may name the static one).
-LIBPY=$("$PY" -c 'import os, sys, sysconfig; print(os.path.join(sysconfig.get_config_var("LIBDIR"), "libpython" + sysconfig.get_config_var("VERSION") + (".dylib" if sys.platform == "darwin" else ".so")))')
+LIBPY=$("$PY" -c 'import os, sys, sysconfig; print(os.path.join(sysconfig.get_config_var("LIBDIR"), "libpython" + sysconfig.get_config_var("LDVERSION") + (".dylib" if sys.platform == "darwin" else ".so")))')
 if [ ! -d "$SITE/fastapi" ]; then
-    echo "== installing $FASTAPI for $("$PY" --version) into build/asgi-site"
+    echo "== installing $FASTAPI for $("$PY" --version) into $(basename "$SITE")"
     if command -v uv >/dev/null 2>&1; then
         uv pip install -q --target "$SITE" --python "$PY" "$FASTAPI" >"$LOGS/asgi-install.log" 2>&1
     elif "$PY" -m pip --version >/dev/null 2>&1; then

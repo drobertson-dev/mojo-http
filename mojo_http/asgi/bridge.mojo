@@ -4,16 +4,18 @@ with an ASGI handler) served by mojo-http.
     serve_asgi("main:app", "0.0.0.0", 8000, workers=4)
 
 The HTTP side runs in mojo-http's workers as usual: HTTP/1.1 and HTTP/2,
-TLS, timeouts, limits, graceful shutdown. The application runs on the main
-thread, in CPython, on an asyncio event loop (uvloop if it is installed).
+TLS, timeouts, limits, graceful shutdown. The application runs in CPython
+on asyncio event loops (uvloop if it is installed): one on the main thread,
+or, on a free-threaded CPython (3.14t) where the GIL is off, one per
+worker, each on its own thread, so the application runs on every core.
 The two sides meet in plain memory:
 
 1. a worker's async handler reads the whole body, copies the request into
-   a `_Call` record, queues it, and waits for the record's `Notice`; the
-   first record into an empty queue writes a byte to a pipe the event loop
-   watches;
-2. the event loop takes the queued records (`take`, under the GIL), builds
-   each ASGI scope and runs the application on it;
+   a `_Call` record, queues it on its event loop's `_Queue`, and waits for
+   the record's `Notice`; the first record into an empty queue writes a
+   byte to a pipe that loop watches;
+2. the event loop takes the queued records (`take`), builds each ASGI
+   scope and runs the application on it;
 3. when the application has sent the whole response, `respond` copies it
    into the record and posts the notice, which wakes the worker through its
    executor's inbox; the worker sends the response.
@@ -37,8 +39,7 @@ from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
-from std.python.bindings import PythonModuleBuilder
-from std.sys import CompilationTarget
+from std.sys import size_of
 
 from mojo_http.http import App, Endpoint, HttpServer, Request, Response, ServerConfig
 from mojo_http.http.server import ERR_TOO_LARGE
@@ -141,30 +142,36 @@ def _put(mut buf: List[UInt8], mut offs: List[Int], s: StringSpan, lower: Bool):
 # --------------------------------------------------------------- bridge
 
 
-struct _Bridge(Movable):
-    """The queue of records for the event loop, and the pipe that wakes it."""
+struct _Queue(Movable):
+    """One event loop's queue of records, and the pipe that wakes it."""
 
     var lock: Atomic[Int]
-    var queue: List[Int]
+    var calls: List[Int]
     var read_fd: Int
     var write_fd: Int
-    var server: Int
-    """The running `HttpServer` (on `serve_asgi`'s stack)."""
 
-    def __init__(out self) raises:
+    def __init__(out self, read_fd: Int, write_fd: Int):
         self.lock = Atomic[Int](0)
-        self.queue = List[Int]()
-        var fds = List[c_int](length=2, fill=0)
-        if external_call["pipe", c_int](fds.unsafe_ptr()) != 0:
+        self.calls = List[Int]()
+        self.read_fd = read_fd
+        self.write_fd = write_fd
+
+
+comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
+
+
+def _queues(count: Int) raises -> Int:
+    """`count` queues side by side, each with a nonblocking pipe."""
+    var fds = List[c_int](length=2 * count, fill=0)
+    for i in range(count):
+        if external_call["pipe", c_int](fds.unsafe_ptr().unsafe_offset(2 * i)) != 0:
             raise Error("mojo_http.asgi: pipe failed")
-        self.read_fd = Int(fds[0])
-        self.write_fd = Int(fds[1])
-        _ = set_nonblocking(fds[0])
-        _ = set_nonblocking(fds[1])
-        self.server = 0
-
-
-comptime _BridgePtr = Pointer[_Bridge, MutUntrackedOrigin]
+        _ = set_nonblocking(fds[2 * i])
+        _ = set_nonblocking(fds[2 * i + 1])
+    var m = alloc(Layout[_Queue](count=count))
+    for i in range(count):
+        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1])))
+    return Int(m^.unsafe_leak())
 
 
 @always_inline
@@ -180,16 +187,16 @@ def _unlock(mut a: Atomic[Int]):
     a.store[ordering=Ordering.RELEASE](0)
 
 
-def _queue_call(bridge: Int, call: Int):
-    var b = _BridgePtr(unsafe_from_address=bridge)
-    _lock(b[].lock)
-    b[].queue.append(call)
-    var first = len(b[].queue) == 1
-    _unlock(b[].lock)
+def _queue_call(queue: Int, call: Int):
+    var q = _QueuePtr(unsafe_from_address=queue)
+    _lock(q[].lock)
+    q[].calls.append(call)
+    var first = len(q[].calls) == 1
+    _unlock(q[].lock)
     if first:
         # A full pipe is fine: the loop has a wake pending already.
         var one = UInt8(1)
-        _ = external_call["write", Int](c_int(b[].write_fd), Pointer(to=one), 1)
+        _ = external_call["write", Int](c_int(q[].write_fd), Pointer(to=one), 1)
 
 
 # ---------------------------------------------------- the worker's side
@@ -250,15 +257,23 @@ __async def _asgi_endpoint(req: Request, res: Response) -> Int:
 
 
 struct AsgiApp(App):
-    """Every request goes to the Python application (see the module docs)."""
+    """Every request goes to the Python application (see the module docs):
+    worker `w` hands its requests to event loop `w % loops`."""
 
-    var bridge: Int
+    var queues: Int
+    var loops: Int
+    var mine: Int
 
-    def __init__(out self, bridge: Int):
-        self.bridge = bridge
+    def __init__(out self, queues: Int, loops: Int):
+        self.queues = queues
+        self.loops = loops
+        self.mine = queues
+
+    def start(mut self, worker: Int):
+        self.mine = self.queues + (worker % self.loops) * size_of[_Queue]()
 
     def endpoint(mut self, req: Request) -> Endpoint:
-        req.add_param("*asgi", _span(self.bridge, 0))
+        req.add_param("*asgi", _span(self.mine, 0))
         return Endpoint.task[_asgi_endpoint]()
 
 
@@ -280,14 +295,14 @@ def _copy_bytes(obj: PythonObject, mut out: List[UInt8]) raises:
     _append(out, p, n)
 
 
-def _py_take(bridge: PythonObject) raises -> PythonObject:
+def _py_take(queue: PythonObject) raises -> PythonObject:
     """The queued requests, as tuples: (call, method, raw_path, query_string,
     headers, body, http_version)."""
-    var b = _BridgePtr(unsafe_from_address=Int(py=bridge))
+    var q = _QueuePtr(unsafe_from_address=Int(py=queue))
     var taken = List[Int]()
-    _lock(b[].lock)
-    swap(taken, b[].queue)
-    _unlock(b[].lock)
+    _lock(q[].lock)
+    swap(taken, q[].calls)
+    _unlock(q[].lock)
     var out = Python.list()
     for call in taken:
         var c = _CallPtr(unsafe_from_address=call)
@@ -331,15 +346,109 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
     return PythonObject(None)
 
 
-def _py_shutdown(bridge: PythonObject, grace_ms: PythonObject) raises -> PythonObject:
-    var b = _BridgePtr(unsafe_from_address=Int(py=bridge))
-    Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=b[].server)[].shutdown(Int(py=grace_ms))
+def _py_shutdown(server: PythonObject, grace_ms: PythonObject) raises -> PythonObject:
+    Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].shutdown(Int(py=grace_ms))
     return PythonObject(None)
 
 
-def _py_connections(bridge: PythonObject) raises -> PythonObject:
-    var b = _BridgePtr(unsafe_from_address=Int(py=bridge))
-    return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=b[].server)[].stats().connections)
+def _py_connections(server: PythonObject) raises -> PythonObject:
+    return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].stats().connections)
+
+
+# -------------------------------------- functions for Python, without a module
+#
+# Mojo 1.2's PythonModuleBuilder lays out CPython's module struct with the
+# default build's object header, so it crashes on a free-threaded CPython,
+# whose header is larger. A PyMethodDef has no object header and the same
+# layout in both builds: these functions are made from one each
+# (PyCMethod_New), and set on a plain `types.ModuleType`.
+
+comptime _METH_VARARGS = Int32(1)
+comptime _CFunction = def(PyObjectPtr, PyObjectPtr) thin abi("C") -> PyObjectPtr
+
+
+@fieldwise_init
+struct _MethodDef(ImplicitlyCopyable, Movable):
+    """CPython's PyMethodDef."""
+
+    var name: Int
+    var meth: _CFunction
+    var flags: Int32
+    var doc: Int
+
+
+def _cstr(s: StringSpan) -> Int:
+    """A NUL-terminated copy of `s`, kept for the process's life."""
+    var m = alloc(Layout[UInt8](count=s.byte_length() + 1))
+    var p = m.unsafe_ptr()
+    for i in range(s.byte_length()):
+        p[unsafe_offset=i] = s.as_bytes()[i]
+    p[unsafe_offset=s.byte_length()] = 0
+    return Int(m^.unsafe_leak())
+
+
+def _function(name: StringSpan, f: _CFunction) raises -> PythonObject:
+    var m = alloc(Layout[_MethodDef].single())
+    m.unsafe_ptr().unsafe_write(_MethodDef(_cstr(name), f, _METH_VARARGS, 0))
+    var definition = Int(m^.unsafe_leak())
+    ref cp = Python().cpython()
+    var raw = cp.lib.call["PyCMethod_New", PyObjectPtr](definition, 0, 0, 0)
+    if not raw:
+        raise Error("mojo_http.asgi: PyCMethod_New failed")
+    return PythonObject(from_owned=raw)
+
+
+def _new_ref(var obj: PythonObject) raises -> PyObjectPtr:
+    """`obj` as the new reference a C function returns."""
+    ref cp = Python().cpython()
+    _ = cp.lib.call["Py_IncRef", Int](obj._obj_ptr)
+    return obj._obj_ptr
+
+
+def _set_error(var message: String):
+    """Raise RuntimeError(message) in Python; the C function returns NULL."""
+    try:
+        ref cp = Python().cpython()
+        var error = Python.import_module("builtins").RuntimeError
+        _ = cp.lib.call["PyErr_SetString", Int](error._obj_ptr, _cstr(message))
+    except:
+        pass
+
+
+def _c_take(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_take(a[0]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_respond(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_respond(a[0], a[1], a[2], a[3]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_shutdown(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_shutdown(a[0], a[1]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_connections(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_connections(a[0]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
 
 
 # ------------------------------------------------------------------ host
@@ -353,36 +462,45 @@ def serve_asgi(
     app_dir: StringSpan = "",
     config: ServerConfig = ServerConfig.default(),
     grace_ms: Int = 10_000,
+    loops: Int = 0,
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
-    SIGINT, then drain for up to `grace_ms`. CPython comes from the
-    environment, as for any Mojo program that uses Python (set
-    `MOJO_PYTHON_LIBRARY` to choose one); the application's packages must
-    be importable by it."""
-    var mb = PythonModuleBuilder("_mojo_http_asgi")
-    mb.def_function[_py_take]("take")
-    mb.def_function[_py_respond]("respond")
-    mb.def_function[_py_shutdown]("shutdown")
-    mb.def_function[_py_connections]("connections")
-    var module = mb.finalize()
+    SIGINT, then drain for up to `grace_ms`. `loops` is the number of
+    event loops; 0 picks one per worker when the GIL is off (free-threaded
+    CPython), else one. CPython comes from the environment, as for any Mojo
+    program that uses Python (set `MOJO_PYTHON_LIBRARY` to choose one); the
+    application's packages must be importable by it."""
+    var builtins = Python.import_module("builtins")
     var sys = Python.import_module("sys")
+    var module = Python.import_module("types").ModuleType("_mojo_http_asgi")
+    _ = builtins.setattr(module, "take", _function("take", _c_take))
+    _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
+    _ = builtins.setattr(module, "shutdown", _function("shutdown", _c_shutdown))
+    _ = builtins.setattr(module, "connections", _function("connections", _c_connections))
     sys.modules["_mojo_http_asgi"] = module
     var ns = Python.dict()
-    _ = Python.import_module("builtins").exec(PythonObject(BRIDGE_SOURCE), ns)
+    _ = builtins.exec(PythonObject(BRIDGE_SOURCE), ns)
     var application = ns["load"](PythonObject(String(app)), PythonObject(String(app_dir)))
 
-    var made = _Bridge()  # may raise: before anything is allocated
-    var bm = alloc(Layout[_Bridge].single())
-    bm.unsafe_ptr().unsafe_write(made^)
-    var bridge = Int(bm^.unsafe_leak())
-    var server = HttpServer.start(AsgiApp(bridge), host, port, workers, config)
-    _BridgePtr(unsafe_from_address=bridge)[].server = Int(Pointer(to=server))
-    print("mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s), serving", app, flush=True)
+    var free_threaded = Bool(builtins.hasattr(sys, "_is_gil_enabled")) and not Bool(sys._is_gil_enabled())
+    var count = loops if loops > 0 else (workers if free_threaded else 1)
+    count = max(1, min(count, workers))
+    var queues = _queues(count)
+    var server = HttpServer.start(AsgiApp(queues, count), host, port, workers, config)
+    print(
+        "mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s) and", count,
+        "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
+        flush=True,
+    )
+    var handles = Python.list()
+    for i in range(count):
+        var q = _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())
+        handles.append(Python.tuple(queues + i * size_of[_Queue](), q[].read_fd))
     _ = ns["serve"](
         application,
-        bridge,
-        _BridgePtr(unsafe_from_address=bridge)[].read_fd,
+        handles,
+        Int(Pointer(to=server)),
         PythonObject(String(host)),
         server.port(),
         grace_ms,
