@@ -2,14 +2,14 @@
 .pixi/
 /build/
 *.dSYM/
+bench/tools/*/target/
 
 # Generated compiler output
 *.ll
 *.s
 
-# Logs (evidence kept under docs/evidence is tracked)
+# Logs
 *.log
-!docs/evidence/*.log
 
 # OS / tooling noise
 .DS_Store

@@ -1,0 +1,15 @@
+[package]
+name = "rust-axum"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The API benchmark's Rust server: bench/api_server.mojo's two endpoints with axum and serde"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

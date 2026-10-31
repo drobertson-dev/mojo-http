@@ -1,13 +1,15 @@
 // HTTP/1.1 load generator over raw TCP (dev tooling only).
 // Each connection sends GET requests (optionally pipelined) and parses
 // responses by Content-Length. Reports throughput and latency percentiles.
+// With -body, requests carry that JSON body (and -method, POST by default
+// then).
 // With -close, each of the -c clients opens a new connection per request
 // ("Connection: close"), measuring connection setup and accept as well.
 //
 // With -tls, connections use TLS 1.3; with -resume as well, they share a
 // session cache, so after the first ticket a -close connection resumes.
 //
-//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-close] [-tls CA [-resume]]
+//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-method M] [-body JSON] [-close] [-tls CA [-resume]]
 package main
 
 import (
@@ -65,6 +67,8 @@ func main() {
 	dur := flag.Duration("d", 5*time.Second, "duration")
 	depth := flag.Int("p", 1, "pipeline depth")
 	path := flag.String("path", "/", "request path")
+	method := flag.String("method", "", "request method (default GET, or POST with -body)")
+	body := flag.String("body", "", "request body, sent as application/json")
 	closeEach := flag.Bool("close", false, "new connection per request (Connection: close)")
 	caFile := flag.String("tls", "", "connect over TLS 1.3, trusting this CA certificate (server name example.test)")
 	resume := flag.Bool("resume", false, "with -tls: resume sessions from tickets (shared client session cache)")
@@ -87,9 +91,19 @@ func main() {
 		dial = func() (net.Conn, error) { return tls.Dial("tcp", *addr, conf) }
 	}
 
-	req := []byte("GET " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\n\r\n")
+	if *method == "" {
+		*method = "GET"
+		if *body != "" {
+			*method = "POST"
+		}
+	}
+	head := *method + " " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\n"
+	if *body != "" {
+		head += "Content-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(*body)) + "\r\n"
+	}
+	req := []byte(head + "\r\n" + *body)
 	batch := bytes.Repeat(req, *depth)
-	closeReq := []byte("GET " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\nConnection: close\r\n\r\n")
+	closeReq := []byte(head + "Connection: close\r\n\r\n" + *body)
 
 	var mu sync.Mutex
 	var lat []time.Duration

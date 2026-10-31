@@ -7,6 +7,13 @@
 #   AWS_PROFILE=name scripts/aws-bench.sh
 #   AWS_PROFILE=name SERVER_TYPE=c8g.2xlarge CLIENT_TYPE=c8g.4xlarge SECONDS_PER_RUN=10 scripts/aws-bench.sh
 #   AWS_PROFILE=name RUST=0 scripts/aws-bench.sh      # without the Rust reference
+#   AWS_PROFILE=name MODE=api scripts/aws-bench.sh    # the API benchmark
+#
+# MODE=api measures bench/api_server.mojo (mojo_http.api) against the same
+# two endpoints written with axum and serde (bench/tools/rust-axum) and with
+# FastAPI on uvicorn (bench/tools/fastapi-bench, uvloop and httptools):
+# a GET with a path and a query input, and a POST of a JSON body validated
+# into a model; both answer with a model as JSON.
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
@@ -28,6 +35,11 @@ SERVER_TYPE=${SERVER_TYPE:-c8g.2xlarge}
 CLIENT_TYPE=${CLIENT_TYPE:-c8g.4xlarge}
 DUR=${SECONDS_PER_RUN:-10}
 RUST=${RUST:-1}
+MODE=${MODE:-hello}
+FASTAPI=${FASTAPI:-fastapi==0.162.0}
+UVICORN=${UVICORN:-uvicorn[standard]==0.54.0}
+PYTHON=${PYTHON:-3.14}
+BODY='{"name":"pen","price":1.5,"tags":["office","blue"],"description":"a blue pen"}'
 STAMP=$(date +%Y%m%d-%H%M%S)
 NAME=mojo-http-bench-$STAMP
 OUT=$ROOT/build/aws-bench/$STAMP
@@ -140,18 +152,29 @@ on_srv 'set -e
     sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y build-essential >/dev/null 2>&1
     curl -fsSL https://pixi.sh/install.sh | PIXI_VERSION=v0.62.2 bash >/dev/null 2>&1
     cd ~/mojo-http && ~/.pixi/bin/pixi install --locked >/dev/null 2>&1
-    ~/.pixi/bin/pixi run -q build-examples >/dev/null 2>&1 && test -x build/hello_server'
+    ~/.pixi/bin/pixi run -q build-examples >/dev/null 2>&1 && test -x build/hello_server
+    ~/.pixi/bin/pixi run -q mojo build -I . bench/api_server.mojo -o build/api_bench >/dev/null 2>&1 && test -x build/api_bench'
 on_srv 'cat > ~/httpserver && chmod +x ~/httpserver' <"$OUT/httpserver"
+CRATE=rust-hyper
+[ "$MODE" = api ] && CRATE=rust-axum
 if [ "$RUST" = 1 ]; then
-    # bench/tools/rust-hyper, from its Cargo.lock, for the server's own CPU
-    # (Mojo also builds for the host CPU by default).
-    echo "== building the Rust reference (hyper) on $SERVER_TYPE"
-    COPYFILE_DISABLE=1 tar --no-mac-metadata -C bench/tools -cf - rust-hyper/Cargo.toml rust-hyper/Cargo.lock rust-hyper/src |
+    # The crate, from its Cargo.lock, for the server's own CPU (Mojo also
+    # builds for the host CPU by default).
+    echo "== building the Rust reference ($CRATE) on $SERVER_TYPE"
+    COPYFILE_DISABLE=1 tar --no-mac-metadata -C bench/tools -cf - $CRATE/Cargo.toml $CRATE/Cargo.lock $CRATE/src |
         on_srv 'tar -x -C ~ 2>/dev/null'
-    on_srv 'set -e
-        curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
-        cd ~/rust-hyper && RUSTFLAGS="-C target-cpu=native" ~/.cargo/bin/cargo build --release --locked --quiet
-        test -x target/release/rust-hyper'
+    on_srv "set -e
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
+        cd ~/$CRATE && RUSTFLAGS='-C target-cpu=native' ~/.cargo/bin/cargo build --release --locked --quiet
+        test -x target/release/$CRATE"
+fi
+if [ "$MODE" = api ]; then
+    echo "== installing FastAPI on $SERVER_TYPE"
+    on_srv "set -e
+        curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
+        ~/.local/bin/uv venv -q --python $PYTHON ~/fastapi-venv
+        ~/.local/bin/uv pip install -q --python ~/fastapi-venv/bin/python '$FASTAPI' '$UVICORN'
+        ~/fastapi-venv/bin/python -c 'import fastapi, uvloop, httptools'"
 fi
 for t in httpload h2load; do
     on_cli "cat > ~/$t && chmod +x ~/$t" <"$OUT/$t"
@@ -164,7 +187,13 @@ NSRV=$(on_srv nproc)
     echo "- server: $SERVER_TYPE, $NSRV vCPUs, $(on_srv "lscpu | sed -n 's/^Model name: *//p' | head -1"), $(on_srv 'uname -r')"
     echo "- client: $CLIENT_TYPE, $(on_cli nproc) vCPUs, \`httpload\` / \`h2load\` (bench/tools)"
     echo "- mojo-http: Mojo $(pixi run -q mojo --version 2>/dev/null | awk '{print $2}'); Go reference: $(go version | awk '{print $3}') \`net/http\`"
-    if [ "$RUST" = 1 ]; then
+    if [ "$MODE" = api ]; then
+        lock=bench/tools/rust-axum/Cargo.lock
+        ver() { grep -A1 "^name = \"$1\"\$" $lock | sed -n 's/version = "\(.*\)"/\1/p'; }
+        echo "- API benchmark: \`bench/api_server.mojo\` and its equivalents; POST body \`$BODY\`"
+        echo "- Rust: axum $(ver axum), serde_json $(ver serde_json), tokio $(ver tokio), $(on_srv '~/.cargo/bin/rustc --version' | awk '{print $1, $2}'), target-cpu=native; 1 worker = current-thread runtime"
+        echo "- Python: $(on_srv "~/fastapi-venv/bin/python -c 'import sys, fastapi, pydantic, uvicorn, uvloop; print(\"CPython\", sys.version.split()[0] + \", FastAPI\", fastapi.__version__ + \", Pydantic\", pydantic.__version__ + \", uvicorn\", uvicorn.__version__, \"with uvloop\", uvloop.__version__)'"), \`async def\` endpoints, no access log; N workers = N processes"
+    elif [ "$RUST" = 1 ]; then
         echo "- Rust reference: hyper $(grep -A1 '^name = "hyper"$' bench/tools/rust-hyper/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p'), tokio $(grep -A1 '^name = "tokio"$' bench/tools/rust-hyper/Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p'), $(on_srv '~/.cargo/bin/rustc --version' | awk '{print $1, $2}'), target-cpu=native; 1 worker = current-thread runtime"
     fi
     echo "- server CPU per request from /proc/<pid>/stat (user + system)"
@@ -173,15 +202,18 @@ NSRV=$(on_srv nproc)
     echo "|---|---|---|---|---|---|"
 } >"$OUT/results.md"
 
-ticks() { on_srv "awk '{print \$14 + \$15}' /proc/$1/stat"; }
+# CPU of a process and its children (uvicorn's workers are processes).
+ticks() { on_srv "for p in $1 \$(pgrep -P $1); do awk '{print \$14 + \$15}' /proc/\$p/stat; done | awk '{ t += \$1 } END { print t + 0 }'"; }
 run() { # server-label start-command port load-label load-command...
     slabel=$1; start=$2; port=$3; llabel=$4; shift 4
     pid=$(on_srv "nohup $start > /dev/null 2>&1 & echo \$!")
-    sleep 1
+    # Until the port answers, and a little longer for worker processes.
+    on_srv "for i in \$(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.1; done"
+    sleep 2
     t0=$(ticks "$pid")
     out=$(on_cli "$* -addr $SRV_PRIV:$port -d ${DUR}s" 2>&1 || true)
     t1=$(ticks "$pid")
-    on_srv "kill $pid; sleep 1; kill -9 $pid 2>/dev/null || true"
+    on_srv "kill $pid; sleep 1; kill -9 $pid 2>/dev/null; pkill -9 -f fastapi-bench 2>/dev/null; true"
     rps=$(echo "$out" | sed -n 's/^throughput: \([0-9]*\) req\/s.*/\1/p')
     n=$(echo "$out" | grep -o 'requests=[0-9]*' | head -1 | cut -d= -f2)
     p99=$(echo "$out" | grep -o 'p99=[^ ]*' | head -1 | cut -d= -f2)
@@ -191,6 +223,30 @@ run() { # server-label start-command port load-label load-command...
     echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
+    if [ "$MODE" = api ]; then
+        servers="mojo python"
+        [ "$RUST" = 1 ] && servers="mojo rust python"
+        for s in $servers; do
+            if [ $s = mojo ]; then
+                label="mojo_http.api, $w worker(s)"
+                start="~/mojo-http/build/api_bench 8060 $w"
+                port=8060
+            elif [ $s = rust ]; then
+                label="axum, $w worker(s)"
+                start="~/rust-axum/target/release/rust-axum 8040 $w"
+                port=8040
+            else
+                label="FastAPI, $w worker(s)"
+                start="~/fastapi-venv/bin/uvicorn --app-dir ~/mojo-http/bench/tools/fastapi-bench app:app --host 0.0.0.0 --port 8050 --workers $w --no-access-log --log-level warning"
+                port=8050
+            fi
+            run "$label" "$start" $port "GET /items/{id}?q, 64 conns" "./httpload -c 64 -path '/items/42?q=hello'"
+            run "$label" "$start" $port "GET /items/{id}?q, 256 conns" "./httpload -c 256 -path '/items/42?q=hello'"
+            run "$label" "$start" $port "POST /items, 64 conns" "./httpload -c 64 -path /items -body '$BODY'"
+            run "$label" "$start" $port "POST /items, 256 conns" "./httpload -c 256 -path /items -body '$BODY'"
+        done
+        continue
+    fi
     servers="mojo go"
     [ "$RUST" = 1 ] && servers="mojo rust go"
     for s in $servers; do
