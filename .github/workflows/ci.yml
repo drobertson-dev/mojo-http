@@ -41,6 +41,8 @@ jobs:
       - run: pixi install --locked
       - name: Lint, generated tables and tests
         run: pixi run check
+      - name: FastAPI compatibility of the API layer
+        run: pixi run api-check
       - name: Tests under AddressSanitizer
         # macOS needs an upstream compiler-rt for ASAN (scripts/sanitize.sh).
         if: runner.os == 'Linux'

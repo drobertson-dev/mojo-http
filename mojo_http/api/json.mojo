@@ -1,0 +1,952 @@
+"""JSON for the API layer, by compile-time reflection: no schema to write,
+no per-type code.
+
+    @fieldwise_init
+    struct Item(Copyable):
+        var name: String
+        var price: Float64
+        var tags: List[String]
+        var note: Optional[String]
+
+    var s = to_json(item)              # {"name":"pen","price":1.5,"tags":[],"note":null}
+    var it = from_json[Item](s)        # raises with FastAPI-style errors
+
+Supported types: `String`, `Int`, `Float64`, `Bool`, `List[T]`,
+`Optional[T]`, and structs whose fields are supported types ("models", at
+most 64 fields each). `NoneType` encodes as `null`. Anything else is a
+compile-time error.
+
+Decoding follows Pydantic's lax mode, as FastAPI's validation does: an
+`Int` accepts an integral number, a float with no fractional part, a
+numeric string or a boolean; a `Float64` a number, a numeric string or a
+boolean; a `Bool` `true`/`false`, 0 or 1, or a string such as "yes" or
+"off"; a `String` only a string. A missing `Optional` field is `None`; any
+other missing field is an error. Unknown fields are ignored, and when a
+field appears twice the last one wins. Every error is collected with its
+location (`["body", "tags", 2]`), Pydantic's type and message, and the
+input; malformed JSON is one `json_invalid` error at the byte offset.
+
+Encoding is compact (`{"a":1}`), keeps non-ASCII text as UTF-8, and writes
+a non-finite float as `null`, so the output is always valid JSON.
+
+Decoding recurses once per level of the type, and Mojo 1.2 refuses a
+model that contains itself (`List[Self]`), so the input can't drive the
+recursion deeper than the type. `MAX_DEPTH` guards it should that change:
+past it, the input is refused as malformed. Skipped values (unknown
+fields) are skipped without recursion.
+"""
+
+from std.memory.alloc import unsafe_alloc
+
+comptime K_OTHER = 0
+comptime K_STRING = 1
+comptime K_INT = 2
+comptime K_FLOAT = 3
+comptime K_BOOL = 4
+comptime K_LIST = 5
+comptime K_OPTIONAL = 6
+comptime K_NONE = 7
+comptime K_MODEL = 8
+
+comptime MAX_DEPTH = 256
+"""Nesting levels `decode` follows (Python's own JSON decoder stops near
+1000)."""
+
+
+def kind[T: AnyType]() -> Int:
+    """How the API layer treats `T` (one of the `K_*` values); evaluated at
+    compile time."""
+    comptime name = reflect[T].name()
+    comptime base = reflect[T].base_name()
+    comptime if name == "String":
+        return K_STRING
+    elif name == "SIMD[DType.int, 1]":
+        return K_INT
+    elif name == "SIMD[DType.float64, 1]":
+        return K_FLOAT
+    elif name == "Bool":
+        return K_BOOL
+    elif name == "std.builtin.none.NoneType":
+        return K_NONE
+    elif base == "List" and conforms_to(T, Iterable):
+        return K_LIST
+    elif base == "Optional" and conforms_to(T, Iterable):
+        return K_OPTIONAL
+    elif reflect[T].is_struct() and not name.startswith("SIMD["):
+        return K_MODEL
+    return K_OTHER
+
+
+# ------------------------------------------------------------- raw memory
+
+
+@always_inline
+def _b(addr: Int, i: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i])
+
+
+@always_inline
+def span(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    """A view of `n` bytes at `addr` (valid UTF-8, the caller's word)."""
+    return StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+            length=n,
+        )
+    )
+
+
+@always_inline
+def put[T: Movable](addr: Int, var v: T):
+    """Initialize the T at `addr` (uninitialized memory) with `v`."""
+    Pointer[T, MutUntrackedOrigin](unsafe_from_address=addr).unsafe_write(v^)
+
+
+def drop[T: AnyType](addr: Int):
+    """Destroy the T at `addr`, leaving the memory uninitialized."""
+    comptime if conforms_to(T, Deinitable):
+        Pointer[T, MutUntrackedOrigin](unsafe_from_address=addr).unsafe_deinit_pointee()
+
+
+def zero[T: AnyType](addr: Int):
+    """Initialize the T at `addr` with its empty value: "", 0, False, an
+    empty list, None, or a model of empty values."""
+    comptime K = kind[T]()
+    comptime if K == K_STRING:
+        put(addr, String())
+    elif K == K_INT:
+        put(addr, 0)
+    elif K == K_FLOAT:
+        put(addr, Float64(0))
+    elif K == K_BOOL:
+        put(addr, False)
+    elif K == K_NONE:
+        put(addr, None)
+    elif K == K_LIST and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            put(addr, List[E]())
+    elif K == K_OPTIONAL and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            put(addr, Optional[E](None))
+    elif K == K_MODEL:
+        comptime types = reflect[T].field_types()
+        comptime for f in range(reflect[T].field_count()):
+            zero[types[f]](addr + reflect[T].field_offset[index=f]())
+    else:
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+
+
+# --------------------------------------------------------------- encoding
+
+
+def write_string(s: StringSpan, mut out: String):
+    """`s` as a JSON string: quotes, backslashes and control characters
+    escaped, everything else as is (UTF-8)."""
+    var p = Int(s.unsafe_ptr())
+    var n = s.byte_length()
+    out += '"'
+    var run = 0
+    for i in range(n):
+        var c = _b(p, i)
+        if c >= 0x20 and c != 0x22 and c != 0x5C:
+            continue
+        out += span(p + run, i - run)
+        if c == 0x22:
+            out += '\\"'
+        elif c == 0x5C:
+            out += "\\\\"
+        elif c == 0x0A:
+            out += "\\n"
+        elif c == 0x0D:
+            out += "\\r"
+        elif c == 0x09:
+            out += "\\t"
+        elif c == 0x08:
+            out += "\\b"
+        elif c == 0x0C:
+            out += "\\f"
+        else:
+            out += "\\u00"
+            out += chr((c >> 4) + 0x30)
+            out += chr((c & 15) + (0x30 if (c & 15) < 10 else 0x57))
+        run = i + 1
+    out += span(p + run, n - run)
+    out += '"'
+
+
+def quote(s: StringSpan) -> String:
+    var out = String()
+    write_string(s, out)
+    return out^
+
+
+def encode[T: AnyType](ref v: T, mut out: String):
+    """Append `v` as JSON to `out`."""
+    comptime K = kind[T]()
+    var a = Int(Pointer(to=v))
+    comptime if K == K_STRING:
+        write_string(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_INT:
+        out.write(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=a)[])
+    elif K == K_FLOAT:
+        var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=a)[]
+        if f == f and f - f == 0:
+            out.write(f)
+        else:
+            out += "null"  # NaN and the infinities have no JSON form
+    elif K == K_BOOL:
+        out += "true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=a)[] else "false"
+    elif K == K_NONE:
+        out += "null"
+    elif K == K_LIST and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var lst = Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=a)
+            out += "["
+            for i in range(len(lst[])):
+                if i > 0:
+                    out += ","
+                encode(lst[][i], out)
+            out += "]"
+    elif K == K_OPTIONAL and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=a)
+            if o[]:
+                encode(o[].value(), out)
+            else:
+                out += "null"
+    elif K == K_MODEL:
+        comptime names = reflect[T].field_names()
+        out += "{"
+        comptime for f in range(reflect[T].field_count()):
+            comptime if f > 0:
+                out += ","
+            out += '"'
+            out += materialize[names[f]]()
+            out += '":'
+            encode(reflect[T].field_ref[f](v), out)
+        out += "}"
+    else:
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+
+
+def to_json[T: AnyType](ref v: T) -> String:
+    var out = String()
+    encode(v, out)
+    return out^
+
+
+# --------------------------------------------------------------- decoding
+
+
+def error_json(type: StringSpan, loc: StringSpan, msg: StringSpan, input: StringSpan) -> String:
+    """One validation error, as FastAPI writes it."""
+    return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","input":', input, "}")
+
+
+def detail_json(errors: List[String]) -> String:
+    """The 422 body: `{"detail":[...]}`."""
+    var out = String('{"detail":[')
+    for i in range(len(errors)):
+        if i > 0:
+            out += ","
+        out += errors[i]
+    out += "]}"
+    return out^
+
+
+def parse_int(s: StringSpan) -> Optional[Int]:
+    """A decimal integer with an optional sign, nothing else; None if
+    malformed or beyond 64 bits."""
+    var p = Int(s.unsafe_ptr())
+    var n = s.byte_length()
+    var i = 0
+    var neg = False
+    if n > 0 and (_b(p, 0) == 0x2D or _b(p, 0) == 0x2B):
+        neg = _b(p, 0) == 0x2D
+        i = 1
+    if i >= n:
+        return None
+    var limit = UInt64(9223372036854775807) + UInt64(1 if neg else 0)
+    var v = UInt64(0)
+    while i < n:
+        var d = _b(p, i) - 0x30
+        if d < 0 or d > 9:
+            return None
+        if v > (limit - UInt64(d)) // 10:
+            return None
+        v = v * 10 + UInt64(d)
+        i += 1
+    if neg:
+        if v == UInt64(9223372036854775807) + 1:
+            return -9223372036854775807 - 1
+        return -Int(v)
+    return Int(v)
+
+
+def parse_float(s: StringSpan) -> Optional[Float64]:
+    if s.byte_length() == 0:
+        return None
+    try:
+        return atof(s)
+    except:
+        return None
+
+
+def parse_bool(s: StringSpan) -> Optional[Bool]:
+    """Pydantic's words: 1/0, true/false, t/f, yes/no, y/n, on/off (any
+    case)."""
+    var l = String(s).lower()
+    if l == "1" or l == "true" or l == "t" or l == "yes" or l == "y" or l == "on":
+        return True
+    if l == "0" or l == "false" or l == "f" or l == "no" or l == "n" or l == "off":
+        return False
+    return None
+
+
+def _int_of_float(f: Float64) -> Optional[Int]:
+    if f != f or f >= 9.2233720368547758e18 or f < -9.2233720368547758e18:
+        return None
+    var i = Int(f)
+    if Float64(i) != f:
+        return None
+    return i
+
+
+struct JsonReader(Movable):
+    """A cursor over JSON text, with the location stack and the errors
+    found so far. `decode` reads values through it."""
+
+    var _p: Int
+    var _n: Int
+    var i: Int
+    var fatal: Bool
+    """Malformed JSON: decoding stops, and only `json_invalid` is reported."""
+    var fatal_at: Int
+    var reason: String
+    var errors: List[String]
+    var _loc: List[Int]
+    """The location, two ints per part: a name's address and length (field
+    names are static strings), or -1 and an index. Turned into JSON only
+    for an error."""
+    var depth: Int
+
+    def __init__(out self, text: StringSpan, root: StaticString = ""):
+        """`root`: the first part of every location ("body"), if any."""
+        self._p = Int(text.unsafe_ptr())
+        self._n = text.byte_length()
+        self.i = 0
+        self.fatal = False
+        self.fatal_at = 0
+        self.reason = String()
+        self.errors = List[String]()
+        self._loc = List[Int]()
+        self.depth = 0
+        if root.byte_length() > 0:
+            self.push(root)
+
+    # ------------------------------------------------------- positions
+
+    @always_inline
+    def peek(self) -> Int:
+        return _b(self._p, self.i) if self.i < self._n else -1
+
+    @always_inline
+    def ws(mut self):
+        while self.i < self._n:
+            var c = _b(self._p, self.i)
+            if c != 0x20 and c != 0x0A and c != 0x0D and c != 0x09:
+                return
+            self.i += 1
+
+    def raw(self, start: Int) -> StringSpan[ImmUntrackedOrigin]:
+        """The text from `start` to the cursor: the input of an error."""
+        return span(self._p + start, self.i - start)
+
+    def fail(mut self, reason: StringSpan):
+        if not self.fatal:
+            self.fatal = True
+            self.fatal_at = self.i
+            self.reason = String(reason)
+
+    def finish(mut self):
+        """After the top-level value: only whitespace may follow."""
+        self.ws()
+        if self.i < self._n:
+            self.fail("Extra data")
+
+    # ---------------------------------------------------------- errors
+
+    @always_inline
+    def push(mut self, name: StaticString):
+        self._loc.append(Int(name.unsafe_ptr()))
+        self._loc.append(name.byte_length())
+
+    @always_inline
+    def push(mut self, index: Int):
+        self._loc.append(-1)
+        self._loc.append(index)
+
+    @always_inline
+    def pop(mut self):
+        self._loc.resize(len(self._loc) - 2, 0)
+
+    def loc(self) -> String:
+        var out = String()
+        for k in range(0, len(self._loc), 2):
+            if k > 0:
+                out += ","
+            if self._loc[k] < 0:
+                out += String(self._loc[k + 1])
+            else:
+                write_string(span(self._loc[k], self._loc[k + 1]), out)
+        return out^
+
+    def error(mut self, type: StringSpan, msg: StringSpan, start: Int):
+        """A value from `start` to the cursor has the wrong type."""
+        if not self.fatal:
+            self.errors.append(error_json(type, self.loc(), msg, self.raw(start)))
+
+    def missing(mut self, name: StringSpan, start: Int):
+        """The object from `start` to the cursor lacks field `name`."""
+        if not self.fatal:
+            var loc = self.loc()
+            if loc.byte_length() > 0:
+                loc += ","
+            loc += quote(name)
+            self.errors.append(error_json("missing", loc, "Field required", self.raw(start)))
+
+    def invalid(self) -> String:
+        """The one error of malformed JSON (after `fail`), as FastAPI
+        reports it: the location ends with the byte offset."""
+        var loc = self.loc()
+        if loc.byte_length() > 0:
+            loc += ","
+        loc += String(self.fatal_at)
+        var e = String('{"type":"json_invalid","loc":[', loc, '],"msg":"JSON decode error","input":{},"ctx":{"error":')
+        e += quote(self.reason)
+        e += "}}"
+        return e^
+
+    def detail(self) -> String:
+        """All the errors, as the 422 body."""
+        if self.fatal:
+            var one = List[String]()
+            one.append(self.invalid())
+            return detail_json(one)
+        return detail_json(self.errors)
+
+    # ---------------------------------------------------------- tokens
+
+    def word(mut self, w: StringSpan) -> Bool:
+        """Consume the literal `w` (true, false, null) if it is next."""
+        var n = w.byte_length()
+        if self.i + n > self._n:
+            return False
+        var q = Int(w.unsafe_ptr())
+        for k in range(n):
+            if _b(self._p, self.i + k) != _b(q, k):
+                return False
+        self.i += n
+        return True
+
+    def number(mut self) -> Int:
+        """Consume a number: 1 if integral in form, 2 with a fraction or an
+        exponent, 0 (and fail) if malformed."""
+        var start = self.i
+        if self.peek() == 0x2D:
+            self.i += 1
+        var c = self.peek()
+        if c == 0x30:
+            self.i += 1
+        elif c >= 0x31 and c <= 0x39:
+            while self.peek() >= 0x30 and self.peek() <= 0x39:
+                self.i += 1
+        else:
+            self.i = start
+            self.fail("Expecting value")
+            return 0
+        var form = 1
+        if self.peek() == 0x2E:
+            self.i += 1
+            if not (self.peek() >= 0x30 and self.peek() <= 0x39):
+                self.fail("Expecting value")
+                return 0
+            while self.peek() >= 0x30 and self.peek() <= 0x39:
+                self.i += 1
+            form = 2
+        if self.peek() == 0x65 or self.peek() == 0x45:
+            self.i += 1
+            if self.peek() == 0x2B or self.peek() == 0x2D:
+                self.i += 1
+            if not (self.peek() >= 0x30 and self.peek() <= 0x39):
+                self.fail("Expecting value")
+                return 0
+            while self.peek() >= 0x30 and self.peek() <= 0x39:
+                self.i += 1
+            form = 2
+        return form
+
+    def _hex4(mut self) -> Int:
+        """Four hex digits after `\\u`; -1 if malformed."""
+        if self.i + 4 > self._n:
+            return -1
+        var v = 0
+        for k in range(4):
+            var c = _b(self._p, self.i + k)
+            var d: Int
+            if c >= 0x30 and c <= 0x39:
+                d = c - 0x30
+            elif c >= 0x61 and c <= 0x66:
+                d = c - 0x61 + 10
+            elif c >= 0x41 and c <= 0x46:
+                d = c - 0x41 + 10
+            else:
+                return -1
+            v = v * 16 + d
+        self.i += 4
+        return v
+
+    def _escape(mut self, mut out: String) -> Bool:
+        """At a backslash inside a string: append what it stands for."""
+        var at = self.i
+        self.i += 1
+        var c = self.peek()
+        self.i += 1
+        if c == 0x22:
+            out += '"'
+        elif c == 0x5C:
+            out += "\\"
+        elif c == 0x2F:
+            out += "/"
+        elif c == 0x62:
+            out += "\x08"
+        elif c == 0x66:
+            out += "\x0c"
+        elif c == 0x6E:
+            out += "\n"
+        elif c == 0x72:
+            out += "\r"
+        elif c == 0x74:
+            out += "\t"
+        elif c == 0x75:
+            var cp = self._hex4()
+            if cp < 0:
+                self.i = at
+                self.fail("Invalid \\uXXXX escape")
+                return False
+            if cp >= 0xD800 and cp <= 0xDBFF:
+                # A high surrogate: a low one should follow.
+                var back = self.i
+                if self.word("\\u"):
+                    var lo = self._hex4()
+                    if lo >= 0xDC00 and lo <= 0xDFFF:
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    else:
+                        self.i = back
+                        cp = 0xFFFD
+                else:
+                    cp = 0xFFFD
+            elif cp >= 0xDC00 and cp <= 0xDFFF:
+                cp = 0xFFFD  # a lone low surrogate has no UTF-8 form
+            out += chr(cp)
+        else:
+            self.i = at
+            self.fail("Invalid \\escape")
+            return False
+        return True
+
+    def string(mut self) -> String:
+        """At a quote: the decoded string ("" and failed if malformed)."""
+        var start = self.i
+        self.i += 1
+        var run = self.i
+        var out = String()
+        while self.i < self._n:
+            var c = _b(self._p, self.i)
+            if c == 0x22:
+                out += span(self._p + run, self.i - run)
+                self.i += 1
+                return out^
+            if c == 0x5C:
+                out += span(self._p + run, self.i - run)
+                if not self._escape(out):
+                    return String()
+                run = self.i
+                continue
+            if c < 0x20:
+                self.fail("Invalid control character at")
+                return String()
+            self.i += 1
+        self.i = start
+        self.fail("Unterminated string starting at")
+        return String()
+
+    def _skip_string(mut self) -> Bool:
+        var start = self.i
+        self.i += 1
+        while self.i < self._n:
+            var c = _b(self._p, self.i)
+            if c == 0x22:
+                self.i += 1
+                return True
+            if c == 0x5C:
+                var sink = String()
+                if not self._escape(sink):
+                    return False
+                continue
+            if c < 0x20:
+                self.fail("Invalid control character at")
+                return False
+            self.i += 1
+        self.i = start
+        self.fail("Unterminated string starting at")
+        return False
+
+    def _key(mut self) -> Bool:
+        """After `{` or `,` in an object: a key and its colon."""
+        self.ws()
+        if self.peek() != 0x22:
+            self.fail("Expecting property name enclosed in double quotes")
+            return False
+        if not self._skip_string():
+            return False
+        self.ws()
+        if self.peek() != 0x3A:
+            self.fail("Expecting ':' delimiter")
+            return False
+        self.i += 1
+        return True
+
+    def skip(mut self):
+        """Consume one value of any shape, checking its syntax. Iterative,
+        so deep nesting can't exhaust the stack."""
+        var open = List[UInt8]()  # the containers we are in: '{' or '['
+        while True:
+            # A value is next.
+            self.ws()
+            var c = self.peek()
+            if c == 0x7B or c == 0x5B:
+                self.i += 1
+                self.ws()
+                var close = 0x7D if c == 0x7B else 0x5D
+                if self.peek() == close:
+                    self.i += 1
+                else:
+                    open.append(UInt8(c))
+                    if c == 0x7B and not self._key():
+                        return
+                    continue
+            elif c == 0x22:
+                if not self._skip_string():
+                    return
+            elif c == 0x74:
+                if not self.word("true"):
+                    self.fail("Expecting value")
+                    return
+            elif c == 0x66:
+                if not self.word("false"):
+                    self.fail("Expecting value")
+                    return
+            elif c == 0x6E:
+                if not self.word("null"):
+                    self.fail("Expecting value")
+                    return
+            elif self.number() == 0:
+                return
+            # After a value: close containers until one continues.
+            while len(open) > 0:
+                self.ws()
+                var d = self.peek()
+                var top = Int(open[len(open) - 1])
+                if d == 0x2C:
+                    self.i += 1
+                    if top == 0x7B and not self._key():
+                        return
+                    break
+                if (top == 0x7B and d == 0x7D) or (top == 0x5B and d == 0x5D):
+                    self.i += 1
+                    _ = open.pop()
+                    continue
+                self.fail("Expecting ',' delimiter")
+                return
+            if len(open) == 0:
+                return
+
+    def next_item(mut self, close: Int) -> Int:
+        """After an element of an array or object: 1 if another follows
+        (comma consumed), 0 at the end (closer consumed), -1 failed."""
+        self.ws()
+        var c = self.peek()
+        if c == 0x2C:
+            self.i += 1
+            return 1
+        if c == close:
+            self.i += 1
+            return 0
+        self.fail("Expecting ',' delimiter")
+        return -1
+
+
+def _forget(mut r: JsonReader, first: Int, mut owner: List[Int], f: Int):
+    """Drop the errors of field `f` (its value is being replaced)."""
+    var k = 0
+    while k < len(owner):
+        if owner[k] == f:
+            _ = r.errors.pop(first + k)
+            _ = owner.pop(k)
+        else:
+            k += 1
+
+
+def _by_field(mut r: JsonReader, first: Int, owner: List[Int]):
+    """Reorder the errors since `first` by field, keeping each field's own
+    errors in order."""
+    var sorted = List[String]()
+    var lo = 0
+    var done = 0
+    while done < len(owner):
+        var next = 1 << 30
+        for k in range(len(owner)):
+            if owner[k] >= lo and owner[k] < next:
+                next = owner[k]
+        for k in range(len(owner)):
+            if owner[k] == next:
+                sorted.append(r.errors[first + k].copy())
+                done += 1
+        lo = next + 1
+    for k in range(len(sorted)):
+        r.errors[first + k] = sorted[k].copy()
+
+
+def decode[T: AnyType](mut r: JsonReader, addr: Int):
+    """Decode the next value into the uninitialized T at `addr`. Always
+    initializes it: with what the input says, else with `zero`, recording
+    the error (wrong type) or failing the reader (malformed)."""
+    comptime K = kind[T]()
+    r.ws()
+    comptime if K == K_LIST or K == K_MODEL:
+        if r.depth >= MAX_DEPTH and not r.fatal:
+            r.fail("Maximum nesting depth exceeded")
+    if r.fatal:
+        zero[T](addr)
+        return
+    var start = r.i
+    var c = r.peek()
+    comptime if K == K_STRING:
+        if c == 0x22:
+            put(addr, r.string())
+            return
+        r.skip()
+        r.error("string_type", "Input should be a valid string", start)
+        put(addr, String())
+    elif K == K_INT:
+        var v = Optional[Int](None)
+        var type: StaticString = "int_type"
+        var msg: StaticString = "Input should be a valid integer"
+        if c == 0x2D or (c >= 0x30 and c <= 0x39):
+            var form = r.number()
+            if form == 1:
+                v = parse_int(r.raw(start))
+                if not v:
+                    type = "int_parsing_size"
+                    msg = "Unable to parse input string as an integer, exceeded maximum size"
+            elif form == 2:
+                var f = parse_float(r.raw(start))
+                if f:
+                    v = _int_of_float(f.value())
+                type = "int_from_float"
+                msg = "Input should be a valid integer, got a number with a fractional part"
+        elif c == 0x22:
+            var s = r.string()
+            v = parse_int(String(s.strip()))
+            if not v:
+                var f = parse_float(String(s.strip()))
+                if f:
+                    v = _int_of_float(f.value())
+            type = "int_parsing"
+            msg = "Input should be a valid integer, unable to parse string as an integer"
+        elif r.word("true"):
+            v = 1
+        elif r.word("false"):
+            v = 0
+        else:
+            r.skip()
+        if not v:
+            r.error(type, msg, start)
+        put(addr, v.or_else(0))
+    elif K == K_FLOAT:
+        var v = Optional[Float64](None)
+        var type: StaticString = "float_type"
+        var msg: StaticString = "Input should be a valid number"
+        if c == 0x2D or (c >= 0x30 and c <= 0x39):
+            if r.number() > 0:
+                v = parse_float(r.raw(start))
+        elif c == 0x22:
+            var s = r.string()
+            v = parse_float(String(s.strip()))
+            type = "float_parsing"
+            msg = "Input should be a valid number, unable to parse string as a number"
+        elif r.word("true"):
+            v = Float64(1)
+        elif r.word("false"):
+            v = Float64(0)
+        else:
+            r.skip()
+        if not v:
+            r.error(type, msg, start)
+        put(addr, v.or_else(0))
+    elif K == K_BOOL:
+        var v = Optional[Bool](None)
+        var type: StaticString = "bool_type"
+        var msg: StaticString = "Input should be a valid boolean"
+        if r.word("true"):
+            v = True
+        elif r.word("false"):
+            v = False
+        elif c == 0x22:
+            v = parse_bool(r.string())
+            type = "bool_parsing"
+            msg = "Input should be a valid boolean, unable to interpret input"
+        elif c == 0x2D or (c >= 0x30 and c <= 0x39):
+            if r.number() == 1:
+                var n = parse_int(r.raw(start))
+                if n and (n.value() == 0 or n.value() == 1):
+                    v = n.value() == 1
+            type = "bool_parsing"
+            msg = "Input should be a valid boolean, unable to interpret input"
+        else:
+            r.skip()
+        if not v:
+            r.error(type, msg, start)
+        put(addr, v.or_else(False))
+    elif K == K_NONE:
+        if not r.word("null"):
+            r.skip()
+            r.error("none_required", "Input should be None", start)
+        put(addr, None)
+    elif K == K_LIST and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var lst = List[E]()
+            if c != 0x5B:
+                r.skip()
+                r.error("list_type", "Input should be a valid list", start)
+                put(addr, lst^)
+                return
+            r.i += 1
+            r.ws()
+            if r.peek() == 0x5D:
+                r.i += 1
+                put(addr, lst^)
+                return
+            var slot = unsafe_alloc[E](1)
+            var k = 0
+            r.depth += 1
+            while True:
+                r.push(k)
+                decode[E](r, Int(slot))
+                r.pop()
+                lst.append(slot.unsafe_take_pointee())
+                if r.fatal or r.next_item(0x5D) != 1:
+                    break
+                k += 1
+            r.depth -= 1
+            slot.unsafe_free()
+            put(addr, lst^)
+    elif K == K_OPTIONAL and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            if r.word("null"):
+                put(addr, Optional[E](None))
+                return
+            var slot = unsafe_alloc[E](1)
+            decode[E](r, Int(slot))
+            put(addr, Optional[E](slot.unsafe_take_pointee()))
+            slot.unsafe_free()
+    elif K == K_MODEL:
+        comptime N = reflect[T].field_count()
+        comptime assert N <= 64, "mojo_http.api: a model has at most 64 fields"
+        comptime names = reflect[T].field_names()
+        comptime types = reflect[T].field_types()
+        if c != 0x7B:
+            r.skip()
+            r.error(
+                "model_attributes_type",
+                "Input should be a valid dictionary or object to extract fields from",
+                start,
+            )
+            zero[T](addr)
+            return
+        var seen = 0
+        r.depth += 1
+        # Errors are reported in field order, as Pydantic reports them:
+        # `owner` has the field of each error since `first`.
+        var first = len(r.errors)
+        var owner = List[Int]()
+        r.i += 1
+        r.ws()
+        if r.peek() == 0x7D:
+            r.i += 1
+        else:
+            while True:
+                r.ws()
+                if r.peek() != 0x22:
+                    r.fail("Expecting property name enclosed in double quotes")
+                    break
+                var key = r.string()
+                if r.fatal:
+                    break
+                r.ws()
+                if r.peek() != 0x3A:
+                    r.fail("Expecting ':' delimiter")
+                    break
+                r.i += 1
+                var matched = False
+                comptime for f in range(N):
+                    if not matched and key == materialize[names[f]]():
+                        matched = True
+                        var fa = addr + reflect[T].field_offset[index=f]()
+                        if seen & (1 << f) != 0:
+                            # A repeated field: the last one wins.
+                            drop[types[f]](fa)
+                            _forget(r, first, owner, f)
+                        r.push(materialize[names[f]]())
+                        decode[types[f]](r, fa)
+                        r.pop()
+                        while len(owner) < len(r.errors) - first:
+                            owner.append(f)
+                        seen |= 1 << f
+                if not matched:
+                    r.skip()
+                if r.fatal or r.next_item(0x7D) != 1:
+                    break
+        comptime for f in range(N):
+            if seen & (1 << f) == 0:
+                comptime if kind[types[f]]() != K_OPTIONAL:
+                    r.missing(materialize[names[f]](), start)
+                    while len(owner) < len(r.errors) - first:
+                        owner.append(f)
+                zero[types[f]](addr + reflect[T].field_offset[index=f]())
+        r.depth -= 1
+        if len(owner) > 1:
+            _by_field(r, first, owner)
+    else:
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+
+
+def from_json[T: Movable & Deinitable](text: StringSpan) raises -> T:
+    """Decode `text` as a T; raises with the 422 body (`{"detail":[...]}`)
+    if it is malformed or doesn't match."""
+    var r = JsonReader(text)
+    var slot = unsafe_alloc[T](1)
+    decode[T](r, Int(slot))
+    r.finish()
+    var v = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    if r.fatal or len(r.errors) > 0:
+        raise Error(r.detail())
+    return v^

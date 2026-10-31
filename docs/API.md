@@ -1,0 +1,241 @@
+# The FastAPI-shaped layer
+
+`mojo_http.api` builds a JSON API the way FastAPI does, in pure Mojo:
+- **models** are plain structs;
+- **endpoints** declare their inputs and are checked before they run;
+- **errors** come back in FastAPI's format;
+- the **OpenAPI document** and Swagger UI are generated.
+
+Compile-time reflection (`reflect[T]`) does the work FastAPI gets from
+Python's type hints and Pydantic, on the stock Mojo release. No Python is
+involved.
+
+[examples/api_server.mojo](../examples/api_server.mojo) is a complete
+application. [tests/api/fastapi_app.py](../tests/api/fastapi_app.py) is the
+same application in FastAPI, and `pixi run api-check` checks that the two
+answer alike.
+
+## Side by side
+
+```python
+class Item(BaseModel):
+    name: str
+    price: float
+    tags: list[str]
+    description: Optional[str] = None
+
+@app.get("/items/{item_id}", response_model=Item)
+def read_item(item_id: int, q: Optional[str] = None):
+    if item_id != 1:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return Item(name="pen", price=1.5, tags=[], description=q)
+```
+
+```mojo
+@fieldwise_init
+struct Item(Copyable):
+    var name: String
+    var price: Float64
+    var tags: List[String]
+    var description: Optional[String]
+
+struct ReadItem(Route):
+    comptime Out = Item
+    var item_id: Path[Int]
+    var q: Query[Optional[String]]
+
+    def handle(self) raises -> Item:
+        if self.item_id.value != 1:
+            raise HTTPException(404, "Item not found")
+        return Item("pen", 1.5, List[String](), self.q.value.copy())
+
+def main() raises:
+    var api = Api(title="Items")
+    api.get[ReadItem]("/items/{item_id}")
+    serve(api^, "0.0.0.0", 8000, workers=4)
+```
+
+Mojo 1.2 can't read a function's parameter types through reflection, so an
+endpoint is a struct: its fields are the parameters FastAPI would read from
+the function's signature.
+
+## Models
+
+A model is a struct whose fields have supported types:
+- `String`, `Int`, `Float64`, `Bool`;
+- `List[T]`, `Optional[T]`;
+- other models.
+
+It needs no trait and no code: reflection reads its fields. A model has at
+most 64 fields; any other field type is a compile-time error.
+
+**Required and optional fields.** An `Optional` field may be absent, and is
+then `None`; any other field is required. Pydantic needs `= None` for this,
+which Mojo struct fields can't express.
+
+**Decoding** follows Pydantic's lax mode, which is what FastAPI validates
+request bodies with:
+- an `Int` accepts an integral number, a float with no fractional part, a
+  numeric string or a boolean;
+- a `Float64` accepts a number, a numeric string or a boolean;
+- a `Bool` accepts `true`/`false`, 0 or 1, and words such as "yes" or "off";
+- a `String` accepts only a string.
+
+Unknown fields are ignored. When a field appears twice, the last one wins.
+
+**Encoding** is compact, keeps non-ASCII text as UTF-8, and writes NaN and
+the infinities as `null`.
+
+`to_json(value)` and `from_json[T](text)` are available on their own too.
+`from_json` raises with the 422 body when the input doesn't match.
+
+## Endpoints
+
+```mojo
+struct CreateItem(Route):
+    comptime Out = StoredItem     # what handle returns, sent as JSON
+    comptime status = 201         # 200 unless set
+    var store: State[Store]
+    var item: Body[Item]
+
+    def handle(self) raises -> StoredItem:
+        ...
+```
+
+Register an endpoint with `api.get[R](path)`, or `post`, `put`, `patch`,
+`delete`, or `add[R](method, path)`. Each also takes `summary=` and
+`tags="a, b"` for the document.
+
+Paths use FastAPI's syntax:
+- `/items/{item_id}`;
+- `/files/{rest:path}` for the rest of the path.
+
+At startup, a `Path` field that the path doesn't name stops the program.
+
+A GET route also answers HEAD. A known path with another method gets 405,
+with every allowed method in `Allow`. An unknown path gets 404. Both bodies
+are FastAPI's: `{"detail":"Not Found"}` and `{"detail":"Method Not
+Allowed"}`.
+
+**Statuses 204 and 304** send no body (use `comptime Out = NoneType` and
+return `None`).
+
+**Plain handlers** can still be added on `api.router` (`Router`'s syntax,
+`:id`). They are left out of the document.
+
+## Inputs
+
+| Field type | Comes from |
+|---|---|
+| `Path[T]` | the path parameter named like the field, percent-decoded |
+| `Query[T]` | the query parameter named like the field: its last value, or every value for a `List` |
+| `Header[T]` | the request field named like the field, with `-` for `_`, in any case (`user_agent` reads `User-Agent`) |
+| `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
+| `Depends[T]` | `T.resolve(req)`, where `T` implements `Dependency` |
+| `State[T]` | the worker's copy of the application state; `self.store[]` |
+| `Request`, `Response` | the request or response itself, for anything the inputs don't cover |
+
+- **`T`.** For path, query and header inputs, `T` is a `String`, `Int`,
+  `Float64` or `Bool`, or an `Optional` or `List` of one.
+- **Handler access.** The value is in `.value`: `self.item_id.value`.
+- **Optional inputs.** An `Optional` input may be absent; any other input
+  is required.
+- **Validation.** Every input is checked before `handle` runs.
+
+**Dependencies** take the place of FastAPI's `Depends`: authentication, a
+connection from a pool, anything computed from the request:
+
+```mojo
+@fieldwise_init
+struct Token(Dependency):
+    var value: String
+
+    @staticmethod
+    def resolve(req: Request) raises -> Self:
+        var token = String(req.header("x-token"))
+        if token != "secret":
+            raise HTTPException(401, "Invalid X-Token header")
+        return Self(token^)
+```
+
+A dependency that raises stops the request with its error.
+
+**State** is given to the `Api`: `Api[Store](Store())`. The compiler checks
+that every `State[...]` field names the same type.
+- **Copies.** Each worker serves its own copy of the `Api`, and so has its
+  own copy of the state. This is how an application behaves under several
+  uvicorn workers, each process with its own `app.state`.
+- **Sharing.** Data that must be shared between workers belongs in a
+  database, or behind your own synchronization.
+
+## Errors
+
+**Input errors** get FastAPI's 422, each with its location, Pydantic's type
+and message, and the input:
+
+```json
+{"detail":[{"type":"int_parsing","loc":["query","limit"],
+  "msg":"Input should be a valid integer, unable to parse string as an integer","input":"x"},
+ {"type":"missing","loc":["body","name"],"msg":"Field required","input":{"price":1}}]}
+```
+
+- **Order.** Errors come in field order, nested locations included
+  (`["body","tags",2]`).
+- **Malformed JSON** is a single `json_invalid` error, at its byte offset,
+  with Python's reason (`"Expecting ',' delimiter"`).
+
+**`raise HTTPException(status, detail)`** sends `{"detail": ...}` with that
+status. Any other error from a dependency or a handler is a 500 with
+`Internal Server Error`. The error is printed to stderr.
+
+## The document
+
+`/openapi.json` serves an OpenAPI 3.1 document, and `/docs` serves Swagger
+UI (from a CDN), as FastAPI does. They follow FastAPI's output:
+- Pydantic's schemas;
+- field titles (`item_id` becomes "Item Id");
+- operation ids (`read_item_items__item_id__get`);
+- the validation error schemas;
+- components sorted by name.
+
+`api.openapi()` returns the document. Set `api.openapi_url = ""` or
+`api.docs_url = ""` to serve neither, or only the document.
+
+## Compatibility with FastAPI
+
+`pixi run api-check` sends the same 42 requests to the example and compares
+the answers with ones recorded from FastAPI 0.162.0 and Pydantic 2.14.2:
+status, Content-Type, `Allow`, and the body as JSON. The OpenAPI document is
+compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
+[uv](https://docs.astral.sh/uv/).
+
+The cases cover:
+- creating, reading, updating and deleting;
+- lax numbers, escapes and UTF-8;
+- percent-decoding;
+- every error type above, and malformed JSON;
+- the dependency's 401;
+- headers, 404 and 405.
+
+Three answers differ on purpose, and the checker expects mojo-http's:
+
+| Request | FastAPI | mojo-http |
+|---|---|---|
+| HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
+| a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
+| 405 | `Allow` lists the first route's method | `Allow` lists every method of the path |
+
+## Limits
+
+- **Synchronous endpoints only.** They run on the request's worker, after
+  the whole body has arrived (`max_body`). Async endpoints are future
+  work.
+- **No defaults** other than `None` for `Optional`; no `Field`
+  constraints (`gt`, `max_length`), enums, dictionaries, dates or UUIDs.
+- **No form data, file uploads or cookies** yet, and one body per route.
+- **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
+  this layer reports `int_parsing_size`.
+- **Dependencies get only the request.** They don't nest, and their own
+  inputs don't appear in the document.
+- **No security schemes, callbacks or examples** in the document.
+- **No `response_model` filtering.** What `handle` returns is what is sent.

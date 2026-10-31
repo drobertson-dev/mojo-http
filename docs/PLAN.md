@@ -21,6 +21,7 @@ each milestone's notes, measurements and decisions, in order.
 | 10: application interface | Done: an `App` interface bound at compile time, async handlers, a router, graceful shutdown, on HTTP/1.1 and HTTP/2. The [portable contract](APP-CONTRACT.md) is shared with mojo-native-http (v1 agreed; v1.1 proposed) |
 | 11: production basics | Done: a connection cap, server statistics, a per-request hook, an access log, static files, a soak lane |
 | 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
+| 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -44,18 +45,18 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **A FastAPI-shaped layer in pure Mojo.** Endpoint structs whose fields
-   are the inputs (`Path[...]`, `Query[...]`, `Body[...]`), with the response
-   model as an associated type. JSON and an OpenAPI schema would be generated
-   by compile-time reflection (`reflect[T]`), with `/docs` served from it.
-   The release compiler supports the reflection this needs; it can't infer
-   a handler's argument types, hence structs.
-2. **An ASGI bridge,** so existing Python applications can run on this
+1. **An ASGI bridge,** so existing Python applications can run on this
    server. Mojo can build Python extension modules and manage the GIL; the
    risk is Mojo calling Python across worker threads.
-3. **Packaging.** A way to depend on the library without cloning it.
+2. **Packaging.** A way to depend on the library without cloning it.
+3. **The API layer, further:**
+   - async endpoints;
+   - defaults and `Field`-style constraints, enums, dictionaries;
+   - forms, file uploads and cookies;
+   - nested dependencies, and security schemes in the document.
 4. **Hardening:**
-   - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers;
+   - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers, and
+     the API layer's JSON decoder;
    - publish benchmarks from a separate client machine on bare metal.
 5. **Protocol additions:**
    - response compression;

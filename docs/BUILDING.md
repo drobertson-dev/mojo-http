@@ -54,6 +54,7 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
 | `pixi run tail-scan` | Scans the examples' LLVM IR for two known compiler bugs (C16, C17) |
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS |
 | `pixi run ws-check` | WebSockets: raw-frame checks, cleartext and TLS |
+| `pixi run api-check` | The API layer: `examples/api_server.mojo` compared with answers recorded from FastAPI (`REFERENCE=1`: a live FastAPI, through uv) |
 | `pixi run tls-interop` | TLS 1.3 against OpenSSL's `s_client`, AWS-LC's `bssl` and curl |
 | `pixi run tlsfuzzer` | TLS 1.3 conformance with tlsfuzzer's scripts |
 | `pixi run bogo` | TLS 1.3 conformance with BoringSSL's test runner |

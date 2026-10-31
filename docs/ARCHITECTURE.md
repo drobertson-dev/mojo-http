@@ -34,6 +34,8 @@ mojo_http/tls/        TLS 1.3: messages, key schedule, records, sessions,
 mojo_http/http/       HTTP/1.1 connections, the application interface, router,
                       static files, access log, WebSockets
 mojo_http/h2/         HTTP/2: frames, HPACK, the connection driver
+mojo_http/api/        the FastAPI-shaped layer: endpoint structs, JSON and
+                      OpenAPI by reflection (an application on http/)
 http_app/             the portable application facade (APP-CONTRACT.md)
 ```
 
@@ -182,4 +184,5 @@ yet.
 | Static files, access log | `mojo_http/http/static.mojo`, `access_log.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |
 | HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
+| The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `json.mojo`, `schema.mojo` (OpenAPI) |
 | TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |

@@ -14,8 +14,9 @@ slash is a different path), on the path without the query, and without
 percent-decoding (parameters are the raw bytes). Routes are tried in the
 order they were added; the first match wins. A GET route also answers
 HEAD. A path that some route matches with another method gets 405 with an
-`Allow` field; one that no route matches goes to the fallback (404 unless
-set with `fallback`).
+`Allow` field (or goes to the handler set with `method_not_allowed`, which
+finds the methods in `req.param("*allow")`); one that no route matches goes
+to the fallback (404 unless set with `fallback`).
 
 Add every route before serving: each worker serves its own copy, so a
 route added to the original afterwards reaches no worker.
@@ -81,12 +82,14 @@ struct Router(App):
     var _routes: List[_Route]
     var _segs: List[Int]
     var _fallback: Endpoint
+    var _not_allowed: Handler
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
         self._routes = List[_Route]()
         self._segs = List[Int]()
         self._fallback = Endpoint.call(_not_found)
+        self._not_allowed = _method_not_allowed
 
     # ---------------------------------------------------------- building
 
@@ -134,6 +137,11 @@ struct Router(App):
 
     def fallback[h: AsyncHandler](mut self):
         self._fallback = Endpoint.task[h]()
+
+    def method_not_allowed(mut self, h: Handler):
+        """Requests for a path that only other methods have (instead of the
+        plain 405). `req.param("*allow")` lists those methods."""
+        self._not_allowed = h
 
     def _keep(mut self, s: StringSpan) -> Int:
         """Copy `s` into the arena; its offset."""
@@ -260,7 +268,7 @@ struct Router(App):
         if other >= 0:
             var r = self._routes[other]
             req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))
-            return Endpoint.call(_method_not_allowed)
+            return Endpoint.call(self._not_allowed)
         return self._fallback
 
 

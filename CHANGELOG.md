@@ -57,6 +57,17 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - The portable `http_app` facade shared with mojo-native-http
   ([contract](docs/APP-CONTRACT.md)).
 
+**The API layer** (`mojo_http.api`, [guide](docs/API.md))
+- FastAPI's shape in pure Mojo: endpoints are structs whose fields are
+  their inputs (`Path`, `Query`, `Header`, `Body`, `Depends`, `State`).
+- JSON encoding and Pydantic-style lax decoding by compile-time
+  reflection, with FastAPI's 422 errors (types, messages, locations, field
+  order) and `HTTPException`.
+- An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
+- `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
+  document included, but for three deliberate differences.
+- `Router.method_not_allowed`, for a custom 405.
+
 **Deployment**
 - A Dockerfile building a small image (the binary and the libraries it
   loads, as `nobody`), a systemd example, and graceful stops on SIGTERM

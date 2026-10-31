@@ -1,0 +1,90 @@
+#!/bin/sh
+# FastAPI compatibility of mojo_http.api: tests/api/api_check.py against
+# examples/api_server.mojo, compared with the answers recorded from the same
+# API written in FastAPI (tests/api/fastapi_app.py,
+# tests/api/fastapi_expected.json).
+#
+#   pixi run api-check               # against the recorded answers
+#   REFERENCE=1 pixi run api-check   # against a live FastAPI as well (needs uv)
+#   ASAN=1 pixi run api-check        # the server built with AddressSanitizer
+#
+# The checker uses the Python standard library only. Logs:
+# build/conformance/logs.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" || exit 1
+: "${CONDA_PREFIX:?run through pixi}"
+CONF=$ROOT/build/conformance
+LOGS=$CONF/logs
+PORT=${API_PORT:-18580}
+FASTAPI=${FASTAPI:-fastapi==0.162.0}
+UVICORN=${UVICORN:-uvicorn==0.54.0}
+
+RUN_ENV=""
+FLAGS=""
+if [ "${ASAN:-0}" = 1 ]; then
+    if [ "$(uname -s)" = Linux ]; then
+        FLAGS="-g1 --sanitize address"
+    else
+        RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
+        FLAGS="-g1 --sanitize address -Xlinker $RT"
+        RUN_ENV="DYLD_LIBRARY_PATH=$(dirname "$RT")"
+    fi
+    RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
+    echo "== server built with AddressSanitizer"
+fi
+mkdir -p "$LOGS"
+# shellcheck disable=SC2086
+mojo build -I . $FLAGS examples/api_server.mojo -o "$CONF/api_server" >"$LOGS/api-build.log" 2>&1 || {
+    echo "build failed (see $LOGS/api-build.log)"
+    exit 1
+}
+
+wait_for() { # port
+    i=0
+    while [ $i -lt 120 ]; do
+        python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)" "$1" 2>/dev/null && return 0
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+failed=0
+perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+    "$RUN_ENV" "$CONF/api_server" "$PORT" 1 >"$LOGS/api-server.log" 2>&1 &
+SERVER=$!
+REF=""
+args=""
+if [ "${REFERENCE:-0}" = 1 ]; then
+    uv run --no-project --with "$FASTAPI" --with "$UVICORN" uvicorn --app-dir tests/api fastapi_app:app \
+        --port $((PORT + 1)) --log-level warning >"$LOGS/api-fastapi.log" 2>&1 &
+    REF=$!
+    args="--reference http://127.0.0.1:$((PORT + 1))"
+    wait_for $((PORT + 1)) || echo "FastAPI didn't start (see $LOGS/api-fastapi.log)"
+fi
+wait_for "$PORT" || echo "the server didn't start (see $LOGS/api-server.log)"
+log=$LOGS/api-check.log
+# shellcheck disable=SC2086
+if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$PORT" $args >"$log" 2>&1; then
+    printf 'ok   %-40s %s\n' "api_check.py" "$(tail -1 "$log")"
+else
+    echo "FAIL api_check.py:"
+    grep -A 12 '^FAIL' "$log" | sed 's/^/       /'
+    tail -1 "$log" | sed 's/^/       /'
+    failed=$((failed + 1))
+fi
+kill "$SERVER" 2>/dev/null
+[ -n "$REF" ] && kill "$REF" 2>/dev/null
+wait "$SERVER" 2>/dev/null
+if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/api-server.log"; then
+    echo "FAIL api-server.log:"
+    grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/api-server.log" | sed 's/^/       /'
+    failed=$((failed + 1))
+fi
+if [ $failed -eq 0 ]; then
+    echo "== all passed"
+    exit 0
+fi
+echo "== $failed failed"
+exit 1

@@ -56,6 +56,46 @@ def main() raises:
     serve(app^, "127.0.0.1", 8080, workers=4)
 ```
 
+## A FastAPI-shaped API
+
+```mojo
+from mojo_http.api import Api, HTTPException, Path, Query, Route, serve
+
+
+@fieldwise_init
+struct Item(Copyable):
+    var name: String
+    var price: Float64
+    var description: Optional[String]
+
+
+struct ReadItem(Route):
+    comptime Out = Item
+    var item_id: Path[Int]
+    var q: Query[Optional[String]]
+
+    def handle(self) raises -> Item:
+        if self.item_id.value != 1:
+            raise HTTPException(404, "Item not found")
+        return Item("pen", 1.5, self.q.value.copy())
+
+
+def main() raises:
+    var api = Api(title="Items")
+    api.get[ReadItem]("/items/{item_id}")
+    serve(api^, "127.0.0.1", 8000, workers=4)
+```
+
+An endpoint's fields are its inputs. Compile-time reflection fills and
+validates them, encodes the result as JSON, and generates the OpenAPI
+document (`/openapi.json`, Swagger UI at `/docs`). Errors come back as
+FastAPI's 422s. [The API layer](docs/API.md) covers models, inputs,
+dependencies, state and limits; `pixi run api-check` compares
+[api_server.mojo](examples/api_server.mojo) with the same API written in
+FastAPI.
+
+## More examples
+
 [app_server.mojo](examples/app_server.mojo) demonstrates static files, routing,
 async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 [portable_app.mojo](examples/portable_app.mojo) imports only the shared
@@ -71,6 +111,8 @@ async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
   X25519MLKEM768 exchange and ticket resumption.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
+- A FastAPI-shaped layer: endpoint structs, JSON and validation by
+  reflection, FastAPI's error format, OpenAPI and Swagger UI.
 
 Application dependencies are Mojo/stdlib and platform system libraries, plus
 pinned AWS-LC cryptographic primitives. There is no Python, external scheduler,
@@ -93,6 +135,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
 | `pixi run h2-check` | h2spec and independent H2 checks |
 | `pixi run ws-check` | WebSocket (RFC 6455) checks, cleartext and TLS |
+| `pixi run api-check` | The API layer's answers compared with FastAPI's |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |
 | `pixi run bench-runtime` | Runtime microbenchmarks |
 | `pixi run build-tools` | Go reference/load tools and the C syscall benchmark |
@@ -108,7 +151,7 @@ results must be checked in loops. The probes keep those constraints executable.
 ## Layout and documentation
 
 ```text
-mojo_http/   platform, runtime, TCP, HTTP, TLS and HTTP/2 library
+mojo_http/   platform, runtime, TCP, HTTP, TLS, HTTP/2 and API library
 http_app/    portable application facade
 examples/   HTTP and TCP applications
 tests/      behavior, protocol and lifetime checks
@@ -120,6 +163,7 @@ docs/       design, contracts and findings
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Building and testing](docs/BUILDING.md)
+- [The FastAPI-shaped layer](docs/API.md)
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [The async envelope](docs/ASYNC-ENVELOPE.md)
