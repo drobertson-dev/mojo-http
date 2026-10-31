@@ -16,9 +16,14 @@ One atomic state orders the two sides: idle, then waiting (the task stored
 its wait token first), then posted. Whichever side moves second acts: a
 post that finds the task waiting wakes it through the executor's inbox
 (`remote_wake`); a task that finds the notice already posted doesn't wait.
-No wake is lost, and a post after the task gave up (cancelled) wakes
-nothing, because its token is stale by then. The memory must stay valid
-until both sides are done with it, which is the owner's affair.
+No wake is lost.
+
+A cancelled task withdraws its wait (waiting back to idle), so a later post
+wakes nothing and never touches the executor, which may be gone by then.
+While a post is waking the task (state `_WAKING`), the task doesn't leave
+the wait: the poster uses the executor until it stores `_POSTED`. The
+notice's own memory must stay valid until both sides are done with it,
+which is the owner's affair.
 """
 
 from std.atomic import Atomic, Ordering
@@ -30,6 +35,9 @@ from .task import Status, WAKE_NOTIFY, WaitToken, rec_at
 comptime _IDLE = 0
 comptime _WAITING = 1
 comptime _POSTED = 2
+comptime _WAKING = 3
+"""Posted, and the poster is still waking the task: its executor must
+stay alive until `_POSTED`."""
 
 
 struct Notice(Movable):
@@ -44,6 +52,7 @@ struct Notice(Movable):
         self.executor = 0
 
     def posted(self) -> Bool:
+        """Posted, and the poster is done with the executor."""
         return self.state.load[ordering=Ordering.ACQUIRE]() == _POSTED
 
 
@@ -57,15 +66,23 @@ def post_notice(addr: Int):
     var n = _NoticePtr(unsafe_from_address=addr)
     while True:
         var cur = n[].state.load[ordering=Ordering.ACQUIRE]()
-        if cur == _POSTED:
+        if cur == _POSTED or cur == _WAKING:
             return
         var expected = cur
+        var next = _WAKING if cur == _WAITING else _POSTED
         if n[].state.compare_exchange[
             success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
-        ](expected, _POSTED):
+        ](expected, next):
             if cur == _WAITING:
                 remote_wake(ExecPtr(unsafe_from_address=n[].executor), n[].token)
+                n[].state.store[ordering=Ordering.RELEASE](_POSTED)
             return
+
+
+def _settle(n: _NoticePtr):
+    """Wait out a post in progress (`_WAKING`); it takes a few stores."""
+    while n[].state.load[ordering=Ordering.ACQUIRE]() == _WAKING:
+        pass
 
 
 @no_inline
@@ -75,14 +92,21 @@ def _notice_step(addr: Int, resumed: Bool) -> Int:
     if resumed:
         ex[].parked -= 1
     var n = _NoticePtr(unsafe_from_address=addr)
+    _settle(n)
     if n[].posted():
         return 0
-    if rec_at(ex[].current)[].cancel_requested:
-        return 1
     if resumed:
-        # Only a post or a cancellation wakes this wait, and neither holds:
-        # by construction this doesn't happen. Don't wait again on a token
-        # the poster may already have read.
+        # Woken without a post: cancelled (nothing else wakes this wait).
+        # Withdraw, so that a later post doesn't wake this executor; if a
+        # post got in first, it is a post after all.
+        var waiting = _WAITING
+        if n[].state.compare_exchange[
+            success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+        ](waiting, _IDLE):
+            return 1
+        _settle(n)
+        return 0
+    if rec_at(ex[].current)[].cancel_requested:
         return 1
     var tok = ex[].begin_wait()
     n[].token = tok

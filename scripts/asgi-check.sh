@@ -43,10 +43,13 @@ if [ ! -d "$SITE/fastapi" ]; then
     echo "== installing $FASTAPI for $("$PY" --version) into build/asgi-site"
     if command -v uv >/dev/null 2>&1; then
         uv pip install -q --target "$SITE" --python "$PY" "$FASTAPI" >"$LOGS/asgi-install.log" 2>&1
-    else
+    elif "$PY" -m pip --version >/dev/null 2>&1; then
         "$PY" -m pip install -q --target "$SITE" "$FASTAPI" >"$LOGS/asgi-install.log" 2>&1
+    else
+        echo "installing FastAPI needs uv (https://docs.astral.sh/uv/) or pip for $PY" >"$LOGS/asgi-install.log"
+        false
     fi || {
-        echo "installing FastAPI failed (see $LOGS/asgi-install.log)"
+        echo "installing FastAPI failed: $(tail -1 "$LOGS/asgi-install.log")"
         exit 1
     }
 fi
