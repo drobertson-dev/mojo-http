@@ -16,10 +16,11 @@
 # a GET with a path and a query input, and a POST of a JSON body validated
 # into a model; both answer with a model as JSON.
 #
-# MODE=asgi serves bench/tools/fastapi-bench (FastAPI) three ways, all on
-# CPython from uv: uvicorn (N worker processes), mojo-http's ASGI bridge on
-# CPython 3.14 (one event loop), and the bridge on free-threaded 3.14t (one
-# event loop per worker), with MODE=api's loads.
+# MODE=asgi serves bench/tools/fastapi-bench (FastAPI) on CPython from uv:
+# uvicorn (N worker processes); mojo-http's ASGI bridge on CPython 3.14 with
+# N workers (one event loop) and as N processes of one worker; and the
+# bridge on free-threaded 3.14t (one event loop per worker); with MODE=api's
+# loads.
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
@@ -239,7 +240,9 @@ run() { # server-label start-command port load-label load-command...
     t0=$(ticks "$pid")
     out=$(on_cli "$* -addr $SRV_PRIV:$port -d ${DUR}s" 2>&1 || true)
     t1=$(ticks "$pid")
-    on_srv "kill -- -$pid; sleep 1; kill -9 -- -$pid 2>/dev/null; true"
+    # The ASGI bridge's server processes have their own groups: the
+    # supervisor passes the SIGTERM on, and anything left goes after.
+    on_srv "kill -- -$pid; sleep 1; kill -9 -- -$pid 2>/dev/null; pkill -9 -f '[a]sgi_server' 2>/dev/null; true"
     rps=$(echo "$out" | sed -n 's/^throughput: \([0-9]*\) req\/s.*/\1/p')
     n=$(echo "$out" | grep -o 'requests=[0-9]*' | head -1 | cut -d= -f2)
     p99=$(echo "$out" | grep -o 'p99=[^ ]*' | head -1 | cut -d= -f2)
@@ -250,11 +253,18 @@ run() { # server-label start-command port load-label load-command...
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
     if [ "$MODE" = asgi ]; then
-        for s in uvicorn bridge bridge-ft; do
+        variants="uvicorn bridge bridge-ft"
+        [ "$w" -gt 1 ] && variants="uvicorn bridge bridge-procs bridge-ft"
+        for s in $variants; do
             if [ $s = uvicorn ]; then
                 label="uvicorn, $w worker(s)"
                 start="~/fastapi-venv/bin/uvicorn --app-dir ~/mojo-http/bench/tools/fastapi-bench app:app --host 0.0.0.0 --port 8050 --workers $w --no-access-log --log-level warning"
                 port=8050
+            elif [ $s = bridge-procs ]; then
+                v=$PYTHON
+                label="mojo-http bridge, CPython $v, $w processes"
+                start="env MOJO_PYTHON_LIBRARY=\$(cat ~/lib-$v) PYTHONPATH=\$HOME/site-$v ~/mojo-http/build/asgi_server app:app 8030 1 \$HOME/mojo-http/bench/tools/fastapi-bench $w"
+                port=8030
             else
                 v=$PYTHON
                 [ $s = bridge-ft ] && v=${PYTHON}t
