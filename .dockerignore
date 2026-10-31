@@ -1,0 +1,12 @@
+# The image needs pixi.toml, pixi.lock, mojo_http/, http_app/ and examples/.
+.git
+.pixi
+.claude
+build
+handoffs
+bench
+docs
+probes
+tests
+tools
+*.dSYM

@@ -57,6 +57,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - The portable `http_app` facade shared with mojo-native-http
   ([contract](docs/APP-CONTRACT.md)).
 
+**Deployment**
+- A Dockerfile building a small image (the binary and the libraries it
+  loads, as `nobody`), a systemd example, and graceful stops on SIGTERM
+  ([deploying](docs/DEPLOYING.md)).
+
 **Tooling**
 - Conformance lanes: `h2-check`, `tlsfuzzer`, `bogo`, `tls-interop`,
   `ws-check`.

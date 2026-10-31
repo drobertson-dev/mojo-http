@@ -456,3 +456,46 @@ are in the OrbStack VM.
   The client now triggers the drain itself.
 - **What it found:** a macOS SIGPIPE crash
   ([runtime R14](../docs/findings/runtime.md)).
+
+## On AWS with a separate load generator (2026-10-31)
+
+`scripts/aws-bench.sh`: the first numbers with the client on its own
+machine, over a real network. The server was a c8g.xlarge (4 Graviton4
+vCPUs, Linux 7.0) and the load generator a c8g.2xlarge (8 vCPUs), in one
+cluster placement group, on the private network. Commit `79ff489`, hello
+world, 10 s per run, no errors in any run. Server CPU per request comes from
+`/proc/<pid>/stat` (user + system).
+
+| Server | Load | req/s | p99 | Server CPU each |
+|---|---|---|---|---|
+| mojo-http, 1 worker | HTTP/1.1, 64 conns | 362k | 263 us | 2.74 us |
+| Go `net/http`, GOMAXPROCS=1 | HTTP/1.1, 64 conns | 114k | 1.17 ms | 8.79 us |
+| mojo-http, 1 worker | HTTP/1.1, 256 conns | 359k | 822 us | 2.77 us |
+| Go, GOMAXPROCS=1 | HTTP/1.1, 256 conns | 101k | 4.59 ms | 9.88 us |
+| mojo-http, 1 worker | pipelined x8, 64 conns | 1.54M | 436 us | 0.65 us |
+| Go, GOMAXPROCS=1 | pipelined x8, 64 conns | 154k | 6.39 ms | 6.49 us |
+| mojo-http, 1 worker | h2c, 64 conns x 10 streams | 1.36M | 652 us | 0.73 us |
+| Go, GOMAXPROCS=1 | h2c, 64 conns x 10 streams | 53k | 27.9 ms | 18.7 us |
+| mojo-http, 4 workers | HTTP/1.1, 64 conns | 505k | 233 us | 4.63 us |
+| Go, GOMAXPROCS=4 | HTTP/1.1, 64 conns | 286k | 751 us | 12.6 us |
+| mojo-http, 4 workers | HTTP/1.1, 256 conns | 912k | 528 us | 4.24 us |
+| Go, GOMAXPROCS=4 | HTTP/1.1, 256 conns | 284k | 2.78 ms | 13.3 us |
+| mojo-http, 4 workers | pipelined x8, 64 conns | 3.50M | 253 us | 0.94 us |
+| Go, GOMAXPROCS=4 | pipelined x8, 64 conns | 440k | 3.87 ms | 8.59 us |
+| mojo-http, 4 workers | h2c, 64 conns x 10 streams | 3.99M | 268 us | 0.90 us |
+| Go, GOMAXPROCS=4 | h2c, 64 conns x 10 streams | 153k | 9.80 ms | 25.7 us |
+
+- **One core:** 3.2-3.5 times Go `net/http` on HTTP/1.1, 10 times
+  pipelined, and 25 times on h2c (Go's HTTP/2 server costs about 19 us per
+  request). Tail latency is 4-40 times lower.
+- **Four workers with only 64 connections** are bound by the round trip: 64
+  requests in flight at about 125 us each. With 256 connections, four
+  workers serve 2.5 times one worker. CPU per request rises with more
+  workers on few connections, because each worker gets fewer events per
+  `epoll_pwait2`, so batching drops.
+- **The client may be the limit** at the top rates (4M h2c requests per
+  second from 8 vCPUs). A larger client would show whether four workers go
+  further. The account's 16-vCPU quota kept this pair small.
+- `net/http` is Go's standard server, not its fastest (fasthttp wasn't
+  measured), and this is hello world: a real handler's own work narrows
+  every gap.

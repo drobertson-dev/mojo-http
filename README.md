@@ -120,6 +120,7 @@ docs/       design, contracts and findings
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Building and testing](docs/BUILDING.md)
+- [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [The async envelope](docs/ASYNC-ENVELOPE.md)
 - [Status and next work](docs/PLAN.md)

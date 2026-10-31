@@ -1,0 +1,97 @@
+# Deploying
+
+How to run a mojo-http application on a server: in a container, or as a
+systemd service. Either way, put a mature reverse proxy in front of it if it
+faces a network you don't control ([security](../SECURITY.md)).
+
+## Stopping
+
+`serve` (and `serve_tls`) answer SIGTERM and SIGINT with a graceful
+shutdown:
+- the server stops accepting connections;
+- idle connections close;
+- requests in progress get up to 10 seconds to finish, with
+  `Connection: close` (HTTP/2 gets a GOAWAY, WebSockets a 1001);
+- whatever is left is then cancelled, and the process exits 0.
+
+A second signal during the drain stops the process at once. Container
+runtimes and systemd both send SIGTERM first, so their stops are graceful.
+A program with its own `main` gets the same with
+`HttpServer.wait_for_signal()`, then `shutdown(grace_ms)` and `join()`.
+
+## A container
+
+The [Dockerfile](../Dockerfile) builds an application with the pinned
+toolchain. The image holds only the binary, the shared libraries it loads
+from the Pixi environment, and `examples/public`. It runs as `nobody` and is
+about 130 MB.
+
+```sh
+docker build -t mojo-http-app .                                        # examples/app_server.mojo
+docker build --build-arg APP=examples/hello_server.mojo -t hello .     # another program
+docker run --rm --init -p 8080:8080 mojo-http-app
+```
+
+- **Arguments.** The default command is `/app/server 8080 $(nproc)`, the
+  example servers' `PORT WORKERS`. Pass your own after the image name.
+  `nproc` follows `--cpuset-cpus` but not `--cpus`, so with a CPU quota,
+  give the worker count yourself.
+- **`--init`** is optional. Without it the server is PID 1, and still
+  drains on `docker stop` (checked). The kernel ignores default-action
+  signals sent to PID 1, though, so only with an init process does a second
+  signal stop it at once.
+- **Files** your application serves or reads go into the image (add `COPY`
+  lines) or a volume. The default `WORKDIR` is `/app`.
+- **TLS:** mount the certificate and key, and pass their paths. For
+  example, `examples/hello_server.mojo` takes `PORT WORKERS CERT.pem
+  KEY.pem`.
+- **Architecture.** The image is built for the builder's architecture,
+  Linux ARM64 or x86-64; both are tested. Use `docker buildx` to build the
+  other.
+
+## A systemd service
+
+Build on the server (or on a matching Linux machine) with
+`pixi run build-examples`, or `mojo build` for your own program; see
+[building](BUILDING.md). Then add a unit like the one the project's test box
+uses:
+
+```ini
+[Unit]
+Description=mojo-http application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=app
+WorkingDirectory=/srv/app
+ExecStart=/srv/app/build/app_server 8080 4
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl stop` and `restart` send SIGTERM, so a restart lets requests in
+progress finish (`TimeoutStopSec`, 90 s by default, is well above the
+10-second drain). The access log, if the application uses `AccessLog`, is
+written out when the workers stop.
+
+## Requirements
+
+- **Linux:** glibc 2.35 or later (Ubuntu 22.04, Debian 12 or later), for
+  Mojo's runtime library. A kernel from 5.11 on is preferred
+  (`epoll_pwait2`); older ones work through `epoll_wait`.
+- **Copying binaries:** a binary built with Pixi loads the Mojo runtime
+  libraries (and AWS-LC, for TLS) from the Pixi environment it was built in.
+  To run it elsewhere, copy those libraries along (`ldd` lists them) and set
+  `LD_LIBRARY_PATH`, as the Dockerfile does.
+- **Ports below 1024** need `CAP_NET_BIND_SERVICE` (or a proxy in front).
+- **Open files:** each connection uses one descriptor. Raise `LimitNOFILE`
+  (systemd) or `--ulimit nofile` (Docker) for many concurrent connections,
+  and consider `ServerConfig.max_connections`.

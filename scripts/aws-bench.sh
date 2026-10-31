@@ -38,6 +38,16 @@ goarch() { if [ "$1" = arm64 ]; then echo arm64; else echo amd64; fi; }
 ami() { aws ssm get-parameter --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/$(goarch "$1")/hvm/ebs-gp3/ami-id" --query Parameter.Value --output text; }
 SARCH=$(arch "$SERVER_TYPE")
 CARCH=$(arch "$CLIENT_TYPE")
+vcpus() { aws ec2 describe-instance-types --instance-types "$1" --query 'InstanceTypes[0].VCpuInfo.DefaultVCpus' --output text; }
+NEED=$(($(vcpus "$SERVER_TYPE") + $(vcpus "$CLIENT_TYPE")))
+LIMIT=$(aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null | cut -d. -f1)
+USED=$(aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running \
+    --query 'Reservations[].Instances[].CpuOptions.[CoreCount, ThreadsPerCore]' --output text | awk '{ n += $1 * $2 } END { print n + 0 }')
+if [ -n "$LIMIT" ] && [ $((USED + NEED)) -gt "$LIMIT" ]; then
+    echo "the pair needs $NEED vCPUs; $USED of the account's $LIMIT standard vCPUs are in use."
+    echo "Stop an instance, pick smaller types, or ask AWS for a higher quota (L-1216C47A)."
+    exit 1
+fi
 
 # The Go reference server and the load tools, for each side's architecture.
 GOOS=linux GOARCH=$(goarch "$SARCH") CGO_ENABLED=0 go build -C bench/tools -o "$OUT/httpserver" ./httpserver
@@ -56,8 +66,15 @@ cleanup() {
         # shellcheck disable=SC2086
         aws ec2 wait instance-terminated --instance-ids $IDS
     fi
-    [ -n "$SG" ] && aws ec2 delete-security-group --group-id "$SG" >/dev/null
-    [ "$PG" = 1 ] && aws ec2 delete-placement-group --group-name "$NAME" >/dev/null
+    # Both deletions can fail for a while after the instances are gone.
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        [ -z "$SG" ] || aws ec2 delete-security-group --group-id "$SG" >/dev/null 2>&1 && SG=""
+        [ "$PG" = 0 ] || aws ec2 delete-placement-group --group-name "$NAME" >/dev/null 2>&1 && PG=0
+        [ -z "$SG" ] && [ "$PG" = 0 ] && break
+        sleep 10
+    done
+    [ -z "$SG" ] || echo "!! security group $SG is left; delete it by hand"
+    [ "$PG" = 0 ] || echo "!! placement group $NAME is left; delete it by hand"
     aws ec2 delete-key-pair --key-name "$NAME" >/dev/null
     echo "== cleaned up: instances terminated, $NAME's key, security group and placement group deleted"
 }
@@ -156,15 +173,15 @@ run() { # server-label start-command port load-label load-command...
     printf '| %s | %s | %s | %s | %s | %s |\n' "$slabel" "$llabel" "${rps:--}" "${p99:--}" "$us" "${errs:--}" | tee -a "$OUT/results.md"
     echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
 }
-for w in 1 4 "$NSRV"; do
+for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
     for s in mojo go; do
         if [ $s = mojo ]; then
             label="mojo-http, $w worker(s)"
-            start="/home/ubuntu/mojo-http/build/hello_server 8080 $w"
+            start="~/mojo-http/build/hello_server 8080 $w"
             port=8080
         else
             label="Go net/http, GOMAXPROCS=$w"
-            start="env GOMAXPROCS=$w /home/ubuntu/httpserver 8090"
+            start="env GOMAXPROCS=$w ~/httpserver 8090"
             port=8090
         fi
         run "$label" "$start" $port "HTTP/1.1, 64 conns" ./httpload -c 64
