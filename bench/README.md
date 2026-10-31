@@ -535,3 +535,55 @@ run.
 - The caveats above still hold: hello world, a client that may be the limit
   at the top rates, and a bare library rather than a framework with routing
   and middleware.
+
+## The API layer against axum and FastAPI (2026-10-31)
+
+`MODE=api scripts/aws-bench.sh`, on the same pair of machines: the same two
+endpoints written three ways:
+- `bench/api_server.mojo`, with `mojo_http.api` ([the API layer](../docs/API.md));
+- `bench/tools/rust-axum`: axum 0.8.9 with serde_json 1.0.154 on tokio
+  1.54.1, built like the hyper reference (one worker is tokio's
+  current-thread runtime);
+- `bench/tools/fastapi-bench`: FastAPI 0.162.0 with Pydantic 2.14.2 on
+  uvicorn 0.54.0 with uvloop and httptools, CPython 3.14.10, `async def`
+  endpoints, no access log (N workers are N processes).
+
+The endpoints:
+- **GET** `/items/42?q=hello`: a path input and an optional query input;
+  answers a model as JSON.
+- **POST** `/items`: decodes the body
+  `{"name":"pen","price":1.5,"tags":["office","blue"],"description":"a blue pen"}`
+  into a validated model, and answers a model as JSON.
+
+The three return the same bytes. Commit `f1aa89a`, 10 s per run, no errors
+in any run. Server CPU per request counts uvicorn's worker processes.
+
+| Load | mojo_http.api | axum | FastAPI | / axum | / FastAPI |
+|---|---|---|---|---|---|
+| **1 worker,** GET, 64 conns | 282k, p99 311 us, 3.53 us CPU | 219k, 391 us, 4.54 us | 13.9k, 8.80 ms, 72.0 us | 1.29 | 20.3 |
+| GET, 256 conns | 273k, 1.04 ms, 3.64 us | 204k, 1.34 ms, 4.87 us | 13.0k, 33.0 ms, 76.8 us | 1.34 | 21.0 |
+| POST, 64 conns | 243k, 353 us, 4.10 us | 173k, 597 us, 5.75 us | 13.8k, 8.94 ms, 72.2 us | 1.40 | 17.6 |
+| POST, 256 conns | 232k, 1.21 ms, 4.28 us | 162k, 1.70 ms, 6.15 us | 13.0k, 33.1 ms, 76.9 us | 1.44 | 17.9 |
+| **4 workers,** GET, 64 conns | 476k, 235 us, 5.49 us | 400k, 275 us, 8.05 us | 50.4k, 2.70 ms, 79.2 us | 1.19 | 9.4 |
+| GET, 256 conns | 761k, 556 us, 5.15 us | 500k, 864 us, 7.48 us | 49.9k, 9.94 ms, 80.0 us | 1.52 | 15.2 |
+| POST, 64 conns | 457k, 244 us, 6.25 us | 361k, 289 us, 9.95 us | 49.6k, 6.53 ms, 80.1 us | 1.27 | 9.2 |
+| POST, 256 conns | 665k, 603 us, 5.90 us | 449k, 1.13 ms, 8.73 us | 49.9k, 9.85 ms, 80.0 us | 1.48 | 13.3 |
+
+- **Against FastAPI:** 18-21 times the requests on one core, with
+  about a twentieth of the CPU per request (72-77 us against 3.5-4.3 us),
+  and 9-15 times on four workers. FastAPI saturates all four cores even at
+  64 connections (50k requests at 80 us each), and its p99 is 11-32 times
+  higher. Pydantic's Rust core makes decoding cheap: FastAPI's POST costs
+  what its GET costs, and the framework's Python code is the rest.
+- **Against axum:** 19-52% more requests than one of Rust's most used
+  frameworks, with 22-37% less CPU per request and a lower p99 in every row. The gap
+  is wider than hyper's in the hello-world benchmark above, because the
+  layer costs mojo-http about 1.0 us (GET) and 1.6 us (POST) per request
+  over hello world (2.53 us in the previous section's run), against about
+  1.4 and 2.6 us for axum over bare hyper (3.12 us).
+- **What the layer costs:** routing, decoding the path and query, building
+  the endpoint struct, encoding the model, and for POST validating the
+  body, all generated at compile time from the types.
+- **The caveats:** four workers with 64 connections are bound by the round
+  trip, as in the hello-world runs; these are small endpoints with no
+  database, where a framework's own cost is most visible.

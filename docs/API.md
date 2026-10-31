@@ -133,7 +133,7 @@ return `None`).
 | `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
 | `Depends[T]` | `T.resolve(req)`, where `T` implements `Dependency` |
 | `State[T]` | the worker's copy of the application state; `self.store[]` |
-| `Request`, `Response` | the request or response itself, for anything the inputs don't cover |
+| `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
 
 - **`T`.** For path, query and header inputs, `T` is a `String`, `Int`,
   `Float64` or `Bool`, or an `Optional` or `List` of one.
@@ -205,7 +205,7 @@ UI (from a CDN), as FastAPI does. They follow FastAPI's output:
 
 `pixi run api-check` sends the same 42 requests to the example and compares
 the answers with ones recorded from FastAPI 0.162.0 and Pydantic 2.14.2:
-status, Content-Type, `Allow`, and the body as JSON. The OpenAPI document is
+status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI document is
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
@@ -224,6 +224,23 @@ Three answers differ on purpose, and the checker expects mojo-http's:
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path |
+
+## Performance
+
+On AWS, the API layer was measured against the same two endpoints with
+axum and serde, and with FastAPI on uvicorn
+([bench/README.md](../bench/README.md#the-api-layer-against-axum-and-fastapi-2026-10-31)).
+The endpoints were a GET with path and query inputs, and a POST of a
+validated JSON body; each answered with a model. On one core:
+
+| | GET req/s | POST req/s | CPU per request |
+|---|---|---|---|
+| mojo_http.api | 282k | 243k | 3.5-4.1 us |
+| axum | 219k | 173k | 4.5-5.8 us |
+| FastAPI | 13.9k | 13.8k | 72 us |
+
+That is 1.3-1.4 times axum, and 18-20 times FastAPI with a twentieth of the
+CPU per request.
 
 ## Limits
 
