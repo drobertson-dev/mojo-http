@@ -164,6 +164,17 @@ struct Executor(Movable):
     new `request_drain` wakes the waiters again, so a later call (a
     shorter grace period, say) is noticed too."""
     var drain_waiters: List[WaitToken]
+    var remote_lock: Atomic[Int]
+    """Guards `remote` (a spinlock: the critical sections are a few stores)."""
+    var remote_count: Atomic[Int]
+    """`len(remote)`, readable without the lock: the run loop looks at it
+    every tick and takes the lock only when it is nonzero."""
+    var remote: List[WaitToken]
+    """Wakes posted from other threads (`remote_wake`), applied by the run
+    loop on the executor's own thread."""
+    var parked: Int
+    """Tasks waiting for a `Notice` (only another thread can wake them), so
+    an executor with no I/O or timers waits instead of stopping."""
     var stale_timers: Int
     """Heap entries whose wait already ended another way (see `wake`)."""
     # Counters.
@@ -190,6 +201,10 @@ struct Executor(Movable):
         self.drain_flag = Atomic[Int](0)
         self.drain_seen = 0
         self.drain_waiters = List[WaitToken]()
+        self.remote_lock = Atomic[Int](0)
+        self.remote_count = Atomic[Int](0)
+        self.remote = List[WaitToken]()
+        self.parked = 0
         self.stale_timers = 0
         self.resumes = 0
         self.spawned = 0
@@ -505,6 +520,8 @@ def run_executor(ex: ExecPtr) -> Bool:
         if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
             ex[].stop_handled = True
             ex[].cancel_all()
+        if ex[].remote_count.load[ordering=Ordering.ACQUIRE]() != 0:
+            _take_remote(ex)
         var drains = ex[].drain_flag.load[ordering=Ordering.ACQUIRE]()
         if drains != ex[].drain_seen:
             ex[].drain_seen = drains
@@ -527,7 +544,7 @@ def run_executor(ex: ExecPtr) -> Bool:
                 break
             continue
         var has_timers = not ex[].timers.is_empty()
-        if not has_timers and not has_io:
+        if not has_timers and not has_io and ex[].parked == 0:
             ex[].stalled = True
             break
         if ex[].manual_clock:
@@ -600,6 +617,45 @@ def request_stop(ex: ExecPtr):
     return; a task that ignores it keeps the executor running."""
     _ = ex[].stop_flag.fetch_add[ordering=Ordering.RELEASE](1)
     ex[].io.poller.wake()
+
+
+@always_inline
+def _lock(mut a: Atomic[Int]):
+    while True:
+        var expected = 0
+        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+            return
+
+
+@always_inline
+def _unlock(mut a: Atomic[Int]):
+    a.store[ordering=Ordering.RELEASE](0)
+
+
+def remote_wake(ex: ExecPtr, token: WaitToken):
+    """Wake the task waiting for `token`, from any thread, while the
+    executor's memory is alive. The executor applies it on its own thread
+    at its next tick (where a stale token is ignored, as for any wake), and
+    is interrupted only when its inbox goes from empty to non-empty."""
+    _lock(ex[].remote_lock)
+    ex[].remote.append(token)
+    var before = ex[].remote_count.load[ordering=Ordering.RELAXED]()
+    ex[].remote_count.store[ordering=Ordering.RELEASE](before + 1)
+    _unlock(ex[].remote_lock)
+    if before == 0:
+        ex[].io.poller.wake()
+
+
+@no_inline
+def _take_remote(ex: ExecPtr):
+    """Apply the wakes other threads posted (see `remote_wake`)."""
+    var taken = List[WaitToken]()
+    _lock(ex[].remote_lock)
+    swap(taken, ex[].remote)
+    ex[].remote_count.store[ordering=Ordering.RELAXED](0)
+    _unlock(ex[].remote_lock)
+    for tok in taken:
+        _ = ex[].wake(tok, WAKE_NOTIFY)
 
 
 def request_drain(ex: ExecPtr):

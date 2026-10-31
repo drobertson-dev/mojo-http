@@ -36,12 +36,15 @@ mojo_http/http/       HTTP/1.1 connections, the application interface, router,
 mojo_http/h2/         HTTP/2: frames, HPACK, the connection driver
 mojo_http/api/        the FastAPI-shaped layer: endpoint structs, JSON and
                       OpenAPI by reflection (an application on http/)
+mojo_http/asgi/       the ASGI bridge: a Python application in CPython on
+                      the main thread, fed by the workers
 http_app/             the portable application facade (APP-CONTRACT.md)
 ```
 
 HTTP never reaches into the scheduler: `runtime/` knows nothing about it,
 and HTTP uses only the runtime's public awaitables and handles. Python
-enters no layer. All private coroutine imports live in one module,
+enters no layer except the optional ASGI bridge, and there only on the main
+thread. All private coroutine imports live in one module,
 `mojo_http/runtime/_coro.mojo`, so a toolchain change should only touch it.
 [Modularity](MODULARITY.md) covers what is already separate and what isn't
 yet.
@@ -184,5 +187,6 @@ yet.
 | Static files, access log | `mojo_http/http/static.mojo`, `access_log.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |
 | HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
+| The ASGI bridge | `mojo_http/asgi/bridge.mojo` (records, the worker endpoint, the host), `bridge_py.mojo` (the Python side), `mojo_http/runtime/notice.mojo` (wakes from other threads) |
 | The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `json.mojo`, `schema.mojo` (OpenAPI) |
 | TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |

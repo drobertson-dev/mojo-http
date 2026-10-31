@@ -1,0 +1,67 @@
+"""A raw ASGI application for tests/asgi/asgi_check.py: each path exercises
+one part of the bridge (mojo_http/asgi)."""
+
+import json
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            message = await receive()
+            if message["type"] == "lifespan.startup":
+                scope["state"]["started"] = "yes"
+                await send({"type": "lifespan.startup.complete"})
+            elif message["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    path = scope["path"]
+    if path.startswith("/scope"):
+        message = await receive()
+        seen = {
+            "method": scope["method"],
+            "path": scope["path"],
+            "raw_path": scope["raw_path"].decode("latin-1"),
+            "query_string": scope["query_string"].decode("latin-1"),
+            "http_version": scope["http_version"],
+            "scheme": scope["scheme"],
+            "headers": [[n.decode("latin-1"), v.decode("latin-1")] for n, v in scope["headers"]],
+            "body_length": len(message["body"]),
+            "more_body": message["more_body"],
+            "state": scope["state"].get("started"),
+            "asgi": scope["asgi"]["version"],
+        }
+        await send_json(send, seen)
+    elif path == "/echo":
+        message = await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/octet-stream")]})
+        await send({"type": "http.response.body", "body": message["body"]})
+    elif path == "/chunks":
+        await send({"type": "http.response.start", "status": 201, "headers": [(b"x-parts", b"3")]})
+        for part in (b"one,", b"two,", b"three"):
+            await send({"type": "http.response.body", "body": part, "more_body": part != b"three"})
+    elif path == "/server-fields":
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-length", b"999"),
+            (b"transfer-encoding", b"chunked"),
+            (b"connection", b"close"),
+            (b"x-kept", b"kept"),
+            (b"set-cookie", b"a=1"),
+            (b"set-cookie", b"b=2"),
+        ]})
+        await send({"type": "http.response.body", "body": b"fields"})
+    elif path == "/fail-before":
+        raise RuntimeError("before the response (expected by the test)")
+    elif path == "/fail-after":
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("after the response started (expected by the test)")
+    elif path == "/no-body":
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    else:
+        await send_json(send, {"detail": "Not Found"}, 404)
+
+
+async def send_json(send, value, status=200):
+    body = json.dumps(value).encode()
+    await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
+    await send({"type": "http.response.body", "body": body})

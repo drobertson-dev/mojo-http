@@ -9,6 +9,7 @@ from .executor import (
     RaisingJoinHandle,
     Runtime,
     current_executor,
+    remote_wake,
     request_drain,
     request_stop,
     spawn,
@@ -26,5 +27,6 @@ from .ops import (
     yield_now,
 )
 from .channel import Channel, Ready, Reserve
+from .notice import Notice, post_notice, wait_notice
 from .task import Status
 from .workers import WorkerGroup, WorkerMain

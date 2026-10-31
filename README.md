@@ -94,6 +94,16 @@ dependencies, state and limits; `pixi run api-check` compares
 [api_server.mojo](examples/api_server.mojo) with the same API written in
 FastAPI.
 
+## A Python ASGI application
+
+```sh
+./build/asgi_server main:app 8000 4      # FastAPI, Starlette, ...: APP PORT WORKERS
+```
+
+[The ASGI bridge](docs/ASGI.md) serves an unchanged Python application:
+HTTP/1.1 and HTTP/2 in Mojo workers, the application in CPython. FastAPI
+itself, served this way, answers `api-check` exactly as it does on uvicorn.
+
 ## More examples
 
 [app_server.mojo](examples/app_server.mojo) demonstrates static files, routing,
@@ -113,9 +123,10 @@ async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
 - A FastAPI-shaped layer: endpoint structs, JSON and validation by
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
+- An ASGI bridge for Python applications (FastAPI, Starlette).
 
 Application dependencies are Mojo/stdlib and platform system libraries, plus
-pinned AWS-LC cryptographic primitives. There is no Python, external scheduler,
+pinned AWS-LC cryptographic primitives. There is no Python (outside the optional ASGI bridge), external scheduler,
 event loop, third-party HTTP parser or libssl in the application.
 
 The [protocol profile](docs/PROTOCOLS.md) records the implemented bounds and
@@ -136,6 +147,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run h2-check` | h2spec and independent H2 checks |
 | `pixi run ws-check` | WebSocket (RFC 6455) checks, cleartext and TLS |
 | `pixi run api-check` | The API layer's answers compared with FastAPI's |
+| `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |
 | `pixi run bench-runtime` | Runtime microbenchmarks |
 | `pixi run build-tools` | Go reference/load tools and the C syscall benchmark |
@@ -164,6 +176,7 @@ docs/       design, contracts and findings
 - [Architecture](docs/ARCHITECTURE.md)
 - [Building and testing](docs/BUILDING.md)
 - [The FastAPI-shaped layer](docs/API.md)
+- [The ASGI bridge](docs/ASGI.md)
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [The async envelope](docs/ASYNC-ENVELOPE.md)

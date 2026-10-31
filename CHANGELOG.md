@@ -68,6 +68,16 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   document included, but for three deliberate differences.
 - `Router.method_not_allowed`, for a custom 405.
 
+**The ASGI bridge** (`mojo_http.asgi`, [guide](docs/ASGI.md))
+- Serves a Python ASGI application (HTTP and lifespan protocols) from
+  mojo-http's workers: the application runs in CPython on the main thread,
+  and the workers never touch Python.
+- `asgi-check`: FastAPI itself, served this way, answers all 42 API checks
+  exactly as on uvicorn; a raw ASGI application covers the scope, bodies,
+  server-owned fields, failures and keep-alive.
+- `Notice` and `remote_wake`: a task can be woken from any thread
+  (the runtime's cross-thread wake).
+
 **Deployment**
 - A Dockerfile building a small image (the binary and the libraries it
   loads, as `nobody`), a systemd example, and graceful stops on SIGTERM

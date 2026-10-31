@@ -8,6 +8,9 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         compare with a live FastAPI server (tests/api/fastapi_app.py)
     python3 tests/api/api_check.py http://127.0.0.1:8001 --record tests/api/fastapi_expected.json
         record a FastAPI server's answers
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --exact
+        expect FastAPI's answers exactly, the differences below included:
+        for FastAPI itself served by mojo-http's ASGI bridge
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -170,7 +173,7 @@ def main():
     for name in [c[0] for c in CASES] + ["openapi"]:
         want = dict(expected[name])
         note = ""
-        if name in DIFFERENT:
+        if name in DIFFERENT and "--exact" not in args:
             want.update(DIFFERENT[name][0])
             note = f" (differs on purpose: {DIFFERENT[name][1]})"
         d = diff(results[name], want)
