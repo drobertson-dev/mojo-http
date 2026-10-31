@@ -206,14 +206,16 @@ NSRV=$(on_srv nproc)
 ticks() { on_srv "for p in $1 \$(pgrep -P $1); do awk '{print \$14 + \$15}' /proc/\$p/stat; done | awk '{ t += \$1 } END { print t + 0 }'"; }
 run() { # server-label start-command port load-label load-command...
     slabel=$1; start=$2; port=$3; llabel=$4; shift 4
-    pid=$(on_srv "nohup $start > /dev/null 2>&1 & echo \$!")
+    # Its own process group (setsid execs, as a background job isn't a
+    # group leader), so the kill below reaches worker processes too.
+    pid=$(on_srv "nohup setsid $start > /dev/null 2>&1 & echo \$!")
     # Until the port answers, and a little longer for worker processes.
     on_srv "for i in \$(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.1; done"
     sleep 2
     t0=$(ticks "$pid")
     out=$(on_cli "$* -addr $SRV_PRIV:$port -d ${DUR}s" 2>&1 || true)
     t1=$(ticks "$pid")
-    on_srv "kill $pid; sleep 1; kill -9 $pid 2>/dev/null; pkill -9 -f '[f]astapi-bench' 2>/dev/null; true"
+    on_srv "kill -- -$pid; sleep 1; kill -9 -- -$pid 2>/dev/null; true"
     rps=$(echo "$out" | sed -n 's/^throughput: \([0-9]*\) req\/s.*/\1/p')
     n=$(echo "$out" | grep -o 'requests=[0-9]*' | head -1 | cut -d= -f2)
     p99=$(echo "$out" | grep -o 'p99=[^ ]*' | head -1 | cut -d= -f2)
