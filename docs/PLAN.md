@@ -22,7 +22,7 @@ each milestone's notes, measurements and decisions, in order.
 | 11: production basics | Done: a connection cap, server statistics, a per-request hook, an access log, static files, a soak lane |
 | 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
-| 14: ASGI bridge | Partly done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on one interpreter; multiple cores, streaming and WebSocket scopes to come ([ASGI.md](ASGI.md)) |
+| 14: ASGI bridge | Done for HTTP: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython; streaming and WebSocket scopes to come ([ASGI.md](ASGI.md)) |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -46,11 +46,9 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **The ASGI bridge, further:**
-   - multiple cores: one process per core sharing the port (as uvicorn's
-     workers do), or free-threaded CPython;
-   - streamed request and response bodies, WebSocket scopes, `scheme` and
-     `client`.
+1. **The ASGI bridge, further:** streamed request and response bodies,
+   WebSocket scopes, `scheme` and `client`; restarting a server process
+   that exits.
 2. **Packaging.** A way to depend on the library without cloning it.
 3. **The API layer, further:**
    - async endpoints;

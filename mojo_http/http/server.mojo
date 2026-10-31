@@ -165,10 +165,14 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     """A WebSocket message must arrive whole within this long of its first
     byte (control frames don't extend it); else the connection closes with
     1008. An idle WebSocket may wait indefinitely."""
+    var reuse_port: Bool
+    """Bind the listening socket with SO_REUSEPORT, so that several
+    processes can listen on the same port; on Linux the kernel spreads the
+    connections between them (one process per core, say)."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False)
 
 
 # --------------------------------------------------------------------------
@@ -2674,7 +2678,7 @@ struct HttpServer(Movable):
         tx: TransportOps,
         tls: Int,
     ) raises -> HttpServer:
-        var listener = SharedListener.bind(host, port, backlog=4096)
+        var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port)
         var m = alloc(Layout[A].single())
         m.unsafe_ptr().unsafe_write(app^)
         var app_addr = Int(m^.unsafe_leak())

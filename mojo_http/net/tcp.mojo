@@ -382,8 +382,8 @@ struct SharedListener(TrivialRegisterPassable):
 
     @staticmethod
     @no_inline
-    def bind(host: StringSpan, port: Int, backlog: Int = 1024) raises -> SharedListener:
-        return SharedListener(Int(_listen_socket(host, port, backlog, False)))
+    def bind(host: StringSpan, port: Int, backlog: Int = 1024, reuse_port: Bool = False) raises -> SharedListener:
+        return SharedListener(Int(_listen_socket(host, port, backlog, reuse_port)))
 
     def local_port(self) -> Int:
         return sys_getsockname(Int32(self.fd)).port()

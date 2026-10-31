@@ -9,10 +9,29 @@
 ```sh
 pixi run build-examples
 MOJO_PYTHON_LIBRARY=/path/to/libpython3.14.so PYTHONPATH=/path/to/site-packages \
-    ./build/asgi_server main:app 8000 4          # APP PORT WORKERS [APP_DIR]
+    ./build/asgi_server main:app 8000 4          # APP PORT WORKERS [APP_DIR] [PROCESSES]
 ```
 
 Or from Mojo: `serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.
+
+## Using every core
+
+Python code runs on as many threads as there are interpreters without a
+GIL. There are two ways to give the application more than one core, and
+they combine:
+- **Processes:** `serve_asgi(processes=N)`, or the fifth argument of
+  `asgi_server`, runs N complete servers. Each has its own workers and its
+  own CPython, and they share the port through SO_REUSEPORT
+  (`ServerConfig.reuse_port`). On Linux the kernel spreads connections
+  between them; macOS accepts the binding but doesn't spread.
+  - **Supervision:** a supervisor process passes SIGTERM or SIGINT on to
+    each server as one SIGTERM, and returns once all have drained. The
+    servers have their own process group, so a terminal's Ctrl-C isn't
+    taken twice. A server that exits isn't restarted.
+  - **State:** this is uvicorn's `--workers`, with the same consequence:
+    each process has its own application state.
+- **Free-threaded CPython:** one event loop per worker in one process
+  (below).
 
 `pixi run asgi-check` serves FastAPI itself through the bridge. All 42
 answers of [the API checks](API.md#compatibility-with-fastapi) are FastAPI's
@@ -105,7 +124,7 @@ ASGI 3.0, the HTTP and lifespan protocols:
   bridge serves about what uvicorn serves. Free-threaded CPython lifts
   this, though FastAPI doesn't scale linearly across threads (it shares
   objects between them; about 1.8 times on two threads in a local test).
-  One process per core, as `uvicorn --workers N` does, isn't done yet.
+  One process per core, `processes=N`, sidesteps that.
 - **Several event loops in one process:** the lifespan runs on the main
   loop. A resource it creates that is bound to that loop (an asyncio
   connection pool, say) can't be used from requests on the other loops.

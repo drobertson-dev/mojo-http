@@ -48,6 +48,7 @@ from mojo_http.runtime import Status
 from mojo_http.runtime.notice import Notice, post_notice, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
+from .processes import is_child, supervise
 
 
 # ------------------------------------------------------------- records
@@ -463,6 +464,7 @@ def serve_asgi(
     config: ServerConfig = ServerConfig.default(),
     grace_ms: Int = 10_000,
     loops: Int = 0,
+    processes: Int = 1,
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
@@ -470,7 +472,18 @@ def serve_asgi(
     event loops; 0 picks one per worker when the GIL is off (free-threaded
     CPython), else one. CPython comes from the environment, as for any Mojo
     program that uses Python (set `MOJO_PYTHON_LIBRARY` to choose one); the
-    application's packages must be importable by it."""
+    application's packages must be importable by it.
+
+    With `processes` above 1, this program runs that many times over, each
+    a complete server (with `workers` workers and its own CPython) on the
+    same port through SO_REUSEPORT, under a supervisor that passes signals
+    on (`processes.mojo`): uvicorn's `--workers`, for the GIL."""
+    if processes > 1 and not is_child():
+        supervise(processes)
+        return
+    var cfg = config
+    if is_child():
+        cfg.reuse_port = True
     var builtins = Python.import_module("builtins")
     var sys = Python.import_module("sys")
     var module = Python.import_module("types").ModuleType("_mojo_http_asgi")
@@ -487,7 +500,7 @@ def serve_asgi(
     var count = loops if loops > 0 else (workers if free_threaded else 1)
     count = max(1, min(count, workers))
     var queues = _queues(count)
-    var server = HttpServer.start(AsgiApp(queues, count), host, port, workers, config)
+    var server = HttpServer.start(AsgiApp(queues, count), host, port, workers, cfg)
     print(
         "mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s) and", count,
         "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
