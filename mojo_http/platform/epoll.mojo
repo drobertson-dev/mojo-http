@@ -30,6 +30,8 @@ comptime EFD_CLOEXEC = c_int(0x80000)
 comptime EFD_NONBLOCK = c_int(0x800)
 comptime ENOSYS = 38
 
+comptime _SYS_EPOLL_PWAIT2 = 441
+"""epoll_pwait2's system call number, the same on x86-64 and ARM64."""
 comptime EP_EVENT_BYTES = 12 if CompilationTarget.is_x86() else 16
 """Size of one `struct epoll_event` slot in the event buffer."""
 comptime _DATA_OFFSET = 4 if CompilationTarget.is_x86() else 8
@@ -141,7 +143,14 @@ struct EpollPoller(PollerBackend):
         var ts_addr = 0 if timeout_ns < 0 else Int(Pointer(to=ts))
         # epoll_pwait2 (Linux 5.11+) takes a timespec; fall back to
         # epoll_wait's milliseconds, rounded up so short timers don't spin.
-        var n = Int(external_call["epoll_pwait2", c_int](self.fd, events, c_int(self._cap), ts_addr, 0))
+        # It is called as a system call: glibc's wrapper exists only from
+        # 2.35, which would make binaries refuse to start on older systems
+        # (findings R11). No signal mask (NULL), so its size is unused.
+        var n = Int(
+            external_call["syscall", Int, num_fixed_args=1](
+                _SYS_EPOLL_PWAIT2, Int(self.fd), events, Int(self._cap), ts_addr, Int(0), Int(0)
+            )
+        )
         _ = ts  # keep the timespec alive across the call
         if n < 0 and errno() == ENOSYS:
             var ms = -1 if timeout_ns < 0 else (timeout_ns + 999_999) // 1_000_000

@@ -1,0 +1,176 @@
+#!/bin/sh
+# HTTP benchmark on two temporary AWS instances in one cluster placement
+# group: a server (examples/hello_server.mojo, and Go net/http as the
+# reference) and a load generator, talking over the private network so the
+# network isn't the bottleneck.
+#
+#   AWS_PROFILE=name scripts/aws-bench.sh
+#   AWS_PROFILE=name SERVER_TYPE=c8g.2xlarge CLIENT_TYPE=c8g.4xlarge SECONDS_PER_RUN=10 scripts/aws-bench.sh
+#
+# Everything it creates (a key pair, a security group, a placement group, two
+# instances) is deleted when it ends, and the instances terminate themselves
+# after 90 minutes whatever happens. Graviton (ARM64) and x86-64 instance
+# types both work. It needs the AWS CLI signed in (EC2 and SSM in the
+# profile's region), Go (to cross-compile the load tools) and curl. The
+# server builds HEAD, so commit what you want measured.
+#
+# Results: build/aws-bench/<time>/results.md, with each run's raw output.
+# Server CPU per request comes from /proc/<pid>/stat. When every server tops
+# out at the same rate, the load generator is the limit: use a bigger
+# CLIENT_TYPE.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+: "${AWS_PROFILE:?set AWS_PROFILE to the profile to use}"
+export AWS_PROFILE
+SERVER_TYPE=${SERVER_TYPE:-c8g.2xlarge}
+CLIENT_TYPE=${CLIENT_TYPE:-c8g.4xlarge}
+DUR=${SECONDS_PER_RUN:-10}
+STAMP=$(date +%Y%m%d-%H%M%S)
+NAME=mojo-http-bench-$STAMP
+OUT=$ROOT/build/aws-bench/$STAMP
+mkdir -p "$OUT"
+COMMIT=$(git rev-parse --short HEAD)
+[ -z "$(git status --porcelain --untracked-files=no)" ] || echo "note: uncommitted changes aren't measured; HEAD ($COMMIT) is"
+
+arch() { aws ec2 describe-instance-types --instance-types "$1" --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures[0]' --output text; }
+goarch() { if [ "$1" = arm64 ]; then echo arm64; else echo amd64; fi; }
+ami() { aws ssm get-parameter --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/$(goarch "$1")/hvm/ebs-gp3/ami-id" --query Parameter.Value --output text; }
+SARCH=$(arch "$SERVER_TYPE")
+CARCH=$(arch "$CLIENT_TYPE")
+
+# The Go reference server and the load tools, for each side's architecture.
+GOOS=linux GOARCH=$(goarch "$SARCH") CGO_ENABLED=0 go build -C bench/tools -o "$OUT/httpserver" ./httpserver
+for t in httpload h2load; do
+    GOOS=linux GOARCH=$(goarch "$CARCH") CGO_ENABLED=0 go build -C bench/tools -o "$OUT/$t" "./$t"
+done
+
+IDS=""
+SG=""
+PG=0
+cleanup() {
+    set +e
+    if [ -n "$IDS" ]; then
+        # shellcheck disable=SC2086
+        aws ec2 terminate-instances --instance-ids $IDS >/dev/null
+        # shellcheck disable=SC2086
+        aws ec2 wait instance-terminated --instance-ids $IDS
+    fi
+    [ -n "$SG" ] && aws ec2 delete-security-group --group-id "$SG" >/dev/null
+    [ "$PG" = 1 ] && aws ec2 delete-placement-group --group-name "$NAME" >/dev/null
+    aws ec2 delete-key-pair --key-name "$NAME" >/dev/null
+    echo "== cleaned up: instances terminated, $NAME's key, security group and placement group deleted"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+KEY=$OUT/key
+ssh-keygen -q -t ed25519 -N "" -C "$NAME" -f "$KEY"
+aws ec2 import-key-pair --key-name "$NAME" --public-key-material "fileb://$KEY.pub" >/dev/null
+VPC=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)
+MYIP=$(curl -fsS https://checkip.amazonaws.com)/32
+SG=$(aws ec2 create-security-group --group-name "$NAME" --description "mojo-http benchmark pair $STAMP" --vpc-id "$VPC" --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id "$SG" --ip-permissions \
+    "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$MYIP}]" \
+    "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$SG}]" >/dev/null
+aws ec2 create-placement-group --group-name "$NAME" --strategy cluster >/dev/null
+PG=1
+printf '#!/bin/sh\nshutdown -h +90\n' >"$OUT/user-data.sh"
+
+launch() { # type arch role
+    aws ec2 run-instances --image-id "$(ami "$2")" --instance-type "$1" --key-name "$NAME" \
+        --security-group-ids "$SG" --placement "GroupName=$NAME" \
+        --instance-initiated-shutdown-behavior terminate --user-data "file://$OUT/user-data.sh" \
+        --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=30,VolumeType=gp3,DeleteOnTermination=true}' \
+        --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+        --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME-$3},{Key=Project,Value=mojo-http},{Key=Temporary,Value=true}]" \
+        --query 'Instances[0].InstanceId' --output text
+}
+SRV=$(launch "$SERVER_TYPE" "$SARCH" server)
+IDS=$SRV
+CLI=$(launch "$CLIENT_TYPE" "$CARCH" client)
+IDS="$SRV $CLI"
+# shellcheck disable=SC2086
+aws ec2 wait instance-running --instance-ids $IDS
+field() { aws ec2 describe-instances --instance-ids "$1" --query "Reservations[0].Instances[0].$2" --output text; }
+SRV_PUB=$(field "$SRV" PublicIpAddress)
+SRV_PRIV=$(field "$SRV" PrivateIpAddress)
+CLI_PUB=$(field "$CLI" PublicIpAddress)
+AZ=$(field "$SRV" Placement.AvailabilityZone)
+echo "== $SERVER_TYPE server $SRV ($SRV_PUB), $CLIENT_TYPE client $CLI ($CLI_PUB), $AZ"
+
+SSHO="-i $KEY -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$OUT/known_hosts -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ControlMaster=auto -o ControlPath=$OUT/cm-%h -o ControlPersist=900"
+# shellcheck disable=SC2086
+on_srv() { ssh $SSHO "ubuntu@$SRV_PUB" "$@"; }
+# shellcheck disable=SC2086
+on_cli() { ssh $SSHO "ubuntu@$CLI_PUB" "$@"; }
+for h in "$SRV_PUB" "$CLI_PUB"; do
+    i=0
+    # shellcheck disable=SC2086
+    until ssh $SSHO "ubuntu@$h" true 2>/dev/null; do
+        i=$((i + 1))
+        [ $i -gt 40 ] && { echo "no SSH to $h"; exit 1; }
+        sleep 5
+    done
+done
+
+echo "== building the server ($COMMIT) on $SERVER_TYPE"
+git archive --format=tar HEAD | on_srv 'mkdir -p ~/mojo-http && tar -x -C ~/mojo-http'
+on_srv 'set -e
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y build-essential >/dev/null 2>&1
+    curl -fsSL https://pixi.sh/install.sh | PIXI_VERSION=v0.62.2 bash >/dev/null 2>&1
+    cd ~/mojo-http && ~/.pixi/bin/pixi install --locked >/dev/null 2>&1
+    ~/.pixi/bin/pixi run -q build-examples >/dev/null 2>&1 && test -x build/hello_server'
+on_srv 'cat > ~/httpserver && chmod +x ~/httpserver' <"$OUT/httpserver"
+for t in httpload h2load; do
+    on_cli "cat > ~/$t && chmod +x ~/$t" <"$OUT/$t"
+done
+NSRV=$(on_srv nproc)
+{
+    echo "# HTTP benchmark on AWS, $STAMP"
+    echo
+    echo "- commit \`$COMMIT\`; $DUR s per run; $AZ, one cluster placement group, private network"
+    echo "- server: $SERVER_TYPE, $NSRV vCPUs, $(on_srv "lscpu | sed -n 's/^Model name: *//p' | head -1"), $(on_srv 'uname -r')"
+    echo "- client: $CLIENT_TYPE, $(on_cli nproc) vCPUs, \`httpload\` / \`h2load\` (bench/tools)"
+    echo "- server CPU per request from /proc/<pid>/stat (user + system)"
+    echo
+    echo "| Server | Load | req/s | p99 | server CPU per request (us) | errors |"
+    echo "|---|---|---|---|---|---|"
+} >"$OUT/results.md"
+
+ticks() { on_srv "awk '{print \$14 + \$15}' /proc/$1/stat"; }
+run() { # server-label start-command port load-label load-command...
+    slabel=$1; start=$2; port=$3; llabel=$4; shift 4
+    pid=$(on_srv "nohup $start > /dev/null 2>&1 & echo \$!")
+    sleep 1
+    t0=$(ticks "$pid")
+    out=$(on_cli "$* -addr $SRV_PRIV:$port -d ${DUR}s" 2>&1 || true)
+    t1=$(ticks "$pid")
+    on_srv "kill $pid; sleep 1; kill -9 $pid 2>/dev/null || true"
+    rps=$(echo "$out" | sed -n 's/^throughput: \([0-9]*\) req\/s.*/\1/p')
+    n=$(echo "$out" | grep -o 'requests=[0-9]*' | head -1 | cut -d= -f2)
+    p99=$(echo "$out" | grep -o 'p99=[^ ]*' | head -1 | cut -d= -f2)
+    errs=$(echo "$out" | grep -o 'errors=[0-9]*' | head -1 | cut -d= -f2)
+    us=$(awk -v t="$((t1 - t0))" -v n="${n:-0}" 'BEGIN { if (n > 0) printf "%.2f", t * 10000 / n; else print "-" }')
+    printf '| %s | %s | %s | %s | %s | %s |\n' "$slabel" "$llabel" "${rps:--}" "${p99:--}" "$us" "${errs:--}" | tee -a "$OUT/results.md"
+    echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
+}
+for w in 1 4 "$NSRV"; do
+    for s in mojo go; do
+        if [ $s = mojo ]; then
+            label="mojo-http, $w worker(s)"
+            start="/home/ubuntu/mojo-http/build/hello_server 8080 $w"
+            port=8080
+        else
+            label="Go net/http, GOMAXPROCS=$w"
+            start="env GOMAXPROCS=$w /home/ubuntu/httpserver 8090"
+            port=8090
+        fi
+        run "$label" "$start" $port "HTTP/1.1, 64 conns" ./httpload -c 64
+        run "$label" "$start" $port "HTTP/1.1, 256 conns" ./httpload -c 256
+        run "$label" "$start" $port "HTTP/1.1, 64 conns, pipelined x8" ./httpload -c 64 -p 8
+        run "$label" "$start" $port "h2c, 64 conns x 10 streams" ./h2load -c 64 -m 10
+    done
+done
+echo "== results: $OUT/results.md"

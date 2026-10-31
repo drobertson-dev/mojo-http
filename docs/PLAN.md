@@ -44,39 +44,34 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **Linux portability:**
-   - Build and test on x86-64. The `struct stat` offsets in
-     `mojo_http/platform/fs.mojo` are arm64's, and the packed `epoll_event`
-     layout has never run. Add x86-64 to CI.
-   - Call `epoll_pwait2` as a raw system call, so binaries don't need glibc
-     2.35 ([runtime R11](findings/runtime.md)).
-2. **Deployment.** A container image and a deployment guide, then a run on
-   an independent machine with a separate load generator.
-3. **A FastAPI-shaped layer in pure Mojo.** Endpoint structs whose fields
+1. **Deployment.** A container image and a deployment guide. A test box
+   runs on AWS already, and `scripts/aws-bench.sh` measures on a separate
+   load generator.
+2. **A FastAPI-shaped layer in pure Mojo.** Endpoint structs whose fields
    are the inputs (`Path[...]`, `Query[...]`, `Body[...]`), with the response
    model as an associated type. JSON and an OpenAPI schema would be generated
    by compile-time reflection (`reflect[T]`), with `/docs` served from it.
    The release compiler supports the reflection this needs; it can't infer
    a handler's argument types, hence structs.
-4. **An ASGI bridge,** so existing Python applications can run on this
+3. **An ASGI bridge,** so existing Python applications can run on this
    server. Mojo can build Python extension modules and manage the GIL; the
    risk is Mojo calling Python across worker threads.
-5. **Packaging.** A way to depend on the library without cloning it.
-6. **Hardening:**
+4. **Packaging.** A way to depend on the library without cloning it.
+5. **Hardening:**
    - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers;
    - publish benchmarks from a separate client machine on bare metal.
-7. **Protocol additions:**
+6. **Protocol additions:**
    - response compression;
    - WebSockets over HTTP/2 (RFC 8441), permessage-deflate and server
      pings;
    - RFC 9218 priorities;
    - `sendfile` for static files, with kTLS where it helps.
-8. **Runtime:**
+7. **Runtime:**
    - cross-worker messages (wake the receiver only on an empty-to-non-empty
      transition, with an atomic count the driver reads without the lock);
    - the io_uring spike;
    - the `SO_REUSEPORT` re-test on bare metal.
-9. **The shared contract:**
+8. **The shared contract:**
    - mojo-native-http's adoption of v1.1 (both of its review's corrections
      are made);
    - WebSockets as v1.2: the two APIs agree, with one shared checker for

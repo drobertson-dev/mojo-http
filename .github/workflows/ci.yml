@@ -24,9 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The tested hosts: Apple silicon macOS and Linux ARM64. Linux x86-64
-        # is not validated yet.
-        os: [macos-15, ubuntu-24.04-arm]
+        # The tested hosts: Apple silicon macOS, Linux ARM64 and x86-64.
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

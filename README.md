@@ -16,8 +16,8 @@ requests are welcome; review and responses are not guaranteed. See
 ## Quick start
 
 Install [Pixi](https://pixi.sh/latest/installation/). Tested hosts are Apple
-Silicon macOS and Linux ARM64 (Ubuntu 24.04 with a system C toolchain).
-The x86-64 epoll layout is implemented but has not been built or validated.
+Silicon macOS, and Linux ARM64 and x86-64 (Ubuntu 24.04 with a system C
+toolchain).
 
 From a clone of this repository:
 

@@ -125,11 +125,14 @@ half-close (`EPOLLRDHUP`) and hang-up map to the same `HANGUP` bit as
 `EV_EOF`. All 71 tests passed on Linux arm64 unchanged.
 
 Two more things to know about the epoll backend:
-- **`epoll_pwait2` comes through glibc,** which has had it only since 2.35. A
-  binary built here therefore needs glibc 2.35 or later to link and to run:
-  Ubuntu 22.04 or Debian 12 and later, but not RHEL 9 (2.34). The ENOSYS
-  fallback can't help with that. Calling `syscall(441, ...)` would need only
-  the kernel (5.11 or later), and is on the plan.
+- **`epoll_pwait2` came through glibc,** which has had it only since 2.35, so
+  binaries needed glibc 2.35 or later to start: Ubuntu 22.04 or Debian 12
+  and later, but not RHEL 9 (2.34). The ENOSYS fallback couldn't help with
+  that. *Fixed 2026-10-31:* it is called as `syscall(441, ...)` (the same
+  number on x86-64 and ARM64), which needs only the kernel (5.11 or later),
+  and this code now uses no glibc symbol newer than 2.34. glibc 2.35 is
+  still required, though, by Mojo's runtime library
+  `libAsyncRTRuntimeGlobals.so`.
 - **Closing a descriptor doesn't remove its epoll interest** while another
   descriptor for the same open file is alive (a `dup`), because the
   registration belongs to the open file description. kqueue drops a

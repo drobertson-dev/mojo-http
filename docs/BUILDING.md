@@ -2,9 +2,13 @@
 
 ## Hosts
 
-Tested on macOS (Apple silicon) and Linux ARM64 (Ubuntu 24.04). Linux x86-64
-is listed in `pixi.toml` so the environment resolves, but it has not been
-built or validated: its `epoll_event` and `struct stat` layouts have not run.
+Tested on macOS (Apple silicon), and on Linux ARM64 and x86-64 (Ubuntu 24.04).
+CI runs the tests on all three. Every lane has also passed on AWS: Graviton4
+(ARM64) and an Intel Xeon Platinum 8488C (x86-64). On Linux, glibc 2.35 or
+later is needed (Ubuntu 22.04, Debian 12 or later): this code uses nothing
+newer than 2.34, but Mojo's runtime library `libAsyncRTRuntimeGlobals.so`
+needs 2.35. `epoll_pwait2` needs a 5.11 kernel; older ones fall back to
+`epoll_wait`.
 
 ## Prerequisites
 
@@ -93,3 +97,13 @@ tools for those lanes.
 
 [bench/README.md](../bench/README.md) has the methods, raw results and their
 limits. Loopback results on one machine are not deployment estimates.
+
+`scripts/aws-bench.sh` runs the HTTP benchmark on two temporary AWS
+instances in one cluster placement group: a server and a load generator, on
+the private network, with Go `net/http` as the reference. It creates and
+deletes everything it uses (the instances also terminate themselves after
+90 minutes), and writes `build/aws-bench/<time>/results.md`:
+
+```sh
+AWS_PROFILE=name sh scripts/aws-bench.sh
+```

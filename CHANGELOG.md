@@ -3,7 +3,7 @@
 ## 0.1.0 (unreleased)
 
 The first public release. It runs on the stock Mojo 1.2.0 release, and is
-tested on Apple silicon macOS and Linux ARM64.
+tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 
 **Runtime**
 - Worker-local executors on native threads.
@@ -65,8 +65,6 @@ tested on Apple silicon macOS and Linux ARM64.
 - Compiler-behaviour probes, and an async-hazard lint.
 
 **Known limits**
-- Linux x86-64 is not validated (its `epoll` and `stat` layouts have not
-  run).
 - No response compression, WebSockets over HTTP/2, or HTTP/3.
 - The parsers have not been fuzzed.
 

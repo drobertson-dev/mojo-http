@@ -18,7 +18,7 @@ These are the checks behind the code, not guarantees:
 - long mixed-traffic soaks with memory and descriptor sampling
   (`pixi run soak`).
 
-The parsers have not been fuzzed. Linux x86-64 has not been validated.
+The parsers have not been fuzzed.
 [Protocols](docs/PROTOCOLS.md) lists the implemented profiles, limits and
 omissions.
 

@@ -595,15 +595,21 @@ def response_fields_indexed(port, tls):
     # mid-connection.
     c = Client(port, tls)
     sizes = []
+    dates = []
     for k in range(4):
         sid = 1 + 2 * k
         c.send(c.headers(sid, "/"))
         f = c.until(lambda f: isinstance(f, HeadersFrame) and f.stream_id == sid)
         sizes.append(len(f.data))
         fields = dict(f.fields)
+        dates.append(fields["date"])
         assert fields[":status"] == "200" and fields["content-type"] == "text/plain", fields
         c.response(sid)
-    assert sizes[0] > 20 and max(sizes[1:]) <= 6, sizes
+    # A repeat costs a few bytes, unless the clock reached a new second
+    # in between (a new date can't come from the table).
+    small = [k for k in range(1, 4) if sizes[k] <= 6]
+    assert sizes[0] > 20 and len(small) >= 2, (sizes, dates)
+    assert all(sizes[k] <= 6 or dates[k] != dates[k - 1] for k in range(1, 4)), (sizes, dates)
     for k in range(4):  # 40 fields of 100 bytes each: the table churns
         sid = 9 + 2 * k
         r = get(c, sid, "/headers?n=40")

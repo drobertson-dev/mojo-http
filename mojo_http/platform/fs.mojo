@@ -1,17 +1,19 @@
 """Files for serving: open, stat, positional reads, canonical paths.
 
-`struct stat` differs between the platforms (checked with a C program on
-macOS arm64 and Linux arm64, glibc 2.39): its size, and where the mode,
-size and modification time sit.
+`struct stat` differs between the platforms: its size, and where the mode,
+size and modification time sit. Each layout was checked with a C program:
+macOS arm64, Linux arm64 (glibc 2.39), and Linux x86-64, where `st_nlink`
+comes before a 4-byte mode at 24 and the struct is 144 bytes.
 """
 
 from std.ffi import external_call, c_int, c_ssize_t
-from std.sys.info import platform_map
+from std.sys.info import CompilationTarget, platform_map
 
 comptime _O_RDONLY = c_int(0)
 comptime _O_CLOEXEC = c_int(platform_map["O_CLOEXEC", linux=0x80000, macos=0x1000000]())
-comptime _STAT_SIZE = platform_map["STAT_SIZE", linux=128, macos=144]()
-comptime _MODE_AT = platform_map["MODE_AT", linux=16, macos=4]()
+comptime _X86 = CompilationTarget.is_x86()
+comptime _STAT_SIZE = 144 if _X86 else platform_map["STAT_SIZE", linux=128, macos=144]()
+comptime _MODE_AT = 24 if _X86 else platform_map["MODE_AT", linux=16, macos=4]()
 comptime _SIZE_AT = platform_map["SIZE_AT", linux=48, macos=96]()
 comptime _MTIME_AT = platform_map["MTIME_AT", linux=88, macos=48]()
 comptime _PATH_MAX = platform_map["PATH_MAX", linux=4096, macos=1024]()
