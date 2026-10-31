@@ -18,26 +18,36 @@ An async handler turns its request into a WebSocket. Any async route can
                 return 0
 
 - **Accepting or refusing.** `accept(protocol)` sends the 101 with the
-  fields the handler set (cookies, say) and the chosen subprotocol, one of
-  those in the request's `Sec-WebSocket-Protocol`. A handler that refuses
-  answers like any other (403, say) without accepting. A request that isn't
-  a valid upgrade makes `accept` set a 400 (426 for a version other than 13)
-  and return ERR_MALFORMED; while the server drains, a 503 and ERR_CLOSED.
+  fields the handler set (cookies, say) and the chosen subprotocol, which
+  must be one the request offered (compared exactly; else ERR_MALFORMED and
+  nothing is sent; `protocol()` reports it). A handler that refuses answers
+  like any other (403, say) without accepting. A request that isn't a valid
+  upgrade makes `accept` set a 400 (426 for a version other than 13) and
+  return ERR_MALFORMED: that includes a repeated key or version field and an
+  invalid subprotocol offer (a non-token, a repeat, more than 128). While
+  the server drains, `accept` sets a 503 and returns ERR_CLOSED.
 - **Receiving.** `receive` returns WS_TEXT or WS_BINARY with the whole
   message in `message_bytes()` (text is valid UTF-8; `message()`), valid
   until the next `receive`. Fragments are joined, up to
-  `ServerConfig.ws_max_message`. Pings are answered and pongs dropped.
-  Otherwise a negative status:
+  `ServerConfig.ws_max_message` and 4096 frames. A message must arrive
+  whole within `ws_message_timeout_ms` of its first byte (control frames
+  don't extend it); between messages a WebSocket may idle indefinitely.
+  Pings are answered and pongs dropped. Otherwise a negative status:
   - ERR_CLOSED: the peer closed (`close_code()`, `close_reason()`; 1006 if
     the connection ended without a close frame), the server is draining
     (it sent 1001), or the connection failed;
   - ERR_MALFORMED or ERR_TOO_LARGE: the peer broke the protocol, or sent a
-    message over the limit; the core closed with 1002, 1007 or 1009;
+    message over a limit; the core closed with 1002, 1007, 1008 (too many
+    fragments) or 1009 (too large);
+  - ERR_TIMED_OUT: a message took too long; the core closed with 1008;
   - ERR_CANCELLED, ERR_BUSY.
   Every later `receive` returns ERR_CLOSED.
 - **Sending.** `send_text`, `send_binary`: one frame each, copied before
-  the call can wait; 0, or a negative error (ERR_CLOSED once a close was
-  sent or the connection failed; ERR_TIMED_OUT, `write_timeout_ms`).
+  the call can wait; 0, or a negative error (ERR_TOO_LARGE past
+  `ws_max_message`, with nothing sent; ERR_CLOSED once a close was sent or
+  the connection failed; ERR_TIMED_OUT, `write_timeout_ms`). `ping(payload)`
+  sends a ping of up to 125 bytes; `is_open()` says whether sends can still
+  succeed.
   While the server drains, a send closes with 1001 and returns ERR_CLOSED.
 - **Closing.** `close(code, reason)` sends a close frame. When the handler
   returns, the core finishes the closing handshake: it sends a close if
@@ -58,7 +68,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import exec_at
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, IO_PENDING, src_at
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from .buffer import ByteBuf
@@ -80,10 +90,8 @@ from .server import (
     _live,
     _now_ns,
     _recv,
-    _safe_field_bytes,
     _send_buf,
     _text,
-    _view,
 )
 
 comptime WS_TEXT = 1
@@ -96,6 +104,11 @@ comptime _OP_PING = 9
 comptime _OP_PONG = 10
 comptime _CLOSE_NS = 2_000_000_000
 """How long the core waits for the peer's close frame after its own."""
+comptime _MAX_FRAGMENTS = 4096
+"""Frames per message; more closes the connection with 1008."""
+comptime _MAX_PROTOCOLS = 128
+"""Subprotocols a client may offer."""
+comptime _TIMEOUT_REASON = "message timeout"
 comptime _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 comptime _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -277,15 +290,99 @@ def is_upgrade(req: Request) -> Bool:
     )
 
 
+def _tchar(b: Int) -> Bool:
+    """A token character (RFC 9110, 5.6.2)."""
+    if (b >= ord("a") and b <= ord("z")) or (b >= ord("A") and b <= ord("Z")) or (b >= ord("0") and b <= ord("9")):
+        return True
+    for t in "!#$%&'*+-.^_`|~".as_bytes():
+        if b == Int(t):
+            return True
+    return False
+
+
+def _token_ok(p: Int, n: Int) -> Bool:
+    if n <= 0:
+        return False
+    for i in range(n):
+        if not _tchar(_byte(p, i)):
+            return False
+    return True
+
+
+def _same_bytes(a: Int, an: Int, b: Int, bn: Int) -> Bool:
+    if an != bn:
+        return False
+    for i in range(an):
+        if _byte(a, i) != _byte(b, i):
+            return False
+    return True
+
+
+def _field_count(req: Request, name: StringSpan) -> Int:
+    var n = 0
+    for i in range(req.header_count()):
+        var nm = req.header_name(i)
+        if eq_ignore_case(Int(nm.unsafe_ptr()), nm.byte_length(), name):
+            n += 1
+    return n
+
+
+def _protocols(req: Request, found: Int, fn_len: Int, mut offered: List[Int]) -> Bool:
+    """Collect the offered subprotocols (address, length) into `offered`.
+    False for an invalid offer: an element that isn't a token, a repeated
+    one, or more than _MAX_PROTOCOLS. With `fn_len` > 0, `found` names a
+    protocol to look for instead, and the result says whether it was
+    offered (case matters: subprotocols are compared exactly)."""
+    for i in range(req.header_count()):
+        var nm = req.header_name(i)
+        if not eq_ignore_case(Int(nm.unsafe_ptr()), nm.byte_length(), "sec-websocket-protocol"):
+            continue
+        var v = req.header_value(i)
+        var p = Int(v.unsafe_ptr())
+        var n = v.byte_length()
+        var j = 0
+        while j <= n:
+            var e = j
+            while e < n and _byte(p, e) != ord(","):
+                e += 1
+            var a = j
+            var b = e
+            while a < b and (_byte(p, a) == ord(" ") or _byte(p, a) == ord("\t")):
+                a += 1
+            while b > a and (_byte(p, b - 1) == ord(" ") or _byte(p, b - 1) == ord("\t")):
+                b -= 1
+            if fn_len > 0:
+                if _same_bytes(p + a, b - a, found, fn_len):
+                    return True
+            else:
+                if not _token_ok(p + a, b - a) or len(offered) >= 2 * _MAX_PROTOCOLS:
+                    return False
+                var k = 0
+                while k < len(offered):
+                    if _same_bytes(p + a, b - a, offered[k], offered[k + 1]):
+                        return False
+                    k += 2
+                offered.append(p + a)
+                offered.append(b - a)
+            j = e + 1
+    return fn_len <= 0
+
+
 def _check(c: ConnPtr, req: Request) -> Int:
     """0 if the request is a valid opening handshake, else the status to
-    answer: 426 for another protocol version, 400 otherwise."""
+    answer: 426 for another protocol version, 400 otherwise (also for a
+    repeated key or version field, or an invalid subprotocol offer)."""
     if not is_upgrade(req) or not c[].body_done:
         return 400
+    if _field_count(req, "sec-websocket-version") != 1:
+        return 400 if _field_count(req, "sec-websocket-version") > 1 else 426
     var v = req.header("sec-websocket-version")
     if not eq_ignore_case(Int(v.unsafe_ptr()), v.byte_length(), "13"):
         return 426
-    if not _key_ok(req.header("sec-websocket-key")):
+    if _field_count(req, "sec-websocket-key") != 1 or not _key_ok(req.header("sec-websocket-key")):
+        return 400
+    var offered = List[Int]()
+    if not _protocols(req, 0, 0, offered):
         return 400
     return 0
 
@@ -346,6 +443,13 @@ struct _Ws(Movable):
     """`receive` reported the end; later calls return ERR_CLOSED."""
     var send_deadline: Int
     var close_deadline: Int
+    var msg_deadline: Int
+    """When the message (or frame) under way must be complete, or 0 between
+    messages."""
+    var fragments: Int
+    """Frames of the message under way."""
+    var proto: ByteBuf
+    """The subprotocol `accept` chose."""
 
     def __init__(out self, max_message: Int):
         self.msg = ByteBuf(4096)
@@ -367,6 +471,9 @@ struct _Ws(Movable):
         self.ended = False
         self.send_deadline = 0
         self.close_deadline = 0
+        self.msg_deadline = 0
+        self.fragments = 0
+        self.proto = ByteBuf(32)
 
 
 comptime _WsPtr = Pointer[_Ws, MutUntrackedOrigin]
@@ -560,6 +667,10 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
                 if length > w[].max_message - have:
                     r = _fail(c, w, 1009)
                     break
+                w[].fragments = 1 if op != 0 else w[].fragments + 1
+                if w[].fragments > _MAX_FRAGMENTS:
+                    r = _fail(c, w, 1008)
+                    break
                 if op != 0:
                     w[].msg.clear()
                     w[].opcode = op
@@ -641,12 +752,15 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         if cx[].draining:
             _refuse(c, 503)
             return ERR_CLOSED
-        if pn > 0 and not _safe_field_bytes(_view(proto, pn), False):
-            return ERR_MALFORMED
+        var none = List[Int]()
+        if pn > 0 and not (_token_ok(proto, pn) and _protocols(Request(h, g), proto, pn, none)):
+            return ERR_MALFORMED  # not a protocol the client offered
         var mem = alloc(Layout[_Ws].single())
         mem.unsafe_ptr().unsafe_write(_Ws(cx[].config.ws_max_message))
         c[].ws = Int(mem^.unsafe_leak())
         var w = _ws(c)
+        if pn > 0:
+            w[].proto.append(proto, pn)
         c[].status = 101
         c[].keep_alive = False
         c[].head_out = True
@@ -687,6 +801,10 @@ def _receive_step(h: Int, g: Int, resumed: Bool) -> Int:
     var w = _ws(c)
     if resumed:
         var x = io_wake_check(_ctx(c[].ctx)[].executor)
+        if x == ERR_TIMED_OUT:
+            c[].read_busy = False
+            w[].ended = True
+            return _message_timeout(c, w)
         if x != 0:
             c[].read_busy = False
             return x
@@ -715,17 +833,39 @@ def _receive(c: ConnPtr, w: _WsPtr) -> Int:
         if c[].stream_out.readable() > 0 and not c[].send_busy:
             _try_flush(c, w)  # pongs, our close
         if r != 0:
+            w[].msg_deadline = 0
             return r
-        c[].deadline = -1  # an open WebSocket may idle
+        # A message under way must arrive whole within ws_message_timeout_ms
+        # of its first byte (control frames don't extend that); between
+        # messages a WebSocket may idle indefinitely.
+        if w[].in_frame or w[].opcode != 0 or c[].raw_pos < c[].inbuf.end:
+            if w[].msg_deadline == 0:
+                w[].msg_deadline = _now_ns(c) + _ctx(c[].ctx)[].config.ws_message_timeout_ms * 1_000_000
+        else:
+            w[].msg_deadline = 0
+        c[].deadline = w[].msg_deadline if w[].msg_deadline > 0 else -1
         var got = _recv(c, 4096)
         if got == IO_PENDING:
             return IO_PENDING
+        if got == ERR_TIMED_OUT:
+            return _message_timeout(c, w)
         if got <= 0:
             if got == ERR_CANCELLED:
                 return got
             w[].broken = True
             w[].peer_code = 1006
             return ERR_CLOSED
+
+
+def _message_timeout(c: ConnPtr, w: _WsPtr) -> Int:
+    """A message took longer than ws_message_timeout_ms: close with 1008."""
+    if w[].failed == 0:
+        w[].failed = 1008
+    if not w[].close_sent:
+        _queue_close(c, w, 1008, Int(_TIMEOUT_REASON.ptr()), _TIMEOUT_REASON.byte_length())
+    if not c[].send_busy:
+        _try_flush(c, w)
+    return ERR_TIMED_OUT
 
 
 @no_inline
@@ -756,6 +896,8 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
                 return ERR_MALFORMED
             _queue_close(c, w, code, data, n)
         else:
+            if n < 0 or n > (125 if op == _OP_PING else cx[].config.ws_max_message):
+                return ERR_TOO_LARGE  # nothing sent
             if w[].close_sent:
                 return ERR_CLOSED
             if cx[].draining:
@@ -763,7 +905,8 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
                 _try_flush(c, w)
                 return ERR_CLOSED
             _frame(c, op, data, n)
-            c[].resp_bytes += n
+            if op != _OP_PING:
+                c[].resp_bytes += n
         w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
     c[].deadline = w[].send_deadline
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
@@ -889,6 +1032,11 @@ struct WebSocket(TrivialRegisterPassable):
     def send_binary(self, addr: Int, n: Int) -> WsOp:
         return WsOp(self._h, self._g, WS_BINARY, 0, addr, n)
 
+    def ping(self, payload: StringSpan = "") -> WsOp:
+        """Awaitable: send a ping (`payload` at most 125 bytes, else
+        ERR_TOO_LARGE). The peer's pong is dropped, like any pong."""
+        return WsOp(self._h, self._g, _OP_PING, 0, Int(payload.unsafe_ptr()), payload.byte_length())
+
     def close(self, code: Int = 1000, reason: StringSpan = "") -> WsOp:
         """Awaitable: send a close frame (`reason` at most 123 bytes of
         UTF-8). 0 (also if a close already went out), ERR_MALFORMED for a
@@ -910,6 +1058,23 @@ struct WebSocket(TrivialRegisterPassable):
             return _text(Int("".ptr()), 0)
         var w = _ws(_conn(a))
         return _text(w[].reason.read_ptr(), w[].reason.readable())
+
+    def protocol(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The subprotocol `accept` chose, or empty."""
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].ws == 0:
+            return _text(Int("".ptr()), 0)
+        var w = _ws(_conn(a))
+        return _text(w[].proto.read_ptr(), w[].proto.readable())
+
+    def is_open(self) -> Bool:
+        """Whether messages can still be sent: accepted, no close sent, and
+        the connection hasn't failed."""
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].ws == 0:
+            return False
+        var w = _ws(_conn(a))
+        return not (w[].close_sent or w[].broken or w[].failed != 0)
 
     def request(self) -> Request:
         return Request(self._h, self._g)

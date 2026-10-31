@@ -37,6 +37,9 @@ tested on Apple silicon macOS and Linux ARM64.
 - Accept or refuse from any async handler.
 - The core handles fragments, UTF-8, pings and close codes, and closes open
   WebSockets with 1001 during a graceful shutdown.
+- Limits: message size, 4096 fragments, and a time limit per message
+  (`ws_message_timeout_ms`). Subprotocol offers are validated, and handlers
+  can send pings.
 
 **Applications**
 - An `App` interface bound at compile time, with synchronous handlers and
@@ -45,8 +48,12 @@ tested on Apple silicon macOS and Linux ARM64.
 - `Router` (path parameters, a rest segment, 405 with `Allow`).
 - Generation-checked request handles, and a per-request `Context`.
 - `Static` file serving: conditional requests, single ranges, safe paths.
+  Any `If-Range` gets the whole file, since none of its validators is
+  strong.
 - `AccessLog`, server statistics, a per-request response hook.
-- A connection cap, and graceful shutdown with a fixed deadline.
+- A connection cap, and graceful shutdown with a fixed deadline. `serve`
+  drains on SIGTERM or SIGINT (`HttpServer.wait_for_signal` for your own
+  main); a second signal stops at once.
 - The portable `http_app` facade shared with mojo-native-http
   ([contract](docs/APP-CONTRACT.md)).
 
@@ -60,7 +67,6 @@ tested on Apple silicon macOS and Linux ARM64.
 **Known limits**
 - Linux x86-64 is not validated (its `epoll` and `stat` layouts have not
   run).
-- No signal handling: a graceful shutdown needs `HttpServer.shutdown`.
 - No response compression, WebSockets over HTTP/2, or HTTP/3.
 - The parsers have not been fuzzed.
 

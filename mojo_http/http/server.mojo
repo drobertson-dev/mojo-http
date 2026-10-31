@@ -95,6 +95,7 @@ from .parser import (
 )
 from .response import DateCache, reason_phrase, unix_time_seconds
 from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
+from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
 comptime Handler = def(Request, Response) thin -> None
 comptime Streamer = __async def(Stream) thin -> Int
@@ -154,12 +155,17 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     between the workers (a worker at its share stops accepting; further
     clients wait in the listen backlog)."""
     var ws_max_message: Int
-    """Largest WebSocket message received, bytes (fragments joined).
-    Beyond: the connection closes with 1009 (`websocket.mojo`)."""
+    """Largest WebSocket message, bytes: one received (fragments joined;
+    beyond it the connection closes with 1009) or sent (`ERR_TOO_LARGE`).
+    See `websocket.mojo`."""
+    var ws_message_timeout_ms: Int
+    """A WebSocket message must arrive whole within this long of its first
+    byte (control frames don't extend it); else the connection closes with
+    1008. An idle WebSocket may wait indefinitely."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000)
 
 
 # --------------------------------------------------------------------------
@@ -2703,6 +2709,16 @@ struct HttpServer(Movable):
         t.connections = t.accepted - closed
         return t
 
+    def wait_for_signal(self) -> Int:
+        """Block the calling thread, normally the main one, until SIGTERM or
+        SIGINT arrives, and return its number. A container or service
+        manager stops a server with SIGTERM: call `shutdown` then, for a
+        graceful stop. A second signal after this returns ends the process
+        at once (`mojo_http/platform/signal.mojo`)."""
+        var sig = wait_stop_signal()
+        unblock_stop_signals()
+        return sig
+
     def join(mut self) -> Int:
         var failures = self.group.join()
         return failures
@@ -2756,10 +2772,13 @@ def serve[A: App](
     workers: Int = 1,
     config: ServerConfig = ServerConfig.default(),
 ) raises:
-    """Serve an application forever (see `HttpServer.start`)."""
+    """Serve an application until SIGTERM or SIGINT, then shut down
+    gracefully: requests in progress get up to 10 s to finish (see
+    `HttpServer.start`, `HttpServer.shutdown`). A second signal stops it at
+    once."""
     var server = HttpServer.start(app^, host, port, workers, config)
     print("mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
-    _ = server.join()
+    _stop_on_signal(server)
 
 
 def serve_tls(
@@ -2783,7 +2802,17 @@ def serve_tls[A: App](
     workers: Int = 1,
     config: ServerConfig = ServerConfig.default(),
 ) raises:
-    """Serve HTTPS (TLS 1.3) forever; see `HttpServer.start_tls`."""
+    """Serve HTTPS (TLS 1.3) until SIGTERM or SIGINT, then shut down
+    gracefully, as `serve` does; see `HttpServer.start_tls`."""
     var server = HttpServer.start_tls(app^, host, port, cert_pem, key_pem, workers, config)
     print("mojo_http (TLS 1.3) listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
+    _stop_on_signal(server)
+
+
+def _stop_on_signal(mut server: HttpServer):
+    """`serve`'s ending: wait for a stop signal, drain, join."""
+    var sig = server.wait_for_signal()
+    print("mojo_http: signal", sig, "- finishing requests in progress (10 s at most)", flush=True)
+    server.shutdown(grace_ms=10_000)
     _ = server.join()
+    print("mojo_http: stopped", flush=True)

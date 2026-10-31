@@ -19,10 +19,10 @@ What it sends:
   `*`) or, failing that, an exactly matching `If-Modified-Since`.
 - 206 Partial Content for one byte range (`bytes=a-b`, `a-`, `-n`), 416 for
   a range that starts past the end. Several ranges get the whole file
-  (200), as RFC 9110 allows. With `If-Range` the range is honoured only on
-  a strong match: never an ETag (they are weak), and a date only if it is
-  the file's `Last-Modified` and that is at least a second old (RFC 9110
-  8.8.2.2).
+  (200), as RFC 9110 allows. A request with `If-Range` gets the whole file:
+  If-Range needs a strong validator (RFC 9110, 13.1.5), the ETags are weak,
+  and a file's modification time can't show that it didn't change twice
+  within that second, which an origin server's date would need (8.8.2.2).
 
 What it refuses (the request goes to the wrapped application instead, as
 for a missing file): paths with `..`, empty or `.`-prefixed segments
@@ -41,7 +41,7 @@ from mojo_http.platform.fs import FileInfo, S_IFDIR, S_IFREG, close_file, file_i
 
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
-from .response import append_http_date, unix_time_seconds
+from .response import append_http_date
 from .server import Request, Response
 
 comptime _CHUNK = 64 * 1024
@@ -351,11 +351,9 @@ def _prepare(req: Request, res: Response) -> _Plan:
     var ranged = 0
     var range = req.header("range")
     if range.byte_length() > 0:
-        # If-Range needs a strong match: our ETags are weak, so only a date
-        # equal to Last-Modified that is at least a second old counts.
-        var if_range = req.header("if-range")
-        var strong_date = if_range == last_modified and info.mtime < unix_time_seconds() - 1
-        if if_range.byte_length() == 0 or strong_date:
+        # If-Range needs a strong validator, and neither form is one here
+        # (see the module docs): with it, the whole file goes out.
+        if not req.has_header("if-range"):
             ranged = _parse_range(range, info.size, start, end)
     if ranged < 0:
         close_file(fd)

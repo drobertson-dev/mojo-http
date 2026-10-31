@@ -15,9 +15,11 @@ progress.
 **v1.1** (2026-10-26): `Response.content_length` (section 5) and
 `App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
 The lab is in favour, with the definitions written here, taken from its
-reply. It becomes agreed once the lab confirms the wording: its review
-asked for two corrections, the bodyless Content-Length wording (fixed in
-section 5) and the date-based If-Range rule (open).
+reply. It becomes agreed once the lab confirms the wording. Its review
+asked for two corrections, both made: the bodyless Content-Length wording
+(section 5), and, in mojo-http's static files (outside the contract), a
+date-form If-Range treated as false, since a file's modification time isn't
+a strong validator.
 
 ## 1. Portable surface
 

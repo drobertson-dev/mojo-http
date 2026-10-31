@@ -149,15 +149,23 @@ with it.
   with `res.websocket()` and `__await ws.accept(protocol)`, or refuses by
   answering normally.
   - An invalid handshake gets a 400, or a 426 for a protocol version other
-    than 13.
-  - The 101 carries the handler's fields and the chosen subprotocol.
+    than 13. Invalid includes a repeated key or version field, and an
+    invalid subprotocol offer (a non-token, a repeat, more than 128).
+  - The 101 carries the handler's fields and the chosen subprotocol, which
+    must be one the client offered (compared exactly).
 - **Messages:** text (checked as UTF-8) and binary. Fragments are joined up
-  to `ws_max_message` (1 MiB by default). Pings are answered, and pongs
-  dropped.
+  to `ws_max_message` (1 MiB by default) and 4096 frames. A message must
+  arrive whole within `ws_message_timeout_ms` (30 s by default) of its first
+  byte; control frames don't extend that, and an idle WebSocket may wait
+  indefinitely. Pings are answered, and pongs dropped.
+- **Sending:** one frame per message. A send over `ws_max_message`, or a
+  ping over 125 bytes, is refused with nothing sent. Handlers can also send
+  pings.
 - **Protocol errors** close the connection:
   - 1002: unmasked or reserved frames, fragments out of order, oversized or
     fragmented control frames, invalid close codes;
   - 1007: invalid UTF-8;
+  - 1008: a message too slow, or in too many fragments;
   - 1009: a message over the limit.
 - **Closing:** a peer's close is echoed. When the handler returns, the core
   sends a close (1000, or 1011 after a failure), waits up to 2 s for the
@@ -166,10 +174,10 @@ with it.
 **Not implemented:**
 - WebSockets over HTTP/2;
 - permessage-deflate and other extensions;
-- server-initiated pings.
+- automatic heartbeats (handlers can send pings).
 
 **Checked by:**
-- `pixi run ws-check`: 37 raw-frame checks, in cleartext and over TLS, and
+- `pixi run ws-check`: 47 raw-frame checks, in cleartext and over TLS, and
   under ASAN.
 - `tests/http/test_websocket.mojo`, and the soak.
 
@@ -189,7 +197,9 @@ for GET and HEAD, and passes everything else to the wrapped application.
 - **Conditional requests:** `If-None-Match` (weak comparison), else an exact
   `If-Modified-Since`, gives a 304.
 - **Ranges:** one byte range gives a 206, and a range past the end gives a
-  416. Several ranges give the whole file. `If-Range` matches only a strong
-  Last-Modified date, never an ETag.
+  416. Several ranges give the whole file, and so does any `If-Range`:
+  If-Range needs a strong validator, the ETags are weak, and a file's
+  modification time can't show that it didn't change twice within that
+  second (RFC 9110, 13.1.5 and 8.8.2.2).
 - **Reading:** files are read with `pread`, 64 KiB at a time. No `sendfile`
   yet.

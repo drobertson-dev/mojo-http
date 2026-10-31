@@ -157,6 +157,12 @@ yet.
      open WebSockets a 1001. Whatever remains at the deadline is cancelled.
 
    The per-worker context is freed by whichever holder finishes last.
+
+   **Signals.** `serve` drains on SIGTERM or SIGINT, so container and
+   service-manager stops are graceful; a second signal stops at once. The
+   runtime's own threads block both signals, and the main thread waits for
+   them in `HttpServer.wait_for_signal` (`mojo_http/platform/signal.mojo`
+   explains why that is enough even with the Mojo runtime's threads).
 10. **Observability.** Each worker keeps its own counters (relaxed
     atomics), totalled by `HttpServer.stats()`. `App.on_response` sees every
     request's status, bytes, duration and completion. `AccessLog` is an

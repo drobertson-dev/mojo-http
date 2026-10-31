@@ -10,6 +10,8 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import num_logical_cores
 
+from .signal import block_stop_signals
+
 comptime ThreadEntry = def(Int) thin -> None
 """Body of a thread: receives the `arg` given to `spawn_thread`."""
 
@@ -24,7 +26,10 @@ struct _ThreadStart(Movable):
 
 
 def _trampoline(start: Int) abi("C") -> Int:
-    """`void *(*)(void *)` entry point: unpack, free the start record, run."""
+    """`void *(*)(void *)` entry point: unpack, free the start record, run.
+    The thread blocks the stop signals, which the main thread handles
+    (`signal.mojo`)."""
+    block_stop_signals()
     var p = Pointer[_ThreadStart, MutUntrackedOrigin](unsafe_from_address=start)
     var entry = p[].entry
     var arg = p[].arg

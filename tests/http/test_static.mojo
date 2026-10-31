@@ -219,6 +219,7 @@ def test_conditional_and_ranges() raises:
     var several = get(p, req("GET", "/big.bin", "Range: bytes=0-1,5-6\r\n"))
     var stale = get(p, req("GET", "/big.bin", "Range: bytes=0-9\r\nIf-Range: \"stale\"\r\n"))
     var by_etag = get(p, req("GET", "/big.bin", String("Range: bytes=0-9\r\nIf-Range: ", etag, "\r\n")))
+    var by_date = get(p, req("GET", "/big.bin", String("Range: bytes=0-9\r\nIf-Range: ", modified, "\r\n")))
     var strong = get(p, req("GET", "/big.bin", String("If-None-Match: ", String(etag[byte=2:]), "\r\n")))
     server.stop()
     _ = server.join()
@@ -241,6 +242,9 @@ def test_conditional_and_ranges() raises:
     # If-None-Match match even when the client strips the W/.
     assert_true(etag.startswith('W/"'), etag)
     assert_true(by_etag.head.startswith("HTTP/1.1 200 ") and len(by_etag.body) == BIG, by_etag.head)
+    # Nor is a modification time strong for a file that can change (RFC 9110,
+    # 8.8.2.2): an exactly matching If-Range date still gets the whole file.
+    assert_true(by_date.head.startswith("HTTP/1.1 200 ") and len(by_date.body) == BIG, by_date.head)
     assert_true(strong.head.startswith("HTTP/1.1 304 "), strong.head)
 
 

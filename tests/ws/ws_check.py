@@ -71,6 +71,10 @@ class Ws:
         return v[0] if v else None
 
     def send_frame(self, op, payload=b"", fin=True, mask=True, rsv=0, length=None):
+        self.s.sendall(self.encode(op, payload, fin, mask, rsv, length))
+
+    @staticmethod
+    def encode(op, payload=b"", fin=True, mask=True, rsv=0, length=None):
         b0 = (0x80 if fin else 0) | (rsv << 4) | op
         n = len(payload) if length is None else length
         head = bytes([b0])
@@ -85,7 +89,7 @@ class Ws:
             m = os.urandom(4)
             head += m
             payload = bytes(c ^ m[i % 4] for i, c in enumerate(payload))
-        self.s.sendall(head + payload)
+        return head + payload
 
     def _need(self, n):
         while len(self.buf) < n:
@@ -248,7 +252,7 @@ def plain_route_untouched(port):
 def subprotocol(port):
     ws = Ws(port, "/proto", extra="Sec-WebSocket-Protocol: chat, superchat\r\n")
     assert ws.field("sec-websocket-protocol") == "chat", ws.fields
-    assert ws.read_message() == (1, b"picked")
+    assert ws.read_message() == (1, b"chat")  # ws.protocol()
     ws.close()
 
 
@@ -507,6 +511,112 @@ def length_with_top_bit(port):
         ws.s.sendall(bytes([0x82, 0x80 | 127]) + struct.pack("!Q", 1 << 63) + os.urandom(4))
 
     expect_failure(port, 1002, send)
+
+
+# --------------------------------------------- limits, offers, server pings
+
+
+@check
+def subprotocol_must_be_offered(port):
+    # The handler picks "nope", which the client didn't offer: accept refuses.
+    ws = Ws(port, "/proto-unoffered", extra="Sec-WebSocket-Protocol: chat\r\n", expect=500)
+    ws.close()
+
+
+@check
+def invalid_protocol_offers_refused(port):
+    many = ", ".join("p%d" % i for i in range(129))
+    for offer in ["chat, chat", "a b", "chat,", "ch@t", many]:
+        out = raw_request(port, upgrade_text("/proto", extra="Sec-WebSocket-Protocol: %s\r\n" % offer))
+        assert out.startswith("HTTP/1.1 400"), (offer[:20], out)
+
+
+@check
+def repeated_key_or_version_refused(port):
+    for extra in ["Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "Sec-WebSocket-Version: 13\r\n"]:
+        out = raw_request(port, upgrade_text("/echo", extra=extra))
+        assert out.startswith("HTTP/1.1 400"), (extra, out)
+
+
+@check
+def server_ping(port):
+    ws = Ws(port, "/pinger")
+    fin, op, p = ws.read_frame()
+    assert (op, p) == (9, b"hb"), (op, p)
+    ws.send_frame(10, b"hb")
+    assert ws.read_message() == (1, b"pinged, open True")
+    ws.close()
+
+
+@check
+def oversized_send_refused(port):
+    # Over ws_max_message: ERR_TOO_LARGE, and nothing went out before it.
+    ws = Ws(port, "/big-send")
+    assert ws.read_message() == (1, b"too large")
+    ws.close()
+
+
+@check
+def message_timeout_closes_1008(port):
+    # The test server allows 1 s per message. A frame's first bytes, then
+    # nothing: the message never completes.
+    ws = Ws(port)
+    ws.s.sendall(bytes([0x81, 0x85]))
+    t = time.time()
+    code, reason = ws.expect_close(1008)
+    assert reason == b"message timeout", reason
+    assert 0.5 < time.time() - t < 3.0, time.time() - t
+    ws.close()
+
+
+@check
+def control_frames_dont_extend_a_message(port):
+    ws = Ws(port)
+    ws.send_frame(1, b"part", fin=False)
+    t = time.time()
+    ws.s.settimeout(0.3)
+    while time.time() - t < 4:
+        try:
+            ws.send_frame(9, b"k")  # pings keep coming; the message doesn't
+        except OSError:
+            break
+        try:
+            fin, op, p = ws.read_frame()
+        except socket.timeout:
+            continue
+        if op == 8:
+            assert struct.unpack("!H", p[:2])[0] == 1008, p
+            assert time.time() - t < 2.5, time.time() - t
+            ws.close()
+            return
+    raise AssertionError("no 1008 close while only pings arrived")
+
+
+@check
+def idle_between_messages_is_fine(port):
+    ws = Ws(port)
+    time.sleep(1.5)  # longer than the message limit, but no message is under way
+    ws.send_frame(1, b"still here")
+    assert ws.read_message() == (1, b"still here")
+    ws.close()
+
+
+@check
+def fragments_at_the_cap(port):
+    ws = Ws(port)
+    frames = [Ws.encode(1, b"a", fin=False)] + [Ws.encode(0, b"a", fin=False)] * 4094 + [Ws.encode(0, b"a")]
+    ws.s.sendall(b"".join(frames))  # 4096 frames
+    assert ws.read_message() == (1, b"a" * 4096)
+    ws.close()
+
+
+@check
+def fragments_over_the_cap(port):
+    ws = Ws(port)
+    frames = [Ws.encode(1, b"a", fin=False)] + [Ws.encode(0, b"a", fin=False)] * 4095 + [Ws.encode(0, b"a")]
+    ws.s.sendall(b"".join(frames))  # 4097 frames
+    ws.expect_close(1008)
+    ws.close()
 
 
 # ------------------------------------------------------------------- draining

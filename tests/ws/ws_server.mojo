@@ -4,11 +4,12 @@
 #
 #   ws_server PORT DRAIN_FILE [CERT.pem KEY.pem]
 
+from std.memory import alloc, Layout
 from std.os.path import exists
 from std.sys import argv
 from std.time import sleep
 
-from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router, ServerConfig
+from mojo_http.http import ERR_TOO_LARGE, WS_TEXT, HttpServer, Request, Response, Router, ServerConfig
 
 
 __async def echo(req: Request, res: Response) -> Int:
@@ -38,7 +39,50 @@ __async def proto(req: Request, res: Response) -> Int:
     var ws = res.websocket()
     if __await ws.accept(first_protocol(req)) != 0:
         return 0
-    _ = __await ws.send_text("picked")
+    _ = __await ws.send_text(ws.protocol())
+    return 0
+
+
+__async def proto_unoffered(req: Request, res: Response) -> Int:
+    """Picks a subprotocol the client didn't offer: accept refuses it."""
+    var ws = res.websocket()
+    if __await ws.accept("nope") != 0:
+        res.status(500)
+        res.text("not offered\n")
+    return 0
+
+
+__async def pinger(req: Request, res: Response) -> Int:
+    """Sends a ping, then says so."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    if __await ws.ping("hb") != 0:
+        return 0
+    _ = __await ws.send_text(String("pinged, open ", ws.is_open()))
+    return 0
+
+
+comptime OVERSIZED = 64 * 1024 + 1
+
+
+@no_inline
+def oversized() -> Int:
+    """A zeroed buffer one byte over the test server's limit (kept for the
+    process's life)."""
+    var m = alloc(Layout[UInt8](count=OVERSIZED))
+    for i in range(OVERSIZED):
+        m.unsafe_ptr()[unsafe_offset=i] = 0
+    return Int(m^.unsafe_leak())
+
+
+__async def big_send(req: Request, res: Response) -> Int:
+    """Tries to send more than ws_max_message: refused, nothing sent."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    var r = __await ws.send_binary(oversized(), OVERSIZED)
+    _ = __await ws.send_text("too large" if r == ERR_TOO_LARGE else String("sent ", r))
     return 0
 
 
@@ -122,6 +166,9 @@ def app() -> Router:
     var r = Router()
     r.get[echo]("/echo")
     r.get[proto]("/proto")
+    r.get[proto_unoffered]("/proto-unoffered")
+    r.get[pinger]("/pinger")
+    r.get[big_send]("/big-send")
     r.get[refuse_ws]("/refuse")
     r.get[goodbye]("/goodbye")
     r.get[count]("/count")
@@ -143,6 +190,7 @@ def main() raises:
     var drain_file = String(args[2])
     var config = ServerConfig.default()
     config.ws_max_message = 64 * 1024
+    config.ws_message_timeout_ms = 1000
     var server: HttpServer
     if len(args) > 4:
         server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(args[3]), read_file(args[4]), 2, config)
