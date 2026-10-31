@@ -41,6 +41,7 @@ from mojo_http.platform.fs import FileInfo, S_IFDIR, S_IFREG, close_file, file_i
 
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
+from .parser import byte
 from .response import append_http_date
 from .server import Request, Response
 
@@ -149,23 +150,23 @@ def _decode_path(s: String) -> String:
     var i = 0
     var n = len(b)
     while i <= n:
-        if i == n or b[i] == UInt8(ord("/")):
+        if i == n or b[i] == byte["/"]():
             var seg_len = len(out) - seg_start
             if i < n or seg_len > 0:
                 if seg_len == 0:
                     if i == n:
                         break  # a trailing slash: the directory itself
                     return String()
-                if out[seg_start] == UInt8(ord(".")):
+                if out[seg_start] == byte["."]():
                     return String()
             if i == n:
                 break
-            out.append(UInt8(ord("/")))
+            out.append(byte["/"]())
             seg_start = len(out)
             i += 1
             continue
         var c = b[i]
-        if c == UInt8(ord("%")):
+        if c == byte["%"]():
             if i + 2 >= n:
                 return String()
             var hi = _hex(b[i + 1])
@@ -180,7 +181,7 @@ def _decode_path(s: String) -> String:
             continue
         out.append(c)
         i += 1
-    if len(out) > 0 and out[len(out) - 1] == UInt8(ord("/")):
+    if len(out) > 0 and out[len(out) - 1] == byte["/"]():
         _ = out.pop()
     return String(unsafe_from_utf8=Span(out))
 
@@ -189,9 +190,9 @@ def content_type(path: StringSpan) -> StaticString:
     var dot = -1
     var b = path.as_bytes()
     for i in range(len(b)):
-        if b[i] == UInt8(ord(".")):
+        if b[i] == byte["."]():
             dot = i
-        elif b[i] == UInt8(ord("/")):
+        elif b[i] == byte["/"]():
             dot = -1
     if dot < 0:
         return "application/octet-stream"

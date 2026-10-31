@@ -587,3 +587,53 @@ in any run. Server CPU per request counts uvicorn's worker processes.
 - **The caveats:** four workers with 64 connections are bound by the round
   trip, as in the hello-world runs; these are small endpoints with no
   database, where a framework's own cost is most visible.
+
+## Header parsing and response heads, from a profile (2026-10-31)
+
+A `perf` profile of hello_server on the AWS dev box (c8g.xlarge, one
+worker on CPU 0, 64 connections from `httpload` on CPUs 1-3, loopback).
+It showed costs in mojo-http's own code:
+- **`ord` at run time: 15.7% of user cycles.** `_is_tchar` (9.8%) and
+  `Codepoint::ord` (5.9%). On the release compiler, `UInt8(ord(":"))` stays
+  a call into the standard library at run time, even on a literal (checked
+  in the LLVM IR), and the token check made it for every byte of every
+  field name.
+- **`_req_end`: 4.3%**, for three atomic read-modify-writes on counters
+  only their own worker writes.
+- **The header-value loop: about 9%,** byte by byte, with its index spilled
+  to the stack (`perf annotate`); the head-end scan another 4%.
+- **libc `time()` for the Date header on every response: 1.3%,** plus the
+  status line and Date line copied in pieces.
+
+The changes:
+- `parser.byte["x"]()`, folded at compile time, replaces `ord` on hot
+  paths;
+- a two-word bitmask for token characters;
+- single-writer counters (a relaxed load and store);
+- eight-bytes-at-a-time scans of field values, of response field values,
+  and for the head's end;
+- request fields checked by length before by name;
+- the Date read from the executor's cached clock at most every 10 ms;
+- a prebuilt `HTTP/1.1 200 OK` and Date line;
+- `ByteBuf.append` inlined;
+- the per-worker counters and control pools padded to 128 bytes, so
+  workers never share their cache lines.
+
+Each change is checked against a byte-by-byte reference in
+`tests/http/test_parser.mojo`. Results: A is `f1aa89a` and B the change,
+alternated three times, 5 s each, no errors:
+
+| Load | A req/s | B req/s | A CPU per request | B CPU per request | of which user, A → B |
+|---|---|---|---|---|---|
+| hello, 1 worker, 64 conns | 257k | 269k (+4.6%) | 3.87 us | 3.69 us | 0.61 → 0.45 us (-25%) |
+| API GET (`bench/api_server.mojo`), 64 conns | 213k | 219k (+2.7%) | 4.68 us | 4.55 us | |
+| hello, 2 workers, 128 conns | 415k | 414k | 4.13 us | 3.91 us (-5%) | 0.68 → 0.53 us (-22%) |
+
+**The kernel is now the cost.** One `recvfrom` and one `sendto` per
+request take about 3.25 us of system time on loopback: 88% of the server's
+CPU per request. Loopback charges the server for part of the client's side
+too; with a separate client (the AWS pair above), the whole request cost
+2.53 us. mojo-http's own code is 0.45 us. Further gains for unpipelined
+requests have to come from fewer or cheaper system calls (io_uring,
+batched sends), not from the request path. Two workers were limited by the
+two-CPU client, so only CPU per request moved.

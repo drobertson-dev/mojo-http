@@ -3,6 +3,7 @@
 from std.ffi import external_call
 
 from .buffer import ByteBuf
+from .parser import byte
 
 
 def reason_phrase(code: Int) -> StaticString:
@@ -82,8 +83,8 @@ def unix_time_seconds() -> Int:
 
 
 def _two(mut out: ByteBuf, v: Int):
-    out.append_byte(UInt8(ord("0") + v // 10))
-    out.append_byte(UInt8(ord("0") + v % 10))
+    out.append_byte(byte["0"]() + UInt8(v // 10))
+    out.append_byte(byte["0"]() + UInt8(v % 10))
 
 
 def append_http_date(mut out: ByteBuf, unix_seconds: Int):
@@ -110,29 +111,39 @@ def append_http_date(mut out: ByteBuf, unix_seconds: Int):
     out.append(Int(WEEKDAYS.ptr()) + wd * 3, 3)
     out.append_str(", ")
     _two(out, d)
-    out.append_byte(UInt8(ord(" ")))
+    out.append_byte(byte[" "]())
     out.append(Int(MONTHS.ptr()) + (m - 1) * 3, 3)
-    out.append_byte(UInt8(ord(" ")))
+    out.append_byte(byte[" "]())
     out.append_int(y)
-    out.append_byte(UInt8(ord(" ")))
+    out.append_byte(byte[" "]())
     _two(out, secs // 3600)
-    out.append_byte(UInt8(ord(":")))
+    out.append_byte(byte[":"]())
     _two(out, (secs // 60) % 60)
-    out.append_byte(UInt8(ord(":")))
+    out.append_byte(byte[":"]())
     _two(out, secs % 60)
     out.append_str(" GMT")
 
 
+comptime DATE_CHECK_NS = 10_000_000
+"""How often `DateCache.update` reads the wall clock: at most every 10 ms
+of the executor's cached monotonic clock, not once per response."""
+
+
 struct DateCache(Movable):
-    """`Date: ...\\r\\n` line, recomputed at most once per second (per worker).
-    """
+    """`Date: ...\r\n` line, recomputed at most once per second (per worker),
+    and `ok_head`: the status line of a 200 with that Date line after it, the
+    start of most responses, copied in one piece."""
 
     var line: ByteBuf
+    var ok_head: ByteBuf
     var second: Int
+    var next_check: Int
 
     def __init__(out self):
         self.line = ByteBuf(64)
+        self.ok_head = ByteBuf(64)
         self.second = -1
+        self.next_check = 0
 
     def refresh(mut self, now_seconds: Int):
         if now_seconds == self.second:
@@ -142,3 +153,16 @@ struct DateCache(Movable):
         self.line.append_str("Date: ")
         append_http_date(self.line, now_seconds)
         self.line.append_str("\r\n")
+        self.ok_head.clear()
+        self.ok_head.append_str("HTTP/1.1 200 OK\r\n")
+        self.ok_head.append(self.line.read_ptr(), self.line.readable())
+
+    def update(mut self, monotonic_ns: Int):
+        """Refresh from the wall clock if `DATE_CHECK_NS` have passed since
+        the last read. The Date may lag the second by that much, which RFC
+        9110 allows (it is the time the message was generated, to the
+        second)."""
+        if monotonic_ns < self.next_check:
+            return
+        self.refresh(unix_time_seconds())
+        self.next_check = monotonic_ns + DATE_CHECK_NS

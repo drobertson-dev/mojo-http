@@ -51,8 +51,8 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.parser import eq_ignore_case, utf8_valid
-from mojo_http.http.response import reason_phrase, unix_time_seconds
+from mojo_http.http.parser import byte, eq_ignore_case, utf8_valid
+from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     Conn,
     ConnPtr,
@@ -1120,7 +1120,7 @@ def _simple(h: H2Ptr, i: Int, code: Int):
     sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
     sc[].resp_body.clear()
     sc[].resp_body.append_int(code)
-    sc[].resp_body.append_byte(UInt8(ord(" ")))
+    sc[].resp_body.append_byte(byte[" "]())
     sc[].resp_body.append_str(reason_phrase(code))
     sc[].resp_body.append_str("\n")
     _respond(h, i)
@@ -1167,7 +1167,7 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         num[].append_int(code)
         enc[].field(hb[], t[], Int(":status".ptr()), 7, num[].read_ptr(), num[].readable(), 8)
     var cx = _ctx(sc[].ctx)
-    cx[].date.refresh(unix_time_seconds())
+    cx[].date.update(exec_at(h[].ex)[].now())
     # The cached line is "Date: <29 characters>\r\n".
     enc[].field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, 33)
     if length >= 0:

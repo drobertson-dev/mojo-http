@@ -23,6 +23,7 @@ route added to the original afterwards reaches no worker.
 """
 
 from .app import App, AsyncHandler, Endpoint
+from .parser import byte
 from .server import Handler, Request, Response
 
 comptime _LIT = 0
@@ -156,17 +157,17 @@ struct Router(App):
         var n = pattern.byte_length()
         var first = len(self._segs) // 3
         var count = 0
-        var i = 1 if n > 0 and self._arena[p] == UInt8(ord("/")) else 0
+        var i = 1 if n > 0 and self._arena[p] == byte["/"]() else 0
         while i < n:
             var j = i
-            while j < n and self._arena[p + j] != UInt8(ord("/")):
+            while j < n and self._arena[p + j] != byte["/"]():
                 j += 1
             var lead = self._arena[p + i] if j > i else UInt8(0)
-            if lead == UInt8(ord(":")):
+            if lead == byte[":"]():
                 self._segs.append(_PARAM)
                 self._segs.append(p + i + 1)
                 self._segs.append(j - i - 1)
-            elif lead == UInt8(ord("*")):
+            elif lead == byte["*"]():
                 self._segs.append(_REST)
                 self._segs.append(p + i + 1)
                 self._segs.append(j - i - 1)
@@ -211,7 +212,7 @@ struct Router(App):
         add its parameters to `req`."""
         var r = self._routes[k]
         var base = Int(self._arena.unsafe_ptr())
-        var pos = 1 if n > 0 and _byte(path, 0) == UInt8(ord("/")) else 0
+        var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
         if r.seg_count == 0:
             return pos >= n
         for s in range(r.seg_count):
@@ -226,7 +227,7 @@ struct Router(App):
             if pos > n:
                 return False
             var j = pos
-            while j < n and _byte(path, j) != UInt8(ord("/")):
+            while j < n and _byte(path, j) != byte["/"]():
                 j += 1
             if kind == _LIT:
                 if not _same(path + pos, j - pos, base + off, sl):

@@ -16,7 +16,7 @@ splitting:
 Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 """
 
-from std.memory import alloc, dealloc, Layout
+from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
 comptime CR = UInt8(13)
 comptime LF = UInt8(10)
@@ -76,28 +76,68 @@ def utf8_valid(p: Int, n: Int) -> Bool:
     return True
 
 
+@always_inline
+def byte[c: StaticString]() -> UInt8:
+    """The ASCII byte `c` as a compile-time constant. On the release
+    compiler, `byte[":"]()` stays a call into the standard library at
+    run time, even on a literal; `byte[":"]()` is folded."""
+    comptime v = UInt8(ord(c))
+    return v
+
+
+comptime _TCHAR_LO = UInt64(0x03FF6CFA00000000)
+"""RFC 9110 token characters below 64, one bit each: ! # $ % & ' * + - .
+and the digits."""
+comptime _TCHAR_HI = UInt64(0x57FFFFFFC7FFFFFE)
+"""Token characters from 64 to 127: letters, ^ _ ` | ~."""
+
+
+@always_inline
 def _is_tchar(c: UInt8) -> Bool:
     """RFC 9110 token character."""
-    if c >= UInt8(ord("a")) and c <= UInt8(ord("z")):
-        return True
-    if c >= UInt8(ord("A")) and c <= UInt8(ord("Z")):
-        return True
-    if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
-        return True
-    return (
-        c == UInt8(ord("!")) or c == UInt8(ord("#")) or c == UInt8(ord("$"))
-        or c == UInt8(ord("%")) or c == UInt8(ord("&")) or c == UInt8(ord("'"))
-        or c == UInt8(ord("*")) or c == UInt8(ord("+")) or c == UInt8(ord("-"))
-        or c == UInt8(ord(".")) or c == UInt8(ord("^")) or c == UInt8(ord("_"))
-        or c == UInt8(ord("`")) or c == UInt8(ord("|")) or c == UInt8(ord("~"))
+    if c >= 128:
+        return False
+    var bits = _TCHAR_LO if c < 64 else _TCHAR_HI
+    return (bits >> UInt64(c & 63)) & 1 != 0
+
+
+comptime _ONES = UInt64(0x0101010101010101)
+comptime _HIGHS = UInt64(0x8080808080808080)
+
+
+@always_inline
+def load8(addr: Int) -> UInt64:
+    """Eight bytes at `addr`, any alignment (one load once compiled)."""
+    var w = UInt64(0)
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=w))),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+        count=8,
     )
+    return w
+
+
+@always_inline
+def printable8(w: UInt64) -> Bool:
+    """Whether all eight bytes are printable ASCII (0x20-0x7E): no CR, LF,
+    other control characters, DEL or bytes above 127. Word-at-a-time tests
+    for a byte below 0x20, a byte equal to 0x7F, and a high bit."""
+    var below = (w - 0x20 * _ONES) & ~w
+    var x = w ^ (0x7F * _ONES)
+    var del_ = (x - _ONES) & ~x
+    return ((below | del_ | w) & _HIGHS) == 0
+
+
+@always_inline
+def has_byte8(w: UInt64, b: UInt8) -> Bool:
+    """Whether any of the eight bytes equals `b`."""
+    var x = w ^ (UInt64(b) * _ONES)
+    return ((x - _ONES) & ~x & _HIGHS) != 0
 
 
 @always_inline
 def _lower(c: UInt8) -> UInt8:
-    if c >= UInt8(ord("A")) and c <= UInt8(ord("Z")):
-        return c + 32
-    return c
+    return c + 32 if c - byte["A"]() < 26 else c
 
 
 def eq_ignore_case(p: Int, n: Int, lit: StringSpan) -> Bool:
@@ -118,6 +158,10 @@ def find_head_end(p: Int, len: Int, from_pos: Int) -> Int:
     Callers pass the previous length minus 3 so bytes are scanned once."""
     var i = from_pos if from_pos > 0 else 0
     while i + 3 < len:
+        if i + 11 <= len and not has_byte8(load8(p + i + 3), LF):
+            # No LF in the next eight positions a terminator could end at.
+            i += 8
+            continue
         if _byte(p, i + 3) != LF:
             # Skip ahead: the terminator's last byte must be LF.
             i += 1
@@ -187,9 +231,9 @@ def _parse_decimal(p: Int, n: Int) -> Int:
     var i = 0
     while i < n:
         var c = _byte(p, i)
-        if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+        if c < byte["0"]() or c > byte["9"]():
             return -1
-        v = v * 10 + Int(c - UInt8(ord("0")))
+        v = v * 10 + Int(c - byte["0"]())
         i += 1
     return v
 
@@ -210,7 +254,7 @@ def _content_length_field(p: Int, off: Int, n: Int) -> Int:
     var i = 0
     while i <= n:
         var j = i
-        while j < n and _byte(p, off + j) != UInt8(ord(",")):
+        while j < n and _byte(p, off + j) != byte[","]():
             j += 1
         var s = off + i
         var l = j - i
@@ -228,7 +272,7 @@ def _has_token(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     var i = 0
     while i <= n:
         var j = i
-        while j < n and _byte(p, off + j) != UInt8(ord(",")):
+        while j < n and _byte(p, off + j) != byte[","]():
             j += 1
         var s = off + i
         var l = j - i
@@ -243,7 +287,7 @@ def _last_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     """Whether the last element of a comma-separated list is `token`."""
     var j = n
     var i = n - 1
-    while i >= 0 and _byte(p, off + i) != UInt8(ord(",")):
+    while i >= 0 and _byte(p, off + i) != byte[","]():
         i -= 1
     var s = off + i + 1
     var l = j - (i + 1)
@@ -297,20 +341,20 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     if i + 10 > end:
         return -400
     if not (
-        _byte(p, i) == UInt8(ord("H")) and _byte(p, i + 1) == UInt8(ord("T"))
-        and _byte(p, i + 2) == UInt8(ord("T")) and _byte(p, i + 3) == UInt8(ord("P"))
-        and _byte(p, i + 4) == UInt8(ord("/")) and _byte(p, i + 6) == UInt8(ord("."))
+        _byte(p, i) == byte["H"]() and _byte(p, i + 1) == byte["T"]()
+        and _byte(p, i + 2) == byte["T"]() and _byte(p, i + 3) == byte["P"]()
+        and _byte(p, i + 4) == byte["/"]() and _byte(p, i + 6) == byte["."]()
     ):
         return -400
     var major = _byte(p, i + 5)
     var minor = _byte(p, i + 7)
-    if major < UInt8(ord("0")) or major > UInt8(ord("9")) or minor < UInt8(ord("0")) or minor > UInt8(ord("9")):
+    if major < byte["0"]() or major > byte["9"]() or minor < byte["0"]() or minor > byte["9"]():
         return -400
     if _byte(p, i + 8) != CR or _byte(p, i + 9) != LF:
         return -400
-    if major != UInt8(ord("1")):
+    if major != byte["1"]():
         return -505
-    h.version_minor = 0 if minor == UInt8(ord("0")) else 1
+    h.version_minor = 0 if minor == byte["0"]() else 1
     h.keep_alive = h.version_minor == 1
     i += 10
 
@@ -331,9 +375,11 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
             return -400
         var name_len = i - n0
         i += 1
-        # value up to CRLF
+        # value up to CRLF: eight bytes at a time while plainly printable
         var v0 = i
         var vhigh = False
+        while i + 8 <= end and printable8(load8(p + i)):
+            i += 8
         while i < end and _byte(p, i) != CR:
             var c = _byte(p, i)
             if (c < UInt8(32) and c != HTAB) or c == UInt8(127):
@@ -355,27 +401,29 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         h.headers.append(v_off)
         h.headers.append(v_len)
         # framing / connection semantics
-        if eq_ignore_case(p + n0, name_len, "host"):
+        # Lengths first: most fields are none of these, and each check is
+        # a call.
+        if name_len == 4 and eq_ignore_case(p + n0, name_len, "host"):
             host_count += 1
-        elif eq_ignore_case(p + n0, name_len, "content-length"):
+        elif name_len == 14 and eq_ignore_case(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
             if v < 0 or (cl_seen and v != h.content_length):
                 return -400
             cl_seen = True
             h.content_length = v
-        elif eq_ignore_case(p + n0, name_len, "transfer-encoding"):
+        elif name_len == 17 and eq_ignore_case(p + n0, name_len, "transfer-encoding"):
             if te_seen:
                 return -400  # repeated field: chunked applied twice, or worse
             te_seen = True
             te_chunked_last = _last_token_is(p, v_off, v_len, "chunked")
             if te_chunked_last and not _only_token_is(p, v_off, v_len, "chunked"):
                 return -501  # e.g. "gzip, chunked": we do not decode gzip
-        elif eq_ignore_case(p + n0, name_len, "connection"):
+        elif name_len == 10 and eq_ignore_case(p + n0, name_len, "connection"):
             if _has_token(p, v_off, v_len, "close"):
                 conn_close = True
             if _has_token(p, v_off, v_len, "keep-alive"):
                 conn_keep_alive = True
-        elif eq_ignore_case(p + n0, name_len, "expect"):
+        elif name_len == 6 and eq_ignore_case(p + n0, name_len, "expect"):
             if eq_ignore_case(p + v_off, v_len, "100-continue"):
                 h.expect_continue = True
             else:
@@ -432,11 +480,11 @@ comptime _CH_DONE = 10
 
 @always_inline
 def _hex_value(c: UInt8) -> Int:
-    if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
-        return Int(c - UInt8(ord("0")))
+    if c >= byte["0"]() and c <= byte["9"]():
+        return Int(c - byte["0"]())
     var l = _lower(c)
-    if l >= UInt8(ord("a")) and l <= UInt8(ord("f")):
-        return Int(l - UInt8(ord("a"))) + 10
+    if l >= byte["a"]() and l <= byte["f"]():
+        return Int(l - byte["a"]()) + 10
     return -1
 
 
@@ -487,7 +535,7 @@ struct ChunkedDecoder(Movable):
                     i += 1
                 elif self.size_digits == 0:
                     return -400
-                elif c == UInt8(ord(";")) or c == SP or c == HTAB:
+                elif c == byte[";"]() or c == SP or c == HTAB:
                     self.state = _CH_EXT
                     i += 1
                 elif c == CR:

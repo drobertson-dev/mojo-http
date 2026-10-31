@@ -88,12 +88,15 @@ from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
     RequestHead,
+    byte,
     eq_ignore_case,
+    load8,
+    printable8,
     find_head_end,
     parse_complete_head,
     utf8_valid,
 )
-from .response import DateCache, reason_phrase, unix_time_seconds
+from .response import DateCache, reason_phrase
 from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
@@ -175,7 +178,9 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
 
 struct _Stats(Movable):
     """One worker's counters: written by that worker, read by `stats()`
-    from any thread (relaxed atomics)."""
+    from any thread (relaxed atomics). Padded to 128 bytes, the fields
+    written per request first, so that neighbouring workers' counters
+    never share a cache line."""
 
     var accepted: Atomic[Int]
     var closed: Atomic[Int]
@@ -187,8 +192,11 @@ struct _Stats(Movable):
     var s3xx: Atomic[Int]
     var s4xx: Atomic[Int]
     var s5xx: Atomic[Int]
+    var _pad: Array[Int, 6]
 
     def __init__(out self):
+        comptime assert size_of[Self]() == 128, "_Stats is padded to 128 bytes"
+        self._pad = Array[Int, 6](fill=0)
         self.accepted = Atomic[Int](0)
         self.closed = Atomic[Int](0)
         self.requests = Atomic[Int](0)
@@ -206,7 +214,9 @@ comptime _StatsPtr = Pointer[_Stats, MutUntrackedOrigin]
 
 @always_inline
 def _bump(mut a: Atomic[Int], n: Int):
-    _ = a.fetch_add[ordering=Ordering.RELAXED](n)
+    """Add to one of the worker's own counters. Only that worker writes
+    them, so a relaxed load and store suffice: no read-modify-write."""
+    a.store[ordering=Ordering.RELAXED](a.load[ordering=Ordering.RELAXED]() + n)
 
 
 @fieldwise_init
@@ -581,14 +591,18 @@ def _ctl(addr: Int) -> _CtlPtr:
 
 
 struct _CtlPool(Movable):
-    """One worker's control records (see above)."""
+    """One worker's control records (see above). Padded to 128 bytes: the
+    workers' pools sit side by side, and `free` changes on every request."""
 
     var free: Int
     var all: List[Int]
+    var _pad: Array[Int, 12]
 
     def __init__(out self):
+        comptime assert size_of[Self]() == 128, "_CtlPool is padded to 128 bytes"
         self.free = 0
         self.all = List[Int]()
+        self._pad = Array[Int, 12](fill=0)
 
     def __deinit__(deinit self):
         for k in range(len(self.all)):
@@ -746,7 +760,7 @@ struct Request(TrivialRegisterPassable):
         var n = t.byte_length()
         var i = 0
         var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-        while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
+        while i < n and bp[unsafe_offset=i] != byte["?"]():
             i += 1
         return _view(p, i)
 
@@ -756,7 +770,7 @@ struct Request(TrivialRegisterPassable):
         var n = t.byte_length()
         var i = 0
         var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-        while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
+        while i < n and bp[unsafe_offset=i] != byte["?"]():
             i += 1
         if i >= n:
             return _view(p, 0)
@@ -1031,6 +1045,8 @@ struct BodyRead:
 
 def _server_field(p: Int, n: Int) -> Bool:
     """A response field only the server sets (framing and connection)."""
+    if n != 7 and n != 10 and n != 14 and n != 16 and n != 17:
+        return False
     return (
         eq_ignore_case(p, n, "content-length")
         or eq_ignore_case(p, n, "transfer-encoding")
@@ -1044,10 +1060,17 @@ def _server_field(p: Int, n: Int) -> Bool:
 @always_inline
 def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
     """No CR/LF/NUL (response splitting); names must be tokens."""
-    for b in s.as_bytes():
+    var p = Int(s.unsafe_ptr())
+    var n = s.byte_length()
+    var i = 0
+    if not name:
+        # Printable ASCII is safe as it is: eight bytes at a time.
+        while i + 8 <= n and printable8(load8(p + i)):
+            i += 8
+    for b in s.as_bytes()[i:]:
         if b == UInt8(13) or b == UInt8(10) or b == UInt8(0):
             return False
-        if name and (b <= UInt8(32) or b == UInt8(ord(":")) or b >= UInt8(127)):
+        if name and (b <= UInt8(32) or b == byte[":"]() or b >= UInt8(127)):
             return False
     return s.byte_length() > 0 or not name
 
@@ -1557,10 +1580,13 @@ def _begin_response(c: ConnPtr, code: Int):
     pending there."""
     c[].head_made = True
     var ctx = _ctx(c[].ctx)
-    ctx[].date.refresh(unix_time_seconds())
+    ctx[].date.update(exec_at(ctx[].executor)[].now())
+    if code == 200:
+        c[].out.append(ctx[].date.ok_head.read_ptr(), ctx[].date.ok_head.readable())
+        return
     c[].out.append_str("HTTP/1.1 ")
     c[].out.append_int(code)
-    c[].out.append_byte(UInt8(ord(" ")))
+    c[].out.append_byte(byte[" "]())
     c[].out.append_str(reason_phrase(code))
     c[].out.append_str("\r\n")
     c[].out.append(ctx[].date.line.read_ptr(), ctx[].date.line.readable())
@@ -1659,7 +1685,7 @@ def _error_response(c: ConnPtr, code: Int):
     c[].resp_headers.append_str("Content-Type: text/plain\r\n")
     c[].resp_body.clear()
     c[].resp_body.append_int(code)
-    c[].resp_body.append_byte(UInt8(ord(" ")))
+    c[].resp_body.append_byte(byte[" "]())
     c[].resp_body.append_str(reason_phrase(code))
     c[].resp_body.append_str("\n")
     _assemble(c)

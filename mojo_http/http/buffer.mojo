@@ -106,7 +106,10 @@ struct ByteBuf(Movable):
         self._data = nd^
         self.cap = new_cap
 
+    @always_inline
     def append(mut self, src: Int, n: Int):
+        # Inlined, so the copy of a literal (most of a response head) has a
+        # constant length and compiles to plain moves.
         if n <= 0:
             return
         self.reserve(n)
@@ -127,17 +130,19 @@ struct ByteBuf(Movable):
 
     def append_int(mut self, v: Int):
         """Decimal ASCII."""
+        # Byte values are literal: `ord` on a literal isn't folded on the
+        # release compiler (see `parser.byte`), and this runs per response.
         if v == 0:
-            self.append_byte(UInt8(ord("0")))
+            self.append_byte(0x30)  # "0"
             return
         var x = v
         if x < 0:
-            self.append_byte(UInt8(ord("-")))
+            self.append_byte(0x2D)  # "-"
             x = -x
         var digits = Array[UInt8, 20](fill=0)
         var n = 0
         while x > 0:
-            digits[n] = UInt8(ord("0") + x % 10)
+            digits[n] = UInt8(0x30 + x % 10)
             x //= 10
             n += 1
         self.reserve(n)
@@ -149,14 +154,14 @@ struct ByteBuf(Movable):
     def append_hex(mut self, v: Int):
         """Lowercase hexadecimal ASCII (chunk sizes)."""
         if v == 0:
-            self.append_byte(UInt8(ord("0")))
+            self.append_byte(0x30)  # "0"
             return
         var digits = Array[UInt8, 16](fill=0)
         var n = 0
         var x = v
         while x > 0:
             var d = x & 0xF
-            digits[n] = UInt8(ord("0") + d) if d < 10 else UInt8(ord("a") + d - 10)
+            digits[n] = UInt8(0x30 + d) if d < 10 else UInt8(0x61 + d - 10)  # 0-9, a-f
             x >>= 4
             n += 1
         self.reserve(n)

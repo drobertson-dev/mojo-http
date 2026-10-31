@@ -2,7 +2,7 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from mojo_http.http.parser import ChunkedDecoder, RequestHead, parse_head
+from mojo_http.http.parser import ChunkedDecoder, RequestHead, _is_tchar, byte, find_head_end, has_byte8, load8, parse_head, printable8
 
 
 def parse(s: String, mut h: RequestHead) -> Int:
@@ -180,6 +180,58 @@ def test_chunked_errors() raises:
     assert_equal(decode("z\r\n", 100), "ERR400")
     assert_equal(decode("ffffffffffffffff\r\n", 100), "ERR413")
     assert_equal(decode("5\r\nhel", 100), "INCOMPLETE")
+
+
+def test_token_characters() raises:
+    # The bitmask matches RFC 9110's tchar for every byte value.
+    var punct = String("!#$%&'*+-.^_`|~")
+    for c in range(256):
+        var want = (
+            (c >= 0x30 and c <= 0x39)
+            or (c >= 0x41 and c <= 0x5A)
+            or (c >= 0x61 and c <= 0x7A)
+            or (c < 128 and punct.find(chr(c)) >= 0)
+        )
+        assert_equal(_is_tchar(UInt8(c)), want, String("byte ", c))
+    assert_equal(byte[":"](), UInt8(58))
+    assert_equal(byte["~"](), UInt8(126))
+
+
+def test_word_at_a_time_checks() raises:
+    # Every byte value at every position of an otherwise printable word.
+    var buf = List[UInt8](length=8, fill=UInt8(0x61))
+    var addr = Int(buf.unsafe_ptr())
+    for pos in range(8):
+        for b in range(256):
+            buf[pos] = UInt8(b)
+            var w = load8(addr)
+            assert_equal(printable8(w), b >= 0x20 and b <= 0x7E, String("printable8 byte ", b, " at ", pos))
+            assert_equal(has_byte8(w, 10), b == 10, String("has_byte8 byte ", b, " at ", pos))
+        buf[pos] = UInt8(0x61)
+    # Unaligned loads read the right bytes.
+    var s = String("0123456789abcdef")
+    assert_true(has_byte8(load8(Int(s.unsafe_ptr()) + 3), byte["a"]()))
+    assert_false(has_byte8(load8(Int(s.unsafe_ptr()) + 1), byte["a"]()))
+    _ = s.byte_length()  # keep `s` alive until its bytes have been read
+
+
+def test_head_end_at_every_offset() raises:
+    for k in range(48):
+        var head = String()
+        for _ in range(k):
+            head += "x"
+        head += "\r\n\r\nrest"
+        var p = Int(head.unsafe_ptr())
+        assert_equal(find_head_end(p, head.byte_length(), 0), k + 4, String("offset ", k))
+        # Fed in two pieces, as the server rescans: from the old length - 3.
+        var cut = k // 2 + 1
+        assert_equal(find_head_end(p, cut, 0), -1)
+        assert_equal(find_head_end(p, head.byte_length(), max(cut - 3, 0)), k + 4)
+        _ = head.byte_length()  # keep `head` alive until its bytes have been read
+    # Near misses: CR LF CR x, LF LF.
+    var miss = String("aaaaaaaaaa\r\n\rxbbbbbbbbbb\n\ncccccccc")
+    assert_equal(find_head_end(Int(miss.unsafe_ptr()), miss.byte_length(), 0), -1)
+    _ = miss.byte_length()
 
 
 def main() raises:
