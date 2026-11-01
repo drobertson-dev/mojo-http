@@ -739,8 +739,9 @@ the responses reads too, and the loop's own look a moment later picks up
 the stragglers in time for the same batch. Skipping the poll gained
 nothing measurable: the same throughput and CPU per request.
 
-**At a fixed rate** (`httpload -rate`, new: requests at fixed times,
-latency counted from when each was due), every build has the same p99
+**At a fixed rate** (`httpload -rate`, new, after mojo-native-http's
+matched-load runs: requests at fixed times, latency counted from when each
+was due), every build has the same p99
 below saturation: 0.40 ms at 8k requests a second, 0.77-0.83 ms at 12k.
 At 14k, the core is saturated: an inline turn costs more CPU per request
 at lower load (smaller batches), 71 us, so 14k is 99.8% of a core. There

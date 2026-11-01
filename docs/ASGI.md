@@ -55,6 +55,10 @@ What it does:
 `tests/asgi/launch_check.py` checks all of this from inside an
 application served from a venv.
 
+The launcher and [the GIL check](#the-gil-check) follow the design of
+mojo-native-http's ASGI runner (its `launcher.py` and `check_python`, from
+`bf585c2`); the code here is this project's own.
+
 ## Using every core
 
 Python code runs on as many threads as there are interpreters without a
