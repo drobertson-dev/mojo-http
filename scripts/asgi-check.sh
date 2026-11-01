@@ -187,6 +187,8 @@ launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2
 launched "launcher: a crashed process is replaced" launch-restart $((PORT + 15)) "" asgi_app:app tests/asgi --workers 2 -- \
     tests/asgi/restart_check.py "http://127.0.0.1:$((PORT + 15))" "$LOGS/asgi-launch-restart-server.log"
+launched "launcher: --host :: (IPv6 and IPv4)" launch-ipv6 $((PORT + 16)) "" asgi_app:app tests/asgi --host :: -- \
+    tests/asgi/ipv6_check.py $((PORT + 16))
 # A failed lifespan startup stops the server (its workers too), inline or not.
 if ! "$VENV/bin/python" -c "import uvloop" 2>/dev/null; then
     refused "--loop uvloop, without uvloop" loop-missing "" "uvloop isn't installed" asgi_app:app tests/asgi --loop uvloop

@@ -10,6 +10,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Tasks with join, yield and cooperative cancellation.
 - Timers and bounded channels.
 - Nonblocking TCP over kqueue (macOS) and epoll (Linux).
+- IPv4 and IPv6 (`::` takes both families). The peer's address of
+  either family reaches `Request.peer_host`, the access log, the proxy
+  trust lists (`fd00::/8`) and the ASGI `client`.
 
 **HTTP/1.1**
 - Strict request parsing (heads, bodies and chunked framing), with bounded

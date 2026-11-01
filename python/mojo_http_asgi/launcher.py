@@ -35,7 +35,8 @@ def parser():
         description="Serve an ASGI application (FastAPI, Starlette, ...) with mojo-http.",
     )
     p.add_argument("app", metavar="MODULE:APP", help="the application, as uvicorn takes it: main:app")
-    p.add_argument("--host", default="127.0.0.1", help="the address to listen on (default: 127.0.0.1)")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="the address to listen on, IPv4 or IPv6 (default: 127.0.0.1; :: for both families)")
     p.add_argument("--port", type=int, default=8000, help="the port (default: 8000)")
     p.add_argument(
         "--workers", type=int, default=1,

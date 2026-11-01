@@ -156,6 +156,8 @@ struct _Call(Movable):
     """The TCP peer: IPv4 address << 16 | port (0: unknown)."""
     var fwd_client: String
     """The client a trusted proxy named (empty: none)."""
+    var peer6: String
+    """An IPv6 peer's address (with `peer`'s port), else empty."""
     var fwd_scheme: Int
     """The scheme a trusted proxy named: 0 (none), SCHEME_HTTP or SCHEME_HTTPS."""
     var responded: Bool
@@ -249,6 +251,7 @@ struct _Call(Movable):
         self.queue = 0
         self.peer = 0
         self.fwd_client = String()
+        self.peer6 = String()
         self.fwd_scheme = 0
         self.responded = False
         self.lock = Atomic[Int](0)
@@ -469,6 +472,8 @@ def _new_call(req: Request, streams_in: Bool) -> Int:
     c[].queue = queue
     c[].max_body = q[].max_body
     c[].peer = (Int(req.peer_ip()) << 16) | req.peer_port()
+    if c[].peer >> 16 == 0 and c[].peer != 0:
+        c[].peer6 = req.peer_host()
     ref proxy = Pointer[ProxyHeaders, ImmUntrackedOrigin](unsafe_from_address=q[].proxy)[]
     if proxy.active():
         var said = proxy.resolve(req)
@@ -1121,8 +1126,8 @@ def _copy_bytes(api: _CApi, obj: PythonObject, mut out: List[UInt8]) raises:
 def _py_take(queue: PythonObject) raises -> PythonObject:
     """The queued requests, as tuples: (call, method, raw_path, query_string,
     headers, body, http_version, client, scheme, streams, subprotocols).
-    `client` is the TCP peer's address << 16 | port (0: unknown), or
-    (host, 0) from a trusted proxy; `scheme` 0 (the connection's), 1 (http)
+    `client` is the TCP peer's IPv4 address << 16 | port (0: unknown), an
+    IPv6 peer's (host, port), or (host, 0) from a trusted proxy; `scheme` 0 (the connection's), 1 (http)
     or 2 (https); `subprotocols`, the list a WebSocket request offered, or
     None for HTTP."""
     return _take(Int(py=queue))
@@ -1164,6 +1169,8 @@ def _take(queue: Int) raises -> PythonObject:
         var client = PythonObject(c[].peer)
         if c[].fwd_client.byte_length() > 0:
             client = Python.tuple(PythonObject(c[].fwd_client), 0)
+        elif c[].peer6.byte_length() > 0:
+            client = Python.tuple(PythonObject(c[].peer6), c[].peer & 0xFFFF)
         var protocols = PythonObject(None)
         if c[].ws:
             protocols = Python.list()

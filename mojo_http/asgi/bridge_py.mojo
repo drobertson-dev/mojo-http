@@ -363,7 +363,7 @@ class Bridge:
         if peer.__class__ is int:
             client = self.clients.get(peer) or (self.client(peer) if peer else None)
         else:
-            client = peer  # (host, 0), from a trusted proxy
+            client = peer  # (host, 0) from a trusted proxy, or an IPv6 (host, port)
         if subprotocols is not None:
             scheme = ("http" if proto == 1 else "https") if proto else self.scheme
             await self.websocket(cid, {

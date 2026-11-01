@@ -76,6 +76,8 @@ struct AccessLog[A: App](App):
             forwarded = self.proxy.resolve(req).client.copy()
         if forwarded.byte_length() > 0:
             self._add(forwarded)
+        elif req.peer_ip() == 0 and req.peer_port() != 0:
+            self._add(String("[", req.peer_host(), "]:", req.peer_port()))  # IPv6
         else:
             self._add(String(format_ipv4(req.peer_ip()), ":", req.peer_port()))
         self._add(" ")

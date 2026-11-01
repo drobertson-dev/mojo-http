@@ -1,7 +1,7 @@
 """BSD socket bindings (macOS and Linux) via `external_call`.
 
-Only what the runtime needs: IPv4 TCP sockets, nonblocking mode, the usual
-options, and `recv`/`send` (not `read`/`write`, which the stdlib already
+Only what the runtime needs: IPv4 and IPv6 TCP sockets, nonblocking mode,
+the usual options, and `recv`/`send` (not `read`/`write`, which the stdlib already
 declares with its own signatures; a mismatched redeclaration fails to link).
 All functions return the raw C result; callers read `errno()` on failure.
 """
@@ -13,6 +13,9 @@ from std.bit import byte_swap
 comptime socklen_t = c_uint
 
 comptime AF_INET = c_int(2)
+comptime AF_INET6 = c_int(platform_map["AF_INET6", linux=10, macos=30]())
+comptime IPPROTO_IPV6 = c_int(41)
+comptime IPV6_V6ONLY = c_int(platform_map["IPV6_V6ONLY", linux=26, macos=27]())
 comptime SOCK_STREAM = c_int(1)
 comptime IPPROTO_TCP = c_int(6)
 comptime TCP_NODELAY = c_int(1)
@@ -74,6 +77,198 @@ struct SockAddrIn(TrivialRegisterPassable):
         return byte_swap(self.addr_be)
 
 
+@fieldwise_init
+struct SockAddrIn6(TrivialRegisterPassable):
+    """`struct sockaddr_in6` (28 bytes; the struct pads to 32), also the
+    storage `accept` fills for either family: a `sockaddr_in` is its first
+    16 bytes, with the IPv4 address where `flowinfo` is. The first two
+    bytes are as in `SockAddrIn`."""
+
+    var len_family: UInt16
+    var port_be: UInt16
+    var flowinfo: UInt32
+    var hi_be: UInt64
+    """The address's first eight bytes, as loaded (network order)."""
+    var lo_be: UInt64
+    var scope_id: UInt32
+
+    @staticmethod
+    def ipv6(addr: Ipv6, port: Int) -> Self:
+        var lf: UInt16
+        comptime if CompilationTarget.is_macos():
+            lf = UInt16(28) | (UInt16(Int(AF_INET6)) << 8)
+        else:
+            lf = UInt16(Int(AF_INET6))
+        return Self(lf, byte_swap(UInt16(port)), 0, byte_swap(addr.hi), byte_swap(addr.lo), 0)
+
+    def family(self) -> Int:
+        comptime if CompilationTarget.is_macos():
+            return Int(self.len_family >> 8)
+        else:
+            return Int(self.len_family)
+
+    def port(self) -> Int:
+        return Int(byte_swap(self.port_be))
+
+    def ipv4_host_order(self) -> UInt32:
+        """The address of an AF_INET one."""
+        return byte_swap(self.flowinfo)
+
+    def address(self) -> Ipv6:
+        """The address of an AF_INET6 one."""
+        return Ipv6(byte_swap(self.hi_be), byte_swap(self.lo_be))
+
+
+@fieldwise_init
+struct Ipv6(TrivialRegisterPassable):
+    """An IPv6 address as two host-order halves: `hi` holds its first eight
+    bytes, most significant first."""
+
+    var hi: UInt64
+    var lo: UInt64
+
+    def mapped_ipv4(self) -> Int:
+        """The IPv4 address of an IPv4-mapped one (::ffff:a.b.c.d), else -1."""
+        if self.hi == 0 and (self.lo >> 32) == 0xFFFF:
+            return Int(self.lo & 0xFFFFFFFF)
+        return -1
+
+
+def parse_ipv6(text: StringSpan, mut out: Ipv6) -> Bool:
+    """An IPv6 address's text (RFC 4291 2.2: hex groups, one "::", an IPv4
+    tail) into `out`; False if malformed. No zone ("%eth0")."""
+    var b = text.as_bytes()
+    var n = len(b)
+    if n < 2 or n > 45:
+        return False
+    var groups = List[Int]()
+    var gap = -1
+    var i = 0
+    if b[0] == 58:
+        if b[1] != 58:
+            return False
+        gap = 0
+        i = 2
+    while i < n:
+        # A dotted IPv4 tail: two groups.
+        var j = i
+        var dots = False
+        while j < n and b[j] != 58:
+            dots = dots or b[j] == 46
+            j += 1
+        if dots:
+            if j != n:
+                return False
+            var v4 = parse_ipv4(text[byte=i:n])
+            if v4 < 0:
+                return False
+            groups.append(v4 >> 16)
+            groups.append(v4 & 0xFFFF)
+            i = n
+            break
+        if j == i or j - i > 4:
+            return False
+        var v = 0
+        for k in range(i, j):
+            var d = _hex(b[k])
+            if d < 0:
+                return False
+            v = v * 16 + d
+        groups.append(v)
+        i = j
+        if i < n:
+            i += 1  # the colon
+            if i < n and b[i] == 58:
+                if gap >= 0:
+                    return False
+                gap = len(groups)
+                i += 1
+            elif i == n:
+                return False  # a trailing single colon
+    if gap >= 0:
+        if len(groups) > 7:
+            return False
+        var full = List[Int]()
+        for k in range(gap):
+            full.append(groups[k])
+        for _ in range(8 - len(groups)):
+            full.append(0)
+        for k in range(gap, len(groups)):
+            full.append(groups[k])
+        groups = full^
+    if len(groups) != 8:
+        return False
+    var hi = UInt64(0)
+    var lo = UInt64(0)
+    for k in range(4):
+        hi = (hi << 16) | UInt64(groups[k])
+        lo = (lo << 16) | UInt64(groups[k + 4])
+    out = Ipv6(hi, lo)
+    return True
+
+
+def _hex(c: UInt8) -> Int:
+    if c >= 48 and c <= 57:
+        return Int(c) - 48
+    if c >= 97 and c <= 102:
+        return Int(c) - 87
+    if c >= 65 and c <= 70:
+        return Int(c) - 55
+    return -1
+
+
+def format_ipv6(addr: Ipv6) -> String:
+    """RFC 5952 text: lowercase, no leading zeros, the longest run of two
+    or more zero groups (the first, on a tie) as "::"; IPv4-mapped ones as
+    ::ffff:a.b.c.d."""
+    var v4 = addr.mapped_ipv4()
+    if v4 >= 0:
+        return "::ffff:" + format_ipv4(UInt32(v4))
+    var g = List[Int]()
+    for k in range(4):
+        g.append(Int((addr.hi >> UInt64(48 - 16 * k)) & 0xFFFF))
+    for k in range(4):
+        g.append(Int((addr.lo >> UInt64(48 - 16 * k)) & 0xFFFF))
+    var best = -1
+    var best_len = 1
+    var k = 0
+    while k < 8:
+        if g[k] == 0:
+            var e = k
+            while e < 8 and g[e] == 0:
+                e += 1
+            if e - k > best_len:
+                best = k
+                best_len = e - k
+            k = e
+        else:
+            k += 1
+    var out = String()
+    k = 0
+    while k < 8:
+        if k == best:
+            out += "::"
+            k += best_len
+            continue
+        if out.byte_length() > 0 and not out.endswith(":"):
+            out += ":"
+        out += _hex_group(g[k])
+        k += 1
+    return out^
+
+
+def _hex_group(v: Int) -> String:
+    var digits = "0123456789abcdef"
+    var out = String()
+    var started = False
+    for shift in range(12, -4, -4):
+        var d = (v >> shift) & 0xF
+        if d != 0 or started or shift == 0:
+            out += digits[byte=d : d + 1]
+            started = True
+    return out^
+
+
 def parse_ipv4(text: StringSpan) -> Int:
     """Dotted-quad to host-order address; -1 if malformed. `localhost` is
     accepted as 127.0.0.1."""
@@ -111,8 +306,8 @@ def format_ipv4(addr: UInt32) -> String:
 
 
 @always_inline
-def sys_socket() -> c_int:
-    return external_call["socket", c_int](AF_INET, SOCK_STREAM, c_int(0))
+def sys_socket(family: c_int = AF_INET) -> c_int:
+    return external_call["socket", c_int](family, SOCK_STREAM, c_int(0))
 
 
 @always_inline
@@ -147,14 +342,21 @@ def sys_bind(fd: c_int, addr: SockAddrIn) -> c_int:
 
 
 @always_inline
+def sys_bind6(fd: c_int, addr: SockAddrIn6) -> c_int:
+    var a = addr
+    return external_call["bind", c_int](fd, Pointer(to=a), socklen_t(28))
+
+
+@always_inline
 def sys_listen(fd: c_int, backlog: Int) -> c_int:
     return external_call["listen", c_int](fd, c_int(backlog))
 
 
 @always_inline
-def sys_accept(fd: c_int, mut peer: SockAddrIn) -> c_int:
-    """accept(2), with the peer's address in `peer`."""
-    var l = socklen_t(16)
+def sys_accept(fd: c_int, mut peer: SockAddrIn6) -> c_int:
+    """accept(2), with the peer's address in `peer`, of either family
+    (`SockAddrIn6.family`)."""
+    var l = socklen_t(28)
     var fd2 = external_call["accept", c_int](
         fd,
         Int(Pointer(to=peer)),
@@ -170,9 +372,16 @@ def sys_connect(fd: c_int, addr: SockAddrIn) -> c_int:
     return external_call["connect", c_int](fd, Pointer(to=a), socklen_t(16))
 
 
-def sys_getsockname(fd: c_int) -> SockAddrIn:
-    var out = SockAddrIn(0, 0, 0, 0)
-    var l = socklen_t(16)
+@always_inline
+def sys_connect6(fd: c_int, addr: SockAddrIn6) -> c_int:
+    var a = addr
+    return external_call["connect", c_int](fd, Pointer(to=a), socklen_t(28))
+
+
+def sys_getsockname(fd: c_int) -> SockAddrIn6:
+    """Either family's (`SockAddrIn6.family`); the port is in the same place."""
+    var out = SockAddrIn6(0, 0, 0, 0, 0, 0)
+    var l = socklen_t(28)
     _ = external_call["getsockname", c_int](fd, Pointer(to=out), Pointer(to=l))
     return out
 

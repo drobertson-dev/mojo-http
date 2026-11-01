@@ -24,25 +24,34 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.sys.info import CompilationTarget
 
 from mojo_http.platform.socket import (
+    AF_INET,
+    AF_INET6,
     ECONNREFUSED,
     ECONNRESET,
     EAGAIN,
     EINPROGRESS,
     EINTR,
+    IPPROTO_IPV6,
+    IPV6_V6ONLY,
+    Ipv6,
     SHUT_WR,
     SOL_SOCKET,
     SO_ERROR,
     SO_REUSEADDR,
     SO_REUSEPORT,
     SockAddrIn,
+    SockAddrIn6,
     errno,
     parse_ipv4,
+    parse_ipv6,
     prepare_stream_socket,
     set_nonblocking,
     sys_accept,
     sys_bind,
+    sys_bind6,
     sys_close,
     sys_connect,
+    sys_connect6,
     sys_getpeername,
     sys_getsockname,
     sys_getsockopt_int,
@@ -339,21 +348,45 @@ def _adopt_socket(fd: c_int, executor: Int) -> TcpStream:
     return TcpStream(src, src_at(src)[].gen)
 
 
+comptime _IPV6 = -2
+"""`Connect.ip` for an IPv6 address (in `Connect.v6`)."""
+
+
+def _unbracket(host: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
+    """An IPv6 literal without the brackets a URL puts around it."""
+    var n = host.byte_length()
+    var view = StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(host.unsafe_ptr())), length=n
+        )
+    )
+    if n >= 2 and host.as_bytes()[0] == 91 and host.as_bytes()[n - 1] == 93:
+        return view[byte = 1 : n - 1]
+    return view
+
+
 @no_inline
 def _listen_socket(
     host: StringSpan, port: Int, backlog: Int, reuse_port: Bool
 ) raises -> c_int:
-    """A bound, listening, nonblocking IPv4 socket (not registered)."""
-    var ip = parse_ipv4(host)
-    if ip < 0:
-        raise Error("invalid IPv4 address: ", host)
-    var fd = sys_socket()
+    """A bound, listening, nonblocking socket (not registered): IPv4 for a
+    dotted quad or `localhost`, IPv6 for an IPv6 literal (brackets
+    optional). On `::` IPv4 clients connect too, as IPv4-mapped peers."""
+    var v6 = Ipv6(0, 0)
+    var six = parse_ipv6(_unbracket(host), v6)
+    var ip = -1 if six else parse_ipv4(host)
+    if not six and ip < 0:
+        raise Error("invalid IP address: ", host)
+    var fd = sys_socket(AF_INET6 if six else AF_INET)
     if fd < 0:
         raise Error("socket() failed: errno ", errno())
     _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)
     if reuse_port:
         _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1)
-    if sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port)) != 0:
+    if six:
+        _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0)
+    var bound = sys_bind6(fd, SockAddrIn6.ipv6(v6, port)) if six else sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port))
+    if bound != 0:
         var e = errno()
         _ = sys_close(fd)
         raise Error("bind(", host, ":", port, ") failed: errno ", e)
@@ -464,13 +497,23 @@ def _accept_step(src: Int, gen: Int, resumed: Bool) -> Int:
     while True:
         if not s[].readable:
             return io_begin_wait[False](src, -1)
-        var peer = SockAddrIn(0, 0, 0, 0)
+        var peer = SockAddrIn6(0, 0, 0, 0, 0, 0)
         var fd = sys_accept(Int32(s[].fd), peer)
         if fd >= 0:
             var st = _adopt_socket(fd, s[].executor)
             if st.src == 0:
                 return ERR_CLOSED
-            src_at(st.src)[].peer = (Int(peer.addr_host_order()) << 16) | peer.port()
+            var a = src_at(st.src)
+            if peer.family() == Int(AF_INET6):
+                var addr = peer.address()
+                var v4 = addr.mapped_ipv4()
+                if v4 >= 0:
+                    a[].peer = (v4 << 16) | peer.port()
+                else:
+                    a[].peer = peer.port()
+                    a[].peer6 = addr
+            else:
+                a[].peer = (Int(peer.ipv4_host_order()) << 16) | peer.port()
             return st.src
         var e = errno()
         if e == EAGAIN:
@@ -520,12 +563,13 @@ struct ConnectResult(TrivialRegisterPassable):
 
 
 @no_inline
-def _start_connect(ip: Int, port: Int, executor: Int) -> Int:
+def _start_connect(ip: Int, v6: Ipv6, port: Int, executor: Int) -> Int:
     """Create a socket, start connecting and register it. Returns the source
-    address (> 0; `connecting` set if still in progress) or an error code."""
-    if ip < 0:
+    address (> 0; `connecting` set if still in progress) or an error code.
+    `ip` is IPv4, or `_IPV6` for `v6`."""
+    if ip < 0 and ip != _IPV6:
         return ERR_BAD_ADDRESS
-    var fd = sys_socket()
+    var fd = sys_socket(AF_INET6 if ip == _IPV6 else AF_INET)
     if fd < 0:
         return errno_code(errno())
     if not prepare_stream_socket(fd):
@@ -534,7 +578,7 @@ def _start_connect(ip: Int, port: Int, executor: Int) -> Int:
         return errno_code(e)
     # Start connecting before registering: kqueue rejects write interest on a
     # socket that is neither connected nor connecting.
-    var rc = sys_connect(fd, SockAddrIn.ipv4(UInt32(ip), port))
+    var rc = sys_connect6(fd, SockAddrIn6.ipv6(v6, port)) if ip == _IPV6 else sys_connect(fd, SockAddrIn.ipv4(UInt32(ip), port))
     var e = 0 if rc == 0 else errno()
     if rc != 0 and e != EINPROGRESS and e != EINTR:
         _ = sys_close(fd)
@@ -561,6 +605,7 @@ struct _ConnectOp(Movable):
     holds this address and a status code across suspensions."""
 
     var ip: Int
+    var v6: Ipv6
     var port: Int
     var executor: Int
     var deadline: Int
@@ -572,6 +617,7 @@ struct _ConnectOp(Movable):
     def __init__(
         out self,
         ip: Int,
+        v6: Ipv6,
         port: Int,
         executor: Int,
         deadline: Int,
@@ -579,6 +625,7 @@ struct _ConnectOp(Movable):
         retry_delay_ns: Int,
     ):
         self.ip = ip
+        self.v6 = v6
         self.port = port
         self.executor = executor
         self.deadline = deadline
@@ -593,11 +640,11 @@ comptime _OpPtr = Pointer[_ConnectOp, MutUntrackedOrigin]
 
 @no_inline
 def _connect_op_new(
-    ip: Int, port: Int, executor: Int, deadline: Int, attempts: Int, delay_ns: Int
+    ip: Int, v6: Ipv6, port: Int, executor: Int, deadline: Int, attempts: Int, delay_ns: Int
 ) -> Int:
     var a = alloc(Layout[_ConnectOp].single())
     a.unsafe_ptr().unsafe_write(
-        _ConnectOp(ip, port, executor, deadline, attempts, delay_ns)
+        _ConnectOp(ip, v6, port, executor, deadline, attempts, delay_ns)
     )
     return Int(a^.unsafe_leak())
 
@@ -631,7 +678,7 @@ def _connect_step(op_addr: Int, resumed: Bool) -> Int:
         if op[].phase == 0:
             if op[].deadline >= 0 and op[].deadline <= exec_at(op[].executor)[].now():
                 return ERR_TIMED_OUT
-            var r = _start_connect(op[].ip, op[].port, op[].executor)
+            var r = _start_connect(op[].ip, op[].v6, op[].port, op[].executor)
             if r < 0:
                 return _connect_retry_or_fail(op, r)
             op[].src = r
@@ -671,6 +718,8 @@ def _connect_finish(op_addr: Int, code: Int) -> ConnectResult:
 
 struct Connect:
     var ip: Int
+    """IPv4, `_IPV6` for `v6`, or -1 for an address that didn't parse."""
+    var v6: Ipv6
     var port: Int
     var executor: Int
     var deadline: Int
@@ -680,6 +729,7 @@ struct Connect:
     def __init__(
         out self,
         ip: Int,
+        v6: Ipv6,
         port: Int,
         executor: Int,
         deadline: Int,
@@ -687,6 +737,7 @@ struct Connect:
         retry_delay_ns: Int,
     ):
         self.ip = ip
+        self.v6 = v6
         self.port = port
         self.executor = executor
         self.deadline = deadline
@@ -696,7 +747,7 @@ struct Connect:
     @always_inline
     def __await__(self) -> ConnectResult:
         var op = _connect_op_new(
-            self.ip, self.port, self.executor, self.deadline, self.attempts, self.retry_delay_ns
+            self.ip, self.v6, self.port, self.executor, self.deadline, self.attempts, self.retry_delay_ns
         )
         var code = _connect_step(op, False)
         while code == IO_PENDING:
@@ -717,9 +768,13 @@ def connect(
     With `attempts > 1`, refused/reset attempts (e.g. a full listen backlog)
     are retried after `retry_delay_ms`. Prefer this over a retry loop in the
     caller: on Mojo 1.1.0 and 1.2.0 a struct result reassigned inside a suspending loop
-    can come back corrupted (probes/repros/r01)."""
+    can come back corrupted (probes/repros/r01). `host` is IPv4 (or
+    `localhost`) or IPv6 (brackets optional)."""
+    var v6 = Ipv6(0, 0)
+    var ip = _IPV6 if parse_ipv6(_unbracket(host), v6) else parse_ipv4(host)
     return Connect(
-        parse_ipv4(host),
+        ip,
+        v6,
         port,
         Int(current_executor()),
         deadline_ns,

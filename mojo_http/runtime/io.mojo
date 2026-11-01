@@ -21,7 +21,7 @@ from std.os import abort
 
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
-from mojo_http.platform.socket import sys_close
+from mojo_http.platform.socket import Ipv6, sys_close
 from .task import WaitToken, WAKE_NOTIFY
 
 
@@ -55,7 +55,9 @@ struct IoSource(Movable):
     their suspension (docs/ASYNC-ENVELOPE.md)."""
     var peer: Int
     """An accepted connection's peer: its IPv4 address (host order) << 16
-    | its port; 0 if unknown."""
+    | its port; 0 if unknown. An IPv6 peer has only its port here, and its
+    address in `peer6` (an IPv4-mapped one is IPv4)."""
+    var peer6: Ipv6
 
     def __init__(out self):
         self.gen = 1
@@ -78,6 +80,7 @@ struct IoSource(Movable):
         self.has_write = False
         self.w_done = 0
         self.peer = 0
+        self.peer6 = Ipv6(0, 0)
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -160,6 +163,7 @@ struct IoDriver(Movable):
         s[].has_write = want_write
         s[].w_done = 0
         s[].peer = 0
+        s[].peer6 = Ipv6(0, 0)
         s[].executor = executor
         if not self.poller.register(fd, addr, want_write):
             self._recycle(addr)

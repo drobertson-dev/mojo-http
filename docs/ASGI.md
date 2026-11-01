@@ -27,6 +27,8 @@ The application, its packages and its environment stay as they are
 `mojo-http` command (standard library only). It takes uvicorn's common
 options:
 - **`APP`**, `--host` (default 127.0.0.1), `--port` (8000), `--app-dir`.
+  The host is IPv4 or IPv6 (`::1`, brackets optional); `::` takes IPv4
+  clients too, whose `client` is then their IPv4 address.
 - **`--workers N`:** N processes, each with its own interpreter and
   application, as in uvicorn.
 - **`--worker-mode thread`:** N event loops on threads of one
@@ -398,7 +400,8 @@ passes them on; `serve_asgi` takes them as arguments.
   `root_path` `/api`, as in uvicorn, so the URLs it generates include it.
 - **Proxy headers.** On by default, as in uvicorn: when the TCP peer is in
   `--forwarded-allow-ips` (default `$FORWARDED_ALLOW_IPS`, else 127.0.0.1;
-  addresses, networks such as `10.0.0.0/8`, or `*` for every peer):
+  addresses, networks such as `10.0.0.0/8` or `fd00::/8`, or `*` for
+  every peer):
   - **`X-Forwarded-For`:** the client is its rightmost address that isn't
     a trusted proxy (each proxy appends the address it got the request
     from), or the leftmost if all are; port 0. A malformed address
@@ -408,9 +411,7 @@ passes them on; `serve_asgi` takes them as arguments.
 
   The worker resolves both before the request reaches Python
   (`mojo_http/http/proxy.mojo`, `ProxyHeaders`); the policy follows
-  mojo-native-http's runner. `--no-proxy-headers` ignores them. The
-  listener is IPv4, so IPv6 entries in the list never match; a forwarded
-  client may be IPv6.
+  mojo-native-http's runner. `--no-proxy-headers` ignores them.
 - **The access log** (`--access-log`) is mojo-http's `AccessLog`: a line
   per request on standard output, written when the server is done with
   it. The client comes first, as the scope has it:
@@ -486,4 +487,5 @@ use a second core, and inline still matches it on one: at 64 connections,
   process (a migration, say) needs `loops=1`, or processes.
 - **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2, and no
   compression ([above](#what-the-application-sees)).
-- **IPv4 only:** the listener, and so `client`, is IPv4.
+- **No Unix-domain sockets yet** (uvicorn's `--uds`): agreeing its name
+  with mojo-native-http first.

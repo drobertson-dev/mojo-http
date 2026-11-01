@@ -63,7 +63,7 @@ from mojo_http.net.transport import (
     transport_ops,
 )
 from mojo_http.platform.clock import monotonic_ns
-from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, sys_peek
+from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.tls.session import H2_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
@@ -407,7 +407,9 @@ struct Conn(Movable):
     var peer: Int
     """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
     here because the socket's record is recycled when it closes, which can
-    be before the request is over (`App.on_response`)."""
+    be before the request is over (`App.on_response`). An IPv6 peer: its
+    port, and its address in `peer6`."""
+    var peer6: Ipv6
     var unread: Bool
     """An error was answered before the request was read completely."""
     var shut: Bool
@@ -512,6 +514,7 @@ struct Conn(Movable):
         self.peer_eof = False
         self.watch_off = False
         self.peer = src_at(src)[].peer if src != 0 else 0
+        self.peer6 = src_at(src)[].peer6 if src != 0 else Ipv6(0, 0)
         self.unread = False
         self.shut = False
         self.linger_left = 0
@@ -831,8 +834,24 @@ struct Request(TrivialRegisterPassable):
     def peer_ip(self) -> UInt32:
         """The IPv4 address (host order) of the client's end of the TCP
         connection, which may be a proxy's (`ProxyHeaders` reads what a
-        trusted proxy forwarded); 0 if unknown. `format_ipv4` makes text."""
+        trusted proxy forwarded); 0 if unknown or IPv6 (`peer_ipv6`).
+        `format_ipv4` makes text; `peer_host` is the text of either."""
         return UInt32(self._peer() >> 16)
+
+    def peer_ipv6(self) -> Ipv6:
+        """The IPv6 address of the client's end of the TCP connection, when
+        it is one (an IPv4-mapped one is IPv4: `peer_ip`); else zero."""
+        var a = self._c()
+        return _conn(a)[].peer6 if a != 0 else Ipv6(0, 0)
+
+    def peer_host(self) -> String:
+        """The client's end of the TCP connection as text: a dotted quad, or
+        an IPv6 address (RFC 5952, without brackets); empty if unknown."""
+        var v6 = self.peer_ipv6()
+        if v6.hi != 0 or v6.lo != 0:
+            return format_ipv6(v6)
+        var ip = self.peer_ip()
+        return format_ipv4(ip) if ip != 0 else String()
 
     def peer_port(self) -> Int:
         """The port of the client's end of the TCP connection; 0 if unknown."""
