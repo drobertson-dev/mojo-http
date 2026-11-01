@@ -5,8 +5,8 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$ROOT/build"
-for tool in echoload echoserver httpload httpserver h2load; do
+for tool in echoload echoserver httpload httpserver h2load wsload; do
     go build -C "$ROOT/bench/tools" -o "$ROOT/build/$tool" "./$tool"
 done
 clang -O2 -Wall "$ROOT/bench/tools/syscall_contention.c" -o "$ROOT/build/syscall_contention"
-echo "built: echoload echoserver httpload httpserver h2load syscall_contention (in build/)"
+echo "built: echoload echoserver httpload httpserver h2load wsload syscall_contention (in build/)"

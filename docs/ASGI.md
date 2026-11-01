@@ -448,6 +448,16 @@ connections), inline bridge processes lead:
 | Granian | 38.7k | 26.1k | 3.6 / 5.0 ms |
 | **bridge, inline, 4 processes** | **55.4k** | **56.1k** | **1.9 / 1.6 ms** |
 
+**WebSockets,** on one core, an echo through FastAPI, 64 connections
+(messages a second; [bench/README.md](../bench/README.md#websockets-in-the-bridge-against-uvicorn-and-granian-2026-11-01)):
+
+| One core, FastAPI echo | 32 B text | 16 KiB binary |
+|---|---|---|
+| uvicorn, `--ws websockets-sansio` | 49-52k | 37-38k |
+| uvicorn, `--ws websockets` | 34k | 25-26k |
+| Granian | 29-30k | 26-28k |
+| **bridge, inline** | **81k** | **47-48k** |
+
 **One process with spare cores:** a worker thread (`inline=0`) lets HTTP
 use a second core, and inline still matches it on one: at 64 connections,
 16.0k GET against 15.6k on AWS, at 62 us of CPU per request against 72

@@ -43,6 +43,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Limits: message size, 4096 fragments, and a time limit per message
   (`ws_message_timeout_ms`). Subprotocol offers are validated, and handlers
   can send pings.
+- Unmasking eight bytes at a time: 9 us less per 16 KiB message
+  received (bench/README.md).
 - `WebSocket.check()` (the handshake's verdict before accepting),
   `offered()` (the subprotocols offered) and `end_code()` (how it ended,
   the core's own close codes included).

@@ -450,7 +450,10 @@ def websockets(r, srv, caps):
     with r.guard("websocket.misuse_raises"):
         c = ws("/ws/errors")
         op, data = c.message()
-        r.check("websocket.misuse_raises", json.loads(data) == ["ValueError"] * 6, data.decode())
+        if op == 8:
+            r.check("websocket.misuse_raises", False, f"{c.status}, then a close {data}")
+        else:
+            r.check("websocket.misuse_raises", json.loads(data) == ["ValueError"] * 6, data.decode())
         c.s.close()
     # A client that reads nothing: the application's sends stop at a
     # bounded backlog, and go on once it reads.
@@ -470,7 +473,9 @@ def websockets(r, srv, caps):
         r.check("websocket.backpressure", stalled is not None and stalled < 512 and got == 600,
                 f"{stalled} sent of 600 while the client read nothing; then {got} read")
         c.s.close()
-    # An invalid handshake (no key) never reaches the application.
+    # An invalid handshake never reaches the application: no key is a 400;
+    # another version is an error, a 426 or a 400 (RFC 6455, 4.2.2: "an
+    # appropriate HTTP error code (such as 426 Upgrade Required)").
     with r.guard("websocket.bad_handshake"):
         s = srv.socket()
         s.sendall(b"GET /ws/echo/bad HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -480,7 +485,7 @@ def websockets(r, srv, caps):
         s2.sendall(b"GET /ws/echo/bad HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    + b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n")
         status2, _ = read_response(s2.makefile("rb"))
-        r.check("websocket.bad_handshake", status == 400 and status2 == 426, f"{status} {status2}")
+        r.check("websocket.bad_handshake", status == 400 and status2 in (400, 426), f"{status} {status2}")
         s.close()
         s2.close()
 

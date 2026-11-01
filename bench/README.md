@@ -844,3 +844,49 @@ rounds:
 
 Five streaming rounds matched main; three were near 63 us. So the cost is
 at most about 1.5% on average, and none in the median.
+
+## WebSockets in the bridge against uvicorn and Granian (2026-11-01)
+
+The dev box, one core for the server (`taskset -c 0`), the load generator
+on the other three: `bench/tools/wsload` (new; Go, standard library), each
+connection sending a message and waiting for its echo, 2 s of warm-up and
+8 s measured. The same application on every server
+(`bench/tools/ws-bench/app.py`): a raw ASGI echo, and FastAPI's
+`receive_text`/`send_text` (`receive_bytes`/`send_bytes` for binary).
+CPython 3.14.10 and uvloop 0.23.0 for all:
+- **the bridge:** inline, one worker;
+- **uvicorn 0.54.0** with httptools, `--ws websockets` (websockets 17.4)
+  and `--ws websockets-sansio`;
+- **Granian 2.8.7** (`--interface asgi --loop uvloop`).
+
+Two to three interleaved rounds each, no errors in any run; ranges across
+rounds, with CPU per message.
+
+| Raw ASGI echo | bridge | uvicorn, sansio | uvicorn, websockets | Granian |
+|---|---|---|---|---|
+| 32 B text, 64 conns | **94.7-96.4k**, p99 0.71-0.73 ms, 10.4 us | 55.5-61.1k, 1.11-1.20 ms, 16.4-18.0 us | 36.2-36.4k, 1.80-1.82 ms, 27.6 us | 30.3-31.4k, 2.98-3.09 ms, 32-33 us |
+| 32 B text, 256 conns | **90.1-90.4k**, 3.03 ms, 11.0 us | 54.4-55.4k, 4.77-4.91 ms, 18.2 us | 33.1-34.0k, 8.3-8.8 ms | 50.1-51.0k, 7.4-7.5 ms, 19.8 us |
+| 16 KiB binary, 64 conns | **52.4-53.5k**, 1.23-1.30 ms, 18.7-19.1 us | 41.3-44.1k, 1.54-1.63 ms, 22.6-24.2 us | 27.2-27.6k | 28.7-30.5k |
+
+| FastAPI echo | bridge | uvicorn, sansio | uvicorn, websockets | Granian |
+|---|---|---|---|---|
+| 32 B text, 64 conns | **80.8-81.6k**, p99 0.82-0.85 ms, 12.3 us | 49.1-52.4k, 1.27-1.36 ms, 19.1-20.4 us | 33.8-34.4k, 29.0-29.5 us | 29.0-29.9k, 33.4-34.5 us |
+| 32 B text, 256 conns | **77.8-78.5k**, 3.47-3.52 ms, 12.7 us | 48.1-49.3k, 5.60-5.65 ms, 20.5 us | 31.3-31.8k | 45.6-48.2k, 20.8-21.9 us |
+| 16 KiB binary, 64 conns | **46.7-47.6k**, 1.42-1.46 ms, 21.0-21.4 us | 37.2-38.3k, 1.74-1.79 ms, 26.1-26.9 us | 24.6-25.7k | 26.0-27.6k |
+
+- **Small messages:** the bridge serves 1.6 times what uvicorn's fastest
+  WebSocket implementation does, raw or through FastAPI, with a p99
+  35-40% lower. The protocol (framing, unmasking, the writes) runs in
+  Mojo; Python builds each message's dict and runs the application.
+- **16 KiB messages** were the bridge's weak spot at first: 35.1-35.7k
+  raw (28 us a message) and 32.1-33.1k through FastAPI, behind sansio's
+  41-44k and 37-38k. The cost was mojo-http's own unmasking, byte by
+  byte, with a variable shift per byte. Unmasking eight bytes at a time
+  (`websocket.mojo`'s `_unmask`; native WebSocket handlers gain the same)
+  took 9 us off each 16 KiB message: 52-53k raw, 1.27 times sansio, and
+  47k through FastAPI, 1.24 times. Small messages didn't change
+  (95.4-96.2k before and after).
+- **uvicorn's two implementations** differ by 1.6 times: `websockets-sansio`
+  drives websockets' protocol parser from uvicorn's own transport code;
+  `websockets` (the older one, which uvicorn says it will retire) runs the
+  library's asyncio protocol, with tasks of its own.

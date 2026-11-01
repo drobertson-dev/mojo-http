@@ -9,7 +9,7 @@ from std.time import monotonic
 
 from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.websocket import accept_value, base64, close_code_ok, has_token, sha1
+from mojo_http.http.websocket import _unmask, accept_value, base64, close_code_ok, has_token, sha1
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns
 
@@ -67,6 +67,24 @@ def test_tokens_and_codes() raises:
         assert_true(close_code_ok(code), String(code))
     for code in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000]:
         assert_false(close_code_ok(code), String(code))
+
+
+def test_unmask_matches_bytewise() raises:
+    # Every length to 40 and every phase, at odd addresses too, against the
+    # byte-by-byte definition (RFC 6455, 5.3).
+    var mask = 0x9C2B7E15
+    for n in range(41):
+        for phase in range(4):
+            for off in range(3):
+                var data = List[UInt8]()
+                for i in range(n + off):
+                    data.append(UInt8((i * 37 + 11) & 0xFF))
+                var want = data.copy()
+                for i in range(n):
+                    want[off + i] ^= UInt8((mask >> (8 * ((phase + i) & 3))) & 0xFF)
+                _unmask(Int(data.unsafe_ptr()) + off, n, mask, phase)
+                for i in range(n + off):
+                    assert_equal(Int(data[i]), Int(want[i]), String("n=", n, " phase=", phase, " off=", off, " i=", i))
 
 
 # ------------------------------------------------------------ the server

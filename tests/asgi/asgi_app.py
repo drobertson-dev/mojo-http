@@ -37,7 +37,11 @@ async def websocket(scope, receive, send):
         # Echoes messages until the client closes; records how it ended.
         await send({"type": "websocket.accept", "subprotocol": params.get("protocol")})
         while True:
-            message = await receive()
+            try:
+                message = await receive()
+            except Exception as error:
+                received[name] = type(error).__name__
+                raise
             if message["type"] == "websocket.disconnect":
                 received[name] = [message["code"], message.get("reason", "")]
                 return
@@ -73,7 +77,11 @@ async def websocket(scope, receive, send):
         await send({"type": "websocket.accept"})
         await send({"type": "websocket.send", "text": "bye"})
         await send({"type": "websocket.close", "code": 4001, "reason": "done here"})
-        message = await receive()
+        try:
+            message = await receive()
+        except Exception as error:
+            received[name] = type(error).__name__
+            raise
         received[name] = [message["type"], message.get("code")]
     elif path.startswith("/ws/errors"):
         # Each misuse raises; then the WebSocket still works.
@@ -100,7 +108,11 @@ async def websocket(scope, receive, send):
     elif path.startswith("/ws/after-close"):
         # Sends once the client has gone raise OSError (spec 2.4).
         await send({"type": "websocket.accept"})
-        message = await receive()
+        try:
+            message = await receive()
+        except Exception as error:
+            received[name] = type(error).__name__
+            raise
         try:
             await send({"type": "websocket.send", "text": "late"})
             received[name] = "sent"

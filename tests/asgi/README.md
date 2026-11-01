@@ -72,3 +72,31 @@ The harness supplies the server-side evidence: which server, its build and
 binary hashes, the interpreter, the GIL and the transport.
 mojo-native-http's `tests/compat/asgi-servers.json` is the proposed server
 table.
+
+## The WebSocket cases against other servers (2026-11-01)
+
+The 20 `websocket.*` cases, run against other ASGI servers serving the
+same fixture on the Linux dev box (CPython 3.14.10). Some cases check
+ASGI's or RFC 6455's rules; others check the policy mojo-http and
+mojo-native-http share where the spec leaves a choice. The other servers
+differ on those, as expected.
+
+| Server | Passed | Failed |
+|---|---|---|
+| mojo-http's bridge | 20 | none |
+| uvicorn 0.54.0, `--ws websockets-sansio` | 16 | after the accept, returning or failing drops the TCP connection, with no close frame; a dropped client is 1005, not 1006; misuse isn't refused |
+| uvicorn 0.54.0, `--ws wsproto` | 15 | as sansio; the scope's headers lack sec-websocket-protocol |
+| uvicorn 0.54.0, `--ws websockets` | 14 | as sansio, but a dropped client is 1006; no `websocket.disconnect` within 2 s after either side's close |
+| Hypercorn 0.18.0 | 15 | returning after the accept closes with 1011; the client's clean close reaches the application as 1006, the application's as 1000; `send()` after a disconnect doesn't raise; misuse isn't refused |
+| Granian 2.8.7 | 10 | 403 for a failure or a return before the accept; accept fields dropped; closes carry no code (1005); no disconnect reason; `send()` after a disconnect doesn't raise; misuse isn't refused |
+
+- **Before the accept:** a failure, or a return with neither accept nor
+  close, is a 500 on uvicorn (all three implementations) and Hypercorn,
+  and a 403 on Granian. mojo-http answers 500; mojo-native-http, by its
+  runner's code, 403 (open between the two, handoff 38).
+- **A dropped client:** RFC 6455 (7.1.5) makes it 1006 ("no Close control
+  frame was received"). ASGI's 1005 is for a close frame without a code.
+- **`send()` after a disconnect** raising an `OSError` is ASGI spec 2.4's
+  "should".
+- **The version check** accepts 400 or 426, as RFC 6455 4.2.2 allows; every
+  server above answers 400 except mojo-http (426).

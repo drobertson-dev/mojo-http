@@ -68,7 +68,7 @@ them; `accept` on an HTTP/2 stream sets a 400. No extensions
 (permessage-deflate) are negotiated.
 """
 
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
 from mojo_http.runtime._coro import suspend_into
@@ -561,10 +561,42 @@ def _fail(c: ConnPtr, w: _WsPtr, code: Int) -> Int:
     return ERR_TOO_LARGE if code == 1009 else ERR_MALFORMED
 
 
+@always_inline
+def _xor8(addr: Int, key: UInt64):
+    """XOR the eight bytes at `addr` (any alignment) with `key`."""
+    var w = UInt64(0)
+    var wp = Int(Pointer(to=w))
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=wp),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+        count=8,
+    )
+    w ^= key
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=wp),
+        count=8,
+    )
+    _ = w^  # read through an Int address: keep it alive to here (envelope rule 8)
+
+
 def _unmask(p: Int, n: Int, mask: Int, phase: Int):
+    """XOR `n` bytes at `p` with the masking key (first byte lowest),
+    starting `phase` bytes into it: eight at a time, then the rest one by
+    one. The key word assumes a little-endian machine (ARM64, x86-64)."""
     var b = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
-    for i in range(n):
+    var i = 0
+    if n >= 8:
+        var rot = UInt32(8 * (phase & 3))
+        var m = UInt32(mask & 0xFFFFFFFF)
+        var k = m if rot == 0 else (m >> rot) | (m << (32 - rot))
+        var key = UInt64(k) | (UInt64(k) << 32)
+        while i + 8 <= n:
+            _xor8(p + i, key)
+            i += 8
+    while i < n:
         b[unsafe_offset=i] ^= UInt8((mask >> (8 * ((phase + i) & 3))) & 0xFF)
+        i += 1
 
 
 def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
