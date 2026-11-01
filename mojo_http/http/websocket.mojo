@@ -577,7 +577,7 @@ def _xor8(addr: Int, key: UInt64):
         src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=wp),
         count=8,
     )
-    _ = w^  # read through an Int address: keep it alive to here (envelope rule 8)
+    _ = w  # read through an Int address: keep it alive to here (envelope rule 8)
 
 
 def _unmask(p: Int, n: Int, mask: Int, phase: Int):
