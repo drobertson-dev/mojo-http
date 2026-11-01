@@ -47,6 +47,7 @@ class Client:
         self.decoder = Decoder()
         self.next_id = 1
         self.streams = {}
+        self.blocks = {}
         self.sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + SettingsFrame(0).serialize())
 
     def _read(self, n):
@@ -65,13 +66,13 @@ class Client:
         frame.parse_body(memoryview(self._read(length)))
         return frame
 
-    def send(self, path, fields=(), end=True):
+    def send(self, path, fields=(), end=True, method="GET"):
         from hyperframe.frame import HeadersFrame
 
         sid = self.next_id
         self.next_id += 2
         block = self.encoder.encode(
-            [(":method", "GET"), (":scheme", self.scheme), (":path", path), (":authority", "x")] + list(fields),
+            [(":method", method), (":scheme", self.scheme), (":path", path), (":authority", "x")] + list(fields),
             huffman=False,
         )
         h = HeadersFrame(sid, block)
@@ -81,6 +82,28 @@ class Client:
         self.sock.sendall(h.serialize())
         self.streams[sid] = {"headers": [], "body": b"", "done": False, "reset": False}
         return sid
+
+    def data(self, sid, data, end=False):
+        """DATA on stream `sid`, in frames of at most 16 KiB (the default
+        SETTINGS_MAX_FRAME_SIZE), within the stream's initial window."""
+        from hyperframe.frame import DataFrame
+
+        pieces = [data[i:i + 16384] for i in range(0, len(data), 16384)] or [b""]
+        for k, piece in enumerate(pieces):
+            f = DataFrame(sid, piece)
+            if end and k == len(pieces) - 1:
+                f.flags.add("END_STREAM")
+            self.sock.sendall(f.serialize())
+
+    def first_data(self, sid):
+        """Read frames until stream `sid`'s first DATA (or its end): the
+        seconds it took."""
+        import time
+
+        t0 = time.time()
+        while not self.streams[sid]["body"] and not self.streams[sid]["done"]:
+            self._one()
+        return time.time() - t0
 
     def goaway(self, code=0):
         """GOAWAY(last stream 0, `code`): no new streams, the connection
@@ -97,48 +120,52 @@ class Client:
 
     def wait(self, sid):
         """Read frames until stream `sid` ends; its (headers, body)."""
+        while not self.streams[sid]["done"]:
+            self._one()
+        s = self.streams[sid]
+        return s["headers"], s["body"]
+
+    def _one(self):
+        """Read and handle one frame."""
         from hyperframe.frame import (
             DataFrame, GoAwayFrame, HeadersFrame, PingFrame, RstStreamFrame, SettingsFrame, WindowUpdateFrame,
             ContinuationFrame,
         )
 
-        block = {}
-        while not self.streams[sid]["done"]:
-            f = self._frame()
-            if isinstance(f, SettingsFrame) and "ACK" not in f.flags:
-                ack = SettingsFrame(0)
-                ack.flags.add("ACK")
-                self.sock.sendall(ack.serialize())
-            elif isinstance(f, PingFrame) and "ACK" not in f.flags:
-                pong = PingFrame(0, f.opaque_data)
-                pong.flags.add("ACK")
-                self.sock.sendall(pong.serialize())
-            elif isinstance(f, GoAwayFrame):
-                # NO_ERROR: the server drains (streams it took still finish).
-                if f.error_code != 0 or sid > f.last_stream_id:
-                    raise ConnectionError("GOAWAY " + str(f.error_code) + ", last stream " + str(f.last_stream_id))
-            elif isinstance(f, (HeadersFrame, ContinuationFrame)) and f.stream_id in self.streams:
-                block[f.stream_id] = block.get(f.stream_id, b"") + f.data
-                if "END_HEADERS" in f.flags:
-                    self.streams[f.stream_id]["headers"] += [
-                        (bytes(n).decode(), bytes(v).decode()) for n, v in self.decoder.decode(block.pop(f.stream_id), raw=True)
-                    ]
-                if "END_STREAM" in f.flags:
-                    self.streams[f.stream_id]["done"] = True
-            elif isinstance(f, DataFrame) and f.stream_id in self.streams:
-                self.streams[f.stream_id]["body"] += f.data
-                if f.flow_controlled_length:
-                    for target in (0, f.stream_id):
-                        self.sock.sendall(WindowUpdateFrame(target, window_increment=f.flow_controlled_length).serialize())
-                if "END_STREAM" in f.flags:
-                    self.streams[f.stream_id]["done"] = True
-            elif isinstance(f, RstStreamFrame) and f.stream_id in self.streams:
+        block = self.blocks
+        f = self._frame()
+        if isinstance(f, SettingsFrame) and "ACK" not in f.flags:
+            ack = SettingsFrame(0)
+            ack.flags.add("ACK")
+            self.sock.sendall(ack.serialize())
+        elif isinstance(f, PingFrame) and "ACK" not in f.flags:
+            pong = PingFrame(0, f.opaque_data)
+            pong.flags.add("ACK")
+            self.sock.sendall(pong.serialize())
+        elif isinstance(f, GoAwayFrame):
+            # NO_ERROR: the server drains (streams it took still finish).
+            if f.error_code != 0 or any(not v["done"] and k > f.last_stream_id for k, v in self.streams.items()):
+                raise ConnectionError("GOAWAY " + str(f.error_code) + ", last stream " + str(f.last_stream_id))
+        elif isinstance(f, (HeadersFrame, ContinuationFrame)) and f.stream_id in self.streams:
+            block[f.stream_id] = block.get(f.stream_id, b"") + f.data
+            if "END_HEADERS" in f.flags:
+                self.streams[f.stream_id]["headers"] += [
+                    (bytes(n).decode(), bytes(v).decode()) for n, v in self.decoder.decode(block.pop(f.stream_id), raw=True)
+                ]
+            if "END_STREAM" in f.flags:
                 self.streams[f.stream_id]["done"] = True
-                self.streams[f.stream_id]["reset"] = True
-            elif isinstance(f, WindowUpdateFrame):
-                pass
-        s = self.streams[sid]
-        return s["headers"], s["body"]
+        elif isinstance(f, DataFrame) and f.stream_id in self.streams:
+            self.streams[f.stream_id]["body"] += f.data
+            if f.flow_controlled_length:
+                for target in (0, f.stream_id):
+                    self.sock.sendall(WindowUpdateFrame(target, window_increment=f.flow_controlled_length).serialize())
+            if "END_STREAM" in f.flags:
+                self.streams[f.stream_id]["done"] = True
+        elif isinstance(f, RstStreamFrame) and f.stream_id in self.streams:
+            self.streams[f.stream_id]["done"] = True
+            self.streams[f.stream_id]["reset"] = True
+        elif isinstance(f, WindowUpdateFrame):
+            pass
 
     def get(self, path, fields=()):
         return self.wait(self.send(path, fields))

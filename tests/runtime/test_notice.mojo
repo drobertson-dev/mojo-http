@@ -2,6 +2,7 @@
 # executor inbox behind them (`remote_wake`). The posting side runs on real
 # native threads.
 
+from std.atomic import Atomic
 from std.memory import alloc, Layout
 from std.sys import size_of
 from std.testing import assert_equal, assert_true, TestSuite
@@ -10,7 +11,7 @@ from std.time import sleep
 from mojo_http.platform.thread import spawn_thread
 from mojo_http.runtime import ExecPtr, Runtime, Status, request_stop, sleep_ms, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, DRIVE_IDLE, drive_executor
-from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, wait_notice
+from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice
 
 
 def _notices(n: Int) -> Int:
@@ -158,6 +159,54 @@ def test_post_here_wakes_a_driven_task() raises:
     assert_equal(drive_executor(rt.executor()), DRIVE_DONE)
     assert_equal(h^._take(), 1)
     _ = rt.executor()
+
+
+comptime REPOSTS = 20000
+
+
+struct _Rearmed(Movable):
+    """One notice, posted many times, and a count of what the posts mean."""
+
+    var notice: Notice
+    var count: Atomic[Int]
+
+    def __init__(out self):
+        self.notice = Notice()
+        self.count = Atomic[Int](0)
+
+
+comptime _RearmedPtr = Pointer[_Rearmed, MutUntrackedOrigin]
+
+
+def _count_and_post(addr: Int):
+    # As a stream's other side does: say what happened, then post.
+    var p = _RearmedPtr(unsafe_from_address=addr)
+    for _ in range(REPOSTS):
+        _ = p[].count.fetch_add(1)
+        post_notice(Int(Pointer(to=p[].notice)))
+
+
+__async def wait_rearmed(addr: Int) -> Int:
+    """Wait, rearm, then read: until every post is seen. A lost post would
+    leave it waiting."""
+    var p = _RearmedPtr(unsafe_from_address=addr)
+    var n = Int(Pointer(to=p[].notice))
+    while True:
+        if __await wait_notice(n) != Status.OK:
+            return -1
+        rearm_notice(n)
+        if p[].count.load() >= REPOSTS:
+            return 1
+
+
+def test_rearmed_notice_loses_no_post() raises:
+    var m = alloc(Layout[_Rearmed].single())
+    m.unsafe_ptr().unsafe_write(_Rearmed())
+    var addr = Int(m^.unsafe_leak())
+    var rt = Runtime()
+    var t = spawn_thread(_count_and_post, addr)
+    assert_equal(rt.block_on(wait_rearmed(addr)), 1)
+    t.join()
 
 
 def main() raises:

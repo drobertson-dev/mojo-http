@@ -829,3 +829,18 @@ same one-core FastAPI GET as above, four interleaved rounds:
 The same within the rounds' noise: a keep-alive client that waits for its
 response sends nothing, so the watch costs a registration per request and
 no system call.
+
+### Streaming in the bridge: the one-message path (2026-11-01)
+
+The streaming bridge keeps a one-message request and response on its fast
+path; the endpoint now waits in a loop for Python's commands. The same
+one-core FastAPI GET (one body message each way), eight interleaved
+rounds:
+
+| Build | CPU per request | median |
+|---|---|---|
+| main before it | 60.0-62.2 us (mean 60.8) | 60.6 us |
+| streaming | 60.6-63.5 us (mean 61.7) | 60.85 us |
+
+Five streaming rounds matched main; three were near 63 us. So the cost is
+at most about 1.5% on average, and none in the median.

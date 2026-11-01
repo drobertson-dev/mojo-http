@@ -802,6 +802,13 @@ struct Request(TrivialRegisterPassable):
         var a = self._c()
         return a != 0 and _conn(a)[].h2_slot >= 0
 
+    def body_complete(self) -> Bool:
+        """Whether the whole body is already here (or there is none), so
+        `read_body` finishes without waiting for the network. Async
+        handlers; a synchronous one always has its body."""
+        var a = self._c()
+        return a == 0 or _conn(a)[].body_done or not _conn(a)[].body_streamed
+
     def peer_ip(self) -> UInt32:
         """The IPv4 address (host order) of the client's end of the TCP
         connection, which may be a proxy's (`ProxyHeaders` reads what a

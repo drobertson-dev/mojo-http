@@ -5,9 +5,9 @@
 - **HTTP** runs in mojo-http's workers: HTTP/1.1, HTTP/2, TLS 1.3,
   timeouts, limits, graceful shutdown.
 - **The application** runs in CPython, unchanged.
-- **The protocol subset** is buffered HTTP ASGI: whole request bodies,
-  whole responses, and lifespan ([below](#what-the-application-sees)). No
-  streaming, and no WebSocket scopes yet.
+- **The protocol subset** is ASGI's HTTP, with request and response
+  bodies streamed under flow control, and lifespan
+  ([below](#what-the-application-sees)). No WebSocket scopes yet.
 
 From the application's own Python environment, as uvicorn is run:
 
@@ -62,7 +62,7 @@ Where the defaults differ from mojo-native-http's runner (as of
 | Proxy headers | on, trusting 127.0.0.1, as uvicorn | off (`--proxy-headers`) |
 | Event loop | `auto`: uvloop if it is installed (`--loop`) | asyncio (`--loop uvloop`) |
 | Access log | off; text on stdout, with the query | off; JSON through `logging`, without the query |
-| ASGI subset | buffered HTTP, lifespan | streaming HTTP, WebSockets, lifespan |
+| ASGI subset | streaming HTTP, lifespan | streaming HTTP, WebSockets, lifespan |
 
 What it does:
 1. **It finds the running interpreter's shared libpython**, which the
@@ -232,11 +232,31 @@ A record is freed by whichever side lets go of it last. A request
 cancelled by a timeout or a shutdown lets go first; the application's
 late answer then wakes nothing.
 
+**Streams** use the same record, in both modes:
+- **A streamed body** (one over 64 KiB by its Content-Length, or of
+  unknown length) is read by a reader task of the request's own, a piece
+  each time the application's `receive()` asks for one. The client is read
+  no faster than the application takes its body.
+- **A streamed response:** each body message with `more_body` is copied
+  into the record and the worker is woken. It writes the piece (chunked,
+  or with the application's Content-Length), then takes the next. Once
+  64 KiB isn't written yet, `send()` waits until it's down to 16 KiB.
+- **The other direction** is a marked entry on the loop's queue: a piece
+  of the body is in, the response drained, or writing failed. A rearmed
+  `Notice` wakes the worker or the reader each time.
+
 ## What the application sees
 
 ASGI 3.0, the HTTP and lifespan protocols:
-- **`http.request`** delivers the whole body in one message, up to
-  `max_body`; a larger body gets a 413 without reaching the application.
+- **`http.request`:** a body that's all here, or of at most 64 KiB by its
+  Content-Length, comes in one message. A larger one, or one of unknown
+  length (chunked, or HTTP/2 without a content-length), comes in pieces,
+  each read when the application asks for it.
+  - **`max_body` holds either way** (1 MiB by default, as in
+    mojo-native-http). A declared length past it gets a 413 before the
+    application runs. A streamed body that grows past it gets a 413 if the
+    response hasn't started, and the application's next `receive()` says
+    `http.disconnect`.
 - **`receive`** after the body returns `http.disconnect` once the
   response is complete, the request is cancelled or the server stops;
   until then it waits. Each request waits on its own: cancelling one
@@ -250,14 +270,27 @@ ASGI 3.0, the HTTP and lifespan protocols:
     sends one, is dropped. An earlier pipelined request is answered whole
     first; a client that half-closes and waits gets no answer. This is the
     shared contract's "Client departure", the same in mojo-native-http.
-- **The response is buffered:** it is sent when the last body message
-  (`more_body` false) arrives, with a Content-Length. An application that
-  returns before that has failed: before `http.response.start`, a 500;
-  after it, the connection is abandoned (the server says so on stderr).
+- **The response:**
+  - **One body message** goes out whole, with a Content-Length: the fast
+    path, as for a FastAPI JSON response.
+  - **With `more_body`,** pieces are written as they come: chunked, or
+    framed by the application's Content-Length. That covers server-sent
+    events and long downloads.
+  - **`send()` returns** once a piece is in the send buffer, as ASGI asks.
+    The buffer is bounded: past 64 KiB not yet written, `send()` waits.
+  - **A client that has gone:** `send()` raises `ClientDisconnected`, an
+    `OSError`, as ASGI spec 2.4 says, and the bridge doesn't log it, or
+    what the application makes of it (Starlette's `ClientDisconnect`). The
+    scope says `spec_version` "2.4", so Starlette relies on this rather
+    than listening for `http.disconnect`.
+  - **Returning early:** an application that returns before its last body
+    message has failed. Before `http.response.start`, that's a 500; after
+    it, the connection is abandoned (the server says so on stderr).
 - **Framing fields:** Transfer-Encoding and Connection are mojo-http's,
   and the application's are dropped, like any field with unsafe bytes.
-  Content-Length is checked instead: a buffered body of another length is
-  a 500 (with a message on stderr). A HEAD response carries the
+  Content-Length is checked instead. A whole body of another length is a
+  500 (with a message on stderr); a streamed one that falls short is
+  abandoned, and one that runs past it is refused. A HEAD response carries the
   application's Content-Length without a body (RFC 9110, 8.6); 204, 304
   and 1xx responses get none.
 - **Failures:** an exception before `http.response.start` gets a 500. An
@@ -382,7 +415,5 @@ use a second core, and inline still matches it on one: at 64 connections,
 - **Several event loops in one process:** each runs the lifespan, so an
   application's startup runs once per loop. One that must run once per
   process (a migration, say) needs `loops=1`, or processes.
-- **No streaming:** request bodies arrive whole and responses are
-  buffered, so server-sent events and long downloads don't stream.
 - **No WebSocket scopes** yet.
 - **IPv4 only:** the listener, and so `client`, is IPv4.

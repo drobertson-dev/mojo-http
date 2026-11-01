@@ -23,6 +23,7 @@ Needs hyperframe and hpack; without them every case is not_run. Results
 follow tests/asgi/results.py (--json PATH writes them).
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -37,7 +38,9 @@ from results import Results, run  # noqa: E402
 CASES = os.path.join(HERE, "..", "compat", "h2-cookie-cases.json")
 NAMES = ["h2.cookie." + c["name"] for c in json.load(open(CASES))] + [
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
+    "h2.streaming.response_first_piece", "h2.streaming.request_pieces",
 ]
+STREAMING = {"h2.streaming.response_first_piece", "h2.streaming.request_pieces"}
 
 
 def checks(r):
@@ -118,7 +121,38 @@ def checks(r):
         else:
             r.not_run("h2.goaway_drains", "the handler didn't start")
         other.close()
+    streaming(r, c, base)
     c.close()
+
+
+def streaming(r, c, base):
+    """Streaming over HTTP/2 (capability asgi.streaming): a response's first
+    piece before its end, and a body sent as two DATA frames (no length,
+    a pause between) reaching the application in more than one message."""
+    caps = set((sys.argv[sys.argv.index("--capabilities") + 1] if "--capabilities" in sys.argv else "asgi.streaming").split(","))
+    if "asgi.streaming" not in caps:
+        for case in sorted(STREAMING):
+            r.unsupported(case, "the server buffers whole bodies")
+        return
+    with r.guard("h2.streaming.response_first_piece"):
+        t0 = time.time()
+        sid = c.send("/stream-out?n=5&size=1000&delay_ms=100")
+        first = c.first_data(sid)
+        _, body = c.wait(sid)
+        end = time.time() - t0
+        want = b"".join(bytes([97 + i]) * 1000 for i in range(5))
+        r.check("h2.streaming.response_first_piece", body == want and first < end - 0.2,
+                f"first piece at {first:.3f}, end at {end:.3f}, {len(body)} bytes")
+    with r.guard("h2.streaming.request_pieces"):
+        part = bytes(range(256)) * 80  # 20 KiB
+        sid = c.send("/stream-in", [], end=False, method="POST")
+        c.data(sid, part)
+        time.sleep(0.2)
+        c.data(sid, part, end=True)
+        _, body = c.wait(sid)
+        got = json.loads(body)
+        r.check("h2.streaming.request_pieces", got.get("bytes") == 2 * len(part) and got.get("messages", 0) >= 2
+                and got.get("sha256") == hashlib.sha256(part + part).hexdigest(), str(got))
 
 
 def main():

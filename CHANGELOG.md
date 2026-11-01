@@ -107,6 +107,14 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Content-Length is checked (HEAD carries it); a response the application
   didn't finish is abandoned, not sent; UTF-8 paths decode as UTF-8; over
   HTTP/2 the Host from `:authority` comes first.
+- ASGI streaming: request bodies over 64 KiB, or of unknown length, come
+  in pieces as the application asks (a reader task per request, so the
+  client is read no faster); responses with `more_body` go out piece by
+  piece, `send()` waiting once 64 KiB isn't written yet; `send()` raises
+  an `OSError` once the client has gone, and the scope says ASGI spec
+  2.4. A declared length past `max_body` is a 413 before the application;
+  a streamed one at the point it passes. `Request.body_complete`, and
+  `rearm_notice` for a notice that signals many times.
 - A client that leaves while an async handler works is noticed: once
   the request has arrived, a FIN or a reset cancels the handler, over
   HTTP/1.1 (cleartext and TLS) and HTTP/2, so `Context.cancelled()` and

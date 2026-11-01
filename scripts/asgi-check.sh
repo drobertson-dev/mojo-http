@@ -180,7 +180,7 @@ run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app te
 launched "launcher (FastAPI)" launch-fastapi $((PORT + 4)) "" fastapi_app:app tests/api -- \
     tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --exact
 launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 -- \
-    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))"
+    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2
 launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app:app tests/asgi -- \
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2

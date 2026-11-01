@@ -11,6 +11,9 @@ to complete (a 500 before its start, an abort after it).
 - `--loops N`: the event loops the server runs (several on a free-threaded
   CPython). With two or more, the lifespan-per-loop cases need every loop to
   have started and served; one that didn't is reported not_run, not passed.
+- `--processes N`: server processes sharing the port. With two or more,
+  the cases that read the fixture's state (a later request on another
+  connection, which may reach another process) are not_run.
 - `--capabilities`: the optional behaviour the server has, comma-separated
   (default: all): `asgi.lifespan_per_loop`, `http.raw_utf8_target`. A case
   needing one that's missing is unsupported.
@@ -21,6 +24,7 @@ and HTTP/2 and the server options by h2_asgi_check.py and options_check.py
 (scripts/asgi-check.sh runs them all).
 """
 
+import hashlib
 import http.client
 import json
 import os
@@ -35,9 +39,9 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # run with -I, which leaves it out
 
-from results import Results, run  # noqa: E402
+from results import NotRun, Results, run  # noqa: E402
 
-OPTIONAL = {"asgi.lifespan_per_loop", "http.raw_utf8_target"}
+OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "http.raw_utf8_target"}
 
 
 def arg(name, default=None):
@@ -142,6 +146,7 @@ def checks(r):
     loops = int(arg("--loops", 1))
     caps = set(arg("--capabilities", ",".join(sorted(OPTIONAL))).split(",")) - {""}
     srv = Server(base)
+    srv.processes = int(arg("--processes", 1))
     scheme = "https" if srv.tls else "http"
 
     scope_cases = ["http.scope.method", "http.scope.path_decoded", "http.scope.raw_path", "http.scope.query_string",
@@ -243,11 +248,14 @@ def checks(r):
             t.join()
         r.check("receive.isolation_concurrent", results == ["timed out"] * 4, str(results))
     with r.guard("receive.after_response"):
+        if srv.processes > 1:
+            raise NotRun("the fixture's state is per process")
         srv.request("GET", "/after-response/check")
         after = srv.seen("check", 1.0)
         r.check("receive.after_response", after == "http.disconnect", str(after))
 
     departures(r, srv)
+    streaming(r, srv, caps, max_body)
 
     # Paths: percent-escapes decoded once; UTF-8 bytes as sent, where the
     # server takes them.
@@ -329,6 +337,13 @@ def departures(r, srv):
     a further request aren't taken for an end; the earlier response of a
     pipelined pair is answered whole and in order. Each waits for the
     handler to have started first, so an early close can't pass."""
+    if srv.processes > 1:
+        for case in ("departure.fin", "departure.reset", "departure.tls_close_notify", "departure.half_close",
+                     "departure.pipelined_fin", "departure.pipelined_late", "departure.persistent_control"):
+            if case != "departure.tls_close_notify" or srv.tls:
+                r.not_run(case, "the fixture's state is per process: run with one process")
+        return
+
     def entered(name):
         return srv.seen(name + ".entered", 2.0) is True
 
@@ -414,6 +429,138 @@ def departures(r, srv):
         else:
             r.not_run("departure.persistent_control", "the handler didn't start")
         s.close()
+
+
+STREAMING = ["streaming.spec_version", "streaming.response_first_piece", "streaming.request_pieces",
+             "streaming.request_chunked", "streaming.echo_duplex", "streaming.early_response",
+             "streaming.backpressure", "streaming.send_raises_after_disconnect", "streaming.over_limit"]
+
+
+def streaming(r, srv, caps, max_body):
+    """Streaming HTTP (capability asgi.streaming): bodies in pieces both
+    ways, with flow control: a response's first piece before its end; a
+    large or chunked request body in several messages, intact; an echo
+    while the client sends; a response before the upload ends; a send
+    buffer that stays bounded while the client doesn't read; and send()
+    raising (an OSError, ASGI 2.4) once the client has gone."""
+    if "asgi.streaming" not in caps:
+        for case in STREAMING:
+            r.unsupported(case, "the server buffers whole bodies")
+        return
+    with r.guard("streaming.spec_version"):
+        version = srv.json("/scope")["spec_version"]
+        r.check("streaming.spec_version", version is not None and tuple(map(int, version.split("."))) >= (2, 4), str(version))
+
+    with r.guard("streaming.response_first_piece"):
+        s = srv.socket()
+        s.sendall(b"GET /stream-out?n=5&size=1000&delay_ms=100 HTTP/1.1\r\nHost: x\r\n\r\n")
+        reader = s.makefile("rb")
+        t0 = time.time()
+        line = reader.readline()
+        while reader.readline() not in (b"\r\n", b""):
+            pass
+        first = None
+        body = b""
+        chunked = True
+        while True:
+            size = reader.readline()
+            if not size:
+                break
+            n = int(size.split(b";")[0], 16)
+            if n == 0:
+                reader.readline()
+                break
+            piece = reader.read(n + 2)[:n]
+            if first is None:
+                first = time.time() - t0
+            body += piece
+        end = time.time() - t0
+        s.close()
+        want = b"".join(bytes([97 + i]) * 1000 for i in range(5))
+        r.check("streaming.response_first_piece", body == want and first is not None and first < end - 0.2,
+                f"first piece at {first}, end at {end:.3f}, {len(body)} bytes",
+                {"first_s": first, "end_s": end, "status_line": line.decode("latin-1").strip()})
+
+    big = bytes(i % 251 for i in range(1024 * 1024))
+    digest = hashlib.sha256(big).hexdigest()
+    with r.guard("streaming.request_pieces"):
+        status, _, _, data = srv.request("POST", "/stream-in", {"Content-Type": "application/octet-stream"}, big)
+        got = json.loads(data)
+        r.check("streaming.request_pieces", status == 200 and got["bytes"] == len(big) and got["sha256"] == digest
+                and got["messages"] >= 2, str(got))
+    with r.guard("streaming.request_chunked"):
+        s = srv.socket()
+        s.sendall(b"POST /stream-in HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for k in range(4):
+            part = big[k * 1000:(k + 1) * 1000]
+            s.sendall(b"%x\r\n" % len(part) + part + b"\r\n")
+            time.sleep(0.05)
+        s.sendall(b"0\r\n\r\n")
+        got = srv.responses(s, s.makefile("rb"), 1)
+        s.close()
+        seen = json.loads(got[0][1]) if got else {}
+        r.check("streaming.request_chunked", seen.get("bytes") == 4000 and seen.get("messages", 0) >= 2
+                and seen.get("sha256") == hashlib.sha256(big[:4000]).hexdigest(), str(seen))
+
+    # An echo of max_body, read while it's sent (a client that doesn't read
+    # until it has sent everything deadlocks against any flow control).
+    with r.guard("streaming.echo_duplex"):
+        s = srv.socket()
+        size = max_body
+        payload = bytes(i % 241 for i in range(size))
+        s.sendall(b"POST /stream-echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % size)
+        sender = threading.Thread(target=lambda: s.sendall(payload))
+        sender.start()
+        got = srv.responses(s, s.makefile("rb"), 1, timeout=20)
+        sender.join()
+        s.close()
+        r.check("streaming.echo_duplex", got[:1] == [(200, payload)], f"{len(got[0][1]) if got else None} bytes back")
+
+    # A response before the upload ends: 256 KiB of a declared max_body.
+    with r.guard("streaming.early_response"):
+        s = srv.socket()
+        s.sendall(b"POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % max_body)
+        s.sendall(big[:256 * 1024])
+        got = srv.responses(s, s.makefile("rb"), 1, timeout=5)
+        s.close()
+        seen = json.loads(got[0][1]) if got else {}
+        r.check("streaming.early_response", bool(got) and got[0][0] == 200 and seen.get("more_body") is True and seen.get("read", 0) > 0,
+                str(got[:1]))
+
+    # A streamed body past max_body: a 413 once it gets there, before the
+    # response has started.
+    with r.guard("streaming.over_limit"):
+        s = srv.socket()
+        s.sendall(b"POST /stream-in HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+        part = b"x" * 65536
+        try:
+            for _ in range(max_body // len(part) + 2):
+                s.sendall(b"%x\r\n" % len(part) + part + b"\r\n")
+        except OSError:
+            pass  # the server may stop reading once it has answered
+        got = srv.responses(s, s.makefile("rb"), 1, timeout=5)
+        s.close()
+        r.check("streaming.over_limit", bool(got) and got[0][0] == 413, str(got[:1])[:100])
+
+    # The send buffer stays bounded: a client that reads nothing for a
+    # second gets no more than socket buffers' worth sent its way; then it
+    # leaves, and the application's send() raises.
+    with r.guard("streaming.backpressure", "streaming.send_raises_after_disconnect"):
+        if srv.processes > 1:
+            raise NotRun("the fixture's state is per process: run with one process")
+        s = srv.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        s.sendall(b"GET /flood?mib=300 HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(1.0)
+        sent = srv.json("/seen/flood")["seen"]
+        time.sleep(0.5)
+        later = srv.json("/seen/flood")["seen"]
+        r.check("streaming.backpressure", sent is not None and sent <= 32 and later == sent,
+                f"{sent} MiB sent while the client read nothing, {later} half a second later", {"sent_mib": sent, "later_mib": later})
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+        end = srv.seen("flood.end", 2.0)
+        r.check("streaming.send_raises_after_disconnect", end == "ClientDisconnected", f"within two seconds: {end}")
 
 
 def main():

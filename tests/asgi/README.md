@@ -7,8 +7,8 @@ server, mojo-native-http's included, from a shared harness.
 
 | Checker | Cases | Transports | Needs |
 |---|---|---|---|
-| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths, the lifespan per loop, and contract case A22's departures over HTTP/1.1 (42 in cleartext, 43 over TLS) | h1, tls-h1 | standard library |
-| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, and A22 over HTTP/2: a reset's isolation, a closed connection, GOAWAY draining (11) | h2c, tls-alpn | hyperframe, hpack |
+| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths, the lifespan per loop, contract case A22's departures over HTTP/1.1, and streaming both ways with flow control (51 in cleartext, 52 over TLS) | h1, tls-h1 | standard library |
+| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, A22 over HTTP/2 (a reset's isolation, a closed connection, GOAWAY draining), and streaming over HTTP/2 (13) | h2c, tls-alpn | hyperframe, hpack |
 | [`options_check.py`](options_check.py) | Server options: scheme, HTTP version, root path, client, trusted and untrusted proxies, the event loop (6-10) | any (`--transport`) | hyperframe and hpack for h2c and tls-alpn |
 | [`../api/api_check.py`](../api/api_check.py) | The typed API (`examples/portable_api.mojo`): 42 answers against FastAPI's | h1 | standard library |
 
@@ -47,12 +47,18 @@ CHECKER BASE_URL [--json PATH] [checker options]
 Checker options:
 - **`asgi_check.py`:**
   - `--max-body N` (default 1 MiB): the server's body limit.
+  - `--processes N`: server processes sharing the port. With two or
+    more, the cases that read the fixture's state from a later
+    connection, which may reach another process, are not_run.
   - `--loops N`: the event loops each server process runs. With two or
     more, `lifespan.per_loop` needs every loop to have run its own startup
     and served some of 32 concurrent probes; otherwise it's not_run.
   - `--capabilities LIST`: the optional capabilities the server has,
     comma-separated (default: all of them):
     - `asgi.lifespan_per_loop`;
+    - `asgi.streaming`, for bodies in pieces both ways, flow control and
+      `send()` raising after a disconnect (also taken by
+      `h2_asgi_check.py`);
     - `http.raw_utf8_target`, for raw UTF-8 bytes in the request target.
 - **`options_check.py`:**
   - `--transport h1|h2c|tls-h1|tls-alpn`: the protocol for every request.

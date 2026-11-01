@@ -68,6 +68,11 @@ class Results:
         return 1 if failed else 0
 
 
+class NotRun(Exception):
+    """Raised inside `with r.guard(...)`: its cases are not_run, with this
+    reason, instead of failed."""
+
+
 class _Guard:
     def __init__(self, results, case_ids):
         self.results = results
@@ -81,7 +86,10 @@ class _Guard:
             return False
         for case_id in self.case_ids:
             if not self.results.recorded(case_id):
-                self.results.add(case_id, "fail", f"{kind.__name__}: {error}")
+                if issubclass(kind, NotRun):
+                    self.results.not_run(case_id, str(error))
+                else:
+                    self.results.add(case_id, "fail", f"{kind.__name__}: {error}")
         return True
 
 

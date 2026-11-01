@@ -27,9 +27,35 @@ from urllib.parse import unquote
 
 import _mojo_http_asgi as _m
 
-ASGI = {"version": "3.0", "spec_version": "2.3"}
+ASGI = {"version": "3.0", "spec_version": "2.4"}
 LIFESPAN_ASGI = {"version": "3.0", "spec_version": "2.0"}
 PLAIN = [(b"content-type", b"text/plain; charset=utf-8")]
+OUT_HIGH = 64 * 1024  # bridge.mojo's _OUT_HIGH and _OUT_LOW
+OUT_LOW = 16 * 1024
+
+
+class ClientDisconnected(OSError):
+    # send() once the client has gone (ASGI spec 2.4).
+    pass
+
+
+class Stream:
+    # A request whose body or response streams: what the worker said of it.
+    __slots__ = ("pieces", "asked", "in_failed", "unsent", "out_failed", "in_waiter", "out_waiter")
+
+    def __init__(self):
+        self.pieces = []  # (bytes, more_body)
+        self.asked = False
+        self.in_failed = 0
+        self.unsent = 0
+        self.out_failed = False
+        self.in_waiter = None
+        self.out_waiter = None
+
+    def wake(self, input=True, output=True):
+        for waiter in ((self.in_waiter,) if input else ()) + ((self.out_waiter,) if output else ()):
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
 LAUNCH_ENV = "MOJO_HTTP_LAUNCH"
 GIL_SETTING = os.environ.get("PYTHON_GIL")
 GIL_WARNING = "has been enabled to load module '"
@@ -202,6 +228,7 @@ class Bridge:
         # stop). Per request, so cancelling one receive touches no other.
         self.waiting = {}
         self.gone = set()
+        self.streams = {}
         self.closed = False
         self.after_respond = None
 
@@ -209,6 +236,10 @@ class Bridge:
         _m.respond(cid, status, fields, body)
         if self.gone:
             self.gone.discard(cid)
+        self.kick()
+
+    def kick(self):
+        # Inline: the worker runs when this loop drives it, now.
         if self.after_respond is not None:
             self.after_respond()
 
@@ -219,15 +250,41 @@ class Bridge:
             if call.__class__ is int:
                 self.disconnect(call)
                 continue
+            if len(call) == 6:
+                self.event(*call)
+                continue
             task = self.loop.create_task(self.handle(call))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
     def disconnect(self, cid):
         # The server let go of request cid before its response: from now
-        # on its receive() returns http.disconnect.
+        # on its receive() returns http.disconnect, and send() raises.
         self.gone.add(cid)
         self.wake_receive(cid)
+        st = self.streams.get(cid)
+        if st is not None:
+            st.wake()
+
+    def event(self, cid, piece, more, in_failed, unsent, out_failed):
+        # A stream moved: a piece of the body is in, the response drained
+        # or failed.
+        st = self.streams.get(cid)
+        if st is None:
+            return
+        if piece is not None:
+            st.asked = False
+            if in_failed:
+                st.in_failed = in_failed  # past max_body (413), or a read error
+            else:
+                st.pieces.append((piece, more))
+            st.wake(output=False)
+        st.unsent = unsent
+        if out_failed:
+            st.out_failed = True
+            st.wake()
+        elif unsent <= OUT_LOW:
+            st.wake(input=False)
 
     def wake_receive(self, cid):
         waiter = self.waiting.pop(cid, None)
@@ -245,6 +302,8 @@ class Bridge:
         self.closed = True
         for cid in list(self.waiting):
             self.wake_receive(cid)
+        for st in list(self.streams.values()):
+            st.wake()
         for task in list(self.tasks):
             task.cancel()
 
@@ -271,7 +330,7 @@ class Bridge:
         return client
 
     async def handle(self, call):
-        cid, method, raw_path, query, headers, body, version, peer, proto = call
+        cid, method, raw_path, query, headers, body, version, peer, proto, streams = call
         # The parser takes UTF-8 targets; decoded once, then the escapes.
         path = unquote(raw_path.decode("utf-8", "replace"))
         if peer.__class__ is int:
@@ -293,22 +352,52 @@ class Bridge:
             "server": self.server,
             "state": self.state.copy(),
         }
+        # A body that streams (large, or of unknown length) comes a piece
+        # per receive(); a response streams when its first body message has
+        # more_body. Either way the worker's news arrives through `st`.
+        st = None
+        if streams:
+            st = self.streams[cid] = Stream()
         status = 500
         fields = []
-        chunks = []
         started = False
         done = False
         delivered = False
+        streamed = False
+        input_done = not streams
+
+        def left():
+            return cid in self.gone or self.closed or (st is not None and st.out_failed)
 
         async def receive():
-            nonlocal delivered
-            if not delivered:
+            nonlocal delivered, input_done, done
+            if not streams and not delivered:
                 delivered = True
                 return {"type": "http.request", "body": body, "more_body": False}
-            if not done and not self.closed and cid not in self.gone:
+            if not input_done:
+                # The next piece: asked of the reader once, then waited for
+                # (shielded, so a cancelled receive leaves it to the next).
+                while not st.pieces and not st.in_failed and not left():
+                    if not st.asked:
+                        st.asked = True
+                        _m.read(cid)
+                        self.kick()
+                    if st.in_waiter is None or st.in_waiter.done():
+                        st.in_waiter = self.loop.create_future()
+                    await asyncio.shield(st.in_waiter)
+                if st.pieces:
+                    piece, more = st.pieces.pop(0)
+                    input_done = not more
+                    return {"type": "http.request", "body": piece, "more_body": more}
+                input_done = True
+                if st.in_failed == 413 and not started and not done:
+                    done = True
+                    self.respond(cid, 413, PLAIN, b"Content Too Large")
+                return {"type": "http.disconnect"}
+            if not done and not left():
                 # Until the response is complete, the client leaves or the
                 # server stops. Shielded: a cancelled receive (a timeout, or
-                # Starlette's disconnect listener) leaves the waiter alone.
+                # a disconnect listener) leaves the waiter alone.
                 waiter = self.waiting.get(cid)
                 if waiter is None:
                     waiter = self.waiting[cid] = self.loop.create_future()
@@ -316,24 +405,57 @@ class Bridge:
             return {"type": "http.disconnect"}
 
         async def send(message):
-            nonlocal status, fields, started, done
+            nonlocal status, fields, started, done, streamed, st
+            if (self.gone or self.closed or st is not None) and left() and not done:
+                raise ClientDisconnected("the client is gone")
             kind = message["type"]
             if kind == "http.response.start" and not started:
                 started = True
                 status = int(message["status"])
                 fields = [(bytes(n), bytes(v)) for n, v in message.get("headers", [])]
             elif kind == "http.response.body" and started and not done:
-                chunks.append(bytes(message.get("body", b"")))
-                if not message.get("more_body", False):
+                piece = bytes(message.get("body", b""))
+                more = message.get("more_body", False)
+                if not streamed and not more:
+                    # The whole response in one message: the fast path.
                     done = True
-                    self.respond(cid, status, fields, chunks[0] if len(chunks) == 1 else b"".join(chunks))
+                    self.respond(cid, status, fields, piece)
                     if self.waiting:
                         self.wake_receive(cid)
+                    return
+                if not streamed:
+                    streamed = True
+                    if st is None:
+                        st = self.streams[cid] = Stream()
+                    unsent = _m.stream(cid, status, fields, piece, not more)
+                else:
+                    unsent = _m.stream(cid, 0, None, piece, not more)
+                self.kick()
+                if not more:
+                    done = True
+                    if self.waiting:
+                        self.wake_receive(cid)
+                if unsent < 0:
+                    raise ClientDisconnected("the client is gone")
+                st.unsent = unsent
+                # Past the high-water mark, wait for the worker to write it
+                # down (the send buffer is bounded; ASGI's send returns once
+                # the data is in it).
+                while more and st.unsent > OUT_LOW and unsent > OUT_HIGH and not left():
+                    if st.out_waiter is None or st.out_waiter.done():
+                        st.out_waiter = self.loop.create_future()
+                    await asyncio.shield(st.out_waiter)
+                if more and left():
+                    raise ClientDisconnected("the client is gone")
 
         try:
             await self.app(scope, receive, send)
-        except BaseException:
-            traceback.print_exc()
+        except BaseException as error:
+            # ASGI: an application may let the send exception out, as is or
+            # as its own (Starlette's ClientDisconnect): once the client has
+            # left, it isn't the server's error to log.
+            if not isinstance(error, ClientDisconnected) and not left():
+                traceback.print_exc()
             if not done:
                 done = True
                 # After the start the response is abandoned: a truncated
@@ -352,9 +474,10 @@ class Bridge:
                 else:
                     self.respond(cid, 500, PLAIN, b"Internal Server Error")
         finally:
+            if st is not None:
+                self.streams.pop(cid, None)
             if self.waiting:
                 self.wake_receive(cid)
-
 
 
 class Driver:

@@ -1,4 +1,5 @@
-"""A one-shot notification from another thread.
+"""A notification from another thread: one-shot, or rearmed by its waiter
+(`rearm_notice`) for each next one.
 
 A task on an executor waits for a `Notice`; any thread posts it, once.
 This is how work handed to another thread (the Python thread of the ASGI
@@ -159,6 +160,17 @@ struct WaitNotice:
             suspend_into(_cont_slot(current_executor()[].current))
             code = _notice_step(self.addr, True)
         return Status.OK if code == 0 else Status.CANCELLED
+
+
+def rearm_notice(addr: Int):
+    """Make a posted notice waitable again, for one that signals many times
+    (the ASGI bridge's streams). Only the waiting task calls it, after
+    `wait_notice` returned OK: the notice is posted then, and a post that
+    finds it posted does nothing, so no post races with this. Read what the
+    posts signal after rearming: a post that comes later is a new one, and
+    the next wait returns at once."""
+    var n = _NoticePtr(unsafe_from_address=addr)
+    n[].state.store[ordering=Ordering.RELEASE](_IDLE)
 
 
 @always_inline

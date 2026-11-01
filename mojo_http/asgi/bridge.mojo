@@ -25,9 +25,11 @@ touches a connection. A record is freed by whichever side lets go of it
 last (a cancelled request lets go first).
 
 What an application sees follows the ASGI 3.0 HTTP and lifespan specs
-(`bridge_py.mojo`): `http.request` delivers the whole body at once, a
-response is sent when its last body message arrives (buffered, not
-streamed), and WebSocket scopes aren't offered yet. `client` is the TCP
+(`bridge_py.mojo`): a body up to _WHOLE_BODY, or one that's all here,
+comes in one `http.request`, a larger one in pieces as the application
+asks (`_asgi_reader`); a response in one message goes out whole, one with
+`more_body` piece by piece, with a bounded send buffer (`_OUT_HIGH`).
+WebSocket scopes aren't offered yet. `client` is the TCP
 peer, or with trusted proxy headers (`ProxyHeaders`, on for 127.0.0.1 by
 default, as in uvicorn) the client `X-Forwarded-For` names, with port 0;
 `scheme` is "https" over TLS, or what a trusted `X-Forwarded-Proto` says;
@@ -49,9 +51,9 @@ from std.sys import size_of, stderr
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.platform.socket import set_nonblocking
-from mojo_http.runtime import Status
-from mojo_http.runtime.executor import DRIVE_DONE
-from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, wait_notice
+from mojo_http.runtime import Status, spawn
+from mojo_http.runtime.executor import DRIVE_DONE, RawTask, raw_cancel
+from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
 from .processes import is_child, supervise
@@ -143,7 +145,47 @@ struct _Call(Movable):
     var fwd_scheme: Int
     """The scheme a trusted proxy named: 0 (none), SCHEME_HTTP or SCHEME_HTTPS."""
     var responded: Bool
-    """Python has answered (`respond`); set and read with the GIL."""
+    """Python has let go: it answered (`respond`, or the last `stream`
+    piece); set and read with the GIL."""
+    # Streams. Python's thread and the worker's share these, under `lock`
+    # (inline, one thread: the lock is never contended).
+    var lock: Atomic[Int]
+    var max_body: Int
+    var streams_in: Bool
+    """The request body comes in pieces (a large or unsized one), read by
+    the reader task (`_asgi_reader`) when Python asks for the next."""
+    var in_notice: Notice
+    """Wakes the reader: Python wants the next piece (`read`)."""
+    var in_data: List[UInt8]
+    var in_ready: Bool
+    """A piece (`in_data`) waits for Python..."""
+    var in_more: Bool
+    """...and more comes after it."""
+    var in_failed: Int
+    """Nonzero once reading failed: 413 past max_body, else the error."""
+    var in_total: Int
+    var reader_rec: Int
+    var reader_gen: Int
+    var streaming: Bool
+    """Python sends the response in pieces (`stream`), not whole."""
+    var out_queue: List[UInt8]
+    """Pieces Python sent that the worker hasn't taken."""
+    var out_work: List[UInt8]
+    """The piece the worker is writing."""
+    var out_final: Bool
+    var out_unsent: Int
+    """Bytes Python sent that aren't written yet: Python waits for them
+    to drain past _OUT_HIGH."""
+    var out_waiting: Bool
+    """Python waits for out_unsent to drain to _OUT_LOW."""
+    var out_failed: Bool
+    """A write failed (the client left): Python's next send raises."""
+    var out_started: Bool
+    var out_done: Bool
+    var out_abort: Bool
+    """Python failed after the response started: abandon it."""
+    var ev_queued: Bool
+    """An event for this record is on the queue, not yet taken."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -162,6 +204,28 @@ struct _Call(Movable):
         self.fwd_client = String()
         self.fwd_scheme = 0
         self.responded = False
+        self.lock = Atomic[Int](0)
+        self.max_body = 0
+        self.streams_in = False
+        self.in_notice = Notice()
+        self.in_data = List[UInt8]()
+        self.in_ready = False
+        self.in_more = False
+        self.in_failed = 0
+        self.in_total = 0
+        self.reader_rec = 0
+        self.reader_gen = 0
+        self.streaming = False
+        self.out_queue = List[UInt8]()
+        self.out_work = List[UInt8]()
+        self.out_final = False
+        self.out_unsent = 0
+        self.out_waiting = False
+        self.out_failed = False
+        self.out_started = False
+        self.out_done = False
+        self.out_abort = False
+        self.ev_queued = False
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
@@ -169,6 +233,17 @@ comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
 comptime _GONE = 1
 """Set in a queued record's address (records are aligned): the worker let
 go of that request before its response."""
+comptime _EVENT = 2
+"""Set in a queued record's address: a stream moved (a piece of the body
+is in, the response drained or failed). The entry holds a reference."""
+comptime _WHOLE_BODY = 64 * 1024
+"""A body up to this long (by Content-Length), or one that's all here, is
+read whole first and given to the application in one message; others
+stream."""
+comptime _OUT_HIGH = 64 * 1024
+"""Python's send waits once this much of the response isn't written yet..."""
+comptime _OUT_LOW = 16 * 1024
+"""...until it's down to this."""
 
 
 def _release(addr: Int):
@@ -236,6 +311,7 @@ struct _Queue(Movable):
     var capi: _CApi
     var proxy: Int
     """The trusted proxies (a ProxyHeaders, shared and immutable)."""
+    var max_body: Int
 
     def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool, capi: _CApi, proxy: Int):
         self.lock = Atomic[Int](0)
@@ -245,6 +321,7 @@ struct _Queue(Movable):
         self.inline = inline
         self.capi = capi
         self.proxy = proxy
+        self.max_body = 0
 
 
 comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
@@ -293,8 +370,9 @@ def _queue_call(queue: Int, call: Int):
 
 
 @no_inline
-def _begin_call(req: Request) -> Int:
-    """Copy the request into a new record and queue it; the record."""
+def _begin_call(req: Request, streams_in: Bool) -> Int:
+    """Copy the request into a new record and queue it; the record. With
+    `streams_in`, its body comes later, in pieces (`_asgi_reader`)."""
     var m = alloc(Layout[_Call].single())
     m.unsafe_ptr().unsafe_write(_Call())
     var addr = Int(m^.unsafe_leak())
@@ -305,13 +383,16 @@ def _begin_call(req: Request) -> Int:
     for i in range(req.header_count()):
         _put(c[].head, c[].offs, req.header_name(i), True)
         _put(c[].head, c[].offs, req.header_value(i), False)
-    var body = req.body_bytes()
-    _append(c[].body, Int(body.unsafe_ptr()), len(body))
+    if not streams_in:
+        var body = req.body_bytes()
+        _append(c[].body, Int(body.unsafe_ptr()), len(body))
+    c[].streams_in = streams_in
     c[].version = 20 if req.is_http2() else (10 if req.version_minor() == 0 else 11)
     var queue = Int(req.param("*asgi").unsafe_ptr())
     var q = _QueuePtr(unsafe_from_address=queue)
     c[].inline = q[].inline
     c[].queue = queue
+    c[].max_body = q[].max_body
     c[].peer = (Int(req.peer_ip()) << 16) | req.peer_port()
     ref proxy = Pointer[ProxyHeaders, ImmUntrackedOrigin](unsafe_from_address=q[].proxy)[]
     if proxy.active():
@@ -396,28 +477,242 @@ def _finish_call(call: Int, req: Request, res: Response) -> Bool:
 
 @no_inline
 def _end_call(call: Int, req: Request, res: Response, answered: Bool) -> Int:
+    var c = _CallPtr(unsafe_from_address=call)
+    _stop_reader(c)
     if not answered:
         # Cancelled: the client left, a timeout, or the stop. The event loop
         # hears of it (its receive() then says http.disconnect), and this
         # side's reference goes with the notice (`_take` lets go of it).
-        _queue_call(_CallPtr(unsafe_from_address=call)[].queue, call | _GONE)
+        _queue_call(c[].queue, call | _GONE)
         return 1
     var ok = _finish_call(call, req, res)
     _release(call)
     return 0 if ok else 1
 
 
+def _stop_reader(c: _CallPtr):
+    """The response is over: a reader still waiting for the body stops (it
+    lets go of its reference itself)."""
+    if c[].reader_rec != 0:
+        raw_cancel(RawTask(c[].reader_rec, c[].reader_gen))
+        c[].reader_rec = 0
+
+
+comptime _IN_WHOLE = 0
+comptime _IN_STREAM = 1
+comptime _IN_TOO_LARGE = 2
+
+
+def _input_mode(req: Request) -> Int:
+    """How the body reaches the application: _IN_WHOLE (read first, one
+    message) when it's all here or its Content-Length is at most
+    _WHOLE_BODY; _IN_TOO_LARGE when its Content-Length is past max_body (a
+    413, before the application); _IN_STREAM otherwise (pieces, and a 413
+    past max_body)."""
+    if req.body_complete():
+        return _IN_WHOLE
+    var cl = req.header("content-length")
+    if cl.byte_length() == 0 or cl.byte_length() > 18:
+        return _IN_STREAM
+    var n = 0
+    for b in cl.as_bytes():
+        if b < 48 or b > 57:
+            return _IN_STREAM
+        n = n * 10 + Int(b - 48)
+    var max_body = _QueuePtr(unsafe_from_address=Int(req.param("*asgi").unsafe_ptr()))[].max_body
+    if max_body > 0 and n > max_body:
+        return _IN_TOO_LARGE
+    return _IN_STREAM if n > _WHOLE_BODY else _IN_WHOLE
+
+
+comptime _OUT_NONE = 0
+comptime _OUT_RESPOND = 1
+comptime _OUT_SEND = 2
+comptime _OUT_ABORT = 3
+
+
+@no_inline
+def _out_step(call: Int, res: Response) -> Int:
+    """After a wake: what Python asked of the response. _OUT_RESPOND: the
+    whole response is here (`respond`); _OUT_SEND: write `out_work` (the
+    first time with the head); _OUT_NONE: nothing yet."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    if c[].out_abort:
+        _unlock(c[].lock)
+        return _OUT_ABORT
+    var streaming = c[].streaming
+    var answered = c[].responded and not streaming
+    var send = False
+    if streaming and not c[].out_done and len(c[].out_work) == 0 and (len(c[].out_queue) > 0 or c[].out_final):
+        swap(c[].out_work, c[].out_queue)
+        send = True
+    var first = send and not c[].out_started
+    if first:
+        c[].out_started = True
+    _unlock(c[].lock)
+    if answered:
+        return _OUT_RESPOND
+    if not send:
+        return _OUT_NONE
+    if first:
+        # The head goes with the first piece: status, fields, and a declared
+        # length (the server then frames it, and checks it).
+        res.status(c[].status)
+        var declared = _declared_length(c)
+        if declared >= 0:
+            res.content_length(declared)
+        var base = Int(c[].fields.unsafe_ptr())
+        var at = 0
+        for k in range(0, len(c[].field_lens), 2):
+            var nl = c[].field_lens[k]
+            var vl = c[].field_lens[k + 1]
+            res.header(_span(base + at, nl), _span(base + at + nl, vl))
+            at += nl + vl
+    return _OUT_SEND
+
+
+def _out_addr(call: Int) -> Int:
+    return Int(_CallPtr(unsafe_from_address=call)[].out_work.unsafe_ptr())
+
+
+def _out_len(call: Int) -> Int:
+    return len(_CallPtr(unsafe_from_address=call)[].out_work)
+
+
+@no_inline
+def _out_sent(call: Int, code: Int) -> Bool:
+    """A piece was written (`code` 0) or wasn't: account for it, tell
+    Python if it waits (or must hear of the failure). True when the
+    response is over: its last piece is out, or writing failed."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    c[].out_unsent -= len(c[].out_work)
+    c[].out_work.clear()
+    if code != 0:
+        c[].out_failed = True
+    var over = code != 0 or (c[].out_final and len(c[].out_queue) == 0)
+    if over:
+        c[].out_done = True
+    var tell = code != 0 or (c[].out_waiting and c[].out_unsent <= _OUT_LOW)
+    if tell:
+        c[].out_waiting = False
+    var queue_it = tell and _claim_event(c)
+    _unlock(c[].lock)
+    if queue_it:
+        _queue_call(c[].queue, call | _EVENT)
+    return over
+
+
+def _claim_event(c: _CallPtr) -> Bool:
+    """Under the lock: whether to queue an event entry (one at a time; it
+    holds a reference until `_take`)."""
+    if c[].ev_queued or c[].responded:
+        return False
+    c[].ev_queued = True
+    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    return True
+
+
+@no_inline
+def _end_stream(call: Int, code: Int) -> Int:
+    var c = _CallPtr(unsafe_from_address=call)
+    _stop_reader(c)
+    _release(call)
+    return 0 if code == 0 else 1
+
+
 __async def _asgi_endpoint(req: Request, res: Response) -> Int:
-    var got = __await req.read_body()
-    if got == ERR_TOO_LARGE:
+    var mode = _input_mode(req)
+    if mode == _IN_TOO_LARGE:
         res.status(413)
         res.text("Content Too Large\n")
         return 0
-    if got < 0:
-        return 1
-    var call = _begin_call(req)
-    var st = __await wait_notice(_notice_addr(call))
-    return _end_call(call, req, res, st == Status.OK)
+    var streams_in = mode == _IN_STREAM
+    if not streams_in:
+        var got = __await req.read_body()
+        if got == ERR_TOO_LARGE:
+            res.status(413)
+            res.text("Content Too Large\n")
+            return 0
+        if got < 0:
+            return 1
+    var call = _begin_call(req, streams_in)
+    if streams_in:
+        _start_reader(call, req)
+    # Python's commands, each with the notice: the whole response, or the
+    # next piece to write. Exits are inside the loop (docs/ASYNC-ENVELOPE.md).
+    while True:
+        var st = __await wait_notice(_notice_addr(call))
+        if st != Status.OK:
+            return _end_call(call, req, res, False)
+        rearm_notice(_notice_addr(call))
+        var step = _out_step(call, res)
+        if step == _OUT_RESPOND:
+            return _end_call(call, req, res, True)
+        if step == _OUT_ABORT:
+            return _end_stream(call, 1)
+        if step == _OUT_SEND:
+            var code = __await res.send_bytes(_out_addr(call), _out_len(call))
+            if _out_sent(call, code):
+                return _end_stream(call, code)
+
+
+def _start_reader(call: Int, req: Request):
+    var c = _CallPtr(unsafe_from_address=call)
+    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)  # the reader's
+    var h = spawn(_asgi_reader(call, req))
+    c[].reader_rec = h.rec
+    c[].reader_gen = h.gen
+    h^.detach()
+
+
+def _in_notice_addr(call: Int) -> Int:
+    return Int(Pointer(to=_CallPtr(unsafe_from_address=call)[].in_notice))
+
+
+@no_inline
+def _reader_got(call: Int, req: Request, n: Int) -> Bool:
+    """The reader's read gave `n` (bytes, 0 at the end, or an error): hand
+    the piece to Python. True when there's no more to read."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    if n > 0:
+        var piece = req.chunk_bytes()
+        _append(c[].in_data, Int(piece.unsafe_ptr()), len(piece))
+        c[].in_total += n
+        if c[].max_body > 0 and c[].in_total > c[].max_body:
+            c[].in_failed = 413
+    elif n < 0:
+        c[].in_failed = n
+    c[].in_ready = True
+    c[].in_more = n > 0 and c[].in_failed == 0
+    var more = c[].in_more
+    var queue_it = _claim_event(c)
+    _unlock(c[].lock)
+    if queue_it:
+        _queue_call(c[].queue, call | _EVENT)
+    return not more
+
+
+@no_inline
+def _reader_done(call: Int) -> Int:
+    _release(call)
+    return 0
+
+
+__async def _asgi_reader(call: Int, req: Request) -> Int:
+    """A streamed request body, a piece each time Python asks (`read`), so
+    the client is read no faster than the application takes it. The
+    response's end cancels it."""
+    while True:
+        var st = __await wait_notice(_in_notice_addr(call))
+        if st != Status.OK:
+            return _reader_done(call)
+        rearm_notice(_in_notice_addr(call))
+        var n = __await req.read()
+        if _reader_got(call, req, n):
+            return _reader_done(call)
 
 
 struct AsgiApp(App):
@@ -474,6 +769,13 @@ def _take(queue: Int) raises -> PythonObject:
     _unlock(q[].lock)
     var out = Python.list()
     for call in taken:
+        if call & _EVENT:
+            var ev = call & ~_EVENT
+            var e = _event(api, ev)
+            if e:
+                out.append(e)
+            _release(ev)
+            continue
         if call & _GONE:
             # Only for a request Python hasn't answered: once it has, its
             # address may be reused.
@@ -504,8 +806,34 @@ def _take(queue: Int) raises -> PythonObject:
             PythonObject(version),
             client,
             c[].fwd_scheme,
+            PythonObject(c[].streams_in),
         ))
     return out
+
+
+def _event(api: _CApi, call: Int) raises -> PythonObject:
+    """A stream's news for Python, as (call, piece, more, input_failed,
+    unsent, output_failed): `piece` is a body piece's bytes, or None. None
+    if Python has let go of the request."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    c[].ev_queued = False
+    if c[].responded:
+        _unlock(c[].lock)
+        return PythonObject(None)
+    var ready = c[].in_ready
+    var more = c[].in_more
+    var failed = c[].in_failed
+    var piece = List[UInt8]()
+    if ready:
+        swap(piece, c[].in_data)
+        c[].in_ready = False
+    var unsent = c[].out_unsent
+    var out_failed = c[].out_failed
+    _unlock(c[].lock)
+    var data = _py_bytes(api, Int(piece.unsafe_ptr()), len(piece)) if ready else PythonObject(None)
+    _ = len(piece)  # an Int address doesn't keep it alive: it must outlive the copy
+    return Python.tuple(call, data, more, failed, unsent, out_failed)
 
 
 def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject, body: PythonObject) raises -> PythonObject:
@@ -514,7 +842,16 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
     var addr = Int(py=call)
     var c = _CallPtr(unsafe_from_address=addr)
     ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    _lock(c[].lock)
     c[].responded = True
+    if c[].streaming:
+        # Once the response streams, only an abort comes this way.
+        c[].out_abort = True
+        _unlock(c[].lock)
+        _post(c, addr)
+        _release(addr)
+        return PythonObject(None)
+    _unlock(c[].lock)
     c[].status = Int(py=status)
     for i in range(len(headers)):
         var pair = headers[i]
@@ -525,11 +862,75 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
         c[].field_lens.append(nl)
         c[].field_lens.append(len(c[].fields) - before - nl)
     _copy_bytes(api, body, c[].resp_body)
+    _post(c, addr)
+    _release(addr)
+    return PythonObject(None)
+
+
+def _post(c: _CallPtr, addr: Int):
+    """Wake the request's worker task: directly inline, through its
+    executor's inbox from another thread."""
     if c[].inline:
         post_notice_here(_notice_addr(addr))
     else:
         post_notice(_notice_addr(addr))
-    _release(addr)
+
+
+def _py_stream(call: PythonObject, status: PythonObject, headers: PythonObject, body: PythonObject,
+               final: PythonObject) raises -> PythonObject:
+    """A piece of a streamed response (the first one also brings `status`
+    and `headers`); `final` for the last. Returns the bytes not yet written
+    (Python waits past _OUT_HIGH for the event that says they drained), or
+    -1 if the response failed (the client left). The last piece lets go of
+    Python's reference."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    var last = Bool(final)
+    _lock(c[].lock)
+    if c[].out_failed:
+        if last:
+            c[].responded = True
+        _unlock(c[].lock)
+        if last:
+            _release(addr)
+        return PythonObject(-1)
+    if not c[].streaming:
+        c[].status = Int(py=status)
+        for i in range(len(headers)):
+            var pair = headers[i]
+            var before = len(c[].fields)
+            _copy_bytes(api, pair[0], c[].fields)
+            var nl = len(c[].fields) - before
+            _copy_bytes(api, pair[1], c[].fields)
+            c[].field_lens.append(nl)
+            c[].field_lens.append(len(c[].fields) - before - nl)
+        c[].streaming = True
+    var before_body = len(c[].out_queue)
+    _copy_bytes(api, body, c[].out_queue)
+    c[].out_unsent += len(c[].out_queue) - before_body
+    var unsent = c[].out_unsent
+    if last:
+        c[].out_final = True
+        c[].responded = True
+    elif unsent > _OUT_HIGH:
+        c[].out_waiting = True
+    _unlock(c[].lock)
+    _post(c, addr)
+    if last:
+        _release(addr)
+    return PythonObject(unsent)
+
+
+def _py_read(call: PythonObject) raises -> PythonObject:
+    """Python wants the next piece of a streamed request body: wake the
+    reader."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    if c[].inline:
+        post_notice_here(_in_notice_addr(addr))
+    else:
+        post_notice(_in_notice_addr(addr))
     return PythonObject(None)
 
 
@@ -630,6 +1031,28 @@ def _c_take(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
         var a = PythonObject(from_borrowed=args)
         var queue = a[0]
         return _new_ref(_QueuePtr(unsafe_from_address=Int(py=queue))[].capi, _py_take(queue))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_stream(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_stream(call, a[1], a[2], a[3], a[4]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_read(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_read(call))
     except e:
         _set_error(String(e))
         return PyObjectPtr()
@@ -798,6 +1221,8 @@ def serve_asgi(
     var module = Python.import_module("types").ModuleType("_mojo_http_asgi")
     _ = builtins.setattr(module, "take", _function("take", _c_take))
     _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
+    _ = builtins.setattr(module, "stream", _function("stream", _c_stream))
+    _ = builtins.setattr(module, "read", _function("read", _c_read))
     _ = builtins.setattr(module, "shutdown", _function("shutdown", _c_shutdown))
     _ = builtins.setattr(module, "connections", _function("connections", _c_connections))
     _ = builtins.setattr(module, "drive", _function("drive", _c_drive))
@@ -816,6 +1241,8 @@ def serve_asgi(
     pm.unsafe_ptr().unsafe_write(proxy.copy())
     var proxy_addr = Int(pm^.unsafe_leak())
     var queues = _queues(count, on_loop, _CApi.load(), proxy_addr)
+    for i in range(count):
+        _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())[].max_body = cfg.max_body
     var asgi = AsgiApp(queues, 1 if on_loop else count)
     var server: HttpServer
     if access_log:

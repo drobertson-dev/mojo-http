@@ -3,6 +3,7 @@ one part of the bridge (mojo_http/asgi). Bodies are read to their last
 message, so a server may deliver them in any number of pieces."""
 
 import asyncio
+import hashlib
 import json
 import threading
 
@@ -62,6 +63,7 @@ async def app(scope, receive, send):
             "loop_type": type(asyncio.get_running_loop()).__module__.split(".")[0],
             "lifespan_spec": scope["state"].get("lifespan_spec"),
             "asgi": scope["asgi"]["version"],
+            "spec_version": scope["asgi"].get("spec_version"),
         }
         await send_json(send, seen)
     elif path == "/echo":
@@ -139,6 +141,62 @@ async def app(scope, receive, send):
         await asyncio.sleep(ms / 1000)
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": name.encode()})
+    elif path == "/stream-out":
+        # N pieces of SIZE bytes, DELAY ms apart, then the end.
+        q = query(scope)
+        n, size, delay = int(q.get("n", "3")), int(q.get("size", "10")), int(q.get("delay_ms", "0"))
+        await read_body(receive)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        for i in range(n):
+            await send({"type": "http.response.body", "body": bytes([97 + i % 26]) * size, "more_body": True})
+            if delay:
+                await asyncio.sleep(delay / 1000)
+        await send({"type": "http.response.body", "body": b""})
+    elif path == "/stream-in":
+        # The body as the application gets it: its messages and bytes.
+        messages, total, digest = 0, 0, hashlib.sha256()
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            messages += 1
+            total += len(message.get("body", b""))
+            digest.update(message.get("body", b""))
+            if not message.get("more_body", False):
+                break
+        await send_json(send, {"messages": messages, "bytes": total, "sha256": digest.hexdigest()})
+    elif path == "/stream-echo":
+        # The body back, a piece for each piece, as it comes.
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/octet-stream")]})
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            more = message.get("more_body", False)
+            await send({"type": "http.response.body", "body": message.get("body", b""), "more_body": more})
+            if not more:
+                break
+    elif path == "/early":
+        # Answers after the first piece of the body, the rest unread.
+        message = await receive()
+        received["early"] = len(message.get("body", b""))
+        await send_json(send, {"read": received["early"], "more_body": message.get("more_body", False)})
+    elif path == "/flood":
+        # 1 MiB pieces as fast as send() lets them go; how many went, and
+        # whether send() raised once the client left.
+        received["flood"] = 0
+        received["flood.end"] = None
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/octet-stream")]})
+        piece = b"f" * (1024 * 1024)
+        try:
+            for _ in range(int(query(scope).get("mib", "1000"))):
+                await send({"type": "http.response.body", "body": piece, "more_body": True})
+                received["flood"] += 1
+            await send({"type": "http.response.body", "body": b""})
+            received["flood.end"] = "complete"
+        except OSError as error:
+            received["flood.end"] = type(error).__name__
+            raise
     elif path.startswith("/seen/"):
         await send_json(send, {"seen": received.get(path.rsplit("/", 1)[1])})
     elif path == "/sized":
@@ -172,6 +230,10 @@ async def app(scope, receive, send):
         })
     else:
         await send_json(send, {"detail": "Not Found"}, 404)
+
+
+def query(scope):
+    return dict(p.split("=", 1) for p in scope["query_string"].decode().split("&") if "=" in p)
 
 
 async def send_json(send, value, status=200):
