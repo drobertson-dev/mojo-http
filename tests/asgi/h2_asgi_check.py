@@ -8,7 +8,9 @@ joining or splitting):
 - the Host made from :authority, first;
 - repeated Set-Cookie fields in a response, kept apart;
 - a stream reset: only that request's receive() says http.disconnect, as
-  seen from further streams on the same connection.
+  seen from further streams on the same connection;
+- a connection closed without a reset: its streams' receive() say
+  http.disconnect.
 
     python3 tests/asgi/h2_asgi_check.py http://127.0.0.1:8000    # h2c, prior knowledge
     python3 tests/asgi/h2_asgi_check.py https://127.0.0.1:8443   # TLS, ALPN h2
@@ -30,7 +32,7 @@ from results import Results  # noqa: E402
 
 CASES = os.path.join(HERE, "..", "compat", "h2-cookie-cases.json")
 NAMES = ["h2.cookie." + c["name"] for c in json.load(open(CASES))] + [
-    "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation",
+    "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed",
 ]
 
 
@@ -75,6 +77,20 @@ def main():
             break
         time.sleep(0.02)
     r.check("h2.reset_isolation", seen.get("reset") == "http.disconnect" and seen.get("kept") is None, str(seen), seen)
+
+    # A client that closes its connection (no reset, no GOAWAY) has left:
+    # its streams' receive() say http.disconnect.
+    other = Client(base)
+    other.send("/hold/conn")
+    time.sleep(0.3)
+    other.close()
+    closed = None
+    for _ in range(100):
+        closed = json.loads(c.get("/seen/conn")[1])["seen"]
+        if closed:
+            break
+        time.sleep(0.02)
+    r.check("h2.connection_closed", closed == "http.disconnect", str(closed))
     c.close()
     return r.finish()
 

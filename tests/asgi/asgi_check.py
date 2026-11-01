@@ -208,6 +208,20 @@ def main():
         time.sleep(0.02)
     r.check("receive.after_response", after == "http.disconnect", str(after))
 
+    # A client that closes its connection while the application waits in
+    # receive() has left: that receive() says http.disconnect.
+    s = srv.socket()
+    s.sendall(b"GET /hold/left HTTP/1.1\r\nHost: x\r\n\r\n")
+    time.sleep(0.3)
+    s.close()
+    left = None
+    for _ in range(100):
+        left = srv.json("/seen/left")["seen"]
+        if left:
+            break
+        time.sleep(0.02)
+    r.check("receive.client_left", left == "http.disconnect", str(left))
+
     # Paths: percent-escapes decoded once; UTF-8 bytes as sent, where the
     # server takes them.
     def path_of(target):

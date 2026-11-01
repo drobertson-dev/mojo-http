@@ -1598,14 +1598,19 @@ def _lost(h: H2Ptr):
 
 
 def _on_eof(h: H2Ptr):
-    """The peer finished sending: requests still arriving can't complete;
-    answer the others, then close."""
+    """The peer closed its side of the connection (an HTTP/2 client says
+    it's done with GOAWAY, not by half-closing): it left. Requests still
+    arriving can't complete, and handlers still working are cancelled, as
+    for a reset; responses already made still go out, then the connection
+    closes."""
     h[].peer_eof = True
     for k in range(len(h[].active)):
         var i = h[].active[k]
         var s = _slot(h, i)
         if s[].state == _OPEN and (not s[].head_sent or s[].task):
             _abort(h, i, CANCEL)
+        elif s[].state == _RESPONDING and s[].producing:
+            _abort(h, i, -1)
     _drain(h)
 
 

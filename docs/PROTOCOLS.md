@@ -24,6 +24,13 @@ with it.
     coalesced into one write, of up to 64 KiB.
   - When input may be left unread, closing is lingering: a half close, then
     a bounded read.
+  - While an async handler works on a request that has arrived whole, the
+    connection watches its socket. A client that closes its side (a FIN, a
+    reset) has left: the handler is cancelled (`Context.cancelled()`), and
+    the connection closes once it returns. Pipelined requests already sent
+    are answered first. Over TLS, the poller's hang-up tells. HTTP/2 does the same for a
+    connection that closes: its streams' handlers are cancelled, as for a
+    reset (a client says it's done with GOAWAY, which drains instead).
   - HTTP/1.0 keeps a connection alive only when asked, and a streamed body
     there ends when the connection closes.
 - **Responses:**

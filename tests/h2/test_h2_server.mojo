@@ -101,6 +101,12 @@ __async def sleepy(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def forever(req: Request, res: Response) -> Int:
+    var st = __await sleep_ms(30_000)
+    res.text("woke")
+    return 0 if st.ok() else 1
+
+
 def start_server() raises -> HttpServer:
     var config = ServerConfig.default()
     config.h2 = True
@@ -110,6 +116,7 @@ def start_server() raises -> HttpServer:
     app.post[echo_all]("/a/echo")
     app.get[fail]("/a/fail")
     app.get[sleepy]("/a/sleepy")
+    app.get[forever]("/a/forever")
     app.fallback(handler)
     return HttpServer.start(app^, "127.0.0.1", 0, workers=1, config=config)
 
@@ -160,17 +167,22 @@ def buf_len(addr: Int) -> Int:
     return BufPtr(unsafe_from_address=addr)[].readable()
 
 
-__async def h2_exchange(port: Int, req: Int, deadline_ms: Int, half_close: Bool) -> Int:
-    """Send the bytes of buffer `req`, optionally shut down the sending
-    side, and read until the server closes or the deadline: a buffer of
+__async def h2_exchange(port: Int, req: Int, deadline_ms: Int, goaway: Bool) -> Int:
+    """Send the bytes of buffer `req`, then (with `goaway`) a GOAWAY, as an
+    HTTP/2 client says it's done: the server answers the streams and
+    closes. (A half-close would say the client left: its handlers are
+    cancelled.) Read until the server closes or the deadline: a buffer of
     what came back."""
     var c = __await connect("127.0.0.1", port, attempts=5)
     var out = new_buf()
     if not c.ok():
         return out
+    if goaway:
+        var b = BufPtr(unsafe_from_address=req)
+        append_frame_header(b[], 8, GOAWAY, 0, 0)
+        for _ in range(8):
+            b[].append_byte(0)  # last stream 0, NO_ERROR
     _ = __await c.stream.write_all(buf_ptr(req), buf_len(req))
-    if half_close:
-        c.stream.shutdown_write()
     var deadline = now_ns() + deadline_ms * 1_000_000
     while True:
         var w = buf_room(out, 16384)
@@ -181,9 +193,9 @@ __async def h2_exchange(port: Int, req: Int, deadline_ms: Int, half_close: Bool)
         buf_commit(out, r.n)
 
 
-def run(port: Int, req: Int, deadline_ms: Int = 3000, half_close: Bool = True) -> Int:
+def run(port: Int, req: Int, deadline_ms: Int = 3000, goaway: Bool = True) -> Int:
     var rt = Runtime()
-    return rt.block_on(h2_exchange(port, req, deadline_ms, half_close))
+    return rt.block_on(h2_exchange(port, req, deadline_ms, goaway))
 
 
 struct Client(Movable):
@@ -332,12 +344,44 @@ def test_h2c_streams_side_by_side() raises:
     free_buf(resp)
 
 
+__async def h2_leaver(port: Int, req: Int) -> Int:
+    """Send the bytes of buffer `req`, then close the connection 100 ms
+    later (no reset, no GOAWAY): the client left."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -1
+    _ = __await c.stream.write_all(buf_ptr(req), buf_len(req))
+    _ = __await sleep_ms(100)
+    c.stream.close()
+    return 0
+
+
+def test_h2_connection_closed_cancels_handlers() raises:
+    """A client that closes the connection while a handler works on its
+    stream cancels the handler, as a reset would: the stop that follows
+    needn't wait out its grace period."""
+    var server = start_server()
+    var c = Client()
+    c.request(1, "GET", "/a/forever")
+    var rt = Runtime()
+    _ = rt.block_on(h2_leaver(server.port(), c.addr))
+    from std.time import sleep, monotonic
+
+    sleep(0.2)
+    var t0 = monotonic()
+    server.shutdown(grace_ms=5000)
+    _ = server.join()
+    var waited_ms = (monotonic() - t0) // 1_000_000
+    free_buf(c.addr)
+    assert_true(waited_ms < 2000, String("the stop waited ", waited_ms, " ms for a stream whose client left"))
+
+
 def test_h1_on_an_h2_server() raises:
     var server = start_server()
     var req = new_buf()
     var r = "GET /info HTTP/1.1\r\nHost: h1.test\r\nConnection: close\r\n\r\n"
     BufPtr(unsafe_from_address=req)[].append(Int(r.unsafe_ptr()), r.byte_length())
-    var resp = run(server.port(), req, half_close=False)
+    var resp = run(server.port(), req, goaway=False)
     server.stop()
     _ = server.join()
     var s = text(buf_ptr(resp), buf_len(resp))

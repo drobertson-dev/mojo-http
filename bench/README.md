@@ -814,3 +814,18 @@ interleaved:
 The client and the proxy check are within the rounds' noise (about 1.5
 us): the worker scans the header names once, and Python looks the client
 tuple up by peer. The access log's line is a system call per request.
+
+### Watching for clients that leave (2026-11-01)
+
+While an async handler works, an HTTP/1.1 connection now waits on its
+socket as well as on the handler, to notice a client that leaves. The
+same one-core FastAPI GET as above, four interleaved rounds:
+
+| Build | CPU per request | req/s |
+|---|---|---|
+| main before it | 60.4, 60.1, 62.6, 63.0 us | 15.9-16.6k |
+| watching | 63.1, 60.5, 60.6, 62.1 us | 15.9-16.5k |
+
+The same within the rounds' noise: a keep-alive client that waits for its
+response sends nothing, so the watch costs a registration per request and
+no system call.

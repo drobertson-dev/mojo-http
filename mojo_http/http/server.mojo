@@ -63,6 +63,7 @@ from mojo_http.net.transport import (
     transport_ops,
 )
 from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.tls.session import H2_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
@@ -71,8 +72,10 @@ from mojo_http.runtime.executor import (
     current_executor,
     exec_at,
     raw_cancel,
+    raw_done,
     raw_join_step,
     raw_release,
+    raw_set_joiner,
 )
 from mojo_http.runtime.io import (
     ERR_CANCELLED,
@@ -391,6 +394,10 @@ struct Conn(Movable):
     """For an HTTP/2 stream's context, its slot; -1 otherwise."""
     var peer_eof: Bool
     """The peer ended its sending side."""
+    var watch_off: Bool
+    """Don't watch the socket for the client leaving while this request's
+    async handler runs: an upgrade (the handler reads the socket), or a
+    further request was already sent (it's answered in turn)."""
     var peer: Int
     """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
     here because the socket's record is recycled when it closes, which can
@@ -496,6 +503,7 @@ struct Conn(Movable):
         self.h2 = 0
         self.h2_slot = -1
         self.peer_eof = False
+        self.watch_off = False
         self.peer = src_at(src)[].peer if src != 0 else 0
         self.unread = False
         self.shut = False
@@ -1434,9 +1442,58 @@ def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
     elif c[].h2_slot >= 0:
         r = h2_body_step(ca, all, resumed)
     else:
+        var before = c[].body_done
         r = _h1_body_step(c, all, resumed)
+        if c[].body_done and not before:
+            _nudge_joiner(c)
     c[].read_busy = r == IO_PENDING
     return r
+
+
+def _nudge_joiner(c: ConnPtr):
+    """The async handler (the running task) has read its whole body: wake
+    its connection, which waits for it to return, so that it starts
+    watching for the client leaving (S_TASK_WAIT)."""
+    var ex = exec_at(_ctx(c[].ctx)[].executor)
+    var r = rec_at(ex[].current)
+    if r[].joiner != 0:
+        _ = ex[].wake(WaitToken(r[].joiner, r[].joiner_gen, r[].joiner_seq), WAKE_NOTIFY)
+
+
+def _watching(c: ConnPtr) -> Bool:
+    """Whether the connection watches its socket while the async handler
+    runs: once the request's body is all read, for HTTP/1.1, unless it's an
+    upgrade or the client already sent more (pipelined requests are
+    answered in turn, then a FIN still closes)."""
+    return (
+        c[].h2_slot < 0
+        and c[].body_done
+        and not c[].read_busy
+        and not c[].watch_off
+        and not c[].peer_eof
+        and c[].ws == 0
+        and c[].inbuf.readable() <= c[].req_end
+    )
+
+
+def _client_left(c: ConnPtr) -> Bool:
+    """Whether the client left while its request's handler runs: it closed
+    its side (a FIN) or reset the connection. In cleartext a peek tells, and
+    a further request's bytes stop the watch. Over TLS the bytes are
+    records, so the poller's hang-up says it."""
+    var s = src_at(c[].src)
+    if not s[].readable and not s[].hup:
+        return False
+    if c[].tx_state != 0:
+        return s[].hup or s[].err
+    var p = sys_peek(Int32(s[].fd))
+    if p == PEEK_DATA:
+        c[].watch_off = True
+        return False
+    if p == PEEK_NONE:
+        s[].readable = False
+        return False
+    return True
 
 
 def _collect_begin(c: ConnPtr):
@@ -1874,6 +1931,7 @@ def _start_next_request(c: ConnPtr):
     c[].resp_overflow = False
     c[].read_busy = False
     c[].send_busy = False
+    c[].watch_off = False
     c[].wait_since = -1
     c[].request_started = c[].inbuf.readable() > 0
     _set_read_deadline(c)
@@ -2030,6 +2088,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             _resolve_endpoint(ca)
             if c[].endpoint.is_task():
                 _begin_task(c, end, avail)
+                c[].watch_off = is_upgrade(_req(ca))  # its handler reads the socket
                 continue
             if h[].content_length > cfg.max_body:
                 _error_response(c, 413)
@@ -2164,7 +2223,17 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
-            if not raw_join_step(c[].stream_task):
+            if not raw_done(c[].stream_task):
+                # Wait for the handler, and for the client: one that leaves
+                # cancels it (its Context, and the ASGI bridge, see that).
+                if _watching(c) and _client_left(c):
+                    c[].peer_eof = True
+                    c[].keep_alive = False
+                    raw_cancel(c[].stream_task)
+                var tok = exec_at(ex)[].begin_wait()
+                raw_set_joiner(c[].stream_task, tok)
+                if _watching(c):
+                    src_at(c[].src)[].set_reader(tok)
                 return IO_PENDING
             var ok = _stream_result(c[].stream_task)
             raw_release[Int](c[].stream_task)

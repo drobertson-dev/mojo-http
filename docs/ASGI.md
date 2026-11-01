@@ -242,11 +242,14 @@ ASGI 3.0, the HTTP and lifespan protocols:
   until then it waits. Each request waits on its own: cancelling one
   `receive` (a timeout, or Starlette's disconnect listener in a
   `StreamingResponse`) affects no other request.
-  - **What counts as a client leaving:** an HTTP/2 stream reset (or
-    cancellation), and a request cancelled by a timeout or the stop. An
-    HTTP/1.1 client that closes its connection while the application
-    works isn't noticed until the response is written: the server doesn't
-    watch the socket during a handler yet.
+  - **What counts as a client leaving:** once its request has arrived
+    whole, a client that closes its connection (a FIN or a reset), over
+    HTTP/1.1 or HTTP/2; an HTTP/2 stream reset; and a request cancelled by
+    a timeout or the stop. The request is cancelled, and its response, if
+    the application still sends one, is dropped. A client that sent
+    further pipelined requests first has them answered in turn. A client
+    that half-closes and waits gets no answer (as with Go, nginx and
+    uvicorn). mojo-native-http treats a FIN the same way.
 - **The response is buffered:** it is sent when the last body message
   (`more_body` false) arrives, with a Content-Length. An application that
   returns before that has failed: before `http.response.start`, a 500;
@@ -381,7 +384,5 @@ use a second core, and inline still matches it on one: at 64 connections,
   process (a migration, say) needs `loops=1`, or processes.
 - **No streaming:** request bodies arrive whole and responses are
   buffered, so server-sent events and long downloads don't stream.
-- **HTTP/1.1 disconnects** during a request aren't noticed
-  ([above](#what-the-application-sees)).
 - **No WebSocket scopes** yet.
 - **IPv4 only:** the listener, and so `client`, is IPv4.

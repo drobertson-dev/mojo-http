@@ -7,8 +7,8 @@ server, mojo-native-http's included, from a shared harness.
 
 | Checker | Cases | Transports | Needs |
 |---|---|---|---|
-| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths, the lifespan per loop (36) | h1, tls-h1 | standard library |
-| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, a reset's isolation (9) | h2c, tls-alpn | hyperframe, hpack |
+| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect (a client that leaves included), paths, the lifespan per loop (37) | h1, tls-h1 | standard library |
+| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, a reset's isolation, a closed connection (10) | h2c, tls-alpn | hyperframe, hpack |
 | [`options_check.py`](options_check.py) | Server options: scheme, HTTP version, root path, client, trusted and untrusted proxies, the event loop (6-10) | any (`--transport`) | hyperframe and hpack for h2c and tls-alpn |
 | [`../api/api_check.py`](../api/api_check.py) | The typed API (`examples/portable_api.mojo`): 42 answers against FastAPI's | h1 | standard library |
 

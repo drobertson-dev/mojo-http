@@ -189,6 +189,28 @@ def sys_recv(fd: c_int, buf: Int, len: Int) -> Int:
     return external_call["recv", Int](fd, buf, len, c_int(0))
 
 
+comptime MSG_PEEK = c_int(2)
+comptime PEEK_DATA = 1
+comptime PEEK_EOF = 0
+comptime PEEK_NONE = -1
+comptime PEEK_ERROR = -2
+
+
+def sys_peek(fd: c_int) -> Int:
+    """What a read would find, without taking it: PEEK_DATA (bytes),
+    PEEK_EOF (the peer finished sending), PEEK_NONE (nothing yet) or
+    PEEK_ERROR (a reset or another error)."""
+    var b = UInt8(0)
+    var n = external_call["recv", Int](fd, Int(Pointer(to=b)), 1, MSG_PEEK)
+    _ = b  # must outlive the call
+    if n > 0:
+        return PEEK_DATA
+    if n == 0:
+        return PEEK_EOF
+    var e = errno()
+    return PEEK_NONE if e == EAGAIN or e == EINTR else PEEK_ERROR
+
+
 @always_inline
 def sys_send(fd: c_int, buf: Int, len: Int) -> Int:
     return external_call["send", Int](fd, buf, len, MSG_NOSIGNAL)

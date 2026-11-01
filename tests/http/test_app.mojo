@@ -1390,6 +1390,35 @@ def test_access_log_forwarded() raises:
     assert_true(String(lines[1]).startswith("127.0.0.1:"), text)
 
 
+__async def leaver(port: Int, req: Int, n: Int) -> Int:
+    """Send a request, then close the connection 100 ms later, while its
+    handler still works: the client leaves."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -1
+    _ = __await c.stream.write_all(req, n)
+    _ = __await sleep_ms(100)
+    c.stream.close()
+    return 0
+
+
+def test_client_leaving_cancels_the_handler() raises:
+    """A client that closes its connection while an async handler works
+    (here a 30 s sleep) cancels it: the stop that follows needn't wait out
+    its grace period for it."""
+    var server = start_app(workers=1)
+    var req = String("GET /forever HTTP/1.1\r\nHost: t\r\n\r\n")
+    var rt = Runtime()
+    _ = rt.block_on(leaver(server.port(), Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    sleep(0.2)
+    var t0 = now_ns_outside()
+    server.shutdown(grace_ms=5000)
+    _ = server.join()
+    var waited_ms = (now_ns_outside() - t0) // 1_000_000
+    assert_true(waited_ms < 2000, String("the stop waited ", waited_ms, " ms for a handler whose client left"))
+
+
 def test_peer_address() raises:
     var server = start_app()
     var got = run_exchange(server.port(), "GET /peer HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
