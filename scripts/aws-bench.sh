@@ -17,7 +17,8 @@
 # into a model; both answer with a model as JSON.
 #
 # MODE=asgi serves bench/tools/fastapi-bench (FastAPI) on CPython from uv:
-# uvicorn (N worker processes); mojo-http's ASGI bridge on CPython 3.14 with
+# uvicorn and Granian (N worker processes each); mojo-http's ASGI bridge on
+# CPython 3.14 with
 # N workers (one event loop) and as N processes of one worker; and the
 # bridge on free-threaded 3.14t (one event loop per worker); with MODE=api's
 # loads.
@@ -45,6 +46,7 @@ RUST=${RUST:-1}
 MODE=${MODE:-hello}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
 UVICORN=${UVICORN:-uvicorn[standard]==0.54.0}
+GRANIAN=${GRANIAN:-granian==2.8.7}
 PYTHON=${PYTHON:-3.14}
 BODY='{"name":"pen","price":1.5,"tags":["office","blue"],"description":"a blue pen"}'
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -181,8 +183,8 @@ if [ "$MODE" = api ] || [ "$MODE" = asgi ]; then
     on_srv "set -e
         curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1
         ~/.local/bin/uv venv -q --python $PYTHON ~/fastapi-venv
-        ~/.local/bin/uv pip install -q --python ~/fastapi-venv/bin/python '$FASTAPI' '$UVICORN'
-        ~/fastapi-venv/bin/python -c 'import fastapi, uvloop, httptools'"
+        ~/.local/bin/uv pip install -q --python ~/fastapi-venv/bin/python '$FASTAPI' '$UVICORN' '$GRANIAN'
+        ~/fastapi-venv/bin/python -c 'import fastapi, uvloop, httptools, granian'"
 fi
 if [ "$MODE" = asgi ]; then
     # The bridge's CPythons: FastAPI and uvloop installed for each, and the
@@ -211,7 +213,8 @@ NSRV=$(on_srv nproc)
     if [ "$MODE" = asgi ]; then
         echo "- ASGI benchmark: \`bench/tools/fastapi-bench\` (FastAPI, \`async def\` endpoints); POST body \`$BODY\`"
         echo "- uvicorn: $(on_srv "~/fastapi-venv/bin/python -c 'import sys, fastapi, pydantic, uvicorn, uvloop; print(\"CPython\", sys.version.split()[0] + \", FastAPI\", fastapi.__version__ + \", Pydantic\", pydantic.__version__ + \", uvicorn\", uvicorn.__version__, \"with uvloop\", uvloop.__version__)'"), no access log; N workers = N processes"
-        echo "- bridge: \`examples/asgi_server.mojo\` on $(on_srv "~/.local/bin/uv python find $PYTHON | xargs -I{} {} -VV | head -1") (one event loop) and $(on_srv "~/.local/bin/uv python find ${PYTHON}t | xargs -I{} {} -VV | head -1") (one event loop per worker), uvloop"
+        echo "- Granian: $(on_srv "~/fastapi-venv/bin/python -c 'import granian; print(granian.__version__)'"), \`--interface asgi --loop uvloop\`, no access log; N workers = N processes"
+        echo "- bridge: \`examples/asgi_server.mojo\` on $(on_srv "\$(~/.local/bin/uv python find $PYTHON) -VV | head -1") (one event loop) and $(on_srv "\$(~/.local/bin/uv python find ${PYTHON}t) -VV | head -1") (one event loop per worker), uvloop"
     elif [ "$MODE" = api ]; then
         lock=bench/tools/rust-axum/Cargo.lock
         ver() { grep -A1 "^name = \"$1\"\$" $lock | sed -n 's/version = "\(.*\)"/\1/p'; }
@@ -240,9 +243,10 @@ run() { # server-label start-command port load-label load-command...
     t0=$(ticks "$pid")
     out=$(on_cli "$* -addr $SRV_PRIV:$port -d ${DUR}s" 2>&1 || true)
     t1=$(ticks "$pid")
-    # The ASGI bridge's server processes have their own groups: the
-    # supervisor passes the SIGTERM on, and anything left goes after.
-    on_srv "kill -- -$pid; sleep 1; kill -9 -- -$pid 2>/dev/null; pkill -9 -f '[a]sgi_server' 2>/dev/null; true"
+    # The ASGI bridge's server processes have their own groups (the
+    # supervisor passes the SIGTERM on), and Granian's workers may outlive
+    # the second: whatever is left goes after.
+    on_srv "kill -- -$pid; sleep 1; kill -9 -- -$pid 2>/dev/null; pkill -9 -f '[a]sgi_server|[g]ranian' 2>/dev/null; true"
     rps=$(echo "$out" | sed -n 's/^throughput: \([0-9]*\) req\/s.*/\1/p')
     n=$(echo "$out" | grep -o 'requests=[0-9]*' | head -1 | cut -d= -f2)
     p99=$(echo "$out" | grep -o 'p99=[^ ]*' | head -1 | cut -d= -f2)
@@ -253,13 +257,17 @@ run() { # server-label start-command port load-label load-command...
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
     if [ "$MODE" = asgi ]; then
-        variants="uvicorn bridge bridge-ft"
-        [ "$w" -gt 1 ] && variants="uvicorn bridge bridge-procs bridge-ft"
+        variants="uvicorn granian bridge bridge-ft"
+        [ "$w" -gt 1 ] && variants="uvicorn granian bridge bridge-procs bridge-ft"
         for s in $variants; do
             if [ $s = uvicorn ]; then
                 label="uvicorn, $w worker(s)"
                 start="~/fastapi-venv/bin/uvicorn --app-dir ~/mojo-http/bench/tools/fastapi-bench app:app --host 0.0.0.0 --port 8050 --workers $w --no-access-log --log-level warning"
                 port=8050
+            elif [ $s = granian ]; then
+                label="Granian, $w worker(s)"
+                start="~/fastapi-venv/bin/granian --interface asgi --host 0.0.0.0 --port 8070 --workers $w --loop uvloop --no-access-log --log-level warning --working-dir \$HOME/mojo-http/bench/tools/fastapi-bench app:app"
+                port=8070
             elif [ $s = bridge-procs ]; then
                 v=$PYTHON
                 label="mojo-http bridge, CPython $v, $w processes"
