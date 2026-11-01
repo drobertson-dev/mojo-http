@@ -21,6 +21,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   anything else percent-encoded, as uvicorn and Node require (HTTP/2's
   `:path` too). An absolute-form target's path is the part after the
   authority, or `/`.
+- Field values as bytes: obs-text kept (`Request.header_bytes`; the text
+  views are empty unless UTF-8), other control bytes and DEL refused both
+  ways; `Response.header_bytes` sends bytes (the ASGI bridge's
+  `asgi.header_bytes`).
 - Keep-alive, and pipelined responses coalesced into one write.
 - `100-continue`, streamed responses, and lingering close.
 - Idle, request, write, body-idle and body-deadline timeouts.

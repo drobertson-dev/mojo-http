@@ -7,7 +7,8 @@ splitting:
 
 - lines must end in CRLF (bare CR or LF is rejected);
 - no whitespace between a field name and its colon; no obsolete line folding;
-- field values may not contain control characters other than HTAB;
+- field values may not contain control characters other than HTAB, nor
+  DEL; obs-text (0x80-0xFF) is kept as bytes, UTF-8 or not;
 - HTTP/1.1 requests need exactly one Host header;
 - Transfer-Encoding together with Content-Length is rejected, as is any
   Transfer-Encoding on HTTP/1.0; only `chunked` is supported (else 501);
@@ -37,6 +38,8 @@ def utf8_valid(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p` are well-formed UTF-8 (RFC 3629: no
     overlong forms, surrogates or code points past U+10FFFF)."""
     var i = 0
+    while i + 8 <= n and load8(p + i) & _HIGHS == 0:
+        i += 8  # ASCII, eight bytes at a time
     while i < n:
         var c = Int(_byte(p, i))
         if c < 0x80:
@@ -157,6 +160,18 @@ def field_value_ok(p: Int, n: Int) -> Bool:
             return False
         i += 1
     return True
+
+
+def sendable_value(p: Int, n: Int) -> Bool:
+    """Whether a core may send the `n` bytes at `p` as a field value:
+    `field_value_ok`, without leading or trailing SP or HTAB (RFC 9113
+    8.2.1 refuses those; HTTP/1.1 would strip them), on either protocol."""
+    if n > 0:
+        var first = _byte(p, 0)
+        var last = _byte(p, n - 1)
+        if first == SP or first == HTAB or last == SP or last == HTAB:
+            return False
+    return field_value_ok(p, n)
 
 
 def path_query_valid(p: Int, n: Int) -> Bool:
@@ -492,17 +507,13 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         i += 1
         # value up to CRLF: eight bytes at a time while plainly printable
         var v0 = i
-        var vhigh = False
         while i + 8 <= end and printable8(load8(p + i)):
             i += 8
         while i < end and _byte(p, i) != CR:
             var c = _byte(p, i)
             if (c < UInt8(32) and c != HTAB) or c == UInt8(127):
                 return -400
-            vhigh = vhigh or c >= UInt8(128)
             i += 1
-        if vhigh and not utf8_valid(p + v0, i - v0):
-            return -400  # obs-text that isn't UTF-8: field views are text
         if i + 1 >= end or _byte(p, i + 1) != LF:
             return -400
         var v_off = v0

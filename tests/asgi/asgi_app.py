@@ -189,6 +189,16 @@ async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 201, "headers": [(b"x-parts", b"3")]})
         for part in (b"one,", b"two,", b"three"):
             await send({"type": "http.response.body", "body": part, "more_body": part != b"three"})
+    elif path == "/hv":
+        # X-V's bytes as the scope has them (header-values.json).
+        value = dict(scope["headers"]).get(b"x-v")
+        await send_json(send, {"bytes": None if value is None else value.hex()})
+    elif path == "/rv":
+        # A response field X-V with the query's hex as its value: sent, or
+        # refused with ValueError (a 500).
+        value = bytes.fromhex(scope["query_string"].decode())
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"x-v", value)]})
+        await send({"type": "http.response.body", "body": b"rv"})
     elif path == "/pid":
         await send_json(send, {"pid": os.getpid()})
     elif path == "/field":

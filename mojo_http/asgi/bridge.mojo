@@ -52,7 +52,7 @@ from std.python._cpython import PyObjectPtr
 from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
-from mojo_http.http.parser import field_value_ok, is_token, utf8_valid
+from mojo_http.http.parser import is_token, sendable_value, utf8_valid
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
 from mojo_http.platform.socket import set_nonblocking
@@ -345,6 +345,13 @@ def _span(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
     )
 
 
+def _bytes_at(addr: Int, n: Int) -> Span[UInt8, ImmUntrackedOrigin]:
+    return Span[UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+        length=n,
+    )
+
+
 def _append(mut out: List[UInt8], addr: Int, n: Int):
     """Append `n` bytes at `addr` to `out`, in one copy."""
     if n <= 0:
@@ -359,9 +366,13 @@ def _append(mut out: List[UInt8], addr: Int, n: Int):
 
 
 def _put(mut buf: List[UInt8], mut offs: List[Int], s: StringSpan, lower: Bool):
+    _put(buf, offs, s.as_bytes(), lower)
+
+
+def _put(mut buf: List[UInt8], mut offs: List[Int], s: Span[UInt8, _], lower: Bool):
     offs.append(len(buf))
-    offs.append(s.byte_length())
-    for b in s.as_bytes():
+    offs.append(len(s))
+    for b in s:
         buf.append(b + 32 if lower and b >= 65 and b <= 90 else b)
 
 
@@ -460,7 +471,7 @@ def _new_call(req: Request, streams_in: Bool) -> Int:
     _put(c[].head, c[].offs, req.query(), False)
     for i in range(req.header_count()):
         _put(c[].head, c[].offs, req.header_name(i), True)
-        _put(c[].head, c[].offs, req.header_value(i), False)
+        _put(c[].head, c[].offs, req.header_value_bytes(i), False)  # obs-text kept
     if not streams_in:
         var body = req.body_bytes()
         _append(c[].body, Int(body.unsafe_ptr()), len(body))
@@ -547,7 +558,7 @@ def _finish_call(call: Int, req: Request, res: Response) -> Bool:
         var nl = c[].field_lens[k]
         var vl = c[].field_lens[k + 1]
         # Refused here: unsafe bytes, and the fields the server owns.
-        res.header(_span(base + at, nl), _span(base + at + nl, vl))
+        res.header_bytes(_span(base + at, nl), _bytes_at(base + at + nl, vl))
         at += nl + vl
     if not (head and declared >= 0):
         res.write_bytes(Int(c[].resp_body.unsafe_ptr()), n)
@@ -646,7 +657,7 @@ def _out_step(call: Int, res: Response) -> Int:
         for k in range(0, len(c[].field_lens), 2):
             var nl = c[].field_lens[k]
             var vl = c[].field_lens[k + 1]
-            res.header(_span(base + at, nl), _span(base + at + nl, vl))
+            res.header_bytes(_span(base + at, nl), _bytes_at(base + at + nl, vl))
             at += nl + vl
     return _OUT_SEND
 
@@ -867,7 +878,7 @@ def _ws_fields(call: Int, res: Response):
     for k in range(0, len(c[].field_lens), 2):
         var nl = c[].field_lens[k]
         var vl = c[].field_lens[k + 1]
-        res.header(_span(base + at, nl), _span(base + at + nl, vl))
+        res.header_bytes(_span(base + at, nl), _bytes_at(base + at + nl, vl))
         at += nl + vl
 
 
@@ -1288,12 +1299,13 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
 
 def _field_ok(api: _CApi, name: PythonObject, value: PythonObject) raises -> Bool:
     """A response field the core sends (RFC 9110 5.5): a token, and a value
-    without control bytes but HTAB, nor DEL (Response.header's rule)."""
+    without control bytes but HTAB, nor DEL, nor a space or tab at either
+    end (Response.header's rule)."""
     var np = api.bytes_ptr(name._obj_ptr)
     var vp = api.bytes_ptr(value._obj_ptr)
     if np == 0 or vp == 0:
         raise Error("mojo_http.asgi: expected bytes")
-    return is_token(np, api.bytes_size(name._obj_ptr)) and field_value_ok(vp, api.bytes_size(value._obj_ptr))
+    return is_token(np, api.bytes_size(name._obj_ptr)) and sendable_value(vp, api.bytes_size(value._obj_ptr))
 
 
 def _py_fields_ok(call: PythonObject, headers: PythonObject) raises -> PythonObject:

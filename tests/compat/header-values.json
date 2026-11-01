@@ -1,0 +1,159 @@
+{
+  "policy": "Request field values are bytes: VCHAR, SP, HTAB and obs-text (0x80-0xFF); any other control byte, or DEL, is rejected over HTTP/1.1 (400) and HTTP/2 (RST_STREAM PROTOCOL_ERROR). HTTP/1.1 strips outer SP/HTAB; HTTP/2 rejects them. The byte view (header_bytes, header_value_bytes) is canonical; the text view is the same bytes when they are valid UTF-8, else empty (null below). A response field value is sent as given if it has no control byte but HTAB, no DEL, and no SP/HTAB at either end, on both protocols; otherwise native Response.header and header_bytes refuse the field, and an ASGI send() raises ValueError. Agreed in handoff 41 and mojo-native-http's reply (CONTRACT-NOTES).",
+  "cases": [
+    {
+      "name": "ascii",
+      "value_hex": "746578742f706c61696e",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "746578742f706c61696e",
+      "text": "text/plain"
+    },
+    {
+      "name": "utf8",
+      "value_hex": "636166c3a9",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "636166c3a9",
+      "text": "caf\u00e9"
+    },
+    {
+      "name": "latin1",
+      "value_hex": "636166e9",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "636166e9",
+      "text": null
+    },
+    {
+      "name": "invalid-utf8",
+      "value_hex": "c328",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "c328",
+      "text": null
+    },
+    {
+      "name": "obs-text-ff",
+      "value_hex": "61ff62",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "61ff62",
+      "text": null
+    },
+    {
+      "name": "tab-inside",
+      "value_hex": "610962",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "610962",
+      "text": "a\tb"
+    },
+    {
+      "name": "empty",
+      "value_hex": "",
+      "h1_accepted": true,
+      "h2_accepted": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "name": "outer-space",
+      "value_hex": "206120",
+      "h1_accepted": true,
+      "h2_accepted": false,
+      "bytes_hex": "61",
+      "text": "a"
+    },
+    {
+      "name": "outer-tab",
+      "value_hex": "096109",
+      "h1_accepted": true,
+      "h2_accepted": false,
+      "bytes_hex": "61",
+      "text": "a"
+    },
+    {
+      "name": "ctl-01",
+      "value_hex": "610162",
+      "h1_accepted": false,
+      "h2_accepted": false,
+      "bytes_hex": null,
+      "text": null
+    },
+    {
+      "name": "ctl-1f",
+      "value_hex": "611f62",
+      "h1_accepted": false,
+      "h2_accepted": false,
+      "bytes_hex": null,
+      "text": null
+    },
+    {
+      "name": "del",
+      "value_hex": "617f62",
+      "h1_accepted": false,
+      "h2_accepted": false,
+      "bytes_hex": null,
+      "text": null
+    },
+    {
+      "name": "nul",
+      "value_hex": "610062",
+      "h1_accepted": false,
+      "h2_accepted": false,
+      "bytes_hex": null,
+      "text": null
+    },
+    {
+      "name": "bare-cr",
+      "value_hex": "610d62",
+      "h1_accepted": false,
+      "h2_accepted": false,
+      "bytes_hex": null,
+      "text": null
+    }
+  ],
+  "response_cases": [
+    {
+      "name": "latin1",
+      "value_hex": "636166e9",
+      "sent": true
+    },
+    {
+      "name": "utf8",
+      "value_hex": "636166c3a9",
+      "sent": true
+    },
+    {
+      "name": "tab-inside",
+      "value_hex": "610962",
+      "sent": true
+    },
+    {
+      "name": "ctl-01",
+      "value_hex": "610162",
+      "sent": false
+    },
+    {
+      "name": "del",
+      "value_hex": "617f62",
+      "sent": false
+    },
+    {
+      "name": "crlf",
+      "value_hex": "610d0a582d4576696c3a2031",
+      "sent": false
+    },
+    {
+      "name": "outer-space",
+      "value_hex": "2061",
+      "sent": false
+    },
+    {
+      "name": "outer-tab",
+      "value_hex": "6109",
+      "sent": false
+    }
+  ]
+}

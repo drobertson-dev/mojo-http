@@ -73,9 +73,33 @@ __async def slow(s: Stream) -> Int:
         i += 1
 
 
+def hex_of(b: Span[UInt8, _]) -> String:
+    var digits = "0123456789abcdef"
+    var out = String()
+    for x in b:
+        out += digits[byte = Int(x >> 4) : Int(x >> 4) + 1]
+        out += digits[byte = Int(x & 15) : Int(x & 15) + 1]
+    return out^
+
+
+def unhex(c: UInt8) -> UInt8:
+    return c - 48 if c <= 57 else c - 87
+
+
 def handle(req: Request, res: Response):
     var path = req.path()
-    if req.header("x-views").byte_length() > 0:
+    if path == "/hv":
+        # The shared header-value cases: X-V's byte view, text view, presence.
+        res.text(String(hex_of(req.header_bytes("x-v")), "|", hex_of(req.header("x-v").as_bytes()), "|", req.has_header("x-v")))
+    elif path == "/rv":
+        # A response field X-V with the query's hex as its value.
+        var q = req.query().as_bytes()
+        var v = List[UInt8]()
+        for k in range(0, len(q) - 1, 2):
+            v.append(unhex(q[k]) * 16 + unhex(q[k + 1]))
+        res.header_bytes("X-V", v)
+        res.text("rv")
+    elif req.header("x-views").byte_length() > 0:
         res.text(String(path, "|", req.query()))  # the target-form cases
     elif path == "/":
         res.header("Content-Type", "text/plain")

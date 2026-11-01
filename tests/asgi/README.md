@@ -7,8 +7,8 @@ server, mojo-native-http's included, from a shared harness.
 
 | Checker | Cases | Transports | Needs |
 |---|---|---|---|
-| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths and the shared request-target and target-form cases ([`../compat`](../compat/README.md)), the lifespan per loop, contract case A22's departures over HTTP/1.1, streaming both ways with flow control, and WebSocket scopes (103 in cleartext, 104 over TLS) | h1, tls-h1 | standard library ([`wsclient.py`](wsclient.py) for WebSockets) |
-| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie, request-target and target-form cases, Host first, repeated Set-Cookie, A22 over HTTP/2 (a reset's isolation, a closed connection, GOAWAY draining), and streaming over HTTP/2 (44) | h2c, tls-alpn | hyperframe, hpack |
+| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths and the shared request-target and target-form cases ([`../compat`](../compat/README.md)), the lifespan per loop, contract case A22's departures over HTTP/1.1, streaming both ways with flow control, WebSocket scopes, and field values as bytes (125 in cleartext, 126 over TLS) | h1, tls-h1 | standard library ([`wsclient.py`](wsclient.py) for WebSockets) |
+| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie, request-target and target-form cases, Host first, repeated Set-Cookie, A22 over HTTP/2 (a reset's isolation, a closed connection, GOAWAY draining), streaming over HTTP/2, and field values as bytes (66) | h2c, tls-alpn | hyperframe, hpack |
 | [`options_check.py`](options_check.py) | Server options: scheme, HTTP version, root path, client, trusted and untrusted proxies, the event loop (6-10) | any (`--transport`) | hyperframe and hpack for h2c and tls-alpn |
 | [`../api/api_check.py`](../api/api_check.py) | The typed API (`examples/portable_api.mojo`): 42 answers against FastAPI's | h1 | standard library |
 
@@ -59,7 +59,10 @@ Checker options:
     - `asgi.streaming`, for bodies in pieces both ways, flow control and
       `send()` raising after a disconnect (also taken by
       `h2_asgi_check.py`);
-    - `asgi.websocket`, for WebSocket scopes (the `websocket.*` cases).
+    - `asgi.websocket`, for WebSocket scopes (the `websocket.*` cases);
+    - `asgi.header_bytes`, for field values as bytes both ways (the shared
+      `header-values.json` cases: `http.header_bytes.*`, and
+      `h2.header_bytes.*` in `h2_asgi_check.py`).
 - **`options_check.py`:**
   - `--transport h1|h2c|tls-h1|tls-alpn`: the protocol for every request.
   - `--root-path P`: the server's root path.

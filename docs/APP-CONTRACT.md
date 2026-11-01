@@ -22,6 +22,10 @@ If-Range treated as false, since a file's modification time isn't a strong
 validator. Section 5a is the shared wording, mojo-native-http's
 (2026-11-01).
 
+**Field values as bytes** (2026-11-01): proposed in handoff 41, accepted
+by mojo-native-http (its CONTRACT-NOTES). The cases are
+`tests/compat/header-values.json`.
+
 **Request targets** (2026-11-01): the project's decision to require
 percent-encoding, as uvicorn and Node do (Go takes raw UTF-8). The wording
 in section 4 and case A15 is mojo-native-http's. Both cores enforce it over
@@ -103,13 +107,22 @@ path parameters with `req.add_param(name, value)`; handlers read them with
 
 ## 4. Requests
 
-- **The head is text.** Method, target, path, query, field names and values,
-  and parameters are valid UTF-8. Path and query bytes on the wire must also
-  follow the ASCII URI grammar, with valid percent triplets for escaped bytes.
-  Non-ASCII path/query bytes must be percent-encoded. A malformed target or
-  non-UTF-8 field value is rejected: 400 on HTTP/1.1, a malformed-request
-  RST_STREAM(PROTOCOL_ERROR) on HTTP/2. Facade targets preserve the original
-  escapes; validation does not decode them or reinterpret escaped delimiters.
+- **The head is text, but field values are bytes.** Method, target, path,
+  query, field names and parameters are valid UTF-8. Path and query bytes on
+  the wire must also follow the ASCII URI grammar, with valid percent
+  triplets for escaped bytes. Non-ASCII path/query bytes must be
+  percent-encoded. A malformed target is rejected: 400 on HTTP/1.1, a
+  malformed-request RST_STREAM(PROTOCOL_ERROR) on HTTP/2. Facade targets
+  preserve the original escapes; validation does not decode them or
+  reinterpret escaped delimiters.
+- **Field values are bytes.** Visible ASCII, SP, HTAB and obs-text
+  (0x80-0xFF, RFC 9110 5.5), over HTTP/1.1 and HTTP/2 alike. A value with
+  any other control byte, or DEL, is rejected in the same way; HTTP/1.1
+  strips outer SP and HTAB, and HTTP/2 rejects them. `header_bytes(name)`
+  and `header_value_bytes(i)` are the canonical views, valid as long as the
+  text views; `header(name)` and `header_value(i)` return the same bytes as
+  text, but only if they are valid UTF-8, and are empty otherwise
+  (`has_header` still finds the field).
 - **Request-target components.** `target()` preserves the original request
   target. `path()` and `query()` expose its undecoded URI components, excluding
   the query's `?`. An HTTP/1.1 absolute-form target exposes only the path;
@@ -162,9 +175,13 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   - The buffered body and the fields are bounded. mojo-http allows 64 MiB
     and 64 KiB; the numbers are each core's own. Exceeding a bound turns
     the response into a 500.
-  - Content-Length and connection-specific fields are the core's: a
-    handler's are refused. So are fields that would allow response
-    splitting.
+  - Content-Length, Trailer, TE and the connection-specific fields are
+    the core's: a handler's are refused. So is a field whose name isn't a
+    token, or whose value has a control byte other than HTAB, DEL, or SP or
+    HTAB at either end, on both protocols; the first two would allow
+    response splitting. `header_bytes(name, value)` takes the value as bytes,
+    obs-text sent as given; `header(name, value)` is its text form. An ASGI
+    adapter's `send()` raises `ValueError` for a field with such bytes.
 - **Committed.** The first `send` commits the response: the head goes out,
   then the buffered body, then the sent bytes.
   - `send("")` commits without adding anything; the buffered body still
@@ -383,7 +400,7 @@ More on the body idle timer:
 
 Each core runs these with its own tests, under the same names. mojo-http's
 are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
-(HTTP/2, raw frames; `async_*`, `fields_must_be_utf8`).
+(HTTP/2, raw frames; `async_*`, `header_values`).
 
 | Case | Behaviour |
 |---|---|
@@ -401,7 +418,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A12 response-bounds | a buffered body past the bound becomes a 500 |
 | A13 concurrent-ops | a second reader while one waits gets `ERR_BUSY` |
 | A14 stale-handles | a handle used after its request (while the connection serves the next) sees nothing and gets `ERR_CLOSED`; its context's sleep returns `Status.CANCELLED` at once |
-| A15 bytes-and-text | binary bodies remain intact; valid UTF-8 field values are accepted and invalid ones rejected; targets require ASCII URI syntax and valid percent triplets; encoded Unicode and escaped delimiters are preserved; raw UTF-8 paths/queries and malformed escapes are rejected |
+| A15 bytes-and-text | binary bodies remain intact; field values with obs-text are accepted, whole in the byte views and in the text views only if UTF-8; control bytes and DEL in them are rejected; response values are sent as given or refused (`tests/compat/header-values.json`); targets require ASCII URI syntax and valid percent triplets; encoded Unicode and escaped delimiters are preserved; raw UTF-8 paths/queries and malformed escapes are rejected |
 | A16 context | `context().sleep_ms` waits, `cancelled()` is False during the request |
 | A17 body-idle-and-deadline | a stalled body read fails with `ERR_TIMED_OUT` after the idle limit; a trickling body is fine; `body_deadline_ms` cuts a slow one |
 | A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |

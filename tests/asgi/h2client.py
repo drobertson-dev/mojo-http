@@ -150,7 +150,9 @@ class Client:
             block[f.stream_id] = block.get(f.stream_id, b"") + f.data
             if "END_HEADERS" in f.flags:
                 self.streams[f.stream_id]["headers"] += [
-                    (bytes(n).decode(), bytes(v).decode()) for n, v in self.decoder.decode(block.pop(f.stream_id), raw=True)
+                    # Latin-1: a value that isn't UTF-8 (obs-text) comes through whole.
+                    (bytes(n).decode("latin-1"), bytes(v).decode("latin-1"))
+                    for n, v in self.decoder.decode(block.pop(f.stream_id), raw=True)
                 ]
             if "END_STREAM" in f.flags:
                 self.streams[f.stream_id]["done"] = True

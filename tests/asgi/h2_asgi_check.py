@@ -43,7 +43,10 @@ from results import Results, run  # noqa: E402
 CASES = os.path.join(HERE, "..", "compat", "h2-cookie-cases.json")
 TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
 TARGET_FORMS = os.path.join(HERE, "..", "compat", "request-target-forms.json")
-NAMES = ["h2.cookie." + c["name"] for c in json.load(open(CASES))] + [
+HEADER_VALUES = os.path.join(HERE, "..", "compat", "header-values.json")
+HEADER_NAMES = ["h2.header_bytes." + c["name"] for c in json.load(open(HEADER_VALUES))["cases"]] + [
+    "h2.header_bytes.response." + c["name"] for c in json.load(open(HEADER_VALUES))["response_cases"]]
+NAMES = HEADER_NAMES + ["h2.cookie." + c["name"] for c in json.load(open(CASES))] + [
     "h2.target." + c["name"] for c in json.load(open(TARGETS))["cases"]] + [
     "h2.target_form." + c["name"] for c in json.load(open(TARGET_FORMS))["cases"]] + [
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
@@ -164,15 +167,55 @@ def checks(r):
             r.not_run("h2.goaway_drains", "the handler didn't start")
         other.close()
     streaming(r, c, base)
+    header_bytes(r, c)
     c.close()
+
+
+def capabilities():
+    return set((sys.argv[sys.argv.index("--capabilities") + 1] if "--capabilities" in sys.argv
+                else "asgi.streaming,asgi.header_bytes").split(","))
+
+
+def header_bytes(r, c):
+    """The shared header-value cases (capability asgi.header_bytes) over
+    HTTP/2: a request value reaches the scope as received; control bytes
+    and outer whitespace are a malformed request (RST_STREAM); a response
+    value goes out as given, or send() refuses it (a 500)."""
+    doc = json.load(open(HEADER_VALUES))
+    if "asgi.header_bytes" not in capabilities():
+        for name in HEADER_NAMES:
+            r.unsupported(name, "request header values must be UTF-8")
+        return
+    for case in doc["cases"]:
+        name = "h2.header_bytes." + case["name"]
+        with r.guard(name):
+            sid = c.send("/hv", [("x-v", bytes.fromhex(case["value_hex"]))])
+            fields, body = c.wait(sid)
+            if not case["h2_accepted"]:
+                code = c.streams[sid].get("code")
+                r.check(name, code == 1, f"{fields} {body[:80]!r} reset code {code}")
+                continue
+            ok = (":status", "200") in fields
+            seen = json.loads(body) if ok else {}
+            r.check(name, ok and seen.get("bytes") == case["bytes_hex"], f"{fields} {seen}")
+    for case in doc["response_cases"]:
+        name = "h2.header_bytes.response." + case["name"]
+        with r.guard(name):
+            sid = c.send("/rv?" + case["value_hex"])
+            fields, body = c.wait(sid)
+            got = dict(fields).get("x-v")
+            if case["sent"]:
+                r.check(name, (":status", "200") in fields and got is not None
+                        and got.encode("latin-1").hex() == case["value_hex"], str(fields))
+            else:
+                r.check(name, (":status", "500") in fields and got is None and "x-evil" not in dict(fields), str(fields))
 
 
 def streaming(r, c, base):
     """Streaming over HTTP/2 (capability asgi.streaming): a response's first
     piece before its end, and a body sent as two DATA frames (no length,
     a pause between) reaching the application in more than one message."""
-    caps = set((sys.argv[sys.argv.index("--capabilities") + 1] if "--capabilities" in sys.argv else "asgi.streaming").split(","))
-    if "asgi.streaming" not in caps:
+    if "asgi.streaming" not in capabilities():
         for case in sorted(STREAMING):
             r.unsupported(case, "the server buffers whole bodies")
         return

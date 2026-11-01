@@ -45,7 +45,8 @@ from results import NotRun, Results, run  # noqa: E402
 from tlshalf import TlsHalf  # noqa: E402
 from wsclient import Closed, WsClient  # noqa: E402
 
-OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "asgi.websocket"}
+OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "asgi.websocket", "asgi.header_bytes"}
+HEADER_VALUES = os.path.join(HERE, "..", "compat", "header-values.json")
 TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
 TARGET_FORMS = os.path.join(HERE, "..", "compat", "request-target-forms.json")
 
@@ -324,6 +325,7 @@ def checks(r):
     targets(r, srv)
     target_forms(r, srv)
     websockets(r, srv, caps)
+    header_bytes(r, srv, caps)
 
     with r.guard("http.status.204"):
         status, _, _, data = srv.request("GET", "/no-body")
@@ -385,6 +387,42 @@ def target_forms(r, srv):
             r.check(name, status == 200 and seen["raw_path"] == case["path"] and seen["query_string"] == case["query"]
                     and seen["path"] == urllib.parse.unquote(case["path"]),
                     f"{status} {seen.get('raw_path')!r} {seen.get('query_string')!r} {seen.get('path')!r}")
+
+
+def header_bytes(r, srv, caps):
+    """The shared header-value cases (tests/compat/header-values.json,
+    capability asgi.header_bytes), over HTTP/1.1: a request value reaches
+    the scope as received, obs-text included, and control bytes are a 400;
+    a response value goes out as given, or send() refuses it (a 500)."""
+    with open(HEADER_VALUES) as f:
+        doc = json.load(f)
+    names = [("http.header_bytes." + c["name"], c) for c in doc["cases"]]
+    names += [("http.header_bytes.response." + c["name"], c) for c in doc["response_cases"]]
+    if "asgi.header_bytes" not in caps:
+        for name, _ in names:
+            r.unsupported(name, "request header values must be UTF-8")
+        return
+    for name, case in names:
+        with r.guard(name):
+            value = bytes.fromhex(case["value_hex"])
+            if "sent" in case:
+                status, headers, _, _ = srv.request("GET", "/rv?" + case["value_hex"])
+                got = headers.get("x-v")
+                if case["sent"]:
+                    r.check(name, status == 200 and got is not None and got.encode("latin-1") == value, f"{status} {got!r}")
+                else:
+                    r.check(name, status == 500 and got is None and "x-evil" not in headers, f"{status} {headers}")
+                continue
+            s = srv.socket()
+            s.sendall(b"GET /hv HTTP/1.1\r\nHost: x\r\nX-V:" + value + b"\r\nConnection: close\r\n\r\n")
+            got = srv.responses(s, s.makefile("rb"), 1, timeout=5)
+            s.close()
+            status = got[0][0] if got else None
+            if not case["h1_accepted"]:
+                r.check(name, status == 400, f"{status}")
+                continue
+            seen = json.loads(got[0][1]) if status == 200 else {}
+            r.check(name, status == 200 and seen.get("bytes") == case["bytes_hex"], f"{status} {seen}")
 
 
 WS_CASES = [

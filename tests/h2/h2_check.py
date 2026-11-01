@@ -91,6 +91,11 @@ class Client:
             f.flags.add("END_STREAM")
         return f
 
+    def decode(self, block):
+        """A header block's fields, as text: bytes as Latin-1, so a value
+        that isn't UTF-8 (obs-text) comes through whole."""
+        return [(k.decode("latin-1"), v.decode("latin-1")) for k, v in self.dec.decode(block, raw=True)]
+
     def frame(self, timeout=5):
         """The next frame (SETTINGS and PINGs answered, DATA acknowledged
         if auto_window); None on timeout; raises Closed at EOF."""
@@ -116,13 +121,13 @@ class Client:
                     # fields go on its last frame (and its HEADERS frame).
                     if isinstance(f, HeadersFrame):
                         if "END_HEADERS" in f.flags:
-                            f.fields = self.dec.decode(f.data)
+                            f.fields = self.decode(f.data)
                         else:
                             self.pending, self.pending_frame = f.data, f
                     elif isinstance(f, ContinuationFrame):
                         self.pending += f.data
                         if "END_HEADERS" in f.flags:
-                            f.fields = self.dec.decode(self.pending)
+                            f.fields = self.decode(self.pending)
                             self.pending_frame.fields = f.fields
                     if isinstance(f, WindowUpdateFrame):
                         if f.stream_id == 0:
@@ -382,7 +387,7 @@ def connection_specific_response_fields(port, tls):
     names = [k for k, _ in r["headers"]]
     for bad in ("connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"):
         assert bad not in names, names
-    assert header(r, "x-mixed-case") == "padded value", r["headers"]
+    assert header(r, "x-mixed-case") is None, r["headers"]  # outer spaces: refused (header-values.json)
 
 
 @check
@@ -909,19 +914,6 @@ def async_duplex(port, tls):
 
 
 @check
-def fields_must_be_utf8(port, tls):
-    # Request views are text: a field value that isn't UTF-8 makes the
-    # request malformed (RST_STREAM PROTOCOL_ERROR); valid UTF-8 is fine.
-    c = Client(port, tls)
-    c.send(c.headers(1, "/req-header?name=x-v", extra=[("x-v", b"\xc0\xaf")]))
-    r = c.response(1)
-    assert r["rst"] == PROTOCOL_ERROR, r
-    c.send(c.headers(3, "/req-header?name=x-v", extra=[("x-v", "caf\u00e9")]))
-    r = c.response(3)
-    assert r["status"] == 200 and r["body"] == "caf\u00e9".encode(), r
-
-
-@check
 def request_targets(port, tls):
     # The shared target cases (tests/compat/request-targets.json): a
     # :path with HTTP/1.1's target rules. One that breaks them makes the
@@ -956,6 +948,36 @@ def request_targets(port, tls):
         sid += 2
     r = get(c, sid, "/")
     assert r["status"] == 200
+
+
+@check
+def header_values(port, tls):
+    # The shared header-value cases (tests/compat/header-values.json): obs-text
+    # kept as bytes, the text view empty unless UTF-8, other controls and
+    # outer whitespace malformed; response values sent as given, or refused.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compat", "header-values.json")
+    with open(path) as f:
+        doc = json.load(f)
+    c = Client(port, tls)
+    sid = 1
+    for case in doc["cases"]:
+        c.send(c.headers(sid, "/hv", extra=[("x-v", bytes.fromhex(case["value_hex"]))]))
+        r = c.response(sid)
+        if case["h2_accepted"]:
+            text = case["bytes_hex"] if case["text"] is not None else ""
+            want = f"{case['bytes_hex']}|{text}|True".encode()
+            assert r["status"] == 200 and r["body"] == want, (case["name"], r)
+        else:
+            assert r["rst"] == PROTOCOL_ERROR, (case["name"], r)
+        sid += 2
+    for case in doc["response_cases"]:
+        r = get(c, sid, "/rv?" + case["value_hex"])
+        got = header(r, "x-v")
+        if case["sent"]:
+            assert got is not None and got.encode("latin-1").hex() == case["value_hex"], (case["name"], r["headers"])
+        else:
+            assert r["status"] == 200 and got is None and header(r, "x-evil") is None, (case["name"], r["headers"])
+        sid += 2
 
 
 @check

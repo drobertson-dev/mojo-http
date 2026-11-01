@@ -93,8 +93,8 @@ from .parser import (
     RequestHead,
     byte,
     eq_ignore_case,
-    field_value_ok,
     is_token,
+    sendable_value,
     load8,
     printable8,
     find_head_end,
@@ -877,25 +877,41 @@ struct Request(TrivialRegisterPassable):
         return _view(c[].inbuf.ptr() + c[].head.headers[4 * i], c[].head.headers[4 * i + 1])
 
     def header_value(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
+        """Field `i`'s value as text: empty if it isn't UTF-8
+        (`header_value_bytes` has it)."""
+        var v = self.header_value_bytes(i)
+        return _text(Int(v.unsafe_ptr()), len(v))
+
+    def header_value_bytes(self, i: Int) -> Span[UInt8, ImmUntrackedOrigin]:
+        """Field `i`'s value as received (outer whitespace stripped): any
+        bytes but controls other than HTAB, and DEL. Valid as the text
+        views are."""
         var a = self._c()
         if a == 0 or i < 0 or i >= _conn(a)[].head.header_count():
-            return _empty()
+            return _bytes(Int("".ptr()), 0)
         var c = _conn(a)
-        return _view(c[].inbuf.ptr() + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+        return _bytes(c[].inbuf.ptr() + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
 
     def header(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
-        """First field value with this name (case-insensitive), else empty."""
+        """First field value with this name (case-insensitive) as text; empty
+        if there is none, or it isn't UTF-8 (`header_bytes` has it)."""
+        var v = self.header_bytes(name)
+        return _text(Int(v.unsafe_ptr()), len(v))
+
+    def header_bytes(self, name: StringSpan) -> Span[UInt8, ImmUntrackedOrigin]:
+        """First field value with this name (case-insensitive) as received,
+        else empty (`has_header` tells the two apart)."""
         var a = self._c()
         if a == 0:
-            return _empty()
+            return _bytes(Int("".ptr()), 0)
         var c = _conn(a)
         var base = c[].inbuf.ptr()
         var i = 0
         while i < c[].head.header_count():
             if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], name):
-                return _view(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+                return _bytes(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
             i += 1
-        return _empty()
+        return _bytes(Int("".ptr()), 0)
 
     def has_header(self, name: StringSpan) -> Bool:
         var a = self._c()
@@ -1120,11 +1136,14 @@ struct BodyRead:
 
 
 def _server_field(p: Int, n: Int) -> Bool:
-    """A response field only the server sets (framing and connection)."""
-    if n != 7 and n != 10 and n != 14 and n != 16 and n != 17:
+    """A response field only the server sets (framing and connection), as
+    in mojo-native-http."""
+    if n != 2 and n != 7 and n != 10 and n != 14 and n != 16 and n != 17:
         return False
     return (
-        eq_ignore_case(p, n, "content-length")
+        eq_ignore_case(p, n, "te")
+        or eq_ignore_case(p, n, "trailer")
+        or eq_ignore_case(p, n, "content-length")
         or eq_ignore_case(p, n, "transfer-encoding")
         or eq_ignore_case(p, n, "connection")
         or eq_ignore_case(p, n, "keep-alive")
@@ -1135,11 +1154,11 @@ def _server_field(p: Int, n: Int) -> Bool:
 
 @always_inline
 def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
-    """Names are tokens; values are visible ASCII, SP, HTAB and obs-text
-    (RFC 9110 5.5): no CR, LF or NUL (response splitting), nor any other
-    control byte."""
+    """Names are tokens; values are `sendable_value`s: visible ASCII, SP,
+    HTAB and obs-text inside (RFC 9110 5.5; no CR, LF or NUL for response
+    splitting), with no space or tab at either end."""
     var p = Int(s.unsafe_ptr())
-    return is_token(p, s.byte_length()) if name else field_value_ok(p, s.byte_length())
+    return is_token(p, s.byte_length()) if name else sendable_value(p, s.byte_length())
 
 
 @fieldwise_init
@@ -1175,26 +1194,34 @@ struct Response(TrivialRegisterPassable):
             _conn(a)[].status = code
 
     def header(self, name: StringSpan, value: StringSpan):
-        """Add a response field. A name that isn't a token, or a value with a
-        control byte other than HTAB (CR, LF and NUL would allow response
-        splitting), or DEL, is refused. So are the
-        ones the server owns: Content-Length and the connection-specific
-        fields (Connection, Transfer-Encoding, Keep-Alive, Upgrade,
-        Proxy-Connection; use `close_connection`)."""
+        """Add a response field (`header_bytes` takes the value as bytes).
+        Refused: a name that isn't a token; a value with a control byte
+        other than HTAB (CR, LF and NUL would allow response splitting), or
+        DEL, or a space or tab at either end; and the fields the server owns:
+        Content-Length, Trailer, TE and the connection-specific ones
+        (Connection, Transfer-Encoding, Keep-Alive, Upgrade, Proxy-Connection;
+        use `close_connection`)."""
+        self.header_bytes(name, value.as_bytes())
+
+    def header_bytes(self, name: StringSpan, value: Span[UInt8, _]):
+        """Add a response field whose value is bytes, obs-text (0x80-0xFF)
+        included; refused as `header` says."""
         var a = self._open()
         if a == 0:
             return
-        if not _safe_field_bytes(name, True) or not _safe_field_bytes(value, False):
+        var vp = Int(value.unsafe_ptr())
+        var vn = len(value)
+        if not _safe_field_bytes(name, True) or not sendable_value(vp, vn):
             return
         if _server_field(Int(name.unsafe_ptr()), name.byte_length()):
             return
         var c = _conn(a)
-        if c[].resp_headers.readable() + name.byte_length() + value.byte_length() + 4 > _MAX_RESPONSE_FIELDS:
+        if c[].resp_headers.readable() + name.byte_length() + vn + 4 > _MAX_RESPONSE_FIELDS:
             c[].resp_overflow = True
             return
         c[].resp_headers.append_str(name)
         c[].resp_headers.append_str(": ")
-        c[].resp_headers.append_str(value)
+        c[].resp_headers.append(vp, vn)
         c[].resp_headers.append_str("\r\n")
 
     def text(self, s: StringSpan):

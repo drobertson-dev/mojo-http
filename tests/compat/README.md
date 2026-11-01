@@ -16,6 +16,14 @@ Change them in both repositories at once.
   (HTTP/1.1) and `tests/h2/h2_check.py` (HTTP/2) send each case to a
   native application; `tests/asgi/asgi_check.py` and `h2_asgi_check.py` to
   an ASGI one.
+- `header-values.json`: field values as bytes: obs-text kept, the text
+  view empty unless UTF-8, other controls and DEL rejected, outer
+  whitespace stripped (HTTP/1.1) or rejected (HTTP/2); response values sent
+  as given or refused. Written by mojo-http from handoff 41, with
+  mojo-native-http's additions (outer HTAB, response whitespace).
+  `test_header_values` (`tests/http/test_app.mojo`), `h2_check.py`
+  (`header_values`), and the ASGI checkers' `http.header_bytes.*` and
+  `h2.header_bytes.*` (capability `asgi.header_bytes`).
 - `request-target-forms.json`: the target forms and the path and query
   views they give (absolute-form's path follows the authority, "/" when
   there is none; "*" for OPTIONS only; no absolute-form over HTTP/2).

@@ -13,7 +13,10 @@ with it.
     Transfer-Encoding, repeated or HTTP/1.0 Transfer-Encoding, conflicting
     or non-decimal Content-Length, whitespace before a colon, folded lines,
     bare CR or LF, and a missing or repeated Host.
-  - Field values must be valid UTF-8.
+  - Field values are bytes: visible ASCII, SP, HTAB and obs-text
+    (0x80-0xFF); other control bytes and DEL are a 400. The views of a
+    value that isn't UTF-8 are bytes (`header_bytes`); its text views are
+    empty. HTTP/2 applies the same rule, and rejects outer whitespace.
   - Targets follow RFC 9112 3.2: origin-form, absolute-form (http or
     https), `*` for OPTIONS, authority-form for CONNECT. Paths and queries
     are ASCII (RFC 3986), with anything else percent-encoded in valid

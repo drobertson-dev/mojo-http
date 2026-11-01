@@ -748,14 +748,10 @@ def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
     for k in range(nl):
         if _bad_name_byte(_b(base + no + k)):
             return False
-    var high = False
     for k in range(vl):
         var c = _b(base + vo + k)
-        if c == 0 or c == 10 or c == 13:
-            return False
-        high = high or c >= 0x80
-    if high and not utf8_valid(base + vo, vl):
-        return False  # request views are text
+        if (c < 32 and c != 9) or c == 127:
+            return False  # NUL, CR and LF among them; obs-text is kept as bytes
     if vl > 0:
         var first = _b(base + vo)
         var last = _b(base + vo + vl - 1)

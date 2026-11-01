@@ -1058,6 +1058,8 @@ def run_raw(port: Int, req: List[UInt8]) -> String:
 
 
 def test_bodies_are_bytes_and_heads_are_text() raises:
+    # Field values are bytes too (test_header_values has the cases); the
+    # target is ASCII.
     var server = start_app()
     var p = server.port()
     var bin: List[UInt8] = [0xFF, 0x00, 0x61]
@@ -1068,7 +1070,7 @@ def test_bodies_are_bytes_and_heads_are_text() raises:
     var bytes = run_raw(p, raw_request("POST /bytes HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 3\r\n\r\n", bin))
     var bad_target = run_raw(p, sandwich("GET /caf", e_acute, tail))  # raw UTF-8: percent-encode it
     var good_target = run_raw(p, sandwich("GET /caf%C3%A9", List[UInt8](), tail))
-    var bad_field = run_raw(p, sandwich(head, overlong, "\r\n\r\n"))
+    var obs_field = run_raw(p, sandwich(head, overlong, "\r\n\r\n"))
     var good_field = run_raw(p, sandwich(head, e_acute, "\r\n\r\n"))
     server.stop()
     _ = server.join()
@@ -1079,7 +1081,7 @@ def test_bodies_are_bytes_and_heads_are_text() raises:
     assert_true(n >= 3 and raw[n - 3] == 0xFF and raw[n - 2] == 0x00 and raw[n - 1] == 0x61, bytes)
     assert_true(bad_target.startswith("HTTP/1.1 400 "), bad_target)
     assert_true(good_target.startswith("HTTP/1.1 404 "), good_target)  # parsed, no such route
-    assert_true(bad_field.startswith("HTTP/1.1 400 "), bad_field)
+    assert_true(obs_field.startswith("HTTP/1.1 200 "), obs_field)  # not UTF-8: kept as bytes
     assert_true(good_field.startswith("HTTP/1.1 200 "), good_field)
 
 
@@ -1155,6 +1157,109 @@ def test_response_field_rules() raises:
     _ = server.join()
     assert_true(resp.startswith("HTTP/1.1 200 ") and "\r\nX-Tab: a\tb\r\n" in resp, resp)
     assert_true("X-Ctl" not in resp and "X-Del" not in resp and "X Bad" not in resp and "X-Evil" not in resp, resp)
+
+
+def hex_of(b: Span[UInt8, _]) -> String:
+    var digits = "0123456789abcdef"
+    var out = String()
+    for x in b:
+        out += digits[byte = Int(x >> 4) : Int(x >> 4) + 1]
+        out += digits[byte = Int(x & 15) : Int(x & 15) + 1]
+    return out^
+
+
+struct HeaderViews(App):
+    """X-V's views (`/hv`), or a response field X-V set from the query's hex
+    with `header_bytes` (`/rv?HEX`)."""
+
+    def __init__(out self):
+        pass
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        return Endpoint.call(header_views)
+
+
+def header_views(req: Request, res: Response):
+    if req.path() == "/rv":
+        var q = req.query().as_bytes()
+        var v = List[UInt8]()
+        for k in range(0, len(q) - 1, 2):
+            v.append(UInt8(_hex_digit(q[k]) * 16 + _hex_digit(q[k + 1])))
+        res.header_bytes("X-V", v)
+        res.text("rv")
+        return
+    res.text(String(hex_of(req.header_bytes("x-v")), "|", hex_of(req.header("x-v").as_bytes()), "|", req.has_header("x-v")))
+
+
+def test_header_values() raises:
+    # The shared header-value cases (tests/compat/header-values.json): obs-text
+    # kept as bytes, the text view empty unless UTF-8, other controls a 400;
+    # response values sent as given, or refused.
+    var text: String
+    with open("tests/compat/header-values.json", "r") as f:
+        text = f.read()
+    var server = HttpServer.start(HeaderViews(), "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var cases = 0
+    var at = text.find('"cases"')
+    var end = text.find('"response_cases"')
+    while True:
+        var name_at = text.find('"name": "', at)
+        if name_at < 0 or name_at > end:
+            break
+        var name = _json_text(text, "name", name_at)
+        var value = List[UInt8]()
+        var hx = _json_text(text, "value_hex", name_at).as_bytes()
+        for k in range(0, len(hx) - 1, 2):
+            value.append(UInt8(_hex_digit(hx[k]) * 16 + _hex_digit(hx[k + 1])))
+        var a = text.find('"h1_accepted": ', name_at)
+        var resp = run_raw(p, sandwich("GET /hv HTTP/1.1\r\nHost: t\r\nX-V:", value, "\r\nConnection: close\r\n\r\n"))
+        if text.as_bytes()[a + 15] == 116:  # "t"rue
+            var bytes_hex = _json_text(text, "bytes_hex", name_at)
+            var t = text.find('"text": ', name_at) + 8
+            var text_hex = bytes_hex if text.as_bytes()[t] != 110 else String()  # "n"ull: empty
+            var want = String(bytes_hex, "|", text_hex, "|True")
+            assert_true(resp.startswith("HTTP/1.1 200 ") and body_of(resp) == want, String(name, ": ", want, " ", resp))
+        else:
+            assert_true(resp.startswith("HTTP/1.1 400 "), String(name, ": ", resp))
+        cases += 1
+        at = a
+    var sent = 0
+    while True:
+        var name_at = text.find('"name": "', at)
+        if name_at < 0:
+            break
+        var name = _json_text(text, "name", name_at)
+        var hx = _json_text(text, "value_hex", name_at)
+        var resp = run_exchange(p, String("GET /rv?", hx, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+        var head = resp.as_bytes()
+        var field = String("\r\nX-V: ").as_bytes()
+        var found = -1
+        for k in range(len(head) - len(field)):
+            var same = True
+            for j in range(len(field)):
+                if head[k + j] != field[j]:
+                    same = False
+                    break
+            if same:
+                found = k + len(field)
+                break
+        var got = List[UInt8]()
+        if found >= 0:
+            while head[found] != 13:
+                got.append(head[found])
+                found += 1
+        var s_at = text.find('"sent": ', name_at) + 8
+        if text.as_bytes()[s_at] == 116:  # "t"rue
+            assert_equal(hex_of(got), hx, name)
+            sent += 1
+        else:
+            assert_true(found < 0 and "X-Evil" not in resp, String(name, ": ", resp))
+        at = s_at
+    server.stop()
+    _ = server.join()
+    assert_equal(cases, 14)
+    assert_equal(sent, 3)
 
 
 def test_request_target_forms() raises:
