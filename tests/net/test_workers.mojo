@@ -197,7 +197,11 @@ def test_shared_listener_across_workers() raises:
         if c > 0:
             busy_workers += 1
     assert_equal(total, CLIENTS)
-    assert_true(busy_workers >= 2, String("connections per worker: ", counts[0], ",", counts[1], ",", counts[2], ",", counts[3]))
+    # How a shared socket's connections spread depends on which worker
+    # wakes first: it may take them all. HttpServer gives each worker its
+    # own SO_REUSEPORT socket on Linux for that reason
+    # (test_app.mojo: test_workers_share_new_connections).
+    assert_true(busy_workers >= 1, String("connections per worker: ", counts[0], ",", counts[1], ",", counts[2], ",", counts[3]))
 
 
 def main() raises:

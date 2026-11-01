@@ -99,10 +99,17 @@ yet.
 
 ## Serving a connection
 
-1. **Accepting.** One listening socket is attached to every worker's poller
-   (`SharedListener`). Whichever worker accepts a connection owns it, and
-   runs it as one task. A connection cap, if set, is shared out between the
-   workers; a worker at its share stops accepting.
+1. **Accepting.** The worker that accepts a connection owns it, and runs it
+   as one task.
+   - **On Linux with several workers,** each worker has its own listening
+     socket on the port, bound with SO_REUSEPORT. The kernel spreads new
+     connections between them by their addresses.
+   - **Elsewhere** one socket is attached to every worker's poller
+     (`SharedListener`). With a shared socket, whichever worker wakes first
+     may take a whole burst.
+   - **A connection cap,** if set, is shared out between the workers; a
+     worker at its share stops accepting. With its own socket, new clients
+     then wait in that socket's backlog.
 2. **Transports.** Each connection holds a table of transport functions
    (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
    TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and

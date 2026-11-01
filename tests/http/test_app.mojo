@@ -7,6 +7,7 @@ from std.atomic import Atomic, Ordering
 from std.os import remove
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.sys import CompilationTarget
 from std.time import sleep
 
 from mojo_http.http import (
@@ -799,6 +800,68 @@ __async def shutdown_scenario(server: Int, port: Int, grace_ms: Int) -> String:
     var done = now_ns() // 1_000_000
     ready.free()
     return String(closed_at - t0, "|", done - t0, "|", s)
+
+
+struct WhichWorker(App):
+    """Answers with the worker that took the connection."""
+
+    var id: String
+
+    def __init__(out self):
+        self.id = String()
+
+    def start(mut self, worker: Int):
+        self.id = String("worker=", worker)
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        req.add_param("*worker", self.id)
+        return Endpoint.call(answer_worker)
+
+
+def answer_worker(req: Request, res: Response):
+    res.text(req.param("*worker"))
+
+
+comptime WHICH = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+
+
+@no_inline
+def worker_bit(resp: String) -> Int:
+    var at = resp.find("worker=")
+    if at < 0:
+        return 0
+    return 1 << (Int(resp.as_bytes()[at + 7]) - 48)
+
+
+__async def which_workers(port: Int, n: Int) -> Int:
+    """`n` connections one after another: the set of workers that took
+    them, one bit each."""
+    var mask = 0
+    var i = 0
+    while i < n:
+        var r = __await spawn(exchange(port, Int(WHICH.ptr()), WHICH.byte_length(), 3000)).join()
+        mask |= worker_bit(r)
+        i += 1
+    return mask
+
+
+def test_workers_share_new_connections() raises:
+    # On Linux each worker has its own SO_REUSEPORT socket, and the kernel
+    # spreads connections between them by their addresses, even when they
+    # arrive one at a time. (A shared socket goes to whichever worker
+    # wakes first, which may be the same one every time.)
+    var server = HttpServer.start(WhichWorker(), "127.0.0.1", 0, workers=4)
+    var rt = Runtime()
+    var mask = rt.block_on(which_workers(server.port(), 64))
+    server.stop()
+    _ = server.join()
+    var busy = 0
+    for k in range(4):
+        busy += (mask >> k) & 1
+    comptime if CompilationTarget.is_linux():
+        assert_true(busy >= 3, String("workers that took connections: ", busy, " (mask ", mask, ")"))
+    else:
+        assert_true(busy >= 1, String("mask ", mask))
 
 
 def test_graceful_shutdown() raises:

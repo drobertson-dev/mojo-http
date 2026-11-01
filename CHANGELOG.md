@@ -51,6 +51,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Any `If-Range` gets the whole file, since none of its validators is
   strong.
 - `AccessLog`, server statistics, a per-request response hook.
+- On Linux, one SO_REUSEPORT listening socket per worker, so the kernel
+  spreads new connections between the workers.
 - A connection cap, and graceful shutdown with a fixed deadline. `serve`
   drains on SIGTERM or SIGINT (`HttpServer.wait_for_signal` for your own
   main); a second signal stops at once.

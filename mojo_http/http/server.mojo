@@ -46,7 +46,7 @@ Architecture:
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
-from std.sys import size_of
+from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_step, h2_stream_send, h2_tables_free
@@ -2267,6 +2267,12 @@ struct _ServeArgs(Movable):
     """Workers still accepting. The last one to stop closes the listening
     socket, so new clients are refused rather than left in the backlog."""
     var fd_closed: Bool
+    var own_fds: List[Int]
+    """On Linux with several workers, each worker's own listening socket
+    (`fd` is the first), bound with SO_REUSEPORT: the kernel spreads new
+    connections between them by their addresses, where a shared socket
+    goes to whichever worker wakes first. A worker closes its own when it
+    stops accepting (-1 then). Empty: every worker shares `fd`."""
     var drain_deadline: Atomic[Int]
     """When a graceful shutdown's grace period ends (monotonic ns), fixed
     when `shutdown` is called; a later call can only bring it forward."""
@@ -2305,6 +2311,7 @@ struct _ServeArgs(Movable):
         self.tx_config = tx_config
         self.accepting = Atomic[Int](workers)
         self.fd_closed = False
+        self.own_fds = List[Int]()
         self.drain_deadline = Atomic[Int](_NO_LIMIT)
 
 
@@ -2312,8 +2319,21 @@ comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
 
 
 @no_inline
-def _stop_accepting(args: Int):
+def _listen_fd(args: Int, worker: Int) -> Int:
     var a = _ArgsPtr(unsafe_from_address=args)
+    return a[].own_fds[worker] if len(a[].own_fds) > 0 else a[].fd
+
+
+@no_inline
+def _stop_accepting(args: Int, worker: Int):
+    var a = _ArgsPtr(unsafe_from_address=args)
+    if len(a[].own_fds) > 0:
+        # Its own socket: closed now, so the kernel sends the others its
+        # share (connections already in its backlog are refused).
+        SharedListener(a[].own_fds[worker]).close()
+        a[].own_fds[worker] = -1
+        _ = a[].accepting.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1)
+        return
     if a[].accepting.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
         SharedListener(a[].fd).close()
         a[].fd_closed = True
@@ -2509,9 +2529,9 @@ __async def _http_supervisor(ctx: Int) -> Int:
 
 __async def _http_worker(worker: Int, args: Int) -> Int:
     var ctx = _ctx_new(args, worker)
-    var l = SharedListener(_ArgsPtr(unsafe_from_address=args)[].fd).attach()
+    var l = SharedListener(_listen_fd(args, worker)).attach()
     if l.src == 0:
-        _stop_accepting(args)
+        _stop_accepting(args, worker)
         _ctx_release(ctx)
         return 1
     _ctx_start(ctx)
@@ -2519,7 +2539,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
     while True:
         if __await _ConnSlot(ctx) != 0:
             l.close()  # cancelled while at the connection cap
-            _stop_accepting(args)
+            _stop_accepting(args, worker)
             _ctx_release(ctx)
             return 0
         var a = __await l.accept()
@@ -2531,7 +2551,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
             # supervisor drains the connections). The context lives until
             # its last holder is done.
             l.close()
-            _stop_accepting(args)
+            _stop_accepting(args, worker)
             _ctx_release(ctx)
             return 0
         else:
@@ -2703,7 +2723,15 @@ struct HttpServer(Movable):
         tls: Int,
         driven: Bool = False,
     ) raises -> HttpServer:
-        var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port)
+        # Several threaded workers on Linux: a listening socket each, with
+        # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
+        var own = CompilationTarget.is_linux() and workers > 1 and not driven
+        var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port or own)
+        var own_fds = List[Int]()
+        if own:
+            own_fds.append(listener.fd)
+            for _ in range(1, workers):
+                own_fds.append(SharedListener.bind(host, listener.local_port(), backlog=4096, reuse_port=True).fd)
         var m = alloc(Layout[A].single())
         m.unsafe_ptr().unsafe_write(app^)
         var app_addr = Int(m^.unsafe_leak())
@@ -2715,6 +2743,7 @@ struct HttpServer(Movable):
             _ServeArgs(listener.fd, app_addr, apps^, _app_start[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
         )
         a.unsafe_ptr()[].response_hook = _on_response[A]
+        a.unsafe_ptr()[].own_fds = own_fds^
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -2781,7 +2810,11 @@ struct HttpServer(Movable):
     def __deinit__(deinit self):
         _ = self.group.join()
         var p = _ArgsPtr(unsafe_from_address=self._args)
-        if not p[].fd_closed:
+        if len(p[].own_fds) > 0:
+            for fd in p[].own_fds:
+                if fd >= 0:
+                    SharedListener(fd).close()
+        elif not p[].fd_closed:
             self.listener.close()
         # The workers are done: no handle can reach the control records now.
         var pools = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=p[].pools)
