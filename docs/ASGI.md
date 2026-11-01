@@ -6,28 +6,73 @@
   limits, graceful shutdown.
 - **The application** runs in CPython, unchanged.
 
+From the application's own Python environment, as uvicorn is run:
+
 ```sh
-pixi run build-examples
-MOJO_PYTHON_LIBRARY=/path/to/libpython3.14.so PYTHONPATH=/path/to/site-packages \
-    ./build/asgi_server main:app 8000 4          # APP PORT WORKERS [APP_DIR] [PROCESSES]
+pixi run build-examples                       # once, in the mojo-http checkout
+pip install -e /path/to/mojo-http/python      # once, into the application's environment
+mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
 ```
 
-Or from Mojo: `serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.
+The application, its packages and its environment stay as they are
+([the launcher](#the-launcher)). Or from Mojo:
+`serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.
+
+## The launcher
+
+`python/` is a small Python package, `mojo-http-asgi`, with the
+`mojo-http` command (standard library only). It takes uvicorn's common
+options:
+- **`APP`**, `--host` (default 127.0.0.1), `--port` (8000), `--app-dir`.
+- **`--workers N`:** N processes, each with its own interpreter and
+  application, as in uvicorn.
+- **`--worker-mode thread`:** N event loops on threads of one
+  free-threaded interpreter instead ([below](#free-threaded-cpython)). It
+  implies `--require-free-threaded`.
+- **`--require-free-threaded`:** refuse to serve unless the GIL is off
+  ([the GIL check](#the-gil-check)).
+- **`--server PATH`:** the `asgi_server` program. The default is
+  `$MOJO_HTTP_ASGI_SERVER`, else `build/asgi_server` in the checkout the
+  launcher was installed from (editable).
+
+Options it doesn't have (`--reload`, `--root-path`, ...) are refused.
+
+What it does:
+1. **It finds the running interpreter's shared libpython**, which the
+   server loads (Mojo's Python interoperability is CPython as a library).
+   Python from uv, Homebrew, python.org, pyenv built with `--enable-shared`,
+   or a Linux distribution's libpython package all have one.
+2. **It replaces itself with the server**, so signals reach the server
+   directly.
+3. **The server's bridge becomes that interpreter** before it imports the
+   application:
+   - its `sys.executable`, prefixes and `sys.path` (a venv's packages);
+   - its site directories' `.pth` files, such as editable installs' import
+     hooks;
+   - the environment as it was, so the application's own subprocesses see
+     nothing of the launch.
+
+`tests/asgi/launch_check.py` checks all of this from inside an
+application served from a venv.
 
 ## Using every core
 
 Python code runs on as many threads as there are interpreters without a
 GIL. There are two ways to give the application more than one core, and
 they combine:
-- **Processes:** `serve_asgi(processes=N)`, or the fifth argument of
-  `asgi_server`, runs N complete servers. Each has its own workers and its
+- **Processes:** the launcher's `--workers N`, or
+  `serve_asgi(processes=N)`, or the fifth argument of `asgi_server`, runs N
+  complete servers. Each has its own workers and its
   own CPython, and they share the port through SO_REUSEPORT
   (`ServerConfig.reuse_port`). On Linux the kernel spreads connections
   between them; macOS accepts the binding but doesn't spread.
   - **Supervision:** a supervisor process passes SIGTERM or SIGINT on to
     each server as one SIGTERM, and returns once all have drained. The
     servers have their own process group, so a terminal's Ctrl-C isn't
-    taken twice. A server that exits isn't restarted.
+    taken twice. A server that exits on its own isn't restarted: the
+    supervisor stops the others and exits with an error, within 100 ms.
+    The same happens when the servers can't start, say because the
+    application doesn't import.
   - **State:** this is uvicorn's `--workers`, with the same consequence:
     each process has its own application state.
 - **Free-threaded CPython:** one event loop per worker in one process
@@ -36,21 +81,26 @@ they combine:
 `pixi run asgi-check` serves FastAPI itself through the bridge. All 42
 answers of [the API checks](API.md#compatibility-with-fastapi) are FastAPI's
 exactly, the OpenAPI document included. It also runs a raw ASGI
-application through 23 checks of what the bridge gives and takes.
+application through 23 checks of what the bridge gives and takes. It then
+runs both again through the launcher, from a venv, along with failures that
+must stop the server: an application that doesn't import, a failed
+lifespan startup, and the GIL checks.
 
 ## Which Python
 
 Mojo's Python interoperability is CPython itself: a Mojo program loads
-`libpython` when it starts and calls CPython's C API. So the bridge runs
-whatever CPython it finds:
+`libpython` when it starts and calls CPython's C API. The launcher picks
+the CPython it's run with. Without it, the bridge runs whatever CPython it
+finds:
 - **`MOJO_PYTHON_LIBRARY`** names a `libpython` exactly; set it in
   production.
 - **Otherwise** Mojo finds a `python3` on `PATH` and uses its library.
 - **The application's packages** (FastAPI and so on) must be installed for
-  that same version. `PYTHONPATH` can point at them.
+  that same version. `PYTHONPATH` can point at them. A venv's `.pth` files
+  aren't run this way, so an editable install may not import.
 
-`scripts/asgi-check.sh` shows a complete setup with the Pixi environment's
-CPython 3.14.
+`scripts/asgi-check.sh` shows both setups, with the Pixi environment's
+CPython 3.14 or another (`ASGI_PYTHON`).
 
 ### Free-threaded CPython
 
@@ -63,7 +113,38 @@ build has no GIL. To use it:
 
 `serve_asgi(loops=...)` overrides the count; with the GIL on, one loop is
 the default, since more would only take turns. `ASGI_PYTHON=$(uv python
-find 3.14t) pixi run asgi-check` runs the checks this way.
+find 3.14t) pixi run asgi-check` runs the checks this way. With the
+launcher:
+
+```sh
+python3.14t -m venv .venv && .venv/bin/pip install -e /path/to/mojo-http/python fastapi
+.venv/bin/mojo-http main:app --workers 4 --worker-mode thread
+```
+
+Four processes still serve more than four loops in one process
+([bench/README.md](../bench/README.md)): free-threaded CPython's shared
+objects cost CPU. Threads are for an application that needs one process,
+for its memory or its in-process state.
+
+### The GIL check
+
+The GIL can come back on. A free-threaded CPython turns it on when it
+imports an extension module that doesn't declare it can run without one,
+and the whole process then runs with it. The bridge checks twice: once the
+application is imported, and once its lifespan startup is done (a module
+imported there counts too).
+- **By default,** if the GIL is on, it says so on stderr, naming the
+  modules that turned it on, and serves:
+  `mojo_http: the GIL is on (after importing main:app): importing
+  old_ext turned it on, as it doesn't declare support for running without
+  the GIL. PYTHON_GIL=0 keeps it off, at your own risk`.
+- **With `--require-free-threaded`** (`serve_asgi(require_free_threaded=True)`),
+  or `--worker-mode thread`, the server refuses to start instead.
+  `PYTHON_GIL=0` overrides the module's declaration; whether the module is
+  then safe is for its authors to say.
+
+A module imported later, while serving, isn't checked. `asgi-check` builds
+such a module (`tests/asgi/gil_ext.c`) and checks all three cases.
 
 Mojo 1.2's `PythonModuleBuilder` crashes on free-threaded CPython: it lays
 out CPython's module struct with the default build's object header, and
@@ -121,7 +202,8 @@ ASGI 3.0, the HTTP and lifespan protocols:
   never sent as a whole one.
 - **Lifespan** runs as in uvicorn's "auto" mode: an application that fails
   before completing startup is taken not to support it. Its `state`
-  reaches every request's scope.
+  reaches every request's scope. An application that sends
+  `lifespan.startup.failed` stops the server, with an error.
 - **The scope's** `client` is None, `scheme` is "http", and `root_path` is
   empty. `http_version` is "1.0", "1.1" or "2".
 - **Stopping:** on SIGTERM or SIGINT the server drains, for 10 seconds at

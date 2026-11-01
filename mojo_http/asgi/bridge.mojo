@@ -45,6 +45,7 @@ from mojo_http.http import App, Endpoint, HttpServer, Request, Response, ServerC
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.platform.socket import set_nonblocking
 from mojo_http.runtime import Status
+from mojo_http.runtime.executor import DRIVE_DONE
 from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
@@ -586,6 +587,7 @@ def serve_asgi(
     loops: Int = 0,
     processes: Int = 1,
     inline: Int = -1,
+    require_free_threaded: Bool = False,
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
@@ -606,7 +608,14 @@ def serve_asgi(
     against 10.7k with a worker thread and 12.1k for uvicorn). 0 gives the
     HTTP side worker threads of its own, which free-threaded CPython's
     event loops need, one each. -1, the default, is inline unless the GIL
-    is off and there are several workers."""
+    is off and there are several workers.
+
+    On a free-threaded CPython, an extension module that doesn't declare it
+    can run without the GIL turns it on when imported. The GIL is checked
+    once the application is imported and once its lifespan startup is done;
+    if it's on, a message names the modules that turned it on. With
+    `require_free_threaded`, the server refuses to start instead (and on a
+    CPython with a GIL, at once)."""
     if processes > 1 and not is_child():
         supervise(processes)
         return
@@ -625,7 +634,7 @@ def serve_asgi(
     sys.modules["_mojo_http_asgi"] = module
     var ns = Python.dict()
     _ = builtins.exec(PythonObject(BRIDGE_SOURCE), ns)
-    var application = ns["load"](PythonObject(String(app)), PythonObject(String(app_dir)))
+    var application = ns["load"](PythonObject(String(app)), PythonObject(String(app_dir)), PythonObject(require_free_threaded))
 
     var free_threaded = Bool(builtins.hasattr(sys, "_is_gil_enabled")) and not Bool(sys._is_gil_enabled())
     var on_loop = inline == 1 or (inline == -1 and not (free_threaded and workers > 1))
@@ -647,14 +656,33 @@ def serve_asgi(
     for i in range(count):
         var q = _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())
         handles.append(Python.tuple(queues + i * size_of[_Queue](), q[].read_fd))
-    _ = ns["serve"](
-        application,
-        handles,
-        Int(Pointer(to=server)),
-        PythonObject(String(host)),
-        server.port(),
-        grace_ms,
-        on_loop,
-    )
+    try:
+        _ = ns["serve"](
+            application,
+            handles,
+            Int(Pointer(to=server)),
+            PythonObject(String(host)),
+            server.port(),
+            grace_ms,
+            on_loop,
+        )
+    except e:
+        # The Python side failed, usually because the application didn't
+        # start (its lifespan startup failed, or the GIL check did): stop
+        # the workers, which would otherwise wait for requests, and pass the
+        # error on. An inline worker may not have run yet: its root task
+        # starts the tasks a stop must reach, so it runs until it waits,
+        # then until the stop has finished it.
+        if on_loop:
+            for _ in range(1000):
+                if server.drive() != 0:
+                    break
+        server.stop()
+        if on_loop:
+            for _ in range(1000):
+                if server.drive() == DRIVE_DONE:
+                    break
+        _ = server.join()
+        raise e^
     _ = server.join()
     print("mojo_http: stopped", flush=True)

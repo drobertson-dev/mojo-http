@@ -57,6 +57,20 @@ async def app(scope, receive, send):
     elif path == "/no-body":
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b""})
+    elif path == "/interpreter":
+        # What the application sees of its interpreter (tests/asgi/launch_check.py).
+        import importlib.util
+        import os
+        import sys
+        await send_json(send, {
+            "executable": sys.executable,
+            "prefix": sys.prefix,
+            "base_prefix": sys.base_prefix,
+            "path": sys.path,
+            "gil": getattr(sys, "_is_gil_enabled", lambda: True)(),
+            "environ": {name: os.environ.get(name) for name in ("MOJO_PYTHON_LIBRARY", "MOJO_HTTP_LAUNCH", "PYTHON_GIL")},
+            "launcher_importable": importlib.util.find_spec("mojo_http_asgi") is not None,
+        })
     else:
         await send_json(send, {"detail": "Not Found"}, 404)
 

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mojo-http-asgi"
+version = "0.1.0"
+description = "Serve an ASGI application (FastAPI, Starlette, ...) with mojo-http, from its own Python environment"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0 WITH LLVM-exception"
+dependencies = []
+
+[project.scripts]
+mojo-http = "mojo_http_asgi.launcher:main"
+
+[tool.setuptools]
+packages = ["mojo_http_asgi"]

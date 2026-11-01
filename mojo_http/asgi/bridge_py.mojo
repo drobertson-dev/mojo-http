@@ -2,7 +2,11 @@
 interpreter: the main event loop on the main thread (lifespan, signals,
 the drain), and any further loops on threads of their own. It calls back
 into Mojo through the `_mojo_http_asgi` module: `take`, `respond`,
-`shutdown`, `connections`.
+`shutdown`, `connections`, `drive`, `poll_fd`.
+
+Before the application is imported, `take_launch` takes on the identity
+and paths of the interpreter the launcher (python/mojo_http_asgi) ran
+from, and `Gil` starts noting which imports turn the GIL on.
 
 Kept free of backslashes, so the Mojo string literal holds it unchanged.
 """
@@ -10,19 +14,106 @@ Kept free of backslashes, so the Mojo string literal holds it unchanged.
 comptime BRIDGE_SOURCE = """
 import asyncio
 import importlib
+import json
 import os
 import signal
+import site
 import sys
+import sysconfig
 import threading
 import traceback
+import warnings
 from urllib.parse import unquote
 
 import _mojo_http_asgi as _m
 
 ASGI = {"version": "3.0", "spec_version": "2.3"}
+LAUNCH_ENV = "MOJO_HTTP_LAUNCH"
+GIL_SETTING = os.environ.get("PYTHON_GIL")
+GIL_WARNING = "has been enabled to load module '"
+gil = None
 
 
-def load(spec, app_dir):
+def take_launch():
+    # The launcher (python/mojo_http_asgi) started this program from a Python
+    # environment: become that interpreter, as far as the application can
+    # tell. Its paths, so the environment's packages import; its executable
+    # and prefixes, for subprocesses and tools; the environment variables it
+    # set, back as they were.
+    raw = os.environ.pop(LAUNCH_ENV, None)
+    if not raw:
+        return
+    launch = json.loads(raw)
+    for name, value in launch["environ"].items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    sys.executable = launch["executable"]
+    sys._base_executable = launch["base_executable"]
+    sys.prefix = launch["prefix"]
+    sys.exec_prefix = launch["exec_prefix"]
+    initial = set(sys.path)
+    sys.path[:] = launch["path"]
+    # Site directories this interpreter didn't start with (a venv's) may
+    # have .pth files with lines to run: editable installs' import hooks.
+    for directory in launch["site"]:
+        if directory not in initial and os.path.isdir(directory):
+            site.addsitedir(directory)
+
+
+class Gil:
+    # A free-threaded CPython turns the GIL on when it imports an extension
+    # module that doesn't declare it can run without one, and says which in
+    # a RuntimeWarning. This notes those modules, passing every warning on,
+    # and checks the GIL once the application is imported and once it has
+    # started. The application's own warning filters are left alone.
+
+    def __init__(self, require):
+        self.require = require
+        self.modules = []
+        self.reported = False
+        self.shown = warnings.showwarning
+        warnings.showwarning = self.show
+
+    def show(self, message, category, filename, lineno, file=None, line=None):
+        text = str(message)
+        if GIL_WARNING in text:
+            self.modules.append(text.partition(GIL_WARNING)[2].partition("'")[0])
+        self.shown(message, category, filename, lineno, file, line)
+
+    def check(self, when):
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            return
+        if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+            if self.require:
+                raise RuntimeError("free threading is required, but this CPython (" + sys.version.split()[0]
+                                   + ") has a GIL: use a free-threaded build, such as python3.14t")
+            return
+        if self.modules:
+            cause = ("importing " + ", ".join(self.modules) + " turned it on, as "
+                     + ("it doesn't" if len(self.modules) == 1 else "they don't")
+                     + " declare support for running without the GIL")
+        elif GIL_SETTING == "1":
+            cause = "PYTHON_GIL=1 turns it on"
+        else:
+            cause = "an import turned it on, with its RuntimeWarning (which names the module) filtered out"
+        message = "the GIL is on (" + when + "): " + cause + ". PYTHON_GIL=0 keeps it off, at your own risk"
+        if self.require:
+            raise RuntimeError("free threading is required, but " + message)
+        if not self.reported:
+            self.reported = True
+            print("mojo_http: " + message, file=sys.stderr, flush=True)
+
+    def done(self):
+        if warnings.showwarning == self.show:
+            warnings.showwarning = self.shown
+
+
+def load(spec, app_dir, require=False):
+    global gil
+    gil = Gil(require)
+    take_launch()
     sys.argv = sys.argv or ["mojo_http"]
     if app_dir:
         sys.path.insert(0, app_dir)
@@ -32,6 +123,7 @@ def load(spec, app_dir):
     obj = importlib.import_module(module_name)
     for name in (attrs or "app").split("."):
         obj = getattr(obj, name)
+    gil.check("after importing " + spec)
     return obj
 
 
@@ -297,7 +389,13 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline):
     state = {}
     lifespan = Lifespan(app, state)
     await lifespan.startup()
-    bridges = [Bridge(app, queue, fd, server, state) for queue, fd in handles]
+    try:
+        gil.check("after the application's startup")
+    except RuntimeError:
+        await lifespan.shutdown()
+        raise
+    gil.done()
+    bridges =[Bridge(app, queue, fd, server, state) for queue, fd in handles]
     threads = []
     stops = []
     for bridge in bridges[1:]:

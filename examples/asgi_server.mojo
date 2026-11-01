@@ -1,45 +1,99 @@
 # Serve a Python ASGI application (FastAPI, Starlette, ...) with mojo-http:
-# HTTP/1.1 and HTTP/2 in Mojo workers, the application in CPython.
+# HTTP/1.1 and HTTP/2 in Mojo workers, the application in CPython. The
+# launcher (python/: `mojo-http main:app`) runs this program with the
+# CPython of the environment it's run from; docs/ASGI.md has the details.
 #
 #   pixi run mojo build -I . examples/asgi_server.mojo -o build/asgi_server
 #   ./build/asgi_server main:app 8000 4          # APP PORT WORKERS [APP_DIR] [PROCESSES]
 #   ./build/asgi_server main:app 8000 1 . 4      # 4 processes of 1 worker each
+#   ./build/asgi_server main:app --host 127.0.0.1 --port 8000 --processes 4
 #   ASGI_INLINE=1 ./build/asgi_server main:app   # HTTP on Python's thread (the
 #                                                # default with several processes)
 #
-# The application's packages must be importable by the CPython the program
-# loads (the Pixi environment's, or the one MOJO_PYTHON_LIBRARY names):
-# PYTHONPATH can point at them. docs/ASGI.md has the details.
+# Options, after the application or among the positional arguments:
+# --host (default 0.0.0.0), --port, --workers, --app-dir, --processes,
+# --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded.
+#
+# Without the launcher, the application's packages must be importable by
+# the CPython the program loads (the Pixi environment's, or the one
+# MOJO_PYTHON_LIBRARY names): PYTHONPATH can point at them.
 
 from std.os import getenv
-from std.sys import argv
+from std.sys import argv, exit, stderr
 
 from mojo_http.asgi import serve_asgi
 
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded]"
 
-def arg_int(i: Int, default: Int) -> Int:
+
+def serve() raises:
     var args = argv()
-    if len(args) > i:
-        try:
-            return Int(String(args[i]))
-        except:
-            pass
-    return default
-
-
-def main() raises:
-    var args = argv()
-    if len(args) < 2:
-        print("usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES]")
-        return
-    var app_dir = String(args[4]) if len(args) > 4 else String()
-    var inline = getenv("ASGI_INLINE")
+    var positional = List[String]()
+    var host = String("0.0.0.0")
+    var port = 8000
+    var workers = 1
+    var app_dir = String()
+    var processes = 1
+    var loops = 0
+    var env_inline = getenv("ASGI_INLINE")
+    var inline = 1 if env_inline == "1" else (0 if env_inline == "0" else -1)
+    var require = False
+    var i = 1
+    while i < len(args):
+        var arg = String(args[i])
+        i += 1
+        if not arg.startswith("--"):
+            positional.append(arg)
+            continue
+        if arg == "--require-free-threaded":
+            require = True
+            continue
+        if i >= len(args):
+            raise Error(arg + " needs a value")
+        var value = String(args[i])
+        i += 1
+        if arg == "--host":
+            host = value
+        elif arg == "--port":
+            port = Int(value)
+        elif arg == "--workers":
+            workers = Int(value)
+        elif arg == "--app-dir":
+            app_dir = value
+        elif arg == "--processes":
+            processes = Int(value)
+        elif arg == "--loops":
+            loops = Int(value)
+        elif arg == "--inline":
+            inline = Int(value)
+        else:
+            raise Error("unknown option " + arg + "\n" + USAGE)
+    if len(positional) == 0:
+        raise Error(USAGE)
+    if len(positional) > 1:
+        port = Int(positional[1])
+    if len(positional) > 2:
+        workers = Int(positional[2])
+    if len(positional) > 3:
+        app_dir = positional[3]
+    if len(positional) > 4:
+        processes = Int(positional[4])
     serve_asgi(
-        String(args[1]),
-        "0.0.0.0",
-        arg_int(2, 8000),
-        workers=arg_int(3, 1),
+        positional[0],
+        host,
+        port,
+        workers=workers,
         app_dir=app_dir,
-        processes=arg_int(5, 1),
-        inline=1 if inline == "1" else (0 if inline == "0" else -1),
+        loops=loops,
+        processes=processes,
+        inline=inline,
+        require_free_threaded=require,
     )
+
+
+def main():
+    try:
+        serve()
+    except e:
+        print("mojo_http:", e, file=stderr)
+        exit(1)

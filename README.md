@@ -97,12 +97,16 @@ FastAPI.
 ## A Python ASGI application
 
 ```sh
-./build/asgi_server main:app 8000 4      # FastAPI, Starlette, ...: APP PORT WORKERS
+pip install -e /path/to/mojo-http/python      # into the application's environment
+mojo-http main:app --port 8000 --workers 4    # FastAPI, Starlette, ...: as uvicorn
 ```
 
 [The ASGI bridge](docs/ASGI.md) serves an unchanged Python application:
 HTTP/1.1 and HTTP/2 in Mojo workers, the application in CPython. FastAPI
 itself, served this way, answers `api-check` exactly as it does on uvicorn.
+The `mojo-http` launcher runs it from the application's own Python
+environment, and on a free-threaded CPython it checks that no import has
+turned the GIL back on.
 
 ## More examples
 

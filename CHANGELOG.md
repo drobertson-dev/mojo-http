@@ -85,6 +85,15 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   FastAPI requests a second on one core, against 12.1k for uvicorn.
 - Free-threaded CPython: one event loop per worker. `processes=N`: one
   server process per core, sharing the port (`ServerConfig.reuse_port`).
+- The `mojo-http` launcher (`python/`): `mojo-http main:app --workers 4`
+  from the application's own environment, as uvicorn is run. The server
+  becomes that interpreter: its `sys.executable`, `sys.path` and `.pth`
+  files.
+- The GIL check: on a free-threaded CPython, the server names the modules
+  that turned the GIL back on, once the application is imported and once
+  it has started; `--require-free-threaded` refuses to serve.
+- A failed lifespan startup stops the server; so does a server process
+  exiting on its own under the supervisor, which stops the others.
 - `Notice` and `remote_wake`: a task can be woken from any thread
   (the runtime's cross-thread wake). Driven executors
   (`HttpServer.start_driven`) for a host event loop.

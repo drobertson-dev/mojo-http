@@ -1,0 +1,159 @@
+"""Serve an ASGI application with mojo-http, from the Python environment the
+application is installed in, the way uvicorn is run:
+
+    pip install -e /path/to/mojo-http/python      # once, into that environment
+    mojo-http main:app --port 8000 --workers 4
+
+The server is mojo-http's `asgi_server` program (examples/asgi_server.mojo,
+built by `pixi run build-examples`). It loads CPython as a library, so this
+finds the running interpreter's shared libpython and replaces itself with
+the server, handing over what the bridge needs to become this interpreter
+before it imports the application: its executable, prefixes and `sys.path`
+(a venv's packages, editable installs included). docs/ASGI.md has the
+details.
+
+Standard library only.
+"""
+
+import argparse
+import json
+import os
+import site
+import sys
+import sysconfig
+from pathlib import Path
+
+from . import __version__
+
+SERVER_ENV = "MOJO_HTTP_ASGI_SERVER"
+LAUNCH_ENV = "MOJO_HTTP_LAUNCH"
+
+
+def parser():
+    p = argparse.ArgumentParser(
+        prog="mojo-http",
+        description="Serve an ASGI application (FastAPI, Starlette, ...) with mojo-http.",
+    )
+    p.add_argument("app", metavar="MODULE:APP", help="the application, as uvicorn takes it: main:app")
+    p.add_argument("--host", default="127.0.0.1", help="the address to listen on (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8000, help="the port (default: 8000)")
+    p.add_argument(
+        "--workers", type=int, default=1,
+        help="processes, each with its own interpreter and a copy of the application (default: 1); "
+        "with --worker-mode thread, event loops on threads of one free-threaded interpreter",
+    )
+    p.add_argument(
+        "--worker-mode", choices=("process", "thread"), default="process",
+        help="process (the default, as uvicorn's --workers), or thread, which needs a free-threaded "
+        "CPython such as python3.14t and implies --require-free-threaded",
+    )
+    p.add_argument("--app-dir", default="", help="the directory to import the application from (default: the current one)")
+    p.add_argument(
+        "--require-free-threaded", action="store_true",
+        help="refuse to serve unless the GIL is off once the application has been imported and has "
+        "started (an extension module that doesn't declare it can run without the GIL turns it on)",
+    )
+    p.add_argument(
+        "--server", metavar="PATH",
+        help=f"mojo-http's asgi_server program (default: ${SERVER_ENV}, else build/asgi_server in the "
+        "mojo-http checkout this launcher is installed from)",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p
+
+
+def python_library():
+    """This interpreter's shared libpython, which the server loads."""
+    var = sysconfig.get_config_var
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    names = ["libpython" + (var("LDVERSION") or sysconfig.get_python_version()) + suffix]
+    for key in ("INSTSONAME", "LDLIBRARY"):
+        # LDLIBRARY can name the static library (.a); only shared ones load.
+        name = os.path.basename(var(key) or "")
+        if name.endswith(suffix) or suffix + "." in name:
+            names.append(name)
+    dirs = [var("LIBDIR"), var("LIBPL"), os.path.join(sys.base_prefix, "lib")]
+    if var("LIBDIR") and var("MULTIARCH"):
+        dirs.insert(1, os.path.join(var("LIBDIR"), var("MULTIARCH")))
+    for directory in dirs:
+        for name in names:
+            if directory and os.path.isfile(os.path.join(directory, name)):
+                return os.path.realpath(os.path.join(directory, name))
+    sys.exit(
+        f"mojo-http: {sys.executable} has no shared libpython, which the server loads (CPython as a "
+        "library). Python from uv, Homebrew, python.org, pyenv with --enable-shared, or a Linux "
+        "distribution's libpython3.X package has one."
+    )
+
+
+def server_program(given):
+    """The asgi_server program to run."""
+    if given:
+        candidates = [given]
+    else:
+        candidates = [os.environ.get(SERVER_ENV, "")]
+        # An editable install, from a mojo-http checkout: python/mojo_http_asgi/launcher.py.
+        candidates.append(Path(__file__).resolve().parents[2] / "build" / "asgi_server")
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.realpath(candidate)
+    if given:
+        sys.exit(f"mojo-http: {given} isn't a program")
+    sys.exit(
+        "mojo-http: can't find mojo-http's asgi_server program. In the mojo-http checkout, "
+        "`pixi run build-examples` builds it (build/asgi_server). Or pass --server PATH, "
+        f"or set {SERVER_ENV}."
+    )
+
+
+def site_dirs():
+    dirs = list(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        dirs.append(site.getusersitepackages())
+    return dirs
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.workers < 1:
+        sys.exit("mojo-http: --workers must be 1 or more")
+    threads = args.worker_mode == "thread"
+    if threads and not sysconfig.get_config_var("Py_GIL_DISABLED"):
+        sys.exit(
+            f"mojo-http: --worker-mode thread needs a free-threaded CPython (such as python3.14t), "
+            f"and {sys.executable} has a GIL: the event loops would take turns. Without it, "
+            "--workers runs processes."
+        )
+    server = server_program(args.server)
+    environ = dict(os.environ)
+    changed = {}
+
+    def put(name, value):
+        changed[name] = os.environ.get(name)
+        environ[name] = value
+
+    put("MOJO_PYTHON_LIBRARY", python_library())
+    gil = sys._xoptions.get("gil")
+    if gil is not None and "PYTHON_GIL" not in os.environ:
+        put("PYTHON_GIL", str(gil))  # python -X gil=0 -m mojo_http_asgi ...
+    environ[LAUNCH_ENV] = json.dumps({
+        "executable": sys.executable,
+        "base_executable": getattr(sys, "_base_executable", sys.executable),
+        "prefix": sys.prefix,
+        "exec_prefix": sys.exec_prefix,
+        "path": sys.path,
+        "site": site_dirs(),
+        "environ": changed,
+    })
+    command = [server, args.app, "--host", args.host, "--port", str(args.port)]
+    if args.app_dir:
+        command += ["--app-dir", args.app_dir]
+    if threads:
+        command += ["--workers", str(args.workers)]
+    else:
+        command += ["--workers", "1", "--processes", str(args.workers)]
+    if threads or args.require_free_threaded:
+        command.append("--require-free-threaded")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(server, command, environ)
