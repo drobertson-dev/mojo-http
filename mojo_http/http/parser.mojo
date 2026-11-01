@@ -168,7 +168,7 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
         return path_query_valid(p, n)
     if c == byte["*"]() and n == 1:
         return _same(method_p, method_n, "OPTIONS")
-    var skip = 0
+    var skip: Int
     if n > 7 and eq_ignore_case(p, 7, "http://"):
         skip = 7
     elif n > 8 and eq_ignore_case(p, 8, "https://"):

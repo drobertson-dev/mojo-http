@@ -1371,6 +1371,9 @@ def test_response_hook_and_stats() raises:
     _ = run_exchange(p, "GET /fail HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     _ = run_exchange(p, "GET /fail-mid HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     _ = run_exchange(p, "BLAH\r\n\r\n")
+    # A method, then a bad target: still no views, nor an earlier request's.
+    _ = run_exchange(p, "GET /a#b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET / HTTP/1.1\r\nHost: t\r\n\r\nGET /a#b HTTP/1.1\r\nHost: t\r\n\r\n")
     sleep(0.1)
     var st = server.stats()
     server.stop()
@@ -1384,13 +1387,13 @@ def test_response_hook_and_stats() raises:
     assert_equal(
         all,
         "GET / 200 5 True\nGET /nope 404 14 True\nGET /parts 200 12 True\nGET /fail 500 26 True\n"
-        + "GET /fail-mid 200 8 False\n  400 16 True\n",
+        + "GET /fail-mid 200 8 False\n  400 16 True\n  400 16 True\nGET / 200 5 True\n  400 16 True\n",
     )
-    assert_equal(st.accepted, 6, String(st))
+    assert_equal(st.accepted, 8, String(st))
     assert_equal(st.connections, 0, String(st))
-    assert_equal(st.requests, 6, String(st))
-    assert_equal(st.s2xx, 2, String(st))
-    assert_equal(st.s4xx, 2, String(st))
+    assert_equal(st.requests, 9, String(st))
+    assert_equal(st.s2xx, 3, String(st))
+    assert_equal(st.s4xx, 4, String(st))
     assert_equal(st.s5xx, 1, String(st))
     assert_equal(st.aborted, 1, String(st))
 

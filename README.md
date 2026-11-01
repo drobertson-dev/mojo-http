@@ -114,6 +114,9 @@ turned the GIL back on.
 async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 [portable_app.mojo](examples/portable_app.mojo) imports only the shared
 `http_app` facade and is intended to run unchanged on both companion cores.
+[observed_app.mojo](examples/observed_app.mojo), the same file in both, keeps
+live metrics and an access log through `App.on_response` and
+`http_app.observe`.
 
 ## Included
 

@@ -257,6 +257,13 @@ progress.
     scheduling tick).
   - `complete`: the response was fully produced and framed, with no known
     request failure when the hook ran.
+- **A head that isn't accepted** (an HTTP/1.1 400, 408 or 431 before
+  dispatch) reaches the hook with empty request views. Rejected HTTP/2
+  headers make no request.
+- **Helpers:** the optional `http_app.observe` module, the same in both
+  cores, has `ResponseMetrics` (worker-local totals, with a text snapshot)
+  and `log_response` (a line on stdout per response: method, path, status,
+  body bytes, duration, completion; no query, headers or body).
 - **What it can't report:** the hook can run before the socket write, so a
   later disconnect can't show in it.
 - **When `complete` is false:**

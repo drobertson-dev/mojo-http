@@ -1772,6 +1772,13 @@ def _begin_streamed_response(c: ConnPtr):
     _assemble_stream_head(c)
 
 
+def _head_error(c: ConnPtr, code: Int):
+    """An error answer to a head that didn't parse: its views are empty
+    (to `App.on_response` too), not a partial or earlier request's."""
+    c[].head.reset()
+    _error_response(c, code)
+
+
 def _error_response(c: ConnPtr, code: Int):
     """Queue a minimal error response and close afterwards."""
     if c[].ctl == 0:
@@ -2037,7 +2044,7 @@ def _on_wait_failure(c: ConnPtr, code: Int):
         raw_cancel(c[].stream_task)
         return
     if code == ERR_TIMED_OUT and c[].state == S_HEAD and c[].request_started:
-        _error_response(c, 408)
+        _head_error(c, 408)
     elif code == ERR_TIMED_OUT and c[].state == S_BODY:
         _error_response(c, 408)
     else:
@@ -2073,7 +2080,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             var end = -1 if undecided else find_head_end(p, avail, c[].scan)
             if end < 0:
                 if avail >= cfg.max_head:
-                    _error_response(c, 431)
+                    _head_error(c, 431)
                     continue
                 c[].scan = 0 if undecided else (avail - 3 if avail > 3 else 0)
                 var r = _recv(c, 4096)
@@ -2094,11 +2101,11 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                     _on_wait_failure(c, r)
                 continue
             if end > cfg.max_head:
-                _error_response(c, 431)  # whole head arrived in one read
+                _head_error(c, 431)  # whole head arrived in one read
                 continue
             var code = parse_complete_head(p, end, c[].head)
             if code < 0:
-                _error_response(c, -code)
+                _head_error(c, -code)
                 continue
             var h = Pointer(to=c[].head)
             c[].keep_alive = h[].keep_alive
