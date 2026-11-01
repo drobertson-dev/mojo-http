@@ -78,8 +78,14 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `asgi-check`: FastAPI itself, served this way, answers all 42 API checks
   exactly as on uvicorn; a raw ASGI application covers the scope, bodies,
   server-owned fields, failures and keep-alive.
+- Inline mode (the default): mojo-http's worker runs on Python's thread,
+  driven from the event loop, with no thread handoff per request: 16.3k
+  FastAPI requests a second on one core, against 12.1k for uvicorn.
+- Free-threaded CPython: one event loop per worker. `processes=N`: one
+  server process per core, sharing the port (`ServerConfig.reuse_port`).
 - `Notice` and `remote_wake`: a task can be woken from any thread
-  (the runtime's cross-thread wake).
+  (the runtime's cross-thread wake). Driven executors
+  (`HttpServer.start_driven`) for a host event loop.
 
 **Deployment**
 - A Dockerfile building a small image (the binary and the libraries it

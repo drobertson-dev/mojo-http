@@ -132,6 +132,9 @@ struct EpollPoller(PollerBackend):
     def deregister(self, fd: Int, had_write: Bool):
         _ = _ctl(self.fd, EPOLL_CTL_DEL, fd, 0, 0)
 
+    def native_fd(self) -> Int:
+        return Int(self.fd)
+
     def wake(self):
         _ = external_call["eventfd_write", c_int](self.wake_fd, UInt64(1))
 

@@ -144,6 +144,9 @@ struct KqueuePoller(PollerBackend):
         _ = _kevent(self.fd, Int(changes.unsafe_ptr()), n, 0, 0, 0)
         _ = changes^  # keep alive past the call (see _apply)
 
+    def native_fd(self) -> Int:
+        return Int(self.fd)
+
     def wake(self):
         _ = _apply(self.fd, KEvent(WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0))
 

@@ -98,6 +98,18 @@ class Bridge:
         self.tasks = set()
         self.loop = None
         self.closing = None
+        self.after_respond = None
+
+    def respond(self, cid, status, fields, body):
+        _m.respond(cid, status, fields, body)
+        if self.after_respond is not None:
+            self.after_respond()
+
+    def take_calls(self):
+        for call in _m.take(self.queue):
+            task = self.loop.create_task(self.handle(call))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
 
     def start(self):
         self.loop = asyncio.get_running_loop()
@@ -105,8 +117,9 @@ class Bridge:
         self.loop.add_reader(self.fd, self.wake)
         self.wake()
 
-    def finish(self):
-        self.loop.remove_reader(self.fd)
+    def finish(self, reader=True):
+        if reader:
+            self.loop.remove_reader(self.fd)
         if not self.closing.done():
             self.closing.set_result(None)
         for task in list(self.tasks):
@@ -117,10 +130,7 @@ class Bridge:
             os.read(self.fd, 4096)
         except (BlockingIOError, InterruptedError):
             pass
-        for call in _m.take(self.queue):
-            task = self.loop.create_task(self.handle(call))
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
+        self.take_calls()
 
     async def handle(self, call):
         cid, method, raw_path, query, headers, body, version = call
@@ -169,7 +179,7 @@ class Bridge:
                 chunks.append(bytes(message.get("body", b"")))
                 if not message.get("more_body", False):
                     done = True
-                    _m.respond(cid, status, fields, b"".join(chunks))
+                    self.respond(cid, status, fields, b"".join(chunks))
 
         try:
             await self.app(scope, receive, send)
@@ -178,14 +188,78 @@ class Bridge:
             if not done:
                 done = True
                 if started:
-                    _m.respond(cid, 0, [], b"")
+                    self.respond(cid, 0, [], b"")
                 else:
                     plain = [(b"content-type", b"text/plain; charset=utf-8")]
-                    _m.respond(cid, 500, plain, b"Internal Server Error")
+                    self.respond(cid, 500, plain, b"Internal Server Error")
             return
         if not done:
-            _m.respond(cid, status if started else 500, fields, b"".join(chunks))
+            self.respond(cid, status if started else 500, fields, b"".join(chunks))
 
+
+
+class Driver:
+    # Inline mode: mojo-http's worker runs on this thread, driven from the
+    # event loop. drive() runs it until nothing is ready, then the loop
+    # waits for its poller's fd, for its next timer, or for a response
+    # (which made a task ready) to drive it again.
+
+    def __init__(self, bridge, server):
+        self.bridge = bridge
+        self.server = server
+        self.loop = None
+        self.timer = None
+        self.timer_at = None
+        self.scheduled = False
+        self.done = None
+        self.fd = -1
+
+    def start(self):
+        self.loop = asyncio.get_running_loop()
+        self.done = self.loop.create_future()
+        self.bridge.loop = self.loop
+        self.bridge.closing = self.loop.create_future()
+        self.bridge.after_respond = self.soon
+        self.fd = _m.poll_fd(self.server)
+        self.loop.add_reader(self.fd, self.drive)
+        self.drive()
+
+    def soon(self):
+        if not self.scheduled:
+            self.scheduled = True
+            self.loop.call_soon(self.drive)
+
+    def drive(self):
+        self.scheduled = False
+        delay = _m.drive(self.server)
+        self.bridge.take_calls()
+        if delay == -2:
+            self.stop()
+            if not self.done.done():
+                self.done.set_result(None)
+            return
+        if delay == 0:
+            self.soon()
+        elif delay > 0:
+            at = self.loop.time() + delay / 1e9
+            # Keep an earlier timer: a late wake-up only drives once more.
+            if self.timer is None or at < self.timer_at:
+                if self.timer is not None:
+                    self.timer.cancel()
+                self.timer_at = at
+                self.timer = self.loop.call_at(at, self.timed)
+
+    def timed(self):
+        self.timer = None
+        self.drive()
+
+    def stop(self):
+        if self.fd >= 0:
+            self.loop.remove_reader(self.fd)
+            self.fd = -1
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
 
 def new_loop():
@@ -215,7 +289,7 @@ def run_extra(bridge, started, stops):
         loop.close()
 
 
-async def run_main(app, handles, server_addr, server, grace_ms):
+async def run_main(app, handles, server_addr, server, grace_ms, inline):
     state = {}
     lifespan = Lifespan(app, state)
     await lifespan.startup()
@@ -229,7 +303,12 @@ async def run_main(app, handles, server_addr, server, grace_ms):
         started.wait()
         threads.append(thread)
     main = bridges[0]
-    main.start()
+    driver = None
+    if inline:
+        driver = Driver(main, server_addr)
+        driver.start()
+    else:
+        main.start()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     signals = []
@@ -246,9 +325,18 @@ async def run_main(app, handles, server_addr, server, grace_ms):
     print("mojo_http: signal %d - finishing requests in progress (%d s at most)" % (signals[0], grace_ms // 1000), flush=True)
     _m.shutdown(server_addr, grace_ms)
     deadline = loop.time() + grace_ms / 1000 + 1
-    while _m.connections(server_addr) > 0 and loop.time() < deadline:
-        await asyncio.sleep(0.02)
-    main.finish()
+    if driver is not None:
+        # The worker finishes once its connections have; drive() says so.
+        try:
+            await asyncio.wait_for(asyncio.shield(driver.done), deadline - loop.time())
+        except asyncio.TimeoutError:
+            pass
+        driver.stop()
+        main.finish(reader=False)
+    else:
+        while _m.connections(server_addr) > 0 and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        main.finish()
     for other, done in stops:
         other.call_soon_threadsafe(done.set_result, None)
     for thread in threads:
@@ -256,11 +344,11 @@ async def run_main(app, handles, server_addr, server, grace_ms):
     await lifespan.shutdown()
 
 
-def serve(app, handles, server_addr, host, port, grace_ms):
+def serve(app, handles, server_addr, host, port, grace_ms, inline):
     loop = new_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms))
+        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms, inline))
     finally:
         loop.close()
         sys.stdout.flush()

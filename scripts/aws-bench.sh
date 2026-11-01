@@ -18,10 +18,9 @@
 #
 # MODE=asgi serves bench/tools/fastapi-bench (FastAPI) on CPython from uv:
 # uvicorn and Granian (N worker processes each); mojo-http's ASGI bridge on
-# CPython 3.14 with
-# N workers (one event loop) and as N processes of one worker; and the
-# bridge on free-threaded 3.14t (one event loop per worker); with MODE=api's
-# loads.
+# CPython 3.14, inline (HTTP on Python's thread: one process, or N of them)
+# and, with one worker, with a worker thread of its own; and the bridge on
+# free-threaded 3.14t (one event loop per worker); with MODE=api's loads.
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
@@ -257,8 +256,8 @@ run() { # server-label start-command port load-label load-command...
 }
 for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
     if [ "$MODE" = asgi ]; then
-        variants="uvicorn granian bridge bridge-ft"
-        [ "$w" -gt 1 ] && variants="uvicorn granian bridge bridge-procs bridge-ft"
+        variants="uvicorn granian bridge bridge-thread bridge-ft"
+        [ "$w" -gt 1 ] && variants="uvicorn granian bridge-procs bridge-ft"
         for s in $variants; do
             if [ $s = uvicorn ]; then
                 label="uvicorn, $w worker(s)"
@@ -270,13 +269,22 @@ for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
                 port=8070
             elif [ $s = bridge-procs ]; then
                 v=$PYTHON
-                label="mojo-http bridge, CPython $v, $w processes"
+                label="mojo-http bridge (inline), CPython $v, $w processes"
                 start="env MOJO_PYTHON_LIBRARY=\$(cat ~/lib-$v) PYTHONPATH=\$HOME/site-$v ~/mojo-http/build/asgi_server app:app 8030 1 \$HOME/mojo-http/bench/tools/fastapi-bench $w"
+                port=8030
+            elif [ $s = bridge-thread ]; then
+                v=$PYTHON
+                label="mojo-http bridge (worker thread), CPython $v"
+                start="env ASGI_INLINE=0 MOJO_PYTHON_LIBRARY=\$(cat ~/lib-$v) PYTHONPATH=\$HOME/site-$v ~/mojo-http/build/asgi_server app:app 8030 1 \$HOME/mojo-http/bench/tools/fastapi-bench"
                 port=8030
             else
                 v=$PYTHON
-                [ $s = bridge-ft ] && v=${PYTHON}t
-                label="mojo-http bridge, CPython $v, $w worker(s)"
+                mode="inline"
+                if [ $s = bridge-ft ]; then
+                    v=${PYTHON}t
+                    [ "$w" -gt 1 ] && mode="$w loops"
+                fi
+                label="mojo-http bridge ($mode), CPython $v"
                 start="env MOJO_PYTHON_LIBRARY=\$(cat ~/lib-$v) PYTHONPATH=\$HOME/site-$v ~/mojo-http/build/asgi_server app:app 8030 $w \$HOME/mojo-http/bench/tools/fastapi-bench"
                 port=8030
             fi

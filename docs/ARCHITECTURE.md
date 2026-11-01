@@ -80,6 +80,14 @@ yet.
   4. poll for I/O, blocking only when nothing is ready.
 
   Already-ready I/O never goes through the scheduler.
+- **Driven executors.** An executor can also be driven from someone else's
+  event loop on its own thread (`drive_executor`, `WorkerGroup.start_driven`,
+  `HttpServer.start_driven`). The host watches the poller's fd and the
+  next timer, and runs it without blocking. The ASGI bridge's inline mode
+  runs mojo-http this way, on Python's thread.
+- **Wakes from other threads** go through the executor's inbox
+  (`remote_wake`) or a `Notice`, and from the executor's own thread between
+  turns, `post_notice_here`.
 - **Cancellation is cooperative.** A request wakes the task with reason
   `CANCELLED`, the task sees it at its next suspension and unwinds normally,
   and only then are its frame and record reclaimed. A suspended frame with

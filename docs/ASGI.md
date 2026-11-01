@@ -73,8 +73,19 @@ plain `types.ModuleType`.
 
 ## How it works
 
-Worker threads never touch a Python object, and Python never touches a
-connection. The two sides meet in plain memory:
+By default the HTTP side runs **inline**: one mojo-http worker on Python's
+own thread, driven from the event loop.
+- **Driving.** The loop watches the worker's poller fd and its next timer,
+  and runs the worker without blocking (`HttpServer.drive`) whenever
+  either is due.
+- **The handoff.** A request is queued in plain memory and taken by Python
+  right after the turn. A response makes its task ready directly
+  (`post_notice_here`): no lock, no system call, no thread switch.
+- **Why it's the default.** It is the fastest use of a core.
+
+With `inline=0` the HTTP side has worker threads of its own instead.
+Free-threaded CPython's several event loops need that, one worker each;
+there the two sides meet across threads, also in plain memory:
 1. **A worker** reads a request's whole body and copies the request into a
    record. It queues the record, and waits for the record's `Notice`
    (`mojo_http/runtime/notice.mojo`). The first record into an empty queue
@@ -127,11 +138,19 @@ endpoints, [bench/README.md](../bench/README.md#the-asgi-bridge-against-uvicorn-
 | 1 worker, GET / POST | 13.6k / 13.6k | 15.6k / 10.2k | 15.4k / 15.8k |
 | 4 workers, GET / POST | 51.2k / 50.9k | 38.6k / 26.7k | 42.8k / 43.1k (4 processes) |
 
-- **On one core** the bridge is the fastest of the three, with half
-  uvicorn's p99.
-- **On every core,** uvicorn's processes lead. Each bridge process hands
-  every request between its HTTP thread and its Python thread, and once
-  the cores are saturated that costs more than it saves.
+Those runs used the bridge's worker threads. Each bridge process handed
+every request between its HTTP thread and its Python thread, which costs
+more than it saves once every core is busy.
+
+Inline mode removes that handoff. On one Graviton core, with the client on
+the other three (the dev box, three rounds, all alike):
+
+| One core, FastAPI GET | req/s | CPU per request | p99 |
+|---|---|---|---|
+| uvicorn | 12.1k | 82.7 us | 5.4 ms |
+| Granian | 11.9k | 84.3 us | 8.3 ms |
+| bridge, worker thread | 10.7k | 93.2 us | 8.2 ms |
+| **bridge, inline** | **16.3k** | **61.2 us** | **4.0 ms** |
 
 ## Limits
 

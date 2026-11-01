@@ -74,11 +74,11 @@ wait_for() { # port
 }
 
 failed=0
-run() { # label log-name app app_dir port checker...
-    label=$1 name=$2 app=$3 dir=$4 port=$5
-    shift 5
+run() { # label log-name inline app app_dir port checker...
+    label=$1 name=$2 inline=$3 app=$4 dir=$5 port=$6
+    shift 6
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
-        "$RUN_ENV MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" "$app" "$port" 2 "$dir" \
+        "$RUN_ENV MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=$inline" "$CONF/asgi_server" "$app" "$port" 2 "$dir" \
         >"$LOGS/asgi-$name-server.log" 2>&1 &
     pid=$!
     wait_for "$port" || echo "the server didn't start (see $LOGS/asgi-$name-server.log)"
@@ -103,8 +103,12 @@ run() { # label log-name app app_dir port checker...
         failed=$((failed + 1))
     fi
 }
-run "asgi_check.py (raw ASGI)" raw asgi_app:app tests/asgi "$PORT" tests/asgi/asgi_check.py "http://127.0.0.1:$PORT"
-run "api_check.py --exact (FastAPI)" fastapi fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
+# The default (inline: HTTP on Python's thread, or with a free-threaded
+# CPython, two workers each with an event loop), then worker threads.
+run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi/asgi_check.py "http://127.0.0.1:$PORT"
+run "api_check.py --exact (FastAPI)" fastapi "" fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
+run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))"
+run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app tests/api $((PORT + 3)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" --exact
 if [ $failed -eq 0 ]; then
     echo "== all passed"
     exit 0

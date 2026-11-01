@@ -45,7 +45,7 @@ from mojo_http.http import App, Endpoint, HttpServer, Request, Response, ServerC
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.platform.socket import set_nonblocking
 from mojo_http.runtime import Status
-from mojo_http.runtime.notice import Notice, post_notice, wait_notice
+from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
 from .processes import is_child, supervise
@@ -74,6 +74,9 @@ struct _Call(Movable):
     var field_lens: List[Int]
     """Two per response field: name length, value length."""
     var resp_body: List[UInt8]
+    var inline: Bool
+    """From an inline queue: the response wakes the worker directly
+    (`post_notice_here`), on the same thread."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -86,6 +89,7 @@ struct _Call(Movable):
         self.fields = List[UInt8]()
         self.field_lens = List[Int]()
         self.resp_body = List[UInt8]()
+        self.inline = False
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
@@ -150,18 +154,22 @@ struct _Queue(Movable):
     var calls: List[Int]
     var read_fd: Int
     var write_fd: Int
+    var inline: Bool
+    """The worker runs on the event loop's thread (inline mode): the loop
+    takes calls after each drive, so no pipe is written."""
 
-    def __init__(out self, read_fd: Int, write_fd: Int):
+    def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool):
         self.lock = Atomic[Int](0)
         self.calls = List[Int]()
         self.read_fd = read_fd
         self.write_fd = write_fd
+        self.inline = inline
 
 
 comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
 
 
-def _queues(count: Int) raises -> Int:
+def _queues(count: Int, inline: Bool) raises -> Int:
     """`count` queues side by side, each with a nonblocking pipe."""
     var fds = List[c_int](length=2 * count, fill=0)
     for i in range(count):
@@ -171,7 +179,7 @@ def _queues(count: Int) raises -> Int:
         _ = set_nonblocking(fds[2 * i + 1])
     var m = alloc(Layout[_Queue](count=count))
     for i in range(count):
-        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1])))
+        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline))
     return Int(m^.unsafe_leak())
 
 
@@ -194,7 +202,7 @@ def _queue_call(queue: Int, call: Int):
     q[].calls.append(call)
     var first = len(q[].calls) == 1
     _unlock(q[].lock)
-    if first:
+    if first and not q[].inline:
         # A full pipe is fine: the loop has a wake pending already.
         var one = UInt8(1)
         _ = external_call["write", Int](c_int(q[].write_fd), Pointer(to=one), 1)
@@ -219,7 +227,9 @@ def _begin_call(req: Request) -> Int:
     var body = req.body_bytes()
     _append(c[].body, Int(body.unsafe_ptr()), len(body))
     c[].version = 20 if req.is_http2() else (10 if req.version_minor() == 0 else 11)
-    _queue_call(Int(req.param("*asgi").unsafe_ptr()), addr)
+    var queue = Int(req.param("*asgi").unsafe_ptr())
+    c[].inline = _QueuePtr(unsafe_from_address=queue)[].inline
+    _queue_call(queue, addr)
     return addr
 
 
@@ -342,7 +352,10 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
         c[].field_lens.append(nl)
         c[].field_lens.append(len(c[].fields) - before - nl)
     _copy_bytes(body, c[].resp_body)
-    post_notice(_notice_addr(addr))
+    if c[].inline:
+        post_notice_here(_notice_addr(addr))
+    else:
+        post_notice(_notice_addr(addr))
     _release(addr)
     return PythonObject(None)
 
@@ -354,6 +367,14 @@ def _py_shutdown(server: PythonObject, grace_ms: PythonObject) raises -> PythonO
 
 def _py_connections(server: PythonObject) raises -> PythonObject:
     return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].stats().connections)
+
+
+def _py_drive(server: PythonObject) raises -> PythonObject:
+    return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].drive())
+
+
+def _py_poll_fd(server: PythonObject) raises -> PythonObject:
+    return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].poll_fd())
 
 
 # -------------------------------------- functions for Python, without a module
@@ -452,6 +473,24 @@ def _c_connections(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectP
         return PyObjectPtr()
 
 
+def _c_drive(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_drive(a[0]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_poll_fd(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        return _new_ref(_py_poll_fd(a[0]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
 # ------------------------------------------------------------------ host
 
 
@@ -465,6 +504,7 @@ def serve_asgi(
     grace_ms: Int = 10_000,
     loops: Int = 0,
     processes: Int = 1,
+    inline: Int = -1,
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
@@ -477,7 +517,15 @@ def serve_asgi(
     With `processes` above 1, this program runs that many times over, each
     a complete server (with `workers` workers and its own CPython) on the
     same port through SO_REUSEPORT, under a supervisor that passes signals
-    on (`processes.mojo`): uvicorn's `--workers`, for the GIL."""
+    on (`processes.mojo`): uvicorn's `--workers`, for the GIL.
+
+    `inline` (1) runs the HTTP side on Python's own thread, driven by its
+    event loop: one worker, no thread hand-off per request, and the fastest
+    use of a core (16.3k FastAPI requests a second on one Graviton core,
+    against 10.7k with a worker thread and 12.1k for uvicorn). 0 gives the
+    HTTP side worker threads of its own, which free-threaded CPython's
+    event loops need, one each. -1, the default, is inline unless the GIL
+    is off and there are several workers."""
     if processes > 1 and not is_child():
         supervise(processes)
         return
@@ -491,21 +539,29 @@ def serve_asgi(
     _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
     _ = builtins.setattr(module, "shutdown", _function("shutdown", _c_shutdown))
     _ = builtins.setattr(module, "connections", _function("connections", _c_connections))
+    _ = builtins.setattr(module, "drive", _function("drive", _c_drive))
+    _ = builtins.setattr(module, "poll_fd", _function("poll_fd", _c_poll_fd))
     sys.modules["_mojo_http_asgi"] = module
     var ns = Python.dict()
     _ = builtins.exec(PythonObject(BRIDGE_SOURCE), ns)
     var application = ns["load"](PythonObject(String(app)), PythonObject(String(app_dir)))
 
     var free_threaded = Bool(builtins.hasattr(sys, "_is_gil_enabled")) and not Bool(sys._is_gil_enabled())
-    var count = loops if loops > 0 else (workers if free_threaded else 1)
+    var on_loop = inline == 1 or (inline == -1 and not (free_threaded and workers > 1))
+    var count = 1 if on_loop else (loops if loops > 0 else (workers if free_threaded else 1))
     count = max(1, min(count, workers))
-    var queues = _queues(count)
-    var server = HttpServer.start(AsgiApp(queues, count), host, port, workers, cfg)
-    print(
-        "mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s) and", count,
-        "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
-        flush=True,
+    var queues = _queues(count, on_loop)
+    var server = HttpServer.start_driven(AsgiApp(queues, 1), host, port, cfg) if on_loop else HttpServer.start(
+        AsgiApp(queues, count), host, port, workers, cfg
     )
+    if on_loop:
+        print("mojo_http listening on", host, "port", server.port(), "on the event loop's thread, serving", app, flush=True)
+    else:
+        print(
+            "mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s) and", count,
+            "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
+            flush=True,
+        )
     var handles = Python.list()
     for i in range(count):
         var q = _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())
@@ -517,6 +573,7 @@ def serve_asgi(
         PythonObject(String(host)),
         server.port(),
         grace_ms,
+        on_loop,
     )
     _ = server.join()
     print("mojo_http: stopped", flush=True)

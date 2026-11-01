@@ -19,7 +19,7 @@ from std.os import abort
 
 from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.tls import current_executor_addr
-from .executor import Runtime, exec_at, request_drain, request_stop
+from .executor import DRIVE_DONE, JoinHandle, Runtime, drive_executor, exec_at, request_drain, request_stop
 
 comptime WorkerMain = __async def(Int, Int) thin -> Int
 """A worker's root task: `(worker_id, arg) -> exit code` (0 = success)."""
@@ -31,6 +31,8 @@ struct _Group(Movable):
     var runtimes: Int  # address of `n` Runtimes
     var threads: List[UInt64]
     var results: List[Int]
+    var root: List[JoinHandle[Int]]
+    """A driven group's root task (`start_driven`), until it finishes."""
 
     def __init__(out self, n: Int, arg: Int):
         self.n = n
@@ -44,6 +46,7 @@ struct _Group(Movable):
         self.runtimes = Int(a^.unsafe_leak())
         self.threads = List[UInt64](capacity=n)
         self.results = List[Int](length=n, fill=0)
+        self.root = List[JoinHandle[Int]]()
 
     @always_inline
     def runtime(self, i: Int) -> Pointer[Runtime, MutUntrackedOrigin]:
@@ -113,6 +116,32 @@ struct WorkerGroup(Movable):
             g[].threads.append(t.handle)
             i += 1
         return WorkerGroup(_g=g_addr)
+
+    @staticmethod
+    def start_driven[main: WorkerMain](arg: Int) -> WorkerGroup:
+        """One worker on the calling thread, which drives it (`drive`) from
+        its own event loop instead of giving it a thread. `main(0, arg)` is
+        started; nothing runs until the first `drive`."""
+        _ = current_executor_addr()
+        var a = alloc(Layout[_Group].single())
+        a.unsafe_ptr().unsafe_write(_Group(1, arg))
+        var g_addr = Int(a^.unsafe_leak())
+        var g = _GroupPtr(unsafe_from_address=g_addr)
+        g[].root.append(g[].runtime(0)[].spawn(main(0, arg)))
+        return WorkerGroup(_g=g_addr)
+
+    def drive(self) -> Int:
+        """Run a driven group's worker without blocking (`drive_executor`);
+        the nanoseconds until its next timer, -1 (none) or -2 (finished)."""
+        var g = _GroupPtr(unsafe_from_address=self._g)
+        var r = drive_executor(g[].runtime(0)[].executor())
+        if r == DRIVE_DONE and len(g[].root) > 0 and g[].root[0].is_finished():
+            g[].results[0] = g[].root.pop()._take()
+        return r
+
+    def poll_fd(self) -> Int:
+        """The worker's poller: readable when `drive` has work."""
+        return _GroupPtr(unsafe_from_address=self._g)[].runtime(0)[].executor()[].io.poller.native_fd()
 
     def size(self) -> Int:
         return _GroupPtr(unsafe_from_address=self._g)[].n

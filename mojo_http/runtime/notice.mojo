@@ -97,6 +97,21 @@ def _settle(n: _NoticePtr):
             _ = external_call["sched_yield", c_int]()
 
 
+def post_notice_here(addr: Int):
+    """Post from the waiting task's own thread, between its executor's turns
+    (an event loop that drives the executor, as the ASGI bridge's inline
+    mode does). No other thread is involved, so the task is made ready
+    directly: no inbox, no system call. The caller then drives the
+    executor."""
+    var n = _NoticePtr(unsafe_from_address=addr)
+    var cur = n[].state.load[ordering=Ordering.ACQUIRE]()
+    if cur == _POSTED or cur == _WAKING:
+        return
+    n[].state.store[ordering=Ordering.RELEASE](_POSTED)
+    if cur == _WAITING:
+        _ = ExecPtr(unsafe_from_address=n[].executor)[].wake(n[].token, WAKE_NOTIFY)
+
+
 @no_inline
 def _notice_step(addr: Int, resumed: Bool) -> Int:
     """0: posted; 1: cancelled; 2: the wait is registered."""

@@ -8,8 +8,9 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.time import sleep
 
 from mojo_http.platform.thread import spawn_thread
-from mojo_http.runtime import ExecPtr, Runtime, Status, request_stop, spawn
-from mojo_http.runtime.notice import Notice, post_notice, wait_notice
+from mojo_http.runtime import ExecPtr, Runtime, Status, request_stop, sleep_ms, spawn
+from mojo_http.runtime.executor import DRIVE_DONE, DRIVE_IDLE, drive_executor
+from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, wait_notice
 
 
 def _notices(n: Int) -> Int:
@@ -122,6 +123,41 @@ def test_cancelled_wait_then_late_post() raises:
     t.join()
     post_notice(base)  # wakes nothing: the task is gone, its token stale
     assert_true(Pointer[Notice, MutUntrackedOrigin](unsafe_from_address=base)[].posted())
+
+
+# ------------------------------------------- driven executors (inline mode)
+
+
+__async def nap() -> Int:
+    _ = __await sleep_ms(20)
+    return 7
+
+
+def test_driven_executor_runs_by_its_delays() raises:
+    var rt = Runtime()
+    var h = rt.spawn(nap())
+    var d = drive_executor(rt.executor())
+    assert_true(d > 0 and d <= 20_000_000, String("first delay ", d))
+    var turns = 0
+    while d != DRIVE_DONE and turns < 100:
+        sleep(Float64(max(d, 0)) / 1e9)
+        d = drive_executor(rt.executor())
+        turns += 1
+    assert_equal(d, DRIVE_DONE)
+    assert_equal(h^._take(), 7)
+    _ = rt.executor()  # the runtime outlives the handle's task record
+
+
+def test_post_here_wakes_a_driven_task() raises:
+    var base = _notices(1)
+    var rt = Runtime()
+    var h = rt.spawn(wait_one(base))
+    # Parked on the notice: no timer, nothing ready.
+    assert_equal(drive_executor(rt.executor()), DRIVE_IDLE)
+    post_notice_here(base)
+    assert_equal(drive_executor(rt.executor()), DRIVE_DONE)
+    assert_equal(h^._take(), 1)
+    _ = rt.executor()
 
 
 def main() raises:

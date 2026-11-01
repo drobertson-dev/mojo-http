@@ -580,6 +580,62 @@ def run_executor(ex: ExecPtr) -> Bool:
     return not ex[].stalled
 
 
+comptime DRIVE_DONE = -2
+"""`drive_executor`: every task has completed."""
+comptime DRIVE_IDLE = -1
+"""`drive_executor`: no timer is pending; only I/O or a wake from another
+thread (both make the poller's fd readable) can give it work."""
+
+
+def drive_executor(ex: ExecPtr) -> Int:
+    """Run `ex` on the calling thread without blocking, for a host event
+    loop that drives it (the ASGI bridge's inline mode): turns until no
+    task is ready, I/O polled without waiting, at most 64 turns so the host
+    keeps running. Returns the nanoseconds until its next timer (0: call
+    again soon), `DRIVE_IDLE`, or `DRIVE_DONE`. Between calls the host waits
+    for the poller's fd (`ex[].io.poller.fd`) to become readable, or for the
+    delay to pass."""
+    var prev = current_executor_addr()
+    set_current_executor(Int(ex))
+    var woken = List[WaitToken](capacity=64)
+    var turns = 0
+    while ex[].live > 0 and turns < 64:
+        turns += 1
+        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
+            ex[].stop_handled = True
+            ex[].cancel_all()
+        if ex[].remote_count.load[ordering=Ordering.ACQUIRE]() != 0:
+            _take_remote(ex)
+        var drains = ex[].drain_flag.load[ordering=Ordering.ACQUIRE]()
+        if drains != ex[].drain_seen:
+            ex[].drain_seen = drains
+            for tok in ex[].drain_waiters:
+                _ = ex[].wake(tok, WAKE_NOTIFY)
+            ex[].drain_waiters.clear()
+        ex[].refresh_clock()
+        ex[]._fire_timers()
+        var n = 0
+        while not ex[].ready.is_empty() and n < RUN_BATCH:
+            _run_one(ex, ex[].ready.pop())
+            n += 1
+        if ex[].live == 0:
+            break
+        _ = _poll_io(ex, 0, woken)
+        if ex[].ready.is_empty():
+            break
+    var result: Int
+    if ex[].live == 0:
+        result = DRIVE_DONE
+    elif not ex[].ready.is_empty():
+        result = 0
+    elif not ex[].timers.is_empty():
+        result = max(0, ex[].timers.next_deadline() - monotonic_ns())
+    else:
+        result = DRIVE_IDLE
+    set_current_executor(prev)
+    return result
+
+
 def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     """Wait for I/O (or just the timeout) and wake tasks whose fd is ready.
     False when the poll itself failed (errno recorded in `io_error`)."""

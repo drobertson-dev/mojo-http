@@ -2632,6 +2632,30 @@ struct HttpServer(Movable):
         return HttpServer._start(app^, host, port, workers, config, transport_ops[TcpTransport](), 0)
 
     @staticmethod
+    def start_driven[A: App](
+        var app: A,
+        host: StringSpan,
+        port: Int,
+        config: ServerConfig = ServerConfig.default(),
+    ) raises -> HttpServer:
+        """Serve with one worker on the calling thread, driven by that
+        thread's own event loop instead of a thread of its own: the host
+        calls `drive` whenever `poll_fd` is readable, when the delay `drive`
+        returned has passed, and after waking one of its tasks
+        (`post_notice_here`). The ASGI bridge's inline mode runs the HTTP
+        side this way, on Python's thread."""
+        return HttpServer._start(app^, host, port, 1, config, transport_ops[TcpTransport](), 0, driven=True)
+
+    def drive(self) -> Int:
+        """A driven server's turn (`start_driven`): the nanoseconds until
+        its next timer, -1 (none) or -2 (its worker has finished)."""
+        return self.group.drive()
+
+    def poll_fd(self) -> Int:
+        """A driven server's poller fd: readable when `drive` has work."""
+        return self.group.poll_fd()
+
+    @staticmethod
     def start_tls(
         handler: Handler,
         host: StringSpan,
@@ -2677,6 +2701,7 @@ struct HttpServer(Movable):
         config: ServerConfig,
         tx: TransportOps,
         tls: Int,
+        driven: Bool = False,
     ) raises -> HttpServer:
         var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port)
         var m = alloc(Layout[A].single())
@@ -2691,7 +2716,7 @@ struct HttpServer(Movable):
         )
         a.unsafe_ptr()[].response_hook = _on_response[A]
         var args = Int(a^.unsafe_leak())
-        var group = WorkerGroup.start[_http_worker](workers, args)
+        var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
 
     def port(self) -> Int:

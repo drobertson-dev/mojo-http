@@ -34,6 +34,11 @@ trait PollerBackend(Movable, Deinitable):
         worker)."""
         ...
 
+    def native_fd(self) -> Int:
+        """The epoll or kqueue descriptor: readable while events are
+        pending, so another event loop can watch it (a driven executor)."""
+        ...
+
     def wake(self):
         """Interrupt a concurrent or upcoming `wait` (safe from any thread)."""
         ...
