@@ -21,6 +21,11 @@ with it.
     a 400, as in uvicorn and Node. The shared cases are
     `tests/compat/request-targets.json`; HTTP/2's `:path` follows the same
     rules.
+  - An absolute-form target's path is what follows the authority, or `/`
+    when nothing does; the target as sent stays in `target()`, and the
+    headers (Host included) stay as sent. CONNECT's authority-form has no
+    path or query. The shared cases are
+    `tests/compat/request-target-forms.json`.
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
   decoder with size limits), and `Expect: 100-continue`. A synchronous

@@ -183,6 +183,22 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     return path_query_valid(p + a, n - a)
 
 
+def path_start(p: Int, n: Int, method_p: Int, method_n: Int) -> Int:
+    """Where the path of an accepted target (`target_valid`) begins: 0 in
+    origin-form and "*", after the authority in absolute-form, or -1 in
+    CONNECT's authority-form, which has no path or query."""
+    if n == 0 or _byte(p, 0) == byte["/"]():
+        return 0
+    if _same(method_p, method_n, "CONNECT"):
+        return -1
+    if _byte(p, 0) == byte["*"]():
+        return 0
+    var a = 7 if _byte(p, 4) == byte[":"]() else 8  # "http://" or "https://"
+    while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
+        a += 1
+    return a
+
+
 comptime _ONES = UInt64(0x0101010101010101)
 comptime _HIGHS = UInt64(0x8080808080808080)
 

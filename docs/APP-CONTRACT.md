@@ -109,6 +109,14 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   non-UTF-8 field value is rejected: 400 on HTTP/1.1, a malformed-request
   RST_STREAM(PROTOCOL_ERROR) on HTTP/2. Facade targets preserve the original
   escapes; validation does not decode them or reinterpret escaped delimiters.
+- **Request-target components.** `target()` preserves the original request
+  target. `path()` and `query()` expose its undecoded URI components, excluding
+  the query's `?`. An HTTP/1.1 absolute-form target exposes only the path;
+  an absent path becomes `/`. The authority remains in `target()`. Origin-form
+  paths behave identically. `OPTIONS *` exposes `*`; other methods cannot use
+  the asterisk form. Authority-form CONNECT has no URI path or query and does
+  not imply tunnel support. HTTP/2 `:path` allows origin-form and `OPTIONS *`,
+  not an absolute URI. Percent escapes remain unchanged in native views.
 - **Head views stay valid until the request is over**, across body reads
   included.
 - **The body is bytes.** `body_bytes()` and `chunk_bytes()` are the

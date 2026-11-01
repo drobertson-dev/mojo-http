@@ -1103,20 +1103,71 @@ def test_request_targets() raises:
             assert_true(resp.startswith("HTTP/1.1 400 "), String(name, ": ", resp))
         cases += 1
         at = i
-    # The other target forms: absolute-form is taken, "*" only for OPTIONS.
-    var absolute = run_exchange(p, "GET http://t/target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-    var star = run_exchange(p, "GET * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-    var options = run_exchange(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-    var bare = run_exchange(p, "GET target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-    var userinfo = run_exchange(p, "GET http://u@t/target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
     assert_equal(cases, 19)
-    assert_true(absolute.startswith("HTTP/1.1 404 "), absolute)  # no such route: the path view is the target
-    assert_true(star.startswith("HTTP/1.1 400 "), star)
-    assert_false(options.startswith("HTTP/1.1 400 "), options)
-    assert_true(bare.startswith("HTTP/1.1 400 "), bare)
-    assert_true(userinfo.startswith("HTTP/1.1 400 "), userinfo)
+
+
+struct ShowViews(App):
+    """Answers every request with its path and query views."""
+
+    def __init__(out self):
+        pass
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        return Endpoint.call(show_views)
+
+
+def show_views(req: Request, res: Response):
+    res.text(String(req.path(), "|", req.query()))
+
+
+def _json_text(text: String, key: String, at: Int) -> String:
+    """The string after `"key": ` from `at`, or "null"."""
+    var i = text.find(String('"', key, '": '), at) + key.byte_length() + 4
+    if text.as_bytes()[i] != 34:
+        return "null"
+    return String(text[byte = i + 1 : text.find('"', i + 1)])
+
+
+def test_request_target_forms() raises:
+    # The shared target-form cases (tests/compat/request-target-forms.json):
+    # absolute-form's path follows the authority ("/" when there is none),
+    # "*" is OPTIONS's only, and the rest is a 400.
+    var text: String
+    with open("tests/compat/request-target-forms.json", "r") as f:
+        text = f.read()
+    var b = text.as_bytes()
+    var server = HttpServer.start(ShowViews(), "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var cases = 0
+    var at = 0
+    while True:
+        var name_at = text.find('"name": "', at)
+        if name_at < 0:
+            break
+        var name = _json_text(text, "name", name_at)
+        var method = _json_text(text, "method", name_at)
+        var i = text.find('"target_hex": "', name_at) + 15
+        var target = List[UInt8]()
+        while b[i] != 34:
+            target.append(UInt8(_hex_digit(b[i]) * 16 + _hex_digit(b[i + 1])))
+            i += 2
+        var a = text.find('"h1_accepted": ', i)
+        var resp = run_raw(p, sandwich(method + " ", target, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+        if b[a + 15] == 116:  # "t"rue
+            var views = String(_json_text(text, "path", i), "|", _json_text(text, "query", i))
+            assert_true(resp.startswith("HTTP/1.1 200 ") and body_of(resp) == views, String(name, ": ", resp))
+        else:
+            assert_true(resp.startswith("HTTP/1.1 400 "), String(name, ": ", resp))
+        cases += 1
+        at = a
+    # CONNECT's authority-form has neither path nor query.
+    var connect = run_exchange(p, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(cases, 12)
+    assert_true(connect.startswith("HTTP/1.1 200 ") and body_of(connect) == "|", connect)
 
 
 def test_body_idle_timeout_and_deadline() raises:

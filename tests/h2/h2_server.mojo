@@ -75,7 +75,9 @@ __async def slow(s: Stream) -> Int:
 
 def handle(req: Request, res: Response):
     var path = req.path()
-    if path == "/":
+    if req.header("x-views").byte_length() > 0:
+        res.text(String(path, "|", req.query()))  # the target-form cases
+    elif path == "/":
         res.header("Content-Type", "text/plain")
         res.text("Hello, World!")
     elif path == "/echo":

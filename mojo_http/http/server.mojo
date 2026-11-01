@@ -97,6 +97,7 @@ from .parser import (
     printable8,
     find_head_end,
     parse_complete_head,
+    path_start,
     utf8_valid,
 )
 from .response import DateCache, reason_phrase
@@ -764,7 +765,8 @@ struct Request(TrivialRegisterPassable):
         return _view(c[].inbuf.ptr() + c[].head.method_off, c[].head.method_len)
 
     def target(self) -> StringSpan[ImmUntrackedOrigin]:
-        """The request target as sent (path and query)."""
+        """The request target as sent: in absolute-form, with the scheme
+        and authority."""
         var a = self._c()
         if a == 0:
             return _empty()
@@ -772,14 +774,25 @@ struct Request(TrivialRegisterPassable):
         return _view(c[].inbuf.ptr() + c[].head.target_off, c[].head.target_len)
 
     def path(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The target's path, undecoded. In absolute-form it follows the
+        authority, and is "/" when there is none; CONNECT's authority-form
+        has none."""
         var t = self.target()
         var p = Int(t.unsafe_ptr())
         var n = t.byte_length()
-        var i = 0
+        if n == 0:
+            return _view(p, 0)
+        var m = self.method()
+        var s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
+        if s < 0:
+            return _view(p, 0)
+        var i = s
         var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
         while i < n and bp[unsafe_offset=i] != byte["?"]():
             i += 1
-        return _view(p, i)
+        if i == s:
+            return _view(Int("/".ptr()), 1)
+        return _view(p + s, i - s)
 
     def query(self) -> StringSpan[ImmUntrackedOrigin]:
         var t = self.target()

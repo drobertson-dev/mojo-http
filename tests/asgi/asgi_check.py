@@ -46,6 +46,7 @@ from wsclient import Closed, WsClient  # noqa: E402
 
 OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "asgi.websocket"}
 TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
+TARGET_FORMS = os.path.join(HERE, "..", "compat", "request-target-forms.json")
 
 
 def arg(name, default=None):
@@ -161,10 +162,10 @@ class Server:
             select.select([s], [s] if view else [], [], 0.05)
         return bytes(got)
 
-    def raw(self, target):
-        """A GET with a raw request target, decoded by an HTTP parser."""
+    def raw(self, target, method=b"GET", fields=b""):
+        """A request with a raw request target, decoded by an HTTP parser."""
         s = self.socket()
-        s.sendall(b"GET " + target + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        s.sendall(method + b" " + target + b" HTTP/1.1\r\nHost: x\r\n" + fields + b"Connection: close\r\n\r\n")
         r = http.client.HTTPResponse(s)
         r.begin()
         body = r.read()
@@ -300,6 +301,7 @@ def checks(r):
         got = path_of(b"/scope/a%2525")
         r.check("http.path.escape_once", got == "/scope/a%25", str(got))
     targets(r, srv)
+    target_forms(r, srv)
     websockets(r, srv, caps)
 
     with r.guard("http.status.204"):
@@ -340,6 +342,27 @@ def targets(r, srv):
             path, _, query = target.decode("ascii").partition("?")
             r.check(name, status == 200 and seen["raw_path"] == path and seen["query_string"] == query
                     and seen["path"] == urllib.parse.unquote(path),
+                    f"{status} {seen.get('raw_path')!r} {seen.get('query_string')!r} {seen.get('path')!r}")
+
+
+def target_forms(r, srv):
+    """The shared target-form cases (tests/compat/request-target-forms.json),
+    over HTTP/1.1: absolute-form's path follows the authority ("/" when
+    there is none), and is what path, raw_path and query_string carry;
+    "*" is OPTIONS's only; the other forms are a 400."""
+    with open(TARGET_FORMS) as f:
+        cases = json.load(f)["cases"]
+    for case in cases:
+        name = "http.target_form." + case["name"]
+        with r.guard(name):
+            target = bytes.fromhex(case["target_hex"])
+            status, body = srv.raw(target, case["method"].encode(), b"X-Scope: 1\r\n")
+            if not case["h1_accepted"]:
+                r.check(name, status == 400, f"{status} for {target!r}")
+                continue
+            seen = json.loads(body) if status == 200 else {}
+            r.check(name, status == 200 and seen["raw_path"] == case["path"] and seen["query_string"] == case["query"]
+                    and seen["path"] == urllib.parse.unquote(case["path"]),
                     f"{status} {seen.get('raw_path')!r} {seen.get('query_string')!r} {seen.get('path')!r}")
 
 

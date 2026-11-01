@@ -940,14 +940,21 @@ def request_targets(port, tls):
         else:
             assert r["rst"] == PROTOCOL_ERROR, (case["name"], r)
         sid += 2
-    # Not origin-form: absolute-form, "*" but for OPTIONS, a bare name.
-    for method, target in (("GET", "http://example.test/target/x"), ("GET", "*"), ("GET", "target/x")):
-        c.send(c.headers(sid, target, method=method))
-        assert c.response(sid)["rst"] == PROTOCOL_ERROR, (method, target)
+    # The shared target-form cases (tests/compat/request-target-forms.json):
+    # :path is origin-form or OPTIONS's "*", never absolute-form.
+    with open(os.path.join(os.path.dirname(path), "request-target-forms.json")) as f:
+        forms = json.load(f)["cases"]
+    for case in forms:
+        target = bytes.fromhex(case["target_hex"])
+        c.send(c.headers(sid, target, method=case["method"], extra=[("x-views", "1")]))
+        r = c.response(sid)
+        if case["h2_accepted"]:
+            views = f"{case['path']}|{case['query']}".encode()
+            assert r["status"] == 200 and r["body"] == views, (case["name"], r)
+        else:
+            assert r["rst"] == PROTOCOL_ERROR, (case["name"], r)
         sid += 2
-    c.send(c.headers(sid, "*", method="OPTIONS"))
-    assert c.response(sid)["status"] == 404
-    r = get(c, sid + 2, "/")
+    r = get(c, sid, "/")
     assert r["status"] == 200
 
 

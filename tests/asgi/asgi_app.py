@@ -154,7 +154,7 @@ async def app(scope, receive, send):
         return await websocket(scope, receive, send)
     # Routed on the path under the root path, as Starlette does.
     path = scope["path"][len(scope["root_path"]):]
-    if path.startswith("/scope") or path.startswith("/target/"):
+    if path.startswith("/scope") or path.startswith("/target/") or (b"x-scope", b"1") in scope["headers"]:
         body = await read_body(receive)
         seen = {
             "method": scope["method"],

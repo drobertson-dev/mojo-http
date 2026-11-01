@@ -6,7 +6,9 @@ joining or splitting):
 - the shared Cookie cases (tests/compat/h2-cookie-cases.json): each sent
   twice on one connection, the scope's headers compared;
 - the shared target cases (tests/compat/request-targets.json) as :path: a
-  malformed one is RST_STREAM(PROTOCOL_ERROR), the connection kept;
+  malformed one is RST_STREAM(PROTOCOL_ERROR), the connection kept; and
+  the target-form cases (request-target-forms.json): origin-form and
+  OPTIONS's "*" only;
 - the Host made from :authority, first;
 - repeated Set-Cookie fields in a response, kept apart;
 - a stream reset: only that request's receive() says http.disconnect, as
@@ -40,8 +42,10 @@ from results import Results, run  # noqa: E402
 
 CASES = os.path.join(HERE, "..", "compat", "h2-cookie-cases.json")
 TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
+TARGET_FORMS = os.path.join(HERE, "..", "compat", "request-target-forms.json")
 NAMES = ["h2.cookie." + c["name"] for c in json.load(open(CASES))] + [
     "h2.target." + c["name"] for c in json.load(open(TARGETS))["cases"]] + [
+    "h2.target_form." + c["name"] for c in json.load(open(TARGET_FORMS))["cases"]] + [
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
     "h2.streaming.response_first_piece", "h2.streaming.request_pieces",
 ]
@@ -98,6 +102,22 @@ def checks(r):
             path, _, query = target.decode("ascii").partition("?")
             r.check(name, ok and scope["raw_path"] == path and scope["query_string"] == query
                     and scope["path"] == urllib.parse.unquote(path), f"{fields} {scope}")
+    # The target-form cases: :path is origin-form or OPTIONS's "*", never
+    # absolute-form (tests/compat/request-target-forms.json).
+    for case in json.load(open(TARGET_FORMS))["cases"]:
+        name = "h2.target_form." + case["name"]
+        with r.guard(name):
+            target = bytes.fromhex(case["target_hex"])
+            sid = c.send(target, [("x-scope", "1")], method=case["method"])
+            fields, body = c.wait(sid)
+            if not case["h2_accepted"]:
+                code = c.streams[sid].get("code")
+                r.check(name, code == 1, f"{fields} {body[:80]!r} reset code {code}")
+                continue
+            ok = (":status", "200") in fields
+            scope = json.loads(body) if ok else {}
+            r.check(name, ok and scope["raw_path"] == case["path"] and scope["query_string"] == case["query"]
+                    and scope["path"] == urllib.parse.unquote(case["path"]), f"{fields} {scope}")
     with r.guard("h2.host_first"):
         _, body = c.get("/scope")
         headers = json.loads(body)["headers"]

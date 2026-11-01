@@ -16,3 +16,11 @@ Change them in both repositories at once.
   (HTTP/1.1) and `tests/h2/h2_check.py` (HTTP/2) send each case to a
   native application; `tests/asgi/asgi_check.py` and `h2_asgi_check.py` to
   an ASGI one.
+- `request-target-forms.json`: the target forms and the path and query
+  views they give (absolute-form's path follows the authority, "/" when
+  there is none; "*" for OPTIONS only; no absolute-form over HTTP/2).
+  Written by mojo-native-http (handoff 39's reply, 1 November 2026). The
+  same four checkers send each case with its method:
+  `test_request_target_forms` in `tests/http/test_app.mojo`, `h2_check.py`
+  (`x-views`), and the ASGI checkers (`http.target_form.*`,
+  `h2.target_form.*`).
