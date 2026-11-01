@@ -77,11 +77,12 @@ runtime today, and the runtime can be used without HTTP.
    bodies, serialize responses) separate from a generic connection loop that
    owns buffers, deadlines and backpressure. HTTP/2 or WebSocket then becomes
    another codec.
-   *Status (2026-10-26):* the transport layer under the driver is done
-   (a `Transport` trait, TCP implemented, TLS next). The codec/driver split
-   itself waits for HTTP/2, the second codec, to define its shape; the
-   codec will be selected per connection at runtime (h2c vs HTTP/1.1 on one
-   port, ALPN under TLS).
+   *Status (2026-11-01):* the transport layer under the driver is done: a
+   `Transport` trait, with TCP and TLS 1.3 implemented. HTTP/2 exists too,
+   chosen per connection (ALPN under TLS, the h2c preface in cleartext),
+   but with its own driver (`mojo_http/h2/server.mojo`): the split of one
+   connection loop from per-protocol codecs is still to do, and the two
+   drivers now show the shape it needs.
 5. **Name the executor's contract** (spawn, wait tokens, timers, cancellation,
    I/O registration) as an interface, so a different scheduler could be
    swapped in. Modular's proposal (#7211) plans a standard executor interface;

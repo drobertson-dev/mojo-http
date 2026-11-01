@@ -8,14 +8,16 @@ cases at the end, are shared.
 
 Status: **agreed v1**, 2026-10-26. mojo-http proposed it after the lab
 reviewed a first application spec; the lab accepted it, and this text
-includes the wording settled in that exchange. mojo-http implements all
-of it; child work (section 7) is out of v1. The lab's implementation is in
-progress.
+includes the wording settled in that exchange. Both cores implement all
+of it, and `examples/portable_app.mojo` is the same file in both; child
+work (section 7) is out of v1.
 
 **v1.1** (2026-10-26): `Response.content_length` (section 5) and
 `App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
 The lab is in favour, with the definitions written here, taken from its
-reply. It becomes agreed once the lab confirms the wording. Its review
+reply. It becomes agreed once the lab confirms the wording. Until
+mojo-native-http implements it (not yet, as of 2026-11-01), v1.1 is
+mojo-http's only: a portable application shouldn't rely on it. Its review
 asked for two corrections, both made: the bodyless Content-Length wording
 (section 5), and, in mojo-http's static files (outside the contract), a
 date-form If-Range treated as false, since a file's modification time isn't

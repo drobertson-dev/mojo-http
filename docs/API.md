@@ -225,6 +225,26 @@ Three answers differ on purpose, and the checker expects mojo-http's:
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path |
 
+## The same API on mojo-native-http
+
+mojo-native-http has this layer too, adapted from this one, as
+`http_app.api`. mojo-http has that name for it as well, so an API written
+against `http_app` and `http_app.api` builds on either core:
+[examples/portable_api.mojo](../examples/portable_api.mojo) is the example
+above with those imports only, and `api-check` runs the 42 checks against
+it too. What the two share, as of 2026-11-01:
+
+| | mojo-http | mojo-native-http |
+|---|---|---|
+| `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
+| Models, validation errors, the OpenAPI document | this guide | adapted from it |
+| `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
+
+The layer isn't part of the [application contract](APP-CONTRACT.md):
+the two follow the same behaviour by keeping the code alike, not by an
+agreed specification. An application that uses the async names builds on
+mojo-native-http only.
+
 ## Generating a server from OpenAPI
 
 `tools/openapi_to_mojo.py` writes a mojo_http.api server from an OpenAPI 3
@@ -277,8 +297,10 @@ CPU per request.
 ## Limits
 
 - **Synchronous endpoints only.** They run on the request's worker, after
-  the whole body has arrived (`max_body`). Async endpoints are future
-  work.
+  the whole body has arrived (`max_body`). Async endpoints wait for the
+  stock compiler to lower an awaited function that raises
+  (modular/modular#7257); mojo-native-http's `AsyncRoute` shows the shape
+  ([above](#the-same-api-on-mojo-native-http)).
 - **No defaults** other than `None` for `Optional`; no `Field`
   constraints (`gt`, `max_length`), enums, dictionaries, dates or UUIDs.
 - **No form data, file uploads or cookies** yet, and one body per route.

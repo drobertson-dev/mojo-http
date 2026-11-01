@@ -28,6 +28,8 @@ from urllib.parse import unquote
 import _mojo_http_asgi as _m
 
 ASGI = {"version": "3.0", "spec_version": "2.3"}
+LIFESPAN_ASGI = {"version": "3.0", "spec_version": "2.0"}
+PLAIN = [(b"content-type", b"text/plain; charset=utf-8")]
 LAUNCH_ENV = "MOJO_HTTP_LAUNCH"
 GIL_SETTING = os.environ.get("PYTHON_GIL")
 GIL_WARNING = "has been enabled to load module '"
@@ -155,7 +157,7 @@ class Lifespan:
         await self.stopped.wait()
 
     async def run(self):
-        scope = {"type": "lifespan", "asgi": ASGI, "state": self.state}
+        scope = {"type": "lifespan", "asgi": LIFESPAN_ASGI, "state": self.state}
         try:
             await self.app(scope, self.events.get, self.send)
         except BaseException:
@@ -179,14 +181,15 @@ class Lifespan:
 
 
 class Bridge:
-    # One event loop's side: its queue in Mojo, the pipe that wakes it.
+    # One event loop's side: its queue in Mojo, the pipe that wakes it, and
+    # its lifespan's state.
 
-    def __init__(self, app, queue, fd, server, state, options):
+    def __init__(self, app, queue, fd, server, options):
         self.app = app
         self.queue = queue
         self.fd = fd
         self.server = server
-        self.state = state
+        self.state = {}
         self.scheme = options["scheme"]
         self.root_path = options["root_path"]
         self.root_raw = self.root_path.encode("utf-8")
@@ -194,11 +197,18 @@ class Bridge:
         self.clients = {}
         self.tasks = set()
         self.loop = None
-        self.closing = None
+        # A request's own waiter, for a receive() after its body; and the
+        # requests the server let go of (the client left, a timeout, the
+        # stop). Per request, so cancelling one receive touches no other.
+        self.waiting = {}
+        self.gone = set()
+        self.closed = False
         self.after_respond = None
 
     def respond(self, cid, status, fields, body):
         _m.respond(cid, status, fields, body)
+        if self.gone:
+            self.gone.discard(cid)
         if self.after_respond is not None:
             self.after_respond()
 
@@ -206,23 +216,43 @@ class Bridge:
         if calls is None:
             calls = _m.take(self.queue)
         for call in calls:
+            if call.__class__ is int:
+                self.disconnect(call)
+                continue
             task = self.loop.create_task(self.handle(call))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
+    def disconnect(self, cid):
+        # The server let go of request cid before its response: from now
+        # on its receive() returns http.disconnect.
+        self.gone.add(cid)
+        self.wake_receive(cid)
+
+    def wake_receive(self, cid):
+        waiter = self.waiting.pop(cid, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
     def start(self):
         self.loop = asyncio.get_running_loop()
-        self.closing = self.loop.create_future()
         self.loop.add_reader(self.fd, self.wake)
         self.wake()
 
     def finish(self, reader=True):
         if reader:
             self.loop.remove_reader(self.fd)
-        if not self.closing.done():
-            self.closing.set_result(None)
+        self.closed = True
+        for cid in list(self.waiting):
+            self.wake_receive(cid)
         for task in list(self.tasks):
             task.cancel()
+
+    async def finished(self):
+        # After finish: the cancelled requests' own cleanup runs to its end
+        # before the lifespan shutdown and the loop's close.
+        if self.tasks:
+            await asyncio.gather(*list(self.tasks), return_exceptions=True)
 
     def wake(self):
         try:
@@ -242,10 +272,8 @@ class Bridge:
 
     async def handle(self, call):
         cid, method, raw_path, query, headers, body, version, peer, proto = call
-        try:
-            path = unquote(raw_path.decode("ascii"))
-        except UnicodeDecodeError:
-            path = unquote(raw_path.decode("latin-1"))
+        # The parser takes UTF-8 targets; decoded once, then the escapes.
+        path = unquote(raw_path.decode("utf-8", "replace"))
         if peer.__class__ is int:
             client = self.clients.get(peer) or (self.client(peer) if peer else None)
         else:
@@ -277,7 +305,14 @@ class Bridge:
             if not delivered:
                 delivered = True
                 return {"type": "http.request", "body": body, "more_body": False}
-            await self.closing
+            if not done and not self.closed and cid not in self.gone:
+                # Until the response is complete, the client leaves or the
+                # server stops. Shielded: a cancelled receive (a timeout, or
+                # Starlette's disconnect listener) leaves the waiter alone.
+                waiter = self.waiting.get(cid)
+                if waiter is None:
+                    waiter = self.waiting[cid] = self.loop.create_future()
+                await asyncio.shield(waiter)
             return {"type": "http.disconnect"}
 
         async def send(message):
@@ -292,6 +327,8 @@ class Bridge:
                 if not message.get("more_body", False):
                     done = True
                     self.respond(cid, status, fields, chunks[0] if len(chunks) == 1 else b"".join(chunks))
+                    if self.waiting:
+                        self.wake_receive(cid)
 
         try:
             await self.app(scope, receive, send)
@@ -299,14 +336,24 @@ class Bridge:
             traceback.print_exc()
             if not done:
                 done = True
+                # After the start the response is abandoned: a truncated
+                # body must not pass for a whole one.
                 if started:
                     self.respond(cid, 0, [], b"")
                 else:
-                    plain = [(b"content-type", b"text/plain; charset=utf-8")]
-                    self.respond(cid, 500, plain, b"Internal Server Error")
-            return
-        if not done:
-            self.respond(cid, status if started else 500, fields, b"".join(chunks))
+                    self.respond(cid, 500, PLAIN, b"Internal Server Error")
+        else:
+            if not done:
+                done = True
+                print("mojo_http: the application returned without completing its response "
+                      + "(its last http.response.body must have more_body false)", file=sys.stderr, flush=True)
+                if started:
+                    self.respond(cid, 0, [], b"")
+                else:
+                    self.respond(cid, 500, PLAIN, b"Internal Server Error")
+        finally:
+            if self.waiting:
+                self.wake_receive(cid)
 
 
 
@@ -330,7 +377,6 @@ class Driver:
         self.loop = asyncio.get_running_loop()
         self.done = self.loop.create_future()
         self.bridge.loop = self.loop
-        self.bridge.closing = self.loop.create_future()
         self.bridge.after_respond = self.soon
         self.fd = _m.poll_fd(self.server)
         self.loop.add_reader(self.fd, self.drive)
@@ -387,18 +433,33 @@ def new_loop():
         return asyncio.new_event_loop()
 
 
-def run_extra(bridge, started, stops):
-    # A further event loop, on its own thread (free-threaded CPython).
+def run_extra(bridge, started, controls, errors):
+    # A further event loop, on its own thread (free-threaded CPython), with
+    # its own lifespan: what the startup makes (a connection pool, say) is
+    # this loop's, and its requests get this loop's state. It takes requests
+    # once every loop has started and the GIL check has passed (admit), and
+    # its shutdown runs here too, after its requests' cleanup.
     loop = new_loop()
     asyncio.set_event_loop(loop)
 
     async def main():
-        bridge.start()
+        lifespan = Lifespan(bridge.app, bridge.state)
+        try:
+            await lifespan.startup()
+        except BaseException as error:
+            errors.append(error)
+            started.set()
+            return
+        admit = loop.create_future()
         stop = loop.create_future()
-        stops.append((loop, stop))
+        controls.append((loop, admit, stop))
         started.set()
-        await stop
-        bridge.finish()
+        if await admit:
+            bridge.start()
+            await stop
+            bridge.finish()
+            await bridge.finished()
+        await lifespan.shutdown()
 
     try:
         loop.run_until_complete(main())
@@ -406,26 +467,46 @@ def run_extra(bridge, started, stops):
         loop.close()
 
 
+def admit_extra(controls, serve):
+    for other, admit, _ in controls:
+        other.call_soon_threadsafe(admit.set_result, serve)
+
+
+def stop_extra(controls, threads):
+    for other, _, stop in controls:
+        other.call_soon_threadsafe(stop.set_result, None)
+    for thread in threads:
+        thread.join(5)
+
+
 async def run_main(app, handles, server_addr, server, grace_ms, inline, options):
-    state = {}
-    lifespan = Lifespan(app, state)
+    bridges = [Bridge(app, queue, fd, server, options) for queue, fd in handles]
+    main = bridges[0]
+    lifespan = Lifespan(app, main.state)
     await lifespan.startup()
+    threads = []
+    controls = []
+    errors = []
+    for bridge in bridges[1:]:
+        started = threading.Event()
+        thread = threading.Thread(target=run_extra, args=(bridge, started, controls, errors), daemon=True)
+        thread.start()
+        await asyncio.to_thread(started.wait)  # lint: ok (Python, not Mojo)
+        threads.append(thread)
+        if errors:
+            break
     try:
+        if errors:
+            raise errors[0]
         gil.check("after the application's startup")
-    except RuntimeError:
+    except BaseException:
+        admit_extra(controls, False)
+        for thread in threads:
+            thread.join(5)
         await lifespan.shutdown()
         raise
     gil.done()
-    bridges = [Bridge(app, queue, fd, server, state, options) for queue, fd in handles]
-    threads = []
-    stops = []
-    for bridge in bridges[1:]:
-        started = threading.Event()
-        thread = threading.Thread(target=run_extra, args=(bridge, started, stops), daemon=True)
-        thread.start()
-        started.wait()
-        threads.append(thread)
-    main = bridges[0]
+    admit_extra(controls, True)
     driver = None
     if inline:
         driver = Driver(main, server_addr)
@@ -460,10 +541,8 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline, options)
         while _m.connections(server_addr) > 0 and loop.time() < deadline:
             await asyncio.sleep(0.02)
         main.finish()
-    for other, done in stops:
-        other.call_soon_threadsafe(done.set_result, None)
-    for thread in threads:
-        thread.join(5)
+    await main.finished()
+    stop_extra(controls, threads)
     await lifespan.shutdown()
 
 

@@ -1,7 +1,11 @@
 """A raw ASGI application for tests/asgi/asgi_check.py: each path exercises
 one part of the bridge (mojo_http/asgi)."""
 
+import asyncio
 import json
+
+# What requests saw of receive() after their body, by the name they gave.
+received = {}
 
 
 async def app(scope, receive, send):
@@ -10,6 +14,10 @@ async def app(scope, receive, send):
             message = await receive()
             if message["type"] == "lifespan.startup":
                 scope["state"]["started"] = "yes"
+                # Each event loop runs its own lifespan, so this is the
+                # loop its requests run on.
+                scope["state"]["loop"] = id(asyncio.get_running_loop())
+                scope["state"]["lifespan_spec"] = scope["asgi"].get("spec_version")
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
@@ -31,6 +39,9 @@ async def app(scope, receive, send):
             "body_length": len(message["body"]),
             "more_body": message["more_body"],
             "state": scope["state"].get("started"),
+            "state_loop_ok": scope["state"].get("loop") == id(asyncio.get_running_loop()),
+            "loop": id(asyncio.get_running_loop()),
+            "lifespan_spec": scope["state"].get("lifespan_spec"),
             "asgi": scope["asgi"]["version"],
         }
         await send_json(send, seen)
@@ -44,7 +55,7 @@ async def app(scope, receive, send):
             await send({"type": "http.response.body", "body": part, "more_body": part != b"three"})
     elif path == "/server-fields":
         await send({"type": "http.response.start", "status": 200, "headers": [
-            (b"content-length", b"999"),
+            (b"content-length", b"6"),  # checked against the body, sent once
             (b"transfer-encoding", b"chunked"),
             (b"connection", b"close"),
             (b"x-kept", b"kept"),
@@ -57,6 +68,57 @@ async def app(scope, receive, send):
     elif path == "/fail-after":
         await send({"type": "http.response.start", "status": 200, "headers": []})
         raise RuntimeError("after the response started (expected by the test)")
+    elif path == "/receive-timeout":
+        # A receive() after the body, given up after a moment.
+        await receive()
+        try:
+            message = await asyncio.wait_for(receive(), 0.05)
+            outcome = "returned " + message["type"]
+        except asyncio.TimeoutError:
+            outcome = "timed out"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+        await send_json(send, {"outcome": outcome})
+    elif path == "/receive-cancelled":
+        # As Starlette's StreamingResponse does with its disconnect listener.
+        await receive()
+        listener = asyncio.ensure_future(receive())
+        await asyncio.sleep(0)
+        listener.cancel()
+        await send_json(send, {"outcome": "listener cancelled"})
+    elif path.startswith("/after-response/"):
+        # receive() once the response is complete: http.disconnect at once.
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+        try:
+            message = await asyncio.wait_for(receive(), 2)
+            received[path.rsplit("/", 1)[1]] = message["type"]
+        except asyncio.TimeoutError:
+            received[path.rsplit("/", 1)[1]] = "timed out"
+    elif path.startswith("/hold/"):
+        # Waits in receive() until the client leaves.
+        await receive()
+        try:
+            message = await asyncio.wait_for(receive(), 2)
+            received[path.rsplit("/", 1)[1]] = message["type"]
+        except asyncio.TimeoutError:
+            received[path.rsplit("/", 1)[1]] = "timed out"
+        await send_json(send, {"outcome": received[path.rsplit("/", 1)[1]]})
+    elif path.startswith("/seen/"):
+        await send_json(send, {"seen": received.get(path.rsplit("/", 1)[1])})
+    elif path == "/sized":
+        # 123 bytes for GET; for HEAD the same Content-Length and no body.
+        body = b"x" * 123
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"123")]})
+        await send({"type": "http.response.body", "body": b"" if scope["method"] == "HEAD" else body})
+    elif path == "/wrong-length":
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"5")]})
+        await send({"type": "http.response.body", "body": b"abc"})
+    elif path == "/unfinished":
+        # Returns before the body's end (more_body never false).
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"prefix", "more_body": True})
     elif path == "/no-body":
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b""})

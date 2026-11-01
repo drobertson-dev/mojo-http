@@ -75,6 +75,7 @@ def main():
         print("skip HTTP/2 checks: curl without HTTP/2")
     else:
         check("HTTP/2" + (" (ALPN)" if tls else " (prior knowledge)"), h2.get("http_version") == "2" and h2.get("scheme") == scheme, str(h2))
+        check("HTTP/2: the Host from :authority first", (h2.get("headers") or [[""]])[0][0] == "host", str(h2.get("headers")))
 
     forwarded = scope(base, "/scope", [("X-Forwarded-For", "198.51.100.1, 203.0.113.7"), ("X-Forwarded-Proto", "http" if tls else "https")])
     if untrusted:

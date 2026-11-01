@@ -866,12 +866,14 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     hd[].target_len = f[unsafe_offset=4 * path + 3]
     hd[].content_length = expect
     if not host and authority >= 0:
+        # First, where ASGI puts the Host it makes from :authority (and
+        # HTTP/1.1 would have it).
         var at = sc[].inbuf.end
         sc[].inbuf.append_str("host")
-        hd[].headers.append(at)
-        hd[].headers.append(4)
-        hd[].headers.append(f[unsafe_offset=4 * authority + 2])
-        hd[].headers.append(f[unsafe_offset=4 * authority + 3])
+        hd[].headers.insert(0, f[unsafe_offset=4 * authority + 3])
+        hd[].headers.insert(0, f[unsafe_offset=4 * authority + 2])
+        hd[].headers.insert(0, 4)
+        hd[].headers.insert(0, at)
     if cookies > 1:
         _join_cookies(sc)
     hd[].head_len = sc[].inbuf.end

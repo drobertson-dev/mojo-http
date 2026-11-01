@@ -44,7 +44,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 from std.os import getenv
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
-from std.sys import size_of
+from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
 from mojo_http.http.server import ERR_TOO_LARGE
@@ -142,6 +142,8 @@ struct _Call(Movable):
     """The client a trusted proxy named (empty: none)."""
     var fwd_scheme: Int
     """The scheme a trusted proxy named: 0 (none), SCHEME_HTTP or SCHEME_HTTPS."""
+    var responded: Bool
+    """Python has answered (`respond`); set and read with the GIL."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -159,9 +161,14 @@ struct _Call(Movable):
         self.peer = 0
         self.fwd_client = String()
         self.fwd_scheme = 0
+        self.responded = False
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
+
+comptime _GONE = 1
+"""Set in a queued record's address (records are aligned): the worker let
+go of that request before its response."""
 
 
 def _release(addr: Int):
@@ -315,13 +322,65 @@ def _begin_call(req: Request) -> Int:
     return addr
 
 
+def _byte(addr: Int, i: Int) -> UInt8:
+    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr + i)[]
+
+
+def _declared_length(c: _CallPtr) -> Int:
+    """The application's Content-Length: -1 if it gave none, -2 if one is
+    malformed or two differ."""
+    var base = Int(c[].fields.unsafe_ptr())
+    var at = 0
+    var n = -1
+    for k in range(0, len(c[].field_lens), 2):
+        var nl = c[].field_lens[k]
+        var vl = c[].field_lens[k + 1]
+        if nl == 14 and String(_span(base + at, nl)).lower() == "content-length":
+            var v = 0
+            if vl == 0 or vl > 18:
+                return -2
+            for i in range(vl):
+                var b = _byte(base + at + nl, i)
+                if b < 48 or b > 57:
+                    return -2
+                v = v * 10 + Int(b - 48)
+            if n >= 0 and v != n:
+                return -2
+            n = v
+        at += nl + vl
+    return n
+
+
 @no_inline
-def _finish_call(call: Int, res: Response) -> Bool:
-    """Hand the application's response to `res`; False to abort."""
+def _finish_call(call: Int, req: Request, res: Response) -> Bool:
+    """Hand the application's response to `res`; False to abort.
+
+    The application's Content-Length is the server's to send, but it is
+    checked: a buffered body of another length is the application's error,
+    a 500. A HEAD response carries it without a body (RFC 9110, 8.6); 204,
+    304 and 1xx responses send none."""
     var c = _CallPtr(unsafe_from_address=call)
     if c[].status == 0:
         return False
+    var declared = _declared_length(c)
+    var n = len(c[].resp_body)
+    var bodyless = c[].status < 200 or c[].status == 204 or c[].status == 304
+    var head = req.method() == "HEAD"
+    if declared == -2 or (declared >= 0 and not bodyless and not head and declared != n):
+        print(
+            "mojo_http: the application's response to", req.method(), req.path(),
+            "has a malformed Content-Length" if declared == -2 else String(
+                "declares Content-Length ", declared, " for a body of ", n, " bytes"
+            ),
+            "- sent a 500 instead",
+            file=stderr,
+        )
+        res.status(500)
+        res.text("Internal Server Error")
+        return True
     res.status(c[].status)
+    if head and declared >= 0:
+        res.content_length(declared)
     var base = Int(c[].fields.unsafe_ptr())
     var at = 0
     for k in range(0, len(c[].field_lens), 2):
@@ -330,8 +389,22 @@ def _finish_call(call: Int, res: Response) -> Bool:
         # Refused here: unsafe bytes, and the fields the server owns.
         res.header(_span(base + at, nl), _span(base + at + nl, vl))
         at += nl + vl
-    res.write_bytes(Int(c[].resp_body.unsafe_ptr()), len(c[].resp_body))
+    if not (head and declared >= 0):
+        res.write_bytes(Int(c[].resp_body.unsafe_ptr()), n)
     return True
+
+
+@no_inline
+def _end_call(call: Int, req: Request, res: Response, answered: Bool) -> Int:
+    if not answered:
+        # Cancelled: the client left, a timeout, or the stop. The event loop
+        # hears of it (its receive() then says http.disconnect), and this
+        # side's reference goes with the notice (`_take` lets go of it).
+        _queue_call(_CallPtr(unsafe_from_address=call)[].queue, call | _GONE)
+        return 1
+    var ok = _finish_call(call, req, res)
+    _release(call)
+    return 0 if ok else 1
 
 
 __async def _asgi_endpoint(req: Request, res: Response) -> Int:
@@ -344,9 +417,7 @@ __async def _asgi_endpoint(req: Request, res: Response) -> Int:
         return 1
     var call = _begin_call(req)
     var st = __await wait_notice(_notice_addr(call))
-    var ok = st == Status.OK and _finish_call(call, res)
-    _release(call)
-    return 0 if ok else 1
+    return _end_call(call, req, res, st == Status.OK)
 
 
 struct AsgiApp(App):
@@ -403,6 +474,14 @@ def _take(queue: Int) raises -> PythonObject:
     _unlock(q[].lock)
     var out = Python.list()
     for call in taken:
+        if call & _GONE:
+            # Only for a request Python hasn't answered: once it has, its
+            # address may be reused.
+            var gone = call & ~_GONE
+            if not _CallPtr(unsafe_from_address=gone)[].responded:
+                out.append(PythonObject(gone))
+            _release(gone)
+            continue
         var c = _CallPtr(unsafe_from_address=call)
         var base = Int(c[].head.unsafe_ptr())
         var headers = Python.list()
@@ -435,6 +514,7 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
     var addr = Int(py=call)
     var c = _CallPtr(unsafe_from_address=addr)
     ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    c[].responded = True
     c[].status = Int(py=status)
     for i in range(len(headers)):
         var pair = headers[i]

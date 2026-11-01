@@ -10,7 +10,9 @@
 #     CPython, the GIL check (tests/asgi/gil_ext.c turns the GIL on);
 #   - the server options (tests/asgi/options_check.py): HTTPS with HTTP/2,
 #     the root path, trusted proxy headers and the access log, through the
-#     launcher; an untrusted proxy and cleartext HTTP/2 with worker threads.
+#     launcher; an untrusted proxy and cleartext HTTP/2 with worker threads;
+#   - an HTTP/2 stream reset, which only that request's receive() hears
+#     (tests/asgi/reset_check.py, with hyperframe and hpack in the venv).
 #
 #   pixi run asgi-check
 #   ASAN=1 pixi run asgi-check      # the server built with AddressSanitizer
@@ -30,6 +32,7 @@ CONF=$ROOT/build/conformance
 LOGS=$CONF/logs
 PORT=${ASGI_PORT:-18590}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
+H2_CLIENT="hyperframe==6.1.0 hpack==4.1.0"  # for reset_check.py, as in h2-check.sh
 PY=${ASGI_PYTHON:-$CONDA_PREFIX/bin/python3}
 VENV=$ROOT/build/asgi-venv-$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
 FT=$("$PY" -c 'import sysconfig; print(1 if sysconfig.get_config_var("Py_GIL_DISABLED") else 0)')
@@ -55,13 +58,21 @@ if [ ! -x "$VENV/bin/mojo-http" ]; then
     echo "== creating $(basename "$VENV"): $("$PY" --version), $FASTAPI and the launcher"
     rm -rf "$VENV"
     if command -v uv >/dev/null 2>&1; then
-        uv venv -q --python "$PY" "$VENV" && uv pip install -q --python "$VENV/bin/python" "$FASTAPI" -e python
+        uv venv -q --python "$PY" "$VENV" && uv pip install -q --python "$VENV/bin/python" "$FASTAPI" $H2_CLIENT -e python
     else
-        "$PY" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q "$FASTAPI" -e python
+        "$PY" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q "$FASTAPI" $H2_CLIENT -e python
     fi >"$LOGS/asgi-install.log" 2>&1 || {
         echo "creating the venv failed (it needs uv, https://docs.astral.sh/uv/, or venv and pip): $(tail -1 "$LOGS/asgi-install.log")"
         exit 1
     }
+fi
+if ! "$VENV/bin/python" -c "import hyperframe, hpack" 2>/dev/null; then
+    # shellcheck disable=SC2086
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install -q --python "$VENV/bin/python" $H2_CLIENT
+    else
+        "$VENV/bin/python" -m pip install -q $H2_CLIENT
+    fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $H2_CLIENT failed: the HTTP/2 reset check will fail"
 fi
 SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
@@ -131,7 +142,7 @@ check() { # label log-name port checker...: run the checker against the server (
     shift 3
     wait_for "$port" || echo "the server didn't start (see $LOGS/asgi-$name-server.log)"
     log=$LOGS/asgi-$name.log
-    if perl -e 'alarm 120; exec @ARGV' python3 -I "$@" >"$log" 2>&1; then
+    if perl -e 'alarm 120; exec @ARGV' "${CHECK_PY:-python3}" -I "$@" >"$log" 2>&1; then
         printf 'ok   %-40s %s\n' "$label" "$(tail -1 "$log")"
     else
         echo "FAIL $label:"
@@ -189,10 +200,20 @@ done
 start options-untrusted "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=0" "$CONF/asgi_server" asgi_app:app $((PORT + 10)) 2 tests/asgi \
     --forwarded-allow-ips 10.0.0.0/8
 check "options: untrusted proxy, h2c, threads" options-untrusted $((PORT + 10)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 10))" --untrusted
+start reset "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 11)) 2 tests/asgi
+CHECK_PY=$VENV/bin/python
+check "HTTP/2 reset: that request's disconnect" reset $((PORT + 11)) tests/asgi/reset_check.py "http://127.0.0.1:$((PORT + 11))"
+CHECK_PY=python3
 if [ "$FT" = 1 ]; then
     launched "launcher, 2 event loops (FastAPI)" launch-threads $((PORT + 6)) "" fastapi_app:app tests/api --workers 2 --worker-mode thread -- \
         tests/api/api_check.py "http://127.0.0.1:$((PORT + 6))" --exact
     refused "GIL on (PYTHON_GIL=1): threads refuse" gil-env "PYTHON_GIL=1" "PYTHON_GIL=1 turns it on" asgi_app:app tests/asgi --worker-mode thread
+    refused "a lifespan per loop: the second's fails" startup-second "" "the second loop has no database" \
+        startup_second_fails_app:app tests/asgi --worker-mode thread --workers 2
+    if ! grep -q "shutdown on a loop that started" "$LOGS/asgi-startup-second-server.log"; then
+        echo "FAIL a lifespan per loop: the first loop's shutdown didn't run (see $LOGS/asgi-startup-second-server.log)"
+        failed=$((failed + 1))
+    fi
     # A real extension module that turns the GIL on, if there's a C compiler.
     mkdir -p "$CONF/gil"
     INC=$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["include"])')

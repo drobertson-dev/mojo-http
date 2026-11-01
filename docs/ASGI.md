@@ -5,6 +5,9 @@
 - **HTTP** runs in mojo-http's workers: HTTP/1.1, HTTP/2, TLS 1.3,
   timeouts, limits, graceful shutdown.
 - **The application** runs in CPython, unchanged.
+- **The protocol subset** is buffered HTTP ASGI: whole request bodies,
+  whole responses, and lifespan ([below](#what-the-application-sees)). No
+  streaming, and no WebSocket scopes yet.
 
 From the application's own Python environment, as uvicorn is run:
 
@@ -46,6 +49,17 @@ options:
   launcher was installed from (editable).
 
 Options it doesn't have (`--reload`, `--log-level`, ...) are refused.
+
+Where the defaults differ from mojo-native-http's runner (as of
+2026-11-01), pass the option explicitly to both when comparing them:
+
+| Setting | mojo-http | mojo-native-http |
+|---|---|---|
+| HTTP/2 | on (`--no-http2`) | off (`--http2`) |
+| Proxy headers | on, trusting 127.0.0.1, as uvicorn | off (`--proxy-headers`) |
+| Event loop | uvloop if it is installed | asyncio (`--loop uvloop`) |
+| Access log | off; text on stdout, with the query | off; JSON through `logging`, without the query |
+| ASGI subset | buffered HTTP, lifespan | streaming HTTP, WebSockets, lifespan |
 
 What it does:
 1. **It finds the running interpreter's shared libpython**, which the
@@ -95,7 +109,7 @@ they combine:
 `pixi run asgi-check` serves FastAPI itself through the bridge. All 42
 answers of [the API checks](API.md#compatibility-with-fastapi) are FastAPI's
 exactly, the OpenAPI document included. It also runs a raw ASGI
-application through 25 checks of what the bridge gives and takes. It then
+application through 35 checks of what the bridge gives and takes. It then
 runs both again through the launcher, from a venv, along with failures that
 must stop the server: an application that doesn't import, a failed
 lifespan startup, and the GIL checks. Last come the server options
@@ -216,20 +230,44 @@ late answer then wakes nothing.
 ASGI 3.0, the HTTP and lifespan protocols:
 - **`http.request`** delivers the whole body in one message, up to
   `max_body`; a larger body gets a 413 without reaching the application.
-- **`receive`** after the body waits until the server stops, then returns
-  `http.disconnect`.
+- **`receive`** after the body returns `http.disconnect` once the
+  response is complete, the request is cancelled or the server stops;
+  until then it waits. Each request waits on its own: cancelling one
+  `receive` (a timeout, or Starlette's disconnect listener in a
+  `StreamingResponse`) affects no other request.
+  - **What counts as a client leaving:** an HTTP/2 stream reset (or
+    cancellation), and a request cancelled by a timeout or the stop. An
+    HTTP/1.1 client that closes its connection while the application
+    works isn't noticed until the response is written: the server doesn't
+    watch the socket during a handler yet.
 - **The response is buffered:** it is sent when the last body message
-  (`more_body` false) arrives, with a Content-Length.
-- **Server-owned fields:** Content-Length, Transfer-Encoding and Connection
-  are mojo-http's. The application's are dropped, like any field with
-  unsafe bytes.
+  (`more_body` false) arrives, with a Content-Length. An application that
+  returns before that has failed: before `http.response.start`, a 500;
+  after it, the connection is abandoned (the server says so on stderr).
+- **Framing fields:** Transfer-Encoding and Connection are mojo-http's,
+  and the application's are dropped, like any field with unsafe bytes.
+  Content-Length is checked instead: a buffered body of another length is
+  a 500 (with a message on stderr). A HEAD response carries the
+  application's Content-Length without a body (RFC 9110, 8.6); 204, 304
+  and 1xx responses get none.
 - **Failures:** an exception before `http.response.start` gets a 500. An
   exception after it abandons the connection, so a truncated response is
   never sent as a whole one.
 - **Lifespan** runs as in uvicorn's "auto" mode: an application that fails
-  before completing startup is taken not to support it. Its `state`
-  reaches every request's scope. An application that sends
-  `lifespan.startup.failed` stops the server, with an error.
+  before completing startup is taken not to support it. Every event loop
+  runs its own (with several loops, on a free-threaded CPython), and its
+  `state` reaches the scope of every request on that loop, so what a
+  startup makes is used on the loop that made it. A loop takes requests
+  only once every loop has started; an application that sends
+  `lifespan.startup.failed` on any of them stops the server, with an
+  error, after the loops that did start have shut down. The lifespan
+  scope says `spec_version` "2.0".
+- **Paths:** `path` is the target's path decoded once: UTF-8 bytes as
+  sent, then percent-escapes. `raw_path` keeps the bytes.
+- **Headers** are the request's, names lowercased. Over HTTP/2, the Host
+  made from `:authority` comes first, and a cookie split over several
+  fields arrives joined with "; " (RFC 9113, 8.2.3), as servers built on
+  python-h2 (Hypercorn, Daphne) deliver it.
 - **The scope's** `client` is the TCP peer, `(host, port)`, or the client
   a trusted proxy names, `(host, 0)` ([below](#https-http2-proxies-and-the-access-log)).
   `scheme` is "http" or "https", and `http_version` "1.0", "1.1" or "2".
@@ -329,12 +367,12 @@ use a second core, and inline still matches it on one: at 64 connections,
   this, though FastAPI doesn't scale linearly across threads (it shares
   objects between them; about 1.8 times on two threads in a local test).
   One process per core, `processes=N`, sidesteps that.
-- **Several event loops in one process:** the lifespan runs on the main
-  loop. A resource it creates that is bound to that loop (an asyncio
-  connection pool, say) can't be used from requests on the other loops.
-  Pass `loops=1` for such an application, or create those resources per
-  loop.
+- **Several event loops in one process:** each runs the lifespan, so an
+  application's startup runs once per loop. One that must run once per
+  process (a migration, say) needs `loops=1`, or processes.
 - **No streaming:** request bodies arrive whole and responses are
   buffered, so server-sent events and long downloads don't stream.
+- **HTTP/1.1 disconnects** during a request aren't noticed
+  ([above](#what-the-application-sees)).
 - **No WebSocket scopes** yet.
 - **IPv4 only:** the listener, and so `client`, is IPv4.

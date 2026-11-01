@@ -80,6 +80,28 @@ kill "$SERVER" 2>/dev/null
 [ -n "$REF" ] && kill "$REF" 2>/dev/null
 wait "$SERVER" 2>/dev/null
 
+# examples/portable_api.mojo: the same API through the portable names
+# (http_app.api), the source mojo-native-http builds too.
+# shellcheck disable=SC2086
+if mojo build -I . $FLAGS examples/portable_api.mojo -o "$CONF/portable_api" >"$LOGS/portable-api-build.log" 2>&1; then
+    perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+        "$RUN_ENV" "$CONF/portable_api" $((PORT + 3)) 1 >"$LOGS/portable-api-server.log" 2>&1 &
+    PPID_=$!
+    wait_for $((PORT + 3)) || echo "the portable server didn't start (see $LOGS/portable-api-server.log)"
+    if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" >"$LOGS/portable-api-check.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "api_check.py (portable_api.mojo)" "$(tail -1 "$LOGS/portable-api-check.log")"
+    else
+        echo "FAIL api_check.py (portable_api.mojo):"
+        grep -A 12 '^FAIL' "$LOGS/portable-api-check.log" | sed 's/^/       /'
+        failed=$((failed + 1))
+    fi
+    kill "$PPID_" 2>/dev/null
+    wait "$PPID_" 2>/dev/null
+else
+    echo "FAIL building examples/portable_api.mojo (see $LOGS/portable-api-build.log)"
+    failed=$((failed + 1))
+fi
+
 # tools/openapi_to_mojo.py: a server generated from FastAPI's document.
 GEN=$CONF/generated_server
 if python3 -I tools/openapi_to_mojo.py tests/api/fastapi_expected.json -o "$GEN.mojo" >"$LOGS/codegen.log" 2>&1 &&

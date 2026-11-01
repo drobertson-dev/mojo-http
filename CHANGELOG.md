@@ -98,6 +98,17 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   it has started; `--require-free-threaded` refuses to serve.
 - A failed lifespan startup stops the server; so does a server process
   exiting on its own under the supervisor, which stops the others.
+- Request semantics, from mojo-native-http's review (handoff 31):
+  `receive()` after the body waits per request, so a cancelled one (a
+  timeout, Starlette's disconnect listener) affects no other, and returns
+  `http.disconnect` once the response is complete or the request is
+  cancelled (an HTTP/2 reset, a timeout, the stop). One lifespan per event
+  loop, its state for that loop's requests. The application's
+  Content-Length is checked (HEAD carries it); a response the application
+  didn't finish is abandoned, not sent; UTF-8 paths decode as UTF-8; over
+  HTTP/2 the Host from `:authority` comes first.
+- `http_app.api`: the typed API under the portable name, and
+  `examples/portable_api.mojo`, the same source as mojo-native-http's.
 - HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,
   `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
   and `--access-log`. The scope's `client` is filled in, and `scheme` is
