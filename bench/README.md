@@ -796,3 +796,21 @@ processes scale 97% (70 us per request) and beat two uvicorn workers by
 interpreter suit an application that needs one process (shared memory, or
 state held in the process), and one whose requests spend their time in
 code that doesn't touch shared Python objects.
+
+### Server options: what they cost (2026-11-01)
+
+The scope's `client` (from accept), trusted proxy headers (on by default)
+and the access log, against main before them. The dev box, one core
+(inline), FastAPI GET, 64 connections, closed loop, three rounds each,
+interleaved:
+
+| Build | CPU per request | req/s |
+|---|---|---|
+| main | 59.3, 61.7, 59.2 us | 16.2-16.9k |
+| proxy headers on (the default; the client is 127.0.0.1, so trusted) | 60.6, 59.7, 59.9 us | 16.5-16.7k |
+| `--no-proxy-headers` | 62.0, 59.9, 60.0 us | 16.1-16.7k |
+| `--access-log` (two rounds) | 61.2, 63.7 us | 15.7-16.3k |
+
+The client and the proxy check are within the rounds' noise (about 1.5
+us): the worker scans the header names once, and Python looks the client
+tuple up by peer. The access log's line is a system call per request.

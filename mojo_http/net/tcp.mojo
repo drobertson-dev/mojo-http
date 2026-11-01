@@ -464,10 +464,14 @@ def _accept_step(src: Int, gen: Int, resumed: Bool) -> Int:
     while True:
         if not s[].readable:
             return io_begin_wait[False](src, -1)
-        var fd = sys_accept(Int32(s[].fd))
+        var peer = SockAddrIn(0, 0, 0, 0)
+        var fd = sys_accept(Int32(s[].fd), peer)
         if fd >= 0:
             var st = _adopt_socket(fd, s[].executor)
-            return st.src if st.src != 0 else ERR_CLOSED
+            if st.src == 0:
+                return ERR_CLOSED
+            src_at(st.src)[].peer = (Int(peer.addr_host_order()) << 16) | peer.port()
+            return st.src
         var e = errno()
         if e == EAGAIN:
             s[].readable = False

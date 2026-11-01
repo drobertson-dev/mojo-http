@@ -14,7 +14,8 @@ async def app(scope, receive, send):
             elif message["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
                 return
-    path = scope["path"]
+    # Routed on the path under the root path, as Starlette does.
+    path = scope["path"][len(scope["root_path"]):]
     if path.startswith("/scope"):
         message = await receive()
         seen = {
@@ -24,6 +25,8 @@ async def app(scope, receive, send):
             "query_string": scope["query_string"].decode("latin-1"),
             "http_version": scope["http_version"],
             "scheme": scope["scheme"],
+            "root_path": scope["root_path"],
+            "client": scope["client"],
             "headers": [[n.decode("latin-1"), v.decode("latin-1")] for n, v in scope["headers"]],
             "body_length": len(message["body"]),
             "more_body": message["more_body"],

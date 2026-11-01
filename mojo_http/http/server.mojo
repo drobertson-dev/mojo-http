@@ -391,6 +391,10 @@ struct Conn(Movable):
     """For an HTTP/2 stream's context, its slot; -1 otherwise."""
     var peer_eof: Bool
     """The peer ended its sending side."""
+    var peer: Int
+    """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
+    here because the socket's record is recycled when it closes, which can
+    be before the request is over (`App.on_response`)."""
     var unread: Bool
     """An error was answered before the request was read completely."""
     var shut: Bool
@@ -492,6 +496,7 @@ struct Conn(Movable):
         self.h2 = 0
         self.h2_slot = -1
         self.peer_eof = False
+        self.peer = src_at(src)[].peer if src != 0 else 0
         self.unread = False
         self.shut = False
         self.linger_left = 0
@@ -788,6 +793,20 @@ struct Request(TrivialRegisterPassable):
     def is_http2(self) -> Bool:
         var a = self._c()
         return a != 0 and _conn(a)[].h2_slot >= 0
+
+    def peer_ip(self) -> UInt32:
+        """The IPv4 address (host order) of the client's end of the TCP
+        connection, which may be a proxy's (`ProxyHeaders` reads what a
+        trusted proxy forwarded); 0 if unknown. `format_ipv4` makes text."""
+        return UInt32(self._peer() >> 16)
+
+    def peer_port(self) -> Int:
+        """The port of the client's end of the TCP connection; 0 if unknown."""
+        return self._peer() & 0xFFFF
+
+    def _peer(self) -> Int:
+        var a = self._c()
+        return _conn(a)[].peer if a != 0 else 0
 
     def is_live(self) -> Bool:
         """Whether the request is still in progress (this handle valid)."""
@@ -2709,6 +2728,28 @@ struct HttpServer(Movable):
             raise e^
         var tls = Int(mem^.unsafe_leak())
         var server = HttpServer._start(app^, host, port, workers, config, transport_ops[TlsTransport](), tls)
+        server._tls_free = _free_tls_config
+        return server^
+
+    @staticmethod
+    def start_driven_tls[A: App](
+        var app: A,
+        host: StringSpan,
+        port: Int,
+        cert_pem: StringSpan,
+        key_pem: StringSpan,
+        config: ServerConfig = ServerConfig.default(),
+    ) raises -> HttpServer:
+        """`start_driven` over TLS 1.3, with `start_tls`'s certificate and
+        key."""
+        var mem = alloc(Layout[TlsConfig].single())
+        try:
+            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN))
+        except e:
+            dealloc(mem^)
+            raise e^
+        var tls = Int(mem^.unsafe_leak())
+        var server = HttpServer._start(app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True)
         server._tls_free = _free_tls_config
         return server^
 

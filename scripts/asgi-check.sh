@@ -7,7 +7,10 @@
 #   - both again through the launcher (python/: `mojo-http APP`), run from a
 #     venv as uvicorn would be, with tests/asgi/launch_check.py checking that
 #     the application sees the venv's interpreter; and, on a free-threaded
-#     CPython, the GIL check (tests/asgi/gil_ext.c turns the GIL on).
+#     CPython, the GIL check (tests/asgi/gil_ext.c turns the GIL on);
+#   - the server options (tests/asgi/options_check.py): HTTPS with HTTP/2,
+#     the root path, trusted proxy headers and the access log, through the
+#     launcher; an untrusted proxy and cleartext HTTP/2 with worker threads.
 #
 #   pixi run asgi-check
 #   ASAN=1 pixi run asgi-check      # the server built with AddressSanitizer
@@ -61,8 +64,9 @@ if [ ! -x "$VENV/bin/mojo-http" ]; then
     }
 fi
 SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
 # shellcheck disable=SC2086
-mojo build -I . $FLAGS examples/asgi_server.mojo -o "$CONF/asgi_server" >"$LOGS/asgi-build.log" 2>&1 || {
+mojo build -I . $FLAGS $LINK examples/asgi_server.mojo -o "$CONF/asgi_server" >"$LOGS/asgi-build.log" 2>&1 || {
     echo "build failed (see $LOGS/asgi-build.log)"
     exit 1
 }
@@ -169,6 +173,22 @@ refused "launcher: an app that doesn't import" launch-missing "" "a server proce
 refused "lifespan startup failed (inline)" startup-failed "" "lifespan startup failed: no database" startup_failed_app:app tests/asgi
 refused "lifespan startup failed (threads)" startup-failed-threads "ASGI_INLINE=0" "lifespan startup failed: no database" \
     startup_failed_app:app tests/asgi
+
+# Server options: HTTPS (HTTP/2 in ALPN), a root path, 127.0.0.1 trusted as
+# a proxy (the default) and the access log; then a peer that isn't trusted,
+# cleartext HTTP/2 and worker threads, where the workers resolve the client.
+launched "options: HTTPS, h2, root path, proxies" options-tls $((PORT + 9)) "" asgi_app:app tests/asgi \
+    --ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem \
+    --root-path /api --access-log -- tests/asgi/options_check.py "https://127.0.0.1:$((PORT + 9))" --root-path /api
+for line in "^127\.0\.0\.1:[0-9]* GET /scope/x?q=1 HTTP/1\.1 200 " "^203\.0\.113\.7 GET /scope HTTP/1\.1 200 "; do
+    if ! grep -q "$line" "$LOGS/asgi-options-tls-server.log"; then
+        echo "FAIL options: no access log line like \"$line\" (see $LOGS/asgi-options-tls-server.log)"
+        failed=$((failed + 1))
+    fi
+done
+start options-untrusted "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=0" "$CONF/asgi_server" asgi_app:app $((PORT + 10)) 2 tests/asgi \
+    --forwarded-allow-ips 10.0.0.0/8
+check "options: untrusted proxy, h2c, threads" options-untrusted $((PORT + 10)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 10))" --untrusted
 if [ "$FT" = 1 ]; then
     launched "launcher, 2 event loops (FastAPI)" launch-threads $((PORT + 6)) "" fastapi_app:app tests/api --workers 2 --worker-mode thread -- \
         tests/api/api_check.py "http://127.0.0.1:$((PORT + 6))" --exact

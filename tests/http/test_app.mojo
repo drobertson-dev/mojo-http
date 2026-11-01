@@ -12,6 +12,7 @@ from std.time import sleep
 
 from mojo_http.http import (
     AccessLog,
+    ProxyHeaders,
     App,
     Endpoint,
     ERR_BUSY,
@@ -26,6 +27,7 @@ from mojo_http.http import (
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
 from mojo_http.net import connect
+from mojo_http.platform.socket import format_ipv4
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 
 
@@ -35,6 +37,10 @@ from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 def index(req: Request, res: Response):
     res.header("Content-Type", "text/plain")
     res.text("index")
+
+
+def show_peer(req: Request, res: Response):
+    res.text(String(format_ipv4(req.peer_ip()), " ", req.peer_port()))
 
 
 def show_user(req: Request, res: Response):
@@ -339,6 +345,7 @@ def build_app() -> Router:
     var r = Router()
     r.get("/", index)
     r.get("/users/:id", show_user)
+    r.get("/peer", show_peer)
     r.put("/users/:id", put_user)
     r.get("/users/:id/posts/:post", show_post)
     r.get[show_rest]("/files/*path")
@@ -1346,9 +1353,51 @@ def test_access_log() raises:
     with open(path, "r") as f:
         text = f.read()
     var lines = text.split("\n")
-    assert_true(String(lines[0]).startswith("GET /users/7?x=1 HTTP/1.1 200 6B "), text)
+    # The client first: the TCP peer's address and port.
+    assert_true(String(lines[0]).startswith("127.0.0.1:"), text)
+    assert_true(" GET /users/7?x=1 HTTP/1.1 200 6B " in String(lines[0]), text)
     assert_true(String(lines[0]).endswith("ms"), text)
-    assert_true(String(lines[1]).startswith("POST /count HTTP/1.0 200 "), text)
+    assert_true(" POST /count HTTP/1.0 200 " in String(lines[1]), text)
+
+
+def test_access_log_forwarded() raises:
+    """With the peer trusted, the client a proxy forwarded; else the peer."""
+    var path = String("/tmp/mojo-http-access-forwarded.log")
+    try:
+        remove(path)
+    except:
+        pass
+    var server = HttpServer.start(
+        AccessLog(build_app(), path, flush_bytes=0, proxy=ProxyHeaders("127.0.0.1")), "127.0.0.1", 0, workers=1
+    )
+    _ = run_exchange(
+        server.port(), "GET / HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.7\r\nConnection: close\r\n\r\n"
+    )
+    _ = run_exchange(server.port(), "GET / HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: junk\r\nConnection: close\r\n\r\n")
+    # flush_bytes=0: each line is written once the server is done with its
+    # request (which can be just after the client has the response), not
+    # at the stop.
+    var text = String()
+    var deadline = now_ns_outside() + 3_000_000_000
+    while text.count("\n") < 2 and now_ns_outside() < deadline:
+        sleep(0.01)
+        with open(path, "r") as f:
+            text = f.read()
+    server.shutdown(grace_ms=1000)
+    _ = server.join()
+    var lines = text.split("\n")
+    assert_true(String(lines[0]).startswith("203.0.113.7 GET / HTTP/1.1 200 "), text)
+    assert_true(String(lines[1]).startswith("127.0.0.1:"), text)
+
+
+def test_peer_address() raises:
+    var server = start_app()
+    var got = run_exchange(server.port(), "GET /peer HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.shutdown(grace_ms=1000)
+    _ = server.join()
+    var body = String(got.split("\r\n\r\n")[1])
+    assert_true(body.startswith("127.0.0.1 "), got)
+    assert_true(Int(String(body.split(" ")[1])) > 0, got)
 
 
 __async def holder(port: Int) -> Int:

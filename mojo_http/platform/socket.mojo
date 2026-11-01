@@ -152,12 +152,16 @@ def sys_listen(fd: c_int, backlog: Int) -> c_int:
 
 
 @always_inline
-def sys_accept(fd: c_int) -> c_int:
-    return external_call["accept", c_int](
+def sys_accept(fd: c_int, mut peer: SockAddrIn) -> c_int:
+    """accept(2), with the peer's address in `peer`."""
+    var l = socklen_t(16)
+    var fd2 = external_call["accept", c_int](
         fd,
-        Int(0),
-        Int(0),
+        Int(Pointer(to=peer)),
+        Int(Pointer(to=l)),
     )
+    _ = l  # must outlive the call
+    return fd2
 
 
 @always_inline

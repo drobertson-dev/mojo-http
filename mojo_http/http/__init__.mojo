@@ -1,6 +1,7 @@
 """HTTP/1.1 and HTTP/2 on the mojo_http runtime."""
 
 from .access_log import AccessLog
+from .proxy import Forwarded, ProxyHeaders, SCHEME_HTTP, SCHEME_HTTPS
 from .app import App, Async, AsyncHandler, Endpoint, FnApp, ResponseInfo
 from .router import Router
 from .static import Static

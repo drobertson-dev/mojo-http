@@ -50,7 +50,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `Static` file serving: conditional requests, single ranges, safe paths.
   Any `If-Range` gets the whole file, since none of its validators is
   strong.
-- `AccessLog`, server statistics, a per-request response hook.
+- `AccessLog`, server statistics, a per-request response hook. The log
+  leads with the client.
+- The client's address (`Request.peer_ip`, `peer_port`), from accept, and
+  `ProxyHeaders`: the client and scheme a trusted proxy forwarded
+  (`X-Forwarded-For`, `X-Forwarded-Proto`).
 - On Linux, one SO_REUSEPORT listening socket per worker, so the kernel
   spreads new connections between the workers.
 - A connection cap, and graceful shutdown with a fixed deadline. `serve`
@@ -94,6 +98,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   it has started; `--require-free-threaded` refuses to serve.
 - A failed lifespan startup stops the server; so does a server process
   exiting on its own under the supervisor, which stops the others.
+- HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,
+  `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
+  and `--access-log`. The scope's `client` is filled in, and `scheme` is
+  "https" over TLS. The proxy policy follows mojo-native-http's runner.
 - `Notice` and `remote_wake`: a task can be woken from any thread
   (the runtime's cross-thread wake). Driven executors
   (`HttpServer.start_driven`) for a host event loop.

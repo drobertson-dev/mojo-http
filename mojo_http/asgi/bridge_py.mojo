@@ -181,12 +181,17 @@ class Lifespan:
 class Bridge:
     # One event loop's side: its queue in Mojo, the pipe that wakes it.
 
-    def __init__(self, app, queue, fd, server, state):
+    def __init__(self, app, queue, fd, server, state, options):
         self.app = app
         self.queue = queue
         self.fd = fd
         self.server = server
         self.state = state
+        self.scheme = options["scheme"]
+        self.root_path = options["root_path"]
+        self.root_raw = self.root_path.encode("utf-8")
+        # Peers seen lately (address << 16 | port) and their scope["client"].
+        self.clients = {}
         self.tasks = set()
         self.loop = None
         self.closing = None
@@ -226,24 +231,37 @@ class Bridge:
             pass
         self.take_calls()
 
+    def client(self, peer):
+        # A tuple per peer, made once while it keeps sending requests.
+        if len(self.clients) >= 4096:
+            self.clients.clear()
+        a = peer >> 16
+        host = "%d.%d.%d.%d" % (a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255)
+        client = self.clients[peer] = (host, peer & 65535)
+        return client
+
     async def handle(self, call):
-        cid, method, raw_path, query, headers, body, version = call
+        cid, method, raw_path, query, headers, body, version, peer, proto = call
         try:
             path = unquote(raw_path.decode("ascii"))
         except UnicodeDecodeError:
             path = unquote(raw_path.decode("latin-1"))
+        if peer.__class__ is int:
+            client = self.clients.get(peer) or (self.client(peer) if peer else None)
+        else:
+            client = peer  # (host, 0), from a trusted proxy
         scope = {
             "type": "http",
             "asgi": ASGI,
             "http_version": version,
             "method": method,
-            "scheme": "http",
-            "path": path,
-            "raw_path": raw_path,
+            "scheme": ("http" if proto == 1 else "https") if proto else self.scheme,
+            "path": self.root_path + path,
+            "raw_path": self.root_raw + raw_path,
             "query_string": query,
-            "root_path": "",
+            "root_path": self.root_path,
             "headers": headers,
-            "client": None,
+            "client": client,
             "server": self.server,
             "state": self.state.copy(),
         }
@@ -388,7 +406,7 @@ def run_extra(bridge, started, stops):
         loop.close()
 
 
-async def run_main(app, handles, server_addr, server, grace_ms, inline):
+async def run_main(app, handles, server_addr, server, grace_ms, inline, options):
     state = {}
     lifespan = Lifespan(app, state)
     await lifespan.startup()
@@ -398,7 +416,7 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline):
         await lifespan.shutdown()
         raise
     gil.done()
-    bridges =[Bridge(app, queue, fd, server, state) for queue, fd in handles]
+    bridges = [Bridge(app, queue, fd, server, state, options) for queue, fd in handles]
     threads = []
     stops = []
     for bridge in bridges[1:]:
@@ -449,11 +467,11 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline):
     await lifespan.shutdown()
 
 
-def serve(app, handles, server_addr, host, port, grace_ms, inline):
+def serve(app, handles, server_addr, host, port, grace_ms, inline, options):
     loop = new_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms, inline))
+        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms, inline, options))
     finally:
         loop.close()
         sys.stdout.flush()

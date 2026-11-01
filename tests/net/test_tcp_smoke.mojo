@@ -80,8 +80,12 @@ def test_send_to_closed_peer_fails_without_a_signal() raises:
     assert_equal(Int(sys_listen(l, 4)), 0)
     var c = sys_socket()
     assert_equal(Int(sys_connect(c, SockAddrIn.ipv4(0x7F000001, sys_getsockname(l).port()))), 0)
-    var a = sys_accept(l)
+    var peer = SockAddrIn(0, 0, 0, 0)
+    var a = sys_accept(l, peer)
     assert_true(a >= 0)
+    # The peer's address, from accept: the client's end.
+    assert_equal(Int(peer.addr_host_order()), 0x7F000001)
+    assert_equal(peer.port(), sys_getsockname(c).port())
     _ = sys_close(c)
     var msg = String("x")
     var r = 0

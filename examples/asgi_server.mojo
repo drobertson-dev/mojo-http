@@ -3,7 +3,7 @@
 # launcher (python/: `mojo-http main:app`) runs this program with the
 # CPython of the environment it's run from; docs/ASGI.md has the details.
 #
-#   pixi run mojo build -I . examples/asgi_server.mojo -o build/asgi_server
+#   pixi run build-examples    # (TLS links AWS-LC's libcrypto; see pixi.toml)
 #   ./build/asgi_server main:app 8000 4          # APP PORT WORKERS [APP_DIR] [PROCESSES]
 #   ./build/asgi_server main:app 8000 1 . 4      # 4 processes of 1 worker each
 #   ./build/asgi_server main:app --host 127.0.0.1 --port 8000 --processes 4
@@ -12,7 +12,9 @@
 #
 # Options, after the application or among the positional arguments:
 # --host (default 0.0.0.0), --port, --workers, --app-dir, --processes,
-# --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded.
+# --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded,
+# --ssl-certfile and --ssl-keyfile (HTTPS), --no-http2, --root-path,
+# --no-proxy-headers, --forwarded-allow-ips LIST, --access-log.
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -22,8 +24,9 @@ from std.os import getenv
 from std.sys import argv, exit, stderr
 
 from mojo_http.asgi import serve_asgi
+from mojo_http.http import ServerConfig
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log]"
 
 
 def serve() raises:
@@ -38,6 +41,13 @@ def serve() raises:
     var env_inline = getenv("ASGI_INLINE")
     var inline = 1 if env_inline == "1" else (0 if env_inline == "0" else -1)
     var require = False
+    var config = ServerConfig.default()
+    var certfile = String()
+    var keyfile = String()
+    var root_path = String()
+    var proxy_headers = True
+    var allowed = String()
+    var access_log = False
     var i = 1
     while i < len(args):
         var arg = String(args[i])
@@ -47,6 +57,15 @@ def serve() raises:
             continue
         if arg == "--require-free-threaded":
             require = True
+            continue
+        if arg == "--no-http2":
+            config.h2 = False
+            continue
+        if arg == "--no-proxy-headers":
+            proxy_headers = False
+            continue
+        if arg == "--access-log":
+            access_log = True
             continue
         if i >= len(args):
             raise Error(arg + " needs a value")
@@ -66,6 +85,14 @@ def serve() raises:
             loops = Int(value)
         elif arg == "--inline":
             inline = Int(value)
+        elif arg == "--ssl-certfile":
+            certfile = value
+        elif arg == "--ssl-keyfile":
+            keyfile = value
+        elif arg == "--root-path":
+            root_path = value
+        elif arg == "--forwarded-allow-ips":
+            allowed = value
         else:
             raise Error("unknown option " + arg + "\n" + USAGE)
     if len(positional) == 0:
@@ -84,10 +111,17 @@ def serve() raises:
         port,
         workers=workers,
         app_dir=app_dir,
+        config=config,
         loops=loops,
         processes=processes,
         inline=inline,
         require_free_threaded=require,
+        certfile=certfile,
+        keyfile=keyfile,
+        root_path=root_path,
+        proxy_headers=proxy_headers,
+        forwarded_allow_ips=allowed,
+        access_log=access_log,
     )
 
 

@@ -186,7 +186,9 @@ yet.
 10. **Observability.** Each worker keeps its own counters (relaxed
     atomics), totalled by `HttpServer.stats()`. `App.on_response` sees every
     request's status, bytes, duration and completion. `AccessLog` is an
-    application wrapper built on that hook.
+    application wrapper built on that hook. `Request.peer_ip`/`peer_port`
+    come from accept, and `ProxyHeaders` resolves a trusted proxy's
+    `X-Forwarded-For` and `X-Forwarded-Proto`.
 
 ## Where things are
 
@@ -199,7 +201,7 @@ yet.
 | HTTP/1.1 parsing | `mojo_http/http/parser.mojo` |
 | Connections, handles, shutdown | `mojo_http/http/server.mojo` |
 | Applications, router | `mojo_http/http/app.mojo`, `router.mojo` |
-| Static files, access log | `mojo_http/http/static.mojo`, `access_log.mojo` |
+| Static files, access log, proxy headers | `mojo_http/http/static.mojo`, `access_log.mojo`, `proxy.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |
 | HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
 | The ASGI bridge | `mojo_http/asgi/bridge.mojo` (records, the worker endpoint, the host), `bridge_py.mojo` (the Python side), `mojo_http/runtime/notice.mojo` (wakes from other threads) |

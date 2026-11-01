@@ -27,21 +27,26 @@ last (a cancelled request lets go first).
 What an application sees follows the ASGI 3.0 HTTP and lifespan specs
 (`bridge_py.mojo`): `http.request` delivers the whole body at once, a
 response is sent when its last body message arrives (buffered, not
-streamed), WebSocket scopes aren't offered yet, `client` is None, and
-`scheme` is "http". Fields the server owns (Content-Length,
-Transfer-Encoding, Connection) are set by mojo-http, not taken from the
-application. On SIGTERM or SIGINT the server drains (10 s by default)
-while the event loop keeps answering, then the lifespan shutdown runs.
+streamed), and WebSocket scopes aren't offered yet. `client` is the TCP
+peer, or with trusted proxy headers (`ProxyHeaders`, on for 127.0.0.1 by
+default, as in uvicorn) the client `X-Forwarded-For` names, with port 0;
+`scheme` is "https" over TLS, or what a trusted `X-Forwarded-Proto` says;
+the worker resolves both before the request reaches Python. Fields the
+server owns (Content-Length, Transfer-Encoding, Connection) are set by
+mojo-http, not taken from the application. On SIGTERM or SIGINT the
+server drains (10 s by default) while the event loop keeps answering, then
+the lifespan shutdown runs.
 """
 
 from std.atomic import Atomic, Ordering
 from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+from std.os import getenv
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.sys import size_of
 
-from mojo_http.http import App, Endpoint, HttpServer, Request, Response, ServerConfig
+from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.platform.socket import set_nonblocking
 from mojo_http.runtime import Status
@@ -131,6 +136,12 @@ struct _Call(Movable):
     (`post_notice_here`), on the same thread."""
     var queue: Int
     """Its queue (for the C API table)."""
+    var peer: Int
+    """The TCP peer: IPv4 address << 16 | port (0: unknown)."""
+    var fwd_client: String
+    """The client a trusted proxy named (empty: none)."""
+    var fwd_scheme: Int
+    """The scheme a trusted proxy named: 0 (none), SCHEME_HTTP or SCHEME_HTTPS."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -145,6 +156,9 @@ struct _Call(Movable):
         self.resp_body = List[UInt8]()
         self.inline = False
         self.queue = 0
+        self.peer = 0
+        self.fwd_client = String()
+        self.fwd_scheme = 0
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
@@ -213,20 +227,23 @@ struct _Queue(Movable):
     """The worker runs on the event loop's thread (inline mode): the loop
     takes calls after each drive, so no pipe is written."""
     var capi: _CApi
+    var proxy: Int
+    """The trusted proxies (a ProxyHeaders, shared and immutable)."""
 
-    def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool, capi: _CApi):
+    def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool, capi: _CApi, proxy: Int):
         self.lock = Atomic[Int](0)
         self.calls = List[Int]()
         self.read_fd = read_fd
         self.write_fd = write_fd
         self.inline = inline
         self.capi = capi
+        self.proxy = proxy
 
 
 comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
 
 
-def _queues(count: Int, inline: Bool, capi: _CApi) raises -> Int:
+def _queues(count: Int, inline: Bool, capi: _CApi, proxy: Int) raises -> Int:
     """`count` queues side by side, each with a nonblocking pipe."""
     var fds = List[c_int](length=2 * count, fill=0)
     for i in range(count):
@@ -236,7 +253,7 @@ def _queues(count: Int, inline: Bool, capi: _CApi) raises -> Int:
         _ = set_nonblocking(fds[2 * i + 1])
     var m = alloc(Layout[_Queue](count=count))
     for i in range(count):
-        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline, capi))
+        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline, capi, proxy))
     return Int(m^.unsafe_leak())
 
 
@@ -285,8 +302,15 @@ def _begin_call(req: Request) -> Int:
     _append(c[].body, Int(body.unsafe_ptr()), len(body))
     c[].version = 20 if req.is_http2() else (10 if req.version_minor() == 0 else 11)
     var queue = Int(req.param("*asgi").unsafe_ptr())
-    c[].inline = _QueuePtr(unsafe_from_address=queue)[].inline
+    var q = _QueuePtr(unsafe_from_address=queue)
+    c[].inline = q[].inline
     c[].queue = queue
+    c[].peer = (Int(req.peer_ip()) << 16) | req.peer_port()
+    ref proxy = Pointer[ProxyHeaders, ImmUntrackedOrigin](unsafe_from_address=q[].proxy)[]
+    if proxy.active():
+        var said = proxy.resolve(req)
+        c[].fwd_client = said.client.copy()
+        c[].fwd_scheme = said.scheme
     _queue_call(queue, addr)
     return addr
 
@@ -364,7 +388,9 @@ def _copy_bytes(api: _CApi, obj: PythonObject, mut out: List[UInt8]) raises:
 
 def _py_take(queue: PythonObject) raises -> PythonObject:
     """The queued requests, as tuples: (call, method, raw_path, query_string,
-    headers, body, http_version)."""
+    headers, body, http_version, client, scheme). `client` is the TCP
+    peer's address << 16 | port (0: unknown), or (host, 0) from a trusted
+    proxy; `scheme` 0 (the connection's), 1 (http) or 2 (https)."""
     return _take(Int(py=queue))
 
 
@@ -386,6 +412,9 @@ def _take(queue: Int) raises -> PythonObject:
                 _py_bytes(api, base + c[].offs[k + 2], c[].offs[k + 3]),
             ))
         var version = "2" if c[].version == 20 else ("1.0" if c[].version == 10 else "1.1")
+        var client = PythonObject(c[].peer)
+        if c[].fwd_client.byte_length() > 0:
+            client = Python.tuple(PythonObject(c[].fwd_client), 0)
         out.append(Python.tuple(
             call,
             PythonObject(String(_span(base + c[].offs[0], c[].offs[1]))),
@@ -394,6 +423,8 @@ def _take(queue: Int) raises -> PythonObject:
             headers,
             _py_bytes(api, Int(c[].body.unsafe_ptr()), len(c[].body)),
             PythonObject(version),
+            client,
+            c[].fwd_scheme,
         ))
     return out
 
@@ -575,6 +606,33 @@ def _c_poll_fd(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
 # ------------------------------------------------------------------ host
 
 
+def _read_file(path: StringSpan, what: StringSpan) raises -> String:
+    try:
+        with open(String(path), "r") as f:
+            return f.read()
+    except e:
+        raise Error(String("can't read the ", what, " file ", path, ": ", e))
+
+
+def _start_server[A: App](
+    var app: A,
+    host: StringSpan,
+    port: Int,
+    workers: Int,
+    cfg: ServerConfig,
+    on_loop: Bool,
+    cert_pem: StringSpan,
+    key_pem: StringSpan,
+) raises -> HttpServer:
+    if cert_pem.byte_length() > 0:
+        if on_loop:
+            return HttpServer.start_driven_tls(app^, host, port, cert_pem, key_pem, cfg)
+        return HttpServer.start_tls(app^, host, port, cert_pem, key_pem, workers, cfg)
+    if on_loop:
+        return HttpServer.start_driven(app^, host, port, cfg)
+    return HttpServer.start(app^, host, port, workers, cfg)
+
+
 def serve_asgi(
     app: StringSpan,
     host: StringSpan,
@@ -587,6 +645,12 @@ def serve_asgi(
     processes: Int = 1,
     inline: Int = -1,
     require_free_threaded: Bool = False,
+    certfile: StringSpan = "",
+    keyfile: StringSpan = "",
+    root_path: StringSpan = "",
+    proxy_headers: Bool = True,
+    forwarded_allow_ips: StringSpan = "",
+    access_log: Bool = False,
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
@@ -614,7 +678,30 @@ def serve_asgi(
     once the application is imported and once its lifespan startup is done;
     if it's on, a message names the modules that turned it on. With
     `require_free_threaded`, the server refuses to start instead (and on a
-    CPython with a GIL, at once)."""
+    CPython with a GIL, at once).
+
+    With `certfile` and `keyfile` (PEM: the certificate chain, and its
+    unencrypted key), it serves HTTPS: TLS 1.3, with HTTP/2 offered in ALPN
+    unless `config.h2` is off (which also turns off cleartext HTTP/2 with
+    prior knowledge). `root_path` is the path the application is mounted
+    at behind a proxy, as uvicorn's `--root-path`: it starts `path` and
+    `raw_path`, and is the scope's `root_path`.
+
+    `proxy_headers` trusts `X-Forwarded-For` and `X-Forwarded-Proto` from
+    the peers in `forwarded_allow_ips` (addresses and networks, or `*`;
+    empty: `$FORWARDED_ALLOW_IPS`, else 127.0.0.1), as uvicorn does by
+    default. `access_log` writes a line per request to standard output
+    (`AccessLog`)."""
+    if (certfile.byte_length() > 0) != (keyfile.byte_length() > 0):
+        raise Error("TLS needs both a certificate file and a key file")
+    if root_path.byte_length() > 0 and (not root_path.startswith("/") or root_path.endswith("/")):
+        raise Error("the root path must start with / and not end with one: " + String(root_path))
+    var cert_pem = _read_file(certfile, "certificate") if certfile.byte_length() > 0 else String()
+    var key_pem = _read_file(keyfile, "key") if keyfile.byte_length() > 0 else String()
+    var allowed = String(forwarded_allow_ips)
+    if allowed.byte_length() == 0:
+        allowed = getenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    var proxy = ProxyHeaders(allowed) if proxy_headers else ProxyHeaders()
     if processes > 1 and not is_child():
         supervise(processes)
         return
@@ -639,18 +726,30 @@ def serve_asgi(
     var on_loop = inline == 1 or (inline == -1 and not (free_threaded and workers > 1))
     var count = 1 if on_loop else (loops if loops > 0 else (workers if free_threaded else 1))
     count = max(1, min(count, workers))
-    var queues = _queues(count, on_loop, _CApi.load())
-    var server = HttpServer.start_driven(AsgiApp(queues, 1), host, port, cfg) if on_loop else HttpServer.start(
-        AsgiApp(queues, count), host, port, workers, cfg
-    )
+    # Read by every worker for the life of the process, like the queues.
+    var pm = alloc(Layout[ProxyHeaders].single())
+    pm.unsafe_ptr().unsafe_write(proxy.copy())
+    var proxy_addr = Int(pm^.unsafe_leak())
+    var queues = _queues(count, on_loop, _CApi.load(), proxy_addr)
+    var asgi = AsgiApp(queues, 1 if on_loop else count)
+    var server: HttpServer
+    if access_log:
+        # A line at once: a quiet server's lines would otherwise wait.
+        server = _start_server(AccessLog(asgi^, flush_bytes=0, proxy=proxy), host, port, workers, cfg, on_loop, cert_pem, key_pem)
+    else:
+        server = _start_server(asgi^, host, port, workers, cfg, on_loop, cert_pem, key_pem)
+    var tls = " (TLS)" if cert_pem.byte_length() > 0 else ""
     if on_loop:
-        print("mojo_http listening on", host, "port", server.port(), "on the event loop's thread, serving", app, flush=True)
+        print("mojo_http listening on", host, "port", String(server.port()) + tls, "on the event loop's thread, serving", app, flush=True)
     else:
         print(
-            "mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s) and", count,
+            "mojo_http listening on", host, "port", String(server.port()) + tls, "with", workers, "worker(s) and", count,
             "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
             flush=True,
         )
+    var options = Python.dict()
+    options["scheme"] = PythonObject("https" if cert_pem.byte_length() > 0 else "http")
+    options["root_path"] = PythonObject(String(root_path))
     var handles = Python.list()
     for i in range(count):
         var q = _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())
@@ -664,6 +763,7 @@ def serve_asgi(
             server.port(),
             grace_ms,
             on_loop,
+            options,
         )
     except e:
         # The Python side failed, usually because the application didn't

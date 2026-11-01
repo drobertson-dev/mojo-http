@@ -53,6 +53,9 @@ struct IoSource(Movable):
     """Bytes of the current `write_all` already sent. Operation progress lives
     here, not in coroutine locals: awaitables carry only a status code across
     their suspension (docs/ASYNC-ENVELOPE.md)."""
+    var peer: Int
+    """An accepted connection's peer: its IPv4 address (host order) << 16
+    | its port; 0 if unknown."""
 
     def __init__(out self):
         self.gen = 1
@@ -74,6 +77,7 @@ struct IoSource(Movable):
         self.borrowed = False
         self.has_write = False
         self.w_done = 0
+        self.peer = 0
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -155,6 +159,7 @@ struct IoDriver(Movable):
         s[].borrowed = borrowed
         s[].has_write = want_write
         s[].w_done = 0
+        s[].peer = 0
         s[].executor = executor
         if not self.poller.register(fd, addr, want_write):
             self._recycle(addr)

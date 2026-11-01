@@ -2,8 +2,8 @@
 
 `mojo_http.asgi` serves a Python ASGI application with mojo-http:
 - **Frameworks:** FastAPI, Starlette, or Django with its ASGI handler.
-- **HTTP** runs in mojo-http's workers: HTTP/1.1, HTTP/2, timeouts,
-  limits, graceful shutdown.
+- **HTTP** runs in mojo-http's workers: HTTP/1.1, HTTP/2, TLS 1.3,
+  timeouts, limits, graceful shutdown.
 - **The application** runs in CPython, unchanged.
 
 From the application's own Python environment, as uvicorn is run:
@@ -31,11 +31,21 @@ options:
   implies `--require-free-threaded`.
 - **`--require-free-threaded`:** refuse to serve unless the GIL is off
   ([the GIL check](#the-gil-check)).
+- **`--ssl-certfile FILE --ssl-keyfile FILE`:** HTTPS
+  ([below](#https-http2-proxies-and-the-access-log)).
+- **`--http2` / `--no-http2`:** HTTP/2, on by default.
+- **`--root-path PATH`:** where a proxy mounts the application, as in
+  uvicorn.
+- **`--proxy-headers` / `--no-proxy-headers`, `--forwarded-allow-ips
+  LIST`:** take the client and scheme from a trusted proxy. On by default
+  for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
+- **`--access-log`:** a line per request on standard output. Off by default;
+  uvicorn's is on.
 - **`--server PATH`:** the `asgi_server` program. The default is
   `$MOJO_HTTP_ASGI_SERVER`, else `build/asgi_server` in the checkout the
   launcher was installed from (editable).
 
-Options it doesn't have (`--reload`, `--root-path`, ...) are refused.
+Options it doesn't have (`--reload`, `--log-level`, ...) are refused.
 
 What it does:
 1. **It finds the running interpreter's shared libpython**, which the
@@ -85,10 +95,12 @@ they combine:
 `pixi run asgi-check` serves FastAPI itself through the bridge. All 42
 answers of [the API checks](API.md#compatibility-with-fastapi) are FastAPI's
 exactly, the OpenAPI document included. It also runs a raw ASGI
-application through 23 checks of what the bridge gives and takes. It then
+application through 25 checks of what the bridge gives and takes. It then
 runs both again through the launcher, from a venv, along with failures that
 must stop the server: an application that doesn't import, a failed
-lifespan startup, and the GIL checks.
+lifespan startup, and the GIL checks. Last come the server options
+(`tests/asgi/options_check.py`): HTTPS with HTTP/2, a root path, trusted
+and untrusted proxies, and the access log.
 
 ## Which Python
 
@@ -218,11 +230,58 @@ ASGI 3.0, the HTTP and lifespan protocols:
   before completing startup is taken not to support it. Its `state`
   reaches every request's scope. An application that sends
   `lifespan.startup.failed` stops the server, with an error.
-- **The scope's** `client` is None, `scheme` is "http", and `root_path` is
-  empty. `http_version` is "1.0", "1.1" or "2".
+- **The scope's** `client` is the TCP peer, `(host, port)`, or the client
+  a trusted proxy names, `(host, 0)` ([below](#https-http2-proxies-and-the-access-log)).
+  `scheme` is "http" or "https", and `http_version` "1.0", "1.1" or "2".
+  `root_path` is `--root-path`'s, and starts `path` and `raw_path` too.
 - **Stopping:** on SIGTERM or SIGINT the server drains, for 10 seconds at
   most. The event loop keeps answering until the last connection closes,
   then the lifespan shutdown runs. A second signal stops at once.
+
+## HTTPS, HTTP/2, proxies and the access log
+
+These are the server's own, for any mojo-http application. The launcher
+passes them on; `serve_asgi` takes them as arguments.
+- **HTTPS:** `--ssl-certfile` and `--ssl-keyfile` (`certfile`, `keyfile`)
+  take a PEM certificate chain and its unencrypted key, ECDSA P-256 or RSA.
+  The server speaks TLS 1.3 only, with mojo-http's own implementation
+  ([PROTOCOLS.md](PROTOCOLS.md#tls-13-rfc-8446-server-side)), and `asgi_server` links AWS-LC's libcrypto for it
+  (`pixi run build-examples` does).
+- **HTTP/2:** offered first in TLS's ALPN, and accepted in cleartext from a
+  client that starts with the HTTP/2 preface (prior knowledge, as
+  `curl --http2-prior-knowledge` does). `--no-http2` (`config.h2 = False`)
+  turns both off.
+- **`--root-path /api`:** for an application behind a proxy that forwards
+  `/api/...` as `/...`. The application sees `path` `/api/...`, and
+  `root_path` `/api`, as in uvicorn, so the URLs it generates include it.
+- **Proxy headers.** On by default, as in uvicorn: when the TCP peer is in
+  `--forwarded-allow-ips` (default `$FORWARDED_ALLOW_IPS`, else 127.0.0.1;
+  addresses, networks such as `10.0.0.0/8`, or `*` for every peer):
+  - **`X-Forwarded-For`:** the client is its rightmost address that isn't
+    a trusted proxy (each proxy appends the address it got the request
+    from), or the leftmost if all are; port 0. A malformed address
+    anywhere in it discards the whole header.
+  - **`X-Forwarded-Proto`:** `http` or `https` sets the scheme, if there's
+    one such field.
+
+  The worker resolves both before the request reaches Python
+  (`mojo_http/http/proxy.mojo`, `ProxyHeaders`); the policy follows
+  mojo-native-http's runner. `--no-proxy-headers` ignores them. The
+  listener is IPv4, so IPv6 entries in the list never match; a forwarded
+  client may be IPv6.
+- **The access log** (`--access-log`) is mojo-http's `AccessLog`: a line
+  per request on standard output, written when the server is done with
+  it. The client comes first, as the scope has it:
+
+  ```
+  127.0.0.1:57659 GET /scope/x?q=1 HTTP/1.1 200 331B 0.258ms
+  203.0.113.7 GET /scope HTTP/2 200 338B 0.178ms
+  ```
+
+  The duration runs from when the request's head was parsed. Each line is
+  written at once, a system call per request: on one core, FastAPI's CPU
+  per request goes from about 60 us to 61-64. The client and the proxy
+  check cost nothing measurable ([bench/README.md](../bench/README.md#server-options-what-they-cost-2026-11-01)).
 
 ## Performance
 
@@ -278,4 +337,4 @@ use a second core, and inline still matches it on one: at 64 connections,
 - **No streaming:** request bodies arrive whole and responses are
   buffered, so server-sent events and long downloads don't stream.
 - **No WebSocket scopes** yet.
-- **`scheme` and `client`:** not filled in yet.
+- **IPv4 only:** the listener, and so `client`, is IPv4.

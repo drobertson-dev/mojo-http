@@ -48,6 +48,9 @@ def main():
     check("scope: query_string as sent", seen["query_string"] == "x=1&y=%2F", seen["query_string"])
     check("scope: http_version", seen["http_version"] == "1.1", seen["http_version"])
     check("scope: scheme", seen["scheme"] == "http", seen["scheme"])
+    check("scope: root_path empty", seen["root_path"] == "", seen["root_path"])
+    client = seen["client"]
+    check("scope: client is the peer", client[0] == "127.0.0.1" and isinstance(client[1], int) and client[1] > 0, str(client))
     names = [n for n, _ in seen["headers"]]
     check("scope: header names lowercased", "x-mixed-case" in names and all(n == n.lower() for n in names), str(names))
     check("scope: header values kept", ["x-mixed-case", "V"] in seen["headers"], str(seen["headers"]))

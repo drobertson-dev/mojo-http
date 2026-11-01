@@ -53,6 +53,30 @@ def parser():
         help="refuse to serve unless the GIL is off once the application has been imported and has "
         "started (an extension module that doesn't declare it can run without the GIL turns it on)",
     )
+    p.add_argument("--ssl-certfile", metavar="FILE", help="serve HTTPS (TLS 1.3) with this PEM certificate chain")
+    p.add_argument("--ssl-keyfile", metavar="FILE", help="the certificate's unencrypted PEM private key")
+    p.add_argument(
+        "--http2", action=argparse.BooleanOptionalAction, default=True,
+        help="HTTP/2: offered in TLS's ALPN, and taken in cleartext with prior knowledge (default: on)",
+    )
+    p.add_argument(
+        "--root-path", default="",
+        help="the path the application is mounted at behind a proxy that strips it, as uvicorn's",
+    )
+    p.add_argument(
+        "--proxy-headers", action=argparse.BooleanOptionalAction, default=True,
+        help="take the client and scheme from X-Forwarded-For and X-Forwarded-Proto, from the peers in "
+        "--forwarded-allow-ips (default: on, as in uvicorn)",
+    )
+    p.add_argument(
+        "--forwarded-allow-ips", metavar="LIST",
+        help="trusted proxies: comma-separated IP addresses and networks, or '*' "
+        "(default: $FORWARDED_ALLOW_IPS, else 127.0.0.1)",
+    )
+    p.add_argument(
+        "--access-log", action=argparse.BooleanOptionalAction, default=False,
+        help="a line per request on standard output (default: off)",
+    )
     p.add_argument(
         "--server", metavar="PATH",
         help=f"mojo-http's asgi_server program (default: ${SERVER_ENV}, else build/asgi_server in the "
@@ -117,6 +141,10 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if args.workers < 1:
         sys.exit("mojo-http: --workers must be 1 or more")
+    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
+        sys.exit("mojo-http: HTTPS needs both --ssl-certfile and --ssl-keyfile")
+    if args.root_path and (not args.root_path.startswith("/") or args.root_path.endswith("/")):
+        sys.exit("mojo-http: --root-path must start with / and not end with one")
     threads = args.worker_mode == "thread"
     if threads and not sysconfig.get_config_var("Py_GIL_DISABLED"):
         sys.exit(
@@ -154,6 +182,18 @@ def main(argv=None):
         command += ["--workers", "1", "--processes", str(args.workers)]
     if threads or args.require_free_threaded:
         command.append("--require-free-threaded")
+    if args.ssl_certfile:
+        command += ["--ssl-certfile", args.ssl_certfile, "--ssl-keyfile", args.ssl_keyfile]
+    if not args.http2:
+        command.append("--no-http2")
+    if args.root_path:
+        command += ["--root-path", args.root_path]
+    if not args.proxy_headers:
+        command.append("--no-proxy-headers")
+    if args.forwarded_allow_ips is not None:
+        command += ["--forwarded-allow-ips", args.forwarded_allow_ips]
+    if args.access_log:
+        command.append("--access-log")
     sys.stdout.flush()
     sys.stderr.flush()
     os.execve(server, command, environ)

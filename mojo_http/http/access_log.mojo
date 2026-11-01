@@ -3,19 +3,26 @@
     serve(AccessLog(app^), "0.0.0.0", 8080)            # to stdout
     serve(AccessLog(app^, "access.log"), "0.0.0.0", 8080)
 
-    GET /users/42 HTTP/1.1 200 8B 0.214ms
-    POST /upload HTTP/2 200 14B 31.5ms
-    GET /events HTTP/1.1 200 70B 1001.2ms aborted
+    192.0.2.10:51544 GET /users/42 HTTP/1.1 200 8B 0.214ms
+    192.0.2.10:51544 POST /upload HTTP/2 200 14B 31.5ms
+    203.0.113.7 GET /events HTTP/1.1 200 70B 1001.2ms aborted
 
-Each worker keeps its own buffer and writes it out once it holds 16 kB, a
-second after the last write, and when the worker stops, so logging costs a
-memory copy per request, not a system call. Lines from different workers
+The client comes first: the TCP peer's address and port, or, with `proxy`
+trusting that peer, the client its `X-Forwarded-For` names (no port).
+
+Each worker keeps its own buffer and writes it out once it holds
+`flush_bytes` (16 kB), a second after the last write, and when the worker
+stops, so logging costs a memory copy per request, not a system call. A
+quiet server's last lines therefore wait for the next request or the stop;
+`flush_bytes=0` writes each line at once. Lines from different workers
 interleave whole (each write is a whole number of lines, appended).
 """
 
 from mojo_http.platform.file import close_fd, open_append, write_all
+from mojo_http.platform.socket import format_ipv4
 
 from .app import App, Endpoint, ResponseInfo
+from .proxy import ProxyHeaders
 from .server import Request
 
 comptime _FLUSH_BYTES = 16 * 1024
@@ -29,13 +36,23 @@ struct AccessLog[A: App](App):
     var fd: Int
     var buf: List[UInt8]
     var flushed_at: Int
+    var flush_bytes: Int
+    var proxy: ProxyHeaders
 
-    def __init__(out self, var app: Self.A, path: StringSpan = ""):
+    def __init__(
+        out self,
+        var app: Self.A,
+        path: StringSpan = "",
+        flush_bytes: Int = _FLUSH_BYTES,
+        proxy: ProxyHeaders = ProxyHeaders(),
+    ):
         self.app = app^
         self.path = String(path)
         self.fd = 1
         self.buf = List[UInt8]()
         self.flushed_at = 0
+        self.flush_bytes = flush_bytes
+        self.proxy = proxy.copy()
 
     def endpoint(mut self, req: Request) -> Endpoint:
         return self.app.endpoint(req)
@@ -43,7 +60,7 @@ struct AccessLog[A: App](App):
     def start(mut self, worker: Int):
         if self.path.byte_length() > 0:
             self.fd = open_append(self.path)
-        self.buf = List[UInt8](capacity=_FLUSH_BYTES + 512)
+        self.buf = List[UInt8](capacity=self.flush_bytes + 512)
         self.app.start(worker)
 
     def stop(mut self):
@@ -54,6 +71,14 @@ struct AccessLog[A: App](App):
         self.app.stop()
 
     def on_response(mut self, req: Request, info: ResponseInfo):
+        var forwarded = String()
+        if self.proxy.active():
+            forwarded = self.proxy.resolve(req).client.copy()
+        if forwarded.byte_length() > 0:
+            self._add(forwarded)
+        else:
+            self._add(String(format_ipv4(req.peer_ip()), ":", req.peer_port()))
+        self._add(" ")
         self._add(req.method())
         self._add(" ")
         self._add(req.target())
@@ -63,7 +88,7 @@ struct AccessLog[A: App](App):
             self._add(" aborted")
         self.buf.append(10)
         var now = req.context().now_ns()
-        if len(self.buf) >= _FLUSH_BYTES or now - self.flushed_at >= _FLUSH_NS:
+        if len(self.buf) >= self.flush_bytes or now - self.flushed_at >= _FLUSH_NS:
             self._flush()
             self.flushed_at = now
         self.app.on_response(req, info)
