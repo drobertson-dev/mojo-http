@@ -15,8 +15,8 @@ to complete (a 500 before its start, an abort after it).
   the cases that read the fixture's state (a later request on another
   connection, which may reach another process) are not_run.
 - `--capabilities`: the optional behaviour the server has, comma-separated
-  (default: all): `asgi.lifespan_per_loop`, `asgi.streaming`. A case
-  needing one that's missing is unsupported.
+  (default: all): `asgi.lifespan_per_loop`, `asgi.streaming`,
+  `asgi.websocket`. A case needing one that's missing is unsupported.
 
 Standard library only. Results follow tests/asgi/results.py. FastAPI's own
 behaviour through the bridge is checked by tests/api/api_check.py --exact,
@@ -40,8 +40,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # run with -I, which leaves it out
 
 from results import NotRun, Results, run  # noqa: E402
+from wsclient import Closed, WsClient  # noqa: E402
 
-OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming"}
+OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "asgi.websocket"}
 TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
 
 
@@ -269,6 +270,7 @@ def checks(r):
         got = path_of(b"/scope/a%2525")
         r.check("http.path.escape_once", got == "/scope/a%25", str(got))
     targets(r, srv)
+    websockets(r, srv, caps)
 
     with r.guard("http.status.204"):
         status, _, _, data = srv.request("GET", "/no-body")
@@ -309,6 +311,178 @@ def targets(r, srv):
             r.check(name, status == 200 and seen["raw_path"] == path and seen["query_string"] == query
                     and seen["path"] == urllib.parse.unquote(path),
                     f"{status} {seen.get('raw_path')!r} {seen.get('query_string')!r} {seen.get('path')!r}")
+
+
+WS_CASES = [
+    "websocket.scope", "websocket.echo_text", "websocket.echo_binary", "websocket.fragments",
+    "websocket.ping", "websocket.subprotocol", "websocket.no_subprotocol", "websocket.accept_headers",
+    "websocket.deny_403", "websocket.fail_before_accept_500", "websocket.return_before_accept_500",
+    "websocket.fail_after_accept_1011", "websocket.return_after_accept_1000", "websocket.app_close",
+    "websocket.client_close", "websocket.client_drop_1006", "websocket.send_after_disconnect",
+    "websocket.misuse_raises", "websocket.backpressure", "websocket.bad_handshake",
+]
+
+
+def websockets(r, srv, caps):
+    """ASGI WebSocket scopes: the scope, messages both ways, the accept and
+    its alternatives (403 for a close before it, 500 for a failure), how
+    each side's close reaches the other, the errors send() raises, and a
+    bounded send buffer."""
+    if "asgi.websocket" not in caps:
+        for case in WS_CASES:
+            r.unsupported(case, "the server has no WebSocket scopes")
+        return
+
+    def ws(path, extra=b""):
+        return WsClient(srv.socket(), path, extra)
+
+    with r.guard("websocket.scope"):
+        c = ws("/ws/scope/a%20b?x=1", b"Sec-WebSocket-Protocol: chat, v2\r\n")
+        op, data = c.message()
+        seen = json.loads(data)
+        want = {"type": "websocket", "http_version": "1.1", "scheme": "wss" if srv.tls else "ws",
+                "path": "/ws/scope/a b", "raw_path": "/ws/scope/a%20b", "query_string": "x=1", "root_path": "",
+                "subprotocols": ["chat", "v2"], "state": "yes"}
+        got = {k: seen.get(k) for k in want}
+        spec = tuple(int(p) for p in seen["asgi"].get("spec_version", "2.0").split("."))
+        r.check("websocket.scope", c.status == 101 and got == want and seen["asgi"]["version"] == "3.0"
+                and spec >= (2, 3) and seen["client"][0] == "127.0.0.1"
+                and ["sec-websocket-protocol", "chat, v2"] in seen["headers"], str(seen))
+        c.s.close()
+
+    def echo(case, op, payloads):
+        with r.guard(case):
+            c = ws("/ws/echo/" + case.split(".")[1])
+            got = []
+            for p in payloads:
+                c.send(op, p)
+                got.append(c.message())
+            c.close(1000)
+            end = c.message()
+            r.check(case, got == [(op, p) for p in payloads] and end[0] == 8,
+                    f"{[(o, len(p)) for o, p in got]} then {end}")
+            c.s.close()
+    echo("websocket.echo_text", 1, [b"", b"hello", "caf\u00e9 \U0001F600".encode(), b"t" * 70000])
+    echo("websocket.echo_binary", 2, [b"", bytes(range(256)), b"\x00" * 126, b"b" * (1024 * 1024)])
+    with r.guard("websocket.fragments"):
+        c = ws("/ws/echo/fragments")
+        c.send(1, b"frag", fin=False)
+        c.send(0, b"ment", fin=False)
+        c.send(9, b"between")  # a ping between the fragments
+        c.send(0, b"ed", fin=True)
+        got = c.message()
+        c.close()
+        r.check("websocket.fragments", got == (1, b"fragmented"), str(got))
+        c.s.close()
+    with r.guard("websocket.ping"):
+        c = ws("/ws/echo/ping")
+        c.send(9, b"are you there")
+        fin, op, payload = c.frame()
+        c.close()
+        r.check("websocket.ping", (op, payload) == (10, b"are you there"), f"{op} {payload!r}")
+        c.s.close()
+    with r.guard("websocket.subprotocol"):
+        c = ws("/ws/echo/subprotocol?protocol=v2", b"Sec-WebSocket-Protocol: chat, v2\r\n")
+        r.check("websocket.subprotocol", c.status == 101 and c.field("sec-websocket-protocol") == "v2",
+                f"{c.status} {c.fields}")
+        c.s.close()
+    with r.guard("websocket.no_subprotocol"):
+        c = ws("/ws/echo/no_subprotocol", b"Sec-WebSocket-Protocol: chat\r\n")
+        r.check("websocket.no_subprotocol", c.status == 101 and c.field("sec-websocket-protocol") is None,
+                f"{c.status} {c.fields}")
+        c.s.close()
+    with r.guard("websocket.accept_headers"):
+        c = ws("/ws/headers")
+        r.check("websocket.accept_headers", c.status == 101 and c.field("x-ws") == "yes"
+                and c.field("set-cookie") == "a=1", f"{c.status} {c.fields}")
+        c.s.close()
+    for case, path, status in (("websocket.deny_403", "/ws/deny", 403),
+                               ("websocket.fail_before_accept_500", "/ws/fail-before", 500),
+                               ("websocket.return_before_accept_500", "/ws/return-before", 500)):
+        with r.guard(case):
+            c = ws(path)
+            r.check(case, c.status == status, f"{c.status} {c.fields}")
+            c.s.close()
+    for case, path, code in (("websocket.fail_after_accept_1011", "/ws/fail-after", 1011),
+                             ("websocket.return_after_accept_1000", "/ws/return-after", 1000)):
+        with r.guard(case):
+            c = ws(path)
+            end = c.message()
+            r.check(case, c.status == 101 and end == (8, (code, "")), f"{c.status} {end}")
+            c.s.close()
+    # The application closes (4001, a reason), then hears the client's.
+    with r.guard("websocket.app_close"):
+        c = ws("/ws/close/app_close")
+        first, end = c.message(), c.message()
+        c.close(4001)
+        seen = srv.seen("app_close")
+        r.check("websocket.app_close", first == (1, b"bye") and end == (8, (4001, "done here"))
+                and seen == ["websocket.disconnect", 4001] and c.eof(), f"{first} {end} {seen}")
+        c.s.close()
+    # The client closes: the application's websocket.disconnect has its
+    # code and reason (spec 2.5), and the server answers the close.
+    with r.guard("websocket.client_close"):
+        c = ws("/ws/echo/client_close")
+        c.close(4002, "see you".encode())
+        end = c.message()
+        seen = srv.seen("client_close")
+        r.check("websocket.client_close", end[0] == 8 and end[1][0] == 4002 and seen == [4002, "see you"],
+                f"{end} {seen}")
+        c.s.close()
+    with r.guard("websocket.client_drop_1006"):
+        c = ws("/ws/echo/client_drop_1006")
+        c.send(1, b"x")
+        c.message()
+        c.s.close()  # no close frame
+        seen = srv.seen("client_drop_1006")
+        r.check("websocket.client_drop_1006", seen == [1006, ""], str(seen))
+    with r.guard("websocket.send_after_disconnect"):
+        c = ws("/ws/after-close/send_after_disconnect")
+        c.close(1000)
+        c.message()
+        seen = srv.seen("send_after_disconnect")
+        r.check("websocket.send_after_disconnect", isinstance(seen, list) and seen[0] == "websocket.disconnect"
+                and seen[1] != "sent", str(seen))
+        c.s.close()
+    # A subprotocol not offered, a sec-websocket-protocol field, a message
+    # past 1 MiB, a send with neither text nor bytes, close code 1005, a
+    # 124-byte reason: each raises ValueError.
+    with r.guard("websocket.misuse_raises"):
+        c = ws("/ws/errors")
+        op, data = c.message()
+        r.check("websocket.misuse_raises", json.loads(data) == ["ValueError"] * 6, data.decode())
+        c.s.close()
+    # A client that reads nothing: the application's sends stop at a
+    # bounded backlog, and go on once it reads.
+    with r.guard("websocket.backpressure"):
+        if srv.processes > 1:
+            raise NotRun("the fixture's state is per process")
+        c = ws("/ws/push/backpressure?n=600")
+        c.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        time.sleep(1.0)
+        stalled = srv.seen("backpressure")
+        got = 0
+        while True:
+            op, data = c.message()
+            if op == 8:
+                break
+            got += 1
+        r.check("websocket.backpressure", stalled is not None and stalled < 512 and got == 600,
+                f"{stalled} sent of 600 while the client read nothing; then {got} read")
+        c.s.close()
+    # An invalid handshake (no key) never reaches the application.
+    with r.guard("websocket.bad_handshake"):
+        s = srv.socket()
+        s.sendall(b"GET /ws/echo/bad HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  + b"Sec-WebSocket-Version: 13\r\n\r\n")
+        status, _ = read_response(s.makefile("rb"))
+        s2 = srv.socket()
+        s2.sendall(b"GET /ws/echo/bad HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   + b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n")
+        status2, _ = read_response(s2.makefile("rb"))
+        r.check("websocket.bad_handshake", status == 400 and status2 == 426, f"{status} {status2}")
+        s.close()
+        s2.close()
 
 
 def read_response(reader):

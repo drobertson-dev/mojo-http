@@ -5,6 +5,7 @@
 # are tests/ws/ws_check.py (`pixi run ws-check`).
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.time import monotonic
 
 from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router
 from mojo_http.http.buffer import ByteBuf
@@ -86,9 +87,37 @@ __async def echo(req: Request, res: Response) -> Int:
             return 0
 
 
+__async def report(req: Request, res: Response) -> Int:
+    """Decides before accepting (`check`, `offered`: the last subprotocol
+    offered), then reads to the end and writes `end_code()` to the Int at
+    the query's address."""
+    var ws = res.websocket()
+    if ws.check() != 0:
+        return 0  # its 400 or 426 goes out
+    var names = List[UInt8]()
+    var lens = List[Int]()
+    ws.offered(names, lens)
+    var proto = String()
+    if len(lens) > 0:
+        var at = len(names) - lens[len(lens) - 1]
+        for i in range(at, len(names)):
+            proto += chr(Int(names[i]))
+    if __await ws.accept(proto) != 0:
+        return 1
+    while True:
+        if __await ws.receive() < 0:
+            break
+    var cell = 0
+    for b in req.query().as_bytes()[5:]:  # cell=ADDR
+        cell = cell * 10 + Int(b) - 48
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[] = ws.end_code()
+    return 0
+
+
 def start() raises -> HttpServer:
     var r = Router()
     r.get[echo]("/ws")
+    r.get[report]("/report")
     return HttpServer.start(r^, "127.0.0.1", 0, workers=1)
 
 
@@ -177,6 +206,24 @@ def session(port: Int, frames: List[UInt8]) -> Tuple[String, List[UInt8]]:
     return (String(unsafe_from_utf8=Span(raw)[0:end]), rest^)
 
 
+def raw_session(port: Int, head: String, frames: List[UInt8]) -> String:
+    """Send `head` and `frames`; everything back, as text up to the frames."""
+    var req = List[UInt8]()
+    for b in head.as_bytes():
+        req.append(b)
+    for i in range(len(frames)):
+        req.append(frames[i])
+    var rt = Runtime()
+    var raw = rt.block_on(exchange(port, Int(req.unsafe_ptr()), len(req)))
+    _ = req^
+    var text = String()
+    for i in range(len(raw)):
+        if raw[i] >= 128:
+            break
+        text += chr(Int(raw[i]))
+    return text
+
+
 def bytes_of(xs: List[Int]) -> List[UInt8]:
     var out = List[UInt8]()
     for i in range(len(xs)):
@@ -221,6 +268,49 @@ def test_plain_get_is_400() raises:
     _ = server.join()
     var text = String(unsafe_from_utf8=Span(raw))
     assert_true(text.startswith("HTTP/1.1 400 Bad Request\r\n"), text)
+
+
+def test_check_offered_and_end_code() raises:
+    var server = start()
+    var p = server.port()
+    var cell = List[Int](length=1, fill=-1)
+    var addr = Int(cell.unsafe_ptr())
+    var head = String(
+        "GET /report?cell=", addr, " HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    )
+    var codes = List[Int]()
+    # The peer's close, 4000; an unmasked frame (the core closes with 1002);
+    # the connection ending without a close (1006).
+    var frames = [bytes_of([0x88, 0x82, 0, 0, 0, 0, 0x0F, 0xA0]), bytes_of([0x81, 0x01, 0x68]), List[UInt8]()]
+    var accepted = String()
+    for k in range(len(frames)):
+        cell[0] = -1
+        var got = raw_session(p, head + "Sec-WebSocket-Protocol: a, b\r\n\r\n", frames[k])
+        if k == 0:
+            accepted = got
+        var deadline = monotonic() + 2_000_000_000
+        while cell[0] == -1 and monotonic() < deadline:
+            pass
+        codes.append(cell[0])
+    var bad = raw_session(p, String("GET /report?cell=0 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"), List[UInt8]())
+    var old = raw_session(
+        p,
+        String(
+            "GET /report?cell=0 HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n",
+        ),
+        List[UInt8](),
+    )
+    server.stop()
+    _ = server.join()
+    _ = cell^
+    assert_true(accepted.find("Sec-WebSocket-Protocol: b\r\n") != -1, accepted)  # the last offered
+    assert_equal(codes[0], 4000)
+    assert_equal(codes[1], 1002)
+    assert_equal(codes[2], 1006)
+    assert_true(bad.startswith("HTTP/1.1 400 "), bad)  # check() refused it, nothing sent before
+    assert_true(old.startswith("HTTP/1.1 426 ") and old.find("Sec-WebSocket-Version: 13\r\n") != -1, old)
 
 
 def main() raises:

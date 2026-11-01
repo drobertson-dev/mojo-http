@@ -29,7 +29,10 @@ What an application sees follows the ASGI 3.0 HTTP and lifespan specs
 comes in one `http.request`, a larger one in pieces as the application
 asks (`_asgi_reader`); a response in one message goes out whole, one with
 `more_body` piece by piece, with a bounded send buffer (`_OUT_HIGH`).
-WebSocket scopes aren't offered yet. `client` is the TCP
+A WebSocket request runs its own task (`_asgi_websocket`): mojo-http's
+WebSocket support checks the handshake, frames, answers pings and closes;
+the application's accept, messages and close are carried out in order,
+and a reader task reads one message ahead of it. `client` is the TCP
 peer, or with trusted proxy headers (`ProxyHeaders`, on for 127.0.0.1 by
 default, as in uvicorn) the client `X-Forwarded-For` names, with port 0;
 `scheme` is "https" over TLS, or what a trusted `X-Forwarded-Proto` says;
@@ -49,10 +52,13 @@ from std.python._cpython import PyObjectPtr
 from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
+from mojo_http.http.parser import utf8_valid
 from mojo_http.http.server import ERR_TOO_LARGE
+from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
 from mojo_http.platform.socket import set_nonblocking
 from mojo_http.runtime import Status, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, RawTask, raw_cancel
+from mojo_http.runtime.io import ERR_CANCELLED
 from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
@@ -65,6 +71,8 @@ from .processes import is_child, supervise
 comptime _BytesFrom = def(Int, Int) thin abi("C") -> PyObjectPtr
 comptime _BytesPtr = def(PyObjectPtr) thin abi("C") -> Int
 comptime _IncRef = def(PyObjectPtr) thin abi("C") -> None
+comptime _StrFrom = def(Int, Int, Int) thin abi("C") -> PyObjectPtr
+comptime _StrUtf8 = def(PyObjectPtr, Int) thin abi("C") -> Int
 
 
 @fieldwise_init
@@ -76,6 +84,10 @@ struct _CApi(ImplicitlyCopyable, Movable):
     var bytes_ptr: _BytesPtr
     var bytes_size: _BytesPtr
     var incref: _IncRef
+    var str_from: _StrFrom
+    """A str from UTF-8 (valid: the WebSocket's text, checked natively)."""
+    var str_utf8: _StrUtf8
+    """A str's UTF-8 and its length, no copy (CPython caches it)."""
 
     @staticmethod
     def load() raises -> Self:
@@ -87,6 +99,8 @@ struct _CApi(ImplicitlyCopyable, Movable):
             _as[_BytesPtr](_symbol(handle, "PyBytes_AsString")),
             _as[_BytesPtr](_symbol(handle, "PyBytes_Size")),
             _as[_IncRef](_symbol(handle, "Py_IncRef")),
+            _as[_StrFrom](_symbol(handle, "PyUnicode_DecodeUTF8")),
+            _as[_StrUtf8](_symbol(handle, "PyUnicode_AsUTF8AndSize")),
         )
 
 
@@ -186,6 +200,39 @@ struct _Call(Movable):
     """Python failed after the response started: abandon it."""
     var ev_queued: Bool
     """An event for this record is on the queue, not yet taken."""
+    # WebSockets (`_asgi_websocket`), under `lock` too. The reader puts a
+    # message in `in_data` (`in_kind` says which kind), or the end in
+    # `end_code` and `end_reason`; Python's messages queue in `out_queue`,
+    # a kind and a length each in `out_kinds`.
+    var ws: Bool
+    var protos: List[UInt8]
+    var proto_lens: List[Int]
+    """The subprotocols the client offered, back to back."""
+    var max_message: Int
+    var in_kind: Int
+    var end_code: Int
+    var end_reason: List[UInt8]
+    var ws_accept: Bool
+    """Python accepted (the subprotocol in `ws_proto`, fields in `fields`)..."""
+    var ws_accepted: Bool
+    """...and the worker sent the 101."""
+    var ws_proto: List[UInt8]
+    var ws_ended: Bool
+    """The reader saw the end (`end_code`), or the accept failed."""
+    var ws_failed: Bool
+    """The application failed after accepting: close with 1011."""
+    var out_kinds: List[Int]
+    var work_kinds: List[Int]
+    var work_at: Int
+    """The next message's offset in `out_work`..."""
+    var work_k: Int
+    """...and its pair in `work_kinds`."""
+    var close_code: Int
+    """Python's close (0: none asked), with `close_reason`."""
+    var close_reason: List[UInt8]
+    var close_done: Bool
+    var done_notice: Notice
+    """The reader posts it as it exits."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -226,6 +273,26 @@ struct _Call(Movable):
         self.out_done = False
         self.out_abort = False
         self.ev_queued = False
+        self.ws = False
+        self.protos = List[UInt8]()
+        self.proto_lens = List[Int]()
+        self.max_message = 0
+        self.in_kind = 0
+        self.end_code = 0
+        self.end_reason = List[UInt8]()
+        self.ws_accept = False
+        self.ws_accepted = False
+        self.ws_proto = List[UInt8]()
+        self.ws_ended = False
+        self.ws_failed = False
+        self.out_kinds = List[Int]()
+        self.work_kinds = List[Int]()
+        self.work_at = 0
+        self.work_k = 0
+        self.close_code = 0
+        self.close_reason = List[UInt8]()
+        self.close_done = False
+        self.done_notice = Notice()
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
@@ -312,6 +379,7 @@ struct _Queue(Movable):
     var proxy: Int
     """The trusted proxies (a ProxyHeaders, shared and immutable)."""
     var max_body: Int
+    var max_message: Int
 
     def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool, capi: _CApi, proxy: Int):
         self.lock = Atomic[Int](0)
@@ -322,6 +390,7 @@ struct _Queue(Movable):
         self.capi = capi
         self.proxy = proxy
         self.max_body = 0
+        self.max_message = 0
 
 
 comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
@@ -373,6 +442,12 @@ def _queue_call(queue: Int, call: Int):
 def _begin_call(req: Request, streams_in: Bool) -> Int:
     """Copy the request into a new record and queue it; the record. With
     `streams_in`, its body comes later, in pieces (`_asgi_reader`)."""
+    var addr = _new_call(req, streams_in)
+    _queue_call(_CallPtr(unsafe_from_address=addr)[].queue, addr)
+    return addr
+
+
+def _new_call(req: Request, streams_in: Bool) -> Int:
     var m = alloc(Layout[_Call].single())
     m.unsafe_ptr().unsafe_write(_Call())
     var addr = Int(m^.unsafe_leak())
@@ -399,7 +474,6 @@ def _begin_call(req: Request, streams_in: Bool) -> Int:
         var said = proxy.resolve(req)
         c[].fwd_client = said.client.copy()
         c[].fwd_scheme = said.scheme
-    _queue_call(queue, addr)
     return addr
 
 
@@ -715,6 +789,296 @@ __async def _asgi_reader(call: Int, req: Request) -> Int:
             return _reader_done(call)
 
 
+# ------------------------------------------------------------ WebSockets
+
+
+comptime _WS_IDLE = 0
+comptime _WS_DENY = 1
+comptime _WS_ACCEPT = 2
+comptime _WS_SEND = 3
+comptime _WS_CLOSE = 4
+comptime _WS_DONE = 5
+
+
+@no_inline
+def _begin_ws_call(req: Request, ws: WebSocket) -> Int:
+    """A record for a WebSocket request, queued, with its reader task
+    (waiting until the accept)."""
+    var addr = _new_call(req, False)
+    var c = _CallPtr(unsafe_from_address=addr)
+    c[].ws = True
+    ws.offered(c[].protos, c[].proto_lens)
+    c[].max_message = _QueuePtr(unsafe_from_address=c[].queue)[].max_message
+    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)  # the reader's
+    var h = spawn(_asgi_ws_reader(addr, ws))
+    c[].reader_rec = h.rec
+    c[].reader_gen = h.gen
+    h^.detach()
+    _queue_call(c[].queue, addr)
+    return addr
+
+
+@no_inline
+def _ws_next(call: Int) -> Int:
+    """After a wake: what to do next, in order: the accept (or the answer
+    instead of one, `respond`), each message, the close, and the end
+    (Python let go, the reader saw the end, or writing failed). For
+    _WS_SEND the message is at `work_at` in `out_work`."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    var step = _WS_IDLE
+    if not c[].ws_accepted:
+        if c[].ws_ended:
+            step = _WS_DONE
+        elif c[].ws_accept:
+            step = _WS_ACCEPT
+        elif c[].responded:
+            step = _WS_DENY
+    elif c[].ws_ended or c[].out_failed:
+        step = _WS_DONE
+    else:
+        if c[].work_k >= len(c[].work_kinds) and len(c[].out_kinds) > 0:
+            c[].out_work.clear()
+            c[].work_kinds.clear()
+            swap(c[].out_work, c[].out_queue)
+            swap(c[].work_kinds, c[].out_kinds)
+            c[].work_at = 0
+            c[].work_k = 0
+        if c[].work_k < len(c[].work_kinds):
+            step = _WS_SEND
+        elif c[].close_code != 0 and not c[].close_done:
+            step = _WS_CLOSE
+        elif c[].responded:
+            step = _WS_DONE
+    _unlock(c[].lock)
+    return step
+
+
+def _ws_fields(call: Int, res: Response):
+    """The application's fields for the 101 (set before `ws_accept`)."""
+    var c = _CallPtr(unsafe_from_address=call)
+    var base = Int(c[].fields.unsafe_ptr())
+    var at = 0
+    for k in range(0, len(c[].field_lens), 2):
+        var nl = c[].field_lens[k]
+        var vl = c[].field_lens[k + 1]
+        res.header(_span(base + at, nl), _span(base + at + nl, vl))
+        at += nl + vl
+
+
+def _ws_proto(call: Int) -> StringSpan[ImmUntrackedOrigin]:
+    var c = _CallPtr(unsafe_from_address=call)
+    return _span(Int(c[].ws_proto.unsafe_ptr()), len(c[].ws_proto))
+
+
+@no_inline
+def _ws_accepted(call: Int, code: Int):
+    """The 101 went out (`code` 0), or it didn't (the client left): then
+    the WebSocket is over before it began, and Python hears so."""
+    var c = _CallPtr(unsafe_from_address=call)
+    if code == 0:
+        _lock(c[].lock)
+        c[].ws_accepted = True
+        _unlock(c[].lock)
+        post_notice_here(_in_notice_addr(call))  # the reader reads ahead
+        return
+    _ws_end_input(call, 1006, 0, 0)
+
+
+def _ws_kind(call: Int) -> Int:
+    var c = _CallPtr(unsafe_from_address=call)
+    return c[].work_kinds[c[].work_k]
+
+
+def _ws_addr(call: Int) -> Int:
+    var c = _CallPtr(unsafe_from_address=call)
+    return Int(c[].out_work.unsafe_ptr()) + c[].work_at
+
+
+def _ws_len(call: Int) -> Int:
+    var c = _CallPtr(unsafe_from_address=call)
+    return c[].work_kinds[c[].work_k + 1]
+
+
+@no_inline
+def _ws_sent(call: Int, code: Int):
+    """A message was written (`code` 0) or wasn't: account for it, and tell
+    Python if it waits for the send buffer to drain, or must hear that
+    sends fail from now on."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    var n = c[].work_kinds[c[].work_k + 1]
+    c[].work_at += n
+    c[].work_k += 2
+    c[].out_unsent -= n
+    if code != 0:
+        c[].out_failed = True
+    var tell = code != 0 or (c[].out_waiting and c[].out_unsent <= _OUT_LOW)
+    if tell:
+        c[].out_waiting = False
+    var queue_it = tell and _claim_event(c)
+    _unlock(c[].lock)
+    if queue_it:
+        _queue_call(c[].queue, call | _EVENT)
+
+
+def _ws_reason(call: Int) -> StringSpan[ImmUntrackedOrigin]:
+    var c = _CallPtr(unsafe_from_address=call)
+    return _span(Int(c[].close_reason.unsafe_ptr()), len(c[].close_reason))
+
+
+def _ws_close_code(call: Int) -> Int:
+    return _CallPtr(unsafe_from_address=call)[].close_code
+
+
+@no_inline
+def _ws_closed(call: Int, code: Int):
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    c[].close_done = True
+    if code != 0:
+        c[].out_failed = True
+    _unlock(c[].lock)
+
+
+def _stop_ws_reader(call: Int) -> Int:
+    """Stop the reader (it may be waiting for the accept, for Python, or
+    for a message); the notice to await for it to have exited, so the core
+    reads the connection alone afterwards (its closing handshake)."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _stop_reader(c)
+    return Int(Pointer(to=c[].done_notice))
+
+
+@no_inline
+def _ws_end(call: Int, req: Request, res: Response) -> Int:
+    """The WebSocket request is over on this side. Before an accept, the
+    answer Python gave instead goes out (`respond`: a 403 for a close, a
+    500 for a failure). After one, the core finishes the closing handshake:
+    a close if none went out, 1000, or 1011 if the application failed (a
+    nonzero return). Later sends from Python fail."""
+    var c = _CallPtr(unsafe_from_address=call)
+    var code: Int
+    if not c[].ws_accepted:
+        if c[].responded:
+            code = 0 if _finish_call(call, req, res) else 1
+        else:
+            code = 1  # the accept failed: the client left
+    else:
+        _lock(c[].lock)
+        var broke = c[].out_failed and not c[].ws_ended
+        code = 1 if c[].ws_failed or broke else 0
+        var tell = not c[].ws_ended
+        _unlock(c[].lock)
+        if tell:
+            _ws_end_input(call, 1006, 0, 0)  # a receive waiting in Python ends
+    _release(call)
+    return code
+
+
+__async def _asgi_websocket(req: Request, res: Response) -> Int:
+    """A WebSocket request. The handshake is checked first, natively (a
+    400, 426 or 503 never reaches the application); then Python's accept,
+    messages and close are carried out in order, one per turn of the loop,
+    while the reader task reads a message ahead."""
+    var ws = res.websocket()
+    if ws.check() != 0:
+        return 0  # the answer it set goes out
+    var call = _begin_ws_call(req, ws)
+    var busy = False
+    while True:
+        if not busy:
+            var st = __await wait_notice(_notice_addr(call))
+            if st != Status.OK:
+                return _end_call(call, req, res, False)
+            rearm_notice(_notice_addr(call))
+        var step = _ws_next(call)
+        busy = step != _WS_IDLE
+        if step == _WS_ACCEPT:
+            _ws_fields(call, res)
+            var code = __await ws.accept(_ws_proto(call))
+            _ws_accepted(call, code)
+        elif step == _WS_SEND:
+            var code: Int
+            if _ws_kind(call) == WS_TEXT:
+                code = __await ws.send_text(_span(_ws_addr(call), _ws_len(call)))
+            else:
+                code = __await ws.send_binary(_ws_addr(call), _ws_len(call))
+            _ws_sent(call, code)
+        elif step == _WS_CLOSE:
+            var code = __await ws.close(_ws_close_code(call), _ws_reason(call))
+            _ws_closed(call, code)
+        elif step == _WS_DENY or step == _WS_DONE:
+            _ = __await wait_notice(_stop_ws_reader(call))
+            return _ws_end(call, req, res)
+
+
+@no_inline
+def _ws_end_input(call: Int, code: Int, reason: Int, n: Int):
+    """The WebSocket's input is over (`code`, the `n`-byte `reason`): Python
+    hears it as websocket.disconnect, its sends fail, and the worker
+    finishes."""
+    var c = _CallPtr(unsafe_from_address=call)
+    _lock(c[].lock)
+    c[].ws_ended = True
+    c[].out_failed = True
+    c[].in_ready = True
+    c[].in_more = False
+    c[].end_code = code
+    c[].end_reason.clear()
+    _append(c[].end_reason, reason, n)
+    var queue_it = _claim_event(c)
+    _unlock(c[].lock)
+    if queue_it:
+        _queue_call(c[].queue, call | _EVENT)
+    post_notice_here(_notice_addr(call))
+
+
+@no_inline
+def _ws_got(call: Int, ws: WebSocket, kind: Int) -> Bool:
+    """The reader's receive gave `kind`: a message for Python, or the end.
+    True when there's no more to read."""
+    if kind == ERR_CANCELLED:
+        return True  # stopped by the worker
+    var c = _CallPtr(unsafe_from_address=call)
+    if kind < 0:
+        var code = ws.end_code()
+        var reason = ws.close_reason()
+        _ws_end_input(call, code if code != 0 else 1006, Int(reason.unsafe_ptr()), reason.byte_length())
+        return True
+    var m = ws.message_bytes()
+    _lock(c[].lock)
+    _append(c[].in_data, Int(m.unsafe_ptr()), len(m))
+    c[].in_kind = kind
+    c[].in_ready = True
+    c[].in_more = True
+    var queue_it = _claim_event(c)
+    _unlock(c[].lock)
+    if queue_it:
+        _queue_call(c[].queue, call | _EVENT)
+    return False
+
+
+@no_inline
+def _ws_reader_done(call: Int) -> Int:
+    post_notice_here(Int(Pointer(to=_CallPtr(unsafe_from_address=call)[].done_notice)))
+    _release(call)
+    return 0
+
+
+__async def _asgi_ws_reader(call: Int, ws: WebSocket) -> Int:
+    """A WebSocket's messages, one ahead of the application: one is read
+    after the accept, and another each time Python takes one (`read`)."""
+    while True:
+        var st = __await wait_notice(_in_notice_addr(call))
+        if st != Status.OK:
+            return _ws_reader_done(call)
+        rearm_notice(_in_notice_addr(call))
+        var kind = __await ws.receive()
+        if _ws_got(call, ws, kind):
+            return _ws_reader_done(call)
+
+
 struct AsgiApp(App):
     """Every request goes to the Python application (see the module docs):
     worker `w` hands its requests to event loop `w % loops`."""
@@ -733,6 +1097,8 @@ struct AsgiApp(App):
 
     def endpoint(mut self, req: Request) -> Endpoint:
         req.add_param("*asgi", _span(self.mine, 0))
+        if is_upgrade(req):
+            return Endpoint.task[_asgi_websocket]()
         return Endpoint.task[_asgi_endpoint]()
 
 
@@ -754,9 +1120,11 @@ def _copy_bytes(api: _CApi, obj: PythonObject, mut out: List[UInt8]) raises:
 
 def _py_take(queue: PythonObject) raises -> PythonObject:
     """The queued requests, as tuples: (call, method, raw_path, query_string,
-    headers, body, http_version, client, scheme). `client` is the TCP
-    peer's address << 16 | port (0: unknown), or (host, 0) from a trusted
-    proxy; `scheme` 0 (the connection's), 1 (http) or 2 (https)."""
+    headers, body, http_version, client, scheme, streams, subprotocols).
+    `client` is the TCP peer's address << 16 | port (0: unknown), or
+    (host, 0) from a trusted proxy; `scheme` 0 (the connection's), 1 (http)
+    or 2 (https); `subprotocols`, the list a WebSocket request offered, or
+    None for HTTP."""
     return _take(Int(py=queue))
 
 
@@ -796,6 +1164,14 @@ def _take(queue: Int) raises -> PythonObject:
         var client = PythonObject(c[].peer)
         if c[].fwd_client.byte_length() > 0:
             client = Python.tuple(PythonObject(c[].fwd_client), 0)
+        var protocols = PythonObject(None)
+        if c[].ws:
+            protocols = Python.list()
+            var pb = Int(c[].protos.unsafe_ptr())
+            var at = 0
+            for n in c[].proto_lens:
+                protocols.append(PythonObject(from_owned=api.str_from(pb + at, n, 0)))
+                at += n
         out.append(Python.tuple(
             call,
             PythonObject(String(_span(base + c[].offs[0], c[].offs[1]))),
@@ -807,6 +1183,7 @@ def _take(queue: Int) raises -> PythonObject:
             client,
             c[].fwd_scheme,
             PythonObject(c[].streams_in),
+            protocols,
         ))
     return out
 
@@ -814,13 +1191,16 @@ def _take(queue: Int) raises -> PythonObject:
 def _event(api: _CApi, call: Int) raises -> PythonObject:
     """A stream's news for Python, as (call, piece, more, input_failed,
     unsent, output_failed): `piece` is a body piece's bytes, or None. None
-    if Python has let go of the request."""
+    if Python has let go of the request. A WebSocket's (`_ws_event`) has
+    seven items."""
     var c = _CallPtr(unsafe_from_address=call)
     _lock(c[].lock)
     c[].ev_queued = False
     if c[].responded:
         _unlock(c[].lock)
         return PythonObject(None)
+    if c[].ws:
+        return _ws_event(api, call)
     var ready = c[].in_ready
     var more = c[].in_more
     var failed = c[].in_failed
@@ -834,6 +1214,38 @@ def _event(api: _CApi, call: Int) raises -> PythonObject:
     var data = _py_bytes(api, Int(piece.unsafe_ptr()), len(piece)) if ready else PythonObject(None)
     _ = len(piece)  # an Int address doesn't keep it alive: it must outlive the copy
     return Python.tuple(call, data, more, failed, unsent, out_failed)
+
+
+def _ws_event(api: _CApi, call: Int) raises -> PythonObject:
+    """A WebSocket's news, as (call, message, ended, code, reason, unsent,
+    output_failed): `message` a str (text) or bytes, or None; `ended` with
+    the close code and reason for websocket.disconnect. Called locked."""
+    var c = _CallPtr(unsafe_from_address=call)
+    var ready = c[].in_ready
+    var more = c[].in_more
+    var kind = c[].in_kind
+    var code = c[].end_code
+    var piece = List[UInt8]()
+    var reason = List[UInt8]()
+    if ready:
+        swap(piece, c[].in_data)
+        c[].in_ready = False
+        if not more:
+            reason = c[].end_reason.copy()
+    var unsent = c[].out_unsent
+    var out_failed = c[].out_failed
+    _unlock(c[].lock)
+    var message = PythonObject(None)
+    if ready and more:
+        var p = Int(piece.unsafe_ptr())
+        if kind == WS_TEXT:
+            message = PythonObject(from_owned=api.str_from(p, len(piece), 0))
+        else:
+            message = _py_bytes(api, p, len(piece))
+    _ = len(piece)  # an Int address doesn't keep it alive: it must outlive the copy
+    var why = PythonObject(from_owned=api.str_from(Int(reason.unsafe_ptr()), len(reason), 0))
+    _ = len(reason)
+    return Python.tuple(call, message, ready and not more, code, why, unsent, out_failed)
 
 
 def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject, body: PythonObject) raises -> PythonObject:
@@ -931,6 +1343,143 @@ def _py_read(call: PythonObject) raises -> PythonObject:
         post_notice_here(_in_notice_addr(addr))
     else:
         post_notice(_in_notice_addr(addr))
+    return PythonObject(None)
+
+
+def _str_bytes(api: _CApi, obj: PythonObject, mut out: List[UInt8]) raises:
+    """Append a str's UTF-8 to `out`."""
+    var n = 0
+    var p = api.str_utf8(obj._obj_ptr, Int(Pointer(to=n)))
+    if p == 0:
+        raise Error("mojo_http.asgi: expected a str encodable as UTF-8")
+    _append(out, p, n)
+
+
+def _py_ws_accept(call: PythonObject, protocol: PythonObject, headers: PythonObject) raises -> PythonObject:
+    """The application accepts the WebSocket: 0, or why not: 1, the
+    subprotocol (a str) isn't one the client offered (compared
+    exactly; "" for none); 2, the fields name sec-websocket-protocol (the subprotocol
+    says it); 3, too late (it was answered, or the client left)."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    _lock(c[].lock)
+    var late = c[].ws_accept or c[].responded or c[].ws_ended
+    _unlock(c[].lock)
+    if late:
+        return PythonObject(3)
+    var proto = List[UInt8]()
+    _str_bytes(api, protocol, proto)
+    if len(proto) > 0:
+        var found = False
+        var pb = Int(c[].protos.unsafe_ptr())
+        var at = 0
+        for n in c[].proto_lens:
+            if n == len(proto):
+                var same = True
+                for i in range(n):
+                    if _byte(pb + at, i) != proto[i]:
+                        same = False
+                        break
+                found = found or same
+            at += n
+        if not found:
+            return PythonObject(1)
+    var fields = List[UInt8]()
+    var lens = List[Int]()
+    for i in range(len(headers)):
+        var pair = headers[i]
+        var before = len(fields)
+        _copy_bytes(api, pair[0], fields)
+        var nl = len(fields) - before
+        if nl == 22 and String(_span(Int(fields.unsafe_ptr()) + before, nl)).lower() == "sec-websocket-protocol":
+            return PythonObject(2)
+        _copy_bytes(api, pair[1], fields)
+        lens.append(nl)
+        lens.append(len(fields) - before - nl)
+    _lock(c[].lock)
+    c[].ws_proto = proto^
+    c[].fields = fields^
+    c[].field_lens = lens^
+    c[].ws_accept = True
+    _unlock(c[].lock)
+    _post(c, addr)
+    return PythonObject(0)
+
+
+def _py_ws_send(call: PythonObject, text: PythonObject, data: PythonObject) raises -> PythonObject:
+    """A message (`data`, a str if `text`, else bytes): the bytes not yet
+    written (Python waits past _OUT_HIGH for the event that says they
+    drained), -1 if the WebSocket closed or failed (nothing sent), -2 if
+    it's larger than the server's message limit (nothing sent)."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    var kind = WS_TEXT if Bool(text) else 2
+    var p: Int
+    var n = 0
+    if kind == WS_TEXT:
+        p = api.str_utf8(data._obj_ptr, Int(Pointer(to=n)))
+        if p == 0:
+            raise Error("mojo_http.asgi: WebSocket text must be a str encodable as UTF-8")
+    else:
+        p = api.bytes_ptr(data._obj_ptr)
+        n = api.bytes_size(data._obj_ptr)
+        if p == 0 or n < 0:
+            raise Error("mojo_http.asgi: expected bytes")
+    if c[].max_message > 0 and n > c[].max_message:
+        return PythonObject(-2)
+    _lock(c[].lock)
+    if c[].out_failed or c[].close_code != 0 or c[].responded or not c[].ws_accept:
+        _unlock(c[].lock)
+        return PythonObject(-1)
+    _append(c[].out_queue, p, n)
+    c[].out_kinds.append(kind)
+    c[].out_kinds.append(n)
+    c[].out_unsent += n
+    var unsent = c[].out_unsent
+    if unsent > _OUT_HIGH:
+        c[].out_waiting = True
+    _unlock(c[].lock)
+    _post(c, addr)
+    return PythonObject(unsent)
+
+
+def _py_ws_close(call: PythonObject, code: PythonObject, reason: PythonObject) raises -> PythonObject:
+    """The application closes an accepted WebSocket: 0, -1 if it closed or
+    failed already, -2 for a code no close frame may carry (RFC 6455, 7.4)
+    or a reason past 123 bytes of UTF-8."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    var close = Int(py=code)
+    var why = List[UInt8]()
+    _str_bytes(api, reason, why)
+    if not close_code_ok(close) or len(why) > 123:
+        return PythonObject(-2)
+    _lock(c[].lock)
+    if c[].out_failed or c[].close_code != 0 or c[].responded:
+        _unlock(c[].lock)
+        return PythonObject(-1)
+    c[].close_code = close
+    c[].close_reason = why^
+    _unlock(c[].lock)
+    _post(c, addr)
+    return PythonObject(0)
+
+
+def _py_ws_done(call: PythonObject, failed: PythonObject) raises -> PythonObject:
+    """The application returned after accepting (`failed`: it raised):
+    Python lets go, and the worker finishes the WebSocket (a close with
+    1000, or 1011, unless one went out)."""
+    var addr = Int(py=call)
+    var c = _CallPtr(unsafe_from_address=addr)
+    _lock(c[].lock)
+    c[].responded = True
+    c[].ws_failed = Bool(failed)
+    _unlock(c[].lock)
+    _post(c, addr)
+    _release(addr)
     return PythonObject(None)
 
 
@@ -1053,6 +1602,50 @@ def _c_read(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
         var call = a[0]
         var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
         return _new_ref(api, _py_read(call))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_ws_accept(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_ws_accept(call, a[1], a[2]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_ws_send(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_ws_send(call, a[1], a[2]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_ws_close(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_ws_close(call, a[1], a[2]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
+def _c_ws_done(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_ws_done(call, a[1]))
     except e:
         _set_error(String(e))
         return PyObjectPtr()
@@ -1223,6 +1816,10 @@ def serve_asgi(
     _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
     _ = builtins.setattr(module, "stream", _function("stream", _c_stream))
     _ = builtins.setattr(module, "read", _function("read", _c_read))
+    _ = builtins.setattr(module, "ws_accept", _function("ws_accept", _c_ws_accept))
+    _ = builtins.setattr(module, "ws_send", _function("ws_send", _c_ws_send))
+    _ = builtins.setattr(module, "ws_close", _function("ws_close", _c_ws_close))
+    _ = builtins.setattr(module, "ws_done", _function("ws_done", _c_ws_done))
     _ = builtins.setattr(module, "shutdown", _function("shutdown", _c_shutdown))
     _ = builtins.setattr(module, "connections", _function("connections", _c_connections))
     _ = builtins.setattr(module, "drive", _function("drive", _c_drive))
@@ -1243,6 +1840,7 @@ def serve_asgi(
     var queues = _queues(count, on_loop, _CApi.load(), proxy_addr)
     for i in range(count):
         _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())[].max_body = cfg.max_body
+        _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())[].max_message = cfg.ws_max_message
     var asgi = AsgiApp(queues, 1 if on_loop else count)
     var server: HttpServer
     if access_log:

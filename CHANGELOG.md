@@ -43,6 +43,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Limits: message size, 4096 fragments, and a time limit per message
   (`ws_message_timeout_ms`). Subprotocol offers are validated, and handlers
   can send pings.
+- `WebSocket.check()` (the handshake's verdict before accepting),
+  `offered()` (the subprotocols offered) and `end_code()` (how it ended,
+  the core's own close codes included).
 
 **Applications**
 - An `App` interface bound at compile time, with synchronous handlers and
@@ -138,6 +141,14 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
   and `--access-log`. The scope's `client` is filled in, and `scheme` is
   "https" over TLS. The proxy policy follows mojo-native-http's runner.
+- ASGI WebSockets, over HTTP/1.1 and TLS: the protocol is mojo-http's
+  own (the handshake checked before the application, framing, pings,
+  limits, the closing handshake), the application's accept, messages and
+  close carried out in order, with a message read ahead and `send()`
+  bounded as for HTTP. A close before the accept is a 403, a failure a
+  500; `websocket.disconnect` carries the close code and reason, and the
+  scope says spec 2.5. Checked by 20 `websocket.*` cases, with FastAPI
+  by hand.
 - `Notice` and `remote_wake`: a task can be woken from any thread
   (the runtime's cross-thread wake). Driven executors
   (`HttpServer.start_driven`) for a host event loop.

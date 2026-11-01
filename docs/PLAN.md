@@ -22,7 +22,7 @@ each milestone's notes, measurements and decisions, in order.
 | 11: production basics | Done: a connection cap, server statistics, a per-request hook, an access log, static files, a soak lane |
 | 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
-| 14: ASGI bridge | Done for HTTP: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython; streaming and WebSocket scopes to come ([ASGI.md](ASGI.md)) |
+| 14: ASGI bridge | Done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython, with streaming both ways and WebSocket scopes ([ASGI.md](ASGI.md)) |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -46,9 +46,8 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **The ASGI bridge, further:** streamed request and response bodies,
-   WebSocket scopes, `scheme` and `client`; restarting a server process
-   that exits.
+1. **The ASGI bridge, further:** restarting a server process that exits;
+   a byte view of header values; WebSockets measured against uvicorn's.
 2. **Packaging.** A way to depend on the library without cloning it.
 3. **The API layer, further:**
    - code generation (`tools/openapi_to_mojo.py`): enums, defaults,

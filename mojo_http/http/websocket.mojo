@@ -55,6 +55,11 @@ An async handler turns its request into a WebSocket. Any async route can
   seconds for the peer's, and closes the connection.
 - **One reader and one sender** at a time (else ERR_BUSY): a second task
   may send while another receives.
+- **For code that decides first** (the ASGI bridge): `check()` gives
+  `accept`'s verdict on the handshake without sending anything, and
+  `offered()` the subprotocols offered. Once `receive` has reported the
+  end, `end_code()` says how it ended: the peer's code, 1006, or the
+  core's own close (1001 draining; 1002, 1007, 1008, 1009).
 
 The response hook sees status 101, the payload bytes sent, and `complete`
 if the handler returned 0 and the connection didn't fail. HTTP/2 has no
@@ -994,6 +999,59 @@ struct WebSocket(TrivialRegisterPassable):
 
     var _h: Int
     var _g: Int
+
+    def check(self) -> Int:
+        """`accept`'s verdict on the handshake, without sending anything: 0
+        for a valid upgrade; else the answer is set as `accept` sets it (a
+        400 or 426, or a 503 while draining) and ERR_MALFORMED or ERR_CLOSED
+        is returned. For code that decides before accepting (the ASGI
+        bridge, before the application sees the request)."""
+        var a = _live(self._h, self._g)
+        if a == 0:
+            return ERR_CLOSED
+        var c = _conn(a)
+        var bad = 400 if c[].h2_slot >= 0 else _check(c, Request(self._h, self._g))
+        if bad != 0:
+            _refuse(c, bad)
+            return ERR_MALFORMED
+        if _ctx(c[].ctx)[].draining:
+            _refuse(c, 503)
+            return ERR_CLOSED
+        return 0
+
+    def offered(self, mut names: List[UInt8], mut lens: List[Int]):
+        """Append the subprotocols the client offered, in order: their bytes
+        back to back in `names`, a length each in `lens` (valid once `check`
+        has passed)."""
+        var found = List[Int]()
+        if _protocols(Request(self._h, self._g), 0, 0, found):
+            var k = 0
+            while k < len(found):
+                for i in range(found[k + 1]):
+                    names.append(UInt8(_byte(found[k], i)))
+                lens.append(found[k + 1])
+                k += 2
+
+    def end_code(self) -> Int:
+        """How the WebSocket ended, as a close code: the peer's (1005 if its
+        close carried none), the core's own when it closed first (1002,
+        1007, 1008 or 1009 for what the peer sent, 1001 while the server
+        drains), or 1006 if the connection ended without a close frame; 0
+        while it's open."""
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].ws == 0:
+            return 0
+        var c = _conn(a)
+        var w = _ws(c)
+        if w[].peer_code != 0:
+            return w[].peer_code
+        if w[].failed != 0:
+            return w[].failed
+        if w[].close_sent and _ctx(c[].ctx)[].draining:
+            return 1001
+        if w[].broken or w[].ended:
+            return 1006
+        return 0
 
     def accept(self, protocol: StringSpan = "") -> WsOp:
         """Awaitable: send the 101 (with `protocol` as the subprotocol, if

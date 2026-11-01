@@ -2,6 +2,7 @@
 interpreter: the main event loop on the main thread (lifespan, signals,
 the drain), and any further loops on threads of their own. It calls back
 into Mojo through the `_mojo_http_asgi` module: `take`, `respond`,
+`stream`, `read`, `ws_accept`, `ws_send`, `ws_close`, `ws_done`,
 `shutdown`, `connections`, `drive`, `poll_fd`.
 
 Before the application is imported, `take_launch` takes on the identity
@@ -27,7 +28,7 @@ from urllib.parse import unquote
 
 import _mojo_http_asgi as _m
 
-ASGI = {"version": "3.0", "spec_version": "2.4"}
+ASGI = {"version": "3.0", "spec_version": "2.5"}
 LIFESPAN_ASGI = {"version": "3.0", "spec_version": "2.0"}
 PLAIN = [(b"content-type", b"text/plain; charset=utf-8")]
 OUT_HIGH = 64 * 1024  # bridge.mojo's _OUT_HIGH and _OUT_LOW
@@ -40,11 +41,13 @@ class ClientDisconnected(OSError):
 
 
 class Stream:
-    # A request whose body or response streams: what the worker said of it.
-    __slots__ = ("pieces", "asked", "in_failed", "unsent", "out_failed", "in_waiter", "out_waiter")
+    # A request whose body or response streams, or a WebSocket: what the
+    # worker said of it.
+    __slots__ = ("pieces", "asked", "in_failed", "unsent", "out_failed", "in_waiter", "out_waiter", "end")
 
     def __init__(self):
-        self.pieces = []  # (bytes, more_body)
+        self.pieces = []  # (bytes, more_body); a WebSocket's messages
+        self.end = None  # a WebSocket's (code, reason), once it's over
         self.asked = False
         self.in_failed = 0
         self.unsent = 0
@@ -253,6 +256,9 @@ class Bridge:
             if len(call) == 6:
                 self.event(*call)
                 continue
+            if len(call) == 7:
+                self.ws_event(*call)
+                continue
             task = self.loop.create_task(self.handle(call))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
@@ -279,6 +285,25 @@ class Bridge:
             else:
                 st.pieces.append((piece, more))
             st.wake(output=False)
+        st.unsent = unsent
+        if out_failed:
+            st.out_failed = True
+            st.wake()
+        elif unsent <= OUT_LOW:
+            st.wake(input=False)
+
+    def ws_event(self, cid, message, ended, code, reason, unsent, out_failed):
+        # A WebSocket moved: a message is in (read ahead), it ended, or its
+        # sends drained or failed.
+        st = self.streams.get(cid)
+        if st is None:
+            return
+        if message is not None:
+            st.pieces.append(message)
+            st.wake(output=False)
+        if ended:
+            st.end = (code, reason)
+            st.wake()
         st.unsent = unsent
         if out_failed:
             st.out_failed = True
@@ -330,13 +355,31 @@ class Bridge:
         return client
 
     async def handle(self, call):
-        cid, method, raw_path, query, headers, body, version, peer, proto, streams = call
-        # The parser takes UTF-8 targets; decoded once, then the escapes.
+        cid, method, raw_path, query, headers, body, version, peer, proto, streams, subprotocols = call
+        # Targets are ASCII (escapes for the rest): decoded once, as UTF-8.
         path = unquote(raw_path.decode("utf-8", "replace"))
         if peer.__class__ is int:
             client = self.clients.get(peer) or (self.client(peer) if peer else None)
         else:
             client = peer  # (host, 0), from a trusted proxy
+        if subprotocols is not None:
+            scheme = ("http" if proto == 1 else "https") if proto else self.scheme
+            await self.websocket(cid, {
+                "type": "websocket",
+                "asgi": ASGI,
+                "http_version": version,
+                "scheme": "wss" if scheme == "https" else "ws",
+                "path": self.root_path + path,
+                "raw_path": self.root_raw + raw_path,
+                "query_string": query,
+                "root_path": self.root_path,
+                "headers": headers,
+                "client": client,
+                "server": self.server,
+                "subprotocols": subprotocols,
+                "state": self.state.copy(),
+            })
+            return
         scope = {
             "type": "http",
             "asgi": ASGI,
@@ -478,6 +521,131 @@ class Bridge:
                 self.streams.pop(cid, None)
             if self.waiting:
                 self.wake_receive(cid)
+
+
+    async def websocket(self, cid, scope):
+        # A WebSocket request: mojo-http checked the handshake, and frames,
+        # answers pings and closes. The application accepts (or closes: a
+        # 403), then messages go both ways: one is read ahead of receive()
+        # (taking it asks for the next), and send() waits once OUT_HIGH
+        # bytes are unsent. The protocol's rules (subprotocols offered,
+        # close codes, the message limit) are checked natively; their
+        # verdicts become exceptions here.
+        st = self.streams[cid] = Stream()
+        connected = False
+        accepted = False
+        closed = False
+        released = False
+
+        def left():
+            return cid in self.gone or self.closed or st.end is not None or st.out_failed
+
+        async def receive():
+            nonlocal connected
+            if not connected:
+                connected = True
+                return {"type": "websocket.connect"}
+            while not st.pieces and st.end is None and cid not in self.gone and not self.closed:
+                if st.in_waiter is None or st.in_waiter.done():
+                    st.in_waiter = self.loop.create_future()
+                await asyncio.shield(st.in_waiter)
+            if st.pieces:
+                message = st.pieces.pop(0)
+                _m.read(cid)
+                self.kick()
+                if message.__class__ is str:
+                    return {"type": "websocket.receive", "text": message}
+                return {"type": "websocket.receive", "bytes": message}
+            code, reason = st.end if st.end is not None else (1006, "")
+            return {"type": "websocket.disconnect", "code": code, "reason": reason}
+
+        async def send(message):
+            nonlocal accepted, closed, released
+            if cid in self.gone or self.closed:
+                raise ClientDisconnected("the client is gone")
+            kind = message["type"]
+            if closed:
+                raise ClientDisconnected("the WebSocket is closed")
+            if kind == "websocket.send" and accepted:
+                text = message.get("text")
+                data = message.get("bytes")
+                if (text is None) == (data is None):
+                    raise ValueError("websocket.send needs one of text and bytes")
+                if text is not None:
+                    if text.__class__ is not str:
+                        raise TypeError("websocket.send's text must be a str")
+                    unsent = _m.ws_send(cid, True, text)
+                else:
+                    unsent = _m.ws_send(cid, False, bytes(data))
+                if unsent == -2:
+                    raise ValueError("the WebSocket message is larger than the server's limit")
+                if unsent < 0:
+                    raise ClientDisconnected("the client is gone")
+                self.kick()
+                st.unsent = unsent
+                while st.unsent > OUT_LOW and unsent > OUT_HIGH and not left():
+                    if st.out_waiter is None or st.out_waiter.done():
+                        st.out_waiter = self.loop.create_future()
+                    await asyncio.shield(st.out_waiter)
+                if st.out_failed or cid in self.gone:
+                    raise ClientDisconnected("the client is gone")
+            elif kind == "websocket.accept" and not accepted:
+                subprotocol = message.get("subprotocol")
+                if subprotocol is not None and subprotocol.__class__ is not str:
+                    raise TypeError("websocket.accept's subprotocol must be a str")
+                fields = [(bytes(n), bytes(v)) for n, v in message.get("headers", [])]
+                why = _m.ws_accept(cid, subprotocol or "", fields)
+                if why == 1:
+                    raise ValueError("the client didn't offer the subprotocol " + repr(subprotocol))
+                if why == 2:
+                    raise ValueError("give the subprotocol as websocket.accept's subprotocol, not a header")
+                if why:
+                    raise ClientDisconnected("the client is gone")
+                accepted = True
+                self.kick()
+            elif kind == "websocket.close":
+                if not accepted:
+                    # Before the accept: a 403, and no WebSocket (the spec).
+                    closed = released = True
+                    self.respond(cid, 403, [], b"")
+                    return
+                result = _m.ws_close(cid, message.get("code", 1000), message.get("reason") or "")
+                if result == -2:
+                    raise ValueError("a WebSocket close takes codes 1000-1003, 1007-1014 or 3000-4999, "
+                                     + "and a reason of at most 123 bytes")
+                closed = True
+                if result < 0:
+                    raise ClientDisconnected("the client is gone")
+                self.kick()
+            elif left():
+                raise ClientDisconnected("the client is gone")
+            else:
+                raise RuntimeError("unexpected ASGI message " + repr(kind)
+                                   + (" (the WebSocket isn't accepted)" if not accepted else ""))
+
+        try:
+            await self.app(scope, receive, send)
+        except BaseException as error:
+            if not isinstance(error, ClientDisconnected) and not left():
+                traceback.print_exc()
+            if not released:
+                released = True
+                if accepted:
+                    _m.ws_done(cid, True)  # closed with 1011, unless the application closed
+                else:
+                    self.respond(cid, 500, PLAIN, b"Internal Server Error")
+        else:
+            if not released:
+                released = True
+                if accepted:
+                    _m.ws_done(cid, False)  # closed with 1000, unless the application closed
+                else:
+                    print("mojo_http: the application returned without accepting or closing the WebSocket",
+                          file=sys.stderr, flush=True)
+                    self.respond(cid, 500, PLAIN, b"Internal Server Error")
+        finally:
+            self.streams.pop(cid, None)
+            self.kick()
 
 
 class Driver:

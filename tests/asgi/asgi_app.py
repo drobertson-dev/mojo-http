@@ -26,6 +26,102 @@ async def read_body(receive):
             return b"".join(chunks)
 
 
+async def websocket(scope, receive, send):
+    """WebSocket routes: what each did is in `received` under its name (the
+    last part of the path), for /seen/NAME."""
+    path = scope["path"][len(scope["root_path"]):]
+    name = path.rsplit("/", 1)[1]
+    params = query(scope)
+    assert (await receive())["type"] == "websocket.connect"
+    if path.startswith("/ws/echo"):
+        # Echoes messages until the client closes; records how it ended.
+        await send({"type": "websocket.accept", "subprotocol": params.get("protocol")})
+        while True:
+            message = await receive()
+            if message["type"] == "websocket.disconnect":
+                received[name] = [message["code"], message.get("reason", "")]
+                return
+            if message.get("text") is not None:
+                await send({"type": "websocket.send", "text": message["text"]})
+            else:
+                await send({"type": "websocket.send", "bytes": message["bytes"]})
+    elif path.startswith("/ws/scope"):
+        await send({"type": "websocket.accept"})
+        seen = {k: scope[k] for k in ("type", "http_version", "scheme", "path", "root_path", "subprotocols")}
+        seen.update(raw_path=scope["raw_path"].decode("latin-1"), query_string=scope["query_string"].decode("latin-1"),
+                    asgi=scope["asgi"], client=scope["client"], state=scope["state"].get("started"),
+                    headers=[[n.decode("latin-1"), v.decode("latin-1")] for n, v in scope["headers"]],
+                    extensions=scope.get("extensions"))
+        await send({"type": "websocket.send", "text": json.dumps(seen)})
+        await send({"type": "websocket.close"})
+    elif path.startswith("/ws/deny"):
+        await send({"type": "websocket.close"})
+    elif path.startswith("/ws/fail-before"):
+        raise RuntimeError("before the accept (expected by the test)")
+    elif path.startswith("/ws/return-before"):
+        return
+    elif path.startswith("/ws/fail-after"):
+        await send({"type": "websocket.accept"})
+        raise RuntimeError("after the accept (expected by the test)")
+    elif path.startswith("/ws/return-after"):
+        await send({"type": "websocket.accept"})
+    elif path.startswith("/ws/headers"):
+        await send({"type": "websocket.accept", "headers": [(b"x-ws", b"yes"), (b"set-cookie", b"a=1")]})
+        await send({"type": "websocket.close"})
+    elif path.startswith("/ws/close"):
+        # The application closes, then hears the client's close.
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.send", "text": "bye"})
+        await send({"type": "websocket.close", "code": 4001, "reason": "done here"})
+        message = await receive()
+        received[name] = [message["type"], message.get("code")]
+    elif path.startswith("/ws/errors"):
+        # Each misuse raises; then the WebSocket still works.
+        outcomes = []
+        for message in ({"type": "websocket.accept", "subprotocol": "nope"},
+                        {"type": "websocket.accept", "headers": [(b"sec-websocket-protocol", b"x")]}):
+            try:
+                await send(message)
+                outcomes.append("sent")
+            except ValueError:
+                outcomes.append("ValueError")
+        await send({"type": "websocket.accept"})
+        for message in ({"type": "websocket.send", "bytes": b"x" * (1024 * 1024 + 1)},
+                        {"type": "websocket.send"},
+                        {"type": "websocket.close", "code": 1005},
+                        {"type": "websocket.close", "reason": "x" * 124}):
+            try:
+                await send(message)
+                outcomes.append("sent")
+            except ValueError:
+                outcomes.append("ValueError")
+        await send({"type": "websocket.send", "text": json.dumps(outcomes)})
+        await send({"type": "websocket.close"})
+    elif path.startswith("/ws/after-close"):
+        # Sends once the client has gone raise OSError (spec 2.4).
+        await send({"type": "websocket.accept"})
+        message = await receive()
+        try:
+            await send({"type": "websocket.send", "text": "late"})
+            received[name] = "sent"
+        except OSError as error:
+            received[name] = [message["type"], type(error).__name__]
+    elif path.startswith("/ws/push"):
+        # As many 64 KiB messages as it can, to a client that may not read.
+        await send({"type": "websocket.accept"})
+        piece = b"p" * 65536
+        received[name] = 0
+        try:
+            for _ in range(int(params.get("n", "1000"))):
+                await send({"type": "websocket.send", "bytes": piece})
+                received[name] += 1
+            await send({"type": "websocket.close"})
+        except OSError:
+            received[name + ".end"] = "OSError"
+    else:
+        await send({"type": "websocket.close", "code": 4404})
+
+
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
         while True:
@@ -42,6 +138,8 @@ async def app(scope, receive, send):
             elif message["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
                 return
+    if scope["type"] == "websocket":
+        return await websocket(scope, receive, send)
     # Routed on the path under the root path, as Starlette does.
     path = scope["path"][len(scope["root_path"]):]
     if path.startswith("/scope") or path.startswith("/target/"):

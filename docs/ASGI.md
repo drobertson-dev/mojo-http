@@ -6,8 +6,8 @@
   timeouts, limits, graceful shutdown.
 - **The application** runs in CPython, unchanged.
 - **The protocol subset** is ASGI's HTTP, with request and response
-  bodies streamed under flow control, and lifespan
-  ([below](#what-the-application-sees)). No WebSocket scopes yet.
+  bodies streamed under flow control, WebSockets, and lifespan
+  ([below](#what-the-application-sees)).
 
 From the application's own Python environment, as uvicorn is run:
 
@@ -62,7 +62,7 @@ Where the defaults differ from mojo-native-http's runner (as of
 | Proxy headers | on, trusting 127.0.0.1, as uvicorn | off (`--proxy-headers`) |
 | Event loop | `auto`: uvloop if it is installed (`--loop`) | asyncio (`--loop uvloop`) |
 | Access log | off; text on stdout, with the query | off; JSON through `logging`, without the query |
-| ASGI subset | streaming HTTP, lifespan | streaming HTTP, WebSockets, lifespan |
+| ASGI subset | streaming HTTP, WebSockets, lifespan | streaming HTTP, WebSockets, lifespan |
 
 What it does:
 1. **It finds the running interpreter's shared libpython**, which the
@@ -245,6 +245,23 @@ late answer then wakes nothing.
   of the body is in, the response drained, or writing failed. A rearmed
   `Notice` wakes the worker or the reader each time.
 
+**WebSockets** use the same record too, and mojo-http's own WebSocket
+support (`mojo_http/http/websocket.mojo`): the handshake, framing,
+fragments, pings, the limits and the closing handshake are native, as for
+any mojo-http application.
+- **Before the application,** the worker checks the handshake: a bad one
+  gets its 400 or 426 without reaching Python.
+- **The worker's task** carries out what the application sends, in order:
+  the accept (its subprotocol and fields), each message, the close. It
+  writes them as `send()` gives them, under the same 64 KiB bound.
+- **A reader task** reads one message ahead: one after the accept, and the
+  next each time the application's `receive()` takes one. The end (the
+  client's close, a dropped connection, the drain) reaches the application
+  as `websocket.disconnect`.
+- **The rules on what's sent** (a subprotocol the client offered, close
+  codes and reasons, the message limit) are checked natively too. Python
+  turns their verdicts into exceptions.
+
 ## What the application sees
 
 ASGI 3.0, the HTTP and lifespan protocols:
@@ -281,7 +298,7 @@ ASGI 3.0, the HTTP and lifespan protocols:
   - **A client that has gone:** `send()` raises `ClientDisconnected`, an
     `OSError`, as ASGI spec 2.4 says, and the bridge doesn't log it, or
     what the application makes of it (Starlette's `ClientDisconnect`). The
-    scope says `spec_version` "2.4", so Starlette relies on this rather
+    scope says `spec_version` "2.5", so Starlette relies on this rather
     than listening for `http.disconnect`.
   - **Returning early:** an application that returns before its last body
     message has failed. Before `http.response.start`, that's a 500; after
@@ -296,6 +313,35 @@ ASGI 3.0, the HTTP and lifespan protocols:
 - **Failures:** an exception before `http.response.start` gets a 500. An
   exception after it abandons the connection, so a truncated response is
   never sent as a whole one.
+- **WebSockets** (ASGI's WebSocket protocol, over HTTP/1.1 and TLS):
+  - **The scope:** `scheme` "ws" or "wss", `subprotocols` as the client
+    offered them, and the HTTP scope's path, headers, client and `state`.
+  - **The accept** can choose one of those subprotocols (another raises
+    `ValueError`, as does a sec-websocket-protocol field), and add fields
+    to the 101, cookies say.
+  - **Instead of accepting:** a close is a 403, as ASGI says. An exception,
+    or returning without either, is a 500, as in uvicorn.
+  - **Messages:** text or bytes, a client's fragments joined, pings
+    answered. A message is at most 1 MiB (`ServerConfig.ws_max_message`)
+    either way: past it a received one closes the connection with 1009,
+    and sending one raises `ValueError`. One that starts arriving must be
+    whole within 30 s (`ws_message_timeout_ms`), or the connection closes
+    with 1008; between messages a WebSocket may idle.
+  - **`send()`** returns once a message is in the send buffer, waiting
+    past 64 KiB not yet written, as for HTTP.
+  - **The end:** `websocket.disconnect` carries the client's close code
+    and reason (spec 2.5), 1006 if the connection dropped without one, or
+    the server's code when it closed first: 1001 while draining, 1002,
+    1007, 1008 or 1009 for what the client sent. After the client's close,
+    and after the application's own, `send()` raises
+    `ClientDisconnected`.
+  - **The application's close** takes a code and a reason (an invalid code
+    or a reason past 123 bytes raises `ValueError`). Returning closes with
+    1000, an exception with 1011; the server then waits up to two seconds
+    for the client's close.
+  - **Not offered:** WebSockets over HTTP/2 (RFC 8441), permessage-deflate,
+    and the denial-response extension (`websocket.http.response`), so a
+    refusal is always a bare 403.
 - **Lifespan** runs as in uvicorn's "auto" mode: an application that fails
   before completing startup is taken not to support it. Every event loop
   runs its own (with several loops, on a free-threaded CPython), and its
@@ -418,5 +464,6 @@ use a second core, and inline still matches it on one: at 64 connections,
 - **Several event loops in one process:** each runs the lifespan, so an
   application's startup runs once per loop. One that must run once per
   process (a migration, say) needs `loops=1`, or processes.
-- **No WebSocket scopes** yet.
+- **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2, and no
+  compression ([above](#what-the-application-sees)).
 - **IPv4 only:** the listener, and so `client`, is IPv4.
