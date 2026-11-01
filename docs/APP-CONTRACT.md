@@ -19,7 +19,8 @@ it on 2026-11-01, so both cores implement it. Its review asked for two
 corrections, both made: the bodyless Content-Length wording (section 5),
 and, in mojo-http's static files (outside the contract), a date-form
 If-Range treated as false, since a file's modification time isn't a strong
-validator.
+validator. Section 5a is the shared wording, mojo-native-http's
+(2026-11-01).
 
 **Request targets** (2026-11-01): the project's decision to require
 percent-encoding, as uvicorn and Node do (Go takes raw UTF-8). The wording
@@ -248,37 +249,33 @@ progress.
 
 ## 5a. The response hook (v1.1)
 
-`App.on_response(req, info)` is optional (the default does nothing).
-- **When it runs:** on the request's worker, exactly once per request,
-  when the core is done with it: the response was handed to the
-  connection, or the request was aborted. Error responses the core sends
-  itself (400, 408, 413, 431) count.
-- **What it may do:** it is synchronous and non-raising. `req`'s views
-  stay valid until it returns.
-- **`ResponseInfo` fields:**
-  - `status`: the status of the response head produced, or 0 if none was
-    (the client left, or the request was cancelled, before one).
-  - `body_bytes`: body bytes accepted by the connection, not counting
-    framing. It doesn't confirm the client received them.
-  - `duration_ns`: from the request's head being parsed. Its resolution is
-    each core's own (mojo-http reads the worker's clock once per
-    scheduling tick).
-  - `complete`: the response was fully produced and framed, with no known
-    request failure when the hook ran.
-- **A head that isn't accepted** (an HTTP/1.1 400, 408 or 431 before
-  dispatch) reaches the hook with empty request views. Rejected HTTP/2
-  headers make no request.
-- **Helpers:** the optional `http_app.observe` module, the same in both
-  cores, has `ResponseMetrics` (worker-local totals, with a text snapshot)
-  and `log_response` (a line on stdout per response: method, path, status,
-  body bytes, duration, completion; no query, headers or body).
-- **What it can't report:** the hook can run before the socket write, so a
-  later disconnect can't show in it.
-- **When `complete` is false:**
-  - the client left, or the connection failed or was cancelled, before the
-    response was produced;
-  - the handler failed after commitment;
-  - fewer bytes than a declared length were sent.
+`App.on_response(req, info)` is optional; its default does nothing. It runs
+synchronously, without raising, on the request's worker exactly once when
+dispatch finishes or aborts. Request views remain valid through the callback.
+H1 error responses generated before the application handler (including 400,
+408, 413 and 431 when produced by that core) also invoke it. Request views
+are populated when the head was accepted and empty when it could not be
+accepted. Rejected H2
+headers and connection-level protocol errors do not create an App request.
+
+`ResponseInfo` contains:
+
+| Field | Meaning |
+|---|---|
+| `status` | Response head produced, or 0 when none was produced |
+| `body_bytes` | Body bytes accepted by the connection, excluding framing and suppressed HEAD/204/304 bytes |
+| `duration_ns` | Nonnegative monotonic elapsed time in nanosecond units, from accepted-head admission before endpoint/body handling to completion or abort; an incomplete H1 head starts at its first observed bytes. Clock resolution and sampling frequency are each core's own; a fast request may report zero. |
+| `complete` | Response produced and framed, without a known output failure or cancellation |
+
+Native samples the monotonic clock at complete-head parsing for H1 and facade
+admission for H2, then again at completion. The companion samples its worker
+clock once per scheduling tick; identical durations are not a portability rule.
+
+The hook can precede a socket write. It does not prove client receipt, and
+later disconnects cannot change an already reported result. Handled input
+errors can produce a complete error response. A failed handler after commitment,
+short declared length, departure or cancellation reports incomplete. An
+escaped request handle becomes inactive immediately after the hook returns.
 
 ## 6. Handles
 
@@ -410,7 +407,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |
 | A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
 | A20 declared-length (v1.1) | exact (Content-Length framing, keep-alive goes on); a send past it refused, the response complete; short (aborted, connection closed); a first send whose buffered prefix already exceeds it refused with nothing committed; zero length; HEAD carries it; a change after commitment has no effect; a buffered body contradicting it is a 500 |
-| A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete) |
+| A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete); the core's own 413 with the accepted head's views; HEAD, 204 and 304 bodies not counted; a handle kept from the hook inactive once it returns, on the same connection too; a rejected head timed from its first byte |
 | A22 client-leaves (v1.2) | Over HTTP/1.1, in cleartext and TLS, native handlers and ASGI reported apart: once the handler has consumed the body and waits (an entry marker first, so an early close can't pass), a close, a half-close and a reset are each seen within a second (cancellation, `http.disconnect`); over TLS, a close_notify alone, the TCP connection kept. Two requests sent together then a FIN, and the second sent while the first handler waits then a FIN: the first answer arrives whole and in order (the last is optional). Without a FIN, a persistent connection's next requests aren't disturbed. Over HTTP/2: a connection closed cancels its handlers; a reset leaves the other streams usable; GOAWAY(NO_ERROR) with the connection kept lets admitted work finish. The one-second window is for these local tests, not a public guarantee |
 | R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`, which lists the path's methods once each, HEAD included where GET is (compared as a set: order and spacing are free); GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |

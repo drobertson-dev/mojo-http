@@ -375,6 +375,9 @@ struct Conn(Movable):
     var is_head: Bool
     var deadline: Int
     var request_started: Bool
+    var head_since: Int
+    """When the current head's first byte was seen: `ResponseInfo.duration_ns`
+    starts there for a head the core rejects (400, 408, 431)."""
     var requests: Int
     var streaming: Bool
     var streamer: _StreamSpawner
@@ -493,6 +496,7 @@ struct Conn(Movable):
         self.is_head = False
         self.deadline = -1
         self.request_started = False
+        self.head_since = 0
         self.requests = 0
         self.streaming = False
         self.streamer = _no_stream
@@ -1790,6 +1794,8 @@ def _head_error(c: ConnPtr, code: Int):
     (to `App.on_response` too), not a partial or earlier request's."""
     c[].head.reset()
     _error_response(c, code)
+    if c[].request_started:
+        c[].req_start = c[].head_since  # from the head's first byte (5a)
 
 
 def _error_response(c: ConnPtr, code: Int):
@@ -1973,6 +1979,7 @@ def _start_next_request(c: ConnPtr):
     c[].watch_off = False
     c[].wait_since = -1
     c[].request_started = c[].inbuf.readable() > 0
+    c[].head_since = _now_ns(c)
     _set_read_deadline(c)
     c[].state = S_HEAD
 
@@ -2043,6 +2050,7 @@ def _begin_linger(c: ConnPtr):
     if c[].peer_eof or not maybe_unread:
         c[].state = S_CLOSE
         return
+    _req_end(Int(c))  # its views are in the buffer the lingering reuses
     c[].inbuf.clear()
     c[].linger_left = LINGER_BYTES
     c[].deadline = _now_ns(c) + LINGER_NS
@@ -2107,7 +2115,8 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                     continue
                 if r > 0 and not c[].request_started:
                     c[].request_started = True
-                    c[].deadline = _now_ns(c) + cfg.request_timeout_ms * 1_000_000
+                    c[].head_since = _now_ns(c)
+                    c[].deadline = c[].head_since + cfg.request_timeout_ms * 1_000_000
                 if r == 0:
                     _on_eof(c)  # clean between requests
                 elif r < 0:

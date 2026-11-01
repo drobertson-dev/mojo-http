@@ -270,6 +270,12 @@ __async def ctx_sleep(req: Request, res: Response) -> Int:
     return 0
 
 
+def no_body(req: Request, res: Response):
+    var q = req.query()
+    res.status(304 if q == "304" else 204)
+    res.text("dropped")  # never sent: 204 and 304 have no body
+
+
 def bytes_info(req: Request, res: Response):
     res.header("X-Len", String(req.body_len()))
     res.header("X-Text-Len", String(req.body().byte_length()))
@@ -372,6 +378,7 @@ def build_app() -> Router:
     r.get[flood]("/flood")
     r.get[declared]("/declared")
     r.get[declared_edges]("/declared-edges")
+    r.get("/no-body", no_body)
     return r^
 
 
@@ -1692,6 +1699,77 @@ def test_response_hook_paths() raises:
             forever_line = lines[k]
     assert_true(flood_line.startswith("GET /flood 200 ") and flood_line.endswith(" False"), all)
     assert_equal(forever_line, "GET /forever 0 0 False")  # cancelled before any head
+
+
+struct HookContract(App):
+    """Records what `on_response` sees (one worker), and what a handle kept
+    from the previous request's hook still sees."""
+
+    var router: Router
+    var sink: Int
+    """A List[String] on the heap."""
+    var kept: List[Request]
+
+    def __init__(out self, sink: Int):
+        self.router = build_app()
+        self.sink = sink
+        self.kept = List[Request]()
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        if len(self.kept) > 0:
+            Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=self.sink)[].append(
+                String("kept method=", self.kept[0].method().byte_length())
+            )
+        return self.router.endpoint(req)
+
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        var line = String(req.method(), " ", req.path(), " ", info.status, " ", info.body_bytes, " ", info.complete)
+        if info.status == 408:
+            line += String(" from-first-byte=", info.duration_ns >= 250_000_000)
+        Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=self.sink)[].append(line)
+        self.kept.clear()
+        self.kept.append(req)
+
+
+def test_response_hook_contract() raises:
+    # Section 5a's other claims: the core's own 413 has the accepted head's
+    # views; HEAD, 204 and 304 bodies aren't counted; a handle kept from the
+    # hook sees nothing once it has returned, the next request on the same
+    # connection included; a rejected head's time runs from its first byte.
+    var mem = alloc(Layout[List[String]].single())
+    mem.unsafe_ptr().unsafe_write(List[String]())
+    var sink = mem^.unsafe_leak()
+    var cfg = ServerConfig.default()
+    cfg.max_body = 1024
+    cfg.request_timeout_ms = 300
+    var server = HttpServer.start(HookContract(Int(sink)), "127.0.0.1", 0, workers=1, config=cfg)
+    var p = server.port()
+    _ = run_exchange(p, "POST /bytes HTTP/1.1\r\nHost: t\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "HEAD / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /no-body HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET /no-body?304 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = run_exchange(p, "GET / HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var timed_out = run_exchange(p, "GET / HT")  # and nothing more: a 408 after 300 ms
+    sleep(0.1)
+    server.stop()
+    _ = server.join()
+    var lines = sink[].copy()
+    sink.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sink).unsafe_with_layout(Layout[List[String]].single()))
+    var all = String()
+    for k in range(len(lines)):
+        all += lines[k] + "\n"
+    assert_true(timed_out.startswith("HTTP/1.1 408 "), timed_out)
+    # (The 413 lingers to drain the unread upload: the hook ran first, before
+    # that reused the buffer its views are in.)
+    assert_true(all.startswith("POST /bytes 413 22 True\nkept method=0\nHEAD / 200 0 True\n"), all)
+    assert_true(
+        all.endswith(
+            "kept method=0\nGET /no-body 204 0 True\nkept method=0\nGET /no-body 304 0 True\n"
+            + "kept method=0\nGET / 200 5 True\nkept method=0\nGET / 200 5 True\n  408 20 True from-first-byte=True\n"
+        ),
+        all,
+    )
 
 
 def now_ns_outside() -> Int:
