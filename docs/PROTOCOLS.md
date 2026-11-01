@@ -13,7 +13,14 @@ with it.
     Transfer-Encoding, repeated or HTTP/1.0 Transfer-Encoding, conflicting
     or non-decimal Content-Length, whitespace before a colon, folded lines,
     bare CR or LF, and a missing or repeated Host.
-  - Targets and field values must be valid UTF-8.
+  - Field values must be valid UTF-8.
+  - Targets follow RFC 9112 3.2: origin-form, absolute-form (http or
+    https), `*` for OPTIONS, authority-form for CONNECT. Paths and queries
+    are ASCII (RFC 3986), with anything else percent-encoded in valid
+    triplets: raw UTF-8, a fragment, a backslash or a malformed escape is
+    a 400, as in uvicorn and Node. The shared cases are
+    `tests/compat/request-targets.json`; HTTP/2's `:path` follows the same
+    rules.
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
   decoder with size limits), and `Expect: 100-continue`. A synchronous

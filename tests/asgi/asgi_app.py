@@ -44,7 +44,7 @@ async def app(scope, receive, send):
                 return
     # Routed on the path under the root path, as Starlette does.
     path = scope["path"][len(scope["root_path"]):]
-    if path.startswith("/scope"):
+    if path.startswith("/scope") or path.startswith("/target/"):
         body = await read_body(receive)
         seen = {
             "method": scope["method"],

@@ -1,4 +1,4 @@
-# Application contract, v1
+# Application contract, v1.1
 
 What an application may rely on, whichever server core runs it: mojo-http
 (release Mojo) or mojo-native-http (its patched compiler; formerly
@@ -14,14 +14,18 @@ work (section 7) is out of v1.
 
 **v1.1** (2026-10-26): `Response.content_length` (section 5) and
 `App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
-The lab is in favour, with the definitions written here, taken from its
-reply. It becomes agreed once the lab confirms the wording. Until
-mojo-native-http implements it (not yet, as of 2026-11-01), v1.1 is
-mojo-http's only: a portable application shouldn't rely on it. Its review
-asked for two corrections, both made: the bodyless Content-Length wording
-(section 5), and, in mojo-http's static files (outside the contract), a
-date-form If-Range treated as false, since a file's modification time isn't
-a strong validator.
+The definitions are taken from the lab's reply. mojo-native-http adopted
+it on 2026-11-01, so both cores implement it. Its review asked for two
+corrections, both made: the bodyless Content-Length wording (section 5),
+and, in mojo-http's static files (outside the contract), a date-form
+If-Range treated as false, since a file's modification time isn't a strong
+validator.
+
+**Request targets** (2026-11-01): the project's decision to require
+percent-encoding, as uvicorn and Node do (Go takes raw UTF-8). The wording
+in section 4 and case A15 is mojo-native-http's. Both cores enforce it over
+HTTP/1.1 and HTTP/2, against the shared cases in
+`tests/compat/request-targets.json`.
 
 ## 1. Portable surface
 
@@ -99,9 +103,12 @@ path parameters with `req.add_param(name, value)`; handlers read them with
 ## 4. Requests
 
 - **The head is text.** Method, target, path, query, field names and values,
-  and parameters are valid UTF-8. A request whose target or field values
-  aren't UTF-8 is rejected: 400 on HTTP/1.1, a malformed-request
-  RST_STREAM(PROTOCOL_ERROR) on HTTP/2.
+  and parameters are valid UTF-8. Path and query bytes on the wire must also
+  follow the ASCII URI grammar, with valid percent triplets for escaped bytes.
+  Non-ASCII path/query bytes must be percent-encoded. A malformed target or
+  non-UTF-8 field value is rejected: 400 on HTTP/1.1, a malformed-request
+  RST_STREAM(PROTOCOL_ERROR) on HTTP/2. Facade targets preserve the original
+  escapes; validation does not decode them or reinterpret escaped delimiters.
 - **Head views stay valid until the request is over**, across body reads
   included.
 - **The body is bytes.** `body_bytes()` and `chunk_bytes()` are the
@@ -382,7 +389,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A12 response-bounds | a buffered body past the bound becomes a 500 |
 | A13 concurrent-ops | a second reader while one waits gets `ERR_BUSY` |
 | A14 stale-handles | a handle used after its request (while the connection serves the next) sees nothing and gets `ERR_CLOSED`; its context's sleep returns `Status.CANCELLED` at once |
-| A15 bytes-and-text | a non-UTF-8 body comes back intact through `body_bytes()`, `body()` is empty; a non-UTF-8 target or field value is rejected, valid UTF-8 is accepted |
+| A15 bytes-and-text | binary bodies remain intact; valid UTF-8 field values are accepted and invalid ones rejected; targets require ASCII URI syntax and valid percent triplets; encoded Unicode and escaped delimiters are preserved; raw UTF-8 paths/queries and malformed escapes are rejected |
 | A16 context | `context().sleep_ms` waits, `cancelled()` is False during the request |
 | A17 body-idle-and-deadline | a stalled body read fails with `ERR_TIMED_OUT` after the idle limit; a trickling body is fine; `body_deadline_ms` cuts a slow one |
 | A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |

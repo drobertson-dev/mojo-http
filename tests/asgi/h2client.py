@@ -164,6 +164,7 @@ class Client:
         elif isinstance(f, RstStreamFrame) and f.stream_id in self.streams:
             self.streams[f.stream_id]["done"] = True
             self.streams[f.stream_id]["reset"] = True
+            self.streams[f.stream_id]["code"] = f.error_code
         elif isinstance(f, WindowUpdateFrame):
             pass
 

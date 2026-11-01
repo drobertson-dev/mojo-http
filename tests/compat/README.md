@@ -9,3 +9,10 @@ Change them in both repositories at once.
   fields untouched). Written by mojo-native-http (handoff 33);
   `tests/asgi/h2_asgi_check.py` sends each case as explicit HPACK fields
   and compares the ASGI scope's headers.
+- `request-targets.json`: the request-target policy both servers follow
+  (ASCII path and query, valid percent triplets, escapes kept; raw UTF-8,
+  malformed escapes and other bytes outside RFC 3986 rejected). Written by
+  mojo-native-http (1 November 2026). `tests/http/test_app.mojo`
+  (HTTP/1.1) and `tests/h2/h2_check.py` (HTTP/2) send each case to a
+  native application; `tests/asgi/asgi_check.py` and `h2_asgi_check.py` to
+  an ASGI one.

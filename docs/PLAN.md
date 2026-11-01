@@ -74,7 +74,5 @@ Roughly in order of use to someone running it:
    - the io_uring spike;
    - the `SO_REUSEPORT` re-test on bare metal.
 7. **The shared contract:**
-   - mojo-native-http's adoption of v1.1 (both of its review's corrections
-     are made);
    - WebSockets as v1.2: the two APIs agree, with one shared checker for
      the behaviour cases.

@@ -14,6 +14,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 **HTTP/1.1**
 - Strict request parsing (heads, bodies and chunked framing), with bounded
   heads, bodies and connection counts.
+- Request targets in RFC 9112's forms, with ASCII paths and queries:
+  anything else percent-encoded, as uvicorn and Node require (HTTP/2's
+  `:path` too).
 - Keep-alive, and pipelined responses coalesced into one write.
 - `100-continue`, streamed responses, and lingering close.
 - Idle, request, write, body-idle and body-deadline timeouts.

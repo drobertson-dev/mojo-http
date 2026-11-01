@@ -17,5 +17,4 @@ to select another location, or `MOJO_CANDIDATE` to provide a launcher explicitly
 Neither is needed to build this repository with the release compiler.
 
 See [the shared contract](APP-CONTRACT.md), [portable example](../examples/portable_app.mojo)
-and [maintenance policy](../MAINTENANCE.md). Proposed v1.1 additions are not a
-claim of portability across both implementations.
+and [maintenance policy](../MAINTENANCE.md). Both implementations carry v1.1.

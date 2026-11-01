@@ -15,7 +15,7 @@ to complete (a 500 before its start, an abort after it).
   the cases that read the fixture's state (a later request on another
   connection, which may reach another process) are not_run.
 - `--capabilities`: the optional behaviour the server has, comma-separated
-  (default: all): `asgi.lifespan_per_loop`, `http.raw_utf8_target`. A case
+  (default: all): `asgi.lifespan_per_loop`, `asgi.streaming`. A case
   needing one that's missing is unsupported.
 
 Standard library only. Results follow tests/asgi/results.py. FastAPI's own
@@ -41,7 +41,8 @@ sys.path.insert(0, HERE)  # run with -I, which leaves it out
 
 from results import NotRun, Results, run  # noqa: E402
 
-OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "http.raw_utf8_target"}
+OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming"}
+TARGETS = os.path.join(HERE, "..", "compat", "request-targets.json")
 
 
 def arg(name, default=None):
@@ -257,8 +258,7 @@ def checks(r):
     departures(r, srv)
     streaming(r, srv, caps, max_body)
 
-    # Paths: percent-escapes decoded once; UTF-8 bytes as sent, where the
-    # server takes them.
+    # Paths: percent-escapes decoded once.
     def path_of(target):
         status, body = srv.raw(target)
         return json.loads(body)["path"] if status == 200 else status
@@ -268,12 +268,7 @@ def checks(r):
     with r.guard("http.path.escape_once"):
         got = path_of(b"/scope/a%2525")
         r.check("http.path.escape_once", got == "/scope/a%25", str(got))
-    if "http.raw_utf8_target" in caps:
-        with r.guard("http.path.raw_utf8"):
-            got = path_of("/scope/café".encode())
-            r.check("http.path.raw_utf8", got == "/scope/café", str(got))
-    else:
-        r.unsupported("http.path.raw_utf8", "the server refuses raw UTF-8 request targets (contract A15 is open on this)")
+    targets(r, srv)
 
     with r.guard("http.status.204"):
         status, _, _, data = srv.request("GET", "/no-body")
@@ -292,6 +287,28 @@ def checks(r):
             ok = ok and resp.status == 200 and resp.read() == str(i).encode()
         conn.close()
         r.check("http.keepalive_20", ok)
+
+
+def targets(r, srv):
+    """The shared target cases (tests/compat/request-targets.json): ASCII
+    path and query with valid percent triplets reach the application, the
+    escapes kept in raw_path and decoded once in path; anything else (raw
+    UTF-8, a malformed escape, a fragment...) is a 400."""
+    with open(TARGETS) as f:
+        cases = json.load(f)["cases"]
+    for case in cases:
+        name = "http.target." + case["name"]
+        with r.guard(name):
+            target = bytes.fromhex(case["target_hex"])
+            status, body = srv.raw(target)
+            if not case["accepted"]:
+                r.check(name, status == 400, f"{status} for {target!r}")
+                continue
+            seen = json.loads(body) if status == 200 else {}
+            path, _, query = target.decode("ascii").partition("?")
+            r.check(name, status == 200 and seen["raw_path"] == path and seen["query_string"] == query
+                    and seen["path"] == urllib.parse.unquote(path),
+                    f"{status} {seen.get('raw_path')!r} {seen.get('query_string')!r} {seen.get('path')!r}")
 
 
 def read_response(reader):

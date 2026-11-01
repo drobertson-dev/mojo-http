@@ -305,8 +305,11 @@ ASGI 3.0, the HTTP and lifespan protocols:
   `lifespan.startup.failed` on any of them stops the server, with an
   error, after the loops that did start have shut down. The lifespan
   scope says `spec_version` "2.0".
-- **Paths:** `path` is the target's path decoded once: UTF-8 bytes as
-  sent, then percent-escapes. `raw_path` keeps the bytes.
+- **Paths:** `path` is the target's path with its percent-escapes decoded
+  once, as UTF-8. `raw_path` keeps the bytes as sent. Targets are ASCII,
+  anything else percent-encoded: a raw UTF-8 path or query is a 400 (or a
+  malformed-request reset over HTTP/2), as in uvicorn
+  ([Protocols](PROTOCOLS.md)).
 - **Headers** are the request's, names lowercased. Over HTTP/2, the Host
   made from `:authority` comes first, and a cookie split over several
   fields arrives joined with "; " where the first one was (RFC 9113,

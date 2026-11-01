@@ -101,6 +101,88 @@ def _is_tchar(c: UInt8) -> Bool:
     return (bits >> UInt64(c & 63)) & 1 != 0
 
 
+comptime _PQ_LO = UInt64(0xAFFFFFD200000000)
+"""RFC 3986 path and query bytes below 64 (pchar, "/", "?"), "%" aside:
+! $ & ' ( ) * + , - . / the digits : ; = ?"""
+comptime _PQ_HI = UInt64(0x47FFFFFE87FFFFFF)
+"""Path and query bytes from 64 to 127: @, letters, _ ~."""
+comptime _AUTH_LO = UInt64(0x2FFF7FD200000000)
+"""Authority bytes below 64 (host and port), "%" aside: the sub-delims,
+- . the digits :"""
+comptime _AUTH_HI = UInt64(0x47FFFFFEAFFFFFFE)
+"""Authority bytes from 64 to 127: letters, [ ] _ ~ (no userinfo)."""
+
+
+@always_inline
+def _uri_bytes(p: Int, n: Int, lo: UInt64, hi: UInt64) -> Bool:
+    """Whether the `n` bytes at `p` are all in the class (lo, hi), each "%"
+    starting a triplet with two hex digits. Escapes are only checked, never
+    decoded: "%2F" stays three bytes and not a separator."""
+    var i = 0
+    while i < n:
+        var c = _byte(p, i)
+        if c == byte["%"]():
+            if i + 2 >= n or _hex_value(_byte(p, i + 1)) < 0 or _hex_value(_byte(p, i + 2)) < 0:
+                return False
+            i += 3
+            continue
+        if c >= 128:
+            return False
+        var bits = lo if c < 64 else hi
+        if (bits >> UInt64(c & 63)) & 1 == 0:
+            return False
+        i += 1
+    return True
+
+
+def path_query_valid(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p` are a URI path and query (RFC 3986):
+    ASCII, with anything else percent-encoded. Raw UTF-8, a fragment, a
+    backslash or a malformed escape fails, over HTTP/1.1 and HTTP/2 alike."""
+    return _uri_bytes(p, n, _PQ_LO, _PQ_HI)
+
+
+@always_inline
+def _same(p: Int, n: Int, lit: StringSpan) -> Bool:
+    """Exact comparison with an ASCII literal (methods are case-sensitive)."""
+    if n != lit.byte_length():
+        return False
+    var q = Int(lit.unsafe_ptr())
+    for i in range(n):
+        if _byte(p, i) != _byte(q, i):
+            return False
+    return True
+
+
+def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
+    """Whether a request target (RFC 9112 3.2) is well formed for its
+    method: origin-form ("/" path and query), absolute-form (http or https,
+    an authority, then path and query), "*" for OPTIONS, or authority-form
+    for CONNECT. Views of it are text: ASCII is valid UTF-8."""
+    if n == 0:
+        return False
+    if _same(method_p, method_n, "CONNECT"):
+        return _byte(p, 0) != byte["/"]() and _uri_bytes(p, n, _AUTH_LO, _AUTH_HI)
+    var c = _byte(p, 0)
+    if c == byte["/"]():
+        return path_query_valid(p, n)
+    if c == byte["*"]() and n == 1:
+        return _same(method_p, method_n, "OPTIONS")
+    var skip = 0
+    if n > 7 and eq_ignore_case(p, 7, "http://"):
+        skip = 7
+    elif n > 8 and eq_ignore_case(p, 8, "https://"):
+        skip = 8
+    else:
+        return False
+    var a = skip
+    while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
+        a += 1
+    if a == skip or not _uri_bytes(p + skip, a - skip, _AUTH_LO, _AUTH_HI):
+        return False
+    return path_query_valid(p + a, n - a)
+
+
 comptime _ONES = UInt64(0x0101010101010101)
 comptime _HIGHS = UInt64(0x8080808080808080)
 
@@ -321,19 +403,12 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     h.method_len = i
     i += 1
     var t0 = i
-    var high = False
-    while i < end:
-        var c = _byte(p, i)
-        if c == SP:
-            break
-        if c < UInt8(33) or c == UInt8(127):
-            return -400
-        high = high or c >= UInt8(128)
+    while i < end and _byte(p, i) != SP:
         i += 1
     if i == t0 or i >= end:
         return -400
-    if high and not utf8_valid(p + t0, i - t0):
-        return -400  # views of the target are text
+    if not target_valid(p + t0, i - t0, p, h.method_len):
+        return -400
     h.target_off = t0
     h.target_len = i - t0
     i += 1

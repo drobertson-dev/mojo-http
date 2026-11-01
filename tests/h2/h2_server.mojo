@@ -130,6 +130,8 @@ def handle(req: Request, res: Response):
                 req.header_count(),
             )
         )
+    elif path.startswith("/target/"):
+        res.text(req.target())  # as sent: escapes kept
     else:
         res.status(404)
         res.text("not found\n")

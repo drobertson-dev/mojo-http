@@ -58,8 +58,7 @@ Checker options:
     - `asgi.lifespan_per_loop`;
     - `asgi.streaming`, for bodies in pieces both ways, flow control and
       `send()` raising after a disconnect (also taken by
-      `h2_asgi_check.py`);
-    - `http.raw_utf8_target`, for raw UTF-8 bytes in the request target.
+      `h2_asgi_check.py`).
 - **`options_check.py`:**
   - `--transport h1|h2c|tls-h1|tls-alpn`: the protocol for every request.
   - `--root-path P`: the server's root path.

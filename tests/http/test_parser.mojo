@@ -82,6 +82,36 @@ def test_malformed_lines() raises:
     assert_equal(parse("GET / HTTX/1.1\r\nHost: a\r\n\r\n", h), -400)
 
 
+def target_ok(method: String, target: String) -> Bool:
+    var h = RequestHead()
+    return parse(String(method, " ", target, " HTTP/1.1\r\nHost: a\r\n\r\n"), h) > 0
+
+
+def test_target_forms() raises:
+    # Origin-form: ASCII path and query (RFC 3986), valid percent triplets.
+    assert_true(target_ok("GET", "/a/b;c=d?x=1&y=/?:@!$'()*+,~"))
+    assert_true(target_ok("GET", "/caf%C3%A9%2f"))
+    assert_false(target_ok("GET", "/a%2"))
+    assert_false(target_ok("GET", "/a%g0"))
+    for bad in ["/a#b", "/a\\b", "/[x]", "/a|b", "/a{b}", "/a^b", "/a`b", '/a"b', "/a<b>"]:
+        assert_false(target_ok("GET", bad), bad)
+    # Absolute-form: http or https, a host and port, then path and query.
+    assert_true(target_ok("GET", "http://example.test/a?b"))
+    assert_true(target_ok("GET", "HTTPS://[::1]:8443"))
+    assert_false(target_ok("GET", "http:///a"))
+    assert_false(target_ok("GET", "http://user@example.test/"))
+    assert_false(target_ok("GET", "ftp://example.test/"))
+    assert_false(target_ok("GET", "a/b"))
+    # "*" is for OPTIONS; authority-form for CONNECT. Methods are exact.
+    assert_true(target_ok("OPTIONS", "*"))
+    assert_false(target_ok("GET", "*"))
+    assert_false(target_ok("options", "*"))
+    assert_false(target_ok("OPTIONS", "**"))
+    assert_true(target_ok("CONNECT", "example.test:443"))
+    assert_false(target_ok("CONNECT", "/example.test:443"))
+    assert_false(target_ok("CONNECT", "example.test/a"))
+
+
 def test_versions() raises:
     var h = RequestHead()
     assert_equal(parse("GET / HTTP/2.0\r\nHost: a\r\n\r\n", h), -505)

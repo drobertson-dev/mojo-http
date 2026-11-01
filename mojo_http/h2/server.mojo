@@ -51,7 +51,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.parser import byte, eq_ignore_case, utf8_valid
+from mojo_http.http.parser import byte, eq_ignore_case, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     Conn,
@@ -860,6 +860,16 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
         path = authority
     elif scheme < 0 or path < 0:
         return False
+    else:
+        # :path is origin-form or "*" (RFC 9113 8.3.1), with HTTP/1.1's
+        # target rules: ASCII, anything else percent-encoded.
+        var po = base + f[unsafe_offset=4 * path + 2]
+        if _b(po) != 0x2F and _b(po) != 0x2A:
+            return False
+        if not target_valid(
+            po, f[unsafe_offset=4 * path + 3], base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3]
+        ):
+            return False
     hd[].method_off = f[unsafe_offset=4 * method + 2]
     hd[].method_len = f[unsafe_offset=4 * method + 3]
     hd[].target_off = f[unsafe_offset=4 * path + 2]

@@ -60,6 +60,10 @@ __async def show_rest(req: Request, res: Response) -> Int:
     return 0
 
 
+def show_target(req: Request, res: Response):
+    res.text(req.target())  # as sent: escapes kept
+
+
 __async def later(req: Request, res: Response) -> Int:
     _ = __await sleep_ms(30)
     res.header("Content-Type", "text/plain")
@@ -349,6 +353,7 @@ def build_app() -> Router:
     r.put("/users/:id", put_user)
     r.get("/users/:id/posts/:post", show_post)
     r.get[show_rest]("/files/*path")
+    r.get("/target/*rest", show_target)
     r.get[later]("/later")
     r.get[parts]("/parts")
     r.post[count_body]("/count")
@@ -1039,14 +1044,13 @@ def test_bodies_are_bytes_and_heads_are_text() raises:
     var server = start_app()
     var p = server.port()
     var bin: List[UInt8] = [0xFF, 0x00, 0x61]
-    var ff: List[UInt8] = [0xFF]
     var e_acute: List[UInt8] = [0xC3, 0xA9]
     var overlong: List[UInt8] = [0xC0, 0xAF]
     var tail = String(" HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     var head = String("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\nX-V: ")
     var bytes = run_raw(p, raw_request("POST /bytes HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 3\r\n\r\n", bin))
-    var bad_target = run_raw(p, sandwich("GET /", ff, tail))
-    var good_target = run_raw(p, sandwich("GET /caf", e_acute, tail))
+    var bad_target = run_raw(p, sandwich("GET /caf", e_acute, tail))  # raw UTF-8: percent-encode it
+    var good_target = run_raw(p, sandwich("GET /caf%C3%A9", List[UInt8](), tail))
     var bad_field = run_raw(p, sandwich(head, overlong, "\r\n\r\n"))
     var good_field = run_raw(p, sandwich(head, e_acute, "\r\n\r\n"))
     server.stop()
@@ -1060,6 +1064,59 @@ def test_bodies_are_bytes_and_heads_are_text() raises:
     assert_true(good_target.startswith("HTTP/1.1 404 "), good_target)  # parsed, no such route
     assert_true(bad_field.startswith("HTTP/1.1 400 "), bad_field)
     assert_true(good_field.startswith("HTTP/1.1 200 "), good_field)
+
+
+def _hex_digit(c: UInt8) -> Int:
+    return Int(c) - 48 if c <= 57 else Int(c) - 87
+
+
+def test_request_targets() raises:
+    # The shared target cases (tests/compat/request-targets.json): ASCII
+    # path and query, valid percent triplets; anything else is a 400.
+    var text: String
+    with open("tests/compat/request-targets.json", "r") as f:
+        text = f.read()
+    var b = text.as_bytes()
+    var server = start_app()
+    var p = server.port()
+    var cases = 0
+    var at = 0
+    while True:
+        var name_at = text.find('"name": "', at)
+        if name_at < 0:
+            break
+        var name = String(text[byte = name_at + 9 : text.find('"', name_at + 9)])
+        var i = text.find('"target_hex": "', name_at) + 15
+        var target = List[UInt8]()
+        var echo = String()
+        while b[i] != 34:
+            var v = UInt8(_hex_digit(b[i]) * 16 + _hex_digit(b[i + 1]))
+            target.append(v)
+            echo += chr(Int(v))
+            i += 2
+        var a = text.find('"accepted": ', i)
+        var accepted = b[a + 12] == 116  # "t"rue
+        var resp = run_raw(p, sandwich("GET ", target, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+        if accepted:
+            assert_true(resp.startswith("HTTP/1.1 200 ") and body_of(resp) == echo, String(name, ": ", resp))
+        else:
+            assert_true(resp.startswith("HTTP/1.1 400 "), String(name, ": ", resp))
+        cases += 1
+        at = i
+    # The other target forms: absolute-form is taken, "*" only for OPTIONS.
+    var absolute = run_exchange(p, "GET http://t/target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var star = run_exchange(p, "GET * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var options = run_exchange(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var bare = run_exchange(p, "GET target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var userinfo = run_exchange(p, "GET http://u@t/target/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(cases, 19)
+    assert_true(absolute.startswith("HTTP/1.1 404 "), absolute)  # no such route: the path view is the target
+    assert_true(star.startswith("HTTP/1.1 400 "), star)
+    assert_false(options.startswith("HTTP/1.1 400 "), options)
+    assert_true(bare.startswith("HTTP/1.1 400 "), bare)
+    assert_true(userinfo.startswith("HTTP/1.1 400 "), userinfo)
 
 
 def test_body_idle_timeout_and_deadline() raises:

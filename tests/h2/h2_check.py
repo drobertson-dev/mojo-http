@@ -7,6 +7,8 @@ h2spec can't see (exact error codes, limits, timeouts, producers).
     python3 h2_check.py PORT [--tls] [name-filter]
 """
 
+import json
+import os
 import socket
 import ssl
 import sys
@@ -917,6 +919,36 @@ def fields_must_be_utf8(port, tls):
     c.send(c.headers(3, "/req-header?name=x-v", extra=[("x-v", "caf\u00e9")]))
     r = c.response(3)
     assert r["status"] == 200 and r["body"] == "caf\u00e9".encode(), r
+
+
+@check
+def request_targets(port, tls):
+    # The shared target cases (tests/compat/request-targets.json): a
+    # :path with HTTP/1.1's target rules. One that breaks them makes the
+    # request malformed, and the connection carries on.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compat", "request-targets.json")
+    with open(path) as f:
+        cases = json.load(f)["cases"]
+    c = Client(port, tls)
+    sid = 1
+    for case in cases:
+        target = bytes.fromhex(case["target_hex"])
+        c.send(c.headers(sid, target))
+        r = c.response(sid)
+        if case["accepted"]:
+            assert r["status"] == 200 and r["body"] == target, (case["name"], r)
+        else:
+            assert r["rst"] == PROTOCOL_ERROR, (case["name"], r)
+        sid += 2
+    # Not origin-form: absolute-form, "*" but for OPTIONS, a bare name.
+    for method, target in (("GET", "http://example.test/target/x"), ("GET", "*"), ("GET", "target/x")):
+        c.send(c.headers(sid, target, method=method))
+        assert c.response(sid)["rst"] == PROTOCOL_ERROR, (method, target)
+        sid += 2
+    c.send(c.headers(sid, "*", method="OPTIONS"))
+    assert c.response(sid)["status"] == 404
+    r = get(c, sid + 2, "/")
+    assert r["status"] == 200
 
 
 @check
