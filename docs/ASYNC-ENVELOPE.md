@@ -85,6 +85,16 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    the ASAN lane's stack-use-after-return check; silent without ASAN; fixed
    by mojo-native-http's patch 0017, not yet in a release). Do such work in
    `@no_inline` synchronous helpers, as `tests/net/test_workers.mojo` does.
+11. No owned memory-only arguments to an awaited coroutine (found
+   2026-11-01): a `var String` or `var List` parameter, passed a
+   temporary, a local moved in with `^` or a default, doesn't build ("use
+   of uninitialized value"; crasher c10), inlined or not. Pass it borrowed,
+   or as an address and a length, as the runtime's awaitables do.
+   mojo-native-http's patches make owned `__async` arguments build. Its
+   patch 0025 then fixes the lifetime bug that came with that: the await
+   fold moved the callee's start, and so its reads of the argument, past
+   the end of the caller's storage. A release that builds c10 has to be
+   checked for that too.
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;

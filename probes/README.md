@@ -72,6 +72,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | c07_optional_before_first_await | (Mojo 1.2.0) Any `Optional[Int]` used before a coroutine's first `__await` -> compiler crash, message varies. After the `__await` or in a `@no_inline` helper it builds. c06 is this bug reached through `check_bounds`' `Optional[SourceLocation]` argument; c05's `Optional` result may be too |
 | c08_indirect_async_call | Calling an `__async def` through a runtime function value (a table entry) and awaiting it -> `TODO: indirect calls to async functions not yet supported` (finding C8, Modular's MOCO-788). The acceptance test for the lab's implementation: it should print `direct 12 ... table 3 30 ... loop 68` |
 | c09_indirect_async_handler_table | Same error as c08, for the shapes a handler table needs: raising callees, owned `String` arguments, a table in a struct, spawning the returned coroutine on the mojo_http runtime, a million indirect awaits without growth |
+| c10_owned_arg_await | Awaiting a coroutine with an owned memory-only argument (`var String`, `var List`; a temporary, a moved local or a default), inlined or not -> `use of uninitialized value` (envelope rule 11). mojo-native-http's patches build it; their patch 0025 fixes the dead-storage read that came with that. Borrowed parameters build and are correct |
 
 c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
 `Channel.recv` API and stopped compiling for an unrelated reason once that API
