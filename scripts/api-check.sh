@@ -2,7 +2,9 @@
 # FastAPI compatibility of mojo_http.api: tests/api/api_check.py against
 # examples/api_server.mojo, compared with the answers recorded from the same
 # API written in FastAPI (tests/api/fastapi_app.py,
-# tests/api/fastapi_expected.json).
+# tests/api/fastapi_expected.json). Then tools/openapi_to_mojo.py generates
+# a server from FastAPI's document, which must publish the same document
+# (tests/api/codegen_check.py).
 #
 #   pixi run api-check               # against the recorded answers
 #   REFERENCE=1 pixi run api-check   # against a live FastAPI as well (needs uv)
@@ -77,6 +79,28 @@ fi
 kill "$SERVER" 2>/dev/null
 [ -n "$REF" ] && kill "$REF" 2>/dev/null
 wait "$SERVER" 2>/dev/null
+
+# tools/openapi_to_mojo.py: a server generated from FastAPI's document.
+GEN=$CONF/generated_server
+if python3 -I tools/openapi_to_mojo.py tests/api/fastapi_expected.json -o "$GEN.mojo" >"$LOGS/codegen.log" 2>&1 &&
+    mojo build -I . $FLAGS "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen.log" 2>&1; then
+    perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+        "$RUN_ENV" "$GEN" $((PORT + 2)) 1 >"$LOGS/codegen-server.log" 2>&1 &
+    GPID=$!
+    wait_for $((PORT + 2)) || echo "the generated server didn't start (see $LOGS/codegen-server.log)"
+    if perl -e 'alarm 60; exec @ARGV' python3 -I tests/api/codegen_check.py "http://127.0.0.1:$((PORT + 2))" >"$LOGS/codegen-check.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "codegen_check.py" "$(tail -1 "$LOGS/codegen-check.log")"
+    else
+        echo "FAIL codegen_check.py:"
+        sed 's/^/       /' "$LOGS/codegen-check.log"
+        failed=$((failed + 1))
+    fi
+    kill "$GPID" 2>/dev/null
+    wait "$GPID" 2>/dev/null
+else
+    echo "FAIL generating or building the server (see $LOGS/codegen.log)"
+    failed=$((failed + 1))
+fi
 if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/api-server.log"; then
     echo "FAIL api-server.log:"
     grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/api-server.log" | sed 's/^/       /'

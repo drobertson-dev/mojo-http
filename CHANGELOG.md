@@ -67,6 +67,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
   document included, but for three deliberate differences.
 - `Router.method_not_allowed`, for a custom 405.
+- `tools/openapi_to_mojo.py`: a server generated from an OpenAPI document
+  or a FastAPI application. For the test application, the generated
+  server publishes FastAPI's document exactly.
 
 **The ASGI bridge** (`mojo_http.asgi`, [guide](docs/ASGI.md))
 - Serves a Python ASGI application (HTTP and lifespan protocols) from

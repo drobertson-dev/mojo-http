@@ -51,6 +51,8 @@ Roughly in order of use to someone running it:
    that exits.
 2. **Packaging.** A way to depend on the library without cloning it.
 3. **The API layer, further:**
+   - code generation (`tools/openapi_to_mojo.py`): enums, defaults,
+     dictionaries, and help porting handler bodies;
    - async endpoints;
    - defaults and `Field`-style constraints, enums, dictionaries;
    - forms, file uploads and cookies;

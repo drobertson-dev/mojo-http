@@ -55,7 +55,7 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS |
 | `pixi run ws-check` | WebSockets: raw-frame checks, cleartext and TLS |
 | `pixi run asgi-check` | The ASGI bridge: `examples/asgi_server.mojo` serving a raw ASGI application and FastAPI itself (installed into `build/asgi-site-<version>`; `ASGI_PYTHON` picks another CPython, a free-threaded one for instance) |
-| `pixi run api-check` | The API layer: `examples/api_server.mojo` compared with answers recorded from FastAPI (`REFERENCE=1`: a live FastAPI, through uv) |
+| `pixi run api-check` | The API layer: `examples/api_server.mojo` compared with answers recorded from FastAPI (`REFERENCE=1`: a live FastAPI, through uv), and a server generated from FastAPI's document (`tools/openapi_to_mojo.py`) |
 | `pixi run tls-interop` | TLS 1.3 against OpenSSL's `s_client`, AWS-LC's `bssl` and curl |
 | `pixi run tlsfuzzer` | TLS 1.3 conformance with tlsfuzzer's scripts |
 | `pixi run bogo` | TLS 1.3 conformance with BoringSSL's test runner |

@@ -225,6 +225,38 @@ Three answers differ on purpose, and the checker expects mojo-http's:
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path |
 
+## Generating a server from OpenAPI
+
+`tools/openapi_to_mojo.py` writes a mojo_http.api server from an OpenAPI 3
+document. Its input can be a file, a URL, or a FastAPI application itself
+(`--app main:app`, which uses `app.openapi()`):
+
+```sh
+python3 tools/openapi_to_mojo.py --app main:app -o server.mojo
+pixi run mojo build -I . server.mojo -o build/server
+```
+
+**What it writes:**
+- a struct for each schema;
+- a `Route` for each operation, with its `Path`, `Query`, `Header` and
+  `Body` inputs, its response model and status;
+- the registrations, with tags.
+
+Operation names come from FastAPI's summaries (`Read Item` becomes
+`ReadItem`), so the operation ids match FastAPI's. Each handler raises 501
+until it is written; everything around it already works (validation,
+errors, the document).
+
+**The check:** `api-check` generates the server for
+[tests/api/fastapi_app.py](../tests/api/fastapi_app.py) from FastAPI's own
+document, builds and serves it, and requires the server's `/openapi.json`
+to equal FastAPI's. It does, to the last field.
+
+**Not supported:** enums, `oneOf`, dictionaries and constraints are
+reported, and generation stops. A property with a default becomes
+`Optional`, with the default in a comment, since the layer has no defaults
+yet.
+
 ## Performance
 
 On AWS, the API layer was measured against the same two endpoints with
