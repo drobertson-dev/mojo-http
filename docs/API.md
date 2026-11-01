@@ -113,7 +113,7 @@ Paths use FastAPI's syntax:
 At startup, a `Path` field that the path doesn't name stops the program.
 
 A GET route also answers HEAD. A known path with another method gets 405,
-with every allowed method in `Allow`. An unknown path gets 404. Both bodies
+with every allowed method in `Allow` (HEAD too, where there is GET). An unknown path gets 404. Both bodies
 are FastAPI's: `{"detail":"Not Found"}` and `{"detail":"Method Not
 Allowed"}`.
 
@@ -223,7 +223,7 @@ Three answers differ on purpose, and the checker expects mojo-http's:
 |---|---|---|
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
-| 405 | `Allow` lists the first route's method | `Allow` lists every method of the path |
+| 405 | `Allow` lists the first route's method | `Allow` lists every method of the path, with HEAD where there's GET (compared as a set) |
 
 ## The same API on mojo-native-http
 

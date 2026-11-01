@@ -44,6 +44,9 @@ options:
   for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
 - **`--access-log`:** a line per request on standard output. Off by default;
   uvicorn's is on.
+- **`--loop auto|asyncio|uvloop`:** the event loop, as uvicorn's; `auto`,
+  the default, is uvloop if it is installed. The server names the loop it
+  runs on stderr.
 - **`--server PATH`:** the `asgi_server` program. The default is
   `$MOJO_HTTP_ASGI_SERVER`, else `build/asgi_server` in the checkout the
   launcher was installed from (editable).
@@ -57,7 +60,7 @@ Where the defaults differ from mojo-native-http's runner (as of
 |---|---|---|
 | HTTP/2 | on (`--no-http2`) | off (`--http2`) |
 | Proxy headers | on, trusting 127.0.0.1, as uvicorn | off (`--proxy-headers`) |
-| Event loop | uvloop if it is installed | asyncio (`--loop uvloop`) |
+| Event loop | `auto`: uvloop if it is installed (`--loop`) | asyncio (`--loop uvloop`) |
 | Access log | off; text on stdout, with the query | off; JSON through `logging`, without the query |
 | ASGI subset | buffered HTTP, lifespan | streaming HTTP, WebSockets, lifespan |
 
@@ -266,8 +269,10 @@ ASGI 3.0, the HTTP and lifespan protocols:
   sent, then percent-escapes. `raw_path` keeps the bytes.
 - **Headers** are the request's, names lowercased. Over HTTP/2, the Host
   made from `:authority` comes first, and a cookie split over several
-  fields arrives joined with "; " (RFC 9113, 8.2.3), as servers built on
-  python-h2 (Hypercorn, Daphne) deliver it.
+  fields arrives joined with "; " where the first one was (RFC 9113,
+  8.2.3), as servers built on python-h2 (Hypercorn, Daphne) deliver it.
+  mojo-native-http does the same: the two share the cases,
+  `tests/compat/h2-cookie-cases.json`.
 - **The scope's** `client` is the TCP peer, `(host, port)`, or the client
   a trusted proxy names, `(host, 0)` ([below](#https-http2-proxies-and-the-access-log)).
   `scheme` is "http" or "https", and `http_version` "1.0", "1.1" or "2".

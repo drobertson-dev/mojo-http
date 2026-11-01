@@ -82,9 +82,14 @@ DIFFERENT = {
              "a GET route answers HEAD (RFC 9110 9.3.2); FastAPI's routes answer 405"),
     "delete": ({"content-type": None},
                "a 204 has no body, so no Content-Type; FastAPI sends application/json"),
-    "method not allowed": ({"allow": "GET, PUT, DELETE"},
-                           "Allow lists every method of the path; Starlette lists the first route's"),
+    "method not allowed": ({"allow": "DELETE, GET, HEAD, PUT"},
+                           "Allow lists every method of the path, HEAD with GET; Starlette lists the first route's"),
 }
+
+
+def methods(allow):
+    """An Allow value as a set (sorted): its order and spacing don't matter."""
+    return ", ".join(sorted({m.strip() for m in allow.split(",") if m.strip()})) if allow else allow
 
 
 def request(base, method, path, headers, body):
@@ -105,7 +110,7 @@ def request(base, method, path, headers, body):
     out = {
         "status": r.status,
         "content-type": r.getheader("Content-Type"),
-        "allow": r.getheader("Allow"),
+        "allow": methods(r.getheader("Allow")),
         "location": r.getheader("Location"),
     }
     try:
@@ -172,6 +177,8 @@ def main():
     failed = 0
     for name in [c[0] for c in CASES] + ["openapi"]:
         want = dict(expected[name])
+        if want.get("allow"):
+            want["allow"] = methods(want["allow"])
         note = ""
         if name in DIFFERENT and "--exact" not in args:
             want.update(DIFFERENT[name][0])

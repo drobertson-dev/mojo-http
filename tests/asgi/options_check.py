@@ -69,6 +69,9 @@ def main():
     check("root path starts path and raw_path", seen.get("path") == root + "/scope/x" and seen.get("raw_path") == root + "/scope/x", str(seen))
     check("root_path", seen.get("root_path") == root, str(seen))
     check("client: the peer", (seen.get("client") or [""])[0] == "127.0.0.1", str(seen))
+    if "--loop" in sys.argv:
+        want = sys.argv[sys.argv.index("--loop") + 1]
+        check("event loop: " + want, seen.get("loop_type") == want, str(seen.get("loop_type")))
 
     h2 = curl_scope(base)
     if h2 is None:

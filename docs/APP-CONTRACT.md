@@ -354,7 +354,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
 | A20 declared-length (v1.1) | exact (Content-Length framing, keep-alive goes on); a send past it refused, the response complete; short (aborted, connection closed); a first send whose buffered prefix already exceeds it refused with nothing committed; zero length; HEAD carries it; a change after commitment has no effect; a buffered body contradicting it is a 500 |
 | A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete) |
-| R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`; GET answers HEAD |
+| R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`, which lists the path's methods once each, HEAD included where GET is (compared as a set: order and spacing are free); GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |
 | S2 shutdown-grace | past the grace period the handler is cancelled and the connection closes without a 500 |
 | S3 admission-boundary | a head partly read at the drain is admitted and completes; only the first of several pipelined requests is answered; a request sent on an idle connection after the drain gets nothing |

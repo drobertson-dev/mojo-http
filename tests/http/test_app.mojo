@@ -704,7 +704,7 @@ def test_router() raises:
     assert_equal(body_of(rest_empty), "rest=")
     assert_equal(body_of(put), "put 9 abc")
     assert_true(wrong.startswith("HTTP/1.1 405 "), wrong)
-    assert_true(wrong.find("Allow: GET, PUT\r\n") != -1, wrong)
+    assert_true(wrong.find("Allow: GET, HEAD, PUT\r\n") != -1, wrong)  # a GET route answers HEAD
     assert_true(missing.startswith("HTTP/1.1 404 "), missing)
     assert_true(empty_param.startswith("HTTP/1.1 404 "), empty_param)
     assert_true(head.startswith("HTTP/1.1 200 OK"), head)

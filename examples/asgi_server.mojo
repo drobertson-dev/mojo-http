@@ -14,7 +14,8 @@
 # --host (default 0.0.0.0), --port, --workers, --app-dir, --processes,
 # --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded,
 # --ssl-certfile and --ssl-keyfile (HTTPS), --no-http2, --root-path,
-# --no-proxy-headers, --forwarded-allow-ips LIST, --access-log.
+# --no-proxy-headers, --forwarded-allow-ips LIST, --access-log,
+# --loop auto|asyncio|uvloop.
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -26,7 +27,7 @@ from std.sys import argv, exit, stderr
 from mojo_http.asgi import serve_asgi
 from mojo_http.http import ServerConfig
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop]"
 
 
 def serve() raises:
@@ -48,6 +49,7 @@ def serve() raises:
     var proxy_headers = True
     var allowed = String()
     var access_log = False
+    var loop = String("auto")
     var i = 1
     while i < len(args):
         var arg = String(args[i])
@@ -93,6 +95,8 @@ def serve() raises:
             root_path = value
         elif arg == "--forwarded-allow-ips":
             allowed = value
+        elif arg == "--loop":
+            loop = value
         else:
             raise Error("unknown option " + arg + "\n" + USAGE)
     if len(positional) == 0:
@@ -122,6 +126,7 @@ def serve() raises:
         proxy_headers=proxy_headers,
         forwarded_allow_ips=allowed,
         access_log=access_log,
+        loop=loop,
     )
 
 

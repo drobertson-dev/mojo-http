@@ -11,8 +11,10 @@
 #   - the server options (tests/asgi/options_check.py): HTTPS with HTTP/2,
 #     the root path, trusted proxy headers and the access log, through the
 #     launcher; an untrusted proxy and cleartext HTTP/2 with worker threads;
-#   - an HTTP/2 stream reset, which only that request's receive() hears
-#     (tests/asgi/reset_check.py, with hyperframe and hpack in the venv).
+#   - HTTP/2 against the scope (tests/asgi/h2_asgi_check.py, with hyperframe
+#     and hpack in the venv): the shared Cookie cases (tests/compat), the
+#     Host first, repeated Set-Cookie, and a stream reset only that
+#     request's receive() hears; in cleartext and over TLS.
 #
 #   pixi run asgi-check
 #   ASAN=1 pixi run asgi-check      # the server built with AddressSanitizer
@@ -32,7 +34,7 @@ CONF=$ROOT/build/conformance
 LOGS=$CONF/logs
 PORT=${ASGI_PORT:-18590}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
-H2_CLIENT="hyperframe==6.1.0 hpack==4.1.0"  # for reset_check.py, as in h2-check.sh
+H2_CLIENT="hyperframe==6.1.0 hpack==4.1.0"  # for h2_asgi_check.py, as in h2-check.sh
 PY=${ASGI_PYTHON:-$CONDA_PREFIX/bin/python3}
 VENV=$ROOT/build/asgi-venv-$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
 FT=$("$PY" -c 'import sysconfig; print(1 if sysconfig.get_config_var("Py_GIL_DISABLED") else 0)')
@@ -72,7 +74,7 @@ if ! "$VENV/bin/python" -c "import hyperframe, hpack" 2>/dev/null; then
         uv pip install -q --python "$VENV/bin/python" $H2_CLIENT
     else
         "$VENV/bin/python" -m pip install -q $H2_CLIENT
-    fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $H2_CLIENT failed: the HTTP/2 reset check will fail"
+    fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $H2_CLIENT failed: the HTTP/2 checks won't run"
 fi
 SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
@@ -181,6 +183,9 @@ launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2
 # A failed lifespan startup stops the server (its workers too), inline or not.
+if ! "$VENV/bin/python" -c "import uvloop" 2>/dev/null; then
+    refused "--loop uvloop, without uvloop" loop-missing "" "uvloop isn't installed" asgi_app:app tests/asgi --loop uvloop
+fi
 refused "lifespan startup failed (inline)" startup-failed "" "lifespan startup failed: no database" startup_failed_app:app tests/asgi
 refused "lifespan startup failed (threads)" startup-failed-threads "ASGI_INLINE=0" "lifespan startup failed: no database" \
     startup_failed_app:app tests/asgi
@@ -190,7 +195,7 @@ refused "lifespan startup failed (threads)" startup-failed-threads "ASGI_INLINE=
 # cleartext HTTP/2 and worker threads, where the workers resolve the client.
 launched "options: HTTPS, h2, root path, proxies" options-tls $((PORT + 9)) "" asgi_app:app tests/asgi \
     --ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem \
-    --root-path /api --access-log -- tests/asgi/options_check.py "https://127.0.0.1:$((PORT + 9))" --root-path /api
+    --root-path /api --access-log --loop asyncio -- tests/asgi/options_check.py "https://127.0.0.1:$((PORT + 9))" --root-path /api --loop asyncio
 for line in "^127\.0\.0\.1:[0-9]* GET /scope/x?q=1 HTTP/1\.1 200 " "^203\.0\.113\.7 GET /scope HTTP/1\.1 200 "; do
     if ! grep -q "$line" "$LOGS/asgi-options-tls-server.log"; then
         echo "FAIL options: no access log line like \"$line\" (see $LOGS/asgi-options-tls-server.log)"
@@ -200,9 +205,12 @@ done
 start options-untrusted "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=0" "$CONF/asgi_server" asgi_app:app $((PORT + 10)) 2 tests/asgi \
     --forwarded-allow-ips 10.0.0.0/8
 check "options: untrusted proxy, h2c, threads" options-untrusted $((PORT + 10)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 10))" --untrusted
-start reset "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 11)) 2 tests/asgi
 CHECK_PY=$VENV/bin/python
-check "HTTP/2 reset: that request's disconnect" reset $((PORT + 11)) tests/asgi/reset_check.py "http://127.0.0.1:$((PORT + 11))"
+start h2-scope "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 11)) 2 tests/asgi
+check "h2_asgi_check.py (h2c)" h2-scope $((PORT + 11)) tests/asgi/h2_asgi_check.py "http://127.0.0.1:$((PORT + 11))"
+start h2-scope-tls "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 12)) 2 tests/asgi \
+    --ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem
+check "h2_asgi_check.py (TLS, ALPN)" h2-scope-tls $((PORT + 12)) tests/asgi/h2_asgi_check.py "https://127.0.0.1:$((PORT + 12))"
 CHECK_PY=python3
 if [ "$FT" = 1 ]; then
     launched "launcher, 2 event loops (FastAPI)" launch-threads $((PORT + 6)) "" fastapi_app:app tests/api --workers 2 --worker-mode thread -- \

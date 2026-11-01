@@ -107,6 +107,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Content-Length is checked (HEAD carries it); a response the application
   didn't finish is abandoned, not sent; UTF-8 paths decode as UTF-8; over
   HTTP/2 the Host from `:authority` comes first.
+- `--loop auto|asyncio|uvloop`, as uvicorn's. HTTP/2 split cookies
+  checked against the cases shared with mojo-native-http
+  (`tests/compat`). A router's `Allow` lists HEAD where there is GET.
 - `http_app.api`: the typed API under the portable name, and
   `examples/portable_api.mojo`, the same source as mojo-native-http's.
 - HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,

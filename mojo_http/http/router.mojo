@@ -14,7 +14,7 @@ slash is a different path), on the path without the query, and without
 percent-decoding (parameters are the raw bytes). Routes are tried in the
 order they were added; the first match wins. A GET route also answers
 HEAD. A path that some route matches with another method gets 405 with an
-`Allow` field (or goes to the handler set with `method_not_allowed`, which
+`Allow` field (its methods, HEAD included where GET is) (or goes to the handler set with `method_not_allowed`, which
 finds the methods in `req.param("*allow")`); one that no route matches goes
 to the fallback (404 unless set with `fallback`).
 
@@ -189,15 +189,20 @@ struct Router(App):
         self._update_allow(p, n)
 
     def _update_allow(mut self, p: Int, n: Int):
-        """Recompute the `Allow` value of every route with this pattern."""
-        var allow = String()
+        """Recompute the `Allow` value of every route with this pattern:
+        its methods, each once, with HEAD after GET, since a GET route
+        answers it (RFC 9110, 10.2.1 and 9.3.2)."""
+        var methods = List[String]()
         var base = Int(self._arena.unsafe_ptr())
         for k in range(len(self._routes)):
             var r = self._routes[k]
             if _same(base + r.pattern_off, r.pattern_len, base + p, n) and r.method_len > 0:
-                if allow.byte_length() > 0:
-                    allow += ", "
-                allow += String(_span(base + r.method_off, r.method_len))
+                var m = String(_span(base + r.method_off, r.method_len))
+                if m not in methods:
+                    methods.append(m)
+                if m == "GET" and "HEAD" not in methods:
+                    methods.append("HEAD")
+        var allow = String(", ").join(methods)
         var off = self._keep(allow)
         base = Int(self._arena.unsafe_ptr())
         for k in range(len(self._routes)):

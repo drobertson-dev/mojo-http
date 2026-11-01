@@ -1,0 +1,32 @@
+[
+  {
+    "name": "absent",
+    "headers": [["x-order", "only"]],
+    "expected": [["x-order", "only"]]
+  },
+  {
+    "name": "single",
+    "headers": [["cookie", "session=abc"]],
+    "expected": [["cookie", "session=abc"]]
+  },
+  {
+    "name": "split",
+    "headers": [["cookie", "a=1"], ["cookie", "b=2"], ["cookie", "c=3"]],
+    "expected": [["cookie", "a=1; b=2; c=3"]]
+  },
+  {
+    "name": "already-joined",
+    "headers": [["cookie", "a=1; b=2"]],
+    "expected": [["cookie", "a=1; b=2"]]
+  },
+  {
+    "name": "interleaved-and-repeated-name",
+    "headers": [["x-order", "before"], ["cookie", "session=first; theme=dark"], ["x-order", "between"], ["cookie", "session=second"], ["cookie", "token=a=b%3B"], ["x-order", "after"]],
+    "expected": [["x-order", "before"], ["cookie", "session=first; theme=dark; session=second; token=a=b%3B"], ["x-order", "between"], ["x-order", "after"]]
+  },
+  {
+    "name": "empty-values",
+    "headers": [["cookie", ""], ["cookie", "a="], ["cookie", ""]],
+    "expected": [["cookie", "; a=; "]]
+  }
+]

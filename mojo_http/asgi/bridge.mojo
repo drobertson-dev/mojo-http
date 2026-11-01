@@ -731,6 +731,7 @@ def serve_asgi(
     proxy_headers: Bool = True,
     forwarded_allow_ips: StringSpan = "",
     access_log: Bool = False,
+    loop: StringSpan = "auto",
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
@@ -771,9 +772,13 @@ def serve_asgi(
     the peers in `forwarded_allow_ips` (addresses and networks, or `*`;
     empty: `$FORWARDED_ALLOW_IPS`, else 127.0.0.1), as uvicorn does by
     default. `access_log` writes a line per request to standard output
-    (`AccessLog`)."""
+    (`AccessLog`). `loop` is uvicorn's: "auto" (uvloop if it is installed),
+    "asyncio" or "uvloop"."""
     if (certfile.byte_length() > 0) != (keyfile.byte_length() > 0):
         raise Error("TLS needs both a certificate file and a key file")
+    var loop_kind = String(loop)
+    if loop_kind != "auto" and loop_kind != "asyncio" and loop_kind != "uvloop":
+        raise Error("the event loop is auto, asyncio or uvloop, not " + loop_kind)
     if root_path.byte_length() > 0 and (not root_path.startswith("/") or root_path.endswith("/")):
         raise Error("the root path must start with / and not end with one: " + String(root_path))
     var cert_pem = _read_file(certfile, "certificate") if certfile.byte_length() > 0 else String()
@@ -830,6 +835,7 @@ def serve_asgi(
     var options = Python.dict()
     options["scheme"] = PythonObject("https" if cert_pem.byte_length() > 0 else "http")
     options["root_path"] = PythonObject(String(root_path))
+    options["loop"] = PythonObject(loop_kind)
     var handles = Python.list()
     for i in range(count):
         var q = _QueuePtr(unsafe_from_address=queues + i * size_of[_Queue]())

@@ -74,6 +74,10 @@ def parser():
         "(default: $FORWARDED_ALLOW_IPS, else 127.0.0.1)",
     )
     p.add_argument(
+        "--loop", choices=("auto", "asyncio", "uvloop"), default="auto",
+        help="the event loop, as uvicorn's: auto (uvloop if it is installed), asyncio or uvloop (default: auto)",
+    )
+    p.add_argument(
         "--access-log", action=argparse.BooleanOptionalAction, default=False,
         help="a line per request on standard output (default: off)",
     )
@@ -194,6 +198,8 @@ def main(argv=None):
         command += ["--forwarded-allow-ips", args.forwarded_allow_ips]
     if args.access_log:
         command.append("--access-log")
+    if args.loop != "auto":
+        command += ["--loop", args.loop]
     sys.stdout.flush()
     sys.stderr.flush()
     os.execve(server, command, environ)

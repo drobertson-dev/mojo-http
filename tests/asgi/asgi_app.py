@@ -41,6 +41,7 @@ async def app(scope, receive, send):
             "state": scope["state"].get("started"),
             "state_loop_ok": scope["state"].get("loop") == id(asyncio.get_running_loop()),
             "loop": id(asyncio.get_running_loop()),
+            "loop_type": type(asyncio.get_running_loop()).__module__.split(".")[0],
             "lifespan_spec": scope["state"].get("lifespan_spec"),
             "asgi": scope["asgi"]["version"],
         }

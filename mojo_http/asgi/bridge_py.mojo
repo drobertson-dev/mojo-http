@@ -425,12 +425,18 @@ class Driver:
             self.timer = None
 
 
+LOOP = ["auto"]  # serve() sets it: auto (uvloop if installed), asyncio or uvloop
+
+
 def new_loop():
-    try:
-        import uvloop
-        return uvloop.new_event_loop()
-    except ImportError:
-        return asyncio.new_event_loop()
+    if LOOP[0] != "asyncio":
+        try:
+            import uvloop
+            return uvloop.new_event_loop()
+        except ImportError:
+            if LOOP[0] == "uvloop":
+                raise RuntimeError("--loop uvloop: uvloop isn't installed for " + sys.executable)
+    return asyncio.new_event_loop()
 
 
 def run_extra(bridge, started, controls, errors):
@@ -547,7 +553,9 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline, options)
 
 
 def serve(app, handles, server_addr, host, port, grace_ms, inline, options):
+    LOOP[0] = options["loop"]
     loop = new_loop()
+    print("mojo_http: event loop " + type(loop).__module__.split(".")[0] + "." + type(loop).__name__, flush=True)
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms, inline, options))
