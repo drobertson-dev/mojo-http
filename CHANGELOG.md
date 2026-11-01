@@ -106,7 +106,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   that turned the GIL back on, once the application is imported and once
   it has started; `--require-free-threaded` refuses to serve.
 - A failed lifespan startup stops the server; so does a server process
-  exiting on its own under the supervisor, which stops the others.
+  that exits before it serves, under the supervisor, which stops the
+  others. One that exits once it serves (a crash) is replaced, as in
+  uvicorn.
 - Request semantics, from mojo-native-http's review (handoff 31):
   `receive()` after the body waits per request, so a cancelled one (a
   timeout, Starlette's disconnect listener) affects no other, and returns

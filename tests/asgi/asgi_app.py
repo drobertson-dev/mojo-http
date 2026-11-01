@@ -5,6 +5,7 @@ message, so a server may deliver them in any number of pieces."""
 import asyncio
 import hashlib
 import json
+import os
 import threading
 
 # What requests saw of receive() after their body, by the name they gave.
@@ -188,6 +189,8 @@ async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 201, "headers": [(b"x-parts", b"3")]})
         for part in (b"one,", b"two,", b"three"):
             await send({"type": "http.response.body", "body": part, "more_body": part != b"three"})
+    elif path == "/pid":
+        await send_json(send, {"pid": os.getpid()})
     elif path == "/field":
         # One response field as given: obs-text is sent as is; one the
         # server refuses makes send() raise ValueError (recorded).
@@ -340,7 +343,6 @@ async def app(scope, receive, send):
     elif path == "/interpreter":
         # What the application sees of its interpreter (tests/asgi/launch_check.py).
         import importlib.util
-        import os
         import sys
         await send_json(send, {
             "executable": sys.executable,

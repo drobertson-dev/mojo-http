@@ -62,7 +62,7 @@ from mojo_http.runtime.io import ERR_CANCELLED
 from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice
 
 from .bridge_py import BRIDGE_SOURCE
-from .processes import is_child, supervise
+from .processes import child_ready, is_child, supervise
 
 
 # ------------------------------------------------------------ C API
@@ -1688,6 +1688,17 @@ def _c_fields_ok(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr
         return PyObjectPtr()
 
 
+def _c_ready(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    """Python has started the application and admitted requests: a
+    supervised child says it is serving (`child_ready`)."""
+    try:
+        child_ready()
+        return _new_ref(PythonObject(None))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
 def _c_respond(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
@@ -1852,6 +1863,7 @@ def serve_asgi(
     _ = builtins.setattr(module, "take", _function("take", _c_take))
     _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
     _ = builtins.setattr(module, "fields_ok", _function("fields_ok", _c_fields_ok))
+    _ = builtins.setattr(module, "ready", _function("ready", _c_ready))
     _ = builtins.setattr(module, "stream", _function("stream", _c_stream))
     _ = builtins.setattr(module, "read", _function("read", _c_read))
     _ = builtins.setattr(module, "ws_accept", _function("ws_accept", _c_ws_accept))

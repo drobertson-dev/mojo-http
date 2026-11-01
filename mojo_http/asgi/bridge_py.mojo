@@ -818,6 +818,7 @@ async def run_main(app, handles, server_addr, server, grace_ms, inline, options)
         driver.start()
     else:
         main.start()
+    _m.ready()  # started: a supervised process that exits now is replaced
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     signals = []

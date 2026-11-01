@@ -176,7 +176,8 @@ run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app te
 # The launcher: FastAPI, processes (its default; the raw checks, since
 # api_check.py keeps state in the application and on Linux connections are
 # spread between the processes), the application's interpreter, and an
-# application that doesn't import (the supervisor must stop and say so).
+# application that doesn't import (the supervisor must stop and say so), and
+# one process killed once it serves (the supervisor must replace it).
 launched "launcher (FastAPI)" launch-fastapi $((PORT + 4)) "" fastapi_app:app tests/api -- \
     tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --exact
 launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 -- \
@@ -184,6 +185,8 @@ launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" as
 launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app:app tests/asgi -- \
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2
+launched "launcher: a crashed process is replaced" launch-restart $((PORT + 15)) "" asgi_app:app tests/asgi --workers 2 -- \
+    tests/asgi/restart_check.py "http://127.0.0.1:$((PORT + 15))" "$LOGS/asgi-launch-restart-server.log"
 # A failed lifespan startup stops the server (its workers too), inline or not.
 if ! "$VENV/bin/python" -c "import uvloop" 2>/dev/null; then
     refused "--loop uvloop, without uvloop" loop-missing "" "uvloop isn't installed" asgi_app:app tests/asgi --loop uvloop

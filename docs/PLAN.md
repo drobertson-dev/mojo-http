@@ -46,8 +46,8 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **The ASGI bridge, further:** restarting a server process that exits;
-   a byte view of header values; WebSockets measured against uvicorn's.
+1. **The ASGI bridge, further:** a byte view of header values (proposed
+   to mojo-native-http in handoff 41); IPv6 and Unix-socket listeners.
 2. **Packaging.** A way to depend on the library without cloning it.
 3. **The API layer, further:**
    - code generation (`tools/openapi_to_mojo.py`): enums, defaults,

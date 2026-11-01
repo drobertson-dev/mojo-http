@@ -100,10 +100,15 @@ they combine:
   - **Supervision:** a supervisor process passes SIGTERM or SIGINT on to
     each server as one SIGTERM, and returns once all have drained. The
     servers have their own process group, so a terminal's Ctrl-C isn't
-    taken twice. A server that exits on its own isn't restarted: the
-    supervisor stops the others and exits with an error, within 100 ms.
-    The same happens when the servers can't start, say because the
-    application doesn't import.
+    taken twice.
+  - **A server that exits once it serves** (a crash, say) is replaced
+    within 100 ms, as uvicorn replaces a worker that dies, and the
+    supervisor says so on stderr. "Serves" means its application has
+    started: each server says so to the supervisor on a pipe.
+  - **A server that exits before that** couldn't start, and would fail
+    the same way again: say its application doesn't import, its lifespan
+    startup failed or the port is taken. The supervisor stops the others
+    and exits with an error, within 100 ms.
   - **State:** this is uvicorn's `--workers`, with the same consequence:
     each process has its own application state.
 - **Free-threaded CPython:** one event loop per worker in one process
