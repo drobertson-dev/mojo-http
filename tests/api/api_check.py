@@ -17,6 +17,8 @@ items). Compared: the status, the Content-Type, Allow and Location fields,
 and the body as JSON (or as bytes when it isn't JSON). The OpenAPI document is
 compared too, as JSON. Where mojo_http differs from FastAPI on purpose
 (DIFFERENT, below), the check expects mojo_http's answer instead.
+`--json PATH` also writes the results in the shared result contract
+(tests/asgi/results.py): one case per request, `api.<name>`.
 Standard library only.
 """
 
@@ -175,6 +177,7 @@ def main():
         with open(__file__.rsplit("/", 1)[0] + "/fastapi_expected.json") as f:
             expected = json.load(f)
     failed = 0
+    contract = []
     for name in [c[0] for c in CASES] + ["openapi"]:
         want = dict(expected[name])
         if want.get("allow"):
@@ -184,6 +187,8 @@ def main():
             want.update(DIFFERENT[name][0])
             note = f" (differs on purpose: {DIFFERENT[name][1]})"
         d = diff(results[name], want)
+        contract.append({"case_id": "api." + name.replace(" ", "_"), "status": "fail" if d else "pass",
+                         "reason": "; ".join(d[:12]), "observations": {"answer": results[name]} if d else {}})
         if d:
             failed += 1
             print(f"FAIL {name}")
@@ -192,6 +197,9 @@ def main():
         else:
             print(f"ok   {name}{note}")
     print(f"{len(CASES) + 1 - failed}/{len(CASES) + 1} match FastAPI")
+    if "--json" in args:
+        with open(args[args.index("--json") + 1], "w") as f:
+            json.dump({"checker": "api_check", "results": contract}, f, indent=1, ensure_ascii=False)
     return 1 if failed else 0
 
 

@@ -112,12 +112,16 @@ they combine:
 `pixi run asgi-check` serves FastAPI itself through the bridge. All 42
 answers of [the API checks](API.md#compatibility-with-fastapi) are FastAPI's
 exactly, the OpenAPI document included. It also runs a raw ASGI
-application through 35 checks of what the bridge gives and takes. It then
+application through 36 checks of what the bridge gives and takes. It then
 runs both again through the launcher, from a venv, along with failures that
 must stop the server: an application that doesn't import, a failed
-lifespan startup, and the GIL checks. Last come the server options
-(`tests/asgi/options_check.py`): HTTPS with HTTP/2, a root path, trusted
-and untrusted proxies, and the access log.
+lifespan startup, and the GIL checks. Last come the server options over
+each transport (HTTPS with HTTP/2, a root path, trusted and untrusted
+proxies, the access log), the HTTP semantics over TLS, and HTTP/2's own
+cases: the Cookie cases shared with mojo-native-http, and a stream reset.
+The checkers don't assume buffering, so they can check a streaming server
+too, and report in a result format shared with mojo-native-http
+([tests/asgi/README.md](../tests/asgi/README.md)).
 
 ## Which Python
 

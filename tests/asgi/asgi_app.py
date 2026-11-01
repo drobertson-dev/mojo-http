@@ -1,11 +1,28 @@
 """A raw ASGI application for tests/asgi/asgi_check.py: each path exercises
-one part of the bridge (mojo_http/asgi)."""
+one part of the bridge (mojo_http/asgi). Bodies are read to their last
+message, so a server may deliver them in any number of pieces."""
 
 import asyncio
 import json
+import threading
 
 # What requests saw of receive() after their body, by the name they gave.
 received = {}
+# Lifespan startups, one per event loop (several on a free-threaded CPython).
+startups = []
+_lock = threading.Lock()
+
+
+async def read_body(receive):
+    """The request body, from as many http.request messages as it takes."""
+    chunks = []
+    while True:
+        message = await receive()
+        if message["type"] != "http.request":
+            return b"".join(chunks)
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body", False):
+            return b"".join(chunks)
 
 
 async def app(scope, receive, send):
@@ -18,6 +35,8 @@ async def app(scope, receive, send):
                 # loop its requests run on.
                 scope["state"]["loop"] = id(asyncio.get_running_loop())
                 scope["state"]["lifespan_spec"] = scope["asgi"].get("spec_version")
+                with _lock:
+                    startups.append(id(asyncio.get_running_loop()))
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
@@ -25,7 +44,7 @@ async def app(scope, receive, send):
     # Routed on the path under the root path, as Starlette does.
     path = scope["path"][len(scope["root_path"]):]
     if path.startswith("/scope"):
-        message = await receive()
+        body = await read_body(receive)
         seen = {
             "method": scope["method"],
             "path": scope["path"],
@@ -36,8 +55,7 @@ async def app(scope, receive, send):
             "root_path": scope["root_path"],
             "client": scope["client"],
             "headers": [[n.decode("latin-1"), v.decode("latin-1")] for n, v in scope["headers"]],
-            "body_length": len(message["body"]),
-            "more_body": message["more_body"],
+            "body_length": len(body),
             "state": scope["state"].get("started"),
             "state_loop_ok": scope["state"].get("loop") == id(asyncio.get_running_loop()),
             "loop": id(asyncio.get_running_loop()),
@@ -47,9 +65,13 @@ async def app(scope, receive, send):
         }
         await send_json(send, seen)
     elif path == "/echo":
-        message = await receive()
+        body = await read_body(receive)
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/octet-stream")]})
-        await send({"type": "http.response.body", "body": message["body"]})
+        await send({"type": "http.response.body", "body": body})
+    elif path == "/lifespans":
+        with _lock:
+            loops = list(startups)
+        await send_json(send, {"startups": len(loops), "loops": len(set(loops))})
     elif path == "/chunks":
         await send({"type": "http.response.start", "status": 201, "headers": [(b"x-parts", b"3")]})
         for part in (b"one,", b"two,", b"three"):
@@ -71,7 +93,7 @@ async def app(scope, receive, send):
         raise RuntimeError("after the response started (expected by the test)")
     elif path == "/receive-timeout":
         # A receive() after the body, given up after a moment.
-        await receive()
+        await read_body(receive)
         try:
             message = await asyncio.wait_for(receive(), 0.05)
             outcome = "returned " + message["type"]
@@ -82,14 +104,14 @@ async def app(scope, receive, send):
         await send_json(send, {"outcome": outcome})
     elif path == "/receive-cancelled":
         # As Starlette's StreamingResponse does with its disconnect listener.
-        await receive()
+        await read_body(receive)
         listener = asyncio.ensure_future(receive())
         await asyncio.sleep(0)
         listener.cancel()
         await send_json(send, {"outcome": "listener cancelled"})
     elif path.startswith("/after-response/"):
         # receive() once the response is complete: http.disconnect at once.
-        await receive()
+        await read_body(receive)
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
         try:
@@ -99,7 +121,7 @@ async def app(scope, receive, send):
             received[path.rsplit("/", 1)[1]] = "timed out"
     elif path.startswith("/hold/"):
         # Waits in receive() until the client leaves.
-        await receive()
+        await read_body(receive)
         try:
             message = await asyncio.wait_for(receive(), 2)
             received[path.rsplit("/", 1)[1]] = message["type"]

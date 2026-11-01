@@ -1,0 +1,138 @@
+"""A small HTTP/2 client for the ASGI checkers (hyperframe and hpack): it
+sends exactly the fields it is given, with no cookie joining or splitting
+of its own, over cleartext (prior knowledge) or TLS (ALPN h2).
+
+    c = Client("http://127.0.0.1:8000")
+    fields, body = c.get("/scope", [("cookie", "a=1"), ("cookie", "b=2")])
+
+`available()` says whether the libraries are there; a checker without them
+reports its HTTP/2 cases as not_run.
+"""
+
+import socket
+import ssl
+import urllib.parse
+
+
+def available():
+    try:
+        import hpack  # noqa: F401
+        import hyperframe  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class Client:
+    """One HTTP/2 connection: requests on odd streams, frames read until
+    each stream ends."""
+
+    def __init__(self, base):
+        from hpack import Decoder, Encoder
+        from hyperframe.frame import SettingsFrame
+
+        u = urllib.parse.urlsplit(base)
+        raw = socket.create_connection((u.hostname, u.port), timeout=10)
+        if u.scheme == "https":
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            context.set_alpn_protocols(["h2"])
+            raw = context.wrap_socket(raw, server_hostname="example.test")
+            if raw.selected_alpn_protocol() != "h2":
+                raise RuntimeError("ALPN chose " + str(raw.selected_alpn_protocol()))
+        self.sock = raw
+        self.scheme = "https" if u.scheme == "https" else "http"
+        self.encoder = Encoder()
+        self.decoder = Decoder()
+        self.next_id = 1
+        self.streams = {}
+        self.sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + SettingsFrame(0).serialize())
+
+    def _read(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise ConnectionError("the server closed the connection")
+            out += chunk
+        return out
+
+    def _frame(self):
+        from hyperframe.frame import Frame
+
+        frame, length = Frame.parse_frame_header(memoryview(self._read(9)))
+        frame.parse_body(memoryview(self._read(length)))
+        return frame
+
+    def send(self, path, fields=(), end=True):
+        from hyperframe.frame import HeadersFrame
+
+        sid = self.next_id
+        self.next_id += 2
+        block = self.encoder.encode(
+            [(":method", "GET"), (":scheme", self.scheme), (":path", path), (":authority", "x")] + list(fields),
+            huffman=False,
+        )
+        h = HeadersFrame(sid, block)
+        h.flags.add("END_HEADERS")
+        if end:
+            h.flags.add("END_STREAM")
+        self.sock.sendall(h.serialize())
+        self.streams[sid] = {"headers": [], "body": b"", "done": False, "reset": False}
+        return sid
+
+    def reset(self, sid):
+        from hyperframe.frame import RstStreamFrame
+
+        self.sock.sendall(RstStreamFrame(sid, error_code=8).serialize())  # CANCEL
+        self.streams[sid]["done"] = True
+
+    def wait(self, sid):
+        """Read frames until stream `sid` ends; its (headers, body)."""
+        from hyperframe.frame import (
+            DataFrame, GoAwayFrame, HeadersFrame, PingFrame, RstStreamFrame, SettingsFrame, WindowUpdateFrame,
+            ContinuationFrame,
+        )
+
+        block = {}
+        while not self.streams[sid]["done"]:
+            f = self._frame()
+            if isinstance(f, SettingsFrame) and "ACK" not in f.flags:
+                ack = SettingsFrame(0)
+                ack.flags.add("ACK")
+                self.sock.sendall(ack.serialize())
+            elif isinstance(f, PingFrame) and "ACK" not in f.flags:
+                pong = PingFrame(0, f.opaque_data)
+                pong.flags.add("ACK")
+                self.sock.sendall(pong.serialize())
+            elif isinstance(f, GoAwayFrame):
+                raise ConnectionError("GOAWAY " + str(f.error_code))
+            elif isinstance(f, (HeadersFrame, ContinuationFrame)) and f.stream_id in self.streams:
+                block[f.stream_id] = block.get(f.stream_id, b"") + f.data
+                if "END_HEADERS" in f.flags:
+                    self.streams[f.stream_id]["headers"] += [
+                        (bytes(n).decode(), bytes(v).decode()) for n, v in self.decoder.decode(block.pop(f.stream_id), raw=True)
+                    ]
+                if "END_STREAM" in f.flags:
+                    self.streams[f.stream_id]["done"] = True
+            elif isinstance(f, DataFrame) and f.stream_id in self.streams:
+                self.streams[f.stream_id]["body"] += f.data
+                if f.flow_controlled_length:
+                    for target in (0, f.stream_id):
+                        self.sock.sendall(WindowUpdateFrame(target, window_increment=f.flow_controlled_length).serialize())
+                if "END_STREAM" in f.flags:
+                    self.streams[f.stream_id]["done"] = True
+            elif isinstance(f, RstStreamFrame) and f.stream_id in self.streams:
+                self.streams[f.stream_id]["done"] = True
+                self.streams[f.stream_id]["reset"] = True
+            elif isinstance(f, WindowUpdateFrame):
+                pass
+        s = self.streams[sid]
+        return s["headers"], s["body"]
+
+    def get(self, path, fields=()):
+        return self.wait(self.send(path, fields))
+
+    def close(self):
+        self.sock.close()

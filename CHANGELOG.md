@@ -110,6 +110,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `--loop auto|asyncio|uvloop`, as uvicorn's. HTTP/2 split cookies
   checked against the cases shared with mojo-native-http
   (`tests/compat`). A router's `Allow` lists HEAD where there is GET.
+- The ASGI checkers report pass, fail, unsupported or not_run (`--json`),
+  run over any transport, and assume no buffering: the result contract
+  proposed for the harness shared with mojo-native-http
+  (`tests/asgi/README.md`).
 - `http_app.api`: the typed API under the portable name, and
   `examples/portable_api.mojo`, the same source as mojo-native-http's.
 - HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,

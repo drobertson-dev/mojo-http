@@ -1,102 +1,128 @@
 #!/usr/bin/env python3
-"""The ASGI bridge's server options against tests/asgi/asgi_app.py's /scope:
-HTTPS and HTTP/2, the root path, and trusted proxy headers.
+"""The ASGI bridge's server options against tests/asgi/asgi_app.py's /scope,
+over one transport: the scheme, the HTTP version, the root path, the
+client, and trusted proxy headers.
 
-    python3 tests/asgi/options_check.py https://127.0.0.1:8443 [--root-path /api]
-    python3 tests/asgi/options_check.py http://127.0.0.1:8000 --untrusted
+    python3 tests/asgi/options_check.py https://127.0.0.1:8443 --transport tls-alpn [--root-path /api]
+    python3 tests/asgi/options_check.py http://127.0.0.1:8000 --transport h1 --untrusted
 
-With https, the server has the test certificate (tests/tls/data) and trusts
-127.0.0.1 as a proxy (the default); with --untrusted, it doesn't. HTTP/2 is
-checked with curl, if it has HTTP/2 (TLS's ALPN, or cleartext with prior
-knowledge). Standard library only.
+--transport is h1, h2c (prior knowledge), tls-h1 or tls-alpn (ALPN h2); it
+decides the protocol every request uses, so a server whose cleartext port
+speaks only HTTP/2 is never sent HTTP/1.1. With --untrusted the server
+doesn't trust 127.0.0.1 as a proxy; without it, it does (mojo-http's
+default). --loop NAME also checks the event loop the application runs on.
+The HTTP/2 transports need hyperframe and hpack: without them every case is
+not_run. Results follow tests/asgi/results.py (--json PATH writes them).
 """
 
 import http.client
 import json
-import shutil
+import os
 import ssl
-import subprocess
 import sys
 import urllib.parse
 
-failures = []
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # run with -I, which leaves it out
+
+from h2client import Client, available  # noqa: E402
+from results import Results  # noqa: E402
+
+TRANSPORTS = ("h1", "h2c", "tls-h1", "tls-alpn")
 
 
-def check(name, cond, detail=""):
-    print(("ok   " if cond else "FAIL ") + name + ("" if cond else "  " + detail))
-    if not cond:
-        failures.append(name)
+def arg(name, default=None):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
 
 
-def scope(base, path="/scope", headers=None):
-    u = urllib.parse.urlsplit(base)
-    if u.scheme == "https":
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=10, context=context)
-    else:
-        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
-    conn.putrequest("GET", path)
-    for name, value in headers or []:
-        conn.putheader(name, value)  # repeated names stay separate fields
-    conn.endheaders()
-    r = conn.getresponse()
-    data = r.read()
-    conn.close()
-    return json.loads(data) if r.status == 200 else {"status": r.status}
+class Scope:
+    """GET /scope... over the chosen transport; the application's JSON."""
 
+    def __init__(self, base, transport):
+        self.base = base
+        self.transport = transport
+        self.h2 = Client(base) if transport in ("h2c", "tls-alpn") else None
 
-def curl_scope(base, path="/scope"):
-    """The scope over HTTP/2, through curl; None if curl can't."""
-    curl = shutil.which("curl")
-    if not curl or "HTTP2" not in subprocess.run([curl, "-V"], capture_output=True, text=True).stdout:
-        return None
-    mode = "--http2" if base.startswith("https") else "--http2-prior-knowledge"
-    out = subprocess.run([curl, "-sk", mode, "--max-time", "10", base + path], capture_output=True, text=True)
-    return json.loads(out.stdout) if out.returncode == 0 and out.stdout.startswith("{") else {"curl": out.returncode, "out": out.stdout}
+    def __call__(self, path="/scope", fields=()):
+        # Lowercase names: HTTP/2 refuses others, and HTTP/1.1 doesn't mind.
+        fields = [(n.lower(), v) for n, v in fields]
+        if self.h2 is not None:
+            headers, body = self.h2.get(path, fields)
+            status = dict(headers).get(":status")
+            return json.loads(body) if status == "200" else {"status": status}
+        u = urllib.parse.urlsplit(self.base)
+        if self.transport == "tls-h1":
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            context.set_alpn_protocols(["http/1.1"])
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=10, context=context)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+        conn.putrequest("GET", path)
+        for name, value in fields:
+            conn.putheader(name, value)  # repeated names stay separate fields
+        conn.endheaders()
+        r = conn.getresponse()
+        data = r.read()
+        conn.close()
+        return json.loads(data) if r.status == 200 else {"status": r.status}
+
+    def close(self):
+        if self.h2 is not None:
+            self.h2.close()
 
 
 def main():
     base = sys.argv[1]
-    root = sys.argv[sys.argv.index("--root-path") + 1] if "--root-path" in sys.argv else ""
+    transport = arg("--transport", "tls-alpn" if base.startswith("https") else "h1")
+    root = arg("--root-path", "")
     untrusted = "--untrusted" in sys.argv
-    tls = base.startswith("https")
+    loop = arg("--loop")
+    r = Results("options_check")
+    if transport not in TRANSPORTS or (transport.startswith("tls") != base.startswith("https")):
+        r.add("options.transport", "fail", f"--transport {transport} doesn't go with {base}")
+        return r.finish()
+    tls = transport.startswith("tls")
+    h2 = transport in ("h2c", "tls-alpn")
     scheme = "https" if tls else "http"
+    names = ["options.scheme", "options.http_version", "options.root_path", "options.client_peer"]
+    names += ["options.proxy.untrusted_for", "options.proxy.untrusted_proto"] if untrusted else [
+        "options.proxy.rightmost_untrusted", "options.proxy.proto", "options.proxy.for_fields_joined",
+        "options.proxy.malformed_chain", "options.proxy.two_protos"]
+    if loop:
+        names.append("options.loop")
+    if h2 and not available():
+        for name in names:
+            r.not_run(name, "no HTTP/2 client: hyperframe and hpack aren't installed")
+        return r.finish()
+    get = Scope(base, transport)
 
-    seen = scope(base, "/scope/x?q=1")
-    check("HTTP/1.1: scheme " + scheme, seen.get("scheme") == scheme, str(seen))
-    check("root path starts path and raw_path", seen.get("path") == root + "/scope/x" and seen.get("raw_path") == root + "/scope/x", str(seen))
-    check("root_path", seen.get("root_path") == root, str(seen))
-    check("client: the peer", (seen.get("client") or [""])[0] == "127.0.0.1", str(seen))
-    if "--loop" in sys.argv:
-        want = sys.argv[sys.argv.index("--loop") + 1]
-        check("event loop: " + want, seen.get("loop_type") == want, str(seen.get("loop_type")))
+    seen = get("/scope/x?q=1")
+    r.check("options.scheme", seen.get("scheme") == scheme, f"expected {scheme}: {seen}")
+    r.check("options.http_version", seen.get("http_version") == ("2" if h2 else "1.1"), str(seen.get("http_version")))
+    r.check("options.root_path", seen.get("path") == root + "/scope/x" and seen.get("raw_path") == root + "/scope/x"
+            and seen.get("root_path") == root, f"root {root!r}: {seen}")
+    r.check("options.client_peer", (seen.get("client") or [""])[0] == "127.0.0.1", str(seen.get("client")))
+    if loop:
+        r.check("options.loop", seen.get("loop_type") == loop, f"expected {loop}: {seen.get('loop_type')}")
 
-    h2 = curl_scope(base)
-    if h2 is None:
-        print("skip HTTP/2 checks: curl without HTTP/2")
-    else:
-        check("HTTP/2" + (" (ALPN)" if tls else " (prior knowledge)"), h2.get("http_version") == "2" and h2.get("scheme") == scheme, str(h2))
-        check("HTTP/2: the Host from :authority first", (h2.get("headers") or [[""]])[0][0] == "host", str(h2.get("headers")))
-
-    forwarded = scope(base, "/scope", [("X-Forwarded-For", "198.51.100.1, 203.0.113.7"), ("X-Forwarded-Proto", "http" if tls else "https")])
+    forwarded = get("/scope", [("X-Forwarded-For", "198.51.100.1, 203.0.113.7"), ("X-Forwarded-Proto", "http" if tls else "https")])
     if untrusted:
-        check("untrusted peer: X-Forwarded-For ignored", forwarded.get("client", [""])[0] == "127.0.0.1", str(forwarded))
-        check("untrusted peer: X-Forwarded-Proto ignored", forwarded.get("scheme") == scheme, str(forwarded))
+        r.check("options.proxy.untrusted_for", (forwarded.get("client") or [""])[0] == "127.0.0.1", str(forwarded.get("client")))
+        r.check("options.proxy.untrusted_proto", forwarded.get("scheme") == scheme, str(forwarded.get("scheme")))
     else:
-        check("trusted peer: the rightmost untrusted hop", forwarded.get("client") == ["203.0.113.7", 0], str(forwarded))
-        check("trusted peer: X-Forwarded-Proto", forwarded.get("scheme") == ("http" if tls else "https"), str(forwarded))
-        two = scope(base, "/scope", [("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")])
-        check("X-Forwarded-For fields joined", two.get("client") == ["203.0.113.9", 0], str(two))
-        bad = scope(base, "/scope", [("X-Forwarded-For", "203.0.113.7, not-an-address")])
-        check("a malformed chain: the peer", bad.get("client", [""])[0] == "127.0.0.1", str(bad))
-        protos = scope(base, "/scope", [("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")])
-        check("two X-Forwarded-Proto: ignored", protos.get("scheme") == scheme, str(protos))
-
-    print(f"== {len(failures)} failed" if failures else "== all passed")
-    sys.exit(1 if failures else 0)
+        r.check("options.proxy.rightmost_untrusted", forwarded.get("client") == ["203.0.113.7", 0], str(forwarded.get("client")))
+        r.check("options.proxy.proto", forwarded.get("scheme") == ("http" if tls else "https"), str(forwarded.get("scheme")))
+        two = get("/scope", [("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")])
+        r.check("options.proxy.for_fields_joined", two.get("client") == ["203.0.113.9", 0], str(two.get("client")))
+        bad = get("/scope", [("X-Forwarded-For", "203.0.113.7, not-an-address")])
+        r.check("options.proxy.malformed_chain", (bad.get("client") or [""])[0] == "127.0.0.1", str(bad.get("client")))
+        protos = get("/scope", [("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")])
+        r.check("options.proxy.two_protos", protos.get("scheme") == scheme, str(protos.get("scheme")))
+    get.close()
+    return r.finish()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

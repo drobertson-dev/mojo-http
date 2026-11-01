@@ -144,7 +144,7 @@ check() { # label log-name port checker...: run the checker against the server (
     shift 3
     wait_for "$port" || echo "the server didn't start (see $LOGS/asgi-$name-server.log)"
     log=$LOGS/asgi-$name.log
-    if perl -e 'alarm 120; exec @ARGV' "${CHECK_PY:-python3}" -I "$@" >"$log" 2>&1; then
+    if perl -e 'alarm 120; exec @ARGV' "$VENV/bin/python" -I "$@" >"$log" 2>&1; then
         printf 'ok   %-40s %s\n' "$label" "$(tail -1 "$log")"
     else
         echo "FAIL $label:"
@@ -166,9 +166,11 @@ check() { # label log-name port checker...: run the checker against the server (
 }
 # The default (inline: HTTP on Python's thread, or with a free-threaded
 # CPython, two workers each with an event loop), then worker threads.
-run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi/asgi_check.py "http://127.0.0.1:$PORT"
+# Two workers: two event loops on a free-threaded CPython, else one.
+LOOPS=$([ "$FT" = 1 ] && echo 2 || echo 1)
+run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi/asgi_check.py "http://127.0.0.1:$PORT" --loops "$LOOPS"
 run "api_check.py --exact (FastAPI)" fastapi "" fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
-run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))"
+run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))" --loops "$LOOPS"
 run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app tests/api $((PORT + 3)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" --exact
 
 # The launcher: FastAPI, processes (its default; the raw checks, since
@@ -190,13 +192,17 @@ refused "lifespan startup failed (inline)" startup-failed "" "lifespan startup f
 refused "lifespan startup failed (threads)" startup-failed-threads "ASGI_INLINE=0" "lifespan startup failed: no database" \
     startup_failed_app:app tests/asgi
 
-# Server options: HTTPS (HTTP/2 in ALPN), a root path, 127.0.0.1 trusted as
-# a proxy (the default) and the access log; then a peer that isn't trusted,
-# cleartext HTTP/2 and worker threads, where the workers resolve the client.
-launched "options: HTTPS, h2, root path, proxies" options-tls $((PORT + 9)) "" asgi_app:app tests/asgi \
-    --ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem \
-    --root-path /api --access-log --loop asyncio -- tests/asgi/options_check.py "https://127.0.0.1:$((PORT + 9))" --root-path /api --loop asyncio
-for line in "^127\.0\.0\.1:[0-9]* GET /scope/x?q=1 HTTP/1\.1 200 " "^203\.0\.113\.7 GET /scope HTTP/1\.1 200 "; do
+# Server options, each over one transport: HTTPS with ALPN h2, a root path,
+# 127.0.0.1 trusted as a proxy (the default), the access log and asyncio;
+# then a peer that isn't trusted, over HTTP/1.1 with worker threads (where
+# the workers resolve the client) and over cleartext HTTP/2 inline; and the
+# HTTP semantics again over TLS.
+CERT="--ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem"
+# shellcheck disable=SC2086
+launched "options: TLS (h2), root path, proxies" options-tls $((PORT + 9)) "" asgi_app:app tests/asgi $CERT \
+    --root-path /api --access-log --loop asyncio -- tests/asgi/options_check.py "https://127.0.0.1:$((PORT + 9))" \
+    --transport tls-alpn --root-path /api --loop asyncio
+for line in "^127\.0\.0\.1:[0-9]* GET /scope/x?q=1 HTTP/2 200 " "^203\.0\.113\.7 GET /scope HTTP/2 200 "; do
     if ! grep -q "$line" "$LOGS/asgi-options-tls-server.log"; then
         echo "FAIL options: no access log line like \"$line\" (see $LOGS/asgi-options-tls-server.log)"
         failed=$((failed + 1))
@@ -204,14 +210,20 @@ for line in "^127\.0\.0\.1:[0-9]* GET /scope/x?q=1 HTTP/1\.1 200 " "^203\.0\.113
 done
 start options-untrusted "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=0" "$CONF/asgi_server" asgi_app:app $((PORT + 10)) 2 tests/asgi \
     --forwarded-allow-ips 10.0.0.0/8
-check "options: untrusted proxy, h2c, threads" options-untrusted $((PORT + 10)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 10))" --untrusted
-CHECK_PY=$VENV/bin/python
+check "options: untrusted proxy, h1, threads" options-untrusted $((PORT + 10)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 10))" \
+    --transport h1 --untrusted
+start options-untrusted-h2c "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 13)) 2 tests/asgi \
+    --forwarded-allow-ips 10.0.0.0/8
+check "options: untrusted proxy, h2c" options-untrusted-h2c $((PORT + 13)) tests/asgi/options_check.py "http://127.0.0.1:$((PORT + 13))" \
+    --transport h2c --untrusted
+# shellcheck disable=SC2086
+start tls-h1 "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 14)) 2 tests/asgi $CERT
+check "asgi_check.py (TLS, HTTP/1.1)" tls-h1 $((PORT + 14)) tests/asgi/asgi_check.py "https://127.0.0.1:$((PORT + 14))" --loops "$LOOPS"
 start h2-scope "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 11)) 2 tests/asgi
 check "h2_asgi_check.py (h2c)" h2-scope $((PORT + 11)) tests/asgi/h2_asgi_check.py "http://127.0.0.1:$((PORT + 11))"
-start h2-scope-tls "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 12)) 2 tests/asgi \
-    --ssl-certfile tests/tls/data/test_ecdsa_cert.pem --ssl-keyfile tests/tls/data/test_ecdsa_key.pem
+# shellcheck disable=SC2086
+start h2-scope-tls "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE" "$CONF/asgi_server" asgi_app:app $((PORT + 12)) 2 tests/asgi $CERT
 check "h2_asgi_check.py (TLS, ALPN)" h2-scope-tls $((PORT + 12)) tests/asgi/h2_asgi_check.py "https://127.0.0.1:$((PORT + 12))"
-CHECK_PY=python3
 if [ "$FT" = 1 ]; then
     launched "launcher, 2 event loops (FastAPI)" launch-threads $((PORT + 6)) "" fastapi_app:app tests/api --workers 2 --worker-mode thread -- \
         tests/api/api_check.py "http://127.0.0.1:$((PORT + 6))" --exact
