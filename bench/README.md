@@ -637,3 +637,46 @@ too; with a separate client (the AWS pair above), the whole request cost
 requests have to come from fewer or cheaper system calls (io_uring,
 batched sends), not from the request path. Two workers were limited by the
 two-CPU client, so only CPU per request moved.
+
+## The ASGI bridge against uvicorn and Granian (2026-10-31)
+
+`MODE=asgi scripts/aws-bench.sh`, on the same pair of machines: FastAPI
+(`bench/tools/fastapi-bench`, the API benchmark's two endpoints) served
+four ways, all on CPython 3.14.10 from uv:
+- uvicorn 0.54.0 and Granian 2.8.7, each with uvloop and N worker
+  processes;
+- mojo-http's ASGI bridge, with N workers and one event loop, or as N
+  processes;
+- the bridge on free-threaded 3.14t, with one event loop per worker.
+
+Commit `434b0f0`, 10 s per run, no errors in any run. Server CPU per
+request counts every process.
+
+| Load, 64 conns | uvicorn | Granian | bridge (3.14) | bridge (3.14t) |
+|---|---|---|---|---|
+| **1 worker,** GET | 13.6k, p99 9.0 ms, 73 us CPU | 15.6k, 4.4 ms, 78 us | 15.4k, 4.3 ms, 72 us | 13.5k, 5.0 ms, 82 us |
+| POST | 13.6k, 9.0 ms, 73 us | 10.2k, 16.9 ms, 122 us | 15.8k, 4.3 ms, 71 us | 14.0k, 4.9 ms, 79 us |
+| **4 workers,** GET | 51.2k, 3.5 ms, 78 us | 38.6k, 3.7 ms, 100 us | 42.8k (4 processes), 4.0 ms, 93 us | 30.9k (4 loops), 4.3 ms, 129 us |
+| POST | 50.9k, 2.4 ms, 79 us | 26.7k, 4.1 ms, 145 us | 43.1k (4 processes), 4.2 ms, 93 us | 33.1k (4 loops), 3.8 ms, 120 us |
+
+With 256 connections the order is the same (results.md has every row). The
+bridge with 4 workers but one CPython 3.14 interpreter serves what one
+worker does, 15.4-16.1k: the GIL.
+
+- **One core:** the bridge serves 13-16% more than uvicorn, with half its
+  p99. It matches Granian on GET, and beats it by 55% on POST, where
+  Granian spends 122 us per request. With one worker, the bridge's HTTP
+  work runs on a core Python doesn't use.
+- **Four cores:** uvicorn's processes are fastest. The bridge's processes
+  come within 16%, ahead of Granian. Each bridge process runs two threads
+  (HTTP and Python), so every request crosses between them twice, with a
+  wakeup each way: 93 us of CPU per request against uvicorn's 78. Once
+  every core is busy, that handoff costs more than the HTTP work it moves
+  off Python's thread. Running the Mojo executor on the Python thread
+  itself, polled from the event loop, would remove it.
+- **Free-threaded:** four loops serve 2.3 times one loop, but less than
+  four processes. CPython's free-threaded reference counting and FastAPI's
+  shared objects cost about 40 us more CPU per request. In an earlier run,
+  before the Notice fix (`6291ea0`), the same four loops served 15.8-19.1k
+  at 208-248 us per request: the woken worker spun while the poster
+  finished its system call.

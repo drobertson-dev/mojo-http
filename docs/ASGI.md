@@ -117,6 +117,22 @@ ASGI 3.0, the HTTP and lifespan protocols:
   most. The event loop keeps answering until the last connection closes,
   then the lifespan shutdown runs. A second signal stops at once.
 
+## Performance
+
+On AWS (4-vCPU Graviton server, separate client; FastAPI's two benchmark
+endpoints, [bench/README.md](../bench/README.md#the-asgi-bridge-against-uvicorn-and-granian-2026-10-31)):
+
+| 64 connections | uvicorn | Granian | mojo-http bridge |
+|---|---|---|---|
+| 1 worker, GET / POST | 13.6k / 13.6k | 15.6k / 10.2k | 15.4k / 15.8k |
+| 4 workers, GET / POST | 51.2k / 50.9k | 38.6k / 26.7k | 42.8k / 43.1k (4 processes) |
+
+- **On one core** the bridge is the fastest of the three, with half
+  uvicorn's p99.
+- **On every core,** uvicorn's processes lead. Each bridge process hands
+  every request between its HTTP thread and its Python thread, and once
+  the cores are saturated that costs more than it saves.
+
 ## Limits
 
 - **With the GIL, one thread runs the application.** However many workers
