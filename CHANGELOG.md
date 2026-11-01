@@ -110,8 +110,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - A client that leaves while an async handler works is noticed: once
   the request has arrived, a FIN or a reset cancels the handler, over
   HTTP/1.1 (cleartext and TLS) and HTTP/2, so `Context.cancelled()` and
-  ASGI's `receive()` (`http.disconnect`) see it. Pipelined requests already
-  sent are still answered; a client that half-closes and waits isn't.
+  ASGI's `receive()` (`http.disconnect`) see it. Over TLS a close_notify
+  alone counts. An earlier pipelined request is still answered; a client
+  that half-closes and waits isn't. Contract case A22 (proposed v1.2,
+  mojo-native-http's wording) covers it.
 - `--loop auto|asyncio|uvloop`, as uvicorn's. HTTP/2 split cookies
   checked against the cases shared with mojo-native-http
   (`tests/compat`). A router's `Allow` lists HEAD where there is GET.

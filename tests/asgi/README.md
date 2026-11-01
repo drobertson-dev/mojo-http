@@ -7,8 +7,8 @@ server, mojo-native-http's included, from a shared harness.
 
 | Checker | Cases | Transports | Needs |
 |---|---|---|---|
-| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect (a client that leaves included), paths, the lifespan per loop (37) | h1, tls-h1 | standard library |
-| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, a reset's isolation, a closed connection (10) | h2c, tls-alpn | hyperframe, hpack |
+| [`asgi_check.py`](asgi_check.py) | ASGI HTTP semantics and lifecycle: the scope, bodies, response fields, failures, Content-Length, `receive()` isolation and disconnect, paths, the lifespan per loop, and contract case A22's departures over HTTP/1.1 (42 in cleartext, 43 over TLS) | h1, tls-h1 | standard library |
+| [`h2_asgi_check.py`](h2_asgi_check.py) | HTTP/2 specifics: the shared Cookie cases ([`../compat`](../compat/README.md)), Host first, repeated Set-Cookie, and A22 over HTTP/2: a reset's isolation, a closed connection, GOAWAY draining (11) | h2c, tls-alpn | hyperframe, hpack |
 | [`options_check.py`](options_check.py) | Server options: scheme, HTTP version, root path, client, trusted and untrusted proxies, the event loop (6-10) | any (`--transport`) | hyperframe and hpack for h2c and tls-alpn |
 | [`../api/api_check.py`](../api/api_check.py) | The typed API (`examples/portable_api.mojo`): 42 answers against FastAPI's | h1 | standard library |
 
@@ -18,7 +18,15 @@ None assumes how a server frames or buffers:
 - **Content-Length:** only required where the application declared one.
 - **A broken response:** must not complete. A 500 before its start
   passes, and so does an abort after it (a truncated Content-Length, chunks
-  with no last chunk, or a closed connection). A complete 200 fails.
+  with no last chunk, or a closed or reset connection). A complete 200
+  fails, and so does a read that times out: a timeout isn't evidence of an
+  abort.
+- **A request that fails** (a refused connection, a protocol error) fails
+  its own cases and the checker goes on; the JSON is always written.
+- **Departure cases** wait for the handler's entry marker before the
+  client leaves, so a close before admission can't pass. Over TLS, a
+  half-close that keeps reading needs a client Python's TLS stack isn't, so
+  those cases are not_run there.
 
 ## Command line
 

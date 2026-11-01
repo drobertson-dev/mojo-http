@@ -243,13 +243,13 @@ ASGI 3.0, the HTTP and lifespan protocols:
   `receive` (a timeout, or Starlette's disconnect listener in a
   `StreamingResponse`) affects no other request.
   - **What counts as a client leaving:** once its request has arrived
-    whole, a client that closes its connection (a FIN or a reset), over
-    HTTP/1.1 or HTTP/2; an HTTP/2 stream reset; and a request cancelled by
-    a timeout or the stop. The request is cancelled, and its response, if
-    the application still sends one, is dropped. A client that sent
-    further pipelined requests first has them answered in turn. A client
-    that half-closes and waits gets no answer (as with Go, nginx and
-    uvicorn). mojo-native-http treats a FIN the same way.
+    whole, a client that closes its connection or its sending side (a FIN,
+    or over TLS a close_notify) or resets it, over HTTP/1.1 or HTTP/2; an
+    HTTP/2 stream reset; and a request cancelled by a timeout or the stop.
+    The request is cancelled, and its response, if the application still
+    sends one, is dropped. An earlier pipelined request is answered whole
+    first; a client that half-closes and waits gets no answer. This is the
+    shared contract's "Client departure", the same in mojo-native-http.
 - **The response is buffered:** it is sent when the last body message
   (`more_body` false) arrives, with a Content-Length. An application that
   returns before that has failed: before `http.response.start`, a 500;

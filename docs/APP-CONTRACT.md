@@ -196,6 +196,41 @@ path parameters with `req.add_param(name, value)`; handlers read them with
     nothing at all: no 500. The connection closes, or the stream is
     already gone.
 
+### Client departure (v1.2, proposed 2026-11-01)
+
+The wording is mojo-native-http's (handoff 36), refining mojo-http's
+proposal (handoff 35). It becomes agreed once both cores pass A22.
+mojo-http implements it; mojo-native-http's native handlers are in
+progress.
+
+- **Client departure.** Once an HTTP/1.1 request body has been consumed,
+  observing peer input EOF or a connection failure requests cooperative
+  cancellation of its still-running async handler.
+  `context().cancelled()` becomes true, and a context wait returns
+  `Status.CANCELLED`. An ASGI adapter reports `http.disconnect` to a
+  pending or subsequent `receive()`. An orderly write-side close counts as
+  departure under this application policy even if the client keeps its
+  read side open. TLS input EOF includes an authenticated `close_notify`;
+  it does not require a later TCP FIN.
+- **HTTP/1.1 pipelining.** If input for a later request is already
+  buffered or pending when the current request finishes consuming its
+  body, preserve that input and allow the current response to finish in
+  order before observing orderly EOF for the next request. Do not consume
+  or discard subsequent request bytes merely to detect departure. This
+  does not guarantee a response to the final request when EOF is observed
+  during its handler. A reset, transport error, malformed input or an
+  applicable deadline can still abort the connection. Responses produced
+  after cancellation are not guaranteed.
+- **HTTP/2.** RST_STREAM cancels the affected handler without cancelling
+  unrelated streams. Loss of the connection cancels all its still-running
+  handlers. A graceful GOAWAY(NO_ERROR) alone does not cancel already
+  admitted streams: they may finish while the connection remains usable,
+  subject to protocol and shutdown deadlines. GOAWAY reporting an error is
+  not a promise to drain successfully.
+- **Cooperative.** Cancellation does not preempt CPU work that never
+  reaches a runtime checkpoint. Normal request, body, write and shutdown
+  limits, and the existing incomplete-body error rules, continue to apply.
+
 ## 5a. The response hook (v1.1)
 
 `App.on_response(req, info)` is optional (the default does nothing).
@@ -354,6 +389,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
 | A20 declared-length (v1.1) | exact (Content-Length framing, keep-alive goes on); a send past it refused, the response complete; short (aborted, connection closed); a first send whose buffered prefix already exceeds it refused with nothing committed; zero length; HEAD carries it; a change after commitment has no effect; a buffered body contradicting it is a 500 |
 | A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete) |
+| A22 client-leaves (v1.2) | Over HTTP/1.1, in cleartext and TLS, native handlers and ASGI reported apart: once the handler has consumed the body and waits (an entry marker first, so an early close can't pass), a close, a half-close and a reset are each seen within a second (cancellation, `http.disconnect`); over TLS, a close_notify alone, the TCP connection kept. Two requests sent together then a FIN, and the second sent while the first handler waits then a FIN: the first answer arrives whole and in order (the last is optional). Without a FIN, a persistent connection's next requests aren't disturbed. Over HTTP/2: a connection closed cancels its handlers; a reset leaves the other streams usable; GOAWAY(NO_ERROR) with the connection kept lets admitted work finish. The one-second window is for these local tests, not a public guarantee |
 | R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`, which lists the path's methods once each, HEAD included where GET is (compared as a set: order and spacing are free); GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |
 | S2 shutdown-grace | past the grace period the handler is cancelled and the connection closes without a 500 |

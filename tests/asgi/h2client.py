@@ -82,6 +82,13 @@ class Client:
         self.streams[sid] = {"headers": [], "body": b"", "done": False, "reset": False}
         return sid
 
+    def goaway(self, code=0):
+        """GOAWAY(last stream 0, `code`): no new streams, the connection
+        kept."""
+        from hyperframe.frame import GoAwayFrame
+
+        self.sock.sendall(GoAwayFrame(0, last_stream_id=0, error_code=code).serialize())
+
     def reset(self, sid):
         from hyperframe.frame import RstStreamFrame
 
@@ -107,7 +114,9 @@ class Client:
                 pong.flags.add("ACK")
                 self.sock.sendall(pong.serialize())
             elif isinstance(f, GoAwayFrame):
-                raise ConnectionError("GOAWAY " + str(f.error_code))
+                # NO_ERROR: the server drains (streams it took still finish).
+                if f.error_code != 0 or sid > f.last_stream_id:
+                    raise ConnectionError("GOAWAY " + str(f.error_code) + ", last stream " + str(f.last_stream_id))
             elif isinstance(f, (HeadersFrame, ContinuationFrame)) and f.stream_id in self.streams:
                 block[f.stream_id] = block.get(f.stream_id, b"") + f.data
                 if "END_HEADERS" in f.flags:

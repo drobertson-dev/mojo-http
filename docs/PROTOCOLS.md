@@ -27,10 +27,13 @@ with it.
   - While an async handler works on a request that has arrived whole, the
     connection watches its socket. A client that closes its side (a FIN, a
     reset) has left: the handler is cancelled (`Context.cancelled()`), and
-    the connection closes once it returns. Pipelined requests already sent
-    are answered first. Over TLS, the poller's hang-up tells. HTTP/2 does the same for a
-    connection that closes: its streams' handlers are cancelled, as for a
-    reset (a client says it's done with GOAWAY, which drains instead).
+    the connection closes once it returns. An earlier pipelined request is
+    answered first. Over TLS the transport reads the records, so a
+    close_notify alone counts too (a further request's plaintext is kept
+    for its turn). HTTP/2 does the same for a connection that closes: its
+    streams' handlers are cancelled, as for a reset (a client says it's
+    done with GOAWAY, which drains instead). The rule is the shared
+    contract's "Client departure" ([APP-CONTRACT.md](APP-CONTRACT.md)).
   - HTTP/1.0 keeps a connection alive only when asked, and a streamed body
     there ends when the connection closes.
 - **Responses:**

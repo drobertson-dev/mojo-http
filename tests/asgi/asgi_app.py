@@ -120,14 +120,25 @@ async def app(scope, receive, send):
         except asyncio.TimeoutError:
             received[path.rsplit("/", 1)[1]] = "timed out"
     elif path.startswith("/hold/"):
-        # Waits in receive() until the client leaves.
+        # Waits in receive() until the client leaves. "NAME.entered" says
+        # it got there, so a checker never closes before the handler runs.
         await read_body(receive)
+        received[path.rsplit("/", 1)[1] + ".entered"] = True
         try:
             message = await asyncio.wait_for(receive(), 2)
             received[path.rsplit("/", 1)[1]] = message["type"]
         except asyncio.TimeoutError:
             received[path.rsplit("/", 1)[1]] = "timed out"
         await send_json(send, {"outcome": received[path.rsplit("/", 1)[1]]})
+    elif path.startswith("/delay/"):
+        # Answers NAME after ?ms=N milliseconds (pipelining cases).
+        await read_body(receive)
+        name = path.rsplit("/", 1)[1]
+        received[name + ".entered"] = True
+        ms = int(dict(p.split("=", 1) for p in scope["query_string"].decode().split("&") if "=" in p).get("ms", "0"))
+        await asyncio.sleep(ms / 1000)
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": name.encode()})
     elif path.startswith("/seen/"):
         await send_json(send, {"seen": received.get(path.rsplit("/", 1)[1])})
     elif path == "/sized":

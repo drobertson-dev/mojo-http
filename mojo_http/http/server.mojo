@@ -1478,14 +1478,26 @@ def _watching(c: ConnPtr) -> Bool:
 
 def _client_left(c: ConnPtr) -> Bool:
     """Whether the client left while its request's handler runs: it closed
-    its side (a FIN) or reset the connection. In cleartext a peek tells, and
-    a further request's bytes stop the watch. Over TLS the bytes are
-    records, so the poller's hang-up says it."""
+    its side or reset the connection. In cleartext a peek tells a FIN or a
+    reset from a further request's bytes, which stop the watch and wait for
+    their turn. Over TLS the bytes are records: the transport reads them,
+    so a close_notify is the end of input too (with or without a FIN), and
+    plaintext is a further request's, kept in the input buffer (in the room
+    reserved before the handler started, so its views stay put)."""
     var s = src_at(c[].src)
     if not s[].readable and not s[].hup:
         return False
     if c[].tx_state != 0:
-        return s[].hup or s[].err
+        var room = c[].inbuf.writable()
+        if room <= 0:
+            c[].watch_off = True
+            return False
+        var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), room)
+        if n > 0:
+            c[].inbuf.commit(n)
+            c[].watch_off = True
+            return False
+        return not (n == WANT_READ or n == WANT_WRITE)  # 0: end of input
     var p = sys_peek(Int32(s[].fd))
     if p == PEEK_DATA:
         c[].watch_off = True

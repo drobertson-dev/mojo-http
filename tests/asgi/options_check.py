@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # run with -I, which leaves it out
 
 from h2client import Client, available  # noqa: E402
-from results import Results  # noqa: E402
+from results import Results, run  # noqa: E402
 
 TRANSPORTS = ("h1", "h2c", "tls-h1", "tls-alpn")
 
@@ -73,16 +73,15 @@ class Scope:
             self.h2.close()
 
 
-def main():
+def checks(r):
     base = sys.argv[1]
     transport = arg("--transport", "tls-alpn" if base.startswith("https") else "h1")
     root = arg("--root-path", "")
     untrusted = "--untrusted" in sys.argv
     loop = arg("--loop")
-    r = Results("options_check")
     if transport not in TRANSPORTS or (transport.startswith("tls") != base.startswith("https")):
         r.add("options.transport", "fail", f"--transport {transport} doesn't go with {base}")
-        return r.finish()
+        return
     tls = transport.startswith("tls")
     h2 = transport in ("h2c", "tls-alpn")
     scheme = "https" if tls else "http"
@@ -95,33 +94,38 @@ def main():
     if h2 and not available():
         for name in names:
             r.not_run(name, "no HTTP/2 client: hyperframe and hpack aren't installed")
-        return r.finish()
+        return
     get = Scope(base, transport)
 
-    seen = get("/scope/x?q=1")
-    r.check("options.scheme", seen.get("scheme") == scheme, f"expected {scheme}: {seen}")
-    r.check("options.http_version", seen.get("http_version") == ("2" if h2 else "1.1"), str(seen.get("http_version")))
-    r.check("options.root_path", seen.get("path") == root + "/scope/x" and seen.get("raw_path") == root + "/scope/x"
-            and seen.get("root_path") == root, f"root {root!r}: {seen}")
-    r.check("options.client_peer", (seen.get("client") or [""])[0] == "127.0.0.1", str(seen.get("client")))
-    if loop:
-        r.check("options.loop", seen.get("loop_type") == loop, f"expected {loop}: {seen.get('loop_type')}")
+    with r.guard(*[n for n in names if not n.startswith("options.proxy.")]):
+        seen = get("/scope/x?q=1")
+        r.check("options.scheme", seen.get("scheme") == scheme, f"expected {scheme}: {seen}")
+        r.check("options.http_version", seen.get("http_version") == ("2" if h2 else "1.1"), str(seen.get("http_version")))
+        r.check("options.root_path", seen.get("path") == root + "/scope/x" and seen.get("raw_path") == root + "/scope/x"
+                and seen.get("root_path") == root, f"root {root!r}: {seen}")
+        r.check("options.client_peer", (seen.get("client") or [""])[0] == "127.0.0.1", str(seen.get("client")))
+        if loop:
+            r.check("options.loop", seen.get("loop_type") == loop, f"expected {loop}: {seen.get('loop_type')}")
 
-    forwarded = get("/scope", [("X-Forwarded-For", "198.51.100.1, 203.0.113.7"), ("X-Forwarded-Proto", "http" if tls else "https")])
-    if untrusted:
-        r.check("options.proxy.untrusted_for", (forwarded.get("client") or [""])[0] == "127.0.0.1", str(forwarded.get("client")))
-        r.check("options.proxy.untrusted_proto", forwarded.get("scheme") == scheme, str(forwarded.get("scheme")))
-    else:
-        r.check("options.proxy.rightmost_untrusted", forwarded.get("client") == ["203.0.113.7", 0], str(forwarded.get("client")))
-        r.check("options.proxy.proto", forwarded.get("scheme") == ("http" if tls else "https"), str(forwarded.get("scheme")))
-        two = get("/scope", [("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")])
-        r.check("options.proxy.for_fields_joined", two.get("client") == ["203.0.113.9", 0], str(two.get("client")))
-        bad = get("/scope", [("X-Forwarded-For", "203.0.113.7, not-an-address")])
-        r.check("options.proxy.malformed_chain", (bad.get("client") or [""])[0] == "127.0.0.1", str(bad.get("client")))
-        protos = get("/scope", [("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")])
-        r.check("options.proxy.two_protos", protos.get("scheme") == scheme, str(protos.get("scheme")))
+    with r.guard(*[n for n in names if n.startswith("options.proxy.")]):
+        forwarded = get("/scope", [("X-Forwarded-For", "198.51.100.1, 203.0.113.7"), ("X-Forwarded-Proto", "http" if tls else "https")])
+        if untrusted:
+            r.check("options.proxy.untrusted_for", (forwarded.get("client") or [""])[0] == "127.0.0.1", str(forwarded.get("client")))
+            r.check("options.proxy.untrusted_proto", forwarded.get("scheme") == scheme, str(forwarded.get("scheme")))
+        else:
+            r.check("options.proxy.rightmost_untrusted", forwarded.get("client") == ["203.0.113.7", 0], str(forwarded.get("client")))
+            r.check("options.proxy.proto", forwarded.get("scheme") == ("http" if tls else "https"), str(forwarded.get("scheme")))
+            two = get("/scope", [("X-Forwarded-For", "198.51.100.1"), ("X-Forwarded-For", "203.0.113.9")])
+            r.check("options.proxy.for_fields_joined", two.get("client") == ["203.0.113.9", 0], str(two.get("client")))
+            bad = get("/scope", [("X-Forwarded-For", "203.0.113.7, not-an-address")])
+            r.check("options.proxy.malformed_chain", (bad.get("client") or [""])[0] == "127.0.0.1", str(bad.get("client")))
+            protos = get("/scope", [("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")])
+            r.check("options.proxy.two_protos", protos.get("scheme") == scheme, str(protos.get("scheme")))
     get.close()
-    return r.finish()
+
+
+def main():
+    return run(Results("options_check"), checks)
 
 
 if __name__ == "__main__":
