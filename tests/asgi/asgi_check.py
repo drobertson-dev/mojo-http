@@ -26,8 +26,10 @@ and HTTP/2 and the server options by h2_asgi_check.py and options_check.py
 
 import hashlib
 import http.client
+import io
 import json
 import os
+import select
 import socket
 import ssl
 import struct
@@ -130,6 +132,34 @@ class Server:
                 break
             out.append(got)
         return out
+
+    def duplex(self, s, data, timeout):
+        """Sends `data` on socket `s` while reading what comes back, from one
+        thread: an SSL socket can't be written in one thread while another
+        reads it (OpenSSL's rule). The bytes read once they hold a complete
+        response, or at the deadline."""
+        s.setblocking(False)
+        waiting = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
+        view, got = memoryview(data), bytearray()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if view:
+                try:
+                    view = view[s.send(view[:65536]):]
+                except waiting:
+                    pass
+            try:
+                piece = s.recv(65536)
+                if not piece:
+                    break
+                got += piece
+                if not view and parsed_response(bytes(got)) is not None:
+                    break
+                continue
+            except waiting:
+                pass
+            select.select([s], [s] if view else [], [], 0.05)
+        return bytes(got)
 
     def raw(self, target):
         """A GET with a raw request target, decoded by an HTTP parser."""
@@ -526,6 +556,14 @@ def read_response(reader):
     return status, b""
 
 
+def parsed_response(data):
+    """read_response of bytes: (status, body), or None while incomplete."""
+    try:
+        return read_response(io.BytesIO(data))
+    except (ValueError, IndexError):
+        return None
+
+
 def departures(r, srv):
     """Contract case A22, over HTTP/1.1: once a request is in and its
     handler waits, a client that leaves (a FIN, a reset, over TLS a
@@ -704,13 +742,10 @@ def streaming(r, srv, caps, max_body):
         s = srv.socket()
         size = max_body
         payload = bytes(i % 241 for i in range(size))
-        s.sendall(b"POST /stream-echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % size)
-        sender = threading.Thread(target=lambda: s.sendall(payload))
-        sender.start()
-        got = srv.responses(s, s.makefile("rb"), 1, timeout=20)
-        sender.join()
+        head = b"POST /stream-echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % size
+        got = parsed_response(srv.duplex(s, head + payload, timeout=20))
         s.close()
-        r.check("streaming.echo_duplex", got[:1] == [(200, payload)], f"{len(got[0][1]) if got else None} bytes back")
+        r.check("streaming.echo_duplex", got == (200, payload), f"{len(got[1]) if got else None} bytes back")
 
     # A response before the upload ends: 256 KiB of a declared max_body.
     with r.guard("streaming.early_response"):
@@ -755,8 +790,10 @@ def streaming(r, srv, caps, max_body):
                 f"{sent} MiB sent while the client read nothing, {later} half a second later", {"sent_mib": sent, "later_mib": later})
         s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         s.close()
+        # The fixture records only OSError subclasses, whose names are each
+        # server's own (spec 2.4): ClientDisconnected, ConnectionError, ...
         end = srv.seen("flood.end", 2.0)
-        r.check("streaming.send_raises_after_disconnect", end == "ClientDisconnected", f"within two seconds: {end}")
+        r.check("streaming.send_raises_after_disconnect", end not in (None, "complete"), f"within two seconds: {end}")
 
 
 def main():
