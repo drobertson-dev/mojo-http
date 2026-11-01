@@ -152,6 +152,20 @@ the other three (the dev box, three rounds, all alike):
 | bridge, worker thread | 10.7k | 93.2 us | 8.2 ms |
 | **bridge, inline** | **16.3k** | **61.2 us** | **4.0 ms** |
 
+And on AWS with every core busy (four workers or processes, 64
+connections), inline bridge processes lead:
+
+| 4 cores, 64 connections | GET | POST | p99 GET / POST |
+|---|---|---|---|
+| uvicorn | 51.8k | 50.3k | 2.6 / 5.5 ms |
+| Granian | 38.7k | 26.1k | 3.6 / 5.0 ms |
+| **bridge, inline, 4 processes** | **55.4k** | **56.1k** | **1.9 / 1.6 ms** |
+
+**One process with spare cores:** a worker thread (`inline=0`) lets HTTP
+use a second core. It does better at moderate concurrency (16.0k against
+14.4k at 64 connections). Inline does better at high concurrency (17.0k
+against 15.4k at 256).
+
 ## Limits
 
 - **With the GIL, one thread runs the application.** However many workers

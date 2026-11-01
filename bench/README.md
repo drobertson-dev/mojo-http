@@ -680,3 +680,29 @@ worker does, 15.4-16.1k: the GIL.
   before the Notice fix (`6291ea0`), the same four loops served 15.8-19.1k
   at 208-248 us per request: the woken worker spun while the poster
   finished its system call.
+
+### Inline mode (2026-10-31, `46b89a5`)
+
+The same benchmark after the bridge's inline mode (HTTP on Python's own
+thread, driven from the event loop; now the default). No errors in any run.
+
+| Load | uvicorn | Granian | bridge, inline | bridge, worker thread |
+|---|---|---|---|---|
+| **4 workers / processes,** GET, 64 conns | 51.8k, p99 2.6 ms, 77 us | 38.7k, 3.6 ms, 100 us | **55.4k, 1.9 ms, 72 us** | (42.8k above) |
+| POST, 64 conns | 50.3k, 5.5 ms, 79 us | 26.1k, 5.0 ms, 147 us | **56.1k, 1.6 ms, 71 us** | (43.1k above) |
+| GET, 256 conns | 50.3k, 9.9 ms | 41.9k, 12.1 ms | **55.1k, 5.4 ms** | |
+| POST, 256 conns | 50.4k, 10.8 ms | 33.2k, 17.3 ms | **54.6k, 5.5 ms** | |
+| **1 worker,** GET, 64 conns | 14.0k, 8.8 ms, 71 us | 15.5k, 4.5 ms | 14.4k, 4.7 ms, 69 us | 16.0k, 4.2 ms, 70 us |
+| GET, 256 conns | 13.3k, 31.1 ms, 75 us | 15.3k, 18.1 ms | **17.0k, 16.7 ms, 59 us** | 15.4k, 17.5 ms, 72 us |
+
+- **Every core busy:** four inline bridge processes serve 7-12% more than
+  four uvicorn workers, with a p99 28-70% lower, and 29% more than the
+  bridge's worker-thread processes did. CPU per request is lower than
+  uvicorn's (71-72 us against 77-79), with mojo-http's HTTP handling on the
+  same thread.
+- **One process with spare cores:** a worker thread lets HTTP use a second
+  core, which helps at 64 connections (16.0k against 14.4k). At 256
+  connections inline does more per turn and leads (17.0k against 15.4k, at
+  59 us of CPU per request). Inline stays the default, since a server is
+  usually run with a process per core.
+- **Free-threaded 3.14t:** unchanged, 30-32k with four loops.
