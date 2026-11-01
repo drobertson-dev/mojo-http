@@ -12,6 +12,7 @@ to register waits. Tasks never migrate between executors.
 """
 
 from std.atomic import Atomic, Ordering
+from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import align_of, size_of
@@ -175,6 +176,9 @@ struct Executor(Movable):
     var parked: Int
     """Tasks waiting for a `Notice` (only another thread can wake them), so
     an executor with no I/O or timers waits instead of stopping."""
+    var remote_users: Atomic[Int]
+    """Other threads in the middle of waking a task here (`post_notice`):
+    the executor isn't torn down until they are done."""
     var stale_timers: Int
     """Heap entries whose wait already ended another way (see `wake`)."""
     # Counters.
@@ -205,6 +209,7 @@ struct Executor(Movable):
         self.remote_count = Atomic[Int](0)
         self.remote = List[WaitToken]()
         self.parked = 0
+        self.remote_users = Atomic[Int](0)
         self.stale_timers = 0
         self.resumes = 0
         self.spawned = 0
@@ -455,6 +460,9 @@ struct Executor(Movable):
     def _teardown(mut self):
         """Free every record. Frames of unfinished tasks are freed without
         running destructors of their live locals (they are leaked)."""
+        # A post that claimed one of our notices may still be waking it.
+        while self.remote_users.load[ordering=Ordering.ACQUIRE]() != 0:
+            _ = external_call["sched_yield", c_int]()
         for addr in self._records:
             var r = rec_at(addr)
             if r[].state != TASK_FREE:

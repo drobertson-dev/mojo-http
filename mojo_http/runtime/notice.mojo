@@ -20,13 +20,18 @@ No wake is lost.
 
 A cancelled task withdraws its wait (waiting back to idle), so a later post
 wakes nothing and never touches the executor, which may be gone by then.
-While a post is waking the task (state `_WAKING`), the task doesn't leave
-the wait: the poster uses the executor until it stores `_POSTED`. The
-notice's own memory must stay valid until both sides are done with it,
-which is the owner's affair.
+A post that finds the task waiting claims the notice (`_WAKING`, so the task
+can't withdraw), registers with the executor (`remote_users`, which holds
+off its teardown), marks the notice posted, and only then pushes the wake
+and interrupts the executor's poll (a system call) before letting go of
+the executor. So the task never waits on that system call: it only waits
+out the claim, a couple of atomic operations. The notice's own memory must
+stay valid until both sides are done with it, which is the owner's
+affair.
 """
 
 from std.atomic import Atomic, Ordering
+from std.ffi import c_int, external_call
 
 from ._coro import suspend_into
 from .executor import ExecPtr, _cont_slot, current_executor, remote_wake
@@ -36,8 +41,7 @@ comptime _IDLE = 0
 comptime _WAITING = 1
 comptime _POSTED = 2
 comptime _WAKING = 3
-"""Posted, and the poster is still waking the task: its executor must
-stay alive until `_POSTED`."""
+"""Claimed by a post that is registering with the task's executor."""
 
 
 struct Notice(Movable):
@@ -74,15 +78,23 @@ def post_notice(addr: Int):
             success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
         ](expected, next):
             if cur == _WAITING:
-                remote_wake(ExecPtr(unsafe_from_address=n[].executor), n[].token)
+                var ex = ExecPtr(unsafe_from_address=n[].executor)
+                var token = n[].token
+                _ = ex[].remote_users.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
                 n[].state.store[ordering=Ordering.RELEASE](_POSTED)
+                remote_wake(ex, token)
+                _ = ex[].remote_users.fetch_sub[ordering=Ordering.RELEASE](1)
             return
 
 
 def _settle(n: _NoticePtr):
-    """Wait out a post in progress (`_WAKING`); it takes a few stores."""
+    """Wait out a post's claim (`_WAKING`): a couple of atomic operations,
+    unless the poster's thread is preempted right there."""
+    var spins = 0
     while n[].state.load[ordering=Ordering.ACQUIRE]() == _WAKING:
-        pass
+        spins += 1
+        if spins > 64:
+            _ = external_call["sched_yield", c_int]()
 
 
 @no_inline
