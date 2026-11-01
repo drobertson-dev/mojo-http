@@ -130,11 +130,11 @@ struct WorkerGroup(Movable):
         g[].root.append(g[].runtime(0)[].spawn(main(0, arg)))
         return WorkerGroup(_g=g_addr)
 
-    def drive(self) -> Int:
+    def drive(self, poll: Bool = True) -> Int:
         """Run a driven group's worker without blocking (`drive_executor`);
         the nanoseconds until its next timer, -1 (none) or -2 (finished)."""
         var g = _GroupPtr(unsafe_from_address=self._g)
-        var r = drive_executor(g[].runtime(0)[].executor())
+        var r = drive_executor(g[].runtime(0)[].executor(), poll)
         if r == DRIVE_DONE and len(g[].root) > 0 and g[].root[0].is_finished():
             g[].results[0] = g[].root.pop()._take()
         return r

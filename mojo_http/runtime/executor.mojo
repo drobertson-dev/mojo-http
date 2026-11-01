@@ -587,14 +587,16 @@ comptime DRIVE_IDLE = -1
 thread (both make the poller's fd readable) can give it work."""
 
 
-def drive_executor(ex: ExecPtr) -> Int:
+def drive_executor(ex: ExecPtr, poll: Bool = True) -> Int:
     """Run `ex` on the calling thread without blocking, for a host event
     loop that drives it (the ASGI bridge's inline mode): turns until no
     task is ready, I/O polled without waiting, at most 64 turns so the host
     keeps running. Returns the nanoseconds until its next timer (0: call
     again soon), `DRIVE_IDLE`, or `DRIVE_DONE`. Between calls the host waits
     for the poller's fd (`ex[].io.poller.fd`) to become readable, or for the
-    delay to pass."""
+    delay to pass. Without `poll`, I/O isn't polled at all: for a turn
+    the host started for another reason (it woke a task), when the poller's
+    fd isn't readable; pending events keep it readable."""
     var prev = current_executor_addr()
     set_current_executor(Int(ex))
     var woken = List[WaitToken](capacity=64)
@@ -620,7 +622,8 @@ def drive_executor(ex: ExecPtr) -> Int:
             n += 1
         if ex[].live == 0:
             break
-        _ = _poll_io(ex, 0, woken)
+        if poll:
+            _ = _poll_io(ex, 0, woken)
         if ex[].ready.is_empty():
             break
     var result: Int

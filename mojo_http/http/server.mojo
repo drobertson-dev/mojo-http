@@ -2666,10 +2666,12 @@ struct HttpServer(Movable):
         side this way, on Python's thread."""
         return HttpServer._start(app^, host, port, 1, config, transport_ops[TcpTransport](), 0, driven=True)
 
-    def drive(self) -> Int:
+    def drive(self, poll: Bool = True) -> Int:
         """A driven server's turn (`start_driven`): the nanoseconds until
-        its next timer, -1 (none) or -2 (its worker has finished)."""
-        return self.group.drive()
+        its next timer, -1 (none) or -2 (its worker has finished). Without
+        `poll`, I/O isn't polled (the host knows of none: its poller fd
+        isn't readable)."""
+        return self.group.drive(poll)
 
     def poll_fd(self) -> Int:
         """A driven server's poller fd: readable when `drive` has work."""

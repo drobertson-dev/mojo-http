@@ -51,6 +51,57 @@ from .bridge_py import BRIDGE_SOURCE
 from .processes import is_child, supervise
 
 
+# ------------------------------------------------------------ C API
+
+
+comptime _BytesFrom = def(Int, Int) thin abi("C") -> PyObjectPtr
+comptime _BytesPtr = def(PyObjectPtr) thin abi("C") -> Int
+comptime _IncRef = def(PyObjectPtr) thin abi("C") -> None
+
+
+@fieldwise_init
+struct _CApi(ImplicitlyCopyable, Movable):
+    """The CPython functions each request calls, looked up once.
+    (`cp.lib.call[name]` looks a symbol up by name on every call.)"""
+
+    var bytes_from: _BytesFrom
+    var bytes_ptr: _BytesPtr
+    var bytes_size: _BytesPtr
+    var incref: _IncRef
+
+    @staticmethod
+    def load() raises -> Self:
+        ref cp = Python().cpython()
+        # The dlopen handle of the libpython in use: its symbols are local.
+        var handle = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=cp.lib._handle.handle)))[]
+        return Self(
+            _as[_BytesFrom](_symbol(handle, "PyBytes_FromStringAndSize")),
+            _as[_BytesPtr](_symbol(handle, "PyBytes_AsString")),
+            _as[_BytesPtr](_symbol(handle, "PyBytes_Size")),
+            _as[_IncRef](_symbol(handle, "Py_IncRef")),
+        )
+
+
+def _symbol(handle: Int, name: StringSpan) raises -> Int:
+    var c = List[UInt8](capacity=name.byte_length() + 1)
+    for b in name.as_bytes():
+        c.append(b)
+    c.append(0)
+    var addr = external_call["dlsym", Int](handle, c.unsafe_ptr())
+    _ = len(c)  # `c` must outlive the call
+    if addr == 0:
+        raise Error(String("mojo_http.asgi: libpython has no ", name))
+    return addr
+
+
+def _as[T: TrivialRegisterPassable](addr: Int) -> T:
+    """A function address as a C function pointer."""
+    var a = addr
+    var f = Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=a)))[]
+    _ = a
+    return f
+
+
 # ------------------------------------------------------------- records
 
 
@@ -77,6 +128,8 @@ struct _Call(Movable):
     var inline: Bool
     """From an inline queue: the response wakes the worker directly
     (`post_notice_here`), on the same thread."""
+    var queue: Int
+    """Its queue (for the C API table)."""
 
     def __init__(out self):
         self.refs = Atomic[Int](2)
@@ -90,6 +143,7 @@ struct _Call(Movable):
         self.field_lens = List[Int]()
         self.resp_body = List[UInt8]()
         self.inline = False
+        self.queue = 0
 
 
 comptime _CallPtr = Pointer[_Call, MutUntrackedOrigin]
@@ -157,19 +211,21 @@ struct _Queue(Movable):
     var inline: Bool
     """The worker runs on the event loop's thread (inline mode): the loop
     takes calls after each drive, so no pipe is written."""
+    var capi: _CApi
 
-    def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool):
+    def __init__(out self, read_fd: Int, write_fd: Int, inline: Bool, capi: _CApi):
         self.lock = Atomic[Int](0)
         self.calls = List[Int]()
         self.read_fd = read_fd
         self.write_fd = write_fd
         self.inline = inline
+        self.capi = capi
 
 
 comptime _QueuePtr = Pointer[_Queue, MutUntrackedOrigin]
 
 
-def _queues(count: Int, inline: Bool) raises -> Int:
+def _queues(count: Int, inline: Bool, capi: _CApi) raises -> Int:
     """`count` queues side by side, each with a nonblocking pipe."""
     var fds = List[c_int](length=2 * count, fill=0)
     for i in range(count):
@@ -179,7 +235,7 @@ def _queues(count: Int, inline: Bool) raises -> Int:
         _ = set_nonblocking(fds[2 * i + 1])
     var m = alloc(Layout[_Queue](count=count))
     for i in range(count):
-        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline))
+        m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline, capi))
     return Int(m^.unsafe_leak())
 
 
@@ -229,6 +285,7 @@ def _begin_call(req: Request) -> Int:
     c[].version = 20 if req.is_http2() else (10 if req.version_minor() == 0 else 11)
     var queue = Int(req.param("*asgi").unsafe_ptr())
     c[].inline = _QueuePtr(unsafe_from_address=queue)[].inline
+    c[].queue = queue
     _queue_call(queue, addr)
     return addr
 
@@ -291,16 +348,14 @@ struct AsgiApp(App):
 # ---------------------------------------------- what Python calls (GIL held)
 
 
-def _py_bytes(addr: Int, n: Int) raises -> PythonObject:
-    ref cp = Python().cpython()
-    return PythonObject(from_owned=cp.lib.call["PyBytes_FromStringAndSize", PyObjectPtr](addr, n))
+def _py_bytes(api: _CApi, addr: Int, n: Int) raises -> PythonObject:
+    return PythonObject(from_owned=api.bytes_from(addr, n))
 
 
-def _copy_bytes(obj: PythonObject, mut out: List[UInt8]) raises:
+def _copy_bytes(api: _CApi, obj: PythonObject, mut out: List[UInt8]) raises:
     """Append a `bytes` object's contents to `out`."""
-    ref cp = Python().cpython()
-    var p = cp.lib.call["PyBytes_AsString", Int](obj._obj_ptr)
-    var n = cp.lib.call["PyBytes_Size", Int](obj._obj_ptr)
+    var p = api.bytes_ptr(obj._obj_ptr)
+    var n = api.bytes_size(obj._obj_ptr)
     if p == 0 or n < 0:
         raise Error("mojo_http.asgi: expected bytes")
     _append(out, p, n)
@@ -309,7 +364,12 @@ def _copy_bytes(obj: PythonObject, mut out: List[UInt8]) raises:
 def _py_take(queue: PythonObject) raises -> PythonObject:
     """The queued requests, as tuples: (call, method, raw_path, query_string,
     headers, body, http_version)."""
-    var q = _QueuePtr(unsafe_from_address=Int(py=queue))
+    return _take(Int(py=queue))
+
+
+def _take(queue: Int) raises -> PythonObject:
+    var q = _QueuePtr(unsafe_from_address=queue)
+    ref api = q[].capi
     var taken = List[Int]()
     _lock(q[].lock)
     swap(taken, q[].calls)
@@ -321,17 +381,17 @@ def _py_take(queue: PythonObject) raises -> PythonObject:
         var headers = Python.list()
         for k in range(6, len(c[].offs), 4):
             headers.append(Python.tuple(
-                _py_bytes(base + c[].offs[k], c[].offs[k + 1]),
-                _py_bytes(base + c[].offs[k + 2], c[].offs[k + 3]),
+                _py_bytes(api, base + c[].offs[k], c[].offs[k + 1]),
+                _py_bytes(api, base + c[].offs[k + 2], c[].offs[k + 3]),
             ))
         var version = "2" if c[].version == 20 else ("1.0" if c[].version == 10 else "1.1")
         out.append(Python.tuple(
             call,
             PythonObject(String(_span(base + c[].offs[0], c[].offs[1]))),
-            _py_bytes(base + c[].offs[2], c[].offs[3]),
-            _py_bytes(base + c[].offs[4], c[].offs[5]),
+            _py_bytes(api, base + c[].offs[2], c[].offs[3]),
+            _py_bytes(api, base + c[].offs[4], c[].offs[5]),
             headers,
-            _py_bytes(Int(c[].body.unsafe_ptr()), len(c[].body)),
+            _py_bytes(api, Int(c[].body.unsafe_ptr()), len(c[].body)),
             PythonObject(version),
         ))
     return out
@@ -342,16 +402,17 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
     list of (name, value) bytes pairs; status 0 aborts."""
     var addr = Int(py=call)
     var c = _CallPtr(unsafe_from_address=addr)
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
     c[].status = Int(py=status)
     for i in range(len(headers)):
         var pair = headers[i]
         var before = len(c[].fields)
-        _copy_bytes(pair[0], c[].fields)
+        _copy_bytes(api, pair[0], c[].fields)
         var nl = len(c[].fields) - before
-        _copy_bytes(pair[1], c[].fields)
+        _copy_bytes(api, pair[1], c[].fields)
         c[].field_lens.append(nl)
         c[].field_lens.append(len(c[].fields) - before - nl)
-    _copy_bytes(body, c[].resp_body)
+    _copy_bytes(api, body, c[].resp_body)
     if c[].inline:
         post_notice_here(_notice_addr(addr))
     else:
@@ -369,8 +430,19 @@ def _py_connections(server: PythonObject) raises -> PythonObject:
     return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].stats().connections)
 
 
-def _py_drive(server: PythonObject) raises -> PythonObject:
-    return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].drive())
+def _py_drive(server: PythonObject, queue: PythonObject, poll: PythonObject) raises -> PythonObject:
+    """Inline mode's turn: drive the worker (polling for I/O only when `poll`;
+    a turn after a response has no new I/O to find), then take what it
+    queued. Returns (delay, calls): `drive`'s delay, and the requests taken
+    (None if none)."""
+    var delay = Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].drive(Bool(poll))
+    var q = _QueuePtr(unsafe_from_address=Int(py=queue))
+    _lock(q[].lock)
+    var empty = len(q[].calls) == 0
+    _unlock(q[].lock)
+    if empty:
+        return Python.tuple(delay, None)
+    return Python.tuple(delay, _take(Int(py=queue)))
 
 
 def _py_poll_fd(server: PythonObject) raises -> PythonObject:
@@ -427,6 +499,11 @@ def _new_ref(var obj: PythonObject) raises -> PyObjectPtr:
     return obj._obj_ptr
 
 
+def _new_ref(api: _CApi, var obj: PythonObject) -> PyObjectPtr:
+    api.incref(obj._obj_ptr)
+    return obj._obj_ptr
+
+
 def _set_error(var message: String):
     """Raise RuntimeError(message) in Python; the C function returns NULL."""
     try:
@@ -440,7 +517,8 @@ def _set_error(var message: String):
 def _c_take(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
-        return _new_ref(_py_take(a[0]))
+        var queue = a[0]
+        return _new_ref(_QueuePtr(unsafe_from_address=Int(py=queue))[].capi, _py_take(queue))
     except e:
         _set_error(String(e))
         return PyObjectPtr()
@@ -449,7 +527,9 @@ def _c_take(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
 def _c_respond(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
-        return _new_ref(_py_respond(a[0], a[1], a[2], a[3]))
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_respond(call, a[1], a[2], a[3]))
     except e:
         _set_error(String(e))
         return PyObjectPtr()
@@ -476,7 +556,8 @@ def _c_connections(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectP
 def _c_drive(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
-        return _new_ref(_py_drive(a[0]))
+        var queue = a[1]
+        return _new_ref(_QueuePtr(unsafe_from_address=Int(py=queue))[].capi, _py_drive(a[0], queue, a[2]))
     except e:
         _set_error(String(e))
         return PyObjectPtr()
@@ -550,7 +631,7 @@ def serve_asgi(
     var on_loop = inline == 1 or (inline == -1 and not (free_threaded and workers > 1))
     var count = 1 if on_loop else (loops if loops > 0 else (workers if free_threaded else 1))
     count = max(1, min(count, workers))
-    var queues = _queues(count, on_loop)
+    var queues = _queues(count, on_loop, _CApi.load())
     var server = HttpServer.start_driven(AsgiApp(queues, 1), host, port, cfg) if on_loop else HttpServer.start(
         AsgiApp(queues, count), host, port, workers, cfg
     )

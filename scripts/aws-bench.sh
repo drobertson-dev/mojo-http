@@ -9,6 +9,8 @@
 #   AWS_PROFILE=name RUST=0 scripts/aws-bench.sh      # without the Rust reference
 #   AWS_PROFILE=name MODE=api scripts/aws-bench.sh    # the API benchmark
 #   AWS_PROFILE=name MODE=asgi scripts/aws-bench.sh   # the ASGI bridge
+#   AWS_PROFILE=name WORKER_COUNTS=1 MODE=asgi scripts/aws-bench.sh
+#                                                     # only one worker
 #
 # MODE=api measures bench/api_server.mojo (mojo_http.api) against the same
 # two endpoints written with axum and serde (bench/tools/rust-axum) and with
@@ -254,7 +256,7 @@ run() { # server-label start-command port load-label load-command...
     printf '| %s | %s | %s | %s | %s | %s |\n' "$slabel" "$llabel" "${rps:--}" "${p99:--}" "$us" "${errs:--}" | tee -a "$OUT/results.md"
     echo "$out" >"$OUT/raw-$(echo "$slabel-$llabel" | tr -c 'A-Za-z0-9\n' '_').txt"
 }
-for w in $(printf '%s\n' 1 4 "$NSRV" | sort -nu); do
+for w in $(printf '%s\n' ${WORKER_COUNTS:-1 4 $NSRV} | sort -nu); do
     if [ "$MODE" = asgi ]; then
         variants="uvicorn granian bridge bridge-thread bridge-ft"
         [ "$w" -gt 1 ] && variants="uvicorn granian bridge-procs bridge-ft"

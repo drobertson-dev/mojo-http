@@ -105,8 +105,10 @@ class Bridge:
         if self.after_respond is not None:
             self.after_respond()
 
-    def take_calls(self):
-        for call in _m.take(self.queue):
+    def take_calls(self, calls=None):
+        if calls is None:
+            calls = _m.take(self.queue)
+        for call in calls:
             task = self.loop.create_task(self.handle(call))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
@@ -179,7 +181,7 @@ class Bridge:
                 chunks.append(bytes(message.get("body", b"")))
                 if not message.get("more_body", False):
                     done = True
-                    self.respond(cid, status, fields, b"".join(chunks))
+                    self.respond(cid, status, fields, chunks[0] if len(chunks) == 1 else b"".join(chunks))
 
         try:
             await self.app(scope, receive, send)
@@ -225,14 +227,16 @@ class Driver:
         self.drive()
 
     def soon(self):
+        # After a response made a task ready: no new I/O to poll for.
         if not self.scheduled:
             self.scheduled = True
-            self.loop.call_soon(self.drive)
+            self.loop.call_soon(self.drive, False)
 
-    def drive(self):
+    def drive(self, poll=True):
         self.scheduled = False
-        delay = _m.drive(self.server)
-        self.bridge.take_calls()
+        delay, calls = _m.drive(self.server, self.bridge.queue, poll)
+        if calls is not None:
+            self.bridge.take_calls(calls)
         if delay == -2:
             self.stop()
             if not self.done.done():
