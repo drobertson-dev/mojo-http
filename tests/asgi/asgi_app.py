@@ -188,6 +188,19 @@ async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 201, "headers": [(b"x-parts", b"3")]})
         for part in (b"one,", b"two,", b"three"):
             await send({"type": "http.response.body", "body": part, "more_body": part != b"three"})
+    elif path == "/field":
+        # One response field as given: obs-text is sent as is; one the
+        # server refuses makes send() raise ValueError (recorded).
+        fields = {"latin1": (b"x-v", b"caf\xe9"), "ctl": (b"x-v", b"a\x01b"), "del": (b"x-v", b"a\x7fb"),
+                  "crlf": (b"x-v", b"a\r\nx-evil: 1"), "name": (b"x v", b"1")}
+        kind = query(scope).get("kind", "latin1")
+        received["field." + kind] = None
+        try:
+            await send({"type": "http.response.start", "status": 200, "headers": [fields[kind]]})
+        except ValueError:
+            received["field." + kind] = "ValueError"
+            raise
+        await send({"type": "http.response.body", "body": b"sent"})
     elif path == "/server-fields":
         await send({"type": "http.response.start", "status": 200, "headers": [
             (b"content-length", b"6"),  # checked against the body, sent once

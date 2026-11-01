@@ -135,6 +135,30 @@ def _uri_bytes(p: Int, n: Int, lo: UInt64, hi: UInt64) -> Bool:
     return True
 
 
+def is_token(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p` are an RFC 9110 token: a field name."""
+    if n == 0:
+        return False
+    for i in range(n):
+        if not _is_tchar(_byte(p, i)):
+            return False
+    return True
+
+
+def field_value_ok(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p` may be a field value (RFC 9110 5.5):
+    visible ASCII, SP, HTAB and obs-text; no other control byte, nor DEL."""
+    var i = 0
+    while i + 8 <= n and printable8(load8(p + i)):
+        i += 8
+    while i < n:
+        var c = _byte(p, i)
+        if (c < SP and c != HTAB) or c == UInt8(127):
+            return False
+        i += 1
+    return True
+
+
 def path_query_valid(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p` are a URI path and query (RFC 3986):
     ASCII, with anything else percent-encoded. Raw UTF-8, a fragment, a

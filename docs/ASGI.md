@@ -303,9 +303,14 @@ ASGI 3.0, the HTTP and lifespan protocols:
   - **Returning early:** an application that returns before its last body
     message has failed. Before `http.response.start`, that's a 500; after
     it, the connection is abandoned (the server says so on stderr).
+- **Field bytes:** a value goes out as given, obs-text (Latin-1 bytes)
+  included. A name that isn't a token, or a value with a control byte
+  other than tab (CR and LF among them) or DEL, makes `send()` raise
+  `ValueError`, so the response is a 500; the same goes for
+  `websocket.accept`'s fields. The rule is checked in Mojo: it's
+  `Response.header`'s.
 - **Framing fields:** Transfer-Encoding and Connection are mojo-http's,
-  and the application's are dropped, like any field with unsafe bytes.
-  Content-Length is checked instead. A whole body of another length is a
+  and the application's are dropped. Content-Length is checked instead. A whole body of another length is a
   500 (with a message on stderr); a streamed one that falls short is
   abandoned, and one that runs past it is refused. A HEAD response carries the
   application's Content-Length without a body (RFC 9110, 8.6); 204, 304

@@ -270,6 +270,15 @@ __async def ctx_sleep(req: Request, res: Response) -> Int:
     return 0
 
 
+def field_rules(req: Request, res: Response):
+    res.header("X-Tab", "a\tb")  # HTAB is allowed
+    res.header("X-Ctl", "a\x01b")  # the rest are refused: a control byte,
+    res.header("X-Del", "a\x7fb")  # DEL,
+    res.header("X Bad", "1")  # a name that isn't a token,
+    res.header("X-Split", "a\r\nX-Evil: 1")  # response splitting
+    res.text("fields")
+
+
 def no_body(req: Request, res: Response):
     var q = req.query()
     res.status(304 if q == "304" else 204)
@@ -379,6 +388,7 @@ def build_app() -> Router:
     r.get[declared]("/declared")
     r.get[declared_edges]("/declared-edges")
     r.get("/no-body", no_body)
+    r.get("/field-rules", field_rules)
     return r^
 
 
@@ -1135,6 +1145,16 @@ def _json_text(text: String, key: String, at: Int) -> String:
     if text.as_bytes()[i] != 34:
         return "null"
     return String(text[byte = i + 1 : text.find('"', i + 1)])
+
+
+def test_response_field_rules() raises:
+    # Names are tokens; values are visible ASCII, SP, HTAB and obs-text.
+    var server = start_app()
+    var resp = run_exchange(server.port(), "GET /field-rules HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 200 ") and "\r\nX-Tab: a\tb\r\n" in resp, resp)
+    assert_true("X-Ctl" not in resp and "X-Del" not in resp and "X Bad" not in resp and "X-Evil" not in resp, resp)
 
 
 def test_request_target_forms() raises:

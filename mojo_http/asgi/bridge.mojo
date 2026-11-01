@@ -52,7 +52,7 @@ from std.python._cpython import PyObjectPtr
 from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
-from mojo_http.http.parser import utf8_valid
+from mojo_http.http.parser import field_value_ok, is_token, utf8_valid
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
 from mojo_http.platform.socket import set_nonblocking
@@ -1279,6 +1279,29 @@ def _py_respond(call: PythonObject, status: PythonObject, headers: PythonObject,
     return PythonObject(None)
 
 
+def _field_ok(api: _CApi, name: PythonObject, value: PythonObject) raises -> Bool:
+    """A response field the core sends (RFC 9110 5.5): a token, and a value
+    without control bytes but HTAB, nor DEL (Response.header's rule)."""
+    var np = api.bytes_ptr(name._obj_ptr)
+    var vp = api.bytes_ptr(value._obj_ptr)
+    if np == 0 or vp == 0:
+        raise Error("mojo_http.asgi: expected bytes")
+    return is_token(np, api.bytes_size(name._obj_ptr)) and field_value_ok(vp, api.bytes_size(value._obj_ptr))
+
+
+def _py_fields_ok(call: PythonObject, headers: PythonObject) raises -> PythonObject:
+    """The index of the first of an http.response.start's (name, value)
+    bytes pairs the core would refuse, or -1: the application's send()
+    raises ValueError for it."""
+    var c = _CallPtr(unsafe_from_address=Int(py=call))
+    ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
+    for i in range(len(headers)):
+        var pair = headers[i]
+        if not _field_ok(api, pair[0], pair[1]):
+            return PythonObject(i)
+    return PythonObject(-1)
+
+
 def _post(c: _CallPtr, addr: Int):
     """Wake the request's worker task: directly inline, through its
     executor's inbox from another thread."""
@@ -1359,7 +1382,8 @@ def _py_ws_accept(call: PythonObject, protocol: PythonObject, headers: PythonObj
     """The application accepts the WebSocket: 0, or why not: 1, the
     subprotocol (a str) isn't one the client offered (compared
     exactly; "" for none); 2, the fields name sec-websocket-protocol (the subprotocol
-    says it); 3, too late (it was answered, or the client left)."""
+    says it); 3, too late (it was answered, or the client left); 4, a field
+    the core would refuse (`_field_ok`)."""
     var addr = Int(py=call)
     var c = _CallPtr(unsafe_from_address=addr)
     ref api = _QueuePtr(unsafe_from_address=c[].queue)[].capi
@@ -1389,6 +1413,8 @@ def _py_ws_accept(call: PythonObject, protocol: PythonObject, headers: PythonObj
     var lens = List[Int]()
     for i in range(len(headers)):
         var pair = headers[i]
+        if not _field_ok(api, pair[0], pair[1]):
+            return PythonObject(4)
         var before = len(fields)
         _copy_bytes(api, pair[0], fields)
         var nl = len(fields) - before
@@ -1651,6 +1677,17 @@ def _c_ws_done(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
         return PyObjectPtr()
 
 
+def _c_fields_ok(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
+    try:
+        var a = PythonObject(from_borrowed=args)
+        var call = a[0]
+        var api = _QueuePtr(unsafe_from_address=_CallPtr(unsafe_from_address=Int(py=call))[].queue)[].capi
+        return _new_ref(api, _py_fields_ok(call, a[1]))
+    except e:
+        _set_error(String(e))
+        return PyObjectPtr()
+
+
 def _c_respond(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
@@ -1814,6 +1851,7 @@ def serve_asgi(
     var module = Python.import_module("types").ModuleType("_mojo_http_asgi")
     _ = builtins.setattr(module, "take", _function("take", _c_take))
     _ = builtins.setattr(module, "respond", _function("respond", _c_respond))
+    _ = builtins.setattr(module, "fields_ok", _function("fields_ok", _c_fields_ok))
     _ = builtins.setattr(module, "stream", _function("stream", _c_stream))
     _ = builtins.setattr(module, "read", _function("read", _c_read))
     _ = builtins.setattr(module, "ws_accept", _function("ws_accept", _c_ws_accept))

@@ -93,6 +93,8 @@ from .parser import (
     RequestHead,
     byte,
     eq_ignore_case,
+    field_value_ok,
+    is_token,
     load8,
     printable8,
     find_head_end,
@@ -1114,20 +1116,11 @@ def _server_field(p: Int, n: Int) -> Bool:
 
 @always_inline
 def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
-    """No CR/LF/NUL (response splitting); names must be tokens."""
+    """Names are tokens; values are visible ASCII, SP, HTAB and obs-text
+    (RFC 9110 5.5): no CR, LF or NUL (response splitting), nor any other
+    control byte."""
     var p = Int(s.unsafe_ptr())
-    var n = s.byte_length()
-    var i = 0
-    if not name:
-        # Printable ASCII is safe as it is: eight bytes at a time.
-        while i + 8 <= n and printable8(load8(p + i)):
-            i += 8
-    for b in s.as_bytes()[i:]:
-        if b == UInt8(13) or b == UInt8(10) or b == UInt8(0):
-            return False
-        if name and (b <= UInt8(32) or b == byte[":"]() or b >= UInt8(127)):
-            return False
-    return s.byte_length() > 0 or not name
+    return is_token(p, s.byte_length()) if name else field_value_ok(p, s.byte_length())
 
 
 @fieldwise_init
@@ -1163,8 +1156,9 @@ struct Response(TrivialRegisterPassable):
             _conn(a)[].status = code
 
     def header(self, name: StringSpan, value: StringSpan):
-        """Add a response field. Fields containing CR/LF/NUL (or a non-token
-        name) are refused: they would allow response splitting. So are the
+        """Add a response field. A name that isn't a token, or a value with a
+        control byte other than HTAB (CR, LF and NUL would allow response
+        splitting), or DEL, is refused. So are the
         ones the server owns: Content-Length and the connection-specific
         fields (Connection, Transfer-Encoding, Keep-Alive, Upgrade,
         Proxy-Connection; use `close_connection`)."""

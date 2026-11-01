@@ -31,6 +31,8 @@ import _mojo_http_asgi as _m
 ASGI = {"version": "3.0", "spec_version": "2.5"}
 LIFESPAN_ASGI = {"version": "3.0", "spec_version": "2.0"}
 PLAIN = [(b"content-type", b"text/plain; charset=utf-8")]
+# A response field the core refuses (Response.header's rule, in Mojo).
+BAD_FIELD = "a response field's name must be a token, and its value can't have control bytes but tab: "
 OUT_HIGH = 64 * 1024  # bridge.mojo's _OUT_HIGH and _OUT_LOW
 OUT_LOW = 16 * 1024
 
@@ -452,10 +454,14 @@ class Bridge:
             if (self.gone or self.closed or st is not None) and left() and not done:
                 raise ClientDisconnected("the client is gone")
             kind = message["type"]
-            if kind == "http.response.start" and not started:
-                started = True
+            if kind == "http.response.start" and not started and not done:
+                # (Done already, with the server's 413: the call is let go.)
                 status = int(message["status"])
                 fields = [(bytes(n), bytes(v)) for n, v in message.get("headers", [])]
+                bad = _m.fields_ok(cid, fields) if fields else -1
+                if bad >= 0:
+                    raise ValueError(BAD_FIELD + repr(fields[bad][0]))
+                started = True
             elif kind == "http.response.body" and started and not done:
                 piece = bytes(message.get("body", b""))
                 more = message.get("more_body", False)
@@ -599,6 +605,8 @@ class Bridge:
                     raise ValueError("the client didn't offer the subprotocol " + repr(subprotocol))
                 if why == 2:
                     raise ValueError("give the subprotocol as websocket.accept's subprotocol, not a header")
+                if why == 4:
+                    raise ValueError(BAD_FIELD + repr(fields[_m.fields_ok(cid, fields)][0]))
                 if why:
                     raise ClientDisconnected("the client is gone")
                 accepted = True

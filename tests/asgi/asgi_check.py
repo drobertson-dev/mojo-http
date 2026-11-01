@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # run with -I, which leaves it out
 
 from results import NotRun, Results, run  # noqa: E402
+from tlshalf import TlsHalf  # noqa: E402
 from wsclient import Closed, WsClient  # noqa: E402
 
 OPTIONAL = {"asgi.lifespan_per_loop", "asgi.streaming", "asgi.websocket"}
@@ -73,6 +74,13 @@ class Server:
     def socket(self):
         s = socket.create_connection((self.host, self.port), timeout=10)
         return self.context().wrap_socket(s, server_hostname="example.test") if self.tls else s
+
+    def half_socket(self):
+        """A connection `half_close` can end the sending side of while it
+        still reads: over TLS, with a close_notify (tlshalf.py)."""
+        if self.tls:
+            return TlsHalf(self.host, self.port, self.context(), "example.test")
+        return self.socket()
 
     def request(self, method, path, headers=None, body=None):
         """(status, fields, set-cookies, body) of a complete response."""
@@ -247,6 +255,19 @@ def checks(r):
         r.check("http.response.declared_length", data == b"fields" and headers.get("content-length", "6") == "6", str(headers))
         r.check("http.response.framing_fields_refused", "chunked" not in headers.get("transfer-encoding", "") and headers.get("connection") != "close", str(headers))
         r.check("http.response.fields_kept", headers.get("x-kept") == "kept" and cookies == ["a=1", "b=2"], f"{headers} {cookies}")
+
+    # Field bytes: obs-text goes out as given; a name that isn't a token, or
+    # a value with a control byte but HTAB (DEL too), makes send() raise
+    # ValueError, so the response is a 500.
+    with r.guard("http.response.field_obs_text"):
+        status, headers, _, data = srv.request("GET", "/field?kind=latin1")
+        r.check("http.response.field_obs_text", status == 200 and headers.get("x-v") == "caf\xe9", f"{status} {headers}")
+    with r.guard("http.response.field_refused"):
+        outcomes = {}
+        for kind in ("ctl", "del", "crlf", "name"):
+            status, headers, _, _ = srv.request("GET", "/field?kind=" + kind)
+            outcomes[kind] = (status, srv.seen("field." + kind), "x-evil" in headers)
+        r.check("http.response.field_refused", all(v == (500, "ValueError", False) for v in outcomes.values()), str(outcomes))
 
     # Failures: a 500 before the response starts; after, it must not end
     # as a complete response (and a read that times out isn't an end).
@@ -587,6 +608,14 @@ def parsed_response(data):
         return None
 
 
+def half_close(s):
+    """Stop sending and go on reading: a FIN, or over TLS a close_notify."""
+    if isinstance(s, TlsHalf):
+        s.close_notify()
+    else:
+        s.shutdown(socket.SHUT_WR)
+
+
 def departures(r, srv):
     """Contract case A22, over HTTP/1.1: once a request is in and its
     handler waits, a client that leaves (a FIN, a reset, over TLS a
@@ -604,9 +633,9 @@ def departures(r, srv):
     def entered(name):
         return srv.seen(name + ".entered", 2.0) is True
 
-    def leave(case, name, close):
+    def leave(case, name, close, opener=srv.socket):
         with r.guard(case):
-            s = srv.socket()
+            s = opener()
             s.sendall(b"GET /hold/" + name.encode() + b" HTTP/1.1\r\nHost: x\r\n\r\n")
             if not entered(name):
                 r.not_run(case, "the handler didn't start")
@@ -619,9 +648,6 @@ def departures(r, srv):
 
     def fin(s):
         s.close()
-
-    def half_close(s):
-        s.shutdown(socket.SHUT_WR)  # still reading
 
     def reset(s):
         s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -640,37 +666,31 @@ def departures(r, srv):
     leave("departure.reset", "reset", reset)
     if srv.tls:
         leave("departure.tls_close_notify", "notify", close_notify)
-        r.not_run("departure.half_close", "no TLS client that reads after its own close_notify")
-    else:
-        leave("departure.half_close", "half", half_close)
+    # Over TLS, the half-close is a close_notify the client goes on reading
+    # after.
+    leave("departure.half_close", "half", half_close, srv.half_socket)
 
-    pipelined = ["departure.pipelined_fin", "departure.pipelined_late"]
-    if srv.tls:
-        # A client that half-closes over TLS and still reads needs a TLS
-        # stack that keeps reading after its close_notify; Python's doesn't.
-        for case in pipelined:
-            r.not_run(case, "no TLS client that reads after its own close_notify")
-    else:
-        # Two requests sent together, then a FIN while the first one's
-        # handler waits: the first answer arrives whole; the second is
-        # optional. Then the second arriving while the first handler waits.
-        for case, first, second, late in (("departure.pipelined_fin", "pa", "pb", False),
-                                          ("departure.pipelined_late", "la", "lb", True)):
-            with r.guard(case):
-                s = srv.socket()
-                a = b"GET /delay/" + first.encode() + b"?ms=300 HTTP/1.1\r\nHost: x\r\n\r\n"
-                b = b"GET /delay/" + second.encode() + b"?ms=0 HTTP/1.1\r\nHost: x\r\n\r\n"
-                s.sendall(a if late else a + b)
-                if entered(first):
-                    if late:
-                        s.sendall(b)
-                        time.sleep(0.05)
-                    s.shutdown(socket.SHUT_WR)
-                    got = srv.responses(s, s.makefile("rb"), 2)
-                    r.check(case, got[:1] == [(200, first.encode())], str(got))
-                else:
-                    r.not_run(case, "the handler didn't start")
-                s.close()
+    # Two requests sent together, then a half-close (a FIN, or a
+    # close_notify) while the first one's handler waits: the first answer
+    # arrives whole; the second is optional. Then the second arriving while
+    # the first handler waits.
+    for case, first, second, late in (("departure.pipelined_fin", "pa", "pb", False),
+                                      ("departure.pipelined_late", "la", "lb", True)):
+        with r.guard(case):
+            s = srv.half_socket()
+            a = b"GET /delay/" + first.encode() + b"?ms=300 HTTP/1.1\r\nHost: x\r\n\r\n"
+            b = b"GET /delay/" + second.encode() + b"?ms=0 HTTP/1.1\r\nHost: x\r\n\r\n"
+            s.sendall(a if late else a + b)
+            if entered(first):
+                if late:
+                    s.sendall(b)
+                    time.sleep(0.05)
+                half_close(s)
+                got = srv.responses(s, s.makefile("rb"), 2)
+                r.check(case, got[:1] == [(200, first.encode())], str(got))
+            else:
+                r.not_run(case, "the handler didn't start")
+            s.close()
     # Without a FIN: both answered, and the connection stays usable (the
     # watch leaves the next request alone).
     with r.guard("departure.persistent_control"):
