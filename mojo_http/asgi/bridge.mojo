@@ -431,12 +431,11 @@ def _py_connections(server: PythonObject) raises -> PythonObject:
     return PythonObject(Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].stats().connections)
 
 
-def _py_drive(server: PythonObject, queue: PythonObject, poll: PythonObject) raises -> PythonObject:
-    """Inline mode's turn: drive the worker (polling for I/O only when `poll`;
-    a turn after a response has no new I/O to find), then take what it
-    queued. Returns (delay, calls): `drive`'s delay, and the requests taken
-    (None if none)."""
-    var delay = Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].drive(Bool(poll))
+def _py_drive(server: PythonObject, queue: PythonObject) raises -> PythonObject:
+    """Inline mode's turn: drive the worker, then take what it queued.
+    Returns (delay, calls): `drive`'s delay, and the requests taken (None
+    if none)."""
+    var delay = Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=Int(py=server))[].drive()
     var q = _QueuePtr(unsafe_from_address=Int(py=queue))
     _lock(q[].lock)
     var empty = len(q[].calls) == 0
@@ -558,7 +557,7 @@ def _c_drive(module: PyObjectPtr, args: PyObjectPtr) abi("C") -> PyObjectPtr:
     try:
         var a = PythonObject(from_borrowed=args)
         var queue = a[1]
-        return _new_ref(_QueuePtr(unsafe_from_address=Int(py=queue))[].capi, _py_drive(a[0], queue, a[2]))
+        return _new_ref(_QueuePtr(unsafe_from_address=Int(py=queue))[].capi, _py_drive(a[0], queue))
     except e:
         _set_error(String(e))
         return PyObjectPtr()

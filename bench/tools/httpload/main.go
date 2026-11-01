@@ -9,7 +9,13 @@
 // With -tls, connections use TLS 1.3; with -resume as well, they share a
 // session cache, so after the first ticket a -close connection resumes.
 //
-//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-method M] [-body JSON] [-close] [-tls CA [-resume]]
+// With -rate, the load is open: the connections send that many requests a
+// second in all, each at a fixed time, as wrk2 does. Latency then counts
+// from the time a request was due, so a server that falls behind is charged
+// for the queueing it causes (a closed loop would wait for it instead);
+// "service" counts from when it was sent.
+//
+//	go run httpload.go -addr 127.0.0.1:8080 -c 64 -d 5s [-p 1] [-path /] [-method M] [-body JSON] [-close] [-tls CA [-resume]] [-rate N]
 package main
 
 import (
@@ -72,7 +78,17 @@ func main() {
 	closeEach := flag.Bool("close", false, "new connection per request (Connection: close)")
 	caFile := flag.String("tls", "", "connect over TLS 1.3, trusting this CA certificate (server name example.test)")
 	resume := flag.Bool("resume", false, "with -tls: resume sessions from tickets (shared client session cache)")
+	rate := flag.Float64("rate", 0, "requests a second in all, each sent at a fixed time (open load; not with -p or -close)")
 	flag.Parse()
+	if *rate > 0 && (*depth != 1 || *closeEach) {
+		fmt.Println("-rate works with -p 1, without -close")
+		os.Exit(2)
+	}
+	// Each connection's requests are this far apart, the connections' staggered.
+	interval := time.Duration(0)
+	if *rate > 0 {
+		interval = time.Duration(float64(*conns) / *rate * float64(time.Second))
+	}
 
 	dial := func() (net.Conn, error) { return net.Dial("tcp", *addr) }
 	if *caFile != "" {
@@ -106,7 +122,7 @@ func main() {
 	closeReq := []byte(head + "Connection: close\r\n\r\n" + *body)
 
 	var mu sync.Mutex
-	var lat []time.Duration
+	var lat, svc []time.Duration
 	var total, errors, non200, resumed int64
 	var wg sync.WaitGroup
 	deadline := time.Now().Add(*dur)
@@ -159,7 +175,7 @@ func main() {
 			}()
 			continue
 		}
-		go func() {
+		go func(i int) {
 			defer wg.Done()
 			c, err := dial()
 			if err != nil {
@@ -171,9 +187,21 @@ func main() {
 			defer c.Close()
 			r := bufio.NewReaderSize(c, 64*1024)
 			local := make([]time.Duration, 0, 1<<16)
+			var served []time.Duration
 			var n, bad, e int64
-			for time.Now().Before(deadline) {
+			due := start.Add(interval * time.Duration(i) / time.Duration(*conns))
+			for (interval == 0 && time.Now().Before(deadline)) || (interval > 0 && due.Before(deadline)) {
+				if interval > 0 {
+					if d := time.Until(due); d > 0 {
+						time.Sleep(d)
+					}
+				}
 				t0 := time.Now()
+				from := t0
+				if interval > 0 {
+					from = due
+					due = due.Add(interval)
+				}
 				if _, err := c.Write(batch); err != nil {
 					e++
 					break
@@ -196,15 +224,19 @@ func main() {
 				if !ok {
 					break
 				}
-				local = append(local, time.Since(t0))
+				local = append(local, time.Since(from))
+				if interval > 0 {
+					served = append(served, time.Since(t0))
+				}
 			}
 			mu.Lock()
 			lat = append(lat, local...)
+			svc = append(svc, served...)
 			total += n
 			non200 += bad
 			errors += e
 			mu.Unlock()
-		}()
+		}(i)
 	}
 	wg.Wait()
 	el := time.Since(start)
@@ -213,13 +245,21 @@ func main() {
 		os.Exit(1)
 	}
 	sort.Slice(lat, func(a, b int) bool { return lat[a] < lat[b] })
-	pct := func(p float64) time.Duration { return lat[int(float64(len(lat)-1)*p)] }
+	pct := func(l []time.Duration, p float64) time.Duration { return l[int(float64(len(l)-1)*p)] }
 	fmt.Printf("conns=%d depth=%d duration=%.1fs requests=%d non200=%d errors=%d\n",
 		*conns, *depth, el.Seconds(), total, non200, errors)
 	if *caFile != "" && *closeEach {
 		fmt.Printf("resumed: %d of %d connections\n", resumed, total)
 	}
+	if *rate > 0 {
+		fmt.Printf("offered: %.0f req/s\n", *rate)
+	}
 	fmt.Printf("throughput: %.0f req/s\n", float64(total)/el.Seconds())
 	fmt.Printf("latency: p50=%v p90=%v p99=%v p99.9=%v max=%v\n",
-		pct(0.5), pct(0.9), pct(0.99), pct(0.999), lat[len(lat)-1])
+		pct(lat, 0.5), pct(lat, 0.9), pct(lat, 0.99), pct(lat, 0.999), lat[len(lat)-1])
+	if len(svc) > 0 {
+		sort.Slice(svc, func(a, b int) bool { return svc[a] < svc[b] })
+		fmt.Printf("service: p50=%v p90=%v p99=%v p99.9=%v max=%v\n",
+			pct(svc, 0.5), pct(svc, 0.9), pct(svc, 0.99), pct(svc, 0.999), svc[len(svc)-1])
+	}
 }

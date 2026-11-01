@@ -706,3 +706,92 @@ thread, driven from the event loop; now the default). No errors in any run.
   59 us of CPU per request). Inline stays the default, since a server is
   usually run with a process per core.
 - **Free-threaded 3.14t:** unchanged, 30-32k with four loops.
+
+### One process: inline's cheaper turns, and its p99 (2026-11-01)
+
+`c17566e` made each inline turn cheaper: CPython's C API is looked up once,
+and drive and take are one call. On AWS (`WORKER_COUNTS=1 MODE=asgi`, a
+new pair of the same instance types), inline mode at 64 connections went
+from 14.4k to 16.0k GET and 16.2k POST, at 62 us of CPU per request (from
+69). That matches a worker thread's 15.6k / 16.3k on one core instead of
+two (69-72 us). This pair was slower overall: uvicorn 12.9k (14.0k
+before), Granian 15.1k (15.5k).
+
+Its p99 at 64 connections rose, though, from 4.7 to 7.2 ms (a worker
+thread: 4.3 ms). The cause was one more change in `c17566e`: the turn
+started after a response didn't poll for I/O. On the dev box, one core,
+with 25 us of netem delay each way on loopback, FastAPI GET, 64
+connections:
+
+| Build | Closed loop: req/s | p99 | p99.9 |
+|---|---|---|---|
+| before `c17566e` | 16.0-16.2k | 4.07-4.11 ms (6 of 6) | 4.2-5.0 ms |
+| `c17566e` (no poll after a response) | 16.5-16.7k | 5.6-6.2 ms in 8 of 10 | 7.0-7.2 ms |
+| polling after a response (now) | 16.4-16.7k | **3.95-4.01 ms (10 of 10)** | 4.1-6.4 ms |
+
+**Why.** A trace of every turn shows the batches in lockstep: all 64
+requests are read together, run (3.2 ms), and answered together. Without
+the poll, each cycle had one place where requests were read: the event
+loop's look at the poller, right after the responses were written. A
+request that arrived just after that look missed its batch and waited a
+whole cycle: the 7.0-7.2 ms p99.9. With the poll, the turn that writes
+the responses reads too, and the loop's own look a moment later picks up
+the stragglers in time for the same batch. Skipping the poll gained
+nothing measurable: the same throughput and CPU per request.
+
+**At a fixed rate** (`httpload -rate`, new: requests at fixed times,
+latency counted from when each was due), every build has the same p99
+below saturation: 0.40 ms at 8k requests a second, 0.77-0.83 ms at 12k.
+At 14k, the core is saturated: an inline turn costs more CPU per request
+at lower load (smaller batches), 71 us, so 14k is 99.8% of a core. There
+the builds swap places from run to run.
+
+### Free-threaded CPython: where the time goes (2026-11-01)
+
+The dev box, FastAPI GET, 64 connections, closed loop, no netem. CPU per
+request counts every process.
+
+| Server | Cores | req/s | CPU per request |
+|---|---|---|---|
+| bridge, 3.14, inline | 1 | 16.3-16.9k | 59-61 us |
+| bridge, 3.14t, inline | 1 | 14.6k | 68.4-68.7 us |
+| uvicorn, 3.14 | 1 | 11.9-12.2k | 82-84 us |
+| bridge, 3.14, a worker thread | 1 | 11.3-11.6k | 86-89 us |
+| bridge, 3.14t, a worker thread | 1 | 9.7-9.8k | 102-103 us |
+| bridge, 3.14t, 2 loops (a worker thread each) | 2 | 16.2-17.0k | 118-124 us |
+| ... with an application copy per loop | 2 | 17.8-18.1k | 110-112 us |
+| ... with `gc.freeze()` / the collector off | 2 | 16.3-17.4k | 115-123 us |
+| bridge, 3.14t, 2 processes | 2 | 28.2-28.4k | 70-71 us |
+| bridge, 3.14, 2 processes | 2 | 32.5-32.7k | 61 us |
+| uvicorn, 3.14, 2 workers | 2 | 24.7-25.2k | 79-81 us |
+
+What it costs to serve FastAPI from threads of one free-threaded
+interpreter, rather than from processes:
+1. **The free-threaded interpreter itself:** 13-17% more CPU per request,
+   on one thread (68.5 against 60 us inline).
+2. **Sharing one application between threads:** another 17% with two
+   loops (120 against 102.5 us), and more with more threads (four loops on
+   AWS: 120-129 us). The profile shows the cost: CPython's atomic
+   reference-count operations on objects another thread owns
+   (`__aarch64_cas8`, `__aarch64_ldadd8`) take 6.2% of cycles with two
+   loops, against under 1% with one, and global loads (`LOAD_GLOBAL_MODULE`)
+   cost more. A copy of the application per loop (the module run again
+   from its source) recovers about half. The rest is the shared library
+   modules, FastAPI's, Starlette's and Pydantic's.
+3. **Not the garbage collector:** turning it off gains at most 3%;
+   `gc.freeze()` nothing.
+4. **Not the bridge's own objects:** giving each loop its own copies of
+   what every scope refers to (the ASGI version, the server address, the
+   lifespan state) changed nothing measurable.
+
+The bridge's threads also hand each request between a worker thread and a
+loop (86-89 us against 59-61 inline, with the GIL), since an inline worker
+needs the loop's own thread. A runner that drives an inline worker from
+each thread avoids that, but not 1 and 2.
+
+So for FastAPI's throughput, processes win on every CPython: two 3.14t
+processes scale 97% (70 us per request) and beat two uvicorn workers by
+13%, and two 3.14 processes beat them by 31%. Threads of one free-threaded
+interpreter suit an application that needs one process (shared memory, or
+state held in the process), and one whose requests spend their time in
+code that doesn't touch shared Python objects.

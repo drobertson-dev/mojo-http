@@ -319,14 +319,17 @@ class Driver:
         self.drive()
 
     def soon(self):
-        # After a response made a task ready: no new I/O to poll for.
+        # After a response made a task ready. This turn polls for I/O too:
+        # under load, requests that arrived while the responses were being
+        # written then join the next batch, instead of waiting a whole
+        # batch for the event loop's next look at the poller.
         if not self.scheduled:
             self.scheduled = True
-            self.loop.call_soon(self.drive, False)
+            self.loop.call_soon(self.drive)
 
-    def drive(self, poll=True):
+    def drive(self):
         self.scheduled = False
-        delay, calls = _m.drive(self.server, self.bridge.queue, poll)
+        delay, calls = _m.drive(self.server, self.bridge.queue)
         if calls is not None:
             self.bridge.take_calls(calls)
         if delay == -2:

@@ -121,10 +121,20 @@ python3.14t -m venv .venv && .venv/bin/pip install -e /path/to/mojo-http/python 
 .venv/bin/mojo-http main:app --workers 4 --worker-mode thread
 ```
 
-Four processes still serve more than four loops in one process
-([bench/README.md](../bench/README.md)): free-threaded CPython's shared
-objects cost CPU. Threads are for an application that needs one process,
-for its memory or its in-process state.
+Processes still serve more than loops in one process, on either CPython
+([bench/README.md](../bench/README.md#free-threaded-cpython-where-the-time-goes-2026-11-01)).
+On two cores, two 3.14t processes serve 28.3k FastAPI requests a second
+(70 us of CPU each), against 16.6k (120 us) for two loops in one process:
+- **The free-threaded interpreter** costs 13-17% more CPU per request on
+  one thread.
+- **Threads sharing one application** cost another 17% with two loops,
+  for atomic reference counting on the objects they share. That cost
+  grows with more threads.
+- **The garbage collector** is not the cost: turning it off gains at most
+  3%.
+
+Threads are for an application that needs one process, for its memory or
+its in-process state.
 
 ### The GIL check
 
@@ -244,9 +254,9 @@ connections), inline bridge processes lead:
 | **bridge, inline, 4 processes** | **55.4k** | **56.1k** | **1.9 / 1.6 ms** |
 
 **One process with spare cores:** a worker thread (`inline=0`) lets HTTP
-use a second core. It does better at moderate concurrency (16.0k against
-14.4k at 64 connections). Inline does better at high concurrency (17.0k
-against 15.4k at 256).
+use a second core, and inline still matches it on one: at 64 connections,
+16.0k GET against 15.6k on AWS, at 62 us of CPU per request against 72
+([bench/README.md](../bench/README.md#one-process-inlines-cheaper-turns-and-its-p99-2026-11-01)).
 
 ## Limits
 
