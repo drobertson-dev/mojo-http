@@ -148,6 +148,8 @@ INPUT_CASES = [
     ("upload, no content type", "POST", "/upload", MULTIPART, parts(("title", "t"), ("file", "n.bin", None, "\x00\x01"))),
     ("upload, UTF-8 filename", "POST", "/upload", MULTIPART, parts(("title", "t"), ("file", "café.txt", "text/plain", "x"))),
     ("upload, urlencoded", "POST", "/upload", FORM, "title=x"),
+    ("upload, a boundary's prefix in the file", "POST", "/upload", MULTIPART,
+     parts(("title", "t"), ("file", "p.txt", "text/plain", "prefix\r\n--XyZ-not-a-boundary\r\nsuffix"))),
     ("upload, past the spool size", "POST", "/upload", MULTIPART,
      parts(("title", "big"), ("file", "big.bin", "application/octet-stream", "0123456789abcdef" * (160 * 1024)))),
     ("upload, a field past 1 MiB", "POST", "/upload", MULTIPART,
@@ -195,12 +197,18 @@ INPUT_CASES = [
     ("pick, not numbers", "GET", "/pick/x?level=a", {}, None),
     ("pick, lax integer", "GET", "/pick/02", {}, None),
     ("pick, a level from the query", "GET", "/pick/2?level=2", {}, None),
+    ("pick, past 64 bits", "GET", "/pick/99999999999999999999?level=99999999999999999999", {}, None),
     ("task", "POST", "/tasks", JSON, '{"priority":1,"level":2,"scores":{"a":1,"b":2}}'),
     ("task, numbers as strings", "POST", "/tasks", JSON, '{"priority":"2","level":"2","scores":{"a":"3"}}'),
     ("task, wrong everywhere", "POST", "/tasks", JSON, '{"priority":5,"level":4,"scores":[1],"tags":{"x":"y"}}'),
     ("task, bad values in the map", "POST", "/tasks", JSON, '{"priority":1,"level":1,"scores":{"a":"x","b":1.5}}'),
     ("task, a repeated key and lax values", "POST", "/tasks", JSON, '{"priority":true,"level":1.0,"scores":{"a":1,"a":2}}'),
     ("task, missing scores", "POST", "/tasks", JSON, '{"priority":1,"level":1}'),
+    ("task, a repeated key with a bad first value", "POST", "/tasks", JSON, '{"priority":1,"level":1,"scores":{"a":"x","a":1}}'),
+    ("task, a repeated key keeps its first place", "POST", "/tasks", JSON, '{"priority":1,"level":1,"scores":{"a":1,"b":"y","a":"z","c":2}}'),
+    ("task, just past 64 bits, as text", "POST", "/tasks", JSON, '{"priority":"-9223372036854775809","level":1,"scores":{"a":"-9223372036854775809"}}'),
+    ("task, integers past 64 bits", "POST", "/tasks", JSON,
+     '{"priority":99999999999999999999,"level":-99999999999999999999,"scores":{"a":1}}'),
     ("task, tags", "POST", "/tasks", JSON, '{"priority":3,"level":3,"scores":{},"tags":{"x":["a","b"],"y":[]}}'),
 ]
 
@@ -214,6 +222,22 @@ DIFFERENT_INPUTS = {
     "pick, a level from the query": (
         {"status": 200, "json": {"priority": 2, "level": 2}},
         "an integer Literal takes \"2\" from a query string; Pydantic compares it with the integers, so no query string matches",
+    ),
+    "pick, past 64 bits": (
+        {"json": {"detail": [
+            {"type": "int_parsing_size", "loc": ["path", "priority"],
+             "msg": "Unable to parse input string as an integer, exceeded maximum size", "input": "99999999999999999999"},
+            {"type": "literal_error", "loc": ["query", "level"], "msg": "Input should be 1 or 2",
+             "input": "99999999999999999999", "ctx": {"expected": "1 or 2"}}]}},
+        "the input is the text as sent; Pydantic echoes the number it parsed from it",
+    ),
+    "task, just past 64 bits, as text": (
+        {"json": {"detail": [
+            {"type": "int_parsing_size", "loc": ["body", "priority"],
+             "msg": "Unable to parse input string as an integer, exceeded maximum size", "input": "-9223372036854775809"},
+            {"type": "int_parsing_size", "loc": ["body", "scores", "a"],
+             "msg": "Unable to parse input string as an integer, exceeded maximum size", "input": "-9223372036854775809"}]}},
+        "integers are 64-bit here (Pydantic's are unbounded, so the map takes the value), and the input is the text as sent",
     ),
     "task, numbers as strings": (
         {"status": 200, "json": {"priority": 2, "level": 2, "scores": {"a": 3}, "tags": {}}},

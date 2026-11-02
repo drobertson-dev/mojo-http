@@ -373,5 +373,41 @@ def test_field_defaults_in_the_document() raises:
     assert_true(d.name[] == "pen" and d.nick[].value() == "ink" and d.size[] == "s" and not d.gone[])
 
 
+@fieldwise_init
+struct Smallest(Copyable):
+    var n: Int
+    var least: IntOneOf[-9223372036854775807 - 1, 0]
+
+
+def test_integer_text_past_64_bits() raises:
+    # Astra's review: "-9223372036854775809" became -9223372036854775808
+    # through the float fallback (its float rounds into range).
+    var raised = String()
+    try:
+        _ = from_json[Smallest]('{"n":"-9223372036854775809","least":"-9223372036854775809"}')
+    except e:
+        raised = String(e)
+    assert_true(raised.count('"type":"int_parsing_size"') == 2, raised)
+    var ok = from_json[Smallest]('{"n":"-9223372036854775808","least":"-9223372036854775808"}')
+    assert_true(ok.n == -9223372036854775807 - 1 and ok.least == -9223372036854775807 - 1)
+    assert_equal(from_json[Smallest]('{"n":"2.0","least":"0"}').n, 2)  # a float's text still
+
+
+def test_map_repeated_keys_like_fastapi() raises:
+    # FastAPI validates what json.loads makes: the last value, in its key's
+    # first place. Astra's review: the overwritten value's error stayed.
+    var m = from_json[Scored]('{"priority":1,"level":1,"scores":{"a":"bad","b":2,"a":1}}')
+    assert_equal(to_json(m), '{"priority":1,"level":1,"scores":{"a":1,"b":2}}')
+    var raised = String()
+    try:
+        _ = from_json[Scored]('{"priority":1,"level":1,"scores":{"a":1,"b":"y","a":"z","c":"w"}}')
+    except e:
+        raised = String(e)
+    var za = raised.find('"input":"z"')
+    var yb = raised.find('"input":"y"')
+    var wc = raised.find('"input":"w"')
+    assert_true(za >= 0 and yb > za and wc > yb, raised)  # a's place, then b, c
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -123,7 +123,7 @@ def kind[T: AnyType]() -> Int:
     elif conforms_to(T, StrMap):
         # The codec reads and writes a Map's own layout: the trait names the
         # value type, but another StrMap could be laid out otherwise.
-        comptime assert name == reflect[Map[T.Value]].name(), "mojo_http.api: Map is the one StrMap the JSON codec reads"
+        comptime assert T == Map[T.Value], "mojo_http.api: Map is the one StrMap the JSON codec reads"
         return K_MAP
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
@@ -489,6 +489,19 @@ def parse_int(s: StringSpan) -> Optional[Int]:
             return -9223372036854775807 - 1
         return -Int(v)
     return Int(v)
+
+
+def is_integer_text(s: StringSpan) -> Bool:
+    """A sign and digits only: an integer, if one too large for 64 bits."""
+    var b = s.as_bytes()
+    var i = 1 if len(b) > 1 and (b[0] == 0x2D or b[0] == 0x2B) else 0
+    if i >= len(b):
+        return False
+    while i < len(b):
+        if b[i] < 0x30 or b[i] > 0x39:
+            return False
+        i += 1
+    return True
 
 
 def parse_float(s: StringSpan) -> Optional[Float64]:
@@ -972,13 +985,19 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
                 msg = "Input should be a valid integer, got a number with a fractional part"
         elif c == 0x22:
             var s = r.string()
+            var integer = is_integer_text(s.strip())
             v = parse_int(String(s.strip()))
-            if not v:
+            if not v and not integer:
+                # "2.0": a float's text. Never an integer's, whose float
+                # could round into range ("-9223372036854775809").
                 var f = parse_float(String(s.strip()))
                 if f:
                     v = _int_of_float(f.value())
             type = "int_parsing"
             msg = "Input should be a valid integer, unable to parse string as an integer"
+            if not v and integer:
+                type = "int_parsing_size"
+                msg = "Unable to parse input string as an integer, exceeded maximum size"
         elif r.word("true"):
             v = 1
         elif r.word("false"):
@@ -1128,7 +1147,9 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         decode[Int](r, Int(slot))
         var v = slot.unsafe_take_pointee()
         slot.unsafe_free()
-        if not r.fatal and (len(r.errors) > before or not is_int_choice[T](v)):
+        # Past 64 bits, Pydantic's own error (int_parsing_size) stands.
+        var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"')
+        if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
             while len(r.errors) > before:
                 _ = r.errors.pop()
             r.errors.append(int_choice_error[T](r.loc(), r.raw(start)))
@@ -1149,6 +1170,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             put(addr, m^)
             return
         var slot = unsafe_alloc[V](1)
+        var by_key = Dict[String, List[String]]()
         r.depth += 1
         while True:
             r.ws()
@@ -1164,13 +1186,29 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
                 break
             r.i += 1
             r.push_key(Int(key.unsafe_ptr()), key.byte_length())
+            var first = len(r.errors)
             decode[V](r, Int(slot))
             r.pop()
+            # FastAPI validates the object json.loads makes: a repeated
+            # key's last value, in its first place. So a key's errors are
+            # kept aside, a later value's replacing them.
+            if len(r.errors) > first:
+                var errs = List[String]()
+                while len(r.errors) > first:
+                    errs.append(r.errors.pop())  # (reversed)
+                by_key[key.copy()] = errs^
+            elif len(by_key) > 0:
+                _ = by_key.pop(key, List[String]())
             m.items[key^] = slot.unsafe_take_pointee()
             if r.fatal or r.next_item(0x7D) != 1:
                 break
         r.depth -= 1
         slot.unsafe_free()
+        if not r.fatal and len(by_key) > 0:
+            for entry in m.items.items():
+                var errs = by_key.pop(entry.key, List[String]())
+                while len(errs) > 0:
+                    r.errors.append(errs.pop())
         put(addr, m^)
     elif K == K_CHOICE and conforms_to(T, Choice):
         if c == 0x22:

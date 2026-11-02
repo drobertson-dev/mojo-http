@@ -87,6 +87,7 @@ from .json import (
     choice_error,
     int_choice_error,
     invalid_error,
+    is_integer_text,
     decode,
     detail_json,
     drop,
@@ -917,6 +918,28 @@ def _find(p: Int, n: Int, at: Int, needle: StringSpan) -> Int:
     return -1
 
 
+def _delimiter(p: Int, n: Int, at: Int, delim: StringSpan, crlf: Bool) -> Int:
+    """Where the next delimiter (after a CRLF, if `crlf`) starts, from `at`;
+    -1 if none. It is one only if `--` or a CRLF follows it, or the body
+    ends: `--XyZ-not-a-boundary` in a file is its content (python-multipart
+    reads it so)."""
+    var needle = String("\r\n", delim) if crlf else String(delim)
+    var m = needle.byte_length()
+    var i = at
+    while True:
+        var j = _find(p, n, i, needle)
+        if j < 0:
+            return -1
+        var after = j + m
+        if after + 2 > n:
+            return j
+        var a = _byte(p, after)
+        var b = _byte(p, after + 1)
+        if (a == 0x2D and b == 0x2D) or (a == 0x0D and b == 0x0A):
+            return j
+        i = j + 1
+
+
 def _byte(addr: Int, i: Int) -> UInt8:
     return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i]
 
@@ -995,7 +1018,7 @@ def _form(req: Request, spool: Int = 0) -> _FormData:
     if boundary.byte_length() == 0:
         return out^
     var delim = String("--", boundary)
-    var i = _find(p, n, 0, delim)
+    var i = _delimiter(p, n, 0, delim, False)
     while i >= 0:
         i += delim.byte_length()
         if i + 2 > n or (_byte(p, i) == 0x2D and _byte(p, i + 1) == 0x2D):
@@ -1005,7 +1028,7 @@ def _form(req: Request, spool: Int = 0) -> _FormData:
             break
         var head = _text(span(p + i, head_end - i))
         var start = head_end + 4
-        var end = _find(p, n, start, String("\r\n", delim))
+        var end = _delimiter(p, n, start, delim, True)
         if end < 0:
             break
         var name = String()
@@ -1028,7 +1051,7 @@ def _form(req: Request, spool: Int = 0) -> _FormData:
             out.fields.keys.append(name.copy())
             out.fields.values.append(text.copy())
             out.parts.append(_Part(name^, False, text^, String(), None, 0, 0))
-        i = end + 2
+        i = _delimiter(p, n, end + 2, delim, False)
     return out^
 
 
@@ -1253,24 +1276,51 @@ def _drop_stored(mut st: _Stored):
     st = _Stored()
 
 
-def _feed(mut sp: _Spool, chunk: Span[UInt8, _]) raises:
-    """The next bytes of the body."""
+def _next_delimiter(b: List[UInt8], at: Int, delim: Span[UInt8, _], crlf: Bool, end: Bool, mut wait: Bool) -> Int:
+    """Where the next delimiter starts in `b`, from `at` (after a CRLF, if
+    `crlf`); -1 if none. It is one only if `--` or a CRLF follows it (as
+    `_delimiter` decides): `wait` when those bytes haven't arrived yet,
+    unless the body has `end`ed."""
+    var m = len(delim) + (2 if crlf else 0)
+    var i = at
+    wait = False
+    while True:
+        var j = _find_in(b, i, delim, crlf)
+        if j < 0:
+            return -1
+        var after = j + m
+        if after + 2 > len(b):
+            wait = not end
+            return j
+        if (b[after] == 0x2D and b[after + 1] == 0x2D) or (b[after] == 0x0D and b[after + 1] == 0x0A):
+            return j
+        i = j + 1
+
+
+def _feed(mut sp: _Spool, chunk: Span[UInt8, _], end: Bool = False) raises:
+    """The next bytes of the body (none, and `end`, when it is over)."""
     for c in chunk:
         sp.buf.append(c)
     var b = sp.buf^
     sp.buf = List[UInt8]()
     var i = 0
     var dl = len(sp.delim)
+    var wait = False
     while sp.error == 0:
         if sp.state == _S_SEEK:
-            var at = _find_in(b, i, Span(sp.delim), False)
+            var at = _next_delimiter(b, i, Span(sp.delim), False, end, wait)
             if at < 0:
                 i = max(i, len(b) - dl + 1)
+                break
+            if wait:
+                i = at
                 break
             i = at + dl
             sp.state = _S_AFTER
         elif sp.state == _S_AFTER:
             if len(b) - i < 2:
+                if end:
+                    sp.state = _S_DONE
                 break
             if b[i] == 0x2D and b[i + 1] == 0x2D:
                 sp.state = _S_DONE
@@ -1286,18 +1336,19 @@ def _feed(mut sp: _Spool, chunk: Span[UInt8, _]) raises:
             i = end + 4
             sp.state = _S_BODY
         elif sp.state == _S_BODY:
-            var end = _find_in(b, i, Span(sp.delim), True)
-            if end < 0:
+            var stop = _next_delimiter(b, i, Span(sp.delim), True, end, wait)
+            if stop < 0:
                 # Keep what could be the start of the delimiter.
                 var keep = max(i, len(b) - (dl + 2) + 1)
                 _sink(sp, b, i, keep)
                 i = keep
                 break
-            _sink(sp, b, i, end)
-            if sp.error != 0:
+            _sink(sp, b, i, stop)
+            i = stop
+            if sp.error != 0 or wait:
                 break
             _end_part(sp)
-            i = end + 2
+            i = stop + 2
             sp.state = _S_SEEK
         else:
             i = len(b)
@@ -1305,6 +1356,14 @@ def _feed(mut sp: _Spool, chunk: Span[UInt8, _]) raises:
     if sp.error == 0:
         for k in range(i, len(b)):
             sp.buf.append(b[k])
+
+
+def _spool_end(mut sp: _Spool) raises:
+    """The body is over: a delimiter at its very end counts (as `_form`
+    takes one), and a part without its delimiter is dropped."""
+    _feed(sp, Span[UInt8, ImmUntrackedOrigin](), end=True)
+    if sp.state == _S_BODY or sp.state == _S_HEAD:
+        _drop_stored(sp.current)
 
 
 @no_inline
@@ -1318,10 +1377,12 @@ def _spool_step(spool: Int, req: Request, n: Int) -> Int:
         return n
     ref sp = _spool_at(spool)[]
     if n == 0:
-        # The end: a part without its delimiter is dropped, as `_form` does.
-        if sp.state == _S_BODY:
-            _drop_stored(sp.current)
-        return 0
+        try:
+            _spool_end(sp)
+        except e:
+            print("mojo_http.api: spooling an upload: ", e, sep="", file=stderr)
+            sp.fail("There was an error parsing the body")
+        return sp.error
     sp.total += n
     if sp.total > sp.limit:
         return ERR_TOO_LARGE
@@ -1544,7 +1605,9 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         put(addr, String(raw))
     elif K == K_INT:
         var v = parse_int(raw)
-        if not v:
+        if not v and is_integer_text(raw):
+            errors.append(error_json("int_parsing_size", _loc(where, name, index), "Unable to parse input string as an integer, exceeded maximum size", quote(raw)))
+        elif not v:
             errors.append(error_json("int_parsing", _loc(where, name, index), "Input should be a valid integer, unable to parse string as an integer", quote(raw)))
         put(addr, v.or_else(0))
     elif K == K_FLOAT:
@@ -1582,11 +1645,16 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         # An integer's text ("2", "02", "2.0"), then one of the values.
         var v = parse_int(raw)
-        if not v:
+        if not v and not is_integer_text(raw):
+            # "2.0", not an integer's text past 64 bits (its float rounds).
             var f = parse_float(raw)
-            if f and f.value() == f.value() and Float64(Int(f.value())) == f.value():
+            if f and f.value() == f.value() and f.value() > -9.2233720368547758e18 and f.value() < 9.2233720368547758e18 and Float64(Int(f.value())) == f.value():
                 v = Int(f.value())
-        if not v or not is_int_choice[T](v.value()):
+        if not v and T.choice_name.byte_length() > 0 and is_integer_text(raw):
+            # An IntEnum's value past 64 bits: Pydantic's int_parsing_size (an
+            # integer Literal compares the text, so its error is its own).
+            errors.append(error_json("int_parsing_size", _loc(where, name, index), "Unable to parse input string as an integer, exceeded maximum size", quote(raw)))
+        elif not v or not is_int_choice[T](v.value()):
             errors.append(int_choice_error[T](_loc(where, name, index), quote(raw)))
         put(addr, T(v.or_else(0)))
     elif K == K_OPTIONAL and conforms_to(T, Iterable):

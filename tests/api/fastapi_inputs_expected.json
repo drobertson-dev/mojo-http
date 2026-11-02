@@ -776,6 +776,20 @@
    ]
   }
  },
+ "upload, a boundary's prefix in the file": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "p.txt",
+    "content_type": "text/plain",
+    "size": 36
+   }
+  }
+ },
  "upload, past the spool size": {
   "status": 200,
   "content-type": "application/json",
@@ -1611,6 +1625,37 @@
    ]
   }
  },
+ "pick, past 64 bits": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": 99999999999999999999
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "99999999999999999999",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
  "task": {
   "status": 200,
   "content-type": "application/json",
@@ -1765,6 +1810,97 @@
       "priority": 1,
       "level": 1
      }
+    }
+   ]
+  }
+ },
+ "task, a repeated key with a bad first value": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 1,
+   "scores": {
+    "a": 1
+   },
+   "tags": {}
+  }
+ },
+ "task, a repeated key keeps its first place": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "a"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "z"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "b"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "task, just past 64 bits, as text": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": -9223372036854775809
+    }
+   ]
+  }
+ },
+ "task, integers past 64 bits": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": 99999999999999999999
+    },
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": -99999999999999999999
     }
    ]
   }

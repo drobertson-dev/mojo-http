@@ -454,7 +454,7 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 66 requests), checks
+A second suite, **inputs** (`--suite inputs`, 93 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
 - defaults and every constraint, on inputs and on a model's fields, at and
@@ -462,15 +462,20 @@ A second suite, **inputs** (`--suite inputs`, 66 requests), checks
 - cookies: missing, repeated, quoted, escaped, a part with no name;
 - forms: urlencoded, multipart, empty fields, a JSON body sent instead;
 - uploads: one file, several, bytes, an optional file, none chosen, no
-  content type, a UTF-8 filename, text sent instead;
+  content type, a UTF-8 filename, text sent instead, a boundary's prefix
+  in a file, one past the spool size, Starlette's limits;
 - enums: an Enum path parameter, a Literal query with a default, and a
   model with both; values that aren't one of them, case, non-strings,
   missing, null;
 - an async route: a result after the wait, an HTTPException raised after
   it, a 422 before it;
+- async dependencies and sync ones, in both orders, against the inputs'
+  422;
 - integer enums and maps: an IntEnum path parameter, an integer Literal
-  query, lax values, values outside the set, a non-object, bad values in a
-  map, a repeated key;
+  query, lax values, values outside the set, integers past 64 bits, a
+  non-object, bad values in a map, repeated keys (the last value, in the
+  first one's place, as json.loads leaves them);
+- dates, datetimes and UUIDs: their forms, timestamps, and their errors;
 - a Latin-1 header.
 
 The ASGI checks run it against FastAPI itself through the bridge too.
@@ -488,6 +493,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | Request | FastAPI | mojo-http |
 |---|---|---|
 | an integer Literal (`IntOneOf`) given "2" (a query string, or a JSON string) | `literal_error`: Pydantic compares the string with the integers, so a query string never matches | read as an `Int` is, as Pydantic reads an IntEnum |
+| an integer past 64 bits, as text ("-9223372036854775809") | accepted where any integer is (Pydantic's are unbounded); an IntEnum's error echoes the number it parsed | `int_parsing_size` (integers are 64-bit), echoing the text as sent |
 | a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
@@ -509,7 +515,8 @@ it too. What the two share, as of 2026-11-02:
 | `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
 | `AsyncDependency` | yes (2026-11-01): each `resolve` runs as a task of its own, joined | yes: awaited directly |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
-| `IntEnum`, `IntOneOf`, `Map` | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `IntEnum`, `IntOneOf`, `Map` | yes (2026-11-01) | yes (2026-11-02); `http_app.api` adds them next |
+| `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | not yet |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an

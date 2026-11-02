@@ -13,11 +13,10 @@ from mojo_http.api import Api, File, Form, Route, State, UploadFile
 from mojo_http.api.api import (
     ERR_FORM,
     _MAX_PART,
-    _S_BODY,
     _Spool,
     _close_spool,
-    _drop_stored,
     _feed,
+    _spool_end,
     _spool_at,
 )
 from mojo_http.http import HttpServer
@@ -63,9 +62,7 @@ def fed(body: String, piece: Int) raises -> Int:
         var j = min(i + piece, len(b))
         _feed(_spool_at(s)[], b[i:j])
         i = j
-    ref sp = _spool_at(s)[]
-    if sp.state == _S_BODY:
-        _drop_stored(sp.current)
+    _spool_end(_spool_at(s)[])
     return s
 
 
@@ -103,6 +100,23 @@ def test_any_split_gives_the_same_parts() raises:
         assert_equal(summary(s), expect, String("pieces of ", piece))
         _close_spool(s)
     _close_spool(whole)
+
+
+def test_a_boundarys_prefix_is_content() raises:
+    # Only `--` or a CRLF after it makes a delimiter (python-multipart's
+    # rule): Astra's review found this file cut to "prefix".
+    var content = String("prefix\r\n--XyZ-not-a-boundary\r\nsuffix")
+    var body = String(body_of([file_part("f", "p.txt", content)]))
+    for piece in [1, 2, 5, 7, 122, body.byte_length()]:
+        var s = fed(body, piece)
+        assert_equal(summary(s), String("f|True|p.txt|36|", content, ";"), String("pieces of ", piece))
+        _close_spool(s)
+    # A delimiter at the very end of the body counts, as the buffered parser
+    # takes one.
+    var cut = String("--XyZ\r\n", text_part("a", "1"), "\r\n--XyZ")
+    var s = fed(cut, 3)
+    assert_equal(summary(s), "a|False||1;")
+    _close_spool(s)
 
 
 def test_an_unfinished_part_is_dropped() raises:
