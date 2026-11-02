@@ -331,6 +331,13 @@ def test_map_and_int_choices() raises:
     assert_equal(len(m), 2)
     assert_true("a" in m and "z" not in m)
     assert_equal(m["b"], 2)
+    m["b"] += 40  # the value in place, as Dict's
+    assert_equal(m["b"], 42)
+    m["b"] = 2
+    var tags = Map[List[String]]()
+    tags["x"] = ["a"]
+    tags["x"].append("b")  # a nested value, changed in place
+    assert_equal(len(tags["x"]), 2)
     var s = Scored(2, 1, m^)
     assert_true(s.priority == 2 and s.level != 2)
     assert_equal(to_json(s), '{"priority":2,"level":1,"scores":{"b":2,"a":1}}')  # insertion order

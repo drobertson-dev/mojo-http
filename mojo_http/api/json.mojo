@@ -99,6 +99,9 @@ def kind[T: AnyType]() -> Int:
     elif conforms_to(T, IntChoice):
         return K_INT_CHOICE
     elif conforms_to(T, StrMap):
+        # The codec reads and writes a Map's own layout: the trait names the
+        # value type, but another StrMap could be laid out otherwise.
+        comptime assert name == reflect[Map[T.Value]].name(), "mojo_http.api: Map is the one StrMap the JSON codec reads"
         return K_MAP
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
@@ -261,7 +264,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         encode(reflect[T].field_ref[0](v), out)
     elif K == K_MAP and conforms_to(T, StrMap):
-        # Map is the one StrMap: its value type is T.Value.
+        # T is Map[T.Value] (`kind` checks it).
         ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
         out += "{"
         var first = True
@@ -1046,7 +1049,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         put(addr, T(v))
     elif K == K_MAP and conforms_to(T, StrMap):
         comptime V = T.Value
-        var m = Map[V]()  # (Map is the one StrMap)
+        var m = Map[V]()  # (T is Map[V]: `kind` checks it)
         if c != 0x7B:
             r.skip()
             if not r.fatal:

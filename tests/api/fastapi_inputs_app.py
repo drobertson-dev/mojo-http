@@ -12,7 +12,7 @@ import asyncio
 from enum import Enum, IntEnum
 from typing import Annotated, Literal, Optional
 
-from fastapi import Cookie, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 
@@ -112,6 +112,32 @@ class Doubled(BaseModel):
     doubled: int
 
 
+class Order(BaseModel):
+    n: int
+    caller: str
+    note: str
+
+
+class CallerOut(BaseModel):
+    name: str
+
+
+async def current_caller(request: Request) -> str:
+    """An async dependency: the caller, after a wait; 401 without one."""
+    name = request.headers.get("x-caller", "")
+    await asyncio.sleep(0.001)
+    if not name:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return name
+
+
+def gate(request: Request) -> bool:
+    """A sync dependency: 403 for a request with X-Forbid."""
+    if "x-forbid" in request.headers:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return True
+
+
 def info(f: UploadFile) -> FileInfo:
     return FileInfo(filename=f.filename, content_type=f.content_type, size=f.size)
 
@@ -191,6 +217,22 @@ async def later(n: int, wait_ms: Annotated[int, Query(ge=0, le=100)] = 5):
     if n < 0:
         raise HTTPException(status_code=400, detail="n must not be negative")
     return Doubled(n=n, doubled=2 * n)
+
+
+@app.get("/orders/{n}", response_model=Order, summary="Order")
+async def read_order(
+    n: int,
+    caller: Annotated[str, Depends(current_caller)],
+    ok: Annotated[bool, Depends(gate)],
+    note: Annotated[str, Query()] = "none",
+):
+    await asyncio.sleep(0.001)
+    return Order(n=n, caller=caller, note=note)
+
+
+@app.get("/whoami", response_model=CallerOut, summary="Whoami")
+def whoami(ok: Annotated[bool, Depends(gate)], caller: Annotated[str, Depends(current_caller)]):
+    return CallerOut(name=caller)
 
 
 @app.get("/pick/{priority}", response_model=Picked, summary="Pick")

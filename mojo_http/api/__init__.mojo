@@ -6,6 +6,7 @@ from mojo_http.http import Request, Response, serve, serve_tls
 
 from .api import (
     Api,
+    AsyncDependency,
     AsyncRoute,
     Body,
     Checked,

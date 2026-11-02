@@ -236,6 +236,10 @@ def operation(path, method, op, schemas):
     summary = op.get("summary") or op.get("operationId") or f"{method} {path}"
     function = function_name(op.get("operationId"), path, method)
     name = camel(function) if function else camel(summary)
+    if name in schemas:
+        # `def order(...) -> Order`: the route can't share the model's name
+        # (its operation id then ends in "_route").
+        name += "Route"
     fields = []
     for p in op.get("parameters", []):
         where = f"{name} {p['in']} {p['name']}"

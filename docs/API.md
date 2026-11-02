@@ -109,12 +109,16 @@ struct Task(Copyable):
     var tags: Field[Map[List[String]], default="{}"]
 ```
 
-- **`Map[T]`** holds a Mojo `Dict[String, T]` (`.items`), with `m["a"]`,
-  `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a `Dict`.
+- **`Map[T]`** holds a Mojo `Dict[String, T]` (`.items`), with `m["a"]`
+  (the value in place, as `Dict`'s: `m["tags"].append(t)`; `.copy()` for
+  a copy), `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a
+  `Dict`.
 - **Why not `Dict` itself:** Mojo's `Dict` doesn't expose its value type
   to generic code, so the layer couldn't decode one without reaching into
   the standard library's internals. `Map` names it, and stays out of the
-  way otherwise.
+  way otherwise: it's for a model's JSON objects, and application code can
+  keep using `Dict`. If `Dict` becomes readable later, it can be accepted
+  beside `Map`.
 - **As Pydantic:** a repeated key keeps its last value, the keys keep
   their order, another value is `dict_type`, and a value's error is
   located at its key (`["body", "scores", "a"]`). In the document it is
@@ -276,7 +280,38 @@ struct Token(Dependency):
         return Self(token^)
 ```
 
-A dependency that raises stops the request with its error.
+A dependency that raises stops the request with its error, over the
+inputs' 422, as FastAPI's does. The route's dependencies resolve in the
+order of its fields.
+
+**An `AsyncDependency`** waits, as FastAPI's `async def` dependency does:
+
+```mojo
+@fieldwise_init
+struct Caller(AsyncDependency):
+    var name: String
+
+    @staticmethod
+    __async def resolve(req: Request) raises -> Self:
+        var name = String(req.header("x-caller"))
+        _ = __await req.context().sleep_ms(1)  # a lookup, say
+        if name.byte_length() == 0:
+            raise HTTPException(401, "Not authenticated")
+        return Self(name^)
+```
+
+- **Where it fits:** any route, a `Route` or an `AsyncRoute`, takes one
+  as `Depends[Caller]`. It resolves after the body has arrived, in field
+  order with the sync dependencies, and `handle` then runs.
+- **A client that leaves cancels it** at its next wait; `handle` doesn't
+  run.
+- **How:** as an async `handle` does: on Mojo 1.2 each runs as a task of
+  its own, joined. A route with one is served as an async route, whatever
+  its `handle`.
+- **Its code keeps to the async envelope,** as an async `handle`'s does.
+  One rule bites here: a number parsed by a raising call (`Int(text)`)
+  can't be kept across a wait. Parse it after the wait, or in a helper
+  that doesn't raise (rule 12).
 
 **State** is given to the `Api`: `Api[Store](Store())`. The compiler checks
 that every `State[...]` field names the same type.
@@ -318,7 +353,8 @@ struct Later(AsyncRoute):
   signature on mojo-native-http is awaited directly; the application code
   is the same.
 - **Its code keeps to the async envelope** (docs/ASYNC-ENVELOPE.md): a
-  `while`, not a `for`, around an await, and no `Optional` held across one.
+  `while`, not a `for`, around an await; no `Optional` held across one;
+  and no value from a raising call held across one (rule 12).
 
 ## Errors
 
@@ -425,15 +461,14 @@ it too. What the two share, as of 2026-11-02:
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
-| `AsyncDependency` | not yet | yes |
+| `AsyncDependency` | yes (2026-11-01): each `resolve` runs as a task of its own, joined | yes: awaited directly |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
 | `IntEnum`, `IntOneOf`, `Map` | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
-agreed specification. `AsyncRoute` is in both `http_app.api`s, so an async
-API is portable too; one that uses `AsyncDependency` builds on
-mojo-native-http only, for now.
+agreed specification. `AsyncRoute` and `AsyncDependency` are in both
+`http_app.api`s, so an async API is portable too.
 
 ## Generating a server from OpenAPI
 
@@ -496,8 +531,8 @@ CPU per request.
 ## Limits
 
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
-  or async. No async dependencies yet (`AsyncDependency`); an async
-  `handle` costs a task of its own per request.
+  or async. An async `handle` or dependency costs a task of its own per
+  request.
 - **No dates or UUIDs;** bounds are integers, and a list's length can't
   be constrained yet. A map's keys are strings, as JSON's are.
 - **Uploads are in memory,** within `max_body`: none are spooled to disk,

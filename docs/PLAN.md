@@ -48,9 +48,8 @@ Roughly in order of use to someone running it:
 
 1. **Packaging.** A way to depend on the library without cloning it.
 2. **The API layer, further:**
-   - code generation (`tools/openapi_to_mojo.py`): enums, defaults,
-     dictionaries, and help porting handler bodies;
-   - async dependencies (`AsyncDependency`; async endpoints are done);
+   - code generation (`tools/openapi_to_mojo.py`): help porting handler
+     bodies;
    - list lengths, dates and UUIDs;
    - uploads spooled to disk past a size (they are in memory now);
    - nested dependencies, and security schemes in the document.

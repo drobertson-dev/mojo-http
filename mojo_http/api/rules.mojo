@@ -280,7 +280,8 @@ def expected_ints[T: IntChoice]() -> String:
 
 
 trait StrMap(Copyable):
-    """A JSON object of string keys (`Map`)."""
+    """A JSON object of string keys: `Map`, the one type the JSON codec
+    reads as one (it checks, at compile time)."""
 
     comptime Value: Copyable & Deinitable
 
@@ -294,8 +295,9 @@ struct Map[V: Copyable & Deinitable](Copyable, Sized, StrMap):
         var scores: Map[Int]
         var tags: Field[Map[List[String]], default="{}"]
 
-    It holds a `Dict[String, V]` (`.items`), with `m["a"]`, `"a" in m`
-    and `len(m)` on it, and converts from one. Why not `Dict` itself: Mojo's
+    It holds a `Dict[String, V]` (`.items`), with `m["a"]` (the value in
+    place, as `Dict`'s; `.copy()` for a copy), `"a" in m` and `len(m)` on
+    it, and converts from one. Why not `Dict` itself: Mojo's
     `Dict` doesn't expose its value type to generic code, so the layer
     couldn't decode one without reaching into the standard library's
     internals; `Map` names it. A repeated key keeps its last value; the
@@ -311,9 +313,9 @@ struct Map[V: Copyable & Deinitable](Copyable, Sized, StrMap):
     def __init__(out self, var items: Dict[String, Self.V]):
         self.items = items^
 
-    def __getitem__(self, key: String) raises -> Self.V:
-        """The value of `key` (a copy; `.items[key]` for the value in place)."""
-        return self.items[key].copy()
+    def __getitem__(ref self, key: String) raises -> ref [self.items[key]] Self.V:
+        """The value of `key`, in place (`m["tags"].append(t)`)."""
+        return self.items[key]
 
     def __setitem__(mut self, var key: String, var value: Self.V):
         self.items[key^] = value^

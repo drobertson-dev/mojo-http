@@ -1101,6 +1101,90 @@
    ]
   }
  },
+ "order": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "n": 3,
+   "caller": "ada",
+   "note": "hi"
+  }
+ },
+ "order, no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "order, invalid, with a caller": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "n"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "order, invalid and no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "order, forbidden": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Forbidden"
+  }
+ },
+ "order, forbidden and no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "whoami": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "ada"
+  }
+ },
+ "whoami, forbidden and no caller": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Forbidden"
+  }
+ },
  "pick": {
   "status": 200,
   "content-type": "application/json",
@@ -1919,6 +2003,73 @@
       }
      }
     },
+    "/orders/{n}": {
+     "get": {
+      "summary": "Order",
+      "operationId": "read_order_orders__n__get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "N"
+        }
+       },
+       {
+        "name": "note",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "none",
+         "title": "Note"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Order"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/whoami": {
+     "get": {
+      "summary": "Whoami",
+      "operationId": "whoami_whoami_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/CallerOut"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
     "/pick/{priority}": {
      "get": {
       "summary": "Pick",
@@ -2123,6 +2274,19 @@
       ],
       "title": "Body_read_raw_raw_post"
      },
+     "CallerOut": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name"
+      ],
+      "title": "CallerOut"
+     },
      "Color": {
       "type": "string",
       "enum": [
@@ -2263,6 +2427,29 @@
        "attempts"
       ],
       "title": "Login"
+     },
+     "Order": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       },
+       "caller": {
+        "type": "string",
+        "title": "Caller"
+       },
+       "note": {
+        "type": "string",
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n",
+       "caller",
+       "note"
+      ],
+      "title": "Order"
      },
      "Picked": {
       "properties": {

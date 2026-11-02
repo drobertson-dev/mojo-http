@@ -2,11 +2,27 @@
 # after an await; HTTPException raised after one; a 422 before the handler
 # runs; a body read first; and a client that leaves cancelling the handler
 # at its wait (the request's cancellation passed on by `join_linked`).
+# AsyncDependency: resolved before either kind of handler, in field order
+# with the other inputs and the sync dependencies; its HTTPException over a
+# 422; and cancelled at its wait, as a handler is.
 
 from std.testing import assert_equal, assert_true, TestSuite
 from std.time import monotonic
 
-from mojo_http.api import Api, AsyncRoute, Body, HTTPException, Path, Request, Route, State
+from mojo_http.api import (
+    Api,
+    AsyncDependency,
+    AsyncRoute,
+    Body,
+    Dependency,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Route,
+    State,
+)
 from mojo_http.http import HttpServer
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
@@ -80,12 +96,123 @@ struct ReadSeen(Route):
         return Note(String(self.seen[].ran, "|", self.seen[].outcome))
 
 
+@fieldwise_init
+struct User(Copyable, AsyncDependency):
+    """From the Authorization field, after a wait; 401 without one."""
+
+    var name: String
+
+    @staticmethod
+    __async def resolve(req: Request) raises -> Self:
+        var name = String(req.header("authorization"))
+        _ = __await sleep_ms(5)
+        if name.byte_length() == 0:
+            raise HTTPException(401, "Not authenticated")
+        return User(name)
+
+
+@fieldwise_init
+struct Gate(Copyable, Dependency):
+    """403 when the request has an X-Forbid field."""
+
+    var open: Bool
+
+    @staticmethod
+    def resolve(req: Request) raises -> Self:
+        if req.has_header("x-forbid"):
+            raise HTTPException(403, "Forbidden")
+        return Gate(True)
+
+
+@fieldwise_init
+struct Patience(Copyable, AsyncDependency):
+    """Waits 3 s on the request's context; writes the outcome to the Int at
+    the address in X-Seen (the test's), 1 cancelled, 2 slept."""
+
+    var waited: Bool
+
+    @staticmethod
+    __async def resolve(req: Request) raises -> Self:
+        var st = __await req.context().sleep_ms(3000)
+        # Parsed after the wait: a raising call's Int kept across one
+        # doesn't build (docs/ASYNC-ENVELOPE.md, rule 12).
+        record(seen_at(req), st == Status.CANCELLED)
+        return Patience(True)
+
+
+@no_inline
+def seen_at(req: Request) raises -> Int:
+    return Int(String(req.header("x-seen")))
+
+
+@no_inline
+def record(at: Int, cancelled: Bool):
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at)[] = 1 if cancelled else 2
+
+
+struct Me(AsyncRoute):
+    comptime Out = Note
+    var user: Depends[User]
+
+    __async def handle(self) raises -> Note:
+        _ = __await sleep_ms(5)
+        return Note(self.user.value.name)
+
+
+struct Score(Route):
+    """A Route with an async dependency between other inputs."""
+
+    comptime Out = Note
+    var n: Path[Int]
+    var tag: Query[String, default="none"]
+    var user: Depends[User]
+    var gate: Depends[Gate]
+    var note: Body[Note]
+
+    def handle(self) raises -> Note:
+        return Note(String(self.user.value.name, ":", self.n.value, ":", self.tag.value, ":", self.note.value.text))
+
+
+struct GateFirst(Route):
+    comptime Out = Note
+    var gate: Depends[Gate]
+    var user: Depends[User]
+
+    def handle(self) raises -> Note:
+        return Note("in")
+
+
+struct UserFirst(Route):
+    comptime Out = Note
+    var user: Depends[User]
+    var gate: Depends[Gate]
+
+    def handle(self) raises -> Note:
+        return Note("in")
+
+
+struct Patient(Route):
+    comptime Out = Note
+    var tag: Query[String, default="none"]
+    var p: Depends[Patience]
+    var seen: State[Seen]
+
+    def handle(self) raises -> Note:
+        self.seen[].ran += 1
+        return Note("done")
+
+
 def start() raises -> HttpServer:
     var api = Api[Seen](Seen(), title="Async")
     api.get[SlowItem]("/items/{item_id}")
     api.post[Echo]("/echo")
     api.get[Wait]("/wait")
     api.get[ReadSeen]("/seen")
+    api.get[Me]("/me")
+    api.post[Score]("/score/{n}")
+    api.get[GateFirst]("/gate-first")
+    api.get[UserFirst]("/user-first")
+    api.get[Patient]("/patient")
     return HttpServer.start(api^, "127.0.0.1", 0, workers=1)
 
 
@@ -202,6 +329,62 @@ def test_departure_cancels_the_handler() raises:
     _ = server.join()
     assert_equal(seen, '{"text":"0|cancelled"}')
     assert_true(elapsed_ms < 2000, String(elapsed_ms, " ms"))  # not the 3 s sleep
+
+
+def test_async_dependencies() raises:
+    var server = start()
+    var p = server.port()
+    var me = run(p, "GET /me HTTP/1.1\r\nHost: t\r\nAuthorization: ada\r\nConnection: close\r\n\r\n")
+    var anon = run(p, "GET /me HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var post = String("Content-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"text\":\"hi\"}")
+    var score = run(p, String("POST /score/7?tag=x HTTP/1.1\r\nHost: t\r\nAuthorization: ada\r\n", post))
+    var bad = run(p, String("POST /score/x?tag=x HTTP/1.1\r\nHost: t\r\nAuthorization: ada\r\n", post))
+    var bad_anon = run(p, String("POST /score/x?tag=x HTTP/1.1\r\nHost: t\r\n", post))
+    var shut = run(p, String("POST /score/7 HTTP/1.1\r\nHost: t\r\nAuthorization: ada\r\nX-Forbid: 1\r\n", post))
+    var no_body = run(p, "POST /score/7 HTTP/1.1\r\nHost: t\r\nAuthorization: ada\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    var gate_first = run(p, "GET /gate-first HTTP/1.1\r\nHost: t\r\nX-Forbid: 1\r\nConnection: close\r\n\r\n")
+    var user_first = run(p, "GET /user-first HTTP/1.1\r\nHost: t\r\nX-Forbid: 1\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(me.startswith("HTTP/1.1 200 ") and body(me) == '{"text":"ada"}', me)
+    assert_true(anon.startswith("HTTP/1.1 401 ") and body(anon) == '{"detail":"Not authenticated"}', anon)
+    assert_true(score.startswith("HTTP/1.1 200 ") and body(score) == '{"text":"ada:7:x:hi"}', score)
+    assert_true(bad.startswith("HTTP/1.1 422 ") and '"int_parsing"' in bad, bad)
+    # A dependency's HTTPException wins over the inputs' 422, as in FastAPI.
+    assert_true(bad_anon.startswith("HTTP/1.1 401 "), bad_anon)
+    # The sync dependency after the async one runs too.
+    assert_true(shut.startswith("HTTP/1.1 403 "), shut)
+    assert_true(no_body.startswith("HTTP/1.1 422 ") and '"missing"' in no_body, no_body)
+    # Field order: the first dependency's error is the answer.
+    assert_true(gate_first.startswith("HTTP/1.1 403 "), gate_first)
+    assert_true(user_first.startswith("HTTP/1.1 401 "), user_first)
+
+
+def test_departure_cancels_a_dependency() raises:
+    var server = start()
+    var p = server.port()
+    var flag: List[Int] = [0]
+    var req = String("GET /patient?tag=long HTTP/1.1\r\nHost: t\r\nX-Seen: ", Int(flag.unsafe_ptr()), "\r\n\r\n")
+    var rt = Runtime()
+    var t0 = monotonic()
+    _ = rt.block_on(leave(p, Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    var waited = 0
+    while waited < 2000 and outcome(flag) == 0:
+        _ = rt.block_on(pause())
+        waited += 50
+    var elapsed_ms = (monotonic() - t0) // 1_000_000
+    var seen = body(run(p, "GET /seen HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+    server.stop()
+    _ = server.join()
+    assert_equal(outcome(flag), 1)  # cancelled, not slept
+    assert_equal(seen, '{"text":"0|"}')  # and the handler never ran
+    assert_true(elapsed_ms < 2000, String(elapsed_ms, " ms"))
+
+
+@no_inline
+def outcome(flag: List[Int]) -> Int:
+    return flag.unsafe_ptr().unsafe_load[volatile=True]()
 
 
 __async def pause() -> Int:

@@ -9,8 +9,8 @@
 from std.sys import argv
 
 from mojo_http.api import (
-    Api, AsyncRoute, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map, OneOf,
-    Path, Query, Route, UploadFile, serve,
+    Api, AsyncDependency, AsyncRoute, Body, Cookie, Dependency, Depends, Enum, Field, File, Form, HTTPException,
+    Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Route, UploadFile, serve,
 )
 from mojo_http.runtime import sleep_ms
 
@@ -175,6 +175,67 @@ struct Later(AsyncRoute):
         return Doubled(self.n.value, 2 * self.n.value)
 
 
+@fieldwise_init
+struct Order(Copyable):
+    var n: Int
+    var caller: String
+    var note: String
+
+
+@fieldwise_init
+struct CallerOut(Copyable):
+    var name: String
+
+
+@fieldwise_init
+struct Caller(Copyable, AsyncDependency):
+    """The caller, after a wait; 401 without one."""
+
+    var name: String
+
+    @staticmethod
+    __async def resolve(req: Request) raises -> Self:
+        var name = String(req.header("x-caller"))
+        _ = __await sleep_ms(1)
+        if name.byte_length() == 0:
+            raise HTTPException(401, "Not authenticated")
+        return Caller(name)
+
+
+@fieldwise_init
+struct Gate(Copyable, Dependency):
+    """403 for a request with X-Forbid."""
+
+    var ok: Bool
+
+    @staticmethod
+    def resolve(req: Request) raises -> Self:
+        if req.has_header("x-forbid"):
+            raise HTTPException(403, "Forbidden")
+        return Gate(True)
+
+
+struct ReadOrder(AsyncRoute):
+    comptime Out = Order
+    var n: Path[Int]
+    var caller: Depends[Caller]
+    var ok: Depends[Gate]
+    var note: Query[String, default="none"]
+
+    __async def handle(self) raises -> Order:
+        _ = __await sleep_ms(1)
+        return Order(self.n.value, self.caller.value.name.copy(), self.note.value.copy())
+
+
+struct Whoami(Route):
+    comptime Out = CallerOut
+    var ok: Depends[Gate]
+    var caller: Depends[Caller]
+
+    def handle(self) raises -> CallerOut:
+        return CallerOut(self.caller.value.name.copy())
+
+
 def info(f: UploadFile) -> FileInfo:
     return FileInfo(f.filename.copy(), f.content_type.copy(), f.size)
 
@@ -274,6 +335,8 @@ def main() raises:
     api.get[ReadColor]("/colors/{color}", summary="Read Color")
     api.post[CreateShirt]("/shirts", summary="Create Shirt")
     api.get[Later]("/later/{n}", summary="Later")
+    api.get[ReadOrder]("/orders/{n}", summary="Order")
+    api.get[Whoami]("/whoami", summary="Whoami")
     api.get[Pick]("/pick/{priority}", summary="Pick")
     api.post[CreateTask]("/tasks", summary="Create Task")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))
