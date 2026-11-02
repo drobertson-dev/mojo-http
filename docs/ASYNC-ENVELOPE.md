@@ -102,6 +102,18 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    the end of the caller's storage. A release that builds c10 has to be
    checked for that too.
 
+12. No register value from a raising call live across a suspension, in a
+   raising coroutine (found 2026-11-01). A raising call has two results,
+   its error flag and its value, and the release spills only the first
+   into the value's frame slot. An `Int` kept from such a call past a later
+   `__await` doesn't build (`'pop.store' op failed to verify that pointer
+   element type`, crasher c11); bound in a `try` that re-raises, it builds,
+   but a struct's field can come back wrong (probe p22: a `Bool` reads
+   False). Memory values (`String`, `List`) are right. Make the call after
+   the last suspension, or through a non-raising helper. This binds an
+   `AsyncRoute.handle` and an `AsyncDependency.resolve` too.
+   mojo-native-http's patch 0005 (store-all-spilled-results) fixes it.
+
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
 `range(a, b)` and iterating a `List` are still miscompiled, so the rule
@@ -123,6 +135,7 @@ lifetime suite still fails at those levels, so it is not fixed in general.
 Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
 (`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
 Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
+Rule 12 is fixed by its patch 0005, in its series since the first build.
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.
