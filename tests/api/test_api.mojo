@@ -157,14 +157,19 @@ def test_decode_strings() raises:
 
 
 def test_decode_malformed() raises:
-    assert_true('"ctx":{"error":"Expecting property name enclosed in double quotes"}' in _errors('{"name":"a",}'))
-    assert_true('"loc":[12]' in _errors('{"name":"a",}'))
+    # Python 3.14's json module, which FastAPI reports: its messages, and
+    # positions in characters.
+    assert_true('"ctx":{"error":"Illegal trailing comma before end of object"}' in _errors('{"name":"a",}'))
+    assert_true('"loc":[11]' in _errors('{"name":"a",}'))
+    assert_true('"Illegal trailing comma before end of array"' in _errors('{"tags":[1,]}'))
+    assert_true('"loc":[11]' in _errors('{"name":"é",}'))  # characters (byte 12)
     assert_true('"Extra data"' in _errors('{"name":"a","price":1,"tags":[],"ok":true} x'))
     assert_true('"Expecting value"' in _errors(""))
-    assert_true('"Expecting value"' in _errors('{"price":01}') or '"Expecting' in _errors('{"price":01}'))
-    assert_true('"Expecting value"' in _errors('{"price":1.}'))
+    # A number takes a fraction or an exponent only when whole: "01" is 0, "1." and "1e" are 1.
+    assert_true('"Expecting \',\' delimiter"' in _errors('{"price":01}') and '"loc":[10]' in _errors('{"price":01}'))
+    assert_true('"Expecting \',\' delimiter"' in _errors('{"price":1.}'))
     assert_true('"Expecting value"' in _errors('{"price":-}'))
-    assert_true('"Expecting value"' in _errors('{"price":1e}'))
+    assert_true('"Expecting \',\' delimiter"' in _errors('{"price":1e}'))
     assert_true('"Expecting value"' in _errors('{"ok":tru}'))
     assert_true('"Unterminated string starting at"' in _errors('{"name":"abc'))
     assert_true('"Invalid control character at"' in _errors('{"name":"a\nb"}'))

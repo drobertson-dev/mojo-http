@@ -53,8 +53,8 @@ Roughly in order of use to someone running it:
    - list lengths, and `time` and `timedelta`;
    - nested dependencies, and security schemes in the document.
 3. **Hardening:**
-   - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers, and
-     the API layer's JSON decoder;
+   - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers (the
+     API layer's are: `pixi run fuzz`);
    - publish benchmarks from a separate client machine on bare metal.
 4. **Protocol additions:**
    - response compression;

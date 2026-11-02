@@ -87,6 +87,10 @@ from .json import (
     choice_error,
     int_choice_error,
     invalid_error,
+    INT_OK,
+    INT_SIZE,
+    float_text,
+    int_text,
     is_integer_text,
     decode,
     detail_json,
@@ -757,21 +761,22 @@ def _text(raw: StringSpan) -> String:
             need = 3
             lo = 0x90 if c == 0xF0 else 0x80
             hi = 0x8F if c == 0xF4 else 0xBF
-        var good = need > 0 and i + need < n
-        if good:
-            for k in range(1, need + 1):
-                var d = Int(raw.as_bytes()[i + k])
-                var a = lo if k == 1 else 0x80
-                var z = hi if k == 1 else 0xBF
-                if d < a or d > z:
-                    good = False
-                    break
-        if good:
+        # The continuation bytes that fit, in order: all of them make a
+        # character; else the lead and those few are one U+FFFD (the
+        # "maximal subpart", as Python and WHATWG replace).
+        var fit = 0
+        while fit < need and i + 1 + fit < n:
+            var d = Int(raw.as_bytes()[i + 1 + fit])
+            var a = lo if fit == 0 else 0x80
+            var z = hi if fit == 0 else 0xBF
+            if d < a or d > z:
+                break
+            fit += 1
+        if need > 0 and fit == need:
             out += span(p + i, need + 1)
-            i += need + 1
         else:
             out += "�"
-            i += 1
+        i += 1 + fit
     return out^
 
 
@@ -901,67 +906,10 @@ def _cookies(req: Request) -> _Query:
     return out^
 
 
-def _find(p: Int, n: Int, at: Int, needle: StringSpan) -> Int:
-    """Where `needle` starts in the `n` bytes at `p`, from `at`; -1 if not."""
-    var m = needle.byte_length()
-    var q = needle.as_bytes()
-    var i = at
-    while i + m <= n:
-        var same = True
-        for k in range(m):
-            if _byte(p + i, k) != q[k]:
-                same = False
-                break
-        if same:
-            return i
-        i += 1
-    return -1
-
-
-def _delimiter(p: Int, n: Int, at: Int, delim: StringSpan, crlf: Bool) -> Int:
-    """Where the next delimiter (after a CRLF, if `crlf`) starts, from `at`;
-    -1 if none. It is one only if `--` or a CRLF follows it, or the body
-    ends: `--XyZ-not-a-boundary` in a file is its content (python-multipart
-    reads it so)."""
-    var needle = String("\r\n", delim) if crlf else String(delim)
-    var m = needle.byte_length()
-    var i = at
-    while True:
-        var j = _find(p, n, i, needle)
-        if j < 0:
-            return -1
-        var after = j + m
-        if after + 2 > n:
-            return j
-        var a = _byte(p, after)
-        var b = _byte(p, after + 1)
-        if (a == 0x2D and b == 0x2D) or (a == 0x0D and b == 0x0A):
-            return j
-        i = j + 1
-
-
-def _byte(addr: Int, i: Int) -> UInt8:
-    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i]
-
-
-def _param(header: String, key: String) -> String:
-    """A parameter of a field value (`boundary=...`, `name="..."`), quotes
-    removed; empty if absent."""
-    for part in header.split(";"):
-        var t = String(part.strip())
-        var eq = t.find("=")
-        if eq > 0 and String(t[byte=:eq].strip()).lower() == key:
-            var v = String(t[byte = eq + 1 :].strip())
-            if v.byte_length() >= 2 and v.startswith('"') and v.endswith('"'):
-                return String(v[byte = 1 : v.byte_length() - 1])
-            return v^
-    return String()
-
-
 @fieldwise_init
 struct _Part(Copyable):
-    """One part of a form, in order: a text field (`text`), or a file, its
-    content `n` bytes at `start` in the request body."""
+    """One part of a form, in order: a text field (`text`), or a file of
+    `n` bytes, the spool's `_Stored` number `start`."""
 
     var name: String
     var file: Bool
@@ -1002,81 +950,59 @@ def _form(req: Request, spool: Int = 0) -> _FormData:
                 out.fields.keys.append(sp.parts[k].name.copy())
                 out.fields.values.append(sp.parts[k].text.copy())
         return out^
-    var ct = String(req.header("content-type")).lower()
     var b = req.body_bytes()
-    var p = Int(b.unsafe_ptr())
-    var n = len(b)
+    return _form_bytes(String(req.header("content-type")), Int(b.unsafe_ptr()), len(b))
+
+
+def _form_bytes(content_type: String, p: Int, n: Int) -> _FormData:
+    """The urlencoded form in the `n` body bytes at `p`, of that
+    Content-Type; none otherwise."""
+    var ct = content_type.lower()
     var out = _FormData()
     if ct.startswith("application/x-www-form-urlencoded"):
         out.fields = _Query(span(p, n))
         for k in range(len(out.fields.keys)):
             out.parts.append(_Part(out.fields.keys[k].copy(), False, out.fields.values[k].copy(), String(), None, 0, 0))
         return out^
-    if not ct.startswith("multipart/form-data"):
-        return out^
-    var boundary = _param(String(req.header("content-type")), "boundary")
-    if boundary.byte_length() == 0:
-        return out^
-    var delim = String("--", boundary)
-    var i = _delimiter(p, n, 0, delim, False)
-    while i >= 0:
-        i += delim.byte_length()
-        if i + 2 > n or (_byte(p, i) == 0x2D and _byte(p, i + 1) == 0x2D):
-            break  # the closing delimiter
-        var head_end = _find(p, n, i, "\r\n\r\n")
-        if head_end < 0:
-            break
-        var head = _text(span(p + i, head_end - i))
-        var start = head_end + 4
-        var end = _delimiter(p, n, start, delim, True)
-        if end < 0:
-            break
-        var name = String()
-        var file = False
-        var filename = String()
-        var content_type = Optional[String](None)
-        for line in head.split("\r\n"):
-            var l = String(line)
-            var lower = l.lower()
-            if lower.startswith("content-disposition:"):
-                name = _param(l, "name")
-                file = lower.find("filename=") >= 0
-                filename = _param(l, "filename")
-            elif lower.startswith("content-type:"):
-                content_type = String(l[byte=13:].strip())
-        if name.byte_length() > 0 and file:
-            out.parts.append(_Part(name^, True, String(), filename^, content_type^, start, end - start))
-        elif name.byte_length() > 0:
-            var text = _text(span(p + start, end - start))
-            out.fields.keys.append(name.copy())
-            out.fields.values.append(text.copy())
-            out.parts.append(_Part(name^, False, text^, String(), None, 0, 0))
-        i = _delimiter(p, n, end + 2, delim, False)
-    return out^
+    return out^  # a multipart body is streamed into a `_Spool`
 
 
-# ------------------------------------------------- streamed multipart forms
+# ----------------------------------------------------------- multipart forms
 #
-# A route with File inputs reads a multipart body as it arrives (`read`),
-# into a `_Spool`: text parts in memory, file parts in memory up to
-# _SPOOL_SIZE and in a temporary file past it, as Starlette's
-# SpooledTemporaryFile does. Its limits are Starlette's too (a part of text
-# up to 1 MiB, 1000 files, 1000 fields), and the body's is `Api.max_upload`.
-# The parts are those the buffered parser (`_form`) finds in the same body.
+# A route with Form or File inputs reads a multipart body as it arrives
+# (`read`), into a `_Spool`, by the grammar of python-multipart (Starlette's
+# parser), so that a body FastAPI refuses (400, "Invalid multipart data.")
+# is refused here too:
+# - the body starts with the delimiter (after a CR or LF, the parser skips
+#   to the first `-`), and the delimiter line ends with CRLF; `--` instead
+#   ends the form, and what follows is ignored;
+# - a part's headers are a token, a colon, spaces, a value and CRLF each, at
+#   most 8 of at most 4224 bytes; a blank line ends them;
+# - a part's data runs to CRLF and the delimiter, then CRLF (the next part)
+#   or `--` (the end); anything else after the delimiter is data;
+# - a body that ends early drops its unfinished part.
+# Starlette's rules on top: each part has a Content-Disposition `name` (400
+# if not), and one with a `filename` is a file. Text parts are kept in
+# memory, up to 1 MiB; file parts too, up to _SPOOL_SIZE, then in a
+# temporary file, as Starlette's SpooledTemporaryFile. At most 1000 files
+# and 1000 fields; the body is bounded by `Api.max_upload`.
 
 comptime _SPOOL_SIZE = 1024 * 1024
 comptime _MAX_PART = 1024 * 1024
 comptime _MAX_FILES = 1000
 comptime _MAX_FIELDS = 1000
-comptime _MAX_HEAD = 16 * 1024
+comptime _MAX_HEADERS = 8
+comptime _MAX_HEADER_SIZE = 4096 + 128
 comptime ERR_FORM = -4000
-"""`_Spool`: a form past Starlette's limits (answered 400, in its words)."""
+"""`_Spool`: a form FastAPI refuses (answered 400, in Starlette's words)."""
+comptime _INVALID = "Invalid multipart data."
 
-comptime _S_SEEK = 0  # looking for a delimiter
-comptime _S_AFTER = 1  # just past one: the end ("--"), or a part's head
-comptime _S_HEAD = 2
-comptime _S_BODY = 3
-comptime _S_DONE = 4
+comptime _S_START = 0  # nothing yet
+comptime _S_SKIP = 1  # after a leading CR or LF: to the first "-"
+comptime _S_FIRST = 2  # the first delimiter
+comptime _S_HEAD = 3
+comptime _S_BODY = 4
+comptime _S_DONE = 5
 
 
 struct _Stored(Movable):
@@ -1099,9 +1025,12 @@ struct _Spool(Movable):
     """`--` and the boundary."""
     var state: Int
     var buf: List[UInt8]
-    """Bytes kept for the next chunk: a delimiter's possible start."""
+    """Bytes kept for the next chunk: a line or a delimiter not yet whole."""
     var parts: List[_Part]
     var files: List[_Stored]
+    var head_names: List[String]
+    """The current part's headers, lowercase, and their values."""
+    var head_values: List[List[UInt8]]
     var name: String
     var file: Bool
     var filename: String
@@ -1110,19 +1039,22 @@ struct _Spool(Movable):
     var current: _Stored
     var total: Int
     var limit: Int
+    var file_count: Int
     var fields: Int
     var error: Int
     var problem: String
-    """Starlette's words for the limit the form went past (FastAPI's 400)."""
+    """Starlette's words for why the form is refused (FastAPI's 400)."""
 
-    def __init__(out self, boundary: StringSpan, limit: Int):
+    def __init__(out self, boundary: Span[UInt8, _], limit: Int):
         self.delim = List[UInt8]("--".as_bytes())
-        for b in boundary.as_bytes():
+        for b in boundary:
             self.delim.append(b)
-        self.state = _S_SEEK
+        self.state = _S_START
         self.buf = List[UInt8]()
         self.parts = List[_Part]()
         self.files = List[_Stored]()
+        self.head_names = List[String]()
+        self.head_values = List[List[UInt8]]()
         self.name = String()
         self.file = False
         self.filename = String()
@@ -1131,13 +1063,15 @@ struct _Spool(Movable):
         self.current = _Stored()
         self.total = 0
         self.limit = limit
+        self.file_count = 0
         self.fields = 0
         self.error = 0
         self.problem = String()
 
     def fail(mut self, problem: StringSpan):
-        self.error = ERR_FORM
-        self.problem = String(problem)
+        if self.error == 0:
+            self.error = ERR_FORM
+            self.problem = String(problem)
 
 
 def _spool_at(addr: Int) -> Pointer[_Spool, MutUntrackedOrigin]:
@@ -1168,30 +1102,172 @@ def _find_in(b: List[UInt8], at: Int, needle: Span[UInt8, _], crlf: Bool) -> Int
     return -1
 
 
+# ------------------------------------------- header parameters (Starlette's)
+
+
+def _space(c: UInt8) -> Bool:
+    return c == 0x20 or (c >= 0x09 and c <= 0x0D) or (c >= 0x1C and c <= 0x1F)
+
+
+def _strip(b: Span[UInt8, _], left: Bool, right: Bool) -> List[UInt8]:
+    var i = 0
+    var j = len(b)
+    while left and i < j and _space(b[i]):
+        i += 1
+    while right and j > i and _space(b[j - 1]):
+        j -= 1
+    return List[UInt8](b[i:j])
+
+
+def _index(b: Span[UInt8, _], c: UInt8, start: Int, end: Int) -> Int:
+    var i = start
+    while i < end:
+        if b[i] == c:
+            return i
+        i += 1
+    return -1
+
+
+def _quotes(b: Span[UInt8, _], start: Int, end: Int) -> Int:
+    """Python's `s.count('"', start, end) - s.count('\\"', start, end)`, with
+    its slice rules (a negative index counts from the end)."""
+    var n = len(b)
+    var lo = start + n if start < 0 else start
+    var hi = end + n if end < 0 else end
+    lo = max(0, min(lo, n))
+    hi = max(0, min(hi, n))
+    var count = 0
+    for i in range(lo, hi):
+        if b[i] == 0x22:
+            count += 1
+        if b[i] == 0x5C and i + 1 < hi and b[i + 1] == 0x22:
+            count -= 1
+    return count
+
+
+def _segments(value: Span[UInt8, _]) -> List[List[UInt8]]:
+    """A header value split at `;` but not inside quotes, `key=value` keys
+    lowercased (python-multipart's `_parseparam`, vendored from the email
+    package, including its scan for the closing quote)."""
+    var s = List[UInt8](";".as_bytes())
+    for c in value:
+        s.append(c)
+    var n = len(s)
+    var out = List[List[UInt8]]()
+    var start = 0
+    while start < n and s[start] == 0x3B:
+        start += 1
+        var end = _index(s, 0x3B, start, n)
+        var ind = start
+        var diff = 0
+        while end > 0:
+            diff += _quotes(s, ind, end)
+            if diff % 2 == 0:
+                break
+            var next = _index(s, 0x3B, end + 1, n) if end + 1 <= n else -1
+            end = ind
+            ind = next
+        if end < 0:
+            end = n
+        var eq = _index(s, 0x3D, start, end)
+        var f: List[UInt8]
+        if eq == -1:
+            f = List[UInt8](Span(s)[start:end])
+        else:
+            f = _strip(Span(s)[start:eq], False, True)
+            for k in range(len(f)):
+                if f[k] >= 0x41 and f[k] <= 0x5A:
+                    f[k] += 32
+            f.append(0x3D)
+            for c in _strip(Span(s)[eq + 1 : end], True, False):
+                f.append(c)
+        out.append(_strip(Span(f), True, True))
+        start = end
+    return out^
+
+
+def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
+    """A parameter of a header value (`name="..."`), as python-multipart's
+    `parse_options_header` reads it: quotes removed and `\\` escapes undone,
+    `key*=` forms ignored, the last of a repeated key; a filename sent as a
+    Windows path cut to its last part. None if absent."""
+    var found = Optional[List[UInt8]](None)
+    if _index(value, 0x3B, 0, len(value)) < 0:
+        return found^
+    var segs = _segments(value)
+    for k in range(1, len(segs)):
+        ref seg = segs[k]
+        var eq = _index(seg, 0x3D, 0, len(seg))
+        var name = Span(seg)[0 : eq if eq >= 0 else len(seg)]
+        if _index(name, 0x2A, 0, len(name)) >= 0 or StringSlice(unsafe_from_utf8=name) != key:
+            continue
+        var v = List[UInt8](Span(seg)[eq + 1 :]) if eq >= 0 else List[UInt8]()
+        if len(v) >= 2 and v[0] == 0x22 and v[len(v) - 1] == 0x22:
+            var inner = List[UInt8]()
+            var i = 1
+            while i < len(v) - 1:  # "\\\\" -> "\\", then '\\"' -> '"'
+                if v[i] == 0x5C and i + 1 < len(v) - 1 and v[i + 1] == 0x5C:
+                    inner.append(0x5C)
+                    i += 2
+                    continue
+                inner.append(v[i])
+                i += 1
+            v = List[UInt8]()
+            i = 0
+            while i < len(inner):
+                if inner[i] == 0x5C and i + 1 < len(inner) and inner[i + 1] == 0x22:
+                    v.append(0x22)
+                    i += 2
+                    continue
+                v.append(inner[i])
+                i += 1
+        if key == "filename" and ((len(v) >= 3 and v[1] == 0x3A and v[2] == 0x5C) or (len(v) >= 2 and v[0] == 0x5C and v[1] == 0x5C)):
+            var last = 0
+            for i in range(len(v)):
+                if v[i] == 0x5C:
+                    last = i + 1
+            v = List[UInt8](Span(v)[last:])
+        found = v^
+    return found^
+
+
+# ------------------------------------------------------------- the parser
+
+
 @no_inline
 def _open_spool[R: AnyType](req: Request) -> Int:
-    """A `_Spool` for the request's body, if R has File inputs and the body
-    is multipart; else 0 (the body is collected, as for any route)."""
-    comptime if _has_files[R]():
-        var ct = String(req.header("content-type"))
-        if not ct.lower().startswith("multipart/form-data"):
+    """A `_Spool` for the request's body, if R has Form or File inputs and
+    the body is multipart; else 0 (the body is collected, as for any
+    route). Without a boundary, the spool refuses it."""
+    comptime if _has_form[R]():
+        var ct = req.header_bytes("content-type")
+        var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
+        if not lower.startswith("multipart/form-data"):
             return 0
-        var boundary = _param(ct, "boundary")
-        if boundary.byte_length() == 0:
-            return 0
+        var boundary = _option(ct, "boundary")
         var limit = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(req.param("*upload").unsafe_ptr()))[]
         var p = unsafe_alloc[_Spool](1)
-        p.unsafe_write(_Spool(boundary, limit))
+        p.unsafe_write(_Spool(Span(boundary.value()) if boundary else Span[UInt8, ImmUntrackedOrigin](), limit))
+        if not boundary:
+            p[].fail("Missing boundary in multipart.")
         return Int(p)
     else:
         return 0
 
 
-def _has_files[R: AnyType]() -> Bool:
+def _utf8(b: Span[UInt8, _]) -> Bool:
+    try:
+        _ = StringSlice(from_utf8=b)
+        return True
+    except:
+        return False
+
+
+def _has_form[R: AnyType]() -> Bool:
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime if conforms_to(types[i], Input):
-            comptime if types[i].source == _FILE:
+            comptime if types[i].source == _FILE or types[i].source == _FORM:
                 return True
     return False
 
@@ -1227,43 +1303,52 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
     f.close()
 
 
-def _begin_part(mut sp: _Spool, head: String):
-    sp.name = String()
-    sp.file = False
-    sp.filename = String()
-    sp.content_type = None
-    for line in head.split("\r\n"):
-        var l = String(line)
-        var lower = l.lower()
-        if lower.startswith("content-disposition:"):
-            sp.name = _param(l, "name")
-            sp.file = lower.find("filename=") >= 0
-            sp.filename = _param(l, "filename")
-        elif lower.startswith("content-type:"):
-            sp.content_type = String(l[byte=13:].strip())
+def _new_part(mut sp: _Spool):
+    sp.head_names = List[String]()
+    sp.head_values = List[List[UInt8]]()
+
+
+def _begin_part(mut sp: _Spool):
+    """Its headers are in: Starlette's checks, then its data."""
+    var disposition = List[UInt8]()
+    var content_type = Optional[String](None)
+    for k in range(len(sp.head_names)):
+        if sp.head_names[k] == "content-disposition":
+            disposition = sp.head_values[k].copy()  # (the last one)
+        elif sp.head_names[k] == "content-type" and not content_type:
+            content_type = _text(StringSlice(unsafe_from_utf8=Span(sp.head_values[k])))  # (the first)
+    var name = _option(disposition, "name")
+    if not name:
+        sp.fail('The Content-Disposition header field "name" must be provided.')
+        return
+    sp.name = _text(StringSlice(unsafe_from_utf8=Span(name.value())))
+    var filename = _option(disposition, "filename")
+    sp.file = Bool(filename)
+    if sp.file:
+        sp.file_count += 1
+        if sp.file_count > _MAX_FILES:
+            sp.fail(String("Too many files. Maximum number of files is ", _MAX_FILES, "."))
+            return
+        sp.filename = _text(StringSlice(unsafe_from_utf8=Span(filename.value())))
+    else:
+        sp.fields += 1
+        if sp.fields > _MAX_FIELDS:
+            sp.fail(String("Too many fields. Maximum number of fields is ", _MAX_FIELDS, "."))
+            return
+        sp.filename = String()
+    sp.content_type = content_type^
     sp.text = List[UInt8]()
     sp.current = _Stored()
 
 
 def _end_part(mut sp: _Spool):
     """The current part is complete (its delimiter arrived)."""
-    if sp.name.byte_length() == 0:
-        _drop_stored(sp.current)
-        return
     if sp.file:
-        if len(sp.files) >= _MAX_FILES:
-            _drop_stored(sp.current)
-            sp.fail(String("Too many files. Maximum number of files is ", _MAX_FILES, "."))
-            return
         sp.parts.append(_Part(sp.name.copy(), True, String(), sp.filename.copy(), sp.content_type.copy(), len(sp.files), sp.current.size))
         var done = _Stored()
         swap(done, sp.current)
         sp.files.append(done^)
     else:
-        if sp.fields >= _MAX_FIELDS:
-            sp.fail(String("Too many fields. Maximum number of fields is ", _MAX_FIELDS, "."))
-            return
-        sp.fields += 1
         sp.parts.append(_Part(sp.name.copy(), False, _text(StringSlice(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
 
 
@@ -1276,69 +1361,144 @@ def _drop_stored(mut st: _Stored):
     st = _Stored()
 
 
-def _next_delimiter(b: List[UInt8], at: Int, delim: Span[UInt8, _], crlf: Bool, end: Bool, mut wait: Bool) -> Int:
-    """Where the next delimiter starts in `b`, from `at` (after a CRLF, if
-    `crlf`); -1 if none. It is one only if `--` or a CRLF follows it (as
-    `_delimiter` decides): `wait` when those bytes haven't arrived yet,
-    unless the body has `end`ed."""
-    var m = len(delim) + (2 if crlf else 0)
-    var i = at
-    wait = False
-    while True:
-        var j = _find_in(b, i, delim, crlf)
-        if j < 0:
+def _token(c: UInt8) -> Bool:
+    """RFC 7230's tchar."""
+    if (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A):
+        return True
+    return c == 0x21 or (c >= 0x23 and c <= 0x27) or c == 0x2A or c == 0x2B or c == 0x2D or c == 0x2E or c == 0x5E or c == 0x5F or c == 0x60 or c == 0x7C or c == 0x7E
+
+
+def _header_line(mut sp: _Spool, b: List[UInt8], i: Int) -> Int:
+    """A header line at `i`: where the next one starts, or -1 to wait for
+    more bytes (or an error)."""
+    if len(sp.head_names) + 1 > _MAX_HEADERS:
+        sp.fail(_INVALID)
+        return -1
+    var j = i
+    while j < len(b) and b[j] != 0x3A:
+        if not _token(b[j]):
+            sp.fail(_INVALID)
             return -1
-        var after = j + m
-        if after + 2 > len(b):
-            wait = not end
-            return j
-        if (b[after] == 0x2D and b[after + 1] == 0x2D) or (b[after] == 0x0D and b[after + 1] == 0x0A):
-            return j
-        i = j + 1
+        j += 1
+    if j == len(b):
+        if j - i > _MAX_HEADER_SIZE:
+            sp.fail(_INVALID)
+        return -1
+    if j == i:
+        sp.fail(_INVALID)  # a 0-length header name
+        return -1
+    var size = j - i + 1
+    var v = j + 1
+    while v < len(b) and b[v] == 0x20:
+        size += 1
+        v += 1
+    if size > _MAX_HEADER_SIZE:
+        sp.fail(_INVALID)
+        return -1
+    if v == len(b):
+        return -1
+    var cr = _index(b, 0x0D, v, len(b))
+    var last = cr if cr >= 0 else len(b)
+    if size + (last - v) > _MAX_HEADER_SIZE:
+        sp.fail(_INVALID)
+        return -1
+    if cr < 0 or cr + 1 >= len(b):
+        return -1
+    if b[cr + 1] != 0x0A:
+        sp.fail(_INVALID)
+        return -1
+    var name = String(StringSlice(unsafe_from_utf8=Span(b)[i:j])).lower()
+    sp.head_names.append(name^)
+    sp.head_values.append(List[UInt8](Span(b)[v:cr]))
+    return cr + 2
 
 
-def _feed(mut sp: _Spool, chunk: Span[UInt8, _], end: Bool = False) raises:
-    """The next bytes of the body (none, and `end`, when it is over)."""
+def _feed(mut sp: _Spool, chunk: Span[UInt8, _]) raises:
+    """The next bytes of the body."""
     for c in chunk:
         sp.buf.append(c)
     var b = sp.buf^
     sp.buf = List[UInt8]()
     var i = 0
     var dl = len(sp.delim)
-    var wait = False
     while sp.error == 0:
-        if sp.state == _S_SEEK:
-            var at = _next_delimiter(b, i, Span(sp.delim), False, end, wait)
-            if at < 0:
-                i = max(i, len(b) - dl + 1)
+        if sp.state == _S_START:
+            if i >= len(b):
                 break
-            if wait:
-                i = at
+            sp.state = _S_SKIP if b[i] == 0x0D or b[i] == 0x0A else _S_FIRST
+        elif sp.state == _S_SKIP:
+            var dash = _index(b, 0x2D, i, len(b))
+            if dash < 0:
+                i = len(b)
                 break
-            i = at + dl
-            sp.state = _S_AFTER
-        elif sp.state == _S_AFTER:
-            if len(b) - i < 2:
-                if end:
-                    sp.state = _S_DONE
+            i = dash
+            sp.state = _S_FIRST
+        elif sp.state == _S_FIRST:
+            var have = len(b) - i
+            for k in range(min(have, dl)):
+                if b[i + k] != sp.delim[k]:
+                    sp.fail(_INVALID)
+                    break
+            if sp.error != 0:
                 break
-            if b[i] == 0x2D and b[i + 1] == 0x2D:
+            if have <= dl:
+                break
+            var c1 = b[i + dl]
+            if c1 != 0x0D and c1 != 0x2D:
+                sp.fail(_INVALID)
+                break
+            if have < dl + 2:
+                break
+            var c2 = b[i + dl + 1]
+            if c1 == 0x0D and c2 == 0x0A:
+                i += dl + 2
+                _new_part(sp)
+                sp.state = _S_HEAD
+            elif c1 == 0x2D and c2 == 0x2D:
                 sp.state = _S_DONE
             else:
-                sp.state = _S_HEAD
+                sp.fail(_INVALID)
         elif sp.state == _S_HEAD:
-            var end = _find_in(b, i, "\r\n\r\n".as_bytes(), False)
-            if end < 0:
-                if len(b) - i > _MAX_HEAD:
-                    sp.fail("There was an error parsing the body")
+            if i >= len(b):
                 break
-            _begin_part(sp, _text(StringSlice(unsafe_from_utf8=Span(b)[i:end])))
-            i = end + 4
-            sp.state = _S_BODY
+            if b[i] == 0x0D:
+                if len(b) - i < 2:
+                    break
+                if b[i + 1] != 0x0A:
+                    sp.fail(_INVALID)
+                    break
+                i += 2
+                _begin_part(sp)
+                sp.state = _S_BODY
+                continue
+            var next = _header_line(sp, b, i)
+            if next < 0:
+                break
+            i = next
         elif sp.state == _S_BODY:
-            var stop = _next_delimiter(b, i, Span(sp.delim), True, end, wait)
+            var at = i
+            var stop = -1
+            var wait = False
+            var last = False
+            while True:
+                var j = _find_in(b, at, Span(sp.delim), True)
+                if j < 0:
+                    break
+                var after = j + 2 + dl
+                if after + 2 > len(b):
+                    stop = j
+                    wait = True
+                    break
+                if b[after] == 0x0D and b[after + 1] == 0x0A:
+                    stop = j
+                    break
+                if b[after] == 0x2D and b[after + 1] == 0x2D:
+                    stop = j
+                    last = True
+                    break
+                at = j + 1  # not a delimiter: data
             if stop < 0:
-                # Keep what could be the start of the delimiter.
+                # Keep what could be the start of a delimiter.
                 var keep = max(i, len(b) - (dl + 2) + 1)
                 _sink(sp, b, i, keep)
                 i = keep
@@ -1348,8 +1508,12 @@ def _feed(mut sp: _Spool, chunk: Span[UInt8, _], end: Bool = False) raises:
             if sp.error != 0 or wait:
                 break
             _end_part(sp)
-            i = stop + 2
-            sp.state = _S_SEEK
+            if last:
+                sp.state = _S_DONE
+            else:
+                i = stop + 2 + dl + 2
+                _new_part(sp)
+                sp.state = _S_HEAD
         else:
             i = len(b)
             break
@@ -1358,12 +1522,12 @@ def _feed(mut sp: _Spool, chunk: Span[UInt8, _], end: Bool = False) raises:
             sp.buf.append(b[k])
 
 
-def _spool_end(mut sp: _Spool) raises:
-    """The body is over: a delimiter at its very end counts (as `_form`
-    takes one), and a part without its delimiter is dropped."""
-    _feed(sp, Span[UInt8, ImmUntrackedOrigin](), end=True)
-    if sp.state == _S_BODY or sp.state == _S_HEAD:
+def _spool_end(mut sp: _Spool):
+    """The body is over: an unfinished part is dropped, as python-multipart
+    leaves it."""
+    if sp.state == _S_BODY:
         _drop_stored(sp.current)
+    sp.buf = List[UInt8]()
 
 
 @no_inline
@@ -1376,12 +1540,10 @@ def _spool_step(spool: Int, req: Request, n: Int) -> Int:
     if n < 0:
         return n
     ref sp = _spool_at(spool)[]
+    if sp.error != 0:
+        return sp.error  # (no boundary)
     if n == 0:
-        try:
-            _spool_end(sp)
-        except e:
-            print("mojo_http.api: spooling an upload: ", e, sep="", file=stderr)
-            sp.fail("There was an error parsing the body")
+        _spool_end(sp)
         return sp.error
     sp.total += n
     if sp.total > sp.limit:
@@ -1420,14 +1582,9 @@ __async def _receive(req: Request, spool: Int) -> Int:
 
 
 def _upload(req: Request, form: _FormData, part: _Part) -> UploadFile:
-    if form.spool != 0:
-        ref f = _spool_at(form.spool)[].files[part.start]
-        return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path)
-    var b = req.body_bytes()
-    var content = List[UInt8](capacity=part.n)
-    for k in range(part.n):
-        content.append(b[part.start + k])
-    return UploadFile(part.filename.copy(), part.content_type.copy(), part.n, content^)
+    """A file part (only a multipart body, streamed, has them)."""
+    ref f = _spool_at(form.spool)[].files[part.start]
+    return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path)
 
 
 def _content(req: Request, form: _FormData, part: _Part) raises -> List[UInt8]:
@@ -1524,8 +1681,9 @@ def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, n
     elif K == K_INT or K == K_FLOAT:
         var loc = _loc(where, name, -1)
         comptime float = K == K_FLOAT
-        var v = parse_float(text).or_else(0.0) if float else Float64(parse_int(text).or_else(0))
-        var iv = parse_int(text).or_else(0)
+        var iv = 0
+        _ = int_text(text, iv)
+        var v = float_text(text).or_else(0.0) if float else Float64(iv)
         var input = quote(text)
         comptime if FT.above != _LOW:
             if (v <= Float64(FT.above)) if float else (iv <= FT.above):
@@ -1604,14 +1762,15 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
     comptime if K == K_STRING:
         put(addr, String(raw))
     elif K == K_INT:
-        var v = parse_int(raw)
-        if not v and is_integer_text(raw):
+        var v = 0
+        var how = int_text(raw, v)
+        if how == INT_SIZE:
             errors.append(error_json("int_parsing_size", _loc(where, name, index), "Unable to parse input string as an integer, exceeded maximum size", quote(raw)))
-        elif not v:
+        elif how != INT_OK:
             errors.append(error_json("int_parsing", _loc(where, name, index), "Input should be a valid integer, unable to parse string as an integer", quote(raw)))
-        put(addr, v.or_else(0))
+        put(addr, v)
     elif K == K_FLOAT:
-        var v = parse_float(raw)
+        var v = float_text(raw)
         if not v:
             errors.append(error_json("float_parsing", _loc(where, name, index), "Input should be a valid number, unable to parse string as a number", quote(raw)))
         put(addr, v.or_else(0))
@@ -1644,13 +1803,10 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         put(addr, u)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         # An integer's text ("2", "02", "2.0"), then one of the values.
-        var v = parse_int(raw)
-        if not v and not is_integer_text(raw):
-            # "2.0", not an integer's text past 64 bits (its float rounds).
-            var f = parse_float(raw)
-            if f and f.value() == f.value() and f.value() > -9.2233720368547758e18 and f.value() < 9.2233720368547758e18 and Float64(Int(f.value())) == f.value():
-                v = Int(f.value())
-        if not v and T.choice_name.byte_length() > 0 and is_integer_text(raw):
+        var n = 0
+        var how = int_text(raw, n)
+        var v = Optional[Int](n) if how == INT_OK else Optional[Int](None)
+        if how == INT_SIZE and T.choice_name.byte_length() > 0:
             # An IntEnum's value past 64 bits: Pydantic's int_parsing_size (an
             # integer Literal compares the text, so its error is its own).
             errors.append(error_json("int_parsing_size", _loc(where, name, index), "Unable to parse input string as an integer, exceeded maximum size", quote(raw)))
@@ -1719,8 +1875,16 @@ def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String
 
 
 def _from_body[T: AnyType](req: Request, mut errors: List[String], addr: Int):
-    var b = req.body_bytes()
-    if len(b) == 0:
+    _body_bytes[T](req.body_bytes(), errors, addr)
+
+
+def _body_bytes[T: AnyType](whole: Span[UInt8, _], mut errors: List[String], addr: Int):
+    """A JSON body's T, its errors located under "body". A UTF-8 byte order
+    mark first is skipped, as Python's json does (RFC 8259 lets a parser)."""
+    var b = whole
+    if len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF:
+        b = whole[3:]
+    if len(whole) == 0:
         _missing[T](errors, "body", "", addr)
         return
     try:
@@ -2134,7 +2298,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
-        comptime if conforms_to(R, AsyncRoute) or _async_dependencies[R]() or _has_files[R]():
+        comptime if conforms_to(R, AsyncRoute) or _async_dependencies[R]() or _has_form[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"

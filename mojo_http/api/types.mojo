@@ -709,6 +709,16 @@ def _date_of(dt: DateTime, mut d: Date, mut why: Invalid) -> Bool:
     return True
 
 
+def date_past_64_bits(negative: Bool, mut why: Invalid):
+    """A JSON integer past 64 bits: FastAPI hands Pydantic a Python int,
+    which it reads as a timestamp out of range."""
+    why.set("date_from_datetime_parsing", _message(_TOO_SMALL if negative else _TOO_LARGE))
+
+
+def datetime_past_64_bits(negative: Bool, mut why: Invalid):
+    why.set("datetime_parsing", _message(_TOO_SMALL if negative else _TOO_LARGE))
+
+
 def date_from_int(ts: Int, mut d: Date, mut why: Invalid) -> Bool:
     """A JSON integer, as a datetime with a zero time."""
     var dt = DateTime(0, 0, 0)
@@ -816,15 +826,19 @@ def _hyphenated(b: Span[Byte, _], at: Int, mut u: UUID) -> Bool:
     return True
 
 
-def _uuid_error(text: StringSpan) -> String:
+def _uuid_error(text: StringSpan, hyphenated: Bool = False) -> String:
     """Why `text` isn't a UUID, in the words Pydantic gives (the uuid
     crate's `InvalidUuid::into_err`): the first bad character, else the
-    length, the number of groups, or a group's length."""
+    length, the number of groups, or a group's length. The 36 bytes a
+    hyphenated parse failed on (`hyphenated`) are explained as they are,
+    braces or `urn:uuid:` included."""
     var b = text.as_bytes()
     var n = len(b)
     var start = 0
-    var simple = True
-    if n >= 2 and b[0] == 0x7B and b[n - 1] == 0x7D:
+    var simple = not hyphenated
+    if hyphenated:
+        pass
+    elif n >= 2 and b[0] == 0x7B and b[n - 1] == 0x7D:
         start = 1
         n -= 1
         simple = False
@@ -866,6 +880,10 @@ def uuid_from_text(text: StringSpan, mut u: UUID, mut why: Invalid) -> Bool:
     it)."""
     var b = text.as_bytes()
     var n = len(b)
+    if n > 45:
+        # Longer than any form (`urn:uuid:` and 36): the crate says so first.
+        why.set("uuid_parsing", String("invalid length: found ", n))
+        return False
     if n == 32:
         var hi = UInt64(0)
         var lo = UInt64(0)
@@ -878,14 +896,14 @@ def uuid_from_text(text: StringSpan, mut u: UUID, mut why: Invalid) -> Bool:
     if n == 36:
         if _hyphenated(b, 0, u):
             return True
-        why.set("uuid_parsing", _uuid_error(text))
+        why.set("uuid_parsing", _uuid_error(text, hyphenated=True))
         return False
     if (n == 38 and b[0] == 0x7B and b[37] == 0x7D) or (n == 45 and text.startswith("urn:uuid:")):
         var at = 1 if n == 38 else 9
         if _hyphenated(b, at, u):
             return True
         # The crate explains the inner 36 bytes, without the wrapping.
-        why.set("uuid_parsing", _uuid_error(StringSlice(unsafe_from_utf8=b[at : at + 36])))
+        why.set("uuid_parsing", _uuid_error(StringSlice(unsafe_from_utf8=b[at : at + 36]), hyphenated=True))
         return False
     why.set("uuid_parsing", _uuid_error(text))
     return False

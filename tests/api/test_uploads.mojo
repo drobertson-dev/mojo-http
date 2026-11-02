@@ -49,7 +49,7 @@ def spool_new() -> Int:
     from std.memory.alloc import unsafe_alloc
 
     var p = unsafe_alloc[_Spool](1)
-    p.unsafe_write(_Spool("XyZ", 1 << 30))
+    p.unsafe_write(_Spool("XyZ".as_bytes(), 1 << 30))
     return Int(p)
 
 
@@ -91,7 +91,7 @@ def test_any_split_gives_the_same_parts() raises:
         file_part("empty", "", ""),
         text_part("é", "ünïcode"),
     ]
-    var body = String("preamble\r\n", body_of(parts), "epilogue")
+    var body = String(body_of(parts), "epilogue")
     var whole = fed(body, body.byte_length())
     var expect = summary(whole)
     assert_true(expect.startswith("title|False||a report;file|True|r.txt|"), expect)
@@ -111,12 +111,45 @@ def test_a_boundarys_prefix_is_content() raises:
         var s = fed(body, piece)
         assert_equal(summary(s), String("f|True|p.txt|36|", content, ";"), String("pieces of ", piece))
         _close_spool(s)
-    # A delimiter at the very end of the body counts, as the buffered parser
-    # takes one.
-    var cut = String("--XyZ\r\n", text_part("a", "1"), "\r\n--XyZ")
+    # A body that ends at a delimiter without its CRLF or "--" leaves its
+    # last part unfinished, and dropped, as python-multipart does.
+    var cut = String("--XyZ\r\n", text_part("a", "1"), "\r\n--XyZ\r\n", text_part("b", "2"), "\r\n--XyZ")
     var s = fed(cut, 3)
     assert_equal(summary(s), "a|False||1;")
     _close_spool(s)
+
+
+def test_what_python_multipart_refuses() raises:
+    # Starlette answers 400, "Invalid multipart data.", for these.
+    var refused: List[String] = [
+        String("preamble\r\n", body_of([text_part("a", "1")])),  # no preamble
+        String("--XyZx\r\n", text_part("a", "1"), "\r\n--XyZ--\r\n"),  # not the delimiter
+        String("--XyZ\r\nContent Disposition: x\r\n\r\nv\r\n--XyZ--\r\n"),  # not a token
+        String("--XyZ\r\n: x\r\n\r\nv\r\n--XyZ--\r\n"),  # an empty header name
+        String("--XyZ\r\nContent-Disposition: form-data; name=a\rx\r\n\r\nv\r\n--XyZ--\r\n"),  # CR without LF
+        String("--XyZ-x"),
+    ]
+    for k in range(len(refused)):
+        var s = fed(refused[k], 4)
+        assert_equal(_spool_at(s)[].problem, "Invalid multipart data.", String(k))
+        _close_spool(s)
+    var nameless = fed(body_of([String("Content-Disposition: form-data; filename=a\r\n\r\nv")]), 4)
+    assert_equal(_spool_at(nameless)[].problem, 'The Content-Disposition header field "name" must be provided.')
+    _close_spool(nameless)
+    var nine = String("--XyZ\r\nContent-Disposition: form-data; name=a\r\n")
+    for _ in range(8):
+        nine += "X-A: b\r\n"
+    var many = fed(String(nine, "\r\nv\r\n--XyZ--\r\n"), 64)
+    assert_equal(_spool_at(many)[].problem, "Invalid multipart data.")  # 9 headers
+    _close_spool(many)
+    # Accepted: a leading CRLF and anything before the first "-", an empty
+    # name, a quoted ";", escapes, and a Windows path.
+    var ok = fed(String("\r\njunk\r\n", body_of([
+        text_part("", ""),
+        String('Content-Disposition: form-data; name="a;b"; filename="C:\\\\dir\\\\f.txt"\r\n\r\nx'),
+        String('Content-Disposition: form-data; name="q\\"t"\r\n\r\ny'),
+    ])), 5)
+    assert_equal(_spool_at(ok)[].problem, "")
 
 
 def test_an_unfinished_part_is_dropped() raises:

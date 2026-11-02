@@ -282,6 +282,12 @@ struct Upload(Route):
   limits, with its 400s: a text part up to 1 MiB, 1000 files, 1000
   fields. An urlencoded body is collected as any other, within
   `max_body`.
+- **The grammar is python-multipart's,** so a body FastAPI refuses
+  ("Invalid multipart data.", 400) is refused here: one that doesn't start
+  with its delimiter (a preamble), a header that isn't a token, a colon and
+  CRLF, more than 8 headers in a part, a part without a `name`. A body that
+  ends early drops its unfinished part. tests/fuzz checks it against
+  Starlette's parser.
 - **Absent:** a part with an empty filename and no content, as a browser
   sends when no file is chosen. A text part where a file is expected is a
   `value_error`.
@@ -494,6 +500,10 @@ These answers differ on purpose, and the checker expects mojo-http's:
 |---|---|---|
 | an integer Literal (`IntOneOf`) given "2" (a query string, or a JSON string) | `literal_error`: Pydantic compares the string with the integers, so a query string never matches | read as an `Int` is, as Pydantic reads an IntEnum |
 | an integer past 64 bits, as text ("-9223372036854775809") | accepted where any integer is (Pydantic's are unbounded); an IntEnum's error echoes the number it parsed | `int_parsing_size` (integers are 64-bit), echoing the text as sent |
+| text that isn't UTF-8 in a form part, name or filename | decoded as Latin-1 (Starlette's fallback) | its bad bytes as U+FFFD, as everywhere else |
+| `"0-1"` as an integer | -1: Pydantic drops leading zeros before the sign | `int_parsing` |
+| `NaN`, `Infinity` in a JSON body, or a body whose first two bytes hold a NUL | read: Python's json takes them, and the NUL for UTF-16 or UTF-32 | malformed JSON: JSON is UTF-8, and has no such tokens |
+| a response or 422 holding infinity, NaN or a lone surrogate (`"\ud800"`) | 500: FastAPI can't write it | the 422, or the response, with U+FFFD for the surrogate |
 | a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |

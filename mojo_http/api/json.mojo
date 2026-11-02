@@ -37,6 +37,7 @@ fields) are skipped without recursion.
 """
 
 from std.memory.alloc import unsafe_alloc
+from std.math import floor
 from std.os import abort
 
 from .rules import (
@@ -61,9 +62,11 @@ from .types import (
     date_from_float,
     date_from_int,
     date_from_text,
+    date_past_64_bits,
     datetime_from_float,
     datetime_from_int,
     datetime_from_text,
+    datetime_past_64_bits,
     uuid_from_text,
 )
 
@@ -134,6 +137,10 @@ def kind[T: AnyType]() -> Int:
 
 
 @always_inline
+def _digit_at(p: Int, n: Int, i: Int) -> Bool:
+    return i < n and _b(p, i) >= 0x30 and _b(p, i) <= 0x39
+
+
 def _b(addr: Int, i: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i])
 
@@ -260,7 +267,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
     elif K == K_FLOAT:
         var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=a)[]
         if f == f and f - f == 0:
-            out.write(f)
+            write_float(f, out)
         else:
             out += "null"  # NaN and the infinities have no JSON form
     elif K == K_BOOL:
@@ -323,6 +330,74 @@ def encode[T: AnyType](ref v: T, mut out: String):
         out += "}"
     else:
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+
+
+def write_float(f: Float64, mut out: String):
+    """`f` as Python's repr writes it: the shortest digits that read back as
+    `f`, the closest of them when several do. Mojo 1.2's own formatting
+    drops a needed 17th digit for some doubles from 1e16 to 1e20 (they read
+    back as another double), and picks another last digit than Python for
+    some from 1e12; those are written from their exact value here."""
+    var m = f if f >= 0 else -f
+    if m < 1e12 or m >= 1e22:
+        out.write(f)
+        return
+    # The exact value, times 10^q: the significand times 2^exp, or times
+    # 5^q (that is 2^-q times 10^q) when exp is -q.
+    var bits = UInt64(f.to_bits())
+    var exp = Int((bits >> 52) & 0x7FF) - 1075
+    var n = UInt128((bits & 0xFFFFFFFFFFFFF) | 0x10000000000000)
+    var q = 0
+    if exp >= 0:
+        n = n << UInt128(exp)
+    else:
+        q = -exp
+        for _ in range(q):
+            n *= 5
+    var len_ = String(n).byte_length()
+    for k in range(1, 18):
+        # n rounded to k significant digits, half to even.
+        var scale = UInt128(1)
+        for _ in range(len_ - k):
+            scale *= 10
+        var top = n // scale
+        var r = n - top * scale
+        if r * 2 > scale or (r * 2 == scale and top % 2 == 1):
+            top += 1
+        var all = String(top)
+        var x = len_ - 1 - q + (all.byte_length() - k)  # (a carry adds a digit)
+        var keep = k
+        while keep > 1 and all.as_bytes()[keep - 1] == 0x30:
+            keep -= 1
+        var sig = String(all[byte=0:keep])
+        var sci = String(sig[byte=0:1], ".", String(sig[byte=1:]) if keep > 1 else String("0"), "e", x)
+        try:
+            if atof(sci) != m:
+                continue
+        except:
+            continue
+        if f < 0:
+            out += "-"
+        if x >= 16:
+            out += sig[byte=0:1]
+            if keep > 1:
+                out += "."
+                out += sig[byte=1:]
+            out += String("e+", x)
+        else:
+            # Positional, as Python writes exponents under 16: ".0" at least.
+            var whole = x + 1
+            if keep <= whole:
+                out += sig
+                for _ in range(whole - keep):
+                    out += "0"
+                out += ".0"
+            else:
+                out += sig[byte=0:whole]
+                out += "."
+                out += sig[byte=whole:]
+        return
+    out.write(f)
 
 
 def to_json[T: AnyType](ref v: T) -> String:
@@ -491,6 +566,171 @@ def parse_int(s: StringSpan) -> Optional[Int]:
     return Int(v)
 
 
+comptime INT_OK = 0
+comptime INT_PARSING = 1
+comptime INT_SIZE = 2
+
+
+def _trim(s: StringSpan) -> StringSpan[s.origin]:
+    """`s` without the whitespace around it, as Rust's `trim` (Unicode's
+    White_Space; not U+001C-U+001F) and so Pydantic strip it."""
+    var b = s.as_bytes()
+    var i = 0
+    var j = len(b)
+    while i < j:
+        var w = _white(b, i)
+        if w == 0:
+            break
+        i += w
+    while j > i:
+        var k = j - 1
+        while k > i and b[k] >= 0x80 and b[k] < 0xC0:
+            k -= 1
+        if _white(b, k) != j - k:
+            break
+        j = k
+    return s[byte=i:j]
+
+
+def _white(b: Span[UInt8, _], i: Int) -> Int:
+    """The length of the white space character at `i`, or 0."""
+    var c = Int(b[i])
+    if c == 0x20 or (c >= 0x09 and c <= 0x0D):
+        return 1
+    if c == 0xC2 and i + 1 < len(b) and (b[i + 1] == 0x85 or b[i + 1] == 0xA0):
+        return 2
+    if c == 0xE1 and i + 2 < len(b) and b[i + 1] == 0x9A and b[i + 2] == 0x80:
+        return 3  # U+1680
+    if c == 0xE2 and i + 2 < len(b):
+        var d = Int(b[i + 1])
+        var e = Int(b[i + 2])
+        if d == 0x80 and ((e >= 0x80 and e <= 0x8A) or e == 0xA8 or e == 0xA9 or e == 0xAF):
+            return 3  # U+2000-200A, U+2028, U+2029, U+202F
+        if d == 0x81 and e == 0x9F:
+            return 3  # U+205F
+    if c == 0xE3 and i + 2 < len(b) and b[i + 1] == 0x80 and b[i + 2] == 0x80:
+        return 3  # U+3000
+    return 0
+
+
+def _digits_underscored(b: Span[UInt8, _], mut out: String) -> Bool:
+    """ASCII digits, single underscores between them (Pydantic's rule), into
+    `out` without the underscores."""
+    if len(b) == 0 or b[0] == 0x5F or b[len(b) - 1] == 0x5F:
+        return False
+    for k in range(len(b)):
+        var c = b[k]
+        if c == 0x5F:
+            if b[k - 1] == 0x5F:
+                return False
+            continue
+        if c < 0x30 or c > 0x39:
+            return False
+        out += chr(Int(c))
+    return True
+
+
+def int_text(s: StringSpan, mut v: Int) -> Int:
+    """An integer from text, as Pydantic reads one: white space around it, a
+    sign, ASCII digits with single underscores between them, and maybe a
+    "." and zeros (no underscores there). INT_OK, INT_PARSING, or INT_SIZE
+    past 64 bits (Pydantic's integers are unbounded: past 4300 digits)."""
+    var t = _trim(s)
+    var b = t.as_bytes()
+    var end = len(b)
+    for k in range(len(b)):
+        if b[k] == 0x2E:
+            if k + 1 >= len(b):
+                return INT_PARSING  # "2."
+            for j in range(k + 1, len(b)):
+                if b[j] != 0x30:
+                    return INT_PARSING
+            end = k
+            break
+    var i = 0
+    var sign = String()
+    if end > 0 and (b[0] == 0x2D or b[0] == 0x2B):
+        sign = "-" if b[0] == 0x2D else ""
+        i = 1
+    var digits = String()
+    if not _digits_underscored(b[i:end], digits):
+        return INT_PARSING
+    var n = parse_int(String(sign, digits))
+    if not n:
+        return INT_SIZE
+    v = n.value()
+    return INT_OK
+
+
+def _rust_float(t: StringSpan) -> Optional[Float64]:
+    """Rust's `f64::from_str`: a sign, inf, infinity or nan in any case, or
+    digits, a fraction and an exponent (one digit at least before it). No
+    white space, no underscores."""
+    var b = t.as_bytes()
+    var i = 0
+    var neg = False
+    if len(b) > 0 and (b[0] == 0x2D or b[0] == 0x2B):
+        neg = b[0] == 0x2D
+        i = 1
+    var word = String(t[byte=i:]).lower()
+    if word == "inf" or word == "infinity":
+        return -Float64.MAX * 10 if neg else Float64.MAX * 10
+    if word == "nan":
+        return Float64(0) / Float64(0)
+    var digits = 0
+    while i < len(b) and b[i] >= 0x30 and b[i] <= 0x39:
+        i += 1
+        digits += 1
+    if i < len(b) and b[i] == 0x2E:
+        i += 1
+        while i < len(b) and b[i] >= 0x30 and b[i] <= 0x39:
+            i += 1
+            digits += 1
+    if digits == 0:
+        return None
+    if i < len(b) and (b[i] == 0x65 or b[i] == 0x45):
+        i += 1
+        if i < len(b) and (b[i] == 0x2B or b[i] == 0x2D):
+            i += 1
+        var e = 0
+        while i < len(b) and b[i] >= 0x30 and b[i] <= 0x39:
+            i += 1
+            e += 1
+        if e == 0:
+            return None
+    if i != len(b):
+        return None
+    return parse_float(t)
+
+
+def float_text(s: StringSpan) -> Optional[Float64]:
+    """A number from text, as Pydantic reads one (pydantic-core's
+    `str_as_float`): Rust's float syntax, white space around it allowed;
+    else the text with its underscores taken out (none first or last, no
+    two together), and then no white space."""
+    var f = _rust_float(_trim(s))
+    if f:
+        return f
+    var b = s.as_bytes()
+    if len(b) == 0 or b[0] == 0x5F or b[len(b) - 1] == 0x5F or s.find("_") < 0 or s.find("__") >= 0:
+        return None
+    return _rust_float(String(s).replace("_", ""))
+
+
+def int_of_float(f: Float64, mut v: Int) -> Int:
+    """A JSON float as Pydantic makes it an integer: 0, or 1 for a fraction
+    (int_from_float), 2 past 64 bits (int_parsing_size), 3 not finite
+    (finite_number)."""
+    if f != f or f - f != f - f:
+        return 3
+    if f != floor(f):
+        return 1
+    if f >= 9.2233720368547758e18 or f <= -9.2233720368547758e18:
+        return 2
+    v = Int(f)
+    return 0
+
+
 def is_integer_text(s: StringSpan) -> Bool:
     """A sign and digits only: an integer, if one too large for 64 bits."""
     var b = s.as_bytes()
@@ -648,7 +888,13 @@ struct JsonReader(Movable):
         var loc = self.loc()
         if loc.byte_length() > 0:
             loc += ","
-        loc += String(self.fatal_at)
+        # Python's position counts characters, not bytes.
+        var chars = 0
+        for k in range(self.fatal_at):
+            var c = _b(self._p, k)
+            if c < 0x80 or c >= 0xC0:
+                chars += 1
+        loc += String(chars)
         var e = String('{"type":"json_invalid","loc":[', loc, '],"msg":"JSON decode error","input":{},"ctx":{"error":')
         e += quote(self.reason)
         e += "}}"
@@ -692,25 +938,23 @@ struct JsonReader(Movable):
             self.i = start
             self.fail("Expecting value")
             return 0
+        # Python's NUMBER_RE: a fraction or an exponent only when whole ("1."
+        # is the number 1, and then a "." where a delimiter should be).
         var form = 1
-        if self.peek() == 0x2E:
+        if self.peek() == 0x2E and _digit_at(self._p, self._n, self.i + 1):
             self.i += 1
-            if not (self.peek() >= 0x30 and self.peek() <= 0x39):
-                self.fail("Expecting value")
-                return 0
             while self.peek() >= 0x30 and self.peek() <= 0x39:
                 self.i += 1
             form = 2
         if self.peek() == 0x65 or self.peek() == 0x45:
-            self.i += 1
-            if self.peek() == 0x2B or self.peek() == 0x2D:
-                self.i += 1
-            if not (self.peek() >= 0x30 and self.peek() <= 0x39):
-                self.fail("Expecting value")
-                return 0
-            while self.peek() >= 0x30 and self.peek() <= 0x39:
-                self.i += 1
-            form = 2
+            var e = self.i + 1
+            if e < self._n and (_b(self._p, e) == 0x2B or _b(self._p, e) == 0x2D):
+                e += 1
+            if _digit_at(self._p, self._n, e):
+                self.i = e
+                while self.peek() >= 0x30 and self.peek() <= 0x39:
+                    self.i += 1
+                form = 2
         return form
 
     def _hex4(mut self) -> Int:
@@ -758,7 +1002,7 @@ struct JsonReader(Movable):
         elif c == 0x75:
             var cp = self._hex4()
             if cp < 0:
-                self.i = at
+                self.i = at + 1  # (Python's position: the "u")
                 self.fail("Invalid \\uXXXX escape")
                 return False
             if cp >= 0xD800 and cp <= 0xDBFF:
@@ -796,6 +1040,8 @@ struct JsonReader(Movable):
                 return out^
             if c == 0x5C:
                 out += span(self._p + run, self.i - run)
+                if self.i + 1 >= self._n:
+                    break  # a backslash last: unterminated, as Python says
                 if not self._escape(out):
                     return String()
                 run = self.i
@@ -817,6 +1063,8 @@ struct JsonReader(Movable):
                 self.i += 1
                 return True
             if c == 0x5C:
+                if self.i + 1 >= self._n:
+                    break  # a backslash last: unterminated, as Python says
                 var sink = String()
                 if not self._escape(sink):
                     return False
@@ -886,6 +1134,8 @@ struct JsonReader(Movable):
                 var d = self.peek()
                 var top = Int(open[len(open) - 1])
                 if d == 0x2C:
+                    if self._trailing_comma(0x7D if top == 0x7B else 0x5D):
+                        return
                     self.i += 1
                     if top == 0x7B and not self._key():
                         return
@@ -905,6 +1155,8 @@ struct JsonReader(Movable):
         self.ws()
         var c = self.peek()
         if c == 0x2C:
+            if self._trailing_comma(close):
+                return -1
             self.i += 1
             return 1
         if c == close:
@@ -912,6 +1164,20 @@ struct JsonReader(Movable):
             return 0
         self.fail("Expecting ',' delimiter")
         return -1
+
+    def _trailing_comma(mut self, close: Int) -> Bool:
+        """At a comma: fail if only white space and `close` follow it (Python
+        3.13's message, at the comma)."""
+        var j = self.i + 1
+        while j < self._n:
+            var d = _b(self._p, j)
+            if d != 0x20 and d != 0x0A and d != 0x0D and d != 0x09:
+                break
+            j += 1
+        if j < self._n and _b(self._p, j) == close:
+            self.fail("Illegal trailing comma before end of object" if close == 0x7D else "Illegal trailing comma before end of array")
+            return True
+        return False
 
 
 def _forget(mut r: JsonReader, first: Int, mut owner: List[Int], f: Int):
@@ -979,25 +1245,31 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
                     msg = "Unable to parse input string as an integer, exceeded maximum size"
             elif form == 2:
                 var f = parse_float(r.raw(start))
-                if f:
-                    v = _int_of_float(f.value())
-                type = "int_from_float"
-                msg = "Input should be a valid integer, got a number with a fractional part"
+                var n = 0
+                var how = int_of_float(f.or_else(0), n)
+                if f and how == 0:
+                    v = n
+                elif how == 2:
+                    type = "int_parsing_size"
+                    msg = "Unable to parse input string as an integer, exceeded maximum size"
+                elif how == 3:
+                    type = "finite_number"
+                    msg = "Input should be a finite number"
+                else:
+                    type = "int_from_float"
+                    msg = "Input should be a valid integer, got a number with a fractional part"
         elif c == 0x22:
             var s = r.string()
-            var integer = is_integer_text(s.strip())
-            v = parse_int(String(s.strip()))
-            if not v and not integer:
-                # "2.0": a float's text. Never an integer's, whose float
-                # could round into range ("-9223372036854775809").
-                var f = parse_float(String(s.strip()))
-                if f:
-                    v = _int_of_float(f.value())
-            type = "int_parsing"
-            msg = "Input should be a valid integer, unable to parse string as an integer"
-            if not v and integer:
+            var n = 0
+            var how = int_text(s, n)
+            if how == INT_OK:
+                v = n
+            elif how == INT_SIZE:
                 type = "int_parsing_size"
                 msg = "Unable to parse input string as an integer, exceeded maximum size"
+            else:
+                type = "int_parsing"
+                msg = "Input should be a valid integer, unable to parse string as an integer"
         elif r.word("true"):
             v = 1
         elif r.word("false"):
@@ -1016,7 +1288,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
                 v = parse_float(r.raw(start))
         elif c == 0x22:
             var s = r.string()
-            v = parse_float(String(s.strip()))
+            v = float_text(s)
             type = "float_parsing"
             msg = "Input should be a valid number, unable to parse string as a number"
         elif r.word("true"):
@@ -1041,12 +1313,27 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             type = "bool_parsing"
             msg = "Input should be a valid boolean, unable to interpret input"
         elif c == 0x2D or (c >= 0x30 and c <= 0x39):
-            if r.number() == 1:
+            var form = r.number()
+            type = "bool_parsing"
+            msg = "Input should be a valid boolean, unable to interpret input"
+            if form == 1:
                 var n = parse_int(r.raw(start))
                 if n and (n.value() == 0 or n.value() == 1):
                     v = n.value() == 1
-            type = "bool_parsing"
-            msg = "Input should be a valid boolean, unable to interpret input"
+                elif not n:
+                    type = "bool_type"  # past 64 bits: not a boolean's type
+                    msg = "Input should be a valid boolean"
+            elif form == 2:
+                # A float: 0.0 or 1.0 as an int is; another integral one
+                # can't be interpreted, and any other isn't a boolean.
+                var f = parse_float(r.raw(start)).or_else(0.5)
+                var n = 0
+                if int_of_float(f, n) == 0:
+                    if n == 0 or n == 1:
+                        v = n == 1
+                else:
+                    type = "bool_type"
+                    msg = "Input should be a valid boolean"
         else:
             r.skip()
         if not v:
@@ -1072,13 +1359,17 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         elif (c == 0x2D or (c >= 0x30 and c <= 0x39)) and K != K_UUID:
             var form = r.number()
             if form == 1:
-                # Past 64 bits, Pydantic's big integer isn't a timestamp.
                 var n = parse_int(r.raw(start))
                 if n:
                     comptime if K == K_DATE:
                         ok = date_from_int(n.value(), d, why)
                     else:
                         ok = datetime_from_int(n.value(), dt, why)
+                else:
+                    comptime if K == K_DATE:
+                        date_past_64_bits(c == 0x2D, why)
+                    else:
+                        datetime_past_64_bits(c == 0x2D, why)
             elif form == 2:
                 var f = parse_float(r.raw(start))
                 if f:
@@ -1147,8 +1438,10 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         decode[Int](r, Int(slot))
         var v = slot.unsafe_take_pointee()
         slot.unsafe_free()
-        # Past 64 bits, Pydantic's own error (int_parsing_size) stands.
-        var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"')
+        # An integer past 64 bits: Pydantic's own error (int_parsing_size)
+        # stands. A float that large is just not one of the values.
+        var raw = r.raw(start)
+        var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"') and raw.find(".") < 0 and raw.find("e") < 0 and raw.find("E") < 0
         if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
             while len(r.errors) > before:
                 _ = r.errors.pop()

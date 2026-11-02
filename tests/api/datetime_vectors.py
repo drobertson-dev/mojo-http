@@ -4,9 +4,10 @@ mojo_http.api's parsers against.
 
     uv run --no-project --with fastapi==0.162.0 python -I tests/api/datetime_vectors.py
 
-Each vector: its kind (date, datetime, uuid), the mode ("text", as a query parameter is read, or
-"json", a JSON value), the input, and Pydantic's answer: the value as it
-writes it, or the error's type, message and context."""
+Each vector: its kind (date, datetime, uuid), the mode ("text", as a query
+parameter is read, or "json", a JSON value as FastAPI hands it to Pydantic:
+json.loads, then validation), the input, and Pydantic's answer: the value as
+it writes it, or the error's type, message and context."""
 
 import json
 import sys
@@ -70,7 +71,9 @@ OTHERS = ["true", "false", "null", "[]", "{}"]
 def answer(tp, value, mode):
     ta = TypeAdapter(tp)
     try:
-        v = ta.validate_json(value) if mode == "json" else ta.validate_python(value)
+        # A JSON value as FastAPI hands it over: json.loads, then validation
+        # (Pydantic's own validate_json reads some numbers otherwise).
+        v = ta.validate_python(json.loads(value) if mode == "json" else value)
         return {"ok": json.loads(ta.dump_json(v))}
     except ValidationError as e:
         x = e.errors(include_url=False)[0]

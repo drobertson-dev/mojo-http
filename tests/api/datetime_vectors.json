@@ -1202,8 +1202,9 @@
 "kind": "date",
 "mode": "json",
 "input": "9223372036854775808",
-"type": "date_type",
-"msg": "Input should be a valid date"
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
 },
 {
 "kind": "date",
@@ -2388,8 +2389,9 @@
 "kind": "datetime",
 "mode": "json",
 "input": "9223372036854775808",
-"type": "datetime_type",
-"msg": "Input should be a valid datetime"
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
 },
 {
 "kind": "datetime",

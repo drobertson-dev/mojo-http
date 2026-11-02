@@ -197,12 +197,16 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 **Tooling**
 - Conformance lanes: `h2-check`, `tlsfuzzer`, `bogo`, `tls-interop`,
   `ws-check`.
+- `fuzz`: differential fuzzing of the API layer's parsers (multipart,
+  dates and UUIDs, numbers, floats written, JSON bodies) against
+  Starlette, Pydantic and FastAPI ([tests/fuzz](tests/fuzz/README.md)).
 - AddressSanitizer lanes, and a mixed-traffic soak.
 - IR scans that guard against two known compiler bugs.
 - Compiler-behaviour probes, and an async-hazard lint.
 
 **Known limits**
 - No response compression, WebSockets over HTTP/2, or HTTP/3.
-- The parsers have not been fuzzed.
+- The protocol parsers (HTTP/1.1, HPACK, TLS records, WebSocket frames)
+  have not been fuzzed; the API layer's are, against their references.
 
 [Protocols](docs/PROTOCOLS.md) lists the full profile and its limits.
