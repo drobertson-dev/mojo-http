@@ -90,10 +90,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (`Query[Int, default="10", ge=1, le=100]`), and on a model's fields
   (`Field[Float64, gt=0]`, `Field[List[String], default="[]"]`), with
   Pydantic's errors; urlencoded and multipart forms; file uploads
-  (`File[UploadFile]`, lists, bytes); string enums, as an Enum class
-  (`Enum["Color", "red", ...]`) or a Literal (`OneOf["s", "m"]`); cookies
-  as Starlette parses them. A second suite of 54 requests checks them
-  against FastAPI.
+  (`File[UploadFile]`, lists, bytes); enums, as an Enum class
+  (`Enum["Color", "red", ...]`, `IntEnum["Priority", 1, 2]`) or a Literal
+  (`OneOf["s", "m"]`, `IntOneOf[1, 2]`); objects of string keys (`Map[T]`);
+  cookies as Starlette parses them. A second suite of 66 requests checks
+  them against FastAPI.
 - `AsyncRoute`: `__async def handle(self) raises -> Out`, as in
   mojo-native-http. On the stock compiler it runs as a task of its own,
   joined with `join_linked`, which passes a departed client's cancellation

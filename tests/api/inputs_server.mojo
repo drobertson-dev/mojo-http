@@ -1,7 +1,7 @@
 # tests/api/fastapi_inputs_app.py in mojo_http.api: the inputs suite of
 # tests/api/api_check.py (`--suite inputs`). Defaults and constraints on
 # query, header, cookie and form inputs and on a model's fields; cookies;
-# forms; file uploads; enums; an async route.
+# forms; file uploads; enums; an async route; integer enums; maps.
 #
 #   pixi run mojo build -I . tests/api/inputs_server.mojo -o build/inputs_server
 #   build/inputs_server [PORT] [WORKERS]
@@ -9,8 +9,8 @@
 from std.sys import argv
 
 from mojo_http.api import (
-    Api, AsyncRoute, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, OneOf, Path, Query, Route,
-    UploadFile, serve,
+    Api, AsyncRoute, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map, OneOf,
+    Path, Query, Route, UploadFile, serve,
 )
 from mojo_http.runtime import sleep_ms
 
@@ -121,6 +121,40 @@ struct CreateShirt(Route):
 
     def handle(self) raises -> Shirt:
         return self.shirt.value.copy()
+
+
+comptime Priority = IntEnum["Priority", 1, 2, 3]
+
+
+@fieldwise_init
+struct Task(Copyable):
+    var priority: Priority
+    var level: IntOneOf[1, 2, 3]
+    var scores: Map[Int]
+    var tags: Field[Map[List[String]], default="{}"]
+
+
+@fieldwise_init
+struct Picked(Copyable):
+    var priority: Priority
+    var level: IntOneOf[1, 2]
+
+
+struct Pick(Route):
+    comptime Out = Picked
+    var priority: Path[Priority]
+    var level: Query[IntOneOf[1, 2], default="1"]
+
+    def handle(self) raises -> Picked:
+        return Picked(self.priority.value.copy(), self.level.value.copy())
+
+
+struct CreateTask(Route):
+    comptime Out = Task
+    var task: Body[Task]
+
+    def handle(self) raises -> Task:
+        return self.task.value.copy()
 
 
 @fieldwise_init
@@ -240,4 +274,6 @@ def main() raises:
     api.get[ReadColor]("/colors/{color}", summary="Read Color")
     api.post[CreateShirt]("/shirts", summary="Create Shirt")
     api.get[Later]("/later/{n}", summary="Later")
+    api.get[Pick]("/pick/{priority}", summary="Pick")
+    api.post[CreateTask]("/tasks", summary="Create Task")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

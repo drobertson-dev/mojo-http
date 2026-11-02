@@ -5,7 +5,9 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from mojo_http.api import Api, Body, Header, Path, Query, Request, Response, Route
+from std.collections import Dict
+
+from mojo_http.api import Api, Body, Header, IntEnum, IntOneOf, Map, Path, Query, Request, Response, Route
 from mojo_http.api.api import document_path, router_pattern, unquote
 from mojo_http.api.json import JsonReader, from_json, parse_bool, parse_int, to_json
 from mojo_http.api.schema import snake, title, words
@@ -308,6 +310,38 @@ def test_openapi() raises:
     assert_true(comps.find('"Item"') < comps.find('"Tag"'))
     assert_true(comps.find('"Tag"') < comps.find('"ValidationError"'))
     assert_true('"required":["name","price","tags","ok"],"title":"Item"' in doc)
+
+
+comptime Priority = IntEnum["Priority", 1, 2, 3]
+
+
+@fieldwise_init
+struct Scored(Copyable):
+    var priority: Priority
+    var level: IntOneOf[1, 2]
+    var scores: Map[Int]
+
+
+def test_map_and_int_choices() raises:
+    # What docs/API.md promises of them, by hand.
+    var d = Dict[String, Int]()
+    d["b"] = 2
+    var m: Map[Int] = d^  # from a Dict
+    m["a"] = 1
+    assert_equal(len(m), 2)
+    assert_true("a" in m and "z" not in m)
+    assert_equal(m["b"], 2)
+    var s = Scored(2, 1, m^)
+    assert_true(s.priority == 2 and s.level != 2)
+    assert_equal(to_json(s), '{"priority":2,"level":1,"scores":{"b":2,"a":1}}')  # insertion order
+    var back = from_json[Scored]('{"priority":"3","level":2,"scores":{"x":5}}')
+    assert_true(back.priority == 3 and back.level == 2 and back.scores["x"] == 5)
+    var raised = False
+    try:
+        _ = from_json[Scored]('{"priority":4,"level":2,"scores":{}}')
+    except e:
+        raised = '"type":"enum"' in String(e) and "Input should be 1, 2 or 3" in String(e)
+    assert_true(raised)
 
 
 def main() raises:

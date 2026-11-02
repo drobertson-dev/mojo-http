@@ -51,7 +51,7 @@ Roughly in order of use to someone running it:
    - code generation (`tools/openapi_to_mojo.py`): enums, defaults,
      dictionaries, and help porting handler bodies;
    - async dependencies (`AsyncDependency`; async endpoints are done);
-   - dictionaries, list lengths, integer enums;
+   - list lengths, dates and UUIDs;
    - uploads spooled to disk past a size (they are in memory now);
    - nested dependencies, and security schemes in the document.
 3. **Hardening:**

@@ -1101,6 +1101,292 @@
    ]
   }
  },
+ "pick": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 2,
+   "level": 1
+  }
+ },
+ "pick, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "4",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "3",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "pick, not numbers": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "x",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "a",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "pick, lax integer": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 2,
+   "level": 1
+  }
+ },
+ "pick, a level from the query": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "2",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "task": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 2,
+   "scores": {
+    "a": 1,
+    "b": 2
+   },
+   "tags": {}
+  }
+ },
+ "task, numbers as strings": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "2",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    }
+   ]
+  }
+ },
+ "task, wrong everywhere": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": 5,
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": 4,
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "dict_type",
+     "loc": [
+      "body",
+      "scores"
+     ],
+     "msg": "Input should be a valid dictionary",
+     "input": [
+      1
+     ]
+    },
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags",
+      "x"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "task, bad values in the map": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "a"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "int_from_float",
+     "loc": [
+      "body",
+      "scores",
+      "b"
+     ],
+     "msg": "Input should be a valid integer, got a number with a fractional part",
+     "input": 1.5
+    }
+   ]
+  }
+ },
+ "task, a repeated key and lax values": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 1,
+   "scores": {
+    "a": 2
+   },
+   "tags": {}
+  }
+ },
+ "task, missing scores": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "scores"
+     ],
+     "msg": "Field required",
+     "input": {
+      "priority": 1,
+      "level": 1
+     }
+    }
+   ]
+  }
+ },
+ "task, tags": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 3,
+   "level": 3,
+   "scores": {},
+   "tags": {
+    "x": [
+     "a",
+     "b"
+    ],
+    "y": []
+   }
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -1632,6 +1918,96 @@
        }
       }
      }
+    },
+    "/pick/{priority}": {
+     "get": {
+      "summary": "Pick",
+      "operationId": "pick_pick__priority__get",
+      "parameters": [
+       {
+        "name": "priority",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "$ref": "#/components/schemas/Priority"
+        }
+       },
+       {
+        "name": "level",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "enum": [
+          1,
+          2
+         ],
+         "type": "integer",
+         "default": 1,
+         "title": "Level"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Picked"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/tasks": {
+     "post": {
+      "summary": "Create Task",
+      "operationId": "create_task_tasks_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Task"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Task"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -1888,6 +2264,36 @@
       ],
       "title": "Login"
      },
+     "Picked": {
+      "properties": {
+       "priority": {
+        "$ref": "#/components/schemas/Priority"
+       },
+       "level": {
+        "type": "integer",
+        "enum": [
+         1,
+         2
+        ],
+        "title": "Level"
+       }
+      },
+      "type": "object",
+      "required": [
+       "priority",
+       "level"
+      ],
+      "title": "Picked"
+     },
+     "Priority": {
+      "type": "integer",
+      "enum": [
+       1,
+       2,
+       3
+      ],
+      "title": "Priority"
+     },
      "Product": {
       "properties": {
        "name": {
@@ -2067,6 +2473,47 @@
        "tags"
       ],
       "title": "StoredProduct"
+     },
+     "Task": {
+      "properties": {
+       "priority": {
+        "$ref": "#/components/schemas/Priority"
+       },
+       "level": {
+        "type": "integer",
+        "enum": [
+         1,
+         2,
+         3
+        ],
+        "title": "Level"
+       },
+       "scores": {
+        "additionalProperties": {
+         "type": "integer"
+        },
+        "type": "object",
+        "title": "Scores"
+       },
+       "tags": {
+        "additionalProperties": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "type": "object",
+        "title": "Tags",
+        "default": {}
+       }
+      },
+      "type": "object",
+      "required": [
+       "priority",
+       "level",
+       "scores"
+      ],
+      "title": "Task"
      },
      "Titled": {
       "properties": {

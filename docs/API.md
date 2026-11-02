@@ -64,7 +64,8 @@ the function's signature.
 A model is a struct whose fields have supported types:
 - `String`, `Int`, `Float64`, `Bool`;
 - `List[T]`, `Optional[T]`;
-- `Enum` and `OneOf` (below), and `Field` (defaults and constraints);
+- `Enum`, `OneOf`, `IntEnum`, `IntOneOf` (below), `Map[T]` (a JSON
+  object of string keys), and `Field` (defaults and constraints);
 - other models.
 
 It needs no trait and no code: reflection reads its fields. A model has at
@@ -94,8 +95,30 @@ struct Shirt(Copyable):
 - **In the document,** an `Enum` is a component of its own (`Color`), as an
   Enum class is, and a `OneOf` is listed inline.
 - **Inputs too:** `Path[Color]`, `Query[OneOf["s", "m"], default="s"]`.
-- **Strings only,** as `str` enums and string Literals are; integer enums
-  aren't supported.
+- **Integers too:** `comptime Priority = IntEnum["Priority", 1, 2, 3]` (an
+  IntEnum) and `IntOneOf[1, 2]` (an integer Literal). One is read as an
+  `Int` input is ("2", `2.0`, `true`), then must be one of the values, with
+  the same errors (`Input should be 1, 2 or 3`).
+
+**Objects of string keys** are Pydantic's `dict[str, T]`:
+
+```mojo
+@fieldwise_init
+struct Task(Copyable):
+    var scores: Map[Int]
+    var tags: Field[Map[List[String]], default="{}"]
+```
+
+- **`Map[T]`** holds a Mojo `Dict[String, T]` (`.items`), with `m["a"]`,
+  `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a `Dict`.
+- **Why not `Dict` itself:** Mojo's `Dict` doesn't expose its value type
+  to generic code, so the layer couldn't decode one without reaching into
+  the standard library's internals. `Map` names it, and stays out of the
+  way otherwise.
+- **As Pydantic:** a repeated key keeps its last value, the keys keep
+  their order, another value is `dict_type`, and a value's error is
+  located at its key (`["body", "scores", "a"]`). In the document it is
+  `additionalProperties`.
 
 **Defaults and constraints** are Pydantic's `Field(...)`, as the field's
 type, since a Mojo struct field can't have a default:
@@ -349,7 +372,7 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 54 requests), checks
+A second suite, **inputs** (`--suite inputs`, 66 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
 - defaults and every constraint, on inputs and on a model's fields, at and
@@ -363,6 +386,9 @@ A second suite, **inputs** (`--suite inputs`, 54 requests), checks
   missing, null;
 - an async route: a result after the wait, an HTTPException raised after
   it, a 422 before it;
+- integer enums and maps: an IntEnum path parameter, an integer Literal
+  query, lax values, values outside the set, a non-object, bad values in a
+  map, a repeated key;
 - a Latin-1 header.
 
 The ASGI checks run it against FastAPI itself through the bridge too.
@@ -375,10 +401,11 @@ The cases cover:
 - the dependency's 401;
 - headers, 404 and 405.
 
-Four answers differ on purpose, and the checker expects mojo-http's:
+These answers differ on purpose, and the checker expects mojo-http's:
 
 | Request | FastAPI | mojo-http |
 |---|---|---|
+| an integer Literal (`IntOneOf`) given "2" (a query string, or a JSON string) | `literal_error`: Pydantic compares the string with the integers, so a query string never matches | read as an `Int` is, as Pydantic reads an IntEnum |
 | a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
@@ -399,7 +426,7 @@ it too. What the two share, as of 2026-11-01:
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
 | `AsyncDependency` | not yet | yes |
-| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, `IntEnum`, `IntOneOf`, `Map`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -440,11 +467,13 @@ errors, the document).
 FastAPI's own documents, builds and serves them, and requires each
 server's `/openapi.json` to equal FastAPI's. Both do.
 
-**Enums:** a string enum component becomes `comptime Name = Enum["Name",
-...]`, and an inline enum (a Literal) a `OneOf[...]`.
+**Enums and maps:** an enum component becomes `comptime Name =
+Enum["Name", ...]` (strings) or `IntEnum["Name", ...]` (integers), an
+inline enum (a Literal) a `OneOf[...]` or `IntOneOf[...]`, and an object of
+string keys a `Map[T]`.
 
-**Not supported:** enums of other types, `oneOf`, dictionaries and
-non-integer bounds are reported, and generation stops.
+**Not supported:** enums mixing types, `oneOf` and non-integer bounds are
+reported, and generation stops.
 
 ## Performance
 
@@ -468,8 +497,8 @@ CPU per request.
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
   or async. No async dependencies yet (`AsyncDependency`); an async
   `handle` costs a task of its own per request.
-- **No dictionaries, dates or UUIDs,** and enums are strings only; bounds
-  are integers, and a list's length can't be constrained yet.
+- **No dates or UUIDs;** bounds are integers, and a list's length can't
+  be constrained yet. A map's keys are strings, as JSON's are.
 - **Uploads are in memory,** within `max_body`: none are spooled to disk,
   as Starlette's are past 1 MiB. One body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,

@@ -166,6 +166,18 @@ INPUT_CASES = [
     ("later", "GET", "/later/21", {}, None),
     ("later, raised after the wait", "GET", "/later/-1?wait_ms=1", {}, None),
     ("later, invalid before it", "GET", "/later/x?wait_ms=500", {}, None),
+    ("pick", "GET", "/pick/2", {}, None),
+    ("pick, none of them", "GET", "/pick/4?level=3", {}, None),
+    ("pick, not numbers", "GET", "/pick/x?level=a", {}, None),
+    ("pick, lax integer", "GET", "/pick/02", {}, None),
+    ("pick, a level from the query", "GET", "/pick/2?level=2", {}, None),
+    ("task", "POST", "/tasks", JSON, '{"priority":1,"level":2,"scores":{"a":1,"b":2}}'),
+    ("task, numbers as strings", "POST", "/tasks", JSON, '{"priority":"2","level":"2","scores":{"a":"3"}}'),
+    ("task, wrong everywhere", "POST", "/tasks", JSON, '{"priority":5,"level":4,"scores":[1],"tags":{"x":"y"}}'),
+    ("task, bad values in the map", "POST", "/tasks", JSON, '{"priority":1,"level":1,"scores":{"a":"x","b":1.5}}'),
+    ("task, a repeated key and lax values", "POST", "/tasks", JSON, '{"priority":true,"level":1.0,"scores":{"a":1,"a":2}}'),
+    ("task, missing scores", "POST", "/tasks", JSON, '{"priority":1,"level":1}'),
+    ("task, tags", "POST", "/tasks", JSON, '{"priority":3,"level":3,"scores":{},"tags":{"x":["a","b"],"y":[]}}'),
 ]
 
 # The inputs suite's deliberate differences.
@@ -174,6 +186,14 @@ DIFFERENT_INPUTS = {
         {"json": {"detail": [{"type": "value_error", "loc": ["body", "file"],
                               "msg": "Value error, Expected UploadFile, received text", "input": "just text"}]}},
         "FastAPI's message names a Python class (\"received: <class 'str'>\") and its ctx is an empty exception",
+    ),
+    "pick, a level from the query": (
+        {"status": 200, "json": {"priority": 2, "level": 2}},
+        "an integer Literal takes \"2\" from a query string; Pydantic compares it with the integers, so no query string matches",
+    ),
+    "task, numbers as strings": (
+        {"status": 200, "json": {"priority": 2, "level": 2, "scores": {"a": 3}, "tags": {}}},
+        "an integer Literal reads its value as an Int does (\"2\" too), as an IntEnum does in Pydantic",
     ),
 }
 

@@ -23,10 +23,12 @@ constraints becomes a `Field[T, default=..., gt=...]`; one that isn't
 required and has no default, an Optional. Operation names come from
 FastAPI's operation ids (its function names:
 `read_item_items__item_id__get` -> ReadItem), or else from the summaries,
-so the operation ids come out the same. A string enum component becomes
-an `Enum["Name", ...]`, an inline one (a Literal) a `OneOf[...]`. Enums of
-other types, oneOf, dictionaries and non-integer bounds aren't supported
-yet: they are reported, and generation stops.
+so the operation ids come out the same. An enum component becomes an
+`Enum["Name", ...]` (strings) or an `IntEnum["Name", ...]` (integers), an
+inline one (a Literal) a `OneOf[...]` or an `IntOneOf[...]`; an object of
+string keys (`additionalProperties`) a `Map[T]`. Enums of other types,
+oneOf and non-integer bounds aren't supported yet: they are reported, and
+generation stops.
 Standard library only.
 """
 
@@ -151,6 +153,20 @@ def input_field(kind, field, schema, required, where):
     return f"    var {ident(field, where)}: {kind}[{', '.join([t] + params)}]"
 
 
+def choice_type(values, where, name=None):
+    """An enum's type: Enum/OneOf for strings, IntEnum/IntOneOf for
+    integers; named for a component, inline (a Literal) otherwise."""
+    if values and all(isinstance(v, str) for v in values):
+        kind = "Enum" if name else "OneOf"
+        args = [json.dumps(v) for v in values]
+    elif values and all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+        kind = "IntEnum" if name else "IntOneOf"
+        args = [str(v) for v in values]
+    else:
+        raise Unsupported(f"{where}: an enum of values other than all strings or all integers")
+    return f"{kind}[" + ", ".join(([json.dumps(name)] if name else []) + args) + "]"
+
+
 def mojo_type(schema, where):
     """The Mojo type of a JSON Schema, and whether it is already Optional."""
     if "$ref" in schema:
@@ -162,10 +178,10 @@ def mojo_type(schema, where):
             return f"Optional[{inner}]", True
         raise Unsupported(f"{where}: anyOf other than one type or null")
     if "enum" in schema:
-        values = schema["enum"]
-        if not values or not all(isinstance(v, str) for v in values):
-            raise Unsupported(f"{where}: an enum of values other than strings")
-        return "OneOf[" + ", ".join(json.dumps(v) for v in values) + "]", False
+        return choice_type(schema["enum"], where), False
+    if isinstance(schema.get("additionalProperties"), dict) and not schema.get("properties"):
+        inner, _ = mojo_type(schema["additionalProperties"], where + "{}")
+        return f"Map[{inner}]", False
     for key in ("oneOf", "allOf", "additionalProperties"):
         if key in schema:
             raise Unsupported(f"{where}: {key}")
@@ -288,8 +304,8 @@ def generate(doc):
         "from std.sys import argv",
         "",
         "from mojo_http.api import (",
-        "    Api, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, OneOf, Path, Query, Route, UploadFile,",
-        "    serve,",
+        "    Api, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map, OneOf, Path,",
+        "    Query, Route, UploadFile, serve,",
         ")",
         "",
     ]
@@ -302,12 +318,9 @@ def generate(doc):
                 forms.add(ref_name(ref))  # a form's fields become Form inputs, not a model
     for name, schema in schemas.items():
         if "enum" in schema and "properties" not in schema:
-            # A string Enum class: a choice, named as its component.
-            values = schema["enum"]
-            if not all(isinstance(v, str) for v in values):
-                raise Unsupported(f"{name}: an enum of values other than strings")
+            # An Enum class: a choice, named as its component.
             parts.append("")
-            parts.append(f"comptime {name} = Enum[" + ", ".join(json.dumps(v) for v in [name] + values) + "]")
+            parts.append(f"comptime {name} = {choice_type(schema['enum'], name, name)}")
             parts.append("")
     for name, schema in schemas.items():
         if name in SKIP_SCHEMAS or name in forms or ("enum" in schema and "properties" not in schema):

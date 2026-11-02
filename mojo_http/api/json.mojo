@@ -39,7 +39,20 @@ fields) are skipped without recursion.
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 
-from .rules import HIGH, LOW, NO_DEFAULT, Choice, ModelField, expected, is_choice
+from .rules import (
+    HIGH,
+    LOW,
+    NO_DEFAULT,
+    Choice,
+    IntChoice,
+    ModelField,
+    Map,
+    StrMap,
+    expected,
+    expected_ints,
+    is_choice,
+    is_int_choice,
+)
 
 comptime K_OTHER = 0
 comptime K_STRING = 1
@@ -52,6 +65,8 @@ comptime K_NONE = 7
 comptime K_MODEL = 8
 comptime K_FIELD = 9
 comptime K_CHOICE = 10
+comptime K_INT_CHOICE = 11
+comptime K_MAP = 12
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -81,6 +96,10 @@ def kind[T: AnyType]() -> Int:
         return K_FIELD
     elif conforms_to(T, Choice):
         return K_CHOICE
+    elif conforms_to(T, IntChoice):
+        return K_INT_CHOICE
+    elif conforms_to(T, StrMap):
+        return K_MAP
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
     return K_OTHER
@@ -143,6 +162,10 @@ def zero[T: AnyType](addr: Int):
         zero[T.Value](addr + reflect[T].field_offset[index=0]())
     elif K == K_CHOICE and conforms_to(T, Choice):
         put(addr, T(String()))
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        put(addr, T(0))
+    elif K == K_MAP and conforms_to(T, StrMap):
+        put(addr, T())
     elif K == K_MODEL:
         comptime types = reflect[T].field_types()
         comptime for f in range(reflect[T].field_count()):
@@ -235,6 +258,21 @@ def encode[T: AnyType](ref v: T, mut out: String):
         encode(reflect[T].field_ref[0](v), out)
     elif K == K_CHOICE and conforms_to(T, Choice):
         encode(reflect[T].field_ref[0](v), out)
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        encode(reflect[T].field_ref[0](v), out)
+    elif K == K_MAP and conforms_to(T, StrMap):
+        # Map is the one StrMap: its value type is T.Value.
+        ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
+        out += "{"
+        var first = True
+        for entry in m.items.items():
+            if not first:
+                out += ","
+            first = False
+            write_string(entry.key, out)
+            out += ":"
+            encode(entry.value, out)
+        out += "}"
     elif K == K_MODEL:
         comptime names = reflect[T].field_names()
         out += "{"
@@ -288,6 +326,14 @@ def choice_error[T: Choice](loc: StringSpan, input: StringSpan) -> String:
     """A value that isn't one of T's: Pydantic's `enum` error for a named
     choice (an Enum class), `literal_error` for an inline one (Literal)."""
     var want = expected[T]()
+    var type: StaticString = "enum" if T.choice_name.byte_length() > 0 else "literal_error"
+    return error_ctx(type, loc, String("Input should be ", want), input, String('"expected":', quote(want)))
+
+
+def int_choice_error[T: IntChoice](loc: StringSpan, input: StringSpan) -> String:
+    """A value that isn't one of T's integers: `enum` for an IntEnum,
+    `literal_error` for an IntOneOf."""
+    var want = expected_ints[T]()
     var type: StaticString = "enum" if T.choice_name.byte_length() > 0 else "literal_error"
     return error_ctx(type, loc, String("Input should be ", want), input, String('"expected":', quote(want)))
 
@@ -497,6 +543,12 @@ struct JsonReader(Movable):
     def push(mut self, name: StaticString):
         self._loc.append(Int(name.unsafe_ptr()))
         self._loc.append(name.byte_length())
+
+    @always_inline
+    def push_key(mut self, addr: Int, n: Int):
+        """An object's key (a Map's): its text must outlive the push."""
+        self._loc.append(addr)
+        self._loc.append(n)
 
     @always_inline
     def push(mut self, index: Int):
@@ -980,6 +1032,57 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             decode[E](r, Int(slot))
             put(addr, Optional[E](slot.unsafe_take_pointee()))
             slot.unsafe_free()
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        # Read as an Int is (lax), then one of the values; one error either way.
+        var before = len(r.errors)
+        var slot = unsafe_alloc[Int](1)
+        decode[Int](r, Int(slot))
+        var v = slot.unsafe_take_pointee()
+        slot.unsafe_free()
+        if not r.fatal and (len(r.errors) > before or not is_int_choice[T](v)):
+            while len(r.errors) > before:
+                _ = r.errors.pop()
+            r.errors.append(int_choice_error[T](r.loc(), r.raw(start)))
+        put(addr, T(v))
+    elif K == K_MAP and conforms_to(T, StrMap):
+        comptime V = T.Value
+        var m = Map[V]()  # (Map is the one StrMap)
+        if c != 0x7B:
+            r.skip()
+            if not r.fatal:
+                r.errors.append(error_json("dict_type", r.loc(), "Input should be a valid dictionary", r.raw(start)))
+            put(addr, m^)
+            return
+        r.i += 1
+        r.ws()
+        if r.peek() == 0x7D:
+            r.i += 1
+            put(addr, m^)
+            return
+        var slot = unsafe_alloc[V](1)
+        r.depth += 1
+        while True:
+            r.ws()
+            if r.peek() != 0x22:
+                r.fail("Expecting property name enclosed in double quotes")
+                break
+            var key = r.string()
+            if r.fatal:
+                break
+            r.ws()
+            if r.peek() != 0x3A:
+                r.fail("Expecting ':' delimiter")
+                break
+            r.i += 1
+            r.push_key(Int(key.unsafe_ptr()), key.byte_length())
+            decode[V](r, Int(slot))
+            r.pop()
+            m.items[key^] = slot.unsafe_take_pointee()
+            if r.fatal or r.next_item(0x7D) != 1:
+                break
+        r.depth -= 1
+        slot.unsafe_free()
+        put(addr, m^)
     elif K == K_CHOICE and conforms_to(T, Choice):
         if c == 0x22:
             var s = r.string()

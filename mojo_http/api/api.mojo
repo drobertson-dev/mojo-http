@@ -76,10 +76,12 @@ from .json import (
     K_INT,
     K_STRING,
     K_CHOICE,
+    K_INT_CHOICE,
     JsonReader,
     bound_error,
     chars,
     choice_error,
+    int_choice_error,
     decode,
     detail_json,
     drop,
@@ -95,7 +97,22 @@ from .json import (
     span,
     zero,
 )
-from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, Enum, Field, OneOf, is_choice
+from .rules import (
+    HIGH,
+    LOW,
+    NO_DEFAULT,
+    Checked,
+    Choice,
+    Enum,
+    Field,
+    IntChoice,
+    IntEnum,
+    IntOneOf,
+    Map,
+    OneOf,
+    is_choice,
+    is_int_choice,
+)
 from .schema import (
     HTTP_VALIDATION_ERROR,
     constraint_keys,
@@ -993,6 +1010,16 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         if not is_choice[T](raw):
             errors.append(choice_error[T](_loc(where, name, index), quote(raw)))
         put(addr, T(String(raw)))
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        # An integer's text ("2", "02", "2.0"), then one of the values.
+        var v = parse_int(raw)
+        if not v:
+            var f = parse_float(raw)
+            if f and f.value() == f.value() and Float64(Int(f.value())) == f.value():
+                v = Int(f.value())
+        if not v or not is_int_choice[T](v.value()):
+            errors.append(int_choice_error[T](_loc(where, name, index), quote(raw)))
+        put(addr, T(v.or_else(0)))
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmutAnyOrigin].Element
         comptime if conforms_to(E, Copyable):

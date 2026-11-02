@@ -2,14 +2,14 @@
 inputs suite of tests/api/api_check.py (`--suite inputs`): defaults and
 constraints on query, header, cookie and form inputs and on a model's
 fields, cookies, forms, file uploads, enums (an Enum class and Literal),
-and an async route.
+an async route, integer enums (IntEnum and Literal) and dictionaries.
 
     uv run --with fastapi==0.162.0 --with uvicorn==0.54.0 --with python-multipart==0.0.33 \
         uvicorn --app-dir tests/api fastapi_inputs_app:app --port 8001
 """
 
 import asyncio
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import Annotated, Literal, Optional
 
 from fastapi import Cookie, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
@@ -87,6 +87,24 @@ class Shirt(BaseModel):
 class ColorOut(BaseModel):
     color: Color
     size: Literal["s", "m"]
+
+
+class Priority(IntEnum):
+    low = 1
+    mid = 2
+    high = 3
+
+
+class Task(BaseModel):
+    priority: Priority
+    level: Literal[1, 2, 3]
+    scores: dict[str, int]
+    tags: dict[str, list[str]] = {}
+
+
+class Picked(BaseModel):
+    priority: Priority
+    level: Literal[1, 2]
 
 
 class Doubled(BaseModel):
@@ -173,3 +191,13 @@ async def later(n: int, wait_ms: Annotated[int, Query(ge=0, le=100)] = 5):
     if n < 0:
         raise HTTPException(status_code=400, detail="n must not be negative")
     return Doubled(n=n, doubled=2 * n)
+
+
+@app.get("/pick/{priority}", response_model=Picked, summary="Pick")
+def pick(priority: Priority, level: Annotated[Literal[1, 2], Query()] = 1):
+    return Picked(priority=priority, level=level)
+
+
+@app.post("/tasks", response_model=Task, summary="Create Task")
+def create_task(task: Task):
+    return task

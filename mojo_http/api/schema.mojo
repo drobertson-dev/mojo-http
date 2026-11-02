@@ -7,6 +7,8 @@ from .json import (
     K_BOOL,
     K_CHOICE,
     K_FIELD,
+    K_INT_CHOICE,
+    K_MAP,
     K_FLOAT,
     K_INT,
     K_LIST,
@@ -20,7 +22,7 @@ from .json import (
     parse_int,
     quote,
 )
-from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, ModelField
+from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, IntChoice, ModelField, StrMap
 
 
 struct Schemas(Copyable):
@@ -156,7 +158,7 @@ def default_json[FT: Checked, V: AnyType]() -> String:
         return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
     elif K == K_STRING or K == K_CHOICE:
         return quote(FT.fallback)
-    elif K == K_INT:
+    elif K == K_INT or K == K_INT_CHOICE:
         return String(parse_int(FT.fallback).or_else(0))
     elif K == K_FLOAT:
         return String(parse_float(FT.fallback).or_else(0.0))
@@ -218,6 +220,23 @@ def schema[T: AnyType](mut s: Schemas) -> String:
             if not known:
                 s.add(key, name.copy(), String('{"type":"string","enum":[', values, '],"title":', quote(name), "}"))
             return String('{"$ref":"#/components/schemas/', name, '"}')
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        var values = String()
+        for i in range(T.count()):
+            values += String("," if i > 0 else "", T.choice(i))
+        comptime if T.choice_name.byte_length() == 0:
+            return String('{"enum":[', values, '],"type":"integer"}')
+        else:
+            var key = String(reflect[T].name())
+            var name = String(T.choice_name)
+            var known = False
+            for i in range(len(s._keys)):
+                known = known or s._keys[i] == key
+            if not known:
+                s.add(key, name.copy(), String('{"type":"integer","enum":[', values, '],"title":', quote(name), "}"))
+            return String('{"$ref":"#/components/schemas/', name, '"}')
+    elif K == K_MAP and conforms_to(T, StrMap):
+        return String('{"additionalProperties":', schema[T.Value](s), ',"type":"object"}')
     elif K == K_FIELD and conforms_to(T, ModelField):
         # The value's schema, with the field's constraints and default.
         var sch = inject(schema[T.Value](s), constraint_keys[T, T.Value]())
