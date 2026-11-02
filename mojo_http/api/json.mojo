@@ -37,6 +37,9 @@ fields) are skipped without recursion.
 """
 
 from std.memory.alloc import unsafe_alloc
+from std.os import abort
+
+from .rules import HIGH, LOW, NO_DEFAULT, ModelField
 
 comptime K_OTHER = 0
 comptime K_STRING = 1
@@ -47,6 +50,7 @@ comptime K_LIST = 5
 comptime K_OPTIONAL = 6
 comptime K_NONE = 7
 comptime K_MODEL = 8
+comptime K_FIELD = 9
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -72,6 +76,8 @@ def kind[T: AnyType]() -> Int:
         return K_LIST
     elif base == "Optional" and conforms_to(T, Iterable):
         return K_OPTIONAL
+    elif conforms_to(T, ModelField):
+        return K_FIELD
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
     return K_OTHER
@@ -130,6 +136,8 @@ def zero[T: AnyType](addr: Int):
         comptime E = T.IteratorType[ImmutAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             put(addr, Optional[E](None))
+    elif K == K_FIELD and conforms_to(T, ModelField):
+        zero[T.Value](addr + reflect[T].field_offset[index=0]())
     elif K == K_MODEL:
         comptime types = reflect[T].field_types()
         comptime for f in range(reflect[T].field_count()):
@@ -218,6 +226,8 @@ def encode[T: AnyType](ref v: T, mut out: String):
                 encode(o[].value(), out)
             else:
                 out += "null"
+    elif K == K_FIELD and conforms_to(T, ModelField):
+        encode(reflect[T].field_ref[0](v), out)
     elif K == K_MODEL:
         comptime names = reflect[T].field_names()
         out += "{"
@@ -245,6 +255,94 @@ def to_json[T: AnyType](ref v: T) -> String:
 def error_json(type: StringSpan, loc: StringSpan, msg: StringSpan, input: StringSpan) -> String:
     """One validation error, as FastAPI writes it."""
     return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","input":', input, "}")
+
+
+def error_ctx(type: StringSpan, loc: StringSpan, msg: StringSpan, input: StringSpan, ctx: StringSpan) -> String:
+    """One validation error with its context (a constraint's bound)."""
+    return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","input":', input, ',"ctx":{', ctx, "}}")
+
+
+def bound_error(type: StringSpan, words: StringSpan, key: StringSpan, b: Int, float: Bool, loc: StringSpan, input: StringSpan) -> String:
+    """A number past one of its bounds: Pydantic's error (the bound as an
+    integer in the message, as the value's type in the context)."""
+    var shown = String(Float64(b)) if float else String(b)
+    return error_ctx(type, loc, String("Input should be ", words, " ", b), input, String('"', key, '":', shown))
+
+
+def length_error(short: Bool, n: Int, loc: StringSpan, input: StringSpan) -> String:
+    """A string shorter or longer than its bounds: Pydantic's error."""
+    var s = "" if n == 1 else "s"
+    if short:
+        return error_ctx("string_too_short", loc, String("String should have at least ", n, " character", s), input, String('"min_length":', n))
+    return error_ctx("string_too_long", loc, String("String should have at most ", n, " character", s), input, String('"max_length":', n))
+
+
+def chars(s: StringSpan) -> Int:
+    """The characters (code points) of UTF-8 text."""
+    var n = 0
+    for b in s.as_bytes():
+        if (b & 0xC0) != 0x80:
+            n += 1
+    return n
+
+
+def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start: Int):
+    """FT's constraints on the V just decoded, without an error, at `addr`
+    from the input at `start`."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            ref o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]
+            if o:
+                _check_field[FT, E](r, Int(Pointer(to=o.value())), start)
+    elif K == K_INT or K == K_FLOAT:
+        comptime float = K == K_FLOAT
+        var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=addr)[] if float else Float64(0)
+        var i = 0 if float else Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+        var loc = r.loc()
+        var input = r.raw(start)
+        comptime if FT.above != LOW:
+            if (f <= Float64(FT.above)) if float else (i <= FT.above):
+                r.errors.append(bound_error("greater_than", "greater than", "gt", FT.above, float, loc, input))
+                return
+        comptime if FT.at_least != LOW:
+            if (f < Float64(FT.at_least)) if float else (i < FT.at_least):
+                r.errors.append(bound_error("greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, input))
+                return
+        comptime if FT.below != HIGH:
+            if (f >= Float64(FT.below)) if float else (i >= FT.below):
+                r.errors.append(bound_error("less_than", "less than", "lt", FT.below, float, loc, input))
+                return
+        comptime if FT.at_most != HIGH:
+            if (f > Float64(FT.at_most)) if float else (i > FT.at_most):
+                r.errors.append(bound_error("less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, input))
+                return
+    elif K == K_STRING:
+        var n = chars(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+        comptime if FT.shortest >= 0:
+            if n < FT.shortest:
+                r.errors.append(length_error(True, FT.shortest, r.loc(), r.raw(start)))
+                return
+        comptime if FT.longest >= 0:
+            if n > FT.longest:
+                r.errors.append(length_error(False, FT.longest, r.loc(), r.raw(start)))
+
+
+def _field_default[FT: ModelField](addr: Int):
+    """Initialize a Field with its default: a string field's is the string
+    itself, any other's is JSON. One that doesn't decode is a mistake in the
+    program, which stops."""
+    comptime V = FT.Value
+    var va = addr + reflect[FT].field_offset[index=0]()
+    comptime if kind[V]() == K_STRING:
+        put(va, String(FT.fallback))
+    else:
+        var r = JsonReader(FT.fallback)
+        decode[V](r, va)
+        r.finish()
+        if r.fatal or len(r.errors) > 0:
+            abort(String("mojo_http.api: a Field's default isn't a valid ", reflect[V].name(), " in JSON: ", FT.fallback))
 
 
 def detail_json(errors: List[String]) -> String:
@@ -867,6 +965,12 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             decode[E](r, Int(slot))
             put(addr, Optional[E](slot.unsafe_take_pointee()))
             slot.unsafe_free()
+    elif K == K_FIELD and conforms_to(T, ModelField):
+        var va = addr + reflect[T].field_offset[index=0]()
+        var before = len(r.errors)
+        decode[T.Value](r, va)
+        if not r.fatal and len(r.errors) == before:
+            _check_field[T, T.Value](r, va, start)
     elif K == K_MODEL:
         comptime N = reflect[T].field_count()
         comptime assert N <= 64, "mojo_http.api: a model has at most 64 fields"
@@ -926,11 +1030,23 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
                     break
         comptime for f in range(N):
             if seen & (1 << f) == 0:
-                comptime if kind[types[f]]() != K_OPTIONAL:
-                    r.missing(materialize[names[f]](), start)
-                    while len(owner) < len(r.errors) - first:
-                        owner.append(f)
-                zero[types[f]](addr + reflect[T].field_offset[index=f]())
+                comptime FT = types[f]
+                var fa = addr + reflect[T].field_offset[index=f]()
+                comptime if kind[FT]() == K_FIELD and conforms_to(FT, ModelField):
+                    comptime if FT.fallback != NO_DEFAULT:
+                        _field_default[FT](fa)
+                    else:
+                        comptime if kind[FT.Value]() != K_OPTIONAL:
+                            r.missing(materialize[names[f]](), start)
+                            while len(owner) < len(r.errors) - first:
+                                owner.append(f)
+                        zero[FT](fa)
+                else:
+                    comptime if kind[FT]() != K_OPTIONAL:
+                        r.missing(materialize[names[f]](), start)
+                        while len(owner) < len(r.errors) - first:
+                            owner.append(f)
+                    zero[FT](fa)
         r.depth -= 1
         if len(owner) > 1:
             _by_field(r, first, owner)

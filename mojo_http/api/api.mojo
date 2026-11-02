@@ -73,12 +73,15 @@ from .json import (
     K_INT,
     K_STRING,
     JsonReader,
+    bound_error,
+    chars,
     decode,
     detail_json,
     drop,
     encode,
     error_json,
     kind,
+    length_error,
     parse_bool,
     parse_float,
     parse_int,
@@ -87,8 +90,13 @@ from .json import (
     span,
     zero,
 )
+from .rules import HIGH, LOW, NO_DEFAULT, Checked, Field
 from .schema import (
     HTTP_VALIDATION_ERROR,
+    constraint_keys,
+    default_json,
+    inject,
+    with_default,
     VALIDATION_ERROR,
     Schemas,
     schema,
@@ -108,11 +116,8 @@ comptime _STATE = 6
 comptime _COOKIE = 7
 comptime _FORM = 8
 
-comptime NO_DEFAULT = "\x00no default"
-"""An input's `default` when it has none: then it's required, unless it is
-an `Optional` (None)."""
-comptime _LOW = Int.MIN
-comptime _HIGH = Int.MAX
+comptime _LOW = LOW
+comptime _HIGH = HIGH
 
 
 # ---------------------------------------------------------------- inputs
@@ -124,22 +129,6 @@ trait Input:
 
     comptime Value: Copyable & Deinitable
     comptime source: Int
-
-
-trait Checked:
-    """An input with FastAPI's `default` and constraints, as its parameters
-    say (`Query[Int, default="10", ge=1, le=100]`): `ge`, `gt`, `le`, `lt`
-    (integers) for a number; `min_length`, `max_length` for a string, in
-    characters. A value that breaks one gets Pydantic's error; the default
-    is text, read as the input's type, and checked when the route is added."""
-
-    comptime fallback: StaticString
-    comptime at_least: Int
-    comptime above: Int
-    comptime at_most: Int
-    comptime below: Int
-    comptime shortest: Int
-    comptime longest: Int
 
 
 @fieldwise_init
@@ -645,27 +634,6 @@ def _last(fields: _Query, name: StringSpan) -> Optional[String]:
     return None
 
 
-def _chars(s: StringSpan) -> Int:
-    """The characters (code points) of UTF-8 text."""
-    var n = 0
-    for b in s.as_bytes():
-        if (b & 0xC0) != 0x80:
-            n += 1
-    return n
-
-
-def _error_ctx(type: StringSpan, loc: String, msg: String, input: String, ctx: String) -> String:
-    var e = error_json(type, loc, msg, input)
-    return String(e[byte = 0 : e.byte_length() - 1], ',"ctx":{', ctx, "}}")
-
-
-def _bound(mut errors: List[String], type: StringSpan, words: StringSpan, key: StringSpan, b: Int, float: Bool, loc: String, text: StringSpan):
-    """One number constraint broken: Pydantic's error (the bound as an
-    integer in the message, as the field's type in the context)."""
-    var shown = String(Float64(b)) if float else String(b)
-    errors.append(_error_ctx(type, loc, String("Input should be ", words, " ", b), quote(text), String('"', key, '":', shown)))
-
-
 def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, name: StringSpan, mut errors: List[String]):
     """FT's constraints on the V just read from `text` without an error."""
     comptime K = kind[V]()
@@ -677,39 +645,32 @@ def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, n
         comptime float = K == K_FLOAT
         var v = parse_float(text).or_else(0.0) if float else Float64(parse_int(text).or_else(0))
         var iv = parse_int(text).or_else(0)
+        var input = quote(text)
         comptime if FT.above != _LOW:
             if (v <= Float64(FT.above)) if float else (iv <= FT.above):
-                _bound(errors, "greater_than", "greater than", "gt", FT.above, float, loc, text)
+                errors.append(bound_error("greater_than", "greater than", "gt", FT.above, float, loc, input))
                 return
         comptime if FT.at_least != _LOW:
             if (v < Float64(FT.at_least)) if float else (iv < FT.at_least):
-                _bound(errors, "greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, text)
+                errors.append(bound_error("greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, input))
                 return
         comptime if FT.below != _HIGH:
             if (v >= Float64(FT.below)) if float else (iv >= FT.below):
-                _bound(errors, "less_than", "less than", "lt", FT.below, float, loc, text)
+                errors.append(bound_error("less_than", "less than", "lt", FT.below, float, loc, input))
                 return
         comptime if FT.at_most != _HIGH:
             if (v > Float64(FT.at_most)) if float else (iv > FT.at_most):
-                _bound(errors, "less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, text)
+                errors.append(bound_error("less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, input))
                 return
     elif K == K_STRING:
-        var n = _chars(text)
+        var n = chars(text)
         comptime if FT.shortest >= 0:
             if n < FT.shortest:
-                errors.append(_error_ctx(
-                    "string_too_short", _loc(where, name, -1),
-                    String("String should have at least ", FT.shortest, " character", "" if FT.shortest == 1 else "s"),
-                    quote(text), String('"min_length":', FT.shortest),
-                ))
+                errors.append(length_error(True, FT.shortest, _loc(where, name, -1), quote(text)))
                 return
         comptime if FT.longest >= 0:
             if n > FT.longest:
-                errors.append(_error_ctx(
-                    "string_too_long", _loc(where, name, -1),
-                    String("String should have at most ", FT.longest, " character", "" if FT.longest == 1 else "s"),
-                    quote(text), String('"max_length":', FT.longest),
-                ))
+                errors.append(length_error(False, FT.longest, _loc(where, name, -1), quote(text)))
 
 
 def _input[FT: Checked, V: AnyType](text: Optional[String], where: StaticString, name: StringSpan, mut errors: List[String], addr: Int):
@@ -1017,67 +978,6 @@ def _has_inputs[R: AnyType]() -> Bool:
     return False
 
 
-def _constraint_keys[FT: Checked, V: AnyType]() -> String:
-    """FT's constraints as JSON Schema keys (one order everywhere; FastAPI's
-    varies between parameters and form bodies, which means nothing)."""
-    comptime K = kind[V]()
-    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return _constraint_keys[FT, V.IteratorType[ImmutAnyOrigin].Element]()
-    var out = String()
-    comptime if K == K_STRING:
-        comptime if FT.shortest >= 0:
-            out += String(',"minLength":', FT.shortest)
-        comptime if FT.longest >= 0:
-            out += String(',"maxLength":', FT.longest)
-    elif K == K_INT or K == K_FLOAT:
-        comptime if FT.at_least != _LOW:
-            out += String(',"minimum":', FT.at_least)
-        comptime if FT.at_most != _HIGH:
-            out += String(',"maximum":', FT.at_most)
-        comptime if FT.above != _LOW:
-            out += String(',"exclusiveMinimum":', FT.above)
-        comptime if FT.below != _HIGH:
-            out += String(',"exclusiveMaximum":', FT.below)
-    if out.byte_length() > 0:
-        return String(out[byte=1:])
-    return out^
-
-
-def _default_json[FT: Checked, V: AnyType]() -> String:
-    """FT's default as JSON, empty if it has none."""
-    comptime if FT.fallback == NO_DEFAULT:
-        return String()
-    comptime K = kind[V]()
-    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return _default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
-    elif K == K_STRING:
-        return quote(FT.fallback)
-    elif K == K_INT:
-        return String(parse_int(FT.fallback).or_else(0))
-    elif K == K_FLOAT:
-        return String(parse_float(FT.fallback).or_else(0.0))
-    elif K == K_BOOL:
-        return "true" if parse_bool(FT.fallback).or_else(False) else "false"
-    return String()
-
-
-def _inject(schema: String, keys: String) -> String:
-    """`keys` added to a schema: inside its first alternative if it is an
-    anyOf (an Optional's), else at its end."""
-    if keys.byte_length() == 0:
-        return schema
-    if schema.startswith('{"anyOf":['):
-        var close = schema.find("}")
-        return String(schema[byte=:close], ",", keys, schema[byte=close:])
-    return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")
-
-
-def _with_default(schema: String, default: String) -> String:
-    if default.byte_length() == 0:
-        return schema
-    return String(schema[byte = 0 : schema.byte_length() - 1], ',"default":', default, "}")
-
-
 def _required[FT: Input]() -> Bool:
     """Whether an input must be given: not an Optional, and no default."""
     comptime if conforms_to(FT, Checked):
@@ -1102,8 +1002,8 @@ def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String):
                         "query" if source == _QUERY else ("header" if source == _HEADER else "cookie")
                     )
                     var required = source == _PATH or _required[FT]()
-                    var sch = _inject(schema[FT.Value](s), _constraint_keys[FT, FT.Value]())
-                    sch = _with_default(sch, _default_json[FT, FT.Value]())
+                    var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
+                    sch = with_default(sch, default_json[FT, FT.Value]())
                     if out.byte_length() > 0:
                         out += ","
                     out += String(
@@ -1125,8 +1025,8 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
         comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
             comptime if FT.source == _FORM:
                 var name = materialize[names[i]]()
-                var sch = _inject(schema[FT.Value](s), _constraint_keys[FT, FT.Value]())
-                sch = with_title(_with_default(sch, _default_json[FT, FT.Value]()), title(name))
+                var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
+                sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
                 props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
                 if _required[FT]():
                     required += String("," if required.byte_length() > 0 else "", quote(name))

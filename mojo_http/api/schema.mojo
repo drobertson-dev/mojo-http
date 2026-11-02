@@ -5,6 +5,7 @@ FastAPI document read this one."""
 
 from .json import (
     K_BOOL,
+    K_FIELD,
     K_FLOAT,
     K_INT,
     K_LIST,
@@ -13,8 +14,12 @@ from .json import (
     K_OPTIONAL,
     K_STRING,
     kind,
+    parse_bool,
+    parse_float,
+    parse_int,
     quote,
 )
+from .rules import HIGH, LOW, NO_DEFAULT, Checked, ModelField
 
 
 struct Schemas(Copyable):
@@ -115,6 +120,67 @@ def with_title(schema: String, title: StringSpan) -> String:
     return out^
 
 
+def constraint_keys[FT: Checked, V: AnyType]() -> String:
+    """FT's constraints as JSON Schema keys (one order everywhere; FastAPI's
+    varies between parameters and form bodies, which means nothing)."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        return constraint_keys[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+    var out = String()
+    comptime if K == K_STRING:
+        comptime if FT.shortest >= 0:
+            out += String(',"minLength":', FT.shortest)
+        comptime if FT.longest >= 0:
+            out += String(',"maxLength":', FT.longest)
+    elif K == K_INT or K == K_FLOAT:
+        comptime if FT.at_least != LOW:
+            out += String(',"minimum":', FT.at_least)
+        comptime if FT.at_most != HIGH:
+            out += String(',"maximum":', FT.at_most)
+        comptime if FT.above != LOW:
+            out += String(',"exclusiveMinimum":', FT.above)
+        comptime if FT.below != HIGH:
+            out += String(',"exclusiveMaximum":', FT.below)
+    if out.byte_length() > 0:
+        return String(out[byte=1:])
+    return out^
+
+
+def default_json[FT: Checked, V: AnyType]() -> String:
+    """FT's default as JSON, empty if it has none."""
+    comptime if FT.fallback == NO_DEFAULT:
+        return String()
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+    elif K == K_STRING:
+        return quote(FT.fallback)
+    elif K == K_INT:
+        return String(parse_int(FT.fallback).or_else(0))
+    elif K == K_FLOAT:
+        return String(parse_float(FT.fallback).or_else(0.0))
+    elif K == K_BOOL:
+        return "true" if parse_bool(FT.fallback).or_else(False) else "false"
+    return String(FT.fallback)  # a list's or a model's: JSON already
+
+
+def inject(schema: String, keys: String) -> String:
+    """`keys` added to a schema: inside its first alternative if it is an
+    anyOf (an Optional's), else at its end."""
+    if keys.byte_length() == 0:
+        return schema
+    if schema.startswith('{"anyOf":['):
+        var close = schema.find("}")
+        return String(schema[byte=:close], ",", keys, schema[byte=close:])
+    return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")
+
+
+def with_default(schema: String, default: String) -> String:
+    if default.byte_length() == 0:
+        return schema
+    return String(schema[byte = 0 : schema.byte_length() - 1], ',"default":', default, "}")
+
+
 def schema[T: AnyType](mut s: Schemas) -> String:
     """The JSON Schema of `T`; a model becomes a reference, with its own
     schema added to `s`."""
@@ -135,10 +201,22 @@ def schema[T: AnyType](mut s: Schemas) -> String:
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmutAnyOrigin].Element
         return String('{"anyOf":[', schema[E](s), ',{"type":"null"}]}')
+    elif K == K_FIELD and conforms_to(T, ModelField):
+        # The value's schema, with the field's constraints and default.
+        var sch = inject(schema[T.Value](s), constraint_keys[T, T.Value]())
+        return with_default(sch, default_json[T, T.Value]())
     elif K == K_MODEL:
         return String('{"$ref":"#/components/schemas/', component[T](s), '"}')
     else:
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+
+
+def _required[T: AnyType]() -> Bool:
+    """Whether a model's field must be given: not an Optional, nor a Field
+    with a default or of an Optional."""
+    comptime if kind[T]() == K_FIELD and conforms_to(T, ModelField):
+        return T.fallback == NO_DEFAULT and kind[T.Value]() != K_OPTIONAL
+    return kind[T]() != K_OPTIONAL
 
 
 def component[T: AnyType](mut s: Schemas) -> String:
@@ -172,7 +250,7 @@ def component[T: AnyType](mut s: Schemas) -> String:
         props += quote(fname)
         props += ":"
         props += with_title(schema[types[f]](s), title(fname))
-        comptime if kind[types[f]]() != K_OPTIONAL:
+        if _required[types[f]]():
             if required.byte_length() > 0:
                 required += ","
             required += quote(fname)

@@ -455,6 +455,206 @@
    "x_count": 0
   }
  },
+ "product": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "pen",
+   "price": 1.5,
+   "stock": 3,
+   "tags": [
+    "office"
+   ],
+   "note": "blue"
+  }
+ },
+ "product, defaults": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "pen",
+   "price": 2.0,
+   "stock": 0,
+   "tags": [],
+   "note": null
+  }
+ },
+ "product, constraints broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "String should have at least 1 character",
+     "input": "",
+     "ctx": {
+      "min_length": 1
+     }
+    },
+    {
+     "type": "greater_than",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be greater than 0",
+     "input": 0,
+     "ctx": {
+      "gt": 0.0
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "body",
+      "stock"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": -1,
+     "ctx": {
+      "ge": 0
+     }
+    },
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "note"
+     ],
+     "msg": "String should have at most 5 characters",
+     "input": "too long",
+     "ctx": {
+      "max_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "product, at the bounds": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "x",
+   "price": 1000.0,
+   "stock": 0,
+   "tags": [],
+   "note": "12345"
+  }
+ },
+ "product, past the top": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "String should have at most 20 characters",
+     "input": "nnnnnnnnnnnnnnnnnnnnn",
+     "ctx": {
+      "max_length": 20
+     }
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be less than or equal to 1000",
+     "input": "1000.5",
+     "ctx": {
+      "le": 1000.0
+     }
+    }
+   ]
+  }
+ },
+ "product, wrong types and missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "price": "cheap",
+      "stock": 1.5,
+      "tags": "x"
+     }
+    },
+    {
+     "type": "float_parsing",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be a valid number, unable to parse string as a number",
+     "input": "cheap"
+    },
+    {
+     "type": "int_from_float",
+     "loc": [
+      "body",
+      "stock"
+     ],
+     "msg": "Input should be a valid integer, got a number with a fractional part",
+     "input": 1.5
+    },
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "product, characters, not bytes": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "é",
+   "price": 1.0,
+   "stock": 0,
+   "tags": [],
+   "note": "ééééé"
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -689,6 +889,44 @@
        }
       }
      }
+    },
+    "/products": {
+     "post": {
+      "summary": "Create Product",
+      "operationId": "create_product_products_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Product"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "201": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/StoredProduct"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -806,6 +1044,54 @@
       ],
       "title": "Login"
      },
+     "Product": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "maxLength": 20,
+        "minLength": 1,
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "maximum": 1000.0,
+        "exclusiveMinimum": 0.0,
+        "title": "Price"
+       },
+       "stock": {
+        "type": "integer",
+        "minimum": 0.0,
+        "title": "Stock",
+        "default": 0
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags",
+        "default": []
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string",
+          "maxLength": 5
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "price"
+      ],
+      "title": "Product"
+     },
      "Session": {
       "properties": {
        "session_id": {
@@ -829,6 +1115,53 @@
        "session_id"
       ],
       "title": "Session"
+     },
+     "StoredProduct": {
+      "properties": {
+       "id": {
+        "type": "integer",
+        "title": "Id"
+       },
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "title": "Price"
+       },
+       "stock": {
+        "type": "integer",
+        "title": "Stock"
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "name",
+       "price",
+       "stock",
+       "tags"
+      ],
+      "title": "StoredProduct"
      },
      "ValidationError": {
       "properties": {

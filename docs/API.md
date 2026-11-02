@@ -73,6 +73,29 @@ most 64 fields; any other field type is a compile-time error.
 then `None`; any other field is required. Pydantic needs `= None` for this,
 which Mojo struct fields can't express.
 
+**Defaults and constraints** are Pydantic's `Field(...)`, as the field's
+type, since a Mojo struct field can't have a default:
+
+```mojo
+@fieldwise_init
+struct Product(Copyable):
+    var name: Field[String, min_length=1, max_length=20]
+    var price: Field[Float64, gt=0, le=1000]
+    var stock: Field[Int, default="0", ge=0]
+    var tags: Field[List[String], default="[]"]
+    var note: Field[Optional[String], max_length=5]
+```
+
+- **The value** is `p.price[]`, or `p.price.value`; a `Field` is made from
+  its value, so `Product("pen", 1.5, 3, tags^, Optional[String](None))`
+  works (a bare `None` takes one conversion too many). In JSON and the
+  document, it is the value itself.
+- **A default** is used when the field is absent: a string field's is the
+  text itself, any other's is JSON (`"0"`, `"[]"`). One that doesn't
+  decode stops the program the first time it's needed.
+- **Constraints** are the inputs' (below): `ge`, `gt`, `le`, `lt` and
+  `min_length`, `max_length`, with Pydantic's errors at `["body", "price"]`.
+
 **Decoding** follows Pydantic's lax mode, which is what FastAPI validates
 request bodies with:
 - an `Int` accepts an integral number, a float with no fractional part, a
@@ -245,11 +268,11 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 23 requests), checks
+A second suite, **inputs** (`--suite inputs`, 30 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
-- defaults and every constraint, at and past their bounds, with characters
-  counted rather than bytes;
+- defaults and every constraint, on inputs and on a model's fields, at and
+  past their bounds, with characters counted rather than bytes;
 - cookies: missing, repeated, quoted, escaped, a part with no name;
 - forms: urlencoded, multipart, empty fields, a JSON body sent instead;
 - a Latin-1 header.
@@ -286,7 +309,7 @@ it too. What the two share, as of 2026-11-01:
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
-| `Cookie`, `Form`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `Cookie`, `Form`, `Field`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -306,6 +329,7 @@ pixi run mojo build -I . server.mojo -o build/server
 
 **What it writes:**
 - a struct for each schema;
+- a model's property with a default or constraints as a `Field`;
 - a `Route` for each operation, with its response model and status, and
   its inputs: `Path`, `Query`, `Header` and `Cookie`, with their defaults
   and constraints (`Query[Int, default="10", ge=1]`), and a JSON `Body` or
@@ -325,10 +349,8 @@ errors, the document).
 FastAPI's own documents, builds and serves them, and requires each
 server's `/openapi.json` to equal FastAPI's. Both do.
 
-**Not supported:** enums, `oneOf`, dictionaries, non-integer bounds and
-constraints on a model's properties are reported, and generation stops. A
-model's property with a default becomes `Optional`, with the default in a
-comment, since a model has no defaults yet.
+**Not supported:** enums, `oneOf`, dictionaries and non-integer bounds are
+reported, and generation stops.
 
 ## Performance
 
@@ -354,9 +376,8 @@ CPU per request.
   stock compiler to lower an awaited function that raises
   (modular/modular#7257); mojo-native-http's `AsyncRoute` shows the shape
   ([above](#the-same-api-on-mojo-native-http)).
-- **Defaults and constraints on inputs only:** a model's fields have
-  neither yet. No enums, dictionaries, dates or UUIDs; integer bounds
-  only.
+- **No enums, dictionaries, dates or UUIDs;** bounds are integers, and a
+  list's length can't be constrained yet.
 - **No file uploads** yet (a multipart form's file parts are skipped), and
   one body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,

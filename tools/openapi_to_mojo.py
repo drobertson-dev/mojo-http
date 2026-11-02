@@ -17,13 +17,14 @@ checks that the generated server publishes the same document.
 
 What maps (docs/API.md lists the layer's types): string, integer, number,
 boolean, arrays, $ref to a schema (a struct), anyOf with null (Optional);
-an urlencoded form body's fields. A model's property that isn't required,
-or has a default, becomes Optional (the default is noted in a comment: a
-model has no defaults yet). Operation names come from FastAPI's operation
-ids (its function names: `read_item_items__item_id__get` -> ReadItem), or
-else from the summaries, so the operation ids come out the same. Enums,
-oneOf, dictionaries, non-integer bounds and constraints on a model's
-properties aren't supported yet: they are reported, and generation stops.
+an urlencoded form body's fields. A model's property with a default or
+constraints becomes a `Field[T, default=..., gt=...]`; one that isn't
+required and has no default, an Optional. Operation names come from
+FastAPI's operation ids (its function names:
+`read_item_items__item_id__get` -> ReadItem), or else from the summaries,
+so the operation ids come out the same. Enums, oneOf, dictionaries and
+non-integer bounds aren't supported yet: they are reported, and generation
+stops.
 Standard library only.
 """
 
@@ -98,14 +99,17 @@ def default_text(value, where):
     raise Unsupported(f"{where}: default {value!r}")
 
 
-def input_params(schema, where):
-    """An input's `default=` and constraint parameters, from its schema."""
+def input_params(schema, where, model=False):
+    """An input's, or a model field's, `default=` and constraint parameters,
+    from its schema. A model field's default that isn't a string is JSON."""
     inner = schema
     if "anyOf" in schema:
         inner = next((s for s in schema["anyOf"] if s.get("type") != "null"), {})
     params = []
     if "default" in schema and schema["default"] is not None:
-        params.append(f"default={json.dumps(default_text(schema['default'], where))}")
+        value = schema["default"]
+        text = value if isinstance(value, str) or not model else json.dumps(value, separators=(",", ":"))
+        params.append(f"default={json.dumps(default_text(value, where) if not model else text)}")
     for key, name in CONSTRAINTS.items():
         if key in inner:
             v = inner[key]
@@ -182,13 +186,13 @@ def model(name, schema):
         lines.append("    pass")
     for prop, sub in props.items():
         where = f"{name}.{prop}"
-        inner = next((s for s in sub.get("anyOf", []) if s.get("type") != "null"), sub)
-        for key in list(CONSTRAINTS) + ["pattern"]:
-            if key in inner:
-                raise Unsupported(f"{where}: {key} (a model's fields have no constraints yet)")
-        t = optional(sub, prop in required and "default" not in sub, where)
-        note = f"  # default: {json.dumps(sub['default'])}" if "default" in sub else ""
-        lines.append(f"    var {ident(prop, where)}: {t}{note}")
+        t, already = mojo_type(sub, where)
+        has_default = "default" in sub and sub["default"] is not None
+        if not already and (sub.get("default", 0) is None or (prop not in required and not has_default)):
+            t = f"Optional[{t}]"
+        params = input_params(sub, where, model=True)
+        field = f"Field[{', '.join([t] + params)}]" if params else t
+        lines.append(f"    var {ident(prop, where)}: {field}")
     return "\n".join(lines)
 
 
@@ -258,7 +262,7 @@ def generate(doc):
         "",
         "from std.sys import argv",
         "",
-        "from mojo_http.api import Api, Body, Cookie, Form, HTTPException, Header, Path, Query, Route, serve",
+        "from mojo_http.api import Api, Body, Cookie, Field, Form, HTTPException, Header, Path, Query, Route, serve",
         "",
     ]
     forms = set()

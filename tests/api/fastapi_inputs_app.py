@@ -1,6 +1,7 @@
 """tests/api/inputs_server.mojo written in FastAPI: the reference for the
 inputs suite of tests/api/api_check.py (`--suite inputs`): defaults and
-constraints on query, header, cookie and form inputs, cookies, and forms.
+constraints on query, header, cookie and form inputs and on a model's
+fields, cookies, and forms.
 
     uv run --with fastapi==0.162.0 --with uvicorn==0.54.0 --with python-multipart==0.0.33 \
         uvicorn --app-dir tests/api fastapi_inputs_app:app --port 8001
@@ -9,7 +10,7 @@ constraints on query, header, cookie and form inputs, cookies, and forms.
 from typing import Annotated, Optional
 
 from fastapi import Cookie, FastAPI, Form, Header, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Found(BaseModel):
@@ -33,6 +34,23 @@ class Login(BaseModel):
 class Agent(BaseModel):
     user_agent: str
     x_count: int
+
+
+class Product(BaseModel):
+    name: str = Field(min_length=1, max_length=20)
+    price: float = Field(gt=0, le=1000)
+    stock: int = Field(default=0, ge=0)
+    tags: list[str] = Field(default=[])
+    note: Optional[str] = Field(default=None, max_length=5)
+
+
+class StoredProduct(BaseModel):
+    id: int
+    name: str
+    price: float
+    stock: int
+    tags: list[str]
+    note: Optional[str] = None
 
 
 app = FastAPI(title="Inputs", version="1.0.0")
@@ -72,3 +90,8 @@ def read_agent(
     x_count: Annotated[int, Header(le=10)] = 0,
 ):
     return Agent(user_agent=user_agent, x_count=x_count)
+
+
+@app.post("/products", response_model=StoredProduct, status_code=201, summary="Create Product")
+def create_product(product: Product):
+    return StoredProduct(id=1, **product.model_dump())

@@ -87,9 +87,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   their inputs (`Path`, `Query`, `Header`, `Cookie`, `Form`, `Body`,
   `Depends`, `State`).
 - Defaults and constraints on inputs, as their parameters
-  (`Query[Int, default="10", ge=1, le=100]`), with Pydantic's errors;
-  urlencoded and multipart forms; cookies as Starlette parses them. A
-  second suite of 23 requests checks them against FastAPI.
+  (`Query[Int, default="10", ge=1, le=100]`), and on a model's fields
+  (`Field[Float64, gt=0]`, `Field[List[String], default="[]"]`), with
+  Pydantic's errors; urlencoded and multipart forms; cookies as Starlette
+  parses them. A second suite of 30 requests checks them against FastAPI.
 - JSON encoding and Pydantic-style lax decoding by compile-time
   reflection, with FastAPI's 422 errors (types, messages, locations, field
   order) and `HTTPException`.

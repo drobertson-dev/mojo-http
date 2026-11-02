@@ -14,7 +14,8 @@ examples/api_server.mojo, whose answers must be FastAPI's.
     python3 tests/api/api_check.py http://127.0.0.1:8000 --suite inputs
         the inputs suite instead: tests/api/inputs_server.mojo against
         tests/api/fastapi_inputs_app.py (fastapi_inputs_expected.json):
-        defaults and constraints, cookies, forms
+        defaults and constraints on inputs and on a model's fields,
+        cookies, forms
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -117,6 +118,14 @@ INPUT_CASES = [
     ("agent, defaults", "GET", "/agent", {"User-Agent": None}, None),
     ("agent, over the limit", "GET", "/agent", {"X-Count": "11", "User-Agent": "t"}, None),
     ("agent, Latin-1 header", "GET", "/agent", {"User-Agent": "caf\xe9"}, None),
+    ("product", "POST", "/products", JSON, '{"name":"pen","price":1.5,"stock":3,"tags":["office"],"note":"blue"}'),
+    ("product, defaults", "POST", "/products", JSON, '{"name":"pen","price":2}'),
+    ("product, constraints broken", "POST", "/products", JSON,
+     '{"name":"","price":0,"stock":-1,"note":"too long"}'),
+    ("product, at the bounds", "POST", "/products", JSON, '{"name":"x","price":1000,"stock":0,"note":"12345"}'),
+    ("product, past the top", "POST", "/products", JSON, '{"name":"' + "n" * 21 + '","price":"1000.5"}'),
+    ("product, wrong types and missing", "POST", "/products", JSON, '{"price":"cheap","stock":1.5,"tags":"x"}'),
+    ("product, characters, not bytes", "POST", "/products", JSON, '{"name":"\u00e9","price":1,"note":"\u00e9\u00e9\u00e9\u00e9\u00e9"}'),
 ]
 
 SUITES = {"items": (CASES, "fastapi_expected.json"), "inputs": (INPUT_CASES, "fastapi_inputs_expected.json")}

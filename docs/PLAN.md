@@ -51,7 +51,7 @@ Roughly in order of use to someone running it:
    - code generation (`tools/openapi_to_mojo.py`): enums, defaults,
      dictionaries, and help porting handler bodies;
    - async endpoints;
-   - defaults and constraints on a model's fields; enums, dictionaries;
+   - enums, dictionaries, list lengths;
    - file uploads (forms and cookies are done);
    - nested dependencies, and security schemes in the document.
 3. **Hardening:**
