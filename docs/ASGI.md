@@ -46,6 +46,10 @@ options:
 - **`--http2` / `--no-http2`:** HTTP/2, on by default.
 - **`--root-path PATH`:** where a proxy mounts the application, as in
   uvicorn.
+- **`--max-body BYTES`:** the largest request body the application may
+  receive, 1 MiB by default ([below](#what-the-application-sees)).
+  uvicorn has no such limit: an application that takes large uploads
+  needs it raised.
 - **`--proxy-headers` / `--no-proxy-headers`, `--forwarded-allow-ips
   LIST`:** take the client and scheme from a trusted proxy. On by default
   for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.

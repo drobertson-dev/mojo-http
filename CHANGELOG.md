@@ -90,12 +90,14 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (`Query[Int, default="10", ge=1, le=100]`), and on a model's fields
   (`Field[Float64, gt=0]`, `Field[List[String], default="[]"]`), with
   Pydantic's errors; urlencoded and multipart forms; file uploads
-  (`File[UploadFile]`, lists, bytes); enums, as an Enum class
-  (`Enum["Color", "red", ...]`, `IntEnum["Priority", 1, 2]`) or a Literal
+  (`File[UploadFile]`, lists, bytes), streamed and spooled to disk past
+  1 MiB as Starlette's are, with its limits and an `Api.max_upload`;
+  enums, as an Enum class (`Enum["Color", "red", ...]`,
+  `IntEnum["Priority", 1, 2]`) or a Literal
   (`OneOf["s", "m"]`, `IntOneOf[1, 2]`); objects of string keys (`Map[T]`);
   dates, datetimes and UUIDs (`Date`, `DateTime`, `UUID`), read as
   Pydantic reads them, Unix timestamps included, and checked against 394
-  of its answers; cookies as Starlette parses them. A second suite of 84
+  of its answers; cookies as Starlette parses them. A second suite of 87
   requests checks them against FastAPI.
 - `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->
   Out` and `__async def resolve(req) raises -> Self`, as in
@@ -171,8 +173,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   `examples/portable_api.mojo`, the same source as mojo-native-http's.
 - HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,
   `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
-  and `--access-log`. The scope's `client` is filled in, and `scheme` is
-  "https" over TLS. The proxy policy follows mojo-native-http's runner.
+  `--access-log`, and `--max-body` (1 MiB by default; uvicorn has no
+  limit, so large uploads need it raised). The scope's `client` is
+  filled in, and `scheme` is "https" over TLS. The proxy policy follows
+  mojo-native-http's runner.
 - ASGI WebSockets, over HTTP/1.1 and TLS: the protocol is mojo-http's
   own (the handshake checked before the application, framing, pings,
   limits, the closing handshake), the application's accept, messages and

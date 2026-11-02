@@ -1,0 +1,357 @@
+# Streamed multipart forms (mojo_http/api/api.mojo, `_Spool`): a body fed in
+# pieces of many sizes gives the parts it gives whole; a file past 1 MiB
+# goes to a temporary file, removed when the request is over; Starlette's
+# limits, in its words; and, over HTTP, a 3 MiB upload, the upload limit's
+# 413, and a client that leaves mid-upload (its file removed too).
+
+from std.os import listdir, remove
+from std.os.path import exists
+from std.tempfile import gettempdir
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+
+from mojo_http.api import Api, File, Form, Route, State, UploadFile
+from mojo_http.api.api import (
+    ERR_FORM,
+    _MAX_PART,
+    _S_BODY,
+    _Spool,
+    _close_spool,
+    _drop_stored,
+    _feed,
+    _spool_at,
+)
+from mojo_http.http import HttpServer
+from mojo_http.http.buffer import ByteBuf
+
+comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+from mojo_http.net import connect
+from mojo_http.runtime import Runtime, now_ns, sleep_ms
+
+
+def body_of(parts: List[String]) -> String:
+    var out = String()
+    for k in range(len(parts)):
+        out += "--XyZ\r\n"
+        out += parts[k]
+        out += "\r\n"
+    out += "--XyZ--\r\n"
+    return out^
+
+
+def text_part(name: String, value: String) -> String:
+    return String('Content-Disposition: form-data; name="', name, '"\r\n\r\n', value)
+
+
+def file_part(name: String, filename: String, value: String) -> String:
+    return String('Content-Disposition: form-data; name="', name, '"; filename="', filename, '"\r\nContent-Type: text/plain\r\n\r\n', value)
+
+
+def spool_new() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[_Spool](1)
+    p.unsafe_write(_Spool("XyZ", 1 << 30))
+    return Int(p)
+
+
+def fed(body: String, piece: Int) raises -> Int:
+    """A spool fed `body` in pieces of `piece` bytes, then its end."""
+    var s = spool_new()
+    var b = body.as_bytes()
+    var i = 0
+    while i < len(b):
+        var j = min(i + piece, len(b))
+        _feed(_spool_at(s)[], b[i:j])
+        i = j
+    ref sp = _spool_at(s)[]
+    if sp.state == _S_BODY:
+        _drop_stored(sp.current)
+    return s
+
+
+def summary(s: Int) raises -> String:
+    """The parts as text: name, file or not, filename, size, content."""
+    ref sp = _spool_at(s)[]
+    var out = String()
+    for k in range(len(sp.parts)):
+        ref p = sp.parts[k]
+        out += String(p.name, "|", p.file, "|", p.filename, "|")
+        if p.file:
+            ref f = sp.files[p.start]
+            var u = UploadFile(p.filename, p.content_type, f.size, f.data.copy(), f.path)
+            out += String(f.size, "|", StringSlice(unsafe_from_utf8=Span(u.read())))
+        else:
+            out += p.text
+        out += ";"
+    return out^
+
+
+def test_any_split_gives_the_same_parts() raises:
+    var parts: List[String] = [
+        text_part("title", "a report"),
+        file_part("file", "r.txt", "line one\r\n--XyZ is not a delimiter here\r\n-\r\n--Xy"),
+        text_part("note", ""),
+        file_part("empty", "", ""),
+        text_part("é", "ünïcode"),
+    ]
+    var body = String("preamble\r\n", body_of(parts), "epilogue")
+    var whole = fed(body, body.byte_length())
+    var expect = summary(whole)
+    assert_true(expect.startswith("title|False||a report;file|True|r.txt|"), expect)
+    for piece in [1, 2, 3, 4, 5, 7, 11, 16, 64]:
+        var s = fed(body, piece)
+        assert_equal(summary(s), expect, String("pieces of ", piece))
+        _close_spool(s)
+    _close_spool(whole)
+
+
+def test_an_unfinished_part_is_dropped() raises:
+    var body = String("--XyZ\r\n", text_part("a", "1"), "\r\n--XyZ\r\n", file_part("f", "f.bin", "no end"))
+    var s = fed(body, 5)
+    assert_equal(summary(s), "a|False||1;")
+    _close_spool(s)
+
+
+def test_past_a_mebibyte_to_disk() raises:
+    var big = String()
+    for k in range(3 * 1024 * 64):
+        big += String(k % 10) * 16  # 3 MiB of digits
+    var body = body_of([file_part("file", "big.txt", big), file_part("small", "s.txt", "tiny")])
+    var s = fed(body, 65536)
+    ref sp = _spool_at(s)[]
+    assert_equal(len(sp.files), 2)
+    var path = sp.files[0].path.copy()
+    assert_true(path.byte_length() > 0 and exists(path), path)
+    assert_equal(sp.files[0].size, big.byte_length())
+    assert_equal(len(sp.files[0].data), 0)
+    assert_equal(sp.files[1].path, "")  # small: in memory
+    var u = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path)
+    assert_false(u.in_memory())
+    var back = u.read()
+    assert_equal(len(back), big.byte_length())
+    assert_true(StringSlice(unsafe_from_utf8=Span(back)) == big)
+    _close_spool(s)
+    assert_false(exists(path))  # removed with the spool
+
+
+def test_starlettes_limits() raises:
+    var long = String("x") * (_MAX_PART + 1)
+    var s = fed(body_of([text_part("t", long)]), 65536)
+    assert_equal(_spool_at(s)[].error, ERR_FORM)
+    assert_equal(_spool_at(s)[].problem, "Part exceeded maximum size of 1024KB.")
+    _close_spool(s)
+    var many = List[String]()
+    for k in range(1001):
+        many.append(text_part(String("f", k), "v"))
+    s = fed(body_of(many), 4096)
+    assert_equal(_spool_at(s)[].problem, "Too many fields. Maximum number of fields is 1000.")
+    _close_spool(s)
+    var files = List[String]()
+    for k in range(1001):
+        files.append(file_part("f", String(k), "v"))
+    s = fed(body_of(files), 4096)
+    assert_equal(_spool_at(s)[].problem, "Too many files. Maximum number of files is 1000.")
+    _close_spool(s)
+    var ok = fed(body_of([text_part("t", String("x") * _MAX_PART)]), 65536)
+    assert_equal(_spool_at(ok)[].error, 0)  # exactly the limit
+    _close_spool(ok)
+
+
+# ------------------------------------------------------------ over HTTP
+
+
+@fieldwise_init
+struct Seen(Copyable, Defaultable):
+    var path: String
+
+    def __init__(out self):
+        self.path = String()
+
+
+@fieldwise_init
+struct Received(Copyable):
+    var title: String
+    var size: Int
+    var in_memory: Bool
+    var sum: Int
+
+
+struct Upload(Route):
+    comptime Out = Received
+    var title: Form[String]
+    var file: File[UploadFile]
+    var seen: State[Seen]
+
+    def handle(self) raises -> Received:
+        ref f = self.file.value
+        self.seen[].path = f.path.copy()
+        var total = 0
+        for b in f.read():
+            total = (total + Int(b)) % 1_000_003
+        return Received(self.title.value.copy(), f.size, f.in_memory(), total)
+
+
+struct ReadSeen(Route):
+    comptime Out = Seen
+    var seen: State[Seen]
+
+    def handle(self) raises -> Seen:
+        return self.seen[].copy()
+
+
+def start(max_upload: Int) raises -> HttpServer:
+    var api = Api[Seen](Seen(), title="Uploads")
+    api.max_upload = max_upload
+    api.post[Upload]("/up")
+    api.get[ReadSeen]("/seen")
+    return HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+
+
+@no_inline
+def alloc_buf() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[ByteBuf](1)
+    p.unsafe_write(ByteBuf(8192))
+    return Int(p)
+
+
+@no_inline
+def buf_room(addr: Int, n: Int) -> Int:
+    var b = BufPtr(unsafe_from_address=addr)
+    b[].reserve(n)
+    return b[].write_ptr()
+
+
+@no_inline
+def buf_writable(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].writable()
+
+
+@no_inline
+def buf_commit(addr: Int, n: Int):
+    BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def take_buf(addr: Int) -> String:
+    var p = BufPtr(unsafe_from_address=addr)
+    var s = p[].to_string()
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+    return s
+
+
+__async def exchange(port: Int, p: Int, n: Int, piece: Int, stop: Int) -> String:
+    """Send the `n` request bytes at `p` in pieces (only the first `stop`,
+    then close, if `stop` < n); read until the server closes."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    var i = 0
+    while i < stop:
+        var m = min(piece, stop - i)
+        _ = __await c.stream.write_all(p + i, m)
+        i += m
+    if stop < n:
+        _ = __await sleep_ms(100)
+        c.stream.close()
+        return "LEFT"
+    var buf = alloc_buf()
+    var deadline = now_ns() + 10_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def run(port: Int, req: String, piece: Int = 1 << 30, stop: Int = -1) -> String:
+    var rt = Runtime()
+    var n = req.byte_length()
+    var s = rt.block_on(exchange(port, Int(req.unsafe_ptr()), n, piece, n if stop < 0 else stop))
+    _ = req
+    return s
+
+
+def body(resp: String) -> String:
+    var at = resp.find("\r\n\r\n")
+    return String(resp[byte = at + 4 :]) if at >= 0 else resp
+
+
+def upload_request(content: String) -> String:
+    var b = body_of([text_part("title", "big"), file_part("file", "big.bin", content)])
+    return String(
+        "POST /up HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: ",
+        b.byte_length(),
+        "\r\n\r\n",
+        b,
+    )
+
+
+def spooled_files() raises -> Int:
+    var n = 0
+    for name in listdir(gettempdir().value()):
+        if name.startswith("mojo-http-upload-"):
+            n += 1
+    return n
+
+
+def test_a_large_upload_over_http() raises:
+    var before = spooled_files()
+    var server = start(1 << 30)
+    var p = server.port()
+    var content = String("0123456789abcdef") * (3 * 65536)  # 3 MiB
+    var total = 0
+    for b in content.as_bytes():
+        total = (total + Int(b)) % 1_000_003
+    var r = run(p, upload_request(content), piece=100_000)
+    var seen = body(run(p, "GET /seen HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
+    server.stop()
+    _ = server.join()
+    assert_true(r.startswith("HTTP/1.1 200 "), String(r[byte = 0 : min(200, r.byte_length())]))
+    assert_equal(body(r), String('{"title":"big","size":', content.byte_length(), ',"in_memory":false,"sum":', total, "}"))
+    assert_true(seen.find("mojo-http-upload-") >= 0, seen)  # it was spooled...
+    assert_equal(spooled_files(), before)  # ...and removed after
+
+
+def test_past_the_upload_limit() raises:
+    var server = start(1024 * 1024)
+    var p = server.port()
+    var r = run(p, upload_request(String("x") * (2 * 1024 * 1024)), piece=65536)
+    var small = run(p, upload_request("fits"))
+    server.stop()
+    _ = server.join()
+    assert_true(r.startswith("HTTP/1.1 413 "), String(r[byte = 0 : min(200, r.byte_length())]))
+    assert_true(small.startswith("HTTP/1.1 200 ") and '"size":4,"in_memory":true' in small, small)
+
+
+def test_a_client_that_leaves_mid_upload() raises:
+    var before = spooled_files()
+    var server = start(1 << 30)
+    var p = server.port()
+    var req = upload_request(String("y") * (3 * 1024 * 1024))
+    var left = run(p, req, piece=65536, stop=2 * 1024 * 1024)
+    var rt = Runtime()
+    var waited = 0
+    while waited < 2000 and spooled_files() != before:
+        _ = rt.block_on(pause())
+        waited += 50
+    var after = spooled_files()
+    var ok = run(p, upload_request("again"))
+    server.stop()
+    _ = server.join()
+    assert_equal(left, "LEFT")
+    assert_equal(after, before)  # its temporary file is gone
+    assert_true(ok.startswith("HTTP/1.1 200 "), ok)
+
+
+__async def pause() -> Int:
+    _ = __await sleep_ms(50)
+    return 0
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

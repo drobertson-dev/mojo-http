@@ -776,6 +776,38 @@
    ]
   }
  },
+ "upload, past the spool size": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "big",
+   "file": {
+    "filename": "big.bin",
+    "content_type": "application/octet-stream",
+    "size": 2621440
+   }
+  }
+ },
+ "upload, a field past 1 MiB": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Part exceeded maximum size of 1024KB."
+  }
+ },
+ "upload, 1001 fields": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Too many fields. Maximum number of fields is 1000."
+  }
+ },
  "uploads": {
   "status": 200,
   "content-type": "application/json",

@@ -15,7 +15,7 @@
 # --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded,
 # --ssl-certfile and --ssl-keyfile (HTTPS), --no-http2, --root-path,
 # --no-proxy-headers, --forwarded-allow-ips LIST, --access-log,
-# --loop auto|asyncio|uvloop.
+# --loop auto|asyncio|uvloop, --max-body BYTES (1 MiB by default).
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -27,7 +27,7 @@ from std.sys import argv, exit, stderr
 from mojo_http.asgi import serve_asgi
 from mojo_http.http import ServerConfig
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES]"
 
 
 def serve() raises:
@@ -97,6 +97,10 @@ def serve() raises:
             allowed = value
         elif arg == "--loop":
             loop = value
+        elif arg == "--max-body":
+            config.max_body = Int(value)
+            if config.max_body <= 0:
+                raise Error("--max-body takes a positive number of bytes")
         else:
             raise Error("unknown option " + arg + "\n" + USAGE)
     if len(positional) == 0:

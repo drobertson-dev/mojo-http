@@ -115,10 +115,11 @@ start() { # log-name env command...: a server in the background ($pid)
     perl -e "$WITH_ENV" "$RUN_ENV $envs" "$@" >"$LOGS/asgi-$name-server.log" 2>&1 &
     pid=$!
 }
-run() { # label log-name inline app app_dir port checker...
+run() { # label log-name inline app app_dir port checker... ($SERVER_OPTS: the server's own options)
     label=$1 name=$2 inline=$3 app=$4 dir=$5 port=$6
     shift 6
-    start "$name" "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=$inline" "$CONF/asgi_server" "$app" "$port" 2 "$dir"
+    # shellcheck disable=SC2086
+    start "$name" "MOJO_PYTHON_LIBRARY=$LIBPY PYTHONPATH=$SITE ASGI_INLINE=$inline" "$CONF/asgi_server" "$app" "$port" 2 "$dir" ${SERVER_OPTS:-}
     check "$label" "$name" "$port" "$@"
 }
 launched() { # label log-name port env app app_dir launcher-option... -- checker...
@@ -201,7 +202,10 @@ run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi
 run "api_check.py --exact (FastAPI)" fastapi "" fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
 run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))" --loops "$LOOPS"
 run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app tests/api $((PORT + 3)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" --exact
+# The inputs suite has a 2.5 MiB upload: past the bridge's 1 MiB default.
+SERVER_OPTS="--max-body 8388608"
 run "api_check.py --suite inputs --exact (FastAPI)" fastapi-inputs "" fastapi_inputs_app:app tests/api $((PORT + 17)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 17))" --suite inputs --exact
+SERVER_OPTS=
 
 # The launcher: FastAPI, processes (its default; the raw checks, since
 # api_check.py keeps state in the application and on Linux connections are
@@ -210,8 +214,9 @@ run "api_check.py --suite inputs --exact (FastAPI)" fastapi-inputs "" fastapi_in
 # one process killed once it serves (the supervisor must replace it).
 launched "launcher (FastAPI)" launch-fastapi $((PORT + 4)) "" fastapi_app:app tests/api -- \
     tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --exact
-launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 -- \
-    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2
+# With --max-body: the checker sends bodies of it, past the 1 MiB default.
+launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 --max-body 2097152 -- \
+    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2 --max-body 2097152
 launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app:app tests/asgi -- \
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2

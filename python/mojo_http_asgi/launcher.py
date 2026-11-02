@@ -66,6 +66,11 @@ def parser():
         help="the path the application is mounted at behind a proxy that strips it, as uvicorn's",
     )
     p.add_argument(
+        "--max-body", type=int, metavar="BYTES",
+        help="the largest request body the application may receive (default: 1 MiB); past it, 413. "
+        "uvicorn has no such limit: raise it for large uploads",
+    )
+    p.add_argument(
         "--proxy-headers", action=argparse.BooleanOptionalAction, default=True,
         help="take the client and scheme from X-Forwarded-For and X-Forwarded-Proto, from the peers in "
         "--forwarded-allow-ips (default: on, as in uvicorn)",
@@ -195,6 +200,10 @@ def main(argv=None):
         command.append("--no-http2")
     if args.root_path:
         command += ["--root-path", args.root_path]
+    if args.max_body is not None:
+        if args.max_body <= 0:
+            sys.exit("mojo-http: --max-body takes a positive number of bytes")
+        command += ["--max-body", str(args.max_body)]
     if not args.proxy_headers:
         command.append("--no-proxy-headers")
     if args.forwarded_allow_ips is not None:

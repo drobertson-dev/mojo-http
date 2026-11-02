@@ -51,7 +51,6 @@ Roughly in order of use to someone running it:
    - code generation (`tools/openapi_to_mojo.py`): help porting handler
      bodies;
    - list lengths, and `time` and `timedelta`;
-   - uploads spooled to disk past a size (they are in memory now);
    - nested dependencies, and security schemes in the document.
 3. **Hardening:**
    - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers, and

@@ -266,13 +266,22 @@ struct Upload(Route):
     var file: File[UploadFile]
 
     def handle(self) raises -> Titled:
-        ref f = self.file.value   # f.filename, f.content_type, f.size, f.content
+        ref f = self.file.value   # f.filename, f.content_type, f.size, f.read()
         ...
 ```
 
 - **`UploadFile`** has `filename`, `content_type` (None if the part had
-  none), `size` and `content` (`List[UInt8]`). It is in memory: the body
-  is, bounded by `max_body`.
+  none), `size`, and its bytes, `read()`.
+- **Large files go to disk, as in Starlette:** a route with files reads a
+  multipart body as it arrives. A file stays in memory up to 1 MiB
+  (`content`, `in_memory()`); past that it is written to a temporary file
+  as it comes (`path`, under `TMPDIR`). The file is removed when the
+  request is over: move or copy it to keep it.
+- **Limits:** the body may be up to `api.max_upload` bytes (1 GiB; the
+  server's `max_body` doesn't bound it), else 413. Within it, Starlette's
+  limits, with its 400s: a text part up to 1 MiB, 1000 files, 1000
+  fields. An urlencoded body is collected as any other, within
+  `max_body`.
 - **Absent:** a part with an empty filename and no content, as a browser
   sends when no file is chosen. A text part where a file is expected is a
   `value_error`.
@@ -568,13 +577,14 @@ CPU per request.
 ## Limits
 
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
-  or async. An async `handle` or dependency costs a task of its own per
-  request.
+  or async; a multipart body with files streams into its spool first. An
+  async `handle` or dependency costs a task of its own per request.
 - **Bounds are integers,** and a list's length can't be constrained yet.
   No `time` or `timedelta`, and dates and times can't be bounded. A map's
   keys are strings, as JSON's are.
-- **Uploads are in memory,** within `max_body`: none are spooled to disk,
-  as Starlette's are past 1 MiB. One body per route.
+- **A spooled upload is written on the worker,** a blocking write per
+  piece of the body (the page cache usually absorbs it). One body per
+  route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
 - **Dependencies get only the request.** They don't nest, and their own

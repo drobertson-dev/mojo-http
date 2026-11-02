@@ -59,7 +59,8 @@ a per-worker store isn't shared between workers.
 
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
-from std.os import abort
+from std.os import abort, remove
+from std.tempfile import NamedTemporaryFile
 from std.sys import stderr
 
 from mojo_http.http import App, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, Router
@@ -269,16 +270,39 @@ struct Form[
     var value: Self.T
 
 
-@fieldwise_init
 struct UploadFile(Copyable):
-    """A file from a multipart form (FastAPI's `UploadFile`), in memory: the
-    request body, bounded by `max_body`, holds it anyway."""
+    """A file from a multipart form (FastAPI's `UploadFile`). Up to 1 MiB
+    it is in memory (`content`); past that, as in Starlette, it was spooled
+    to a temporary file as it arrived (`path`), which is removed when the
+    request is over: `read()` either way."""
 
     var filename: String
     var content_type: Optional[String]
     """The part's Content-Type, or None if it had none."""
     var size: Int
     var content: List[UInt8]
+    """The bytes, if it is in memory; empty if it was spooled."""
+    var path: String
+    """The temporary file it was spooled to, or empty."""
+
+    def __init__(out self, filename: String, content_type: Optional[String], size: Int, var content: List[UInt8], path: String = ""):
+        self.filename = filename
+        self.content_type = content_type
+        self.size = size
+        self.content = content^
+        self.path = path
+
+    def in_memory(self) -> Bool:
+        return self.path.byte_length() == 0
+
+    def read(self) raises -> List[UInt8]:
+        """Its bytes: from memory, or from its temporary file."""
+        if self.in_memory():
+            return self.content.copy()
+        var f = open(self.path, "r")
+        var b = f.read_bytes()
+        f.close()
+        return b^
 
 
 @fieldwise_init
@@ -471,14 +495,16 @@ def _serve[R: Route](req: Request, res: Response):
 
 __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     """What an AsyncRoute's requests run, and a Route's with an
-    AsyncDependency: the body; R built from the request, each async
+    AsyncDependency or a File input: the body (a multipart one streamed,
+    its files spooled); R built from the request, each async
     dependency resolved by a task of its own, joined, in field order; its
     422; then `handle` (an AsyncRoute's as a task too) and its result as
     JSON. The frame holds Ints only; a single return (the envelope's rule
     6)."""
     comptime types = reflect[R].field_types()
-    var code = __await req.read_body()
-    var ctx = _prepare_async[R](req, res, code)
+    var spool = _open_spool[R](req)
+    var code = __await _receive(req, spool)
+    var ctx = _prepare_async[R](req, res, code, spool)
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
         comptime if conforms_to(FT, Input):
@@ -502,6 +528,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
                 result = _fail_async[R](req, res, addr, String(e))
         else:
             result = _handle_now[R](req, res, addr)
+    _close_spool(spool)
     return result
 
 
@@ -511,14 +538,17 @@ struct _AsyncBuild(Movable):
 
     var slot: Int
     """The R, its fields initialized in order."""
+    var spool: Int
+    """The streamed form's `_Spool`, or 0."""
     var errors: List[String]
     var failed: Bool
     """A dependency raised, or the client left: the fields are destroyed,
     `message` is the error."""
     var message: String
 
-    def __init__(out self, slot: Int):
+    def __init__(out self, slot: Int, spool: Int):
         self.slot = slot
+        self.spool = spool
         self.errors = List[String]()
         self.failed = False
         self.message = String()
@@ -550,16 +580,20 @@ def _async_dependencies[R: AnyType]() -> Bool:
 
 
 @no_inline
-def _prepare_async[R: _RouteMetadata](req: Request, res: Response, code: Int) -> Int:
+def _prepare_async[R: _RouteMetadata](req: Request, res: Response, code: Int, spool: Int) -> Int:
     """Before R is built: the body's outcome (`code`; 413, 408 or 400 for one
-    that failed). The address of an `_AsyncBuild`, or 0 when the request is
-    answered already, or the client left."""
+    that failed, FastAPI's 400 for a form past its limits). The address of
+    an `_AsyncBuild`, or 0 when the request is answered already, or the
+    client left."""
     if code != 0:
-        if code != ERR_CANCELLED and code != ERR_CLOSED:
+        if code == ERR_FORM:
+            res.status(400)
+            _send_json(res, String('{"detail":', quote(_spool_at(spool)[].problem), "}"))
+        elif code != ERR_CANCELLED and code != ERR_CLOSED:
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
     var ctx = unsafe_alloc[_AsyncBuild](1)
-    ctx.unsafe_write(_AsyncBuild(Int(unsafe_alloc[R](1))))
+    ctx.unsafe_write(_AsyncBuild(Int(unsafe_alloc[R](1)), spool))
     return Int(ctx)
 
 
@@ -579,7 +613,7 @@ def _build_async[R: _RouteMetadata, lo: Int, hi: Int](req: Request, res: Respons
         c[].failed = True
         return False
     try:
-        _build[R, lo, hi](req, res, c[].errors, c[].slot)
+        _build[R, lo, hi](req, res, c[].errors, c[].slot, c[].spool)
     except e:
         c[].failed = True
         c[].message = String(e)
@@ -922,14 +956,29 @@ struct _FormData(Movable):
 
     var fields: _Query
     var parts: List[_Part]
+    var spool: Int
+    """A streamed form's `_Spool` (a file part's `start` is then the index
+    of its `_Stored`), or 0: the parts are in the request body."""
 
     def __init__(out self):
         self.fields = _Query("")
         self.parts = List[_Part]()
+        self.spool = 0
 
 
-def _form(req: Request) -> _FormData:
-    """The request's form: an urlencoded body, or a multipart one."""
+def _form(req: Request, spool: Int = 0) -> _FormData:
+    """The request's form: an urlencoded body, or a multipart one, from the
+    body or as `spool` streamed it."""
+    if spool != 0:
+        ref sp = _spool_at(spool)[]
+        var out = _FormData()
+        out.spool = spool
+        out.parts = sp.parts.copy()
+        for k in range(len(sp.parts)):
+            if not sp.parts[k].file:
+                out.fields.keys.append(sp.parts[k].name.copy())
+                out.fields.values.append(sp.parts[k].text.copy())
+        return out^
     var ct = String(req.header("content-type")).lower()
     var b = req.body_bytes()
     var p = Int(b.unsafe_ptr())
@@ -983,7 +1032,336 @@ def _form(req: Request) -> _FormData:
     return out^
 
 
-def _upload(req: Request, part: _Part) -> UploadFile:
+# ------------------------------------------------- streamed multipart forms
+#
+# A route with File inputs reads a multipart body as it arrives (`read`),
+# into a `_Spool`: text parts in memory, file parts in memory up to
+# _SPOOL_SIZE and in a temporary file past it, as Starlette's
+# SpooledTemporaryFile does. Its limits are Starlette's too (a part of text
+# up to 1 MiB, 1000 files, 1000 fields), and the body's is `Api.max_upload`.
+# The parts are those the buffered parser (`_form`) finds in the same body.
+
+comptime _SPOOL_SIZE = 1024 * 1024
+comptime _MAX_PART = 1024 * 1024
+comptime _MAX_FILES = 1000
+comptime _MAX_FIELDS = 1000
+comptime _MAX_HEAD = 16 * 1024
+comptime ERR_FORM = -4000
+"""`_Spool`: a form past Starlette's limits (answered 400, in its words)."""
+
+comptime _S_SEEK = 0  # looking for a delimiter
+comptime _S_AFTER = 1  # just past one: the end ("--"), or a part's head
+comptime _S_HEAD = 2
+comptime _S_BODY = 3
+comptime _S_DONE = 4
+
+
+struct _Stored(Movable):
+    """A file part's content: `data` in memory, or the file at `path`."""
+
+    var size: Int
+    var data: List[UInt8]
+    var path: String
+
+    def __init__(out self):
+        self.size = 0
+        self.data = List[UInt8]()
+        self.path = String()
+
+
+struct _Spool(Movable):
+    """A multipart body, parsed as it arrives."""
+
+    var delim: List[UInt8]
+    """`--` and the boundary."""
+    var state: Int
+    var buf: List[UInt8]
+    """Bytes kept for the next chunk: a delimiter's possible start."""
+    var parts: List[_Part]
+    var files: List[_Stored]
+    var name: String
+    var file: Bool
+    var filename: String
+    var content_type: Optional[String]
+    var text: List[UInt8]
+    var current: _Stored
+    var total: Int
+    var limit: Int
+    var fields: Int
+    var error: Int
+    var problem: String
+    """Starlette's words for the limit the form went past (FastAPI's 400)."""
+
+    def __init__(out self, boundary: StringSpan, limit: Int):
+        self.delim = List[UInt8]("--".as_bytes())
+        for b in boundary.as_bytes():
+            self.delim.append(b)
+        self.state = _S_SEEK
+        self.buf = List[UInt8]()
+        self.parts = List[_Part]()
+        self.files = List[_Stored]()
+        self.name = String()
+        self.file = False
+        self.filename = String()
+        self.content_type = None
+        self.text = List[UInt8]()
+        self.current = _Stored()
+        self.total = 0
+        self.limit = limit
+        self.fields = 0
+        self.error = 0
+        self.problem = String()
+
+    def fail(mut self, problem: StringSpan):
+        self.error = ERR_FORM
+        self.problem = String(problem)
+
+
+def _spool_at(addr: Int) -> Pointer[_Spool, MutUntrackedOrigin]:
+    return Pointer[_Spool, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+def _find_in(b: List[UInt8], at: Int, needle: Span[UInt8, _], crlf: Bool) -> Int:
+    """Where `needle` (after a CRLF, if `crlf`) starts in `b`, from `at`;
+    -1 if not."""
+    var m = len(needle) + (2 if crlf else 0)
+    var n = len(b)
+    var i = at
+    while i + m <= n:
+        var k = 0
+        if crlf:
+            if b[i] != 0x0D or b[i + 1] != 0x0A:
+                i += 1
+                continue
+            k = 2
+        var same = True
+        for j in range(len(needle)):
+            if b[i + k + j] != needle[j]:
+                same = False
+                break
+        if same:
+            return i
+        i += 1
+    return -1
+
+
+@no_inline
+def _open_spool[R: AnyType](req: Request) -> Int:
+    """A `_Spool` for the request's body, if R has File inputs and the body
+    is multipart; else 0 (the body is collected, as for any route)."""
+    comptime if _has_files[R]():
+        var ct = String(req.header("content-type"))
+        if not ct.lower().startswith("multipart/form-data"):
+            return 0
+        var boundary = _param(ct, "boundary")
+        if boundary.byte_length() == 0:
+            return 0
+        var limit = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(req.param("*upload").unsafe_ptr()))[]
+        var p = unsafe_alloc[_Spool](1)
+        p.unsafe_write(_Spool(boundary, limit))
+        return Int(p)
+    else:
+        return 0
+
+
+def _has_files[R: AnyType]() -> Bool:
+    comptime types = reflect[R].field_types()
+    comptime for i in range(reflect[R].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _FILE:
+                return True
+    return False
+
+
+def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
+    """Bytes of the current part."""
+    var n = end - start
+    if n <= 0:
+        return
+    if not sp.file:
+        if len(sp.text) + n > _MAX_PART:
+            sp.fail(String("Part exceeded maximum size of ", _MAX_PART // 1024, "KB."))
+            return
+        for k in range(start, end):
+            sp.text.append(b[k])
+        return
+    sp.current.size += n
+    if sp.current.path.byte_length() == 0 and len(sp.current.data) + n <= _SPOOL_SIZE:
+        for k in range(start, end):
+            sp.current.data.append(b[k])
+        return
+    if sp.current.path.byte_length() == 0:
+        # Past the spool size: to a temporary file, with what it held.
+        var t = NamedTemporaryFile(delete=False, prefix="mojo-http-upload-")
+        sp.current.path = t.name.copy()
+        t.close()
+        var f = open(sp.current.path, "a")
+        f.write_bytes(Span(sp.current.data))
+        f.close()
+        sp.current.data = List[UInt8]()
+    var f = open(sp.current.path, "a")
+    f.write_bytes(Span(b)[start:end])
+    f.close()
+
+
+def _begin_part(mut sp: _Spool, head: String):
+    sp.name = String()
+    sp.file = False
+    sp.filename = String()
+    sp.content_type = None
+    for line in head.split("\r\n"):
+        var l = String(line)
+        var lower = l.lower()
+        if lower.startswith("content-disposition:"):
+            sp.name = _param(l, "name")
+            sp.file = lower.find("filename=") >= 0
+            sp.filename = _param(l, "filename")
+        elif lower.startswith("content-type:"):
+            sp.content_type = String(l[byte=13:].strip())
+    sp.text = List[UInt8]()
+    sp.current = _Stored()
+
+
+def _end_part(mut sp: _Spool):
+    """The current part is complete (its delimiter arrived)."""
+    if sp.name.byte_length() == 0:
+        _drop_stored(sp.current)
+        return
+    if sp.file:
+        if len(sp.files) >= _MAX_FILES:
+            _drop_stored(sp.current)
+            sp.fail(String("Too many files. Maximum number of files is ", _MAX_FILES, "."))
+            return
+        sp.parts.append(_Part(sp.name.copy(), True, String(), sp.filename.copy(), sp.content_type.copy(), len(sp.files), sp.current.size))
+        var done = _Stored()
+        swap(done, sp.current)
+        sp.files.append(done^)
+    else:
+        if sp.fields >= _MAX_FIELDS:
+            sp.fail(String("Too many fields. Maximum number of fields is ", _MAX_FIELDS, "."))
+            return
+        sp.fields += 1
+        sp.parts.append(_Part(sp.name.copy(), False, _text(StringSlice(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
+
+
+def _drop_stored(mut st: _Stored):
+    if st.path.byte_length() > 0:
+        try:
+            remove(st.path)
+        except:
+            pass
+    st = _Stored()
+
+
+def _feed(mut sp: _Spool, chunk: Span[UInt8, _]) raises:
+    """The next bytes of the body."""
+    for c in chunk:
+        sp.buf.append(c)
+    var b = sp.buf^
+    sp.buf = List[UInt8]()
+    var i = 0
+    var dl = len(sp.delim)
+    while sp.error == 0:
+        if sp.state == _S_SEEK:
+            var at = _find_in(b, i, Span(sp.delim), False)
+            if at < 0:
+                i = max(i, len(b) - dl + 1)
+                break
+            i = at + dl
+            sp.state = _S_AFTER
+        elif sp.state == _S_AFTER:
+            if len(b) - i < 2:
+                break
+            if b[i] == 0x2D and b[i + 1] == 0x2D:
+                sp.state = _S_DONE
+            else:
+                sp.state = _S_HEAD
+        elif sp.state == _S_HEAD:
+            var end = _find_in(b, i, "\r\n\r\n".as_bytes(), False)
+            if end < 0:
+                if len(b) - i > _MAX_HEAD:
+                    sp.fail("There was an error parsing the body")
+                break
+            _begin_part(sp, _text(StringSlice(unsafe_from_utf8=Span(b)[i:end])))
+            i = end + 4
+            sp.state = _S_BODY
+        elif sp.state == _S_BODY:
+            var end = _find_in(b, i, Span(sp.delim), True)
+            if end < 0:
+                # Keep what could be the start of the delimiter.
+                var keep = max(i, len(b) - (dl + 2) + 1)
+                _sink(sp, b, i, keep)
+                i = keep
+                break
+            _sink(sp, b, i, end)
+            if sp.error != 0:
+                break
+            _end_part(sp)
+            i = end + 2
+            sp.state = _S_SEEK
+        else:
+            i = len(b)
+            break
+    if sp.error == 0:
+        for k in range(i, len(b)):
+            sp.buf.append(b[k])
+
+
+@no_inline
+def _spool_step(spool: Int, req: Request, n: Int) -> Int:
+    """After a read of `n`: 1 to read on, else the body's outcome (0, or
+    ERR_TOO_LARGE past `Api.max_upload`, ERR_FORM past a part's limits, or
+    the read's error). Without a spool, `n` is `read_body`'s outcome."""
+    if spool == 0:
+        return n
+    if n < 0:
+        return n
+    ref sp = _spool_at(spool)[]
+    if n == 0:
+        # The end: a part without its delimiter is dropped, as `_form` does.
+        if sp.state == _S_BODY:
+            _drop_stored(sp.current)
+        return 0
+    sp.total += n
+    if sp.total > sp.limit:
+        return ERR_TOO_LARGE
+    try:
+        _feed(sp, req.chunk_bytes())
+    except e:
+        print("mojo_http.api: spooling an upload: ", e, sep="", file=stderr)
+        sp.fail("There was an error parsing the body")
+        return ERR_FORM
+    return 1 if sp.error == 0 else sp.error
+
+
+@no_inline
+def _close_spool(spool: Int):
+    """The request is over: the spool's temporary files are removed."""
+    if spool == 0:
+        return
+    var p = _spool_at(spool)
+    for k in range(len(p[].files)):
+        _drop_stored(p[].files[k])
+    _drop_stored(p[].current)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Spool].single()))
+
+
+@always_inline
+__async def _receive(req: Request, spool: Int) -> Int:
+    """The body: collected, or streamed into `spool`. One wait loop whose
+    exits are inside it (the envelope's rules 6 and 7)."""
+    while True:
+        var n = __await (req.read() if spool != 0 else req.read_body())
+        var step = _spool_step(spool, req, n)
+        if step != 1:
+            return step
+
+
+def _upload(req: Request, form: _FormData, part: _Part) -> UploadFile:
+    if form.spool != 0:
+        ref f = _spool_at(form.spool)[].files[part.start]
+        return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path)
     var b = req.body_bytes()
     var content = List[UInt8](capacity=part.n)
     for k in range(part.n):
@@ -991,11 +1369,11 @@ def _upload(req: Request, part: _Part) -> UploadFile:
     return UploadFile(part.filename.copy(), part.content_type.copy(), part.n, content^)
 
 
-def _content(req: Request, part: _Part) -> List[UInt8]:
+def _content(req: Request, form: _FormData, part: _Part) raises -> List[UInt8]:
     """A part's bytes: a file's content, or a text field's UTF-8."""
     if not part.file:
         return List[UInt8](part.text.as_bytes())
-    return _upload(req, part).content.copy()
+    return _upload(req, form, part).read()
 
 
 def _file_error(name: StringSpan, index: Int, part: _Part) -> String:
@@ -1005,7 +1383,7 @@ def _file_error(name: StringSpan, index: Int, part: _Part) -> String:
     return error_json("value_error", _loc("body", name, index), "Value error, Expected UploadFile, received text", quote(part.text))
 
 
-def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut errors: List[String], addr: Int):
+def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut errors: List[String], addr: Int) raises:
     """A File input: its parts named `name`, empty file inputs left out (a
     browser's "no file chosen"), and empty text values too."""
     var mine = List[_Part]()
@@ -1028,12 +1406,17 @@ def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut
             errors.append(_file_error(name, -1, last))
             put(addr, UploadFile(String(), None, 0, List[UInt8]()))
             return
-        put(addr, _upload(req, last))
+        put(addr, _upload(req, form, last))
     elif reflect[V].name() == reflect[List[UInt8]].name():
         if len(mine) == 0:
             _missing[V](errors, "body", name, addr)
             return
-        put(addr, _content(req, mine[len(mine) - 1]))
+        try:
+            put(addr, _content(req, form, mine[len(mine) - 1]))
+        except e:
+            # A spooled file that can't be read back: the server's fault.
+            put(addr, List[UInt8]())
+            raise e^
     elif K == K_LIST and conforms_to(V, Iterable):
         comptime E = V.IteratorType[ImmutAnyOrigin].Element
         comptime assert reflect[E].name() == reflect[UploadFile].name(), "mojo_http.api: a File input is an UploadFile, a List of them, an Optional one, or bytes (List[UInt8]), or an Optional of those"
@@ -1043,7 +1426,7 @@ def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut
         var files = List[UploadFile]()
         for k in range(len(mine)):
             if mine[k].file:
-                files.append(_upload(req, mine[k]))
+                files.append(_upload(req, form, mine[k]))
             else:
                 errors.append(_file_error(name, k, mine[k]))
         put(addr, files^)
@@ -1302,7 +1685,7 @@ def _drop_fields[R: AnyType](base: Int, upto: Int):
             drop[types[i]](base + reflect[R].field_offset[index=i]())
 
 
-def _build[R: _RouteMetadata, lo: Int = 0, hi: Int = -1](req: Request, res: Response, mut errors: List[String], base: Int) raises:
+def _build[R: _RouteMetadata, lo: Int = 0, hi: Int = -1](req: Request, res: Response, mut errors: List[String], base: Int, spool: Int = 0) raises:
     """Initialize the R at `base` from the request, recording input errors:
     its fields from `lo` to `hi` (all, by default), the ones before `lo`
     done already. If a dependency raises, the fields done so far are
@@ -1345,15 +1728,19 @@ def _build[R: _RouteMetadata, lo: Int = 0, hi: Int = -1](req: Request, res: Resp
                 elif FT.source == _FORM and conforms_to(FT, Checked):
                     comptime assert kind[V]() != K_LIST, "mojo_http.api: a Form input is a String, Int, Float64, Bool, or an Optional of one"
                     if not form:
-                        form = _form(req)
+                        form = _form(req, spool)
                     var text = _last(form.value().fields, name)
                     if text and text.value().byte_length() == 0:
                         text = None  # an empty form field is absent, as in FastAPI
                     _input[FT, V](text, "body", name, errors, va)
                 elif FT.source == _FILE:
                     if not form:
-                        form = _form(req)
-                    _from_files[V](req, form.value(), name, errors, va)
+                        form = _form(req, spool)
+                    try:
+                        _from_files[V](req, form.value(), name, errors, va)
+                    except e:
+                        _drop_fields[R](base, i + 1)
+                        raise e^
                 elif FT.source == _BODY:
                     _from_body[V](req, errors, va)
                 elif FT.source == _DEPENDS:
@@ -1611,6 +1998,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     """Where the document is served; "" for nowhere (and no `/docs`)."""
     var docs_url: String
     """Where Swagger UI is served; "" for nowhere."""
+    var max_upload: Int
+    """The most bytes a multipart body may have on a route with File
+    inputs, which is streamed (not bounded by the server's `max_body`):
+    1 GiB. Past it, 413."""
     var _ops: List[String]
     """Three strings per route: document path, method, operation."""
     var _schemas: Schemas
@@ -1630,6 +2021,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.version = version
         self.openapi_url = "/openapi.json"
         self.docs_url = "/docs"
+        self.max_upload = 1 << 30
         self._ops = List[String]()
         self._schemas = Schemas()
         self._validation = False
@@ -1674,7 +2066,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
-        comptime if conforms_to(R, AsyncRoute) or _async_dependencies[R]():
+        comptime if conforms_to(R, AsyncRoute) or _async_dependencies[R]() or _has_files[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
@@ -1742,6 +2134,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     def endpoint(mut self, req: Request) -> Endpoint:
         comptime if reflect[Self.S].name() != reflect[NoState].name():
             req.add_param("*state", span(Int(Pointer(to=self.state)), 0))
+        req.add_param("*upload", span(Int(Pointer(to=self.max_upload)), 0))
         if self.openapi_url.byte_length() > 0:
             var p = req.path()
             if p == self.openapi_url:
