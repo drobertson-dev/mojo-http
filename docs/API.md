@@ -418,7 +418,7 @@ mojo-native-http has this layer too, adapted from this one, as
 against `http_app` and `http_app.api` builds on either core:
 [examples/portable_api.mojo](../examples/portable_api.mojo) is the example
 above with those imports only, and `api-check` runs the 42 checks against
-it too. What the two share, as of 2026-11-01:
+it too. What the two share, as of 2026-11-02:
 
 | | mojo-http | mojo-native-http |
 |---|---|---|
@@ -426,7 +426,8 @@ it too. What the two share, as of 2026-11-01:
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
 | `AsyncDependency` | not yet | yes |
-| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, `IntEnum`, `IntOneOf`, `Map`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
+| `IntEnum`, `IntOneOf`, `Map` | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
