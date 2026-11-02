@@ -400,9 +400,15 @@ class Bridge:
         # A body that streams (large, or of unknown length) comes a piece
         # per receive(); a response streams when its first body message has
         # more_body. Either way the worker's news arrives through `st`.
+        # A call's id is its record's address: once the response is done,
+        # the record can be freed and the id handed to the next call while
+        # this application still runs (FastAPI closes uploads after the
+        # response). So what this call leaves behind it removes only if it
+        # is still its own: its Stream, its receive waiter.
         st = None
         if streams:
             st = self.streams[cid] = Stream()
+        mine = None  # the waiter receive() is waiting on
         status = 500
         fields = []
         started = False
@@ -415,7 +421,7 @@ class Bridge:
             return cid in self.gone or self.closed or (st is not None and st.out_failed)
 
         async def receive():
-            nonlocal delivered, input_done, done
+            nonlocal delivered, input_done, done, mine
             if not streams and not delivered:
                 delivered = True
                 return {"type": "http.request", "body": body, "more_body": False}
@@ -446,6 +452,7 @@ class Bridge:
                 waiter = self.waiting.get(cid)
                 if waiter is None:
                     waiter = self.waiting[cid] = self.loop.create_future()
+                mine = waiter
                 await asyncio.shield(waiter)
             return {"type": "http.disconnect"}
 
@@ -523,9 +530,9 @@ class Bridge:
                 else:
                     self.respond(cid, 500, PLAIN, b"Internal Server Error")
         finally:
-            if st is not None:
+            if st is not None and self.streams.get(cid) is st:
                 self.streams.pop(cid, None)
-            if self.waiting:
+            if mine is not None and self.waiting.get(cid) is mine:
                 self.wake_receive(cid)
 
 
@@ -652,7 +659,8 @@ class Bridge:
                           file=sys.stderr, flush=True)
                     self.respond(cid, 500, PLAIN, b"Internal Server Error")
         finally:
-            self.streams.pop(cid, None)
+            if self.streams.get(cid) is st:
+                self.streams.pop(cid, None)
             self.kick()
 
 

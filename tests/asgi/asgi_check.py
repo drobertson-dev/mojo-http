@@ -748,7 +748,8 @@ def departures(r, srv):
 
 STREAMING = ["streaming.spec_version", "streaming.response_first_piece", "streaming.request_pieces",
              "streaming.request_chunked", "streaming.echo_duplex", "streaming.early_response",
-             "streaming.backpressure", "streaming.send_raises_after_disconnect", "streaming.over_limit"]
+             "streaming.backpressure", "streaming.send_raises_after_disconnect", "streaming.over_limit",
+             "streaming.call_after_its_response"]
 
 
 def streaming(r, srv, caps, max_body):
@@ -803,6 +804,34 @@ def streaming(r, srv, caps, max_body):
         got = json.loads(data)
         r.check("streaming.request_pieces", status == 200 and got["bytes"] == len(big) and got["sha256"] == digest
                 and got["messages"] >= 2, str(got))
+    with r.guard("streaming.call_after_its_response"):
+        # The application of a streamed call that has answered still runs
+        # (/after sleeps); a streamed call that arrives meanwhile may get
+        # its id.
+        # The first one's cleanup must leave the second's body alone (it
+        # once took the second's Stream, and the second waited forever).
+        part = bytes(i % 251 for i in range(300_000))
+        ok = 0
+        for _ in range(6):
+            first, _, _, _ = srv.request("POST", "/after", {"Content-Type": "application/octet-stream"}, part)
+            # The second's body in two halves, the first one's cleanup between.
+            s = srv.socket()
+            s.sendall(b"POST /stream-in HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(part))
+            s.sendall(part[:150_000])
+            time.sleep(0.15)
+            s.sendall(part[150_000:])
+            got = b""
+            try:
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    got += chunk
+            except OSError:
+                pass
+            s.close()
+            ok += first == 200 and got.startswith(b"HTTP/1.1 200") and (b'"bytes": %d' % len(part)) in got
+        r.check("streaming.call_after_its_response", ok == 6, f"{ok} of 6")
     with r.guard("streaming.request_chunked"):
         s = srv.socket()
         s.sendall(b"POST /stream-in HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")

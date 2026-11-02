@@ -296,7 +296,10 @@ def request(base, method, path, headers, body):
 def run(base, cases):
     results = {}
     for name, method, path, headers, body in cases:
-        results[name] = request(base, method, path, headers, body)
+        try:
+            results[name] = request(base, method, path, headers, body)
+        except OSError as e:
+            raise SystemExit(f"FAIL {name}: {type(e).__name__}: {e}") from e
     results["openapi"] = request(base, "GET", "/openapi.json", {}, None)
     return results
 

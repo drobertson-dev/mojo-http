@@ -313,6 +313,14 @@ async def app(scope, receive, send):
             await send({"type": "http.response.body", "body": message.get("body", b""), "more_body": more})
             if not more:
                 break
+    elif path == "/after":
+        # Reads its (streamed) body and goes on after its response, as
+        # FastAPI does closing its uploads: the next call can get this
+        # one's id meanwhile.
+        await read_body(receive)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"answered"})
+        await asyncio.sleep(0.05)
     elif path == "/early":
         # Answers after the first piece of the body, the rest unread.
         message = await receive()

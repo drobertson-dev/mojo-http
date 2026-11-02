@@ -214,9 +214,10 @@ SERVER_OPTS=
 # one process killed once it serves (the supervisor must replace it).
 launched "launcher (FastAPI)" launch-fastapi $((PORT + 4)) "" fastapi_app:app tests/api -- \
     tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --exact
-# With --max-body: the checker sends bodies of it, past the 1 MiB default.
-launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 --max-body 2097152 -- \
-    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2 --max-body 2097152
+# With --max-body one byte past the 1 MiB default: a body streamed to it
+# passes only if the option reached the processes.
+launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 --max-body 1048577 -- \
+    tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2 --max-body 1048577
 launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app:app tests/asgi -- \
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2
