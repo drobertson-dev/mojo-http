@@ -46,11 +46,12 @@ Architecture:
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.os import getenv
 from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_step, h2_stream_send, h2_tables_free
-from mojo_http.net.tcp import SharedListener
+from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
     LINGER_BYTES,
     LINGER_NS,
@@ -2452,6 +2453,9 @@ struct _ServeArgs(Movable):
     var drain_deadline: Atomic[Int]
     """When a graceful shutdown's grace period ends (monotonic ns), fixed
     when `shutdown` is called; a later call can only bring it forward."""
+    var unix_path: String
+    """The socket file this server bound (a `unix:` host, not inherited),
+    removed when it stops listening; else empty."""
 
     def __init__(
         out self,
@@ -2489,6 +2493,7 @@ struct _ServeArgs(Movable):
         self.fd_closed = False
         self.own_fds = List[Int]()
         self.drain_deadline = Atomic[Int](_NO_LIMIT)
+        self.unix_path = String()
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -2513,6 +2518,8 @@ def _stop_accepting(args: Int, worker: Int):
     if a[].accepting.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
         SharedListener(a[].fd).close()
         a[].fd_closed = True
+        if a[].unix_path.byte_length() > 0:
+            unbind_unix(a[].unix_path)
 
 
 @no_inline
@@ -2923,7 +2930,9 @@ struct HttpServer(Movable):
     ) raises -> HttpServer:
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
-        var own = CompilationTarget.is_linux() and workers > 1 and not driven
+        # A Unix-domain socket is one, shared.
+        var unix = unix_path(host)
+        var own = CompilationTarget.is_linux() and workers > 1 and not driven and unix.byte_length() == 0
         var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port or own)
         var own_fds = List[Int]()
         if own:
@@ -2942,6 +2951,8 @@ struct HttpServer(Movable):
         )
         a.unsafe_ptr()[].response_hook = _on_response[A]
         a.unsafe_ptr()[].own_fds = own_fds^
+        if unix.byte_length() > 0 and getenv(LISTEN_FD_ENV).byte_length() == 0:
+            a.unsafe_ptr()[].unix_path = String(unix)
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -3014,6 +3025,8 @@ struct HttpServer(Movable):
                     SharedListener(fd).close()
         elif not p[].fd_closed:
             self.listener.close()
+            if p[].unix_path.byte_length() > 0:
+                unbind_unix(p[].unix_path)
         # The workers are done: no handle can reach the control records now.
         var pools = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=p[].pools)
         for i in range(p[].workers):

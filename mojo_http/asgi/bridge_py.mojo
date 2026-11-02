@@ -858,7 +858,9 @@ def serve(app, handles, server_addr, host, port, grace_ms, inline, options):
     print("mojo_http: event loop " + type(loop).__module__.split(".")[0] + "." + type(loop).__name__, flush=True)
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(run_main(app, handles, server_addr, (host, port), grace_ms, inline, options))
+        # A Unix-domain socket's server is (path, None), as uvicorn's.
+        server = (host[5:], None) if host.startswith("unix:") else (host, port)
+        loop.run_until_complete(run_main(app, handles, server_addr, server, grace_ms, inline, options))
     finally:
         loop.close()
         sys.stdout.flush()

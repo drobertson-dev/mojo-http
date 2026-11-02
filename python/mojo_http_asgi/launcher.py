@@ -38,6 +38,7 @@ def parser():
     p.add_argument("--host", default="127.0.0.1",
                    help="the address to listen on, IPv4 or IPv6 (default: 127.0.0.1; :: for both families)")
     p.add_argument("--port", type=int, default=8000, help="the port (default: 8000)")
+    p.add_argument("--uds", metavar="PATH", help="listen on this Unix-domain socket instead (as uvicorn's --uds)")
     p.add_argument(
         "--workers", type=int, default=1,
         help="processes, each with its own interpreter and a copy of the application (default: 1); "
@@ -178,7 +179,8 @@ def main(argv=None):
         "site": site_dirs(),
         "environ": changed,
     })
-    command = [server, args.app, "--host", args.host, "--port", str(args.port)]
+    host = "unix:" + os.path.abspath(args.uds) if args.uds else args.host
+    command = [server, args.app, "--host", host, "--port", str(args.port)]
     if args.app_dir:
         command += ["--app-dir", args.app_dir]
     if threads:

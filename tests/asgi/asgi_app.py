@@ -166,6 +166,7 @@ async def app(scope, receive, send):
             "scheme": scope["scheme"],
             "root_path": scope["root_path"],
             "client": scope["client"],
+            "server": scope.get("server"),
             "headers": [[n.decode("latin-1"), v.decode("latin-1")] for n, v in scope["headers"]],
             "body_length": len(body),
             "state": scope["state"].get("started"),

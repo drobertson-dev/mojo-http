@@ -66,6 +66,12 @@ wire behaviour, and they don't change the shared signatures.
 
 - An application is a value whose type implements `App`. The server owns it
   from `serve(app^, ...)` on.
+- **Where `serve` listens:** `host` is an IPv4 address, an IPv6 literal
+  (`::1`, brackets optional; `::` takes IPv4 clients too), or
+  `unix:/absolute/path` for a Unix-domain socket, `port` then ignored
+  (agreed in handoff 41). A Unix-domain socket's file is mode 0666, a stale
+  one is replaced, and it is removed when the server stops; its peers have
+  no address.
 - **Each worker serves its own copy.** Each copy is used and destroyed on
   its own worker, after its last connection. An instance is therefore only
   ever touched by one thread: it may keep worker-local state, and

@@ -21,11 +21,14 @@ the only value an awaitable keeps across its suspension is an Int status.
 
 from std.ffi import c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.os import getenv
 from std.sys.info import CompilationTarget
 
 from mojo_http.platform.socket import (
     AF_INET,
     AF_INET6,
+    AF_UNIX,
+    EADDRINUSE,
     ECONNREFUSED,
     ECONNRESET,
     EAGAIN,
@@ -49,9 +52,12 @@ from mojo_http.platform.socket import (
     sys_accept,
     sys_bind,
     sys_bind6,
+    sys_bind_unix,
+    sys_chmod,
     sys_close,
     sys_connect,
     sys_connect6,
+    sys_connect_unix,
     sys_getpeername,
     sys_getsockname,
     sys_getsockopt_int,
@@ -61,6 +67,8 @@ from mojo_http.platform.socket import (
     sys_setsockopt_int,
     sys_shutdown,
     sys_socket,
+    sys_unlink,
+    unix_address,
 )
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import ExecPtr, current_executor, exec_at
@@ -365,13 +373,85 @@ def _unbracket(host: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
     return view
 
 
+comptime LISTEN_FD_ENV = "MOJO_HTTP_LISTEN_FD"
+"""A listening Unix-domain socket a process inherits, for `unix:` hosts:
+its supervisor bound the path (`bind_unix`), and every child shares it."""
+
+
+def unix_path(host: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
+    """The path of a `unix:/absolute/path` host, else empty."""
+    var n = host.byte_length()
+    var view = StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(host.unsafe_ptr())), length=n
+        )
+    )
+    if n > 5 and view.startswith("unix:"):
+        return view[byte=5:n]
+    return view[byte=0:0]
+
+
+@no_inline
+def bind_unix(path: StringSpan, backlog: Int) raises -> c_int:
+    """A listening Unix-domain socket on `path`, an absolute path, mode 0666
+    (as uvicorn's). A socket file nothing listens on any more is replaced;
+    one in use is an error. Blocking: `_listen_socket` makes it nonblocking
+    where it's used. The caller removes the file when done (`unbind_unix`)."""
+    if not path.startswith("/"):
+        raise Error("a Unix socket's path must be absolute: ", path)
+    var addr = List[UInt8]()
+    var n = unix_address(path, addr)
+    if n < 0:
+        raise Error("a Unix socket's path is too long: ", path)
+    var fd = sys_socket(AF_UNIX)
+    if fd < 0:
+        raise Error("socket() failed: errno ", errno())
+    var rc = sys_bind_unix(fd, addr, n)
+    if rc != 0 and errno() == EADDRINUSE:
+        # A server that stopped without removing it, or one still running.
+        var probe = sys_socket(AF_UNIX)
+        var live = sys_connect_unix(probe, addr, n) == 0
+        _ = sys_close(probe)
+        if live:
+            _ = sys_close(fd)
+            raise Error("a server is already listening on ", path)
+        _ = sys_unlink(path)
+        rc = sys_bind_unix(fd, addr, n)
+    if rc != 0:
+        var e = errno()
+        _ = sys_close(fd)
+        raise Error("bind(", path, ") failed: errno ", e)
+    _ = sys_chmod(path, 0o666)
+    if sys_listen(fd, backlog) != 0:
+        var e = errno()
+        _ = sys_close(fd)
+        _ = sys_unlink(path)
+        raise Error("listen() failed: errno ", e)
+    return fd
+
+
+def unbind_unix(path: StringSpan):
+    """Remove the socket file `bind_unix` made."""
+    _ = sys_unlink(path)
+
+
 @no_inline
 def _listen_socket(
     host: StringSpan, port: Int, backlog: Int, reuse_port: Bool
 ) raises -> c_int:
     """A bound, listening, nonblocking socket (not registered): IPv4 for a
     dotted quad or `localhost`, IPv6 for an IPv6 literal (brackets
-    optional). On `::` IPv4 clients connect too, as IPv4-mapped peers."""
+    optional), Unix-domain for `unix:/absolute/path` (`port` ignored; the
+    one in `LISTEN_FD_ENV` if the process inherited it). On `::` IPv4
+    clients connect too, as IPv4-mapped peers."""
+    var path = unix_path(host)
+    if path.byte_length() > 0:
+        var inherited = getenv(LISTEN_FD_ENV)
+        var ufd = c_int(Int(inherited)) if inherited.byte_length() > 0 else bind_unix(path, backlog)
+        if not set_nonblocking(ufd):
+            _ = sys_close(ufd)
+            raise Error("fcntl(O_NONBLOCK) failed")
+        return ufd
     var v6 = Ipv6(0, 0)
     var six = parse_ipv6(_unbracket(host), v6)
     var ip = -1 if six else parse_ipv4(host)
@@ -419,7 +499,9 @@ struct SharedListener(TrivialRegisterPassable):
         return SharedListener(Int(_listen_socket(host, port, backlog, reuse_port)))
 
     def local_port(self) -> Int:
-        return sys_getsockname(Int32(self.fd)).port()
+        """The port; 0 for a Unix-domain socket."""
+        var a = sys_getsockname(Int32(self.fd))
+        return 0 if a.family() == Int(AF_UNIX) else a.port()
 
     @no_inline
     def attach(self) -> TcpListener:
@@ -465,7 +547,9 @@ struct TcpListener(TrivialRegisterPassable):
         return TcpListener(src, src_at(src)[].gen)
 
     def local_port(self) -> Int:
-        return sys_getsockname(Int32(src_at(self.src)[].fd)).port()
+        """The port; 0 for a Unix-domain socket."""
+        var a = sys_getsockname(Int32(src_at(self.src)[].fd))
+        return 0 if a.family() == Int(AF_UNIX) else a.port()
 
     def accept(self) -> Accept:
         """Awaitable: the next connection (registered on this executor)."""
@@ -504,7 +588,9 @@ def _accept_step(src: Int, gen: Int, resumed: Bool) -> Int:
             if st.src == 0:
                 return ERR_CLOSED
             var a = src_at(st.src)
-            if peer.family() == Int(AF_INET6):
+            if peer.family() == Int(AF_UNIX):
+                pass  # no address: peer stays 0 (unknown)
+            elif peer.family() == Int(AF_INET6):
                 var addr = peer.address()
                 var v4 = addr.mapped_ipv4()
                 if v4 >= 0:

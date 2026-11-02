@@ -120,10 +120,13 @@ struct ProxyHeaders(Copyable, Defaultable, Movable):
         return False
 
     def trusts_peer(self, req: Request) -> Bool:
-        """Whether `req`'s TCP peer is trusted, of either family."""
+        """Whether `req`'s peer is trusted, of either family. One without an
+        address (a Unix-domain socket's) only under `*`, as in uvicorn."""
         var v6 = req.peer_ipv6()
         if v6.hi != 0 or v6.lo != 0:
             return self.trusts6(v6)
+        if req.peer_ip() == 0 and req.peer_port() == 0:
+            return self.all
         return self.trusts(req.peer_ip())
 
     def active(self) -> Bool:

@@ -13,6 +13,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - IPv4 and IPv6 (`::` takes both families). The peer's address of
   either family reaches `Request.peer_host`, the access log, the proxy
   trust lists (`fd00::/8`) and the ASGI `client`.
+- Unix-domain sockets: a host of `unix:/absolute/path` (`--uds` in the
+  launcher), shared by the workers and, through the supervisor, by the
+  processes.
 
 **HTTP/1.1**
 - Strict request parsing (heads, bodies and chunked framing), with bounded

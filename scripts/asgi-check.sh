@@ -84,10 +84,13 @@ mojo build -I . $FLAGS $LINK examples/asgi_server.mojo -o "$CONF/asgi_server" >"
     exit 1
 }
 
-wait_for() { # port
+wait_for() { # port, or uds:PATH
     i=0
     while [ $i -lt 120 ]; do
-        python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)" "$1" 2>/dev/null && return 0
+        case $1 in
+            uds:*) [ -S "${1#uds:}" ] && return 0 ;;
+            *) python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)" "$1" 2>/dev/null && return 0 ;;
+        esac
         sleep 0.25
         i=$((i + 1))
     done
@@ -122,6 +125,24 @@ launched() { # label log-name port env app app_dir launcher-option... -- checker
     # shellcheck disable=SC2086
     start "$name" "$envs" "$VENV/bin/mojo-http" "$app" --app-dir "$dir" --port "$port" --server "$CONF/asgi_server" $opts
     check "$label" "$name" "$port" "$@"
+}
+launched_uds() { # label log-name path app app_dir launcher-option... -- checker...: then the file must be gone
+    label=$1 name=$2 path=$3 app=$4 dir=$5
+    shift 5
+    opts=""
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do
+        opts="$opts $1"
+        shift
+    done
+    shift
+    rm -f "$path"
+    # shellcheck disable=SC2086
+    start "$name" "" "$VENV/bin/mojo-http" "$app" --app-dir "$dir" --uds "$path" --server "$CONF/asgi_server" $opts
+    check "$label" "$name" "uds:$path" "$@"
+    if [ -e "$path" ]; then
+        echo "FAIL $label: the socket file is still there after the stop"
+        failed=$((failed + 1))
+    fi
 }
 refused() { # label log-name env expected-message app app_dir launcher-option...: must not serve
     label=$1 name=$2 envs=$3 expect=$4 app=$5 dir=$6
@@ -189,6 +210,10 @@ launched "launcher: a crashed process is replaced" launch-restart $((PORT + 15))
     tests/asgi/restart_check.py "http://127.0.0.1:$((PORT + 15))" "$LOGS/asgi-launch-restart-server.log"
 launched "launcher: --host :: (IPv6 and IPv4)" launch-ipv6 $((PORT + 16)) "" asgi_app:app tests/asgi --host :: -- \
     tests/asgi/ipv6_check.py $((PORT + 16))
+launched_uds "launcher: --uds" launch-uds "$CONF/asgi-uds.sock" asgi_app:app tests/asgi -- \
+    tests/asgi/uds_check.py "$CONF/asgi-uds.sock"
+launched_uds "launcher: --uds, 2 processes" launch-uds-processes "$CONF/asgi-uds2.sock" asgi_app:app tests/asgi --workers 2 -- \
+    tests/asgi/uds_check.py "$CONF/asgi-uds2.sock"
 # A failed lifespan startup stops the server (its workers too), inline or not.
 if ! "$VENV/bin/python" -c "import uvloop" 2>/dev/null; then
     refused "--loop uvloop, without uvloop" loop-missing "" "uvloop isn't installed" asgi_app:app tests/asgi --loop uvloop

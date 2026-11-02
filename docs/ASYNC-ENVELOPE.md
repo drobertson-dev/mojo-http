@@ -71,7 +71,10 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    explicitly (`_ = local^` after the call). Seen with `kevent` change lists.
    For a trivial register type such as `UInt64`, the transfer draws a "has
    no effect" warning; a plain read (`_ = local`) keeps it alive as well
-   (the WebSocket unmask's `_xor8`, checked by a control build).
+   (the WebSocket unmask's `_xor8`, checked by a control build). Or pass
+   the owner itself, which the call then borrows: `sys_bind_unix` takes the
+   `sockaddr_un` bytes as a `List` (an `Int` address of one bound to a
+   freed path, ENOENT).
 9. Silent double destruction (probe p17, synchronous code): a value with a
    non-trivial destructor, reassigned inside a `while` loop, whose field is
    read directly earlier in the same iteration (typically the loop condition,

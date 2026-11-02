@@ -46,7 +46,7 @@ the lifespan shutdown runs.
 from std.atomic import Atomic, Ordering
 from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
-from std.os import getenv
+from std.os import getenv, setenv
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.sys import size_of, stderr
@@ -55,6 +55,7 @@ from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, R
 from mojo_http.http.parser import is_token, sendable_value, utf8_valid
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
+from mojo_http.net.tcp import LISTEN_FD_ENV, bind_unix, unbind_unix, unix_path
 from mojo_http.platform.socket import set_nonblocking
 from mojo_http.runtime import Status, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, RawTask, raw_cancel
@@ -1871,6 +1872,19 @@ def serve_asgi(
         allowed = getenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
     var proxy = ProxyHeaders(allowed) if proxy_headers else ProxyHeaders()
     if processes > 1 and not is_child():
+        var upath = unix_path(host)
+        if upath.byte_length() > 0:
+            # A Unix-domain socket has no SO_REUSEPORT: bound once here, and
+            # every process (a replacement too) inherits it.
+            var fd = bind_unix(upath, 4096)
+            _ = setenv(LISTEN_FD_ENV, String(Int(fd)))
+            try:
+                supervise(processes)
+            except e:
+                unbind_unix(upath)
+                raise e^
+            unbind_unix(upath)
+            return
         supervise(processes)
         return
     var cfg = config
@@ -1918,11 +1932,12 @@ def serve_asgi(
     else:
         server = _start_server(asgi^, host, port, workers, cfg, on_loop, cert_pem, key_pem)
     var tls = " (TLS)" if cert_pem.byte_length() > 0 else ""
+    var where = String(host) if unix_path(host).byte_length() > 0 else String(host, " port ", server.port())
     if on_loop:
-        print("mojo_http listening on", host, "port", String(server.port()) + tls, "on the event loop's thread, serving", app, flush=True)
+        print("mojo_http listening on", where + tls, "on the event loop's thread, serving", app, flush=True)
     else:
         print(
-            "mojo_http listening on", host, "port", String(server.port()) + tls, "with", workers, "worker(s) and", count,
+            "mojo_http listening on", where + tls, "with", workers, "worker(s) and", count,
             "event loop(s)" + (" (free-threaded CPython)" if free_threaded else "") + ", serving", app,
             flush=True,
         )

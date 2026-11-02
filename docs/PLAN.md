@@ -46,32 +46,30 @@ each milestone's notes, measurements and decisions, in order.
 
 Roughly in order of use to someone running it:
 
-1. **The ASGI bridge, further:** Unix-socket listeners
-   (`host="unix:/absolute/path"`, agreed with mojo-native-http).
-2. **Packaging.** A way to depend on the library without cloning it.
-3. **The API layer, further:**
+1. **Packaging.** A way to depend on the library without cloning it.
+2. **The API layer, further:**
    - code generation (`tools/openapi_to_mojo.py`): enums, defaults,
      dictionaries, and help porting handler bodies;
    - async endpoints;
    - defaults and `Field`-style constraints, enums, dictionaries;
    - forms, file uploads and cookies;
    - nested dependencies, and security schemes in the document.
-4. **Hardening:**
+3. **Hardening:**
    - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers, and
      the API layer's JSON decoder;
    - publish benchmarks from a separate client machine on bare metal.
-5. **Protocol additions:**
+4. **Protocol additions:**
    - response compression;
    - WebSockets over HTTP/2 (RFC 8441), permessage-deflate and server
      pings;
    - RFC 9218 priorities;
    - `sendfile` for static files, with kTLS where it helps.
-6. **Runtime:**
+5. **Runtime:**
    - cross-worker messages: the wake side is done (`remote_wake`, an inbox
      read without the lock unless non-empty); channels between workers
      still to come;
    - the io_uring spike;
    - the `SO_REUSEPORT` re-test on bare metal.
-7. **The shared contract:**
+6. **The shared contract:**
    - WebSockets as v1.2: the two APIs agree, with one shared checker for
      the behaviour cases.

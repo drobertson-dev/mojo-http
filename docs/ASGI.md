@@ -29,6 +29,11 @@ options:
 - **`APP`**, `--host` (default 127.0.0.1), `--port` (8000), `--app-dir`.
   The host is IPv4 or IPv6 (`::1`, brackets optional); `::` takes IPv4
   clients too, whose `client` is then their IPv4 address.
+- **`--uds PATH`:** a Unix-domain socket instead, as uvicorn's: mode 0666,
+  replacing a stale socket file, removed at the stop. The scope's
+  `client` is None and its `server` `(PATH, None)`; proxy headers count
+  from it only with `--forwarded-allow-ips '*'`, as in uvicorn. With
+  `--workers N`, the supervisor binds it and every process shares it.
 - **`--workers N`:** N processes, each with its own interpreter and
   application, as in uvicorn.
 - **`--worker-mode thread`:** N event loops on threads of one
@@ -492,5 +497,3 @@ use a second core, and inline still matches it on one: at 64 connections,
   process (a migration, say) needs `loops=1`, or processes.
 - **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2, and no
   compression ([above](#what-the-application-sees)).
-- **No Unix-domain sockets yet** (uvicorn's `--uds`): agreeing its name
-  with mojo-native-http first.

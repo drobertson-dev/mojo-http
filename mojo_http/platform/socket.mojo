@@ -1,7 +1,7 @@
 """BSD socket bindings (macOS and Linux) via `external_call`.
 
-Only what the runtime needs: IPv4 and IPv6 TCP sockets, nonblocking mode,
-the usual options, and `recv`/`send` (not `read`/`write`, which the stdlib already
+Only what the runtime needs: IPv4 and IPv6 TCP sockets and Unix-domain
+stream sockets, nonblocking mode, the usual options, and `recv`/`send` (not `read`/`write`, which the stdlib already
 declares with its own signatures; a mismatched redeclaration fails to link).
 All functions return the raw C result; callers read `errno()` on failure.
 """
@@ -12,6 +12,7 @@ from std.bit import byte_swap
 
 comptime socklen_t = c_uint
 
+comptime AF_UNIX = c_int(1)
 comptime AF_INET = c_int(2)
 comptime AF_INET6 = c_int(platform_map["AF_INET6", linux=10, macos=30]())
 comptime IPPROTO_IPV6 = c_int(41)
@@ -49,6 +50,7 @@ comptime ECONNRESET = platform_map["ECONNRESET", linux=104, macos=54]()
 comptime EPIPE = 32
 comptime EBADF = 9
 comptime ECONNREFUSED = platform_map["ECONNREFUSED", linux=111, macos=61]()
+comptime EADDRINUSE = platform_map["EADDRINUSE", linux=98, macos=48]()
 
 
 @fieldwise_init
@@ -269,6 +271,48 @@ def _hex_group(v: Int) -> String:
     return out^
 
 
+def unix_address(path: StringSpan, mut out: List[UInt8]) -> Int:
+    """`struct sockaddr_un` for `path` into `out`: its length, or -1 if the
+    path is empty, has a NUL, or doesn't fit (107 bytes on Linux, 103 on
+    macOS). On macOS the first byte is the length, then the family; on
+    Linux a 16-bit family."""
+    var n = path.byte_length()
+    comptime room = 108 if CompilationTarget.is_linux() else 104
+    if n == 0 or n >= room:
+        return -1
+    out = List[UInt8](length=2 + room, fill=0)
+    comptime if CompilationTarget.is_macos():
+        out[0] = UInt8(2 + n + 1)
+        out[1] = UInt8(Int(AF_UNIX))
+    else:
+        out[0] = UInt8(Int(AF_UNIX))
+    for i in range(n):
+        var b = path.as_bytes()[i]
+        if b == 0:
+            return -1
+        out[2 + i] = b
+    return 2 + n + 1
+
+
+def c_path(path: StringSpan) -> List[UInt8]:
+    """`path` with a NUL after it, for the C calls."""
+    var out = List[UInt8](capacity=path.byte_length() + 1)
+    for b in path.as_bytes():
+        out.append(b)
+    out.append(0)
+    return out^
+
+
+def sys_unlink(path: StringSpan) -> c_int:
+    var p = c_path(path)
+    return external_call["unlink", c_int](p.unsafe_ptr())
+
+
+def sys_chmod(path: StringSpan, mode: Int) -> c_int:
+    var p = c_path(path)
+    return external_call["chmod", c_int](p.unsafe_ptr(), c_uint(mode))
+
+
 def parse_ipv4(text: StringSpan) -> Int:
     """Dotted-quad to host-order address; -1 if malformed. `localhost` is
     accepted as 127.0.0.1."""
@@ -339,6 +383,18 @@ def sys_getsockopt_int(fd: c_int, level: c_int, name: c_int) -> Int:
 def sys_bind(fd: c_int, addr: SockAddrIn) -> c_int:
     var a = addr
     return external_call["bind", c_int](fd, Pointer(to=a), socklen_t(16))
+
+
+@always_inline
+def sys_bind_unix(fd: c_int, addr: List[UInt8], len: Int) -> c_int:
+    """bind(2) to the first `len` bytes of `addr` (`unix_address`), which
+    the call keeps alive."""
+    return external_call["bind", c_int](fd, Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(addr.unsafe_ptr())), socklen_t(len))
+
+
+@always_inline
+def sys_connect_unix(fd: c_int, addr: List[UInt8], len: Int) -> c_int:
+    return external_call["connect", c_int](fd, Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(addr.unsafe_ptr())), socklen_t(len))
 
 
 @always_inline
