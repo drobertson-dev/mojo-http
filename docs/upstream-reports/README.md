@@ -24,7 +24,7 @@ pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 | [03](03-awaited-child-frame-leak.md) | each await of a non-inlined suspending child leaks its frame | [frame_leak.mojo](repros/frame_leak.mojo) | 80 bytes per await | no growth (patch 0004) |
 | [04](04-optional-before-first-await-crashes.md) | an `Optional` (or bounds-checked `List` indexing) before the first `__await` crashes the compiler | [optional_before_await.mojo](repros/optional_before_await.mojo) | build fails (message varies) | builds, prints 3 |
 | [05](05-stack-temporary-read-after-resume.md) | a resumed coroutine reads a stack temporary of an earlier resume (List bounds checks) | [list_index_stale_stack.mojo](repros/list_index_stale_stack.mojo) | correct output; ASAN stack-use-after-return | ASAN clean (patch 0017) |
-| [06](06-float-written-reads-back-as-another-double.md) | (standard library) some doubles from 1e16 to 1e20 are written with a digit too few, and read back as another | [float_repr.mojo](repros/float_repr.mojo) | `round-trips: False` | not tried (a library bug, not the compiler's) |
+| [06](06-float-written-reads-back-as-another-double.md) | (standard library) some doubles from 1e15 to 1e39 are written with a neighbour's digits, and read back as it; some ties take the odd last digit | [float_repr.mojo](repros/float_repr.mojo) | 4 lines `round-trips: False`, 2 with another last digit | every line unchanged (patch 0026) |
 
 [Comments for existing issues](comments-on-existing-issues.md): #7368 (same
 bug as probe p08, with patch 0002), #7257 (smaller variant), #7361 (the

@@ -77,6 +77,27 @@ def test_encode_floats() raises:
     assert_equal(to_json(Float64(0.1)), "0.1")
     assert_equal(to_json(Float64(1e16)), "1e+16")
     assert_equal(to_json(Float64(2.5e-7)), "2.5e-07")
+    # Python's repr of each (json.dumps writes a float so), where Mojo 1.2
+    # writes a neighbour's digits (the first five) or a tie's odd digit (the
+    # next four); then the layouts at their edges.
+    for text in [
+        "1.0020000000000001e+22",
+        "-1.0059999999999999e+22",
+        "1.8889465931530242e+22",
+        "1.2945809220076821e+17",
+        "9.223720368547781e+16",
+        "1743746592103460.2",
+        "2.9802322387695312e-08",
+        "239905980008.20312",
+        "100000000000.01562",
+        "1e+23",
+        "9007199254740992.0",
+        "0.0001",
+        "1e-05",
+        "5e-324",
+        "1.7976931348623157e+308",
+    ]:
+        assert_equal(to_json(atof(text)), text)
     var inf = Float64(1e308) * 10
     assert_equal(to_json(inf), "null")
     assert_equal(to_json(inf - inf), "null")

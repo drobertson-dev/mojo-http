@@ -28,6 +28,7 @@ import random
 import subprocess
 import sys
 from collections import defaultdict
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -551,18 +552,51 @@ def fuzz_scalars(oracle, rng, n, seed):
 
 # ---------------------------------------------------------------- floats
 
+def _beside_midpoint(rng):
+    """A double beside a midpoint that is a short decimal: m * 2^s, m odd
+    with 54 bits and a multiple of 5^k, is halfway between two doubles."""
+    k = rng.randint(0, 23)
+    lo = -(-(2 ** 53) // 5 ** k)
+    hi = (2 ** 54 - 1) // 5 ** k
+    m = (rng.randint(lo, hi) | 1) * 5 ** k
+    if m >= 2 ** 54:
+        m -= 2 * 5 ** k
+    try:
+        x = float(m * Fraction(2) ** rng.randint(-60, 100))
+    except OverflowError:
+        return 1.0
+    b = struct.unpack("Q", struct.pack("d", x))[0] + rng.choice((-1, 1))
+    return struct.unpack("d", struct.pack("Q", b))[0]
+
+
+def _tie(rng):
+    """odd / 2^j with 18 digits: exactly halfway between two 17-digit
+    decimals."""
+    j = rng.randint(2, 25)
+    lo, hi = -(-(10 ** 17) // 5 ** j), 10 ** 18 // 5 ** j
+    odd = rng.randrange(lo, hi) | 1
+    return odd / 2 ** j
+
+
 def fuzz_floats(oracle, rng, n, seed):
     """Floats written as JSON: the text Python's repr gives (FastAPI's
-    responses go through json.dumps)."""
+    responses go through json.dumps). Random doubles, and the ones a
+    shortest-digits writer gets wrong when it breaks a tie inexactly:
+    those beside a short-decimal midpoint, and exact ties."""
     f = Findings()
     for it in range(n):
         k = rng.random()
-        if k < 0.5:
+        if k < 0.4:
             v = struct.unpack("d", struct.pack("Q", rng.getrandbits(64)))[0]
-        elif k < 0.8:
+        elif k < 0.6:
             v = rng.uniform(1, 10) * 10.0 ** rng.randint(-30, 30)
-        else:
+        elif k < 0.7:
             v = float(rng.randint(-(10 ** 20), 10 ** 20))
+        elif k < 0.9:
+            v = _beside_midpoint(rng)
+        else:
+            v = _tie(rng)
+        v = -v if rng.random() < 0.5 else v
         if v != v or v in (float("inf"), float("-inf")):
             continue
         ours = oracle.ask("ftext", repr(v).encode().hex())["text"]

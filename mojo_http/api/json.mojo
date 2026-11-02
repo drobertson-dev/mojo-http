@@ -37,7 +37,8 @@ fields) are skipped without recursion.
 """
 
 from std.memory.alloc import unsafe_alloc
-from std.math import floor
+from std.bit import count_trailing_zeros
+from std.math import floor, log10
 from std.os import abort
 
 from .rules import (
@@ -333,71 +334,178 @@ def encode[T: AnyType](ref v: T, mut out: String):
 
 
 def write_float(f: Float64, mut out: String):
-    """`f` as Python's repr writes it: the shortest digits that read back as
-    `f`, the closest of them when several do. Mojo 1.2's own formatting
-    drops a needed 17th digit for some doubles from 1e16 to 1e20 (they read
-    back as another double), and picks another last digit than Python for
-    some from 1e12; those are written from their exact value here."""
-    var m = f if f >= 0 else -f
-    if m < 1e12 or m >= 1e22:
-        out.write(f)
-        return
-    # The exact value, times 10^q: the significand times 2^exp, or times
-    # 5^q (that is 2^-q times 10^q) when exp is -q.
+    """`f` (finite) as Python's repr writes it: the shortest digits that read
+    back as `f`, the closest of them when several do, the even one of two
+    as close.
+
+    Mojo 1.2's own formatting goes wrong only where `f`, or a midpoint
+    between it and a neighbour, is a short decimal: a midpoint's digits,
+    which read back as the neighbour (some doubles from 1e15 to 1e39), or
+    the odd digit of a tie (some from 3e-8 to 1e16). Those doubles are
+    written here from exact integers, and the rest by the standard
+    library."""
     var bits = UInt64(f.to_bits())
-    var exp = Int((bits >> 52) & 0x7FF) - 1075
-    var n = UInt128((bits & 0xFFFFFFFFFFFFF) | 0x10000000000000)
-    var q = 0
-    if exp >= 0:
-        n = n << UInt128(exp)
-    else:
-        q = -exp
-        for _ in range(q):
-            n *= 5
-    var len_ = String(n).byte_length()
-    for k in range(1, 18):
-        # n rounded to k significant digits, half to even.
-        var scale = UInt128(1)
-        for _ in range(len_ - k):
-            scale *= 10
-        var top = n // scale
-        var r = n - top * scale
-        if r * 2 > scale or (r * 2 == scale and top % 2 == 1):
-            top += 1
-        var all = String(top)
-        var x = len_ - 1 - q + (all.byte_length() - k)  # (a carry adds a digit)
-        var keep = k
-        while keep > 1 and all.as_bytes()[keep - 1] == 0x30:
-            keep -= 1
-        var sig = String(all[byte=0:keep])
-        var sci = String(sig[byte=0:1], ".", String(sig[byte=1:]) if keep > 1 else String("0"), "e", x)
-        try:
-            if atof(sci) != m:
-                continue
-        except:
-            continue
-        if f < 0:
-            out += "-"
-        if x >= 16:
-            out += sig[byte=0:1]
-            if keep > 1:
-                out += "."
-                out += sig[byte=1:]
-            out += String("e+", x)
-        else:
-            # Positional, as Python writes exponents under 16: ".0" at least.
-            var whole = x + 1
-            if keep <= whole:
-                out += sig
-                for _ in range(whole - keep):
-                    out += "0"
-                out += ".0"
-            else:
-                out += sig[byte=0:whole]
-                out += "."
-                out += sig[byte=whole:]
+    var biased = Int((bits >> 52) & 0x7FF)
+    var frac = bits & 0xFFFFFFFFFFFFF
+    if biased == 0 or biased == 0x7FF:
+        out.write(f)  # zero and the subnormals: never short decimals
         return
-    out.write(f)
+    var n = frac | 0x10000000000000
+    var e = biased - 1075
+    var negative = (bits >> 63) != 0
+    var v = _short_decimal(n, e)
+    if v[0] != 0 and v[0] < 1_000_000_000_000_000:
+        # At most 15 digits: any other decimal that short is another double.
+        var digits = String(v[0])
+        _write_digits(negative, digits, digits.byte_length() - 1 + v[1], out)
+        return
+    var exact = v[0] != 0
+    if not exact:
+        var below = _short_decimal(4 * n - 1, e - 2) if frac == 0 and biased > 1 else _short_decimal(2 * n - 1, e - 1)
+        exact = below[0] != 0 or _short_decimal(2 * n + 1, e - 1)[0] != 0
+    if not exact or not _write_exact(negative, n, e, f if f >= 0 else -f, out):
+        out.write(f)
+
+
+def _short_decimal(a: UInt64, b: Int) -> Tuple[UInt128, Int]:
+    """a × 2^b (a > 0) as s × 10^t, s with no trailing zeros, when s has at
+    most 19 digits; (0, 0) when it has more."""
+    var zeros = Int(count_trailing_zeros(a))
+    var s = a >> UInt64(zeros)
+    var twos = b + zeros
+    if twos < 0:
+        if twos < -27:
+            return (UInt128(0), 0)  # s × 5^-twos has more digits
+        var odd = UInt128(s)
+        for _ in range(-twos):
+            odd *= 5
+        if odd >= _TEN_TO_19:
+            return (UInt128(0), 0)
+        return (odd, twos)
+    var tens = 0
+    while tens < twos and s % 5 == 0:
+        s //= 5
+        tens += 1
+    if twos - tens > 64:
+        return (UInt128(0), 0)
+    var whole = UInt128(s) << UInt128(twos - tens)
+    if whole >= _TEN_TO_19:
+        return (UInt128(0), 0)
+    return (whole, tens)
+
+
+comptime _TEN_TO_19 = UInt128(10_000_000_000_000_000_000)
+
+
+def _scaled(n: UInt64, e: Int, p: Int) -> Tuple[UInt128, UInt128, UInt128]:
+    """n × 2^e / 10^p as (quotient, remainder, divisor). The caller keeps
+    the decimal exponent from -10 to 45, which keeps both in a UInt128."""
+    var num = UInt128(n)
+    var den = UInt128(1)
+    if p >= 0:
+        for _ in range(p):
+            den *= 5
+    else:
+        for _ in range(-p):
+            num *= 5
+    if e - p >= 0:
+        num <<= UInt128(e - p)
+    else:
+        den <<= UInt128(p - e)
+    var q = num // den
+    return (q, num - q * den, den)
+
+
+def _write_exact(negative: Bool, n: UInt64, e: Int, m: Float64, mut out: String) -> Bool:
+    """Writes m = n × 2^e as Python's repr does, from exact integers: the
+    fewest digits k for which a k-digit decimal reads back as m (a binary
+    search, since one that does at k does at every k after it), the closer
+    of the two beside m when both do. False, writing nothing, outside 1e-10
+    to 1e46."""
+    var x = Int(floor(log10(m)))
+    if x < -10 or x > 45:
+        return False
+    if _scaled(n, e, x)[0] == 0:
+        x -= 1
+    elif _scaled(n, e, x + 1)[0] != 0:
+        x += 1
+    var lo = 1
+    var hi = 17
+    var best = _reading_back(n, e, x - 16, m)
+    if best == 0:
+        return False
+    while lo < hi:
+        var k = (lo + hi) // 2
+        var q = _reading_back(n, e, x - k + 1, m)
+        if q != 0:
+            hi = k
+            best = q
+        else:
+            lo = k + 1
+    var all = String(best)
+    var keep = all.byte_length()
+    while keep > 1 and all.as_bytes()[keep - 1] == 0x30:
+        keep -= 1
+    _write_digits(negative, String(all[byte=0:keep]), all.byte_length() + x - hi, out)
+    return True
+
+
+def _reading_back(n: UInt64, e: Int, p: Int, m: Float64) -> UInt64:
+    """The decimal q × 10^p beside m = n × 2^e that reads back as m, the
+    closer one (half to even) when both do: q, or 0 when neither does."""
+    var qrd = _scaled(n, e, p)
+    var q, r, d = qrd[0], qrd[1], qrd[2]
+    var up = r > d - r or (r == d - r and q % 2 == 1)
+    var near = UInt64(q + 1 if up else q)
+    if _reads_as(near, p, m):
+        return near
+    if r != 0:
+        var other = UInt64(q if up else q + 1)
+        if _reads_as(other, p, m):
+            return other
+    return 0
+
+
+def _reads_as(q: UInt64, p: Int, m: Float64) -> Bool:
+    try:
+        return atof(String(q, "e", p)) == m
+    except:
+        return False
+
+
+def _write_digits(negative: Bool, digits: String, x: Int, mut out: String):
+    """`digits` (no trailing zeros) with the first at 10^x, laid out as
+    Python's repr: positional from 10^-4 to under 10^16 (".0" at least),
+    else d.ddde±XX."""
+    if negative:
+        out += "-"
+    var count = digits.byte_length()
+    if x < -4 or x >= 16:
+        out += digits[byte=0:1]
+        if count > 1:
+            out += "."
+            out += digits[byte=1:]
+        var ax = -x if x < 0 else x
+        out += "e-" if x < 0 else "e+"
+        if ax < 10:
+            out += "0"
+        out.write(ax)
+    elif x < 0:
+        out += "0."
+        for _ in range(-x - 1):
+            out += "0"
+        out += digits
+    else:
+        var whole = x + 1
+        if count <= whole:
+            out += digits
+            for _ in range(whole - count):
+                out += "0"
+            out += ".0"
+        else:
+            out += digits[byte=0:whole]
+            out += "."
+            out += digits[byte=whole:]
 
 
 def to_json[T: AnyType](ref v: T) -> String:

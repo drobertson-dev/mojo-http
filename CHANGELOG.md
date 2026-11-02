@@ -106,7 +106,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   on. Dependencies of both kinds resolve in field order.
 - JSON encoding and Pydantic-style lax decoding by compile-time
   reflection, with FastAPI's 422 errors (types, messages, locations, field
-  order) and `HTTPException`.
+  order) and `HTTPException`. Floats are written as Python's `repr`
+  writes them, also where Mojo 1.2's own formatting writes another
+  double's digits or a tie's odd digit
+  ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
 - An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
 - `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
   document included, but for three deliberate differences.

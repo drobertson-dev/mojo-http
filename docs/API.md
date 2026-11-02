@@ -525,8 +525,7 @@ it too. What the two share, as of 2026-11-02:
 | `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
 | `AsyncDependency` | yes (2026-11-01): each `resolve` runs as a task of its own, joined | yes: awaited directly |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
-| `IntEnum`, `IntOneOf`, `Map` | yes (2026-11-01) | yes (2026-11-02); `http_app.api` adds them next |
-| `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | not yet |
+| `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
