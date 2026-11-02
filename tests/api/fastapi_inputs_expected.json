@@ -1185,6 +1185,290 @@
    "detail": "Forbidden"
   }
  },
+ "event": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": null,
+   "since": "2024-01-01"
+  }
+ },
+ "event, other forms": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2024-01-15T10:20:30.500000+02:00",
+   "since": "2024-02-29"
+  }
+ },
+ "event, a timestamp and a URN": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2023-11-14T22:13:20Z",
+   "since": "2024-01-01"
+  }
+ },
+ "event, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "path",
+      "event_id"
+     ],
+     "msg": "Input should be a valid UUID, invalid character: found `g` at 35",
+     "input": "123e4567-e89b-12d3-a456-42661417400g",
+     "ctx": {
+      "error": "invalid character: found `g` at 35"
+     }
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Input should be a valid date or datetime, day value is outside expected range",
+     "input": "2024-02-30",
+     "ctx": {
+      "error": "day value is outside expected range"
+     }
+    },
+    {
+     "type": "datetime_from_date_parsing",
+     "loc": [
+      "query",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+     "input": "2024-01-15T25:00",
+     "ctx": {
+      "error": "unexpected extra characters at the end of the input"
+     }
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "query",
+      "since"
+     ],
+     "msg": "Input should be a valid date or datetime, day value is outside expected range",
+     "input": "2023-02-29",
+     "ctx": {
+      "error": "day value is outside expected range"
+     }
+    }
+   ]
+  }
+ },
+ "event, a date with a time": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "path",
+      "event_id"
+     ],
+     "msg": "Input should be a valid UUID, invalid length: found 31",
+     "input": "123e4567e89b12d3a45642661417400",
+     "ctx": {
+      "error": "invalid length: found 31"
+     }
+    },
+    {
+     "type": "date_from_datetime_inexact",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Datetimes provided to dates should have zero time - e.g. be exact dates",
+     "input": "2024-01-15T10:00:00"
+    },
+    {
+     "type": "datetime_from_date_parsing",
+     "loc": [
+      "query",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime or date, input is too short",
+     "input": "abc",
+     "ctx": {
+      "error": "input is too short"
+     }
+    }
+   ]
+  }
+ },
+ "event, missing the date": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "new event": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2024-01-15T10:20:30Z",
+   "until": null
+  }
+ },
+ "new event, numbers": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2023-11-14T22:13:20.250000Z",
+   "until": "1970-01-02"
+  }
+ },
+ "new event, wrong types": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_type",
+     "loc": [
+      "body",
+      "id"
+     ],
+     "msg": "UUID input should be a string, bytes or UUID object",
+     "input": 12
+    },
+    {
+     "type": "date_type",
+     "loc": [
+      "body",
+      "on"
+     ],
+     "msg": "Input should be a valid date",
+     "input": true
+    },
+    {
+     "type": "datetime_type",
+     "loc": [
+      "body",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime",
+     "input": []
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "body",
+      "until"
+     ],
+     "msg": "Input should be a valid date or datetime, input is too short",
+     "input": "x",
+     "ctx": {
+      "error": "input is too short"
+     }
+    }
+   ]
+  }
+ },
+ "new event, inexact and out of range": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "body",
+      "id"
+     ],
+     "msg": "Input should be a valid UUID, invalid length: found 0",
+     "input": "",
+     "ctx": {
+      "error": "invalid length: found 0"
+     }
+    },
+    {
+     "type": "date_from_datetime_inexact",
+     "loc": [
+      "body",
+      "on"
+     ],
+     "msg": "Datetimes provided to dates should have zero time - e.g. be exact dates",
+     "input": 1700000000.5
+    },
+    {
+     "type": "datetime_parsing",
+     "loc": [
+      "body",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+     "input": 1e+20,
+     "ctx": {
+      "error": "dates after 9999 are not supported as unix timestamps"
+     }
+    },
+    {
+     "type": "date_parsing",
+     "loc": [
+      "body",
+      "until"
+     ],
+     "msg": "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range",
+     "input": "0000-01-01",
+     "ctx": {
+      "error": "year 0 is out of range"
+     }
+    }
+   ]
+  }
+ },
  "pick": {
   "status": 200,
   "content-type": "application/json",
@@ -2070,6 +2354,122 @@
       }
      }
     },
+    "/events/{event_id}": {
+     "get": {
+      "summary": "Read Event",
+      "operationId": "read_event_events__event_id__get",
+      "parameters": [
+       {
+        "name": "event_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "format": "uuid",
+         "title": "Event Id"
+        }
+       },
+       {
+        "name": "on",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "format": "date",
+         "title": "On"
+        }
+       },
+       {
+        "name": "at",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string",
+           "format": "date-time"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "At"
+        }
+       },
+       {
+        "name": "since",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "format": "date",
+         "default": "2024-01-01",
+         "title": "Since"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/EventQuery"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/events": {
+     "post": {
+      "summary": "Create Event",
+      "operationId": "create_event_events_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Event"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Event"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
     "/pick/{priority}": {
      "get": {
       "summary": "Pick",
@@ -2334,6 +2734,82 @@
        "doubled"
       ],
       "title": "Doubled"
+     },
+     "Event": {
+      "properties": {
+       "id": {
+        "type": "string",
+        "format": "uuid",
+        "title": "Id"
+       },
+       "on": {
+        "type": "string",
+        "format": "date",
+        "title": "On"
+       },
+       "at": {
+        "type": "string",
+        "format": "date-time",
+        "title": "At"
+       },
+       "until": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "date"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Until"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "on",
+       "at"
+      ],
+      "title": "Event"
+     },
+     "EventQuery": {
+      "properties": {
+       "id": {
+        "type": "string",
+        "format": "uuid",
+        "title": "Id"
+       },
+       "on": {
+        "type": "string",
+        "format": "date",
+        "title": "On"
+       },
+       "at": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "date-time"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "At"
+       },
+       "since": {
+        "type": "string",
+        "format": "date",
+        "title": "Since"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "on",
+       "since"
+      ],
+      "title": "EventQuery"
      },
      "FileInfo": {
       "properties": {

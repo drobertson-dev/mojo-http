@@ -6,6 +6,8 @@ FastAPI document read this one."""
 from .json import (
     K_BOOL,
     K_CHOICE,
+    K_DATE,
+    K_DATETIME,
     K_FIELD,
     K_INT_CHOICE,
     K_MAP,
@@ -16,6 +18,7 @@ from .json import (
     K_NONE,
     K_OPTIONAL,
     K_STRING,
+    K_UUID,
     kind,
     parse_bool,
     parse_float,
@@ -154,9 +157,12 @@ def default_json[FT: Checked, V: AnyType]() -> String:
     comptime if FT.fallback == NO_DEFAULT:
         return String()
     comptime K = kind[V]()
-    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+    comptime if conforms_to(FT, ModelField) and K != K_STRING:
+        # A model field's default is JSON already, but a String's.
+        return String(FT.fallback)
+    elif K == K_OPTIONAL and conforms_to(V, Iterable):
         return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
-    elif K == K_STRING or K == K_CHOICE:
+    elif K == K_STRING or K == K_CHOICE or K == K_DATE or K == K_DATETIME or K == K_UUID:
         return quote(FT.fallback)
     elif K == K_INT or K == K_INT_CHOICE:
         return String(parse_int(FT.fallback).or_else(0))
@@ -190,6 +196,12 @@ def schema[T: AnyType](mut s: Schemas) -> String:
     comptime K = kind[T]()
     comptime if K == K_STRING:
         return '{"type":"string"}'
+    elif K == K_DATE:
+        return '{"type":"string","format":"date"}'
+    elif K == K_DATETIME:
+        return '{"type":"string","format":"date-time"}'
+    elif K == K_UUID:
+        return '{"type":"string","format":"uuid"}'
     elif K == K_INT:
         return '{"type":"integer"}'
     elif K == K_FLOAT:

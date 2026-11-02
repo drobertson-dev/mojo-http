@@ -53,6 +53,19 @@ from .rules import (
     is_choice,
     is_int_choice,
 )
+from .types import (
+    Date,
+    DateTime,
+    Invalid,
+    UUID,
+    date_from_float,
+    date_from_int,
+    date_from_text,
+    datetime_from_float,
+    datetime_from_int,
+    datetime_from_text,
+    uuid_from_text,
+)
 
 comptime K_OTHER = 0
 comptime K_STRING = 1
@@ -67,6 +80,9 @@ comptime K_FIELD = 9
 comptime K_CHOICE = 10
 comptime K_INT_CHOICE = 11
 comptime K_MAP = 12
+comptime K_DATE = 13
+comptime K_DATETIME = 14
+comptime K_UUID = 15
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -98,6 +114,12 @@ def kind[T: AnyType]() -> Int:
         return K_CHOICE
     elif conforms_to(T, IntChoice):
         return K_INT_CHOICE
+    elif name == reflect[Date].name():
+        return K_DATE
+    elif name == reflect[DateTime].name():
+        return K_DATETIME
+    elif name == reflect[UUID].name():
+        return K_UUID
     elif conforms_to(T, StrMap):
         # The codec reads and writes a Map's own layout: the trait names the
         # value type, but another StrMap could be laid out otherwise.
@@ -169,12 +191,18 @@ def zero[T: AnyType](addr: Int):
         put(addr, T(0))
     elif K == K_MAP and conforms_to(T, StrMap):
         put(addr, T())
+    elif K == K_DATE:
+        put(addr, Date(1970, 1, 1))
+    elif K == K_DATETIME:
+        put(addr, DateTime(1970, 1, 1))
+    elif K == K_UUID:
+        put(addr, UUID(0, 0))
     elif K == K_MODEL:
         comptime types = reflect[T].field_types()
         comptime for f in range(reflect[T].field_count()):
             zero[types[f]](addr + reflect[T].field_offset[index=f]())
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
 
 
 # --------------------------------------------------------------- encoding
@@ -263,6 +291,12 @@ def encode[T: AnyType](ref v: T, mut out: String):
         encode(reflect[T].field_ref[0](v), out)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         encode(reflect[T].field_ref[0](v), out)
+    elif K == K_DATE:
+        out.write('"', Pointer[Date, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
+    elif K == K_DATETIME:
+        out.write('"', Pointer[DateTime, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
+    elif K == K_UUID:
+        out.write('"', Pointer[UUID, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
     elif K == K_MAP and conforms_to(T, StrMap):
         # T is Map[T.Value] (`kind` checks it).
         ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
@@ -288,7 +322,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
             encode(reflect[T].field_ref[f](v), out)
         out += "}"
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
 
 
 def to_json[T: AnyType](ref v: T) -> String:
@@ -339,6 +373,14 @@ def int_choice_error[T: IntChoice](loc: StringSpan, input: StringSpan) -> String
     var want = expected_ints[T]()
     var type: StaticString = "enum" if T.choice_name.byte_length() > 0 else "literal_error"
     return error_ctx(type, loc, String("Input should be ", want), input, String('"expected":', quote(want)))
+
+
+def invalid_error(why: Invalid, loc: StringSpan, input: StringSpan) -> String:
+    """A date's, datetime's or UUID's error: a parsing error has the
+    parser's words as its context."""
+    if why.detail.byte_length() > 0:
+        return error_ctx(why.type, loc, why.message(), input, String('"error":', quote(why.detail)))
+    return error_json(why.type, loc, why.message(), input)
 
 
 def chars(s: StringSpan) -> Int:
@@ -991,6 +1033,50 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         if not v:
             r.error(type, msg, start)
         put(addr, v.or_else(False))
+    elif K == K_DATE or K == K_DATETIME or K == K_UUID:
+        # A string; a date or datetime also a number (a Unix timestamp).
+        var why = Invalid()
+        var ok = False
+        var d = Date(1970, 1, 1)
+        var dt = DateTime(1970, 1, 1)
+        var u = UUID(0, 0)
+        comptime T_TYPE: StaticString = "date_type" if K == K_DATE else ("datetime_type" if K == K_DATETIME else "uuid_type")
+        why.set(T_TYPE, "")
+        if c == 0x22:
+            var text = r.string()
+            comptime if K == K_DATE:
+                ok = date_from_text(text, d, why)
+            elif K == K_DATETIME:
+                ok = datetime_from_text(text, dt, why)
+            else:
+                ok = uuid_from_text(text, u, why)
+        elif (c == 0x2D or (c >= 0x30 and c <= 0x39)) and K != K_UUID:
+            var form = r.number()
+            if form == 1:
+                # Past 64 bits, Pydantic's big integer isn't a timestamp.
+                var n = parse_int(r.raw(start))
+                if n:
+                    comptime if K == K_DATE:
+                        ok = date_from_int(n.value(), d, why)
+                    else:
+                        ok = datetime_from_int(n.value(), dt, why)
+            elif form == 2:
+                var f = parse_float(r.raw(start))
+                if f:
+                    comptime if K == K_DATE:
+                        ok = date_from_float(f.value(), d, why)
+                    else:
+                        ok = datetime_from_float(f.value(), dt, why)
+        else:
+            r.skip()
+        if not ok and not r.fatal:
+            r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
+        comptime if K == K_DATE:
+            put(addr, d)
+        elif K == K_DATETIME:
+            put(addr, dt)
+        else:
+            put(addr, u)
     elif K == K_NONE:
         if not r.word("null"):
             r.skip()
@@ -1183,7 +1269,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         if len(owner) > 1:
             _by_field(r, first, owner)
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
 
 
 def from_json[T: Movable & Deinitable](text: StringSpan) raises -> T:

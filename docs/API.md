@@ -63,6 +63,7 @@ the function's signature.
 
 A model is a struct whose fields have supported types:
 - `String`, `Int`, `Float64`, `Bool`;
+- `Date`, `DateTime`, `UUID` (below);
 - `List[T]`, `Optional[T]`;
 - `Enum`, `OneOf`, `IntEnum`, `IntOneOf` (below), `Map[T]` (a JSON
   object of string keys), and `Field` (defaults and constraints);
@@ -123,6 +124,42 @@ struct Task(Copyable):
   their order, another value is `dict_type`, and a value's error is
   located at its key (`["body", "scores", "a"]`). In the document it is
   `additionalProperties`.
+
+**Dates, times and UUIDs** are Python's `date`, `datetime` and `UUID`,
+read as Pydantic reads them:
+
+```mojo
+@fieldwise_init
+struct Event(Copyable):
+    var id: UUID          # "123e4567-e89b-12d3-a456-426614174000"
+    var on: Date          # "2024-01-15"
+    var at: DateTime      # "2024-01-15T10:20:30Z"
+```
+
+- **A `Date`** is `YYYY-MM-DD`, or a datetime with a zero time
+  (`2024-01-15T00:00:00`), or a Unix timestamp at a midnight. Fields
+  `year`, `month`, `day`.
+- **A `DateTime`** is RFC 3339: `T`, a space or `_` between the date and
+  the time, seconds and their fraction optional, `Z` or an offset
+  (`+02:00`, `-0530`). A date alone is its midnight. A Unix timestamp
+  works too, integer or not (in milliseconds past 2e10, as Pydantic
+  decides). Fields `year` to `microsecond`, and `utc_offset` (seconds
+  east) when `aware`; a timestamp is UTC.
+- **A `UUID`** is 32 hex digits, or the hyphenated form, bare, in braces
+  or after `urn:uuid:`, in either case. Its 128 bits are `hi` and `lo`.
+- **Written** as Pydantic writes them: `2024-01-15`,
+  `2024-01-15T10:20:30.500000+02:00` (`Z` for UTC; microseconds only when
+  there are some), and a UUID lowercase and hyphenated. `String(value)`
+  gives the same text.
+- **Errors are Pydantic's:** `date_from_datetime_parsing`,
+  `date_from_datetime_inexact`, `datetime_from_date_parsing`,
+  `uuid_parsing` and the rest, with speedate's words in their context
+  (`input is too short`, `day value is outside expected range`).
+  tests/api/datetime_vectors.json holds Pydantic's answers for 394
+  inputs, and `test_types.mojo` checks them all.
+- **In the document** they are strings with a `format`: `date`,
+  `date-time`, `uuid`. Inputs take them too: `Path[UUID]`,
+  `Query[Date, default="2024-01-01"]`.
 
 **Defaults and constraints** are Pydantic's `Field(...)`, as the field's
 type, since a Mojo struct field can't have a default:
@@ -533,8 +570,9 @@ CPU per request.
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
   or async. An async `handle` or dependency costs a task of its own per
   request.
-- **No dates or UUIDs;** bounds are integers, and a list's length can't
-  be constrained yet. A map's keys are strings, as JSON's are.
+- **Bounds are integers,** and a list's length can't be constrained yet.
+  No `time` or `timedelta`, and dates and times can't be bounded. A map's
+  keys are strings, as JSON's are.
 - **Uploads are in memory,** within `max_body`: none are spooled to disk,
   as Starlette's are past 1 MiB. One body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,

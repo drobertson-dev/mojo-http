@@ -7,10 +7,10 @@ from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
 from std.collections import Dict
 
-from mojo_http.api import Api, Body, Header, IntEnum, IntOneOf, Map, Path, Query, Request, Response, Route
+from mojo_http.api import Api, Body, Field, Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Response, Route
 from mojo_http.api.api import document_path, router_pattern, unquote
 from mojo_http.api.json import JsonReader, from_json, parse_bool, parse_int, to_json
-from mojo_http.api.schema import snake, title, words
+from mojo_http.api.schema import Schemas, component, snake, title, words
 
 
 @fieldwise_init
@@ -349,6 +349,28 @@ def test_map_and_int_choices() raises:
     except e:
         raised = '"type":"enum"' in String(e) and "Input should be 1, 2 or 3" in String(e)
     assert_true(raised)
+
+
+@fieldwise_init
+struct Defaults(Copyable):
+    var name: Field[String, default="pen"]
+    var nick: Field[Optional[String], default='"ink"']
+    var size: Field[OneOf["s", "m"], default='"s"']
+    var gone: Field[Optional[Int], default="null"]
+
+
+def test_field_defaults_in_the_document() raises:
+    # A model field's default is JSON, but a String's, which is its text:
+    # the document shows each as its JSON (it once quoted the JSON again).
+    var s = Schemas()
+    _ = component[Defaults](s)
+    var doc = s._bodies[0].copy()
+    assert_true('"default":"pen"' in doc, doc)
+    assert_true('"default":"ink"' in doc, doc)
+    assert_true('"default":"s"' in doc, doc)
+    assert_true('"default":null' in doc, doc)
+    var d = from_json[Defaults]("{}")
+    assert_true(d.name[] == "pen" and d.nick[].value() == "ink" and d.size[] == "s" and not d.gone[])
 
 
 def main() raises:

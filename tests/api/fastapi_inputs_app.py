@@ -9,6 +9,8 @@ an async route, integer enums (IntEnum and Literal) and dictionaries.
 """
 
 import asyncio
+from datetime import date, datetime
+from uuid import UUID
 from enum import Enum, IntEnum
 from typing import Annotated, Literal, Optional
 
@@ -110,6 +112,20 @@ class Picked(BaseModel):
 class Doubled(BaseModel):
     n: int
     doubled: int
+
+
+class Event(BaseModel):
+    id: UUID
+    on: date
+    at: datetime
+    until: Optional[date] = None
+
+
+class EventQuery(BaseModel):
+    id: UUID
+    on: date
+    at: Optional[datetime] = None
+    since: date
 
 
 class Order(BaseModel):
@@ -233,6 +249,21 @@ async def read_order(
 @app.get("/whoami", response_model=CallerOut, summary="Whoami")
 def whoami(ok: Annotated[bool, Depends(gate)], caller: Annotated[str, Depends(current_caller)]):
     return CallerOut(name=caller)
+
+
+@app.get("/events/{event_id}", response_model=EventQuery, summary="Read Event")
+def read_event(
+    event_id: UUID,
+    on: date,
+    at: Annotated[Optional[datetime], Query()] = None,
+    since: Annotated[date, Query()] = date(2024, 1, 1),
+):
+    return EventQuery(id=event_id, on=on, at=at, since=since)
+
+
+@app.post("/events", response_model=Event, summary="Create Event")
+def create_event(event: Event):
+    return event
 
 
 @app.get("/pick/{priority}", response_model=Picked, summary="Pick")

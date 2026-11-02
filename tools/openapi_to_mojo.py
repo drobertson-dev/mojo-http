@@ -94,6 +94,10 @@ def function_name(op_id, path, method):
     return None
 
 
+# String formats that are types of their own (Pydantic's date, datetime, UUID).
+FORMATS = {"date": "Date", "date-time": "DateTime", "uuid": "UUID"}
+
+
 def default_text(value, where):
     """A default as the text an input's `default` parameter takes."""
     if isinstance(value, bool):
@@ -112,7 +116,9 @@ def input_params(schema, where, model=False):
     params = []
     if "default" in schema and schema["default"] is not None:
         value = schema["default"]
-        text = value if isinstance(value, str) or not model else json.dumps(value, separators=(",", ":"))
+        # A model field's default is JSON, but for a plain String's.
+        plain = isinstance(value, str) and "enum" not in inner and "format" not in inner
+        text = value if plain or not model else json.dumps(value, separators=(",", ":"))
         params.append(f"default={json.dumps(default_text(value, where) if not model else text)}")
     for key, name in CONSTRAINTS.items():
         if key in inner:
@@ -123,8 +129,8 @@ def input_params(schema, where, model=False):
                 raise Unsupported(f"{where}: {key} {v!r} (bounds are integers)")
             params.append(f"{name}={v}")
     for key in ("pattern", "multipleOf", "format"):
-        if key in inner:
-            raise Unsupported(f"{where}: {key}")
+        if key in inner and not (key == "format" and inner[key] in FORMATS):
+            raise Unsupported(f"{where}: {key} {inner[key]!r}")
     return params
 
 
@@ -186,6 +192,8 @@ def mojo_type(schema, where):
         if key in schema:
             raise Unsupported(f"{where}: {key}")
     t = schema.get("type")
+    if t == "string" and schema.get("format") in FORMATS:
+        return FORMATS[schema["format"]], False
     if t == "string":
         return "String", False
     if t == "integer":
@@ -308,8 +316,8 @@ def generate(doc):
         "from std.sys import argv",
         "",
         "from mojo_http.api import (",
-        "    Api, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map, OneOf, Path,",
-        "    Query, Route, UploadFile, serve,",
+        "    Api, Body, Cookie, Date, DateTime, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map,",
+        "    OneOf, Path, Query, Route, UUID, UploadFile, serve,",
         ")",
         "",
     ]

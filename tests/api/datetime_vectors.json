@@ -1,0 +1,2843 @@
+{
+"pydantic": "2.14.2",
+"vectors": [
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-02-29",
+"ok": "2024-02-29"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2023-02-29",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2000-02-29",
+"ok": "2000-02-29"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1900-02-29",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-04-31",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "9999-12-31",
+"ok": "9999-12-31"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0001-01-01",
+"ok": "0001-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0000-01-01",
+"type": "date_parsing",
+"msg": "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range",
+"ctx": "year 0 is out of range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-1-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "24-01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-1",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-1-150",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "20240-1-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2x24-01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024x01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-x1-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-0x-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01x15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-x5",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in day",
+"ctx": "invalid character in day"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-1x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in day",
+"ctx": "invalid character in day"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-13-01",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, month value is outside expected range of 1-12",
+"ctx": "month value is outside expected range of 1-12"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-00-10",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, month value is outside expected range of 1-12",
+"ctx": "month value is outside expected range of 1-12"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024/01/15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": " 2024-01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15 ",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "+2024-01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-2024-01-15",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid datetime separator, expected `T`, `t`, `_` or space",
+"ctx": "invalid datetime separator, expected `T`, `t`, `_` or space"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "abc",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "１２３",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30Z",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15t10:20:30z",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15 10:20:30",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15_00:00:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15 00:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00Z",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00+01:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+02:00",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30-0530",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+0500",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+23:59",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+00:00",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30-00:00",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00−05:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30−x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30.123",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30.123456789",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30,5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30.000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00.000000001",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00.1234567",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-12-31T23:59:59.999999",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "9999-12-31T23:59:59.9999999",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "9999-12-31T23:59:59Z",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0001-01-01T00:00:00",
+"ok": "0001-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0000-01-01T00:00:00",
+"type": "date_parsing",
+"msg": "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range",
+"ctx": "year 0 is out of range"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00.000000Z",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00-05:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15Tx",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T1x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:0",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15Txx:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10x00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:x0",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in minute",
+"ctx": "invalid character in minute"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:2",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:3",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:3x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30.",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30.x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30 Z",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30Z ",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00Zx",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+0",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+05:x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+05:3",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:20:30+0530x",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05:00:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05:60",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, timezone minute value is outside expected range of 0-59",
+"ctx": "timezone minute value is outside expected range of 0-59"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00+24:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, timezone offset must be less than 24 hours",
+"ctx": "timezone offset must be less than 24 hours"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T24:00:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T25:00:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T23:60:00",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, minute value is outside expected range of 0-59",
+"ctx": "minute value is outside expected range of 0-59"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T23:59:60",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, second value is outside expected range of 0-59",
+"ctx": "second value is outside expected range of 0-59"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T10:00:00",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "2024-01-15T00:00:00",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-0",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "+1",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "00",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "0.0",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": ".5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1700000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1705276800",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1700000000.5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1700000000.",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1700000000.123456789",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1700000000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "17000000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "20000000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "20000000001",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-20000000001",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-1",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "253402300799",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "253402300800",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-62135596800",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-62135596801",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-62167219200",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-62167219201",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "99999999999999999",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "00000000000000000000001",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1e10",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1.5e3",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "20240115",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "+",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "-.",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": ".",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1.2.3",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "--1",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1-",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": " 1",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "text",
+"input": "1 ",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "0",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "86400",
+"ok": "1970-01-02"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "86400.0",
+"ok": "1970-01-02"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "86400.5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-0.5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-86400",
+"ok": "1969-12-31"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1700000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1705276800",
+"ok": "2024-01-15"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1700000000.5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1700000000000.5",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1e10",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1.5e9",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1e-7",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "0.0000005",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-0.0000005",
+"ok": "1970-01-01"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "86399.9999996",
+"ok": "1970-01-02"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "20000000000",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "20000000001",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "253402300799",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "253402300800",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "253402300800000",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-62135596800",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-62167219200",
+"type": "date_from_datetime_inexact",
+"msg": "Datetimes provided to dates should have zero time - e.g. be exact dates"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1e20",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-1e20",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates before 0000 are not supported as unix timestamps",
+"ctx": "dates before 0000 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "1.7976931348623157e308",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "-9223372036854775808",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates before 0000 are not supported as unix timestamps",
+"ctx": "dates before 0000 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "9223372036854775807",
+"type": "date_from_datetime_parsing",
+"msg": "Input should be a valid date or datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "9223372036854775808",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "true",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "false",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "null",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "[]",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "date",
+"mode": "json",
+"input": "{}",
+"type": "date_type",
+"msg": "Input should be a valid date"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-02-29",
+"ok": "2024-02-29T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2023-02-29",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2000-02-29",
+"ok": "2000-02-29T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1900-02-29",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-04-31",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "9999-12-31",
+"ok": "9999-12-31T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0001-01-01",
+"ok": "0001-01-01T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0000-01-01",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, year 0 is out of range",
+"ctx": "year 0 is out of range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-1-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "24-01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-1",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-1-150",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "20240-1-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2x24-01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024x01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-x1-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-0x-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in month",
+"ctx": "invalid character in month"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01x15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-x5",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in day",
+"ctx": "invalid character in day"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-1x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in day",
+"ctx": "invalid character in day"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-13-01",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, month value is outside expected range of 1-12",
+"ctx": "month value is outside expected range of 1-12"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-00-10",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, month value is outside expected range of 1-12",
+"ctx": "month value is outside expected range of 1-12"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, day value is outside expected range",
+"ctx": "day value is outside expected range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024/01/15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid date separator, expected `-`",
+"ctx": "invalid date separator, expected `-`"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": " 2024-01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15 ",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "+2024-01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-2024-01-15",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, invalid character in year",
+"ctx": "invalid character in year"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "abc",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "１２３",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30",
+"ok": "2024-01-15T10:20:30"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30Z",
+"ok": "2024-01-15T10:20:30Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15t10:20:30z",
+"ok": "2024-01-15T10:20:30Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15 10:20:30",
+"ok": "2024-01-15T10:20:30"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15_00:00:00",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20",
+"ok": "2024-01-15T10:20:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15 00:00",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00Z",
+"ok": "2024-01-15T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00+01:00",
+"ok": "2024-01-15T00:00:00+01:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+02:00",
+"ok": "2024-01-15T10:20:30+02:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30-0530",
+"ok": "2024-01-15T10:20:30-05:30"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+0500",
+"ok": "2024-01-15T00:00:00+05:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+23:59",
+"ok": "2024-01-15T00:00:00+23:59"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+00:00",
+"ok": "2024-01-15T10:20:30Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30-00:00",
+"ok": "2024-01-15T10:20:30Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00−05:00",
+"ok": "2024-01-15T00:00:00-05:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30−x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30.123",
+"ok": "2024-01-15T10:20:30.123000"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30.123456789",
+"ok": "2024-01-15T10:20:30.123456"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30,5",
+"ok": "2024-01-15T10:20:30.500000"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30.000",
+"ok": "2024-01-15T10:20:30"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00.000000001",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00.1234567",
+"ok": "2024-01-15T00:00:00.123456"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-12-31T23:59:59.999999",
+"ok": "2024-12-31T23:59:59.999999"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "9999-12-31T23:59:59.9999999",
+"ok": "9999-12-31T23:59:59.999999"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "9999-12-31T23:59:59Z",
+"ok": "9999-12-31T23:59:59Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0001-01-01T00:00:00",
+"ok": "0001-01-01T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0000-01-01T00:00:00",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, year 0 is out of range",
+"ctx": "year 0 is out of range"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00.000000Z",
+"ok": "2024-01-15T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00-05:00",
+"ok": "2024-01-15T00:00:00-05:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15Tx",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T1x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:0",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15Txx:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10x00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:x0",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:2",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:3",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:3x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30.",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30.x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30 Z",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30Z ",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00Zx",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+0",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+05:x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+05:3",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:20:30+0530x",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05:00:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+05:60",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00+24:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T24:00:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T25:00:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T23:60:00",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T23:59:60",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T10:00:00",
+"ok": "2024-01-15T10:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "2024-01-15T00:00:00",
+"ok": "2024-01-15T00:00:00"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-0",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "+1",
+"ok": "1970-01-01T00:00:01Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "00",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "0.0",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": ".5",
+"ok": "1970-01-01T00:00:00.500000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1700000000",
+"ok": "2023-11-14T22:13:20Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1705276800",
+"ok": "2024-01-15T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1700000000.5",
+"ok": "2023-11-14T22:13:20.500000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1700000000.",
+"ok": "2023-11-14T22:13:20Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1700000000.123456789",
+"ok": "2023-11-14T22:13:20.123457Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1700000000000",
+"ok": "2023-11-14T22:13:20Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "17000000000",
+"ok": "2508-09-16T06:13:20Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "20000000000",
+"ok": "2603-10-11T11:33:20Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "20000000001",
+"ok": "1970-08-20T11:33:20.001000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-20000000001",
+"ok": "1969-05-14T12:26:39.999000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-1",
+"ok": "1969-12-31T23:59:59Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "253402300799",
+"ok": "1978-01-11T21:31:40.799000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "253402300800",
+"ok": "1978-01-11T21:31:40.800000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-62135596800",
+"ok": "1968-01-12T20:06:43.200000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-62135596801",
+"ok": "1968-01-12T20:06:43.199000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-62167219200",
+"ok": "1968-01-12T11:19:40.800000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-62167219201",
+"ok": "1968-01-12T11:19:40.799000Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "99999999999999999",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "00000000000000000000001",
+"ok": "1970-01-01T00:00:01Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1e10",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1.5e3",
+"ok": "1970-01-01T00:25:00Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "20240115",
+"ok": "1970-08-23T06:15:15Z"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "+",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "-.",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": ".",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1.2.3",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "--1",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1-",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": " 1",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "text",
+"input": "1 ",
+"type": "datetime_from_date_parsing",
+"msg": "Input should be a valid datetime or date, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "0",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "86400",
+"ok": "1970-01-02T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "86400.0",
+"ok": "1970-01-02T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "86400.5",
+"ok": "1970-01-02T00:00:00.500000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-0.5",
+"ok": "1969-12-31T23:59:59.500000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-86400",
+"ok": "1969-12-31T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1700000000",
+"ok": "2023-11-14T22:13:20Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1705276800",
+"ok": "2024-01-15T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1700000000.5",
+"ok": "2023-11-14T22:13:20.500000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1700000000000.5",
+"ok": "2023-11-14T22:13:20.000500Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1e10",
+"ok": "2286-11-20T17:46:40Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1.5e9",
+"ok": "2017-07-14T02:40:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1e-7",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "0.0000005",
+"ok": "1970-01-01T00:00:00.000001Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-0.0000005",
+"ok": "1970-01-01T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "86399.9999996",
+"ok": "1970-01-02T00:00:00Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "20000000000",
+"ok": "2603-10-11T11:33:20Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "20000000001",
+"ok": "1970-08-20T11:33:20.001000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "253402300799",
+"ok": "1978-01-11T21:31:40.799000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "253402300800",
+"ok": "1978-01-11T21:31:40.800000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "253402300800000",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-62135596800",
+"ok": "1968-01-12T20:06:43.200000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-62167219200",
+"ok": "1968-01-12T11:19:40.800000Z"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1e20",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-1e20",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates before 0000 are not supported as unix timestamps",
+"ctx": "dates before 0000 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "1.7976931348623157e308",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "-9223372036854775808",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates before 0000 are not supported as unix timestamps",
+"ctx": "dates before 0000 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "9223372036854775807",
+"type": "datetime_parsing",
+"msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+"ctx": "dates after 9999 are not supported as unix timestamps"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "9223372036854775808",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "true",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "false",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "null",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "[]",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "datetime",
+"mode": "json",
+"input": "{}",
+"type": "datetime_type",
+"msg": "Input should be a valid datetime"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-426614174000",
+"ok": "123e4567-e89b-12d3-a456-426614174000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123E4567-E89B-12D3-A456-426614174000",
+"ok": "123e4567-e89b-12d3-a456-426614174000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567e89b12d3a456426614174000",
+"ok": "123e4567-e89b-12d3-a456-426614174000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-426614174000}",
+"ok": "123e4567-e89b-12d3-a456-426614174000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:123e4567-e89b-12d3-a456-426614174000",
+"ok": "123e4567-e89b-12d3-a456-426614174000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "00000000-0000-0000-0000-000000000000",
+"ok": "00000000-0000-0000-0000-000000000000"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-42661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 11",
+"ctx": "invalid group length in group 4: expected 12, found 11"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-4266141740000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 13",
+"ctx": "invalid group length in group 4: expected 12, found 13"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-4266141740",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 10",
+"ctx": "invalid group length in group 4: expected 12, found 10"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "x23e4567-e89b-12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `x` at 0",
+"ctx": "invalid character: found `x` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-42661417400g",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `g` at 35",
+"ctx": "invalid character: found `g` at 35"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 4",
+"ctx": "invalid group count: expected 5, found 4"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e-4567-e89b-12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 6",
+"ctx": "invalid group count: expected 5, found 6"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "-123e4567-e89b-12d3-a456-42661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 6",
+"ctx": "invalid group count: expected 5, found 6"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567--e89b-12d3-a456-42661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 6",
+"ctx": "invalid group count: expected 5, found 6"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a4567-42661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 3: expected 4, found 5",
+"ctx": "invalid group length in group 3: expected 4, found 5"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 4",
+"ctx": "invalid group count: expected 5, found 4"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "1-2-3-4-5",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 0: expected 8, found 1",
+"ctx": "invalid group length in group 0: expected 8, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid length: found 0",
+"ctx": "invalid length: found 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "a",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid length: found 1",
+"ctx": "invalid length: found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "é",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `é` at 0",
+"ctx": "invalid character: found `é` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "éé",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `é` at 0",
+"ctx": "invalid character: found `é` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567e89b12d3a45642661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid length: found 31",
+"ctx": "invalid length: found 31"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567e89b12d3a4564266141740000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid length: found 33",
+"ctx": "invalid length: found 33"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567e89b12d3a45642661417400x",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `x` at 31",
+"ctx": "invalid character: found `x` at 31"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "g23e4567e89b12d3a456426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `g` at 0",
+"ctx": "invalid character: found `g` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `{` at 0",
+"ctx": "invalid character: found `{` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-426614174000}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `}` at 36",
+"ctx": "invalid character: found `}` at 36"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567e89b12d3a456426614174000}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 1",
+"ctx": "invalid group count: expected 5, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:123e4567e89b12d3a456426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 1",
+"ctx": "invalid group count: expected 5, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "URN:UUID:123e4567-e89b-12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `U` at 0",
+"ctx": "invalid character: found `U` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-42661417400g}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `g` at 35",
+"ctx": "invalid character: found `g` at 35"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:123e4567-e89b-12d3-a456-42661417400g",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `g` at 35",
+"ctx": "invalid character: found `g` at 35"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-42661417400}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 13",
+"ctx": "invalid group length in group 4: expected 12, found 13"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:123e4567-e89b-12d3-a456-42661417400",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 20",
+"ctx": "invalid group length in group 4: expected 12, found 20"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-4266141740000}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 4: expected 12, found 15",
+"ctx": "invalid group length in group 4: expected 12, found 15"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{1-2-3-4-5}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 0: expected 8, found 1",
+"ctx": "invalid group length in group 0: expected 8, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:1-2-3-4-5",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group length in group 0: expected 8, found 1",
+"ctx": "invalid group length in group 0: expected 8, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{x}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `x` at 1",
+"ctx": "invalid character: found `x` at 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:x",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `x` at 9",
+"ctx": "invalid character: found `x` at 9"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 1",
+"ctx": "invalid group count: expected 5, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "urn:uuid:",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid group count: expected 5, found 1",
+"ctx": "invalid group count: expected 5, found 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{é23e4567-e89b-12d3-a456-426614174000}",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `é` at 1",
+"ctx": "invalid character: found `é` at 1"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "{123e4567-e89b-12d3-a456-426614174000}x",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `{` at 0",
+"ctx": "invalid character: found `{` at 0"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456_426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `_` at 23",
+"ctx": "invalid character: found `_` at 23"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": "123e4567-e89b-12d3-a456-4266141740é0",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found `é` at 34",
+"ctx": "invalid character: found `é` at 34"
+},
+{
+"kind": "uuid",
+"mode": "text",
+"input": " 123e4567-e89b-12d3-a456-426614174000",
+"type": "uuid_parsing",
+"msg": "Input should be a valid UUID, invalid character: found ` ` at 0",
+"ctx": "invalid character: found ` ` at 0"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "1",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "1.5",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "true",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "false",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "null",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "[]",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+},
+{
+"kind": "uuid",
+"mode": "json",
+"input": "{}",
+"type": "uuid_type",
+"msg": "UUID input should be a string, bytes or UUID object"
+}
+]
+}

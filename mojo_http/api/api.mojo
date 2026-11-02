@@ -76,12 +76,16 @@ from .json import (
     K_INT,
     K_STRING,
     K_CHOICE,
+    K_DATE,
+    K_DATETIME,
     K_INT_CHOICE,
+    K_UUID,
     JsonReader,
     bound_error,
     chars,
     choice_error,
     int_choice_error,
+    invalid_error,
     decode,
     detail_json,
     drop,
@@ -112,6 +116,15 @@ from .rules import (
     OneOf,
     is_choice,
     is_int_choice,
+)
+from .types import (
+    Date,
+    DateTime,
+    Invalid,
+    UUID,
+    date_from_text,
+    datetime_from_text,
+    uuid_from_text,
 )
 from .schema import (
     HTTP_VALIDATION_ERROR,
@@ -1165,6 +1178,24 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         if not is_choice[T](raw):
             errors.append(choice_error[T](_loc(where, name, index), quote(raw)))
         put(addr, T(String(raw)))
+    elif K == K_DATE:
+        var d = Date(1970, 1, 1)
+        var why = Invalid()
+        if not date_from_text(raw, d, why):
+            errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
+        put(addr, d)
+    elif K == K_DATETIME:
+        var dt = DateTime(1970, 1, 1)
+        var why = Invalid()
+        if not datetime_from_text(raw, dt, why):
+            errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
+        put(addr, dt)
+    elif K == K_UUID:
+        var u = UUID(0, 0)
+        var why = Invalid()
+        if not uuid_from_text(raw, u, why):
+            errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
+        put(addr, u)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         # An integer's text ("2", "02", "2.0"), then one of the values.
         var v = parse_int(raw)
@@ -1192,7 +1223,7 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
             slot.unsafe_free()
             put(addr, lst^)
     else:
-        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, an Enum or OneOf, or an Optional or List of one"
+        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, Date, DateTime, UUID, an Enum or OneOf, or an Optional or List of one"
 
 
 def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String], addr: Int):

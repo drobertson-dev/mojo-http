@@ -9,8 +9,8 @@
 from std.sys import argv
 
 from mojo_http.api import (
-    Api, AsyncDependency, AsyncRoute, Body, Cookie, Dependency, Depends, Enum, Field, File, Form, HTTPException,
-    Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Route, UploadFile, serve,
+    Api, AsyncDependency, AsyncRoute, Body, Cookie, Date, DateTime, Dependency, Depends, Enum, Field, File, Form,
+    HTTPException, Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Route, UUID, UploadFile, serve,
 )
 from mojo_http.runtime import sleep_ms
 
@@ -176,6 +176,41 @@ struct Later(AsyncRoute):
 
 
 @fieldwise_init
+struct Event(Copyable):
+    var id: UUID
+    var on: Date
+    var at: DateTime
+    var until: Optional[Date]
+
+
+@fieldwise_init
+struct EventQuery(Copyable):
+    var id: UUID
+    var on: Date
+    var at: Optional[DateTime]
+    var since: Date
+
+
+struct ReadEvent(Route):
+    comptime Out = EventQuery
+    var event_id: Path[UUID]
+    var on: Query[Date]
+    var at: Query[Optional[DateTime]]
+    var since: Query[Date, default="2024-01-01"]
+
+    def handle(self) raises -> EventQuery:
+        return EventQuery(self.event_id.value, self.on.value, self.at.value, self.since.value)
+
+
+struct CreateEvent(Route):
+    comptime Out = Event
+    var event: Body[Event]
+
+    def handle(self) raises -> Event:
+        return self.event.value.copy()
+
+
+@fieldwise_init
 struct Order(Copyable):
     var n: Int
     var caller: String
@@ -337,6 +372,8 @@ def main() raises:
     api.get[Later]("/later/{n}", summary="Later")
     api.get[ReadOrder]("/orders/{n}", summary="Order")
     api.get[Whoami]("/whoami", summary="Whoami")
+    api.get[ReadEvent]("/events/{event_id}", summary="Read Event")
+    api.post[CreateEvent]("/events", summary="Create Event")
     api.get[Pick]("/pick/{priority}", summary="Pick")
     api.post[CreateTask]("/tasks", summary="Create Task")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))
