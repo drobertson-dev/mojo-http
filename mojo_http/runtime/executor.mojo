@@ -772,6 +772,26 @@ def _await_done(rec_addr: Int, gen: Int):
         suspend_into(_cont_slot(tok.rec))
 
 
+@always_inline
+def _await_done_linked(rec_addr: Int, gen: Int):
+    """As `_await_done`, but a cancellation of the joining task is passed on
+    to the target, once: the target is the joiner's own work, run as a task
+    of its own (the API layer's async handlers), so it stops at its next wait
+    when the joiner would have. The joiner still waits for it to finish."""
+    var target = rec_at(rec_addr)
+    var passed = False
+    while target[].state != TASK_DONE:
+        var ex = exec_at(target[].executor)
+        if not passed and rec_at(ex[].current)[].cancel_requested:
+            ex[].cancel(rec_addr, gen)
+            passed = True
+        var tok = ex[].begin_wait()
+        target[].joiner = tok.rec
+        target[].joiner_gen = tok.gen
+        target[].joiner_seq = tok.seq
+        suspend_into(_cont_slot(tok.rec))
+
+
 struct JoinHandle[T: Deinitable](Movable):
     """Owning handle to a spawned task's result. Dropping it detaches."""
 
@@ -923,6 +943,11 @@ struct RaisingJoinHandle[T: AnyType](Movable):
     def join(deinit self) -> RaisingJoin[Self.T]:
         return RaisingJoin[Self.T](self.rec, self.gen)
 
+    def join_linked(deinit self) -> RaisingLinkedJoin[Self.T]:
+        """As `join`, and a cancellation of the joining task cancels this
+        one too (once), so the work it does on the joiner's behalf stops."""
+        return RaisingLinkedJoin[Self.T](self.rec, self.gen)
+
     def detach(deinit self):
         _detach(self.rec, self.gen)
 
@@ -973,6 +998,20 @@ struct RaisingJoin[T: AnyType]:
     @always_inline
     def __await__(self) raises -> Self.T where conforms_to(Self.T, Movable):
         _await_done(self.rec, self.gen)
+        return _take_raising_result[Self.T](self.rec)
+
+
+struct RaisingLinkedJoin[T: AnyType]:
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    @always_inline
+    def __await__(self) raises -> Self.T where conforms_to(Self.T, Movable):
+        _await_done_linked(self.rec, self.gen)
         return _take_raising_result[Self.T](self.rec)
 
 

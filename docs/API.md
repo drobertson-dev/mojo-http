@@ -263,6 +263,40 @@ that every `State[...]` field names the same type.
 - **Sharing.** Data that must be shared between workers belongs in a
   database, or behind your own synchronization.
 
+## Async endpoints
+
+An endpoint that waits is an `AsyncRoute`, with the same inputs, errors and
+document as a `Route`:
+
+```mojo
+struct Later(AsyncRoute):
+    comptime Out = Doubled
+    var n: Path[Int]
+    var req: Request
+
+    __async def handle(self) raises -> Doubled:
+        _ = __await self.req.context().sleep_ms(10)
+        if self.n.value < 0:
+            raise HTTPException(400, "n must not be negative")
+        return Doubled(self.n.value, 2 * self.n.value)
+```
+
+- **What it may await:** the runtime's awaitables: a sleep, a channel, an
+  outbound connection, `context().sleep_ms`. The request's body has
+  arrived before `handle` runs, and the inputs are checked first: a 422
+  never runs it.
+- **It raises** as a `Route` does: `HTTPException`, or anything else for a
+  500.
+- **A client that leaves cancels it:** its next wait returns
+  `Status.CANCELLED`, and nothing is sent.
+- **How:** on Mojo 1.2 only a task's root coroutine may raise, so `handle`
+  runs as a task of its own, which the request joins. The join passes the
+  request's cancellation on (`RaisingJoinHandle.join_linked`). The same
+  signature on mojo-native-http is awaited directly; the application code
+  is the same.
+- **Its code keeps to the async envelope** (docs/ASYNC-ENVELOPE.md): a
+  `while`, not a `for`, around an await, and no `Optional` held across one.
+
 ## Errors
 
 **Input errors** get FastAPI's 422, each with its location, Pydantic's type
@@ -315,7 +349,7 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 51 requests), checks
+A second suite, **inputs** (`--suite inputs`, 54 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
 - defaults and every constraint, on inputs and on a model's fields, at and
@@ -327,6 +361,8 @@ A second suite, **inputs** (`--suite inputs`, 51 requests), checks
 - enums: an Enum path parameter, a Literal query with a default, and a
   model with both; values that aren't one of them, case, non-strings,
   missing, null;
+- an async route: a result after the wait, an HTTPException raised after
+  it, a 422 before it;
 - a Latin-1 header.
 
 The ASGI checks run it against FastAPI itself through the bridge too.
@@ -361,13 +397,15 @@ it too. What the two share, as of 2026-11-01:
 |---|---|---|
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
-| `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
+| `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
+| `AsyncDependency` | not yet | yes |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
-agreed specification. An application that uses the async names builds on
-mojo-native-http only.
+agreed specification. `AsyncRoute` is in both `http_app.api`s, so an async
+API is portable too; one that uses `AsyncDependency` builds on
+mojo-native-http only, for now.
 
 ## Generating a server from OpenAPI
 
@@ -427,11 +465,9 @@ CPU per request.
 
 ## Limits
 
-- **Synchronous endpoints only.** They run on the request's worker, after
-  the whole body has arrived (`max_body`). Async endpoints wait for the
-  stock compiler to lower an awaited function that raises
-  (modular/modular#7257); mojo-native-http's `AsyncRoute` shows the shape
-  ([above](#the-same-api-on-mojo-native-http)).
+- **Endpoints run after the whole body has arrived** (`max_body`), sync
+  or async. No async dependencies yet (`AsyncDependency`); an async
+  `handle` costs a task of its own per request.
 - **No dictionaries, dates or UUIDs,** and enums are strings only; bounds
   are integers, and a list's length can't be constrained yet.
 - **Uploads are in memory,** within `max_body`: none are spooled to disk,

@@ -92,8 +92,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Pydantic's errors; urlencoded and multipart forms; file uploads
   (`File[UploadFile]`, lists, bytes); string enums, as an Enum class
   (`Enum["Color", "red", ...]`) or a Literal (`OneOf["s", "m"]`); cookies
-  as Starlette parses them. A second suite of 51 requests checks them
+  as Starlette parses them. A second suite of 54 requests checks them
   against FastAPI.
+- `AsyncRoute`: `__async def handle(self) raises -> Out`, as in
+  mojo-native-http. On the stock compiler it runs as a task of its own,
+  joined with `join_linked`, which passes a departed client's cancellation
+  on.
 - JSON encoding and Pydantic-style lax decoding by compile-time
   reflection, with FastAPI's 422 errors (types, messages, locations, field
   order) and `HTTPException`.

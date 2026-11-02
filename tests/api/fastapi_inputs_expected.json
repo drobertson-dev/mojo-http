@@ -1051,6 +1051,56 @@
    "fit": null
   }
  },
+ "later": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "n": 21,
+   "doubled": 42
+  }
+ },
+ "later, raised after the wait": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "n must not be negative"
+  }
+ },
+ "later, invalid before it": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "n"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "wait_ms"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "500",
+     "ctx": {
+      "le": 100
+     }
+    }
+   ]
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -1531,6 +1581,57 @@
        }
       }
      }
+    },
+    "/later/{n}": {
+     "get": {
+      "summary": "Later",
+      "operationId": "later_later__n__get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "N"
+        }
+       },
+       {
+        "name": "wait_ms",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "minimum": 0,
+         "default": 5,
+         "title": "Wait Ms"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Doubled"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -1675,6 +1776,24 @@
        "size"
       ],
       "title": "ColorOut"
+     },
+     "Doubled": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       },
+       "doubled": {
+        "type": "integer",
+        "title": "Doubled"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n",
+       "doubled"
+      ],
+      "title": "Doubled"
      },
      "FileInfo": {
       "properties": {

@@ -163,6 +163,9 @@ INPUT_CASES = [
     ("shirt, not strings", "POST", "/shirts", JSON, '{"color":1,"size":2}'),
     ("shirt, missing", "POST", "/shirts", JSON, '{"size":"s"}'),
     ("shirt, a null fit", "POST", "/shirts", JSON, '{"color":"blue","size":"l","fit":null}'),
+    ("later", "GET", "/later/21", {}, None),
+    ("later, raised after the wait", "GET", "/later/-1?wait_ms=1", {}, None),
+    ("later, invalid before it", "GET", "/later/x?wait_ms=500", {}, None),
 ]
 
 # The inputs suite's deliberate differences.

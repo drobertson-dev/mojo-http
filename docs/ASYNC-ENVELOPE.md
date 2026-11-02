@@ -126,6 +126,9 @@ Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.
+- Raising async code that a task must wait for (rule 2) runs as a task of
+  its own: `spawn_raising`, then `join_linked`, which also passes the
+  joiner's cancellation on. The API layer's `AsyncRoute.handle` runs so.
 - Every runtime operation that can wait is an inline awaitable built from a
   `@no_inline` synchronous *step* function (pattern adopted from the parallel
   mojo-native-http runtime). The step makes one attempt and, if it would block,

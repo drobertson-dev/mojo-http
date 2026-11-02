@@ -1,14 +1,18 @@
 # tests/api/fastapi_inputs_app.py in mojo_http.api: the inputs suite of
 # tests/api/api_check.py (`--suite inputs`). Defaults and constraints on
 # query, header, cookie and form inputs and on a model's fields; cookies;
-# forms; file uploads; enums.
+# forms; file uploads; enums; an async route.
 #
 #   pixi run mojo build -I . tests/api/inputs_server.mojo -o build/inputs_server
 #   build/inputs_server [PORT] [WORKERS]
 
 from std.sys import argv
 
-from mojo_http.api import Api, Body, Cookie, Enum, Field, File, Form, Header, OneOf, Path, Query, Route, UploadFile, serve
+from mojo_http.api import (
+    Api, AsyncRoute, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, OneOf, Path, Query, Route,
+    UploadFile, serve,
+)
+from mojo_http.runtime import sleep_ms
 
 
 @fieldwise_init
@@ -119,6 +123,24 @@ struct CreateShirt(Route):
         return self.shirt.value.copy()
 
 
+@fieldwise_init
+struct Doubled(Copyable):
+    var n: Int
+    var doubled: Int
+
+
+struct Later(AsyncRoute):
+    comptime Out = Doubled
+    var n: Path[Int]
+    var wait_ms: Query[Int, default="5", ge=0, le=100]
+
+    __async def handle(self) raises -> Doubled:
+        _ = __await sleep_ms(self.wait_ms.value)
+        if self.n.value < 0:
+            raise HTTPException(400, "n must not be negative")
+        return Doubled(self.n.value, 2 * self.n.value)
+
+
 def info(f: UploadFile) -> FileInfo:
     return FileInfo(f.filename.copy(), f.content_type.copy(), f.size)
 
@@ -217,4 +239,5 @@ def main() raises:
     api.post[ReadRaw]("/raw", summary="Raw")
     api.get[ReadColor]("/colors/{color}", summary="Read Color")
     api.post[CreateShirt]("/shirts", summary="Create Shirt")
+    api.get[Later]("/later/{n}", summary="Later")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

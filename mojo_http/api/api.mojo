@@ -57,11 +57,14 @@ body has arrived (`max_body`). Each worker serves its own copy of the
 a per-worker store isn't shared between workers.
 """
 
+from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 from std.sys import stderr
 
-from mojo_http.http import App, Endpoint, Handler, Request, Response, Router
+from mojo_http.http import App, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, Router
+from mojo_http.runtime.executor import spawn_raising
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 
 from .json import (
     K_LIST,
@@ -320,15 +323,33 @@ struct NoState(Copyable, Defaultable):
 # ---------------------------------------------------------------- routes
 
 
-trait Route(Movable, Deinitable):
+trait _RouteMetadata(Deinitable, Movable):
+    comptime Out: Movable & Deinitable
+    comptime status: Int = 200
+
+
+trait Route(_RouteMetadata):
     """An endpoint: its fields are its inputs (see the module docs),
     `handle` its body, `Out` what it returns (sent as JSON), `status` the
     response status."""
 
-    comptime Out: Movable & Deinitable
-    comptime status: Int = 200
-
     def handle(self) raises -> Self.Out:
+        ...
+
+
+trait AsyncRoute(_RouteMetadata):
+    """An endpoint whose `handle` waits: `__async def handle(self) raises ->
+    Self.Out`, as mojo-native-http's. It may await the runtime's awaitables
+    (a sleep, a channel, a connection, `req.context().sleep_ms`) and raise
+    HTTPException as `Route.handle` does. The request's body has arrived
+    before it runs. A client that leaves cancels it at its next wait.
+
+    On Mojo 1.2 only a task's root coroutine may raise, so `handle` runs as
+    a task of its own, joined (`join_linked`, which passes the request's
+    cancellation on); its code keeps to the async envelope
+    (docs/ASYNC-ENVELOPE.md: `while`, not `for`, around an await)."""
+
+    __async def handle(self) raises -> Self.Out:
         ...
 
 
@@ -396,6 +417,84 @@ def _serve[R: Route](req: Request, res: Response):
             _send_json(res, body)
     except e:
         _send_error(res, String(e), reflect[R].base_name())
+
+
+__async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
+    """What an AsyncRoute's requests run: the body, R built from the request
+    (or its 422), then `handle` as a task of its own, joined, and its result
+    as JSON. One straight path with a single return (the envelope's rule 6)."""
+    var code = __await req.read_body()
+    var addr = _prepare_async[R](req, res, code)
+    var result = code if code == ERR_CANCELLED or code == ERR_CLOSED else 0
+    comptime if conforms_to(R, AsyncRoute):
+        if addr != 0:
+            var h = spawn_raising(Pointer[R, ImmUntrackedOrigin](unsafe_from_address=addr)[].handle())
+            try:
+                var out = __await h^.join_linked()
+                result = _finish_async[R](req, res, addr, out^)
+            except e:
+                result = _fail_async[R](req, res, addr, String(e))
+    return result
+
+
+@no_inline
+def _prepare_async[R: _RouteMetadata](req: Request, res: Response, code: Int) -> Int:
+    """Before an async handler: the body's outcome (`code`; 413, 408 or 400
+    for one that failed), then R built on the heap. Its address, or 0 when
+    the request is answered already, or the client left."""
+    if code != 0:
+        if code != ERR_CANCELLED and code != ERR_CLOSED:
+            res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
+        return 0
+    var errors = List[String]()
+    var slot = unsafe_alloc[R](1)
+    try:
+        _build[R](req, res, errors, Int(slot))
+    except e:
+        slot.unsafe_free()
+        _send_error(res, String(e), reflect[R].base_name())
+        return 0
+    if len(errors) > 0:
+        _ = slot.unsafe_take_pointee()
+        slot.unsafe_free()
+        res.status(422)
+        _send_json(res, detail_json(errors))
+        return 0
+    res.status(R.status)
+    return Int(slot)
+
+
+@no_inline
+def _free_route[R: _RouteMetadata](addr: Int):
+    var p = Pointer[R, MutUntrackedOrigin](unsafe_from_address=addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[R].single()))
+
+
+@no_inline
+def _finish_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, var out: R.Out) -> Int:
+    """An async handler's result, as JSON (nothing once the client left)."""
+    _free_route[R](addr)
+    if req.context().cancelled():
+        _ = out^
+        return ERR_CANCELLED
+    comptime if R.status == 204 or R.status == 304:
+        _ = out^
+    else:
+        var body = String(capacity_bytes=256)
+        encode(out, body)
+        _send_json(res, body)
+    return 0
+
+
+@no_inline
+def _fail_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, message: String) -> Int:
+    """An async handler raised: its HTTPException, or a 500."""
+    _free_route[R](addr)
+    if req.context().cancelled():
+        return ERR_CANCELLED
+    _send_error(res, message, reflect[R].base_name())
+    return 0
 
 
 # ------------------------------------------------------- filling a route
@@ -990,7 +1089,7 @@ def _drop_fields[R: AnyType](base: Int, upto: Int):
             drop[types[i]](base + reflect[R].field_offset[index=i]())
 
 
-def _build[R: Route](req: Request, res: Response, mut errors: List[String], base: Int) raises:
+def _build[R: _RouteMetadata](req: Request, res: Response, mut errors: List[String], base: Int) raises:
     """Initialize the R at `base` from the request, recording input errors.
     If a dependency raises, the fields done so far are destroyed and the
     error propagates (the memory is left uninitialized)."""
@@ -1226,7 +1325,7 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
     )
 
 
-def _operation[R: Route](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, mut s: Schemas) -> String:
+def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, mut s: Schemas) -> String:
     """The document's operation object for route R."""
     var name = String(reflect[R].base_name())
     var out = String("{")
@@ -1322,7 +1421,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
 
     # ------------------------------------------------------ routes
 
-    def add[R: Route](mut self, method: StringSpan, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def add[R: _RouteMetadata](mut self, method: StringSpan, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         """Route `method` requests for `path` (FastAPI's syntax:
         `/items/{item_id}`, `/files/{rest:path}`) to R. `tags` is a
         comma-separated list, for the document."""
@@ -1358,26 +1457,30 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
-        self.router.route(method, router_pattern(path), _serve[R])
+        comptime if conforms_to(R, AsyncRoute):
+            self.router.route[_serve_async[R]](method, router_pattern(path))
+        else:
+            comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
+            self.router.route(method, router_pattern(path), _serve[R])
         self._ops.append(document_path(path))
         self._ops.append(String(method).lower())
         self._ops.append(_operation[R](method, document_path(path), summary, tags, self._schemas))
         if _has_inputs[R]():
             self._validation = True
 
-    def get[R: Route](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def get[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("GET", path, summary=summary, tags=tags)
 
-    def post[R: Route](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def post[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("POST", path, summary=summary, tags=tags)
 
-    def put[R: Route](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def put[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("PUT", path, summary=summary, tags=tags)
 
-    def patch[R: Route](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def patch[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("PATCH", path, summary=summary, tags=tags)
 
-    def delete[R: Route](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+    def delete[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("DELETE", path, summary=summary, tags=tags)
 
     # ---------------------------------------------------- document

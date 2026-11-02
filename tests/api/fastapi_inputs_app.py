@@ -1,16 +1,18 @@
 """tests/api/inputs_server.mojo written in FastAPI: the reference for the
 inputs suite of tests/api/api_check.py (`--suite inputs`): defaults and
 constraints on query, header, cookie and form inputs and on a model's
-fields, cookies, forms, file uploads, and enums (an Enum class and Literal).
+fields, cookies, forms, file uploads, enums (an Enum class and Literal),
+and an async route.
 
     uv run --with fastapi==0.162.0 --with uvicorn==0.54.0 --with python-multipart==0.0.33 \
         uvicorn --app-dir tests/api fastapi_inputs_app:app --port 8001
 """
 
+import asyncio
 from enum import Enum
 from typing import Annotated, Literal, Optional
 
-from fastapi import Cookie, FastAPI, File, Form, Header, Query, UploadFile
+from fastapi import Cookie, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 
@@ -87,6 +89,11 @@ class ColorOut(BaseModel):
     size: Literal["s", "m"]
 
 
+class Doubled(BaseModel):
+    n: int
+    doubled: int
+
+
 def info(f: UploadFile) -> FileInfo:
     return FileInfo(filename=f.filename, content_type=f.content_type, size=f.size)
 
@@ -158,3 +165,11 @@ def read_color(color: Color, size: Annotated[Literal["s", "m"], Query()] = "s"):
 @app.post("/shirts", response_model=Shirt, summary="Create Shirt")
 def create_shirt(shirt: Shirt):
     return shirt
+
+
+@app.get("/later/{n}", response_model=Doubled, summary="Later")
+async def later(n: int, wait_ms: Annotated[int, Query(ge=0, le=100)] = 5):
+    await asyncio.sleep(wait_ms / 1000)
+    if n < 0:
+        raise HTTPException(status_code=400, detail="n must not be negative")
+    return Doubled(n=n, doubled=2 * n)
