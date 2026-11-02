@@ -154,6 +154,15 @@ INPUT_CASES = [
     ("raw", "POST", "/raw", MULTIPART, parts(("data", "d.bin", "application/octet-stream", "12345"))),
     ("raw, text part and a note", "POST", "/raw", MULTIPART, parts(("data", "as text"), ("note", "n.txt", "text/plain", "n"))),
     ("raw, missing", "POST", "/raw", MULTIPART, parts(("note", "n.txt", "text/plain", "n"))),
+    ("color", "GET", "/colors/red", {}, None),
+    ("color, not one of them", "GET", "/colors/purple?size=x", {}, None),
+    ("color, case matters", "GET", "/colors/RED", {}, None),
+    ("color, with a size", "GET", "/colors/green?size=m", {}, None),
+    ("shirt", "POST", "/shirts", JSON, '{"color":"red","size":"m"}'),
+    ("shirt, none of them", "POST", "/shirts", JSON, '{"color":"pink","size":"xl","fit":"tight"}'),
+    ("shirt, not strings", "POST", "/shirts", JSON, '{"color":1,"size":2}'),
+    ("shirt, missing", "POST", "/shirts", JSON, '{"size":"s"}'),
+    ("shirt, a null fit", "POST", "/shirts", JSON, '{"color":"blue","size":"l","fit":null}'),
 ]
 
 # The inputs suite's deliberate differences.

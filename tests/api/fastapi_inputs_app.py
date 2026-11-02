@@ -1,13 +1,14 @@
 """tests/api/inputs_server.mojo written in FastAPI: the reference for the
 inputs suite of tests/api/api_check.py (`--suite inputs`): defaults and
 constraints on query, header, cookie and form inputs and on a model's
-fields, cookies, forms, and file uploads.
+fields, cookies, forms, file uploads, and enums (an Enum class and Literal).
 
     uv run --with fastapi==0.162.0 --with uvicorn==0.54.0 --with python-multipart==0.0.33 \
         uvicorn --app-dir tests/api fastapi_inputs_app:app --port 8001
 """
 
-from typing import Annotated, Optional
+from enum import Enum
+from typing import Annotated, Literal, Optional
 
 from fastapi import Cookie, FastAPI, File, Form, Header, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -67,6 +68,23 @@ class Titled(BaseModel):
 class RawInfo(BaseModel):
     size: int
     note: Optional[str] = None
+
+
+class Color(str, Enum):
+    red = "red"
+    green = "green"
+    blue = "blue"
+
+
+class Shirt(BaseModel):
+    color: Color
+    size: Literal["s", "m", "l"]
+    fit: Optional[Literal["slim", "loose"]] = None
+
+
+class ColorOut(BaseModel):
+    color: Color
+    size: Literal["s", "m"]
 
 
 def info(f: UploadFile) -> FileInfo:
@@ -130,3 +148,13 @@ async def do_uploads(files: list[UploadFile]):
 @app.post("/raw", response_model=RawInfo, summary="Raw")
 async def read_raw(data: Annotated[bytes, File()], note: Annotated[Optional[UploadFile], File()] = None):
     return RawInfo(size=len(data), note=note.filename if note else None)
+
+
+@app.get("/colors/{color}", response_model=ColorOut, summary="Read Color")
+def read_color(color: Color, size: Annotated[Literal["s", "m"], Query()] = "s"):
+    return ColorOut(color=color, size=size)
+
+
+@app.post("/shirts", response_model=Shirt, summary="Create Shirt")
+def create_shirt(shirt: Shirt):
+    return shirt

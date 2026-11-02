@@ -72,9 +72,11 @@ from .json import (
     K_FLOAT,
     K_INT,
     K_STRING,
+    K_CHOICE,
     JsonReader,
     bound_error,
     chars,
+    choice_error,
     decode,
     detail_json,
     drop,
@@ -90,7 +92,7 @@ from .json import (
     span,
     zero,
 )
-from .rules import HIGH, LOW, NO_DEFAULT, Checked, Field
+from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, Enum, Field, OneOf, is_choice
 from .schema import (
     HTTP_VALIDATION_ERROR,
     constraint_keys,
@@ -888,6 +890,10 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         if not v:
             errors.append(error_json("bool_parsing", _loc(where, name, index), "Input should be a valid boolean, unable to interpret input", quote(raw)))
         put(addr, v.or_else(False))
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        if not is_choice[T](raw):
+            errors.append(choice_error[T](_loc(where, name, index), quote(raw)))
+        put(addr, T(String(raw)))
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmutAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
@@ -905,7 +911,7 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
             slot.unsafe_free()
             put(addr, lst^)
     else:
-        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, or an Optional or List of one"
+        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, an Enum or OneOf, or an Optional or List of one"
 
 
 def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String], addr: Int):

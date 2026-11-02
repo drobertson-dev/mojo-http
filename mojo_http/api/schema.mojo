@@ -5,6 +5,7 @@ FastAPI document read this one."""
 
 from .json import (
     K_BOOL,
+    K_CHOICE,
     K_FIELD,
     K_FLOAT,
     K_INT,
@@ -19,7 +20,7 @@ from .json import (
     parse_int,
     quote,
 )
-from .rules import HIGH, LOW, NO_DEFAULT, Checked, ModelField
+from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, ModelField
 
 
 struct Schemas(Copyable):
@@ -153,7 +154,7 @@ def default_json[FT: Checked, V: AnyType]() -> String:
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
         return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
-    elif K == K_STRING:
+    elif K == K_STRING or K == K_CHOICE:
         return quote(FT.fallback)
     elif K == K_INT:
         return String(parse_int(FT.fallback).or_else(0))
@@ -201,6 +202,22 @@ def schema[T: AnyType](mut s: Schemas) -> String:
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmutAnyOrigin].Element
         return String('{"anyOf":[', schema[E](s), ',{"type":"null"}]}')
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        var values = String()
+        for i in range(T.count()):
+            values += String("," if i > 0 else "", quote(T.choice(i)))
+        comptime if T.choice_name.byte_length() == 0:
+            return String('{"enum":[', values, '],"type":"string"}')  # a Literal's: inline
+        else:
+            # An Enum class's: a component of its own.
+            var key = String(reflect[T].name())
+            var name = String(T.choice_name)
+            var known = False
+            for i in range(len(s._keys)):
+                known = known or s._keys[i] == key
+            if not known:
+                s.add(key, name.copy(), String('{"type":"string","enum":[', values, '],"title":', quote(name), "}"))
+            return String('{"$ref":"#/components/schemas/', name, '"}')
     elif K == K_FIELD and conforms_to(T, ModelField):
         # The value's schema, with the field's constraints and default.
         var sch = inject(schema[T.Value](s), constraint_keys[T, T.Value]())

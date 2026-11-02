@@ -1,14 +1,14 @@
 # tests/api/fastapi_inputs_app.py in mojo_http.api: the inputs suite of
 # tests/api/api_check.py (`--suite inputs`). Defaults and constraints on
 # query, header, cookie and form inputs and on a model's fields; cookies;
-# forms; file uploads.
+# forms; file uploads; enums.
 #
 #   pixi run mojo build -I . tests/api/inputs_server.mojo -o build/inputs_server
 #   build/inputs_server [PORT] [WORKERS]
 
 from std.sys import argv
 
-from mojo_http.api import Api, Body, Cookie, Field, File, Form, Header, Query, Route, UploadFile, serve
+from mojo_http.api import Api, Body, Cookie, Enum, Field, File, Form, Header, OneOf, Path, Query, Route, UploadFile, serve
 
 
 @fieldwise_init
@@ -84,6 +84,39 @@ struct Titled(Copyable):
 struct RawInfo(Copyable):
     var size: Int
     var note: Optional[String]
+
+
+comptime Color = Enum["Color", "red", "green", "blue"]
+
+
+@fieldwise_init
+struct Shirt(Copyable):
+    var color: Color
+    var size: OneOf["s", "m", "l"]
+    var fit: Optional[OneOf["slim", "loose"]]
+
+
+@fieldwise_init
+struct ColorOut(Copyable):
+    var color: Color
+    var size: OneOf["s", "m"]
+
+
+struct ReadColor(Route):
+    comptime Out = ColorOut
+    var color: Path[Color]
+    var size: Query[OneOf["s", "m"], default="s"]
+
+    def handle(self) raises -> ColorOut:
+        return ColorOut(self.color.value.copy(), self.size.value.copy())
+
+
+struct CreateShirt(Route):
+    comptime Out = Shirt
+    var shirt: Body[Shirt]
+
+    def handle(self) raises -> Shirt:
+        return self.shirt.value.copy()
 
 
 def info(f: UploadFile) -> FileInfo:
@@ -182,4 +215,6 @@ def main() raises:
     api.post[DoUpload]("/upload", summary="Upload")
     api.post[DoUploads]("/uploads", summary="Uploads")
     api.post[ReadRaw]("/raw", summary="Raw")
+    api.get[ReadColor]("/colors/{color}", summary="Read Color")
+    api.post[CreateShirt]("/shirts", summary="Create Shirt")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

@@ -64,6 +64,7 @@ the function's signature.
 A model is a struct whose fields have supported types:
 - `String`, `Int`, `Float64`, `Bool`;
 - `List[T]`, `Optional[T]`;
+- `Enum` and `OneOf` (below), and `Field` (defaults and constraints);
 - other models.
 
 It needs no trait and no code: reflection reads its fields. A model has at
@@ -72,6 +73,29 @@ most 64 fields; any other field type is a compile-time error.
 **Required and optional fields.** An `Optional` field may be absent, and is
 then `None`; any other field is required. Pydantic needs `= None` for this,
 which Mojo struct fields can't express.
+
+**Enums.** Python's `class Color(str, Enum)` and `Literal[...]` of strings
+are types here too:
+
+```mojo
+comptime Color = Enum["Color", "red", "green", "blue"]   # an Enum class
+
+@fieldwise_init
+struct Shirt(Copyable):
+    var color: Color
+    var size: OneOf["s", "m", "l"]                        # a Literal
+```
+
+- **The value** is `.value`, compared as `shirt.color == "red"`; a string
+  converts to one (`Shirt("red", "m")`).
+- **Another value** gets Pydantic's error: `enum` for an `Enum`,
+  `literal_error` for a `OneOf`, saying `Input should be 'red', 'green' or
+  'blue'`.
+- **In the document,** an `Enum` is a component of its own (`Color`), as an
+  Enum class is, and a `OneOf` is listed inline.
+- **Inputs too:** `Path[Color]`, `Query[OneOf["s", "m"], default="s"]`.
+- **Strings only,** as `str` enums and string Literals are; integer enums
+  aren't supported.
 
 **Defaults and constraints** are Pydantic's `Field(...)`, as the field's
 type, since a Mojo struct field can't have a default:
@@ -162,8 +186,8 @@ return `None`).
 | `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
 
 - **`T`.** For path, query, header, cookie and form inputs, `T` is a
-  `String`, `Int`, `Float64` or `Bool`, or an `Optional` of one; a query
-  or header input may also be a `List` of one.
+  `String`, `Int`, `Float64`, `Bool`, an `Enum` or a `OneOf`, or an
+  `Optional` of one; a query or header input may also be a `List` of one.
 - **Handler access.** The value is in `.value`: `self.item_id.value`.
 - **Optional inputs.** An `Optional` input may be absent; any other input
   is required.
@@ -291,7 +315,7 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 42 requests), checks
+A second suite, **inputs** (`--suite inputs`, 51 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
 - defaults and every constraint, on inputs and on a model's fields, at and
@@ -300,6 +324,9 @@ A second suite, **inputs** (`--suite inputs`, 42 requests), checks
 - forms: urlencoded, multipart, empty fields, a JSON body sent instead;
 - uploads: one file, several, bytes, an optional file, none chosen, no
   content type, a UTF-8 filename, text sent instead;
+- enums: an Enum path parameter, a Literal query with a default, and a
+  model with both; values that aren't one of them, case, non-strings,
+  missing, null;
 - a Latin-1 header.
 
 The ASGI checks run it against FastAPI itself through the bridge too.
@@ -335,7 +362,7 @@ it too. What the two share, as of 2026-11-01:
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
-| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -375,8 +402,11 @@ errors, the document).
 FastAPI's own documents, builds and serves them, and requires each
 server's `/openapi.json` to equal FastAPI's. Both do.
 
-**Not supported:** enums, `oneOf`, dictionaries and non-integer bounds are
-reported, and generation stops.
+**Enums:** a string enum component becomes `comptime Name = Enum["Name",
+...]`, and an inline enum (a Literal) a `OneOf[...]`.
+
+**Not supported:** enums of other types, `oneOf`, dictionaries and
+non-integer bounds are reported, and generation stops.
 
 ## Performance
 
@@ -402,8 +432,8 @@ CPU per request.
   stock compiler to lower an awaited function that raises
   (modular/modular#7257); mojo-native-http's `AsyncRoute` shows the shape
   ([above](#the-same-api-on-mojo-native-http)).
-- **No enums, dictionaries, dates or UUIDs;** bounds are integers, and a
-  list's length can't be constrained yet.
+- **No dictionaries, dates or UUIDs,** and enums are strings only; bounds
+  are integers, and a list's length can't be constrained yet.
 - **Uploads are in memory,** within `max_body`: none are spooled to disk,
   as Starlette's are past 1 MiB. One body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,

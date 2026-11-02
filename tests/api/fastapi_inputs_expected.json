@@ -852,6 +852,205 @@
    ]
   }
  },
+ "color": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "red",
+   "size": "s"
+  }
+ },
+ "color, not one of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "purple",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "size"
+     ],
+     "msg": "Input should be 's' or 'm'",
+     "input": "x",
+     "ctx": {
+      "expected": "'s' or 'm'"
+     }
+    }
+   ]
+  }
+ },
+ "color, case matters": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "RED",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    }
+   ]
+  }
+ },
+ "color, with a size": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "green",
+   "size": "m"
+  }
+ },
+ "shirt": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "red",
+   "size": "m",
+   "fit": null
+  }
+ },
+ "shirt, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "pink",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "size"
+     ],
+     "msg": "Input should be 's', 'm' or 'l'",
+     "input": "xl",
+     "ctx": {
+      "expected": "'s', 'm' or 'l'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "fit"
+     ],
+     "msg": "Input should be 'slim' or 'loose'",
+     "input": "tight",
+     "ctx": {
+      "expected": "'slim' or 'loose'"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, not strings": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": 1,
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "size"
+     ],
+     "msg": "Input should be 's', 'm' or 'l'",
+     "input": 2,
+     "ctx": {
+      "expected": "'s', 'm' or 'l'"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Field required",
+     "input": {
+      "size": "s"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, a null fit": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "blue",
+   "size": "l",
+   "fit": null
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -1242,6 +1441,96 @@
        }
       }
      }
+    },
+    "/colors/{color}": {
+     "get": {
+      "summary": "Read Color",
+      "operationId": "read_color_colors__color__get",
+      "parameters": [
+       {
+        "name": "color",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "$ref": "#/components/schemas/Color"
+        }
+       },
+       {
+        "name": "size",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "enum": [
+          "s",
+          "m"
+         ],
+         "type": "string",
+         "default": "s",
+         "title": "Size"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/ColorOut"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/shirts": {
+     "post": {
+      "summary": "Create Shirt",
+      "operationId": "create_shirt_shirts_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Shirt"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Shirt"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -1356,6 +1645,36 @@
        "data"
       ],
       "title": "Body_read_raw_raw_post"
+     },
+     "Color": {
+      "type": "string",
+      "enum": [
+       "red",
+       "green",
+       "blue"
+      ],
+      "title": "Color"
+     },
+     "ColorOut": {
+      "properties": {
+       "color": {
+        "$ref": "#/components/schemas/Color"
+       },
+       "size": {
+        "type": "string",
+        "enum": [
+         "s",
+         "m"
+        ],
+        "title": "Size"
+       }
+      },
+      "type": "object",
+      "required": [
+       "color",
+       "size"
+      ],
+      "title": "ColorOut"
      },
      "FileInfo": {
       "properties": {
@@ -1545,6 +1864,43 @@
        "session_id"
       ],
       "title": "Session"
+     },
+     "Shirt": {
+      "properties": {
+       "color": {
+        "$ref": "#/components/schemas/Color"
+       },
+       "size": {
+        "type": "string",
+        "enum": [
+         "s",
+         "m",
+         "l"
+        ],
+        "title": "Size"
+       },
+       "fit": {
+        "anyOf": [
+         {
+          "type": "string",
+          "enum": [
+           "slim",
+           "loose"
+          ]
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Fit"
+       }
+      },
+      "type": "object",
+      "required": [
+       "color",
+       "size"
+      ],
+      "title": "Shirt"
      },
      "StoredProduct": {
       "properties": {

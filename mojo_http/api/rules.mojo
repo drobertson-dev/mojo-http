@@ -67,3 +67,105 @@ struct Field[
 
     def __getitem__(ref self) -> ref [self.value] Self.T:
         return self.value
+
+
+trait Choice(Copyable):
+    """A string from a fixed set: `Enum` (named, as a Python `str` Enum
+    class) or `OneOf` (as `Literal`). Another value gets Pydantic's error,
+    `enum` or `literal_error`."""
+
+    comptime choice_name: StaticString
+    """The document's component name, or "" for an inline one (`OneOf`)."""
+
+    def __init__(out self, var value: String):
+        ...
+
+    @staticmethod
+    def count() -> Int:
+        ...
+
+    @staticmethod
+    def choice(i: Int) -> StaticString:
+        ...
+
+
+struct Enum[name: StaticString, *values: StaticString](Choice, Copyable):
+    """Python's `class Color(str, Enum)`, as a type:
+
+        comptime Color = Enum["Color", "red", "green", "blue"]
+
+    Its value is `.value`, compared as `color == "red"`. The document has a
+    `Color` component listing the values."""
+
+    comptime choice_name = Self.name
+    var value: String
+
+    @implicit
+    def __init__(out self, var value: String):
+        self.value = value^
+
+    @staticmethod
+    def count() -> Int:
+        return len(Self.values)
+
+    @staticmethod
+    def choice(i: Int) -> StaticString:
+        comptime for k in range(len(Self.values)):
+            if i == k:
+                return Self.values[k]
+        return ""
+
+    def __eq__(self, other: StringSpan) -> Bool:
+        return self.value == other
+
+    def __ne__(self, other: StringSpan) -> Bool:
+        return self.value != other
+
+
+struct OneOf[*values: StaticString](Choice, Copyable):
+    """Python's `Literal["s", "m", "l"]` of strings, as a type:
+    `var size: OneOf["s", "m", "l"]`. Its value is `.value`, compared as
+    `size == "m"`; the document lists the values inline."""
+
+    comptime choice_name = ""
+    var value: String
+
+    @implicit
+    def __init__(out self, var value: String):
+        self.value = value^
+
+    @staticmethod
+    def count() -> Int:
+        return len(Self.values)
+
+    @staticmethod
+    def choice(i: Int) -> StaticString:
+        comptime for k in range(len(Self.values)):
+            if i == k:
+                return Self.values[k]
+        return ""
+
+    def __eq__(self, other: StringSpan) -> Bool:
+        return self.value == other
+
+    def __ne__(self, other: StringSpan) -> Bool:
+        return self.value != other
+
+
+def is_choice[T: Choice](s: StringSpan) -> Bool:
+    """Whether `s` is one of T's values."""
+    for i in range(T.count()):
+        if s == T.choice(i):
+            return True
+    return False
+
+
+def expected[T: Choice]() -> String:
+    """T's values as Pydantic lists them: 'a', 'b' or 'c'."""
+    var out = String()
+    var n = T.count()
+    for i in range(n):
+        if i > 0:
+            out += " or " if i == n - 1 else ", "
+        out += String("'", T.choice(i), "'")
+    return out^

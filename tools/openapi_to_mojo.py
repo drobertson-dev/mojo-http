@@ -23,9 +23,10 @@ constraints becomes a `Field[T, default=..., gt=...]`; one that isn't
 required and has no default, an Optional. Operation names come from
 FastAPI's operation ids (its function names:
 `read_item_items__item_id__get` -> ReadItem), or else from the summaries,
-so the operation ids come out the same. Enums, oneOf, dictionaries and
-non-integer bounds aren't supported yet: they are reported, and generation
-stops.
+so the operation ids come out the same. A string enum component becomes
+an `Enum["Name", ...]`, an inline one (a Literal) a `OneOf[...]`. Enums of
+other types, oneOf, dictionaries and non-integer bounds aren't supported
+yet: they are reported, and generation stops.
 Standard library only.
 """
 
@@ -160,7 +161,12 @@ def mojo_type(schema, where):
             inner, _ = mojo_type(kinds[0], where)
             return f"Optional[{inner}]", True
         raise Unsupported(f"{where}: anyOf other than one type or null")
-    for key in ("enum", "oneOf", "allOf", "additionalProperties"):
+    if "enum" in schema:
+        values = schema["enum"]
+        if not values or not all(isinstance(v, str) for v in values):
+            raise Unsupported(f"{where}: an enum of values other than strings")
+        return "OneOf[" + ", ".join(json.dumps(v) for v in values) + "]", False
+    for key in ("oneOf", "allOf", "additionalProperties"):
         if key in schema:
             raise Unsupported(f"{where}: {key}")
     t = schema.get("type")
@@ -281,7 +287,10 @@ def generate(doc):
         "",
         "from std.sys import argv",
         "",
-        "from mojo_http.api import Api, Body, Cookie, Field, File, Form, HTTPException, Header, Path, Query, Route, UploadFile, serve",
+        "from mojo_http.api import (",
+        "    Api, Body, Cookie, Enum, Field, File, Form, HTTPException, Header, OneOf, Path, Query, Route, UploadFile,",
+        "    serve,",
+        ")",
         "",
     ]
     forms = set()
@@ -292,7 +301,16 @@ def generate(doc):
             if ref:
                 forms.add(ref_name(ref))  # a form's fields become Form inputs, not a model
     for name, schema in schemas.items():
-        if name in SKIP_SCHEMAS or name in forms:
+        if "enum" in schema and "properties" not in schema:
+            # A string Enum class: a choice, named as its component.
+            values = schema["enum"]
+            if not all(isinstance(v, str) for v in values):
+                raise Unsupported(f"{name}: an enum of values other than strings")
+            parts.append("")
+            parts.append(f"comptime {name} = Enum[" + ", ".join(json.dumps(v) for v in [name] + values) + "]")
+            parts.append("")
+    for name, schema in schemas.items():
+        if name in SKIP_SCHEMAS or name in forms or ("enum" in schema and "properties" not in schema):
             continue
         parts.append("")
         parts.append(model(name, schema))

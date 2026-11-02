@@ -39,7 +39,7 @@ fields) are skipped without recursion.
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 
-from .rules import HIGH, LOW, NO_DEFAULT, ModelField
+from .rules import HIGH, LOW, NO_DEFAULT, Choice, ModelField, expected, is_choice
 
 comptime K_OTHER = 0
 comptime K_STRING = 1
@@ -51,6 +51,7 @@ comptime K_OPTIONAL = 6
 comptime K_NONE = 7
 comptime K_MODEL = 8
 comptime K_FIELD = 9
+comptime K_CHOICE = 10
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -78,6 +79,8 @@ def kind[T: AnyType]() -> Int:
         return K_OPTIONAL
     elif conforms_to(T, ModelField):
         return K_FIELD
+    elif conforms_to(T, Choice):
+        return K_CHOICE
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
     return K_OTHER
@@ -138,6 +141,8 @@ def zero[T: AnyType](addr: Int):
             put(addr, Optional[E](None))
     elif K == K_FIELD and conforms_to(T, ModelField):
         zero[T.Value](addr + reflect[T].field_offset[index=0]())
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        put(addr, T(String()))
     elif K == K_MODEL:
         comptime types = reflect[T].field_types()
         comptime for f in range(reflect[T].field_count()):
@@ -228,6 +233,8 @@ def encode[T: AnyType](ref v: T, mut out: String):
                 out += "null"
     elif K == K_FIELD and conforms_to(T, ModelField):
         encode(reflect[T].field_ref[0](v), out)
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        encode(reflect[T].field_ref[0](v), out)
     elif K == K_MODEL:
         comptime names = reflect[T].field_names()
         out += "{"
@@ -275,6 +282,14 @@ def length_error(short: Bool, n: Int, loc: StringSpan, input: StringSpan) -> Str
     if short:
         return error_ctx("string_too_short", loc, String("String should have at least ", n, " character", s), input, String('"min_length":', n))
     return error_ctx("string_too_long", loc, String("String should have at most ", n, " character", s), input, String('"max_length":', n))
+
+
+def choice_error[T: Choice](loc: StringSpan, input: StringSpan) -> String:
+    """A value that isn't one of T's: Pydantic's `enum` error for a named
+    choice (an Enum class), `literal_error` for an inline one (Literal)."""
+    var want = expected[T]()
+    var type: StaticString = "enum" if T.choice_name.byte_length() > 0 else "literal_error"
+    return error_ctx(type, loc, String("Input should be ", want), input, String('"expected":', quote(want)))
 
 
 def chars(s: StringSpan) -> Int:
@@ -965,6 +980,17 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             decode[E](r, Int(slot))
             put(addr, Optional[E](slot.unsafe_take_pointee()))
             slot.unsafe_free()
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        if c == 0x22:
+            var s = r.string()
+            if not r.fatal and is_choice[T](s):
+                put(addr, T(String(s)))
+                return
+        else:
+            r.skip()
+        if not r.fatal:
+            r.errors.append(choice_error[T](r.loc(), r.raw(start)))
+        put(addr, T(String()))
     elif K == K_FIELD and conforms_to(T, ModelField):
         var va = addr + reflect[T].field_offset[index=0]()
         var before = len(r.errors)
