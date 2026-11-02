@@ -115,6 +115,7 @@ comptime _DEPENDS = 5
 comptime _STATE = 6
 comptime _COOKIE = 7
 comptime _FORM = 8
+comptime _FILE = 9
 
 comptime _LOW = LOW
 comptime _HIGH = HIGH
@@ -230,6 +231,39 @@ struct Form[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    var value: Self.T
+
+
+@fieldwise_init
+struct UploadFile(Copyable):
+    """A file from a multipart form (FastAPI's `UploadFile`), in memory: the
+    request body, bounded by `max_body`, holds it anyway."""
+
+    var filename: String
+    var content_type: Optional[String]
+    """The part's Content-Type, or None if it had none."""
+    var size: Int
+    var content: List[UInt8]
+
+
+@fieldwise_init
+struct File[T: Copyable & Deinitable](Checked, Copyable, Input):
+    """A multipart form's file part named like the field (FastAPI's
+    `File()`): `T` is an `UploadFile`, a `List` of them (every part of that
+    name), an `Optional` one, or the bytes themselves, `List[UInt8]` (a text
+    part's too), or an `Optional` of them. A part with an empty filename and
+    no content is absent, as a browser sends it when no file is chosen. A
+    route's files and form fields are its body."""
+
+    comptime Value = Self.T
+    comptime source = _FILE
+    comptime fallback = NO_DEFAULT
+    comptime at_least = _LOW
+    comptime above = _LOW
+    comptime at_most = _HIGH
+    comptime below = _HIGH
+    comptime shortest = -1
+    comptime longest = -1
     var value: Self.T
 
 
@@ -581,16 +615,45 @@ def _param(header: String, key: String) -> String:
     return String()
 
 
-def _form(req: Request) -> _Query:
-    """The request's form fields: an urlencoded body, or the text parts of a
-    multipart one (file parts aside). Another body has none."""
+@fieldwise_init
+struct _Part(Copyable):
+    """One part of a form, in order: a text field (`text`), or a file, its
+    content `n` bytes at `start` in the request body."""
+
+    var name: String
+    var file: Bool
+    var text: String
+    var filename: String
+    var content_type: Optional[String]
+    var start: Int
+    var n: Int
+
+
+struct _FormData(Movable):
+    """A request's form: its text fields (for `Form`), and every part in
+    order (for `File`). An urlencoded body has text parts only; a body that
+    is neither has none."""
+
+    var fields: _Query
+    var parts: List[_Part]
+
+    def __init__(out self):
+        self.fields = _Query("")
+        self.parts = List[_Part]()
+
+
+def _form(req: Request) -> _FormData:
+    """The request's form: an urlencoded body, or a multipart one."""
     var ct = String(req.header("content-type")).lower()
     var b = req.body_bytes()
     var p = Int(b.unsafe_ptr())
     var n = len(b)
+    var out = _FormData()
     if ct.startswith("application/x-www-form-urlencoded"):
-        return _Query(span(p, n))
-    var out = _Query("")
+        out.fields = _Query(span(p, n))
+        for k in range(len(out.fields.keys)):
+            out.parts.append(_Part(out.fields.keys[k].copy(), False, out.fields.values[k].copy(), String(), None, 0, 0))
+        return out^
     if not ct.startswith("multipart/form-data"):
         return out^
     var boundary = _param(String(req.header("content-type")), "boundary")
@@ -612,16 +675,104 @@ def _form(req: Request) -> _Query:
             break
         var name = String()
         var file = False
+        var filename = String()
+        var content_type = Optional[String](None)
         for line in head.split("\r\n"):
             var l = String(line)
-            if l.lower().startswith("content-disposition:"):
+            var lower = l.lower()
+            if lower.startswith("content-disposition:"):
                 name = _param(l, "name")
-                file = l.lower().find("filename") >= 0
-        if name.byte_length() > 0 and not file:
-            out.keys.append(name^)
-            out.values.append(_text(span(p + start, end - start)))
+                file = lower.find("filename=") >= 0
+                filename = _param(l, "filename")
+            elif lower.startswith("content-type:"):
+                content_type = String(l[byte=13:].strip())
+        if name.byte_length() > 0 and file:
+            out.parts.append(_Part(name^, True, String(), filename^, content_type^, start, end - start))
+        elif name.byte_length() > 0:
+            var text = _text(span(p + start, end - start))
+            out.fields.keys.append(name.copy())
+            out.fields.values.append(text.copy())
+            out.parts.append(_Part(name^, False, text^, String(), None, 0, 0))
         i = end + 2
     return out^
+
+
+def _upload(req: Request, part: _Part) -> UploadFile:
+    var b = req.body_bytes()
+    var content = List[UInt8](capacity=part.n)
+    for k in range(part.n):
+        content.append(b[part.start + k])
+    return UploadFile(part.filename.copy(), part.content_type.copy(), part.n, content^)
+
+
+def _content(req: Request, part: _Part) -> List[UInt8]:
+    """A part's bytes: a file's content, or a text field's UTF-8."""
+    if not part.file:
+        return List[UInt8](part.text.as_bytes())
+    return _upload(req, part).content.copy()
+
+
+def _file_error(name: StringSpan, index: Int, part: _Part) -> String:
+    """A text part where a file was expected. FastAPI's message names a
+    Python class ("received: <class 'str'>") and its ctx is an empty
+    exception: neither means anything here, so they aren't copied."""
+    return error_json("value_error", _loc("body", name, index), "Value error, Expected UploadFile, received text", quote(part.text))
+
+
+def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut errors: List[String], addr: Int):
+    """A File input: its parts named `name`, empty file inputs left out (a
+    browser's "no file chosen"), and empty text values too."""
+    var mine = List[_Part]()
+    for k in range(len(form.parts)):
+        ref part = form.parts[k]
+        if part.name != name:
+            continue
+        if part.file and part.filename.byte_length() == 0 and part.n == 0:
+            continue
+        if not part.file and part.text.byte_length() == 0:
+            continue
+        mine.append(part.copy())
+    comptime K = kind[V]()
+    comptime if reflect[V].name() == reflect[UploadFile].name():
+        if len(mine) == 0:
+            _missing[V](errors, "body", name, addr)  # (initializes it)
+            return
+        ref last = mine[len(mine) - 1]
+        if not last.file:
+            errors.append(_file_error(name, -1, last))
+            put(addr, UploadFile(String(), None, 0, List[UInt8]()))
+            return
+        put(addr, _upload(req, last))
+    elif reflect[V].name() == reflect[List[UInt8]].name():
+        if len(mine) == 0:
+            _missing[V](errors, "body", name, addr)
+            return
+        put(addr, _content(req, mine[len(mine) - 1]))
+    elif K == K_LIST and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime assert reflect[E].name() == reflect[UploadFile].name(), "mojo_http.api: a File input is an UploadFile, a List of them, an Optional one, or bytes (List[UInt8]), or an Optional of those"
+        if len(mine) == 0:
+            _missing[V](errors, "body", name, addr)
+            return
+        var files = List[UploadFile]()
+        for k in range(len(mine)):
+            if mine[k].file:
+                files.append(_upload(req, mine[k]))
+            else:
+                errors.append(_file_error(name, k, mine[k]))
+        put(addr, files^)
+    elif K == K_OPTIONAL and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            if len(mine) == 0:
+                put(addr, Optional[E](None))
+                return
+            var slot = unsafe_alloc[E](1)
+            _from_files[E](req, form, name, errors, Int(slot))
+            put(addr, Optional[E](slot.unsafe_take_pointee()))
+            slot.unsafe_free()
+    else:
+        comptime assert False, "mojo_http.api: a File input is an UploadFile, a List of them, an Optional one, or bytes (List[UInt8]), or an Optional of those"
 
 
 def _last(fields: _Query, name: StringSpan) -> Optional[String]:
@@ -842,7 +993,7 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
     comptime types = reflect[R].field_types()
     var query = Optional[_Query](None)
     var cookies = Optional[_Query](None)
-    var form = Optional[_Query](None)
+    var form = Optional[_FormData](None)
     comptime for i in range(N):
         comptime FT = types[i]
         var a = base + reflect[R].field_offset[index=i]()
@@ -873,10 +1024,14 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
                 comptime assert kind[V]() != K_LIST, "mojo_http.api: a Form input is a String, Int, Float64, Bool, or an Optional of one"
                 if not form:
                     form = _form(req)
-                var text = _last(form.value(), name)
+                var text = _last(form.value().fields, name)
                 if text and text.value().byte_length() == 0:
                     text = None  # an empty form field is absent, as in FastAPI
                 _input[FT, V](text, "body", name, errors, va)
+            elif FT.source == _FILE:
+                if not form:
+                    form = _form(req)
+                _from_files[V](req, form.value(), name, errors, va)
             elif FT.source == _BODY:
                 _from_body[V](req, errors, va)
             elif FT.source == _DEPENDS:
@@ -893,7 +1048,7 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
         elif reflect[FT].name() == reflect[Response].name():
             put(a, res)
         else:
-            comptime assert False, "mojo_http.api: a route's fields are inputs (Path, Query, Header, Cookie, Form, Body, Depends, State), or the Request or Response"
+            comptime assert False, "mojo_http.api: a route's fields are inputs (Path, Query, Header, Cookie, Form, File, Body, Depends, State), or the Request or Response"
 
 
 # ------------------------------------------------------- the application
@@ -1013,20 +1168,40 @@ def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String):
                     )
 
 
+comptime _BINARY = '{"type":"string","contentMediaType":"application/octet-stream"}'
+
+
+def _file_schema[V: AnyType]() -> String:
+    """A File input's schema: binary, a list of it, or an optional one."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        return String('{"anyOf":[', _file_schema[V.IteratorType[ImmutAnyOrigin].Element](), ',{"type":"null"}]}')
+    elif K == K_LIST and conforms_to(V, Iterable) and reflect[V].name() != reflect[List[UInt8]].name():
+        return String('{"items":', _BINARY, ',"type":"array"}')
+    return _BINARY
+
+
 def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
-    """The requestBody of a route with Form inputs (empty if it has none):
-    FastAPI's `Body_<operation id>` component."""
+    """The requestBody of a route with Form or File inputs (empty if it has
+    neither): FastAPI's `Body_<operation id>` component, urlencoded, or
+    multipart when there are files."""
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     var props = String()
     var required = String()
+    var files = False
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
         comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
-            comptime if FT.source == _FORM:
+            comptime if FT.source == _FORM or FT.source == _FILE:
                 var name = materialize[names[i]]()
-                var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
-                sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
+                var sch: String
+                comptime if FT.source == _FILE:
+                    sch = with_title(_file_schema[FT.Value](), title(name))
+                    files = True
+                else:
+                    sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
+                    sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
                 props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
                 if _required[FT]():
                     required += String("," if required.byte_length() > 0 else "", quote(name))
@@ -1039,8 +1214,9 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
     body += String(',"title":', quote(name), "}")
     s.add(name, name.copy(), body^)
     return String(
-        ',"requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/',
-        name, '"}}},"required":', "true" if required.byte_length() > 0 else "false", "}",
+        ',"requestBody":{"content":{"', "multipart/form-data" if files else "application/x-www-form-urlencoded",
+        '":{"schema":{"$ref":"#/components/schemas/', name, '"}}},"required":',
+        "true" if required.byte_length() > 0 else "false", "}",
     )
 
 
@@ -1151,7 +1327,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         comptime for i in range(reflect[R].field_count()):
             comptime FT = types[i]
             comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
-                comptime if FT.source == _FORM:
+                comptime if FT.source == _FORM or FT.source == _FILE:
                     forms += 1
                 comptime if FT.fallback != NO_DEFAULT:
                     # The default is read when the input is absent: it must
@@ -1175,7 +1351,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         if bodies > 1:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
-            abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form and Body inputs: its form fields are its body"))
+            abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
         self.router.route(method, router_pattern(path), _serve[R])
         self._ops.append(document_path(path))
         self._ops.append(String(method).lower())

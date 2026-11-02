@@ -52,7 +52,7 @@ Roughly in order of use to someone running it:
      dictionaries, and help porting handler bodies;
    - async endpoints;
    - enums, dictionaries, list lengths;
-   - file uploads (forms and cookies are done);
+   - uploads spooled to disk past a size (they are in memory now);
    - nested dependencies, and security schemes in the document.
 3. **Hardening:**
    - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers, and

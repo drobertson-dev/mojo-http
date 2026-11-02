@@ -17,7 +17,8 @@ checks that the generated server publishes the same document.
 
 What maps (docs/API.md lists the layer's types): string, integer, number,
 boolean, arrays, $ref to a schema (a struct), anyOf with null (Optional);
-an urlencoded form body's fields. A model's property with a default or
+a form body's fields, urlencoded or multipart (a binary property is a
+`File[UploadFile]`, or a List or Optional of them). A model's property with a default or
 constraints becomes a `Field[T, default=..., gt=...]`; one that isn't
 required and has no default, an Optional. Operation names come from
 FastAPI's operation ids (its function names:
@@ -124,6 +125,19 @@ def input_params(schema, where, model=False):
     return params
 
 
+def binary(schema):
+    """Whether a form property is a file (FastAPI writes UploadFile and bytes
+    alike): UploadFile, a list of them, an optional one, or None."""
+    if schema.get("contentMediaType") == "application/octet-stream" or schema.get("format") == "binary":
+        return "UploadFile"
+    if schema.get("type") == "array" and binary(schema.get("items", {})) == "UploadFile":
+        return "List[UploadFile]"
+    alts = [a for a in schema.get("anyOf", []) if a.get("type") != "null"]
+    if len(alts) == 1 and len(alts) < len(schema.get("anyOf", [])) and binary(alts[0]):
+        return f"Optional[{binary(alts[0])}]"
+    return None
+
+
 def input_field(kind, field, schema, required, where):
     """`var field: Kind[T, default=..., ...]`: Optional when it may be absent
     with no default."""
@@ -211,18 +225,23 @@ def operation(path, method, op, schemas):
     body = op.get("requestBody")
     if body:
         content = body.get("content", {})
-        if "application/x-www-form-urlencoded" in content:
-            # A form: the fields of its Body_... component.
-            ref = content["application/x-www-form-urlencoded"].get("schema", {}).get("$ref", "")
+        kind = next((k for k in ("application/x-www-form-urlencoded", "multipart/form-data") if k in content), None)
+        if kind:
+            # A form: the fields of its Body_... component, files among them.
+            ref = content[kind].get("schema", {}).get("$ref", "")
             form = schemas.get(ref_name(ref), {})
             required = set(form.get("required", []))
             for prop, sub in form.get("properties", {}).items():
-                fields.append(input_field("Form", prop, sub, prop in required, f"{name} form {prop}"))
+                file = binary(sub)
+                if file:
+                    fields.append(f"    var {ident(prop, name)}: File[{file}]")
+                else:
+                    fields.append(input_field("Form", prop, sub, prop in required, f"{name} form {prop}"))
         elif "application/json" in content:
             t = optional(content["application/json"].get("schema", {}), body.get("required", False), f"{name} body")
             fields.append(f"    var body: Body[{t}]")
         else:
-            raise Unsupported(f"{name}: a request body that is neither JSON nor an urlencoded form")
+            raise Unsupported(f"{name}: a request body that is neither JSON nor a form")
     status, out = 200, "NoneType"
     for code, resp in sorted(op.get("responses", {}).items()):
         if code.startswith("2"):
@@ -262,14 +281,14 @@ def generate(doc):
         "",
         "from std.sys import argv",
         "",
-        "from mojo_http.api import Api, Body, Cookie, Field, Form, HTTPException, Header, Path, Query, Route, serve",
+        "from mojo_http.api import Api, Body, Cookie, Field, File, Form, HTTPException, Header, Path, Query, Route, UploadFile, serve",
         "",
     ]
     forms = set()
     for ops in doc.get("paths", {}).values():
         for op in ops.values():
             content = op.get("requestBody", {}).get("content", {}) if isinstance(op, dict) else {}
-            ref = content.get("application/x-www-form-urlencoded", {}).get("schema", {}).get("$ref")
+            ref = (content.get("application/x-www-form-urlencoded") or content.get("multipart/form-data") or {}).get("schema", {}).get("$ref")
             if ref:
                 forms.add(ref_name(ref))  # a form's fields become Form inputs, not a model
     for name, schema in schemas.items():

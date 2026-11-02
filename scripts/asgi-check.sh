@@ -201,7 +201,7 @@ run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi
 run "api_check.py --exact (FastAPI)" fastapi "" fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
 run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))" --loops "$LOOPS"
 run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app tests/api $((PORT + 3)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" --exact
-run "api_check.py --suite inputs (FastAPI)" fastapi-inputs "" fastapi_inputs_app:app tests/api $((PORT + 17)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 17))" --suite inputs
+run "api_check.py --suite inputs --exact (FastAPI)" fastapi-inputs "" fastapi_inputs_app:app tests/api $((PORT + 17)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 17))" --suite inputs --exact
 
 # The launcher: FastAPI, processes (its default; the raw checks, since
 # api_check.py keeps state in the application and on Linux connections are

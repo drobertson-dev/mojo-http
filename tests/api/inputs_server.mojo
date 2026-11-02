@@ -1,14 +1,14 @@
 # tests/api/fastapi_inputs_app.py in mojo_http.api: the inputs suite of
 # tests/api/api_check.py (`--suite inputs`). Defaults and constraints on
 # query, header, cookie and form inputs and on a model's fields; cookies;
-# forms.
+# forms; file uploads.
 #
 #   pixi run mojo build -I . tests/api/inputs_server.mojo -o build/inputs_server
 #   build/inputs_server [PORT] [WORKERS]
 
 from std.sys import argv
 
-from mojo_http.api import Api, Body, Cookie, Field, Form, Header, Query, Route, serve
+from mojo_http.api import Api, Body, Cookie, Field, File, Form, Header, Query, Route, UploadFile, serve
 
 
 @fieldwise_init
@@ -65,6 +65,61 @@ struct CreateProduct(Route):
     def handle(self) raises -> StoredProduct:
         ref p = self.product.value
         return StoredProduct(1, p.name[].copy(), p.price[], p.stock[], p.tags[].copy(), p.note[].copy())
+
+
+@fieldwise_init
+struct FileInfo(Copyable):
+    var filename: String
+    var content_type: Optional[String]
+    var size: Int
+
+
+@fieldwise_init
+struct Titled(Copyable):
+    var title: String
+    var file: FileInfo
+
+
+@fieldwise_init
+struct RawInfo(Copyable):
+    var size: Int
+    var note: Optional[String]
+
+
+def info(f: UploadFile) -> FileInfo:
+    return FileInfo(f.filename.copy(), f.content_type.copy(), f.size)
+
+
+struct DoUpload(Route):
+    comptime Out = Titled
+    var title: Form[String]
+    var file: File[UploadFile]
+
+    def handle(self) raises -> Titled:
+        return Titled(self.title.value.copy(), info(self.file.value))
+
+
+struct DoUploads(Route):
+    comptime Out = List[FileInfo]
+    var files: File[List[UploadFile]]
+
+    def handle(self) raises -> List[FileInfo]:
+        var out = List[FileInfo]()
+        for f in self.files.value:
+            out.append(info(f))
+        return out^
+
+
+struct ReadRaw(Route):
+    comptime Out = RawInfo
+    var data: File[List[UInt8]]
+    var note: File[Optional[UploadFile]]
+
+    def handle(self) raises -> RawInfo:
+        var note = Optional[String](None)
+        if self.note.value:
+            note = self.note.value.value().filename.copy()
+        return RawInfo(len(self.data.value), note^)
 
 
 struct Search(Route):
@@ -124,4 +179,7 @@ def main() raises:
     api.post[DoLogin]("/login", summary="Login")
     api.get[ReadAgent]("/agent", summary="Agent")
     api.post[CreateProduct]("/products", summary="Create Product")
+    api.post[DoUpload]("/upload", summary="Upload")
+    api.post[DoUploads]("/uploads", summary="Uploads")
+    api.post[ReadRaw]("/raw", summary="Raw")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

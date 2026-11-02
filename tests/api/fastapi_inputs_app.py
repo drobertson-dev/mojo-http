@@ -1,7 +1,7 @@
 """tests/api/inputs_server.mojo written in FastAPI: the reference for the
 inputs suite of tests/api/api_check.py (`--suite inputs`): defaults and
 constraints on query, header, cookie and form inputs and on a model's
-fields, cookies, and forms.
+fields, cookies, forms, and file uploads.
 
     uv run --with fastapi==0.162.0 --with uvicorn==0.54.0 --with python-multipart==0.0.33 \
         uvicorn --app-dir tests/api fastapi_inputs_app:app --port 8001
@@ -9,7 +9,7 @@ fields, cookies, and forms.
 
 from typing import Annotated, Optional
 
-from fastapi import Cookie, FastAPI, Form, Header, Query
+from fastapi import Cookie, FastAPI, File, Form, Header, Query, UploadFile
 from pydantic import BaseModel, Field
 
 
@@ -51,6 +51,26 @@ class StoredProduct(BaseModel):
     stock: int
     tags: list[str]
     note: Optional[str] = None
+
+
+class FileInfo(BaseModel):
+    filename: str
+    content_type: Optional[str] = None
+    size: int
+
+
+class Titled(BaseModel):
+    title: str
+    file: FileInfo
+
+
+class RawInfo(BaseModel):
+    size: int
+    note: Optional[str] = None
+
+
+def info(f: UploadFile) -> FileInfo:
+    return FileInfo(filename=f.filename, content_type=f.content_type, size=f.size)
 
 
 app = FastAPI(title="Inputs", version="1.0.0")
@@ -95,3 +115,18 @@ def read_agent(
 @app.post("/products", response_model=StoredProduct, status_code=201, summary="Create Product")
 def create_product(product: Product):
     return StoredProduct(id=1, **product.model_dump())
+
+
+@app.post("/upload", response_model=Titled, summary="Upload")
+async def do_upload(title: Annotated[str, Form()], file: UploadFile):
+    return Titled(title=title, file=info(file))
+
+
+@app.post("/uploads", response_model=list[FileInfo], summary="Uploads")
+async def do_uploads(files: list[UploadFile]):
+    return [info(f) for f in files]
+
+
+@app.post("/raw", response_model=RawInfo, summary="Raw")
+async def read_raw(data: Annotated[bytes, File()], note: Annotated[Optional[UploadFile], File()] = None):
+    return RawInfo(size=len(data), note=note.filename if note else None)

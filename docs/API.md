@@ -155,6 +155,7 @@ return `None`).
 | `Header[T]` | the request field named like the field, with `-` for `_`, in any case (`user_agent` reads `User-Agent`); its bytes read as Latin-1, as Starlette reads them |
 | `Cookie[T]` | the cookie named like the field, as Starlette parses the Cookie field: the last of a repeated name, a quoted value unquoted |
 | `Form[T]` | the form field named like the field, from an urlencoded or multipart body (its text parts); an empty value is absent, as in FastAPI. A route's form fields are its body: no `Body` with them |
+| `File[T]` | the multipart body's file part named like the field: `T` is an `UploadFile`, a `List` of them, an `Optional` one, or the bytes, `List[UInt8]` (a text part's too) |
 | `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
 | `Depends[T]` | `T.resolve(req)`, where `T` implements `Dependency` |
 | `State[T]` | the worker's copy of the application state; `self.store[]` |
@@ -167,6 +168,28 @@ return `None`).
 - **Optional inputs.** An `Optional` input may be absent; any other input
   is required.
 - **Validation.** Every input is checked before `handle` runs.
+
+**Uploads** are FastAPI's `UploadFile` and `File()`:
+
+```mojo
+struct Upload(Route):
+    comptime Out = Titled
+    var title: Form[String]
+    var file: File[UploadFile]
+
+    def handle(self) raises -> Titled:
+        ref f = self.file.value   # f.filename, f.content_type, f.size, f.content
+        ...
+```
+
+- **`UploadFile`** has `filename`, `content_type` (None if the part had
+  none), `size` and `content` (`List[UInt8]`). It is in memory: the body
+  is, bounded by `max_body`.
+- **Absent:** a part with an empty filename and no content, as a browser
+  sends when no file is chosen. A text part where a file is expected is a
+  `value_error`.
+- **In the document,** a route with files has a `multipart/form-data`
+  body, each file a binary string.
 
 **Defaults and constraints** are the input's parameters, as FastAPI's
 `Query(10, ge=1, le=100)`:
@@ -268,13 +291,15 @@ status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI 
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
 
-A second suite, **inputs** (`--suite inputs`, 30 requests), checks
+A second suite, **inputs** (`--suite inputs`, 42 requests), checks
 [tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
 [tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
 - defaults and every constraint, on inputs and on a model's fields, at and
   past their bounds, with characters counted rather than bytes;
 - cookies: missing, repeated, quoted, escaped, a part with no name;
 - forms: urlencoded, multipart, empty fields, a JSON body sent instead;
+- uploads: one file, several, bytes, an optional file, none chosen, no
+  content type, a UTF-8 filename, text sent instead;
 - a Latin-1 header.
 
 The ASGI checks run it against FastAPI itself through the bridge too.
@@ -287,10 +312,11 @@ The cases cover:
 - the dependency's 401;
 - headers, 404 and 405.
 
-Three answers differ on purpose, and the checker expects mojo-http's:
+Four answers differ on purpose, and the checker expects mojo-http's:
 
 | Request | FastAPI | mojo-http |
 |---|---|---|
+| a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path, with HEAD where there's GET (compared as a set) |
@@ -309,7 +335,7 @@ it too. What the two share, as of 2026-11-01:
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
-| `Cookie`, `Form`, `Field`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
+| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -333,7 +359,7 @@ pixi run mojo build -I . server.mojo -o build/server
 - a `Route` for each operation, with its response model and status, and
   its inputs: `Path`, `Query`, `Header` and `Cookie`, with their defaults
   and constraints (`Query[Int, default="10", ge=1]`), and a JSON `Body` or
-  an urlencoded form's `Form` fields;
+  a form's `Form` and `File` fields (urlencoded or multipart);
 - the registrations, with tags, and summaries where FastAPI's were set by
   hand.
 
@@ -378,8 +404,8 @@ CPU per request.
   ([above](#the-same-api-on-mojo-native-http)).
 - **No enums, dictionaries, dates or UUIDs;** bounds are integers, and a
   list's length can't be constrained yet.
-- **No file uploads** yet (a multipart form's file parts are skipped), and
-  one body per route.
+- **Uploads are in memory,** within `max_body`: none are spooled to disk,
+  as Starlette's are past 1 MiB. One body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
 - **Dependencies get only the request.** They don't nest, and their own

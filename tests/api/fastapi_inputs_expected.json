@@ -655,6 +655,203 @@
    "note": "ééééé"
   }
  },
+ "upload": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "hello",
+   "file": {
+    "filename": "a.txt",
+    "content_type": "text/plain",
+    "size": 3
+   }
+  }
+ },
+ "upload, missing file": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "upload, text instead of a file": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "value_error",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Value error, Expected UploadFile, received: <class 'str'>",
+     "input": "just text",
+     "ctx": {
+      "error": {}
+     }
+    }
+   ]
+  }
+ },
+ "upload, no file chosen": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "upload, no content type": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "n.bin",
+    "content_type": null,
+    "size": 2
+   }
+  }
+ },
+ "upload, UTF-8 filename": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "café.txt",
+    "content_type": "text/plain",
+    "size": 1
+   }
+  }
+ },
+ "upload, urlencoded": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "uploads": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "filename": "a.txt",
+    "content_type": "text/plain",
+    "size": 1
+   },
+   {
+    "filename": "b.txt",
+    "content_type": "text/plain",
+    "size": 2
+   }
+  ]
+ },
+ "uploads, none": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "files"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "raw": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "size": 5,
+   "note": null
+  }
+ },
+ "raw, text part and a note": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "size": 7,
+   "note": "n.txt"
+  }
+ },
+ "raw, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "data"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -927,6 +1124,124 @@
        }
       }
      }
+    },
+    "/upload": {
+     "post": {
+      "summary": "Upload",
+      "operationId": "do_upload_upload_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_upload_upload_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Titled"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/uploads": {
+     "post": {
+      "summary": "Uploads",
+      "operationId": "do_uploads_uploads_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_uploads_uploads_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "items": {
+            "$ref": "#/components/schemas/FileInfo"
+           },
+           "type": "array",
+           "title": "Response Do Uploads Uploads Post"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/raw": {
+     "post": {
+      "summary": "Raw",
+      "operationId": "read_raw_raw_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_read_raw_raw_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/RawInfo"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -979,6 +1294,97 @@
        "password"
       ],
       "title": "Body_do_login_login_post"
+     },
+     "Body_do_upload_upload_post": {
+      "properties": {
+       "title": {
+        "type": "string",
+        "title": "Title"
+       },
+       "file": {
+        "type": "string",
+        "contentMediaType": "application/octet-stream",
+        "title": "File"
+       }
+      },
+      "type": "object",
+      "required": [
+       "title",
+       "file"
+      ],
+      "title": "Body_do_upload_upload_post"
+     },
+     "Body_do_uploads_uploads_post": {
+      "properties": {
+       "files": {
+        "items": {
+         "type": "string",
+         "contentMediaType": "application/octet-stream"
+        },
+        "type": "array",
+        "title": "Files"
+       }
+      },
+      "type": "object",
+      "required": [
+       "files"
+      ],
+      "title": "Body_do_uploads_uploads_post"
+     },
+     "Body_read_raw_raw_post": {
+      "properties": {
+       "data": {
+        "type": "string",
+        "contentMediaType": "application/octet-stream",
+        "title": "Data"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string",
+          "contentMediaType": "application/octet-stream"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "data"
+      ],
+      "title": "Body_read_raw_raw_post"
+     },
+     "FileInfo": {
+      "properties": {
+       "filename": {
+        "type": "string",
+        "title": "Filename"
+       },
+       "content_type": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Content Type"
+       },
+       "size": {
+        "type": "integer",
+        "title": "Size"
+       }
+      },
+      "type": "object",
+      "required": [
+       "filename",
+       "size"
+      ],
+      "title": "FileInfo"
      },
      "Found": {
       "properties": {
@@ -1092,6 +1498,30 @@
       ],
       "title": "Product"
      },
+     "RawInfo": {
+      "properties": {
+       "size": {
+        "type": "integer",
+        "title": "Size"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "size"
+      ],
+      "title": "RawInfo"
+     },
      "Session": {
       "properties": {
        "session_id": {
@@ -1162,6 +1592,23 @@
        "tags"
       ],
       "title": "StoredProduct"
+     },
+     "Titled": {
+      "properties": {
+       "title": {
+        "type": "string",
+        "title": "Title"
+       },
+       "file": {
+        "$ref": "#/components/schemas/FileInfo"
+       }
+      },
+      "type": "object",
+      "required": [
+       "title",
+       "file"
+      ],
+      "title": "Titled"
      },
      "ValidationError": {
       "properties": {

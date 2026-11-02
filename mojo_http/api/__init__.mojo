@@ -12,6 +12,7 @@ from .api import (
     Dependency,
     Depends,
     Field,
+    File,
     Form,
     HTTPException,
     Header,
@@ -21,5 +22,6 @@ from .api import (
     Query,
     Route,
     State,
+    UploadFile,
 )
 from .json import from_json, to_json

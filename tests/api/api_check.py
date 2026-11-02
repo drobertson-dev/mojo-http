@@ -94,6 +94,20 @@ def multipart(**fields):
     return "".join(parts) + "--XyZ--\r\n"
 
 
+def parts(*items):
+    """A multipart body: (name, value) text parts, and (name, filename,
+    content type or None, content) file parts, in order."""
+    out = ""
+    for item in items:
+        if len(item) == 2:
+            out += f'--XyZ\r\nContent-Disposition: form-data; name="{item[0]}"\r\n\r\n{item[1]}\r\n'
+        else:
+            name, filename, ctype, data = item
+            out += f'--XyZ\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            out += (f"Content-Type: {ctype}\r\n" if ctype else "") + f"\r\n{data}\r\n"
+    return out + "--XyZ--\r\n"
+
+
 # The inputs suite (--suite inputs): no state between requests.
 INPUT_CASES = [
     ("search, defaults", "GET", "/search", {}, None),
@@ -126,7 +140,30 @@ INPUT_CASES = [
     ("product, past the top", "POST", "/products", JSON, '{"name":"' + "n" * 21 + '","price":"1000.5"}'),
     ("product, wrong types and missing", "POST", "/products", JSON, '{"price":"cheap","stock":1.5,"tags":"x"}'),
     ("product, characters, not bytes", "POST", "/products", JSON, '{"name":"\u00e9","price":1,"note":"\u00e9\u00e9\u00e9\u00e9\u00e9"}'),
+    ("upload", "POST", "/upload", MULTIPART, parts(("title", "hello"), ("file", "a.txt", "text/plain", "abc"))),
+    ("upload, missing file", "POST", "/upload", MULTIPART, parts(("title", "hello"))),
+    ("upload, text instead of a file", "POST", "/upload", MULTIPART, parts(("title", "hello"), ("file", "just text"))),
+    ("upload, no file chosen", "POST", "/upload", MULTIPART,
+     parts(("title", "hello"), ("file", "", "application/octet-stream", ""))),
+    ("upload, no content type", "POST", "/upload", MULTIPART, parts(("title", "t"), ("file", "n.bin", None, "\x00\x01"))),
+    ("upload, UTF-8 filename", "POST", "/upload", MULTIPART, parts(("title", "t"), ("file", "café.txt", "text/plain", "x"))),
+    ("upload, urlencoded", "POST", "/upload", FORM, "title=x"),
+    ("uploads", "POST", "/uploads", MULTIPART,
+     parts(("files", "a.txt", "text/plain", "a"), ("files", "b.txt", "text/plain", "bb"))),
+    ("uploads, none", "POST", "/uploads", MULTIPART, parts()),
+    ("raw", "POST", "/raw", MULTIPART, parts(("data", "d.bin", "application/octet-stream", "12345"))),
+    ("raw, text part and a note", "POST", "/raw", MULTIPART, parts(("data", "as text"), ("note", "n.txt", "text/plain", "n"))),
+    ("raw, missing", "POST", "/raw", MULTIPART, parts(("note", "n.txt", "text/plain", "n"))),
 ]
+
+# The inputs suite's deliberate differences.
+DIFFERENT_INPUTS = {
+    "upload, text instead of a file": (
+        {"json": {"detail": [{"type": "value_error", "loc": ["body", "file"],
+                              "msg": "Value error, Expected UploadFile, received text", "input": "just text"}]}},
+        "FastAPI's message names a Python class (\"received: <class 'str'>\") and its ctx is an empty exception",
+    ),
+}
 
 SUITES = {"items": (CASES, "fastapi_expected.json"), "inputs": (INPUT_CASES, "fastapi_inputs_expected.json")}
 
@@ -243,9 +280,10 @@ def main():
         if want.get("allow"):
             want["allow"] = methods(want["allow"])
         note = ""
-        if name in DIFFERENT and "--exact" not in args:
-            want.update(DIFFERENT[name][0])
-            note = f" (differs on purpose: {DIFFERENT[name][1]})"
+        different = DIFFERENT_INPUTS if cases is INPUT_CASES else DIFFERENT
+        if name in different and "--exact" not in args:
+            want.update(different[name][0])
+            note = f" (differs on purpose: {different[name][1]})"
         d = diff(results[name], want)
         contract.append({"case_id": "api." + name.replace(" ", "_"), "status": "fail" if d else "pass",
                          "reason": "; ".join(d[:12]), "observations": {"answer": results[name]} if d else {}})
