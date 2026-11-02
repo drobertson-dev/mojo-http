@@ -166,7 +166,6 @@ def parse_ipv6(text: StringSpan, mut out: Ipv6) -> Bool:
                 return False
             groups.append(v4 >> 16)
             groups.append(v4 & 0xFFFF)
-            i = n
             break
         if j == i or j - i > 4:
             return False

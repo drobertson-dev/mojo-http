@@ -84,7 +84,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 
 **The API layer** (`mojo_http.api`, [guide](docs/API.md))
 - FastAPI's shape in pure Mojo: endpoints are structs whose fields are
-  their inputs (`Path`, `Query`, `Header`, `Body`, `Depends`, `State`).
+  their inputs (`Path`, `Query`, `Header`, `Cookie`, `Form`, `Body`,
+  `Depends`, `State`).
+- Defaults and constraints on inputs, as their parameters
+  (`Query[Int, default="10", ge=1, le=100]`), with Pydantic's errors;
+  urlencoded and multipart forms; cookies as Starlette parses them. A
+  second suite of 23 requests checks them against FastAPI.
 - JSON encoding and Pydantic-style lax decoding by compile-time
   reflection, with FastAPI's 422 errors (types, messages, locations, field
   order) and `HTTPException`.

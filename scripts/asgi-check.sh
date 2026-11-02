@@ -34,6 +34,7 @@ CONF=$ROOT/build/conformance
 LOGS=$CONF/logs
 PORT=${ASGI_PORT:-18590}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
+MULTIPART=${MULTIPART:-python-multipart==0.0.33}  # for FastAPI's Form (the inputs suite)
 H2_CLIENT="hyperframe==6.1.0 hpack==4.1.0"  # for h2_asgi_check.py, as in h2-check.sh
 PY=${ASGI_PYTHON:-$CONDA_PREFIX/bin/python3}
 VENV=$ROOT/build/asgi-venv-$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
@@ -60,9 +61,9 @@ if [ ! -x "$VENV/bin/mojo-http" ]; then
     echo "== creating $(basename "$VENV"): $("$PY" --version), $FASTAPI and the launcher"
     rm -rf "$VENV"
     if command -v uv >/dev/null 2>&1; then
-        uv venv -q --python "$PY" "$VENV" && uv pip install -q --python "$VENV/bin/python" "$FASTAPI" $H2_CLIENT -e python
+        uv venv -q --python "$PY" "$VENV" && uv pip install -q --python "$VENV/bin/python" "$FASTAPI" "$MULTIPART" $H2_CLIENT -e python
     else
-        "$PY" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q "$FASTAPI" $H2_CLIENT -e python
+        "$PY" -m venv "$VENV" && "$VENV/bin/python" -m pip install -q "$FASTAPI" "$MULTIPART" $H2_CLIENT -e python
     fi >"$LOGS/asgi-install.log" 2>&1 || {
         echo "creating the venv failed (it needs uv, https://docs.astral.sh/uv/, or venv and pip): $(tail -1 "$LOGS/asgi-install.log")"
         exit 1
@@ -75,6 +76,13 @@ if ! "$VENV/bin/python" -c "import hyperframe, hpack" 2>/dev/null; then
     else
         "$VENV/bin/python" -m pip install -q $H2_CLIENT
     fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $H2_CLIENT failed: the HTTP/2 checks won't run"
+fi
+if ! "$VENV/bin/python" -c "import python_multipart" 2>/dev/null; then
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install -q --python "$VENV/bin/python" "$MULTIPART"
+    else
+        "$VENV/bin/python" -m pip install -q "$MULTIPART"
+    fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $MULTIPART failed: FastAPI's forms won't work"
 fi
 SITE=$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
@@ -193,6 +201,7 @@ run "asgi_check.py (raw ASGI)" raw "" asgi_app:app tests/asgi "$PORT" tests/asgi
 run "api_check.py --exact (FastAPI)" fastapi "" fastapi_app:app tests/api $((PORT + 1)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 1))" --exact
 run "asgi_check.py (worker threads)" raw-threads 0 asgi_app:app tests/asgi $((PORT + 2)) tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 2))" --loops "$LOOPS"
 run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app tests/api $((PORT + 3)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 3))" --exact
+run "api_check.py --suite inputs (FastAPI)" fastapi-inputs "" fastapi_inputs_app:app tests/api $((PORT + 17)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 17))" --suite inputs
 
 # The launcher: FastAPI, processes (its default; the raw checks, since
 # api_check.py keeps state in the application and on Linux connections are

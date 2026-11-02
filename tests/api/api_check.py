@@ -11,11 +11,17 @@ examples/api_server.mojo, whose answers must be FastAPI's.
     python3 tests/api/api_check.py http://127.0.0.1:8000 --exact
         expect FastAPI's answers exactly, the differences below included:
         for FastAPI itself served by mojo-http's ASGI bridge
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite inputs
+        the inputs suite instead: tests/api/inputs_server.mojo against
+        tests/api/fastapi_inputs_app.py (fastapi_inputs_expected.json):
+        defaults and constraints, cookies, forms
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
 and the body as JSON (or as bytes when it isn't JSON). The OpenAPI document is
-compared too, as JSON. Where mojo_http differs from FastAPI on purpose
+compared too, as JSON data: key order doesn't count (but a model's field
+order does), and 1 and 1.0 are one number. The aim is FastAPI's contract,
+not its accidents. Where mojo_http differs from FastAPI on purpose
 (DIFFERENT, below), the check expects mojo_http's answer instead.
 `--json PATH` also writes the results in the shared result contract
 (tests/asgi/results.py): one case per request, `api.<name>`.
@@ -78,6 +84,44 @@ CASES = [
 ]
 
 
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+MULTIPART = {"Content-Type": "multipart/form-data; boundary=XyZ"}
+
+
+def multipart(**fields):
+    parts = [f'--XyZ\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items()]
+    return "".join(parts) + "--XyZ--\r\n"
+
+
+# The inputs suite (--suite inputs): no state between requests.
+INPUT_CASES = [
+    ("search, defaults", "GET", "/search", {}, None),
+    ("search, at the bounds", "GET", "/search?q=ab&limit=100&page=999&ratio=1", {}, None),
+    ("search, bounds broken", "GET", "/search?q=a&limit=0&page=1000&ratio=1.5", {}, None),
+    ("search, too long and not a number", "GET", "/search?q=abcdefghijk&limit=x", {}, None),
+    ("search, below", "GET", "/search?limit=101&page=0&ratio=-0.1", {}, None),
+    ("search, characters, not bytes", "GET", "/search?q=%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9%C3%A9", {}, None),
+    ("search, empty value", "GET", "/search?q=&limit=", {}, None),
+    ("session, missing", "GET", "/session", {}, None),
+    ("session, too short", "GET", "/session", {"Cookie": "session_id=abc; theme=dark"}, None),
+    ("session, repeated: last wins", "GET", "/session", {"Cookie": "session_id=abcd; theme=dark; session_id=wxyz"}, None),
+    ("session, quoted", "GET", "/session", {"Cookie": 'session_id="a b c"'}, None),
+    ("session, escaped quote", "GET", "/session", {"Cookie": 'session_id="ab\\"cd"'}, None),
+    ("session, a part with no name", "GET", "/session", {"Cookie": "abcd; session_id=wxyz"}, None),
+    ("login", "POST", "/login", FORM, "username=al&password=x&remember=on&attempts=2"),
+    ("login, empty and negative", "POST", "/login", FORM, "username=&attempts=-1"),
+    ("login, JSON is not a form", "POST", "/login", JSON, '{"username":"a"}'),
+    ("login, multipart", "POST", "/login", MULTIPART, multipart(username="bo", password="y")),
+    ("login, percent and plus", "POST", "/login", FORM, "username=a%20b+c&password=x&remember=maybe"),
+    ("login, too long", "POST", "/login", FORM, "username=" + "u" * 21 + "&password=x"),
+    ("agent, defaults", "GET", "/agent", {"User-Agent": None}, None),
+    ("agent, over the limit", "GET", "/agent", {"X-Count": "11", "User-Agent": "t"}, None),
+    ("agent, Latin-1 header", "GET", "/agent", {"User-Agent": "caf\xe9"}, None),
+]
+
+SUITES = {"items": (CASES, "fastapi_expected.json"), "inputs": (INPUT_CASES, "fastapi_inputs_expected.json")}
+
+
 # Answers that differ from FastAPI's on purpose: what mojo_http sends, and why.
 DIFFERENT = {
     "head": ({"status": 200, "allow": None},
@@ -123,9 +167,9 @@ def request(base, method, path, headers, body):
     return out
 
 
-def run(base):
+def run(base, cases):
     results = {}
-    for name, method, path, headers, body in CASES:
+    for name, method, path, headers, body in cases:
         results[name] = request(base, method, path, headers, body)
     results["openapi"] = request(base, "GET", "/openapi.json", {}, None)
     return results
@@ -150,9 +194,15 @@ def diff(a, b, where=""):
         for i, (x, y) in enumerate(zip(a, b)):
             out += diff(x, y, f"{where}/{i}")
         return out
-    if a != b or type(a) is not type(b):
+    if a != b or (type(a) is not type(b) and not (number(a) and number(b))):
         return [f"{where}: {json.dumps(a)[:300]} != reference {json.dumps(b)[:300]}"]
     return []
+
+
+def number(x):
+    """A JSON number: 1 and 1.0 are the same value (FastAPI writes some
+    integer bounds as 1.0, a side effect, not a contract); true is never 1."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
 
 
 def main():
@@ -161,7 +211,8 @@ def main():
         print(__doc__)
         return 2
     base = args[0]
-    results = run(base)
+    cases, recorded = SUITES[args[args.index("--suite") + 1] if "--suite" in args else "items"]
+    results = run(base, cases)
     if "--record" in args:
         path = args[args.index("--record") + 1]
         with open(path, "w") as f:
@@ -172,13 +223,13 @@ def main():
         print(f"recorded {len(results)} answers to {path}")
         return 0
     if "--reference" in args:
-        expected = run(args[args.index("--reference") + 1])
+        expected = run(args[args.index("--reference") + 1], cases)
     else:
-        with open(__file__.rsplit("/", 1)[0] + "/fastapi_expected.json") as f:
+        with open(__file__.rsplit("/", 1)[0] + "/" + recorded) as f:
             expected = json.load(f)
     failed = 0
     contract = []
-    for name in [c[0] for c in CASES] + ["openapi"]:
+    for name in [c[0] for c in cases] + ["openapi"]:
         want = dict(expected[name])
         if want.get("allow"):
             want["allow"] = methods(want["allow"])
@@ -196,7 +247,7 @@ def main():
                 print(f"    {line}")
         else:
             print(f"ok   {name}{note}")
-    print(f"{len(CASES) + 1 - failed}/{len(CASES) + 1} match FastAPI")
+    print(f"{len(cases) + 1 - failed}/{len(cases) + 1} match FastAPI")
     if "--json" in args:
         with open(args[args.index("--json") + 1], "w") as f:
             json.dump({"checker": "api_check", "results": contract}, f, indent=1, ensure_ascii=False)

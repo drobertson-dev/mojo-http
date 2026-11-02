@@ -105,6 +105,14 @@ comptime _HEADER = 3
 comptime _BODY = 4
 comptime _DEPENDS = 5
 comptime _STATE = 6
+comptime _COOKIE = 7
+comptime _FORM = 8
+
+comptime NO_DEFAULT = "\x00no default"
+"""An input's `default` when it has none: then it's required, unless it is
+an `Optional` (None)."""
+comptime _LOW = Int.MIN
+comptime _HIGH = Int.MAX
 
 
 # ---------------------------------------------------------------- inputs
@@ -118,32 +126,121 @@ trait Input:
     comptime source: Int
 
 
+trait Checked:
+    """An input with FastAPI's `default` and constraints, as its parameters
+    say (`Query[Int, default="10", ge=1, le=100]`): `ge`, `gt`, `le`, `lt`
+    (integers) for a number; `min_length`, `max_length` for a string, in
+    characters. A value that breaks one gets Pydantic's error; the default
+    is text, read as the input's type, and checked when the route is added."""
+
+    comptime fallback: StaticString
+    comptime at_least: Int
+    comptime above: Int
+    comptime at_most: Int
+    comptime below: Int
+    comptime shortest: Int
+    comptime longest: Int
+
+
 @fieldwise_init
-struct Path[T: Copyable & Deinitable](Copyable, Input):
+struct Path[
+    T: Copyable & Deinitable, *, ge: Int = _LOW, gt: Int = _LOW, le: Int = _HIGH, lt: Int = _HIGH,
+    min_length: Int = -1, max_length: Int = -1,
+](Checked, Copyable, Input):
     """The path parameter named like the field: `/items/{item_id}`."""
 
     comptime Value = Self.T
     comptime source = _PATH
+    comptime fallback = NO_DEFAULT
+    comptime at_least = Self.ge
+    comptime above = Self.gt
+    comptime at_most = Self.le
+    comptime below = Self.lt
+    comptime shortest = Self.min_length
+    comptime longest = Self.max_length
     var value: Self.T
 
 
 @fieldwise_init
-struct Query[T: Copyable & Deinitable](Copyable, Input):
+struct Query[
+    T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+](Checked, Copyable, Input):
     """The query parameter named like the field (its last value, or all of
     them for a `List`)."""
 
     comptime Value = Self.T
     comptime source = _QUERY
+    comptime fallback = Self.default
+    comptime at_least = Self.ge
+    comptime above = Self.gt
+    comptime at_most = Self.le
+    comptime below = Self.lt
+    comptime shortest = Self.min_length
+    comptime longest = Self.max_length
     var value: Self.T
 
 
 @fieldwise_init
-struct Header[T: Copyable & Deinitable](Copyable, Input):
+struct Header[
+    T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+](Checked, Copyable, Input):
     """The request field named like the field, with `-` for `_`
-    (`user_agent` reads User-Agent)."""
+    (`user_agent` reads User-Agent). Its bytes are read as Latin-1, as
+    Starlette reads them."""
 
     comptime Value = Self.T
     comptime source = _HEADER
+    comptime fallback = Self.default
+    comptime at_least = Self.ge
+    comptime above = Self.gt
+    comptime at_most = Self.le
+    comptime below = Self.lt
+    comptime shortest = Self.min_length
+    comptime longest = Self.max_length
+    var value: Self.T
+
+
+@fieldwise_init
+struct Cookie[
+    T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+](Checked, Copyable, Input):
+    """The cookie named like the field, from the Cookie field as Starlette
+    reads it (the last of a repeated name; a quoted value unquoted)."""
+
+    comptime Value = Self.T
+    comptime source = _COOKIE
+    comptime fallback = Self.default
+    comptime at_least = Self.ge
+    comptime above = Self.gt
+    comptime at_most = Self.le
+    comptime below = Self.lt
+    comptime shortest = Self.min_length
+    comptime longest = Self.max_length
+    var value: Self.T
+
+
+@fieldwise_init
+struct Form[
+    T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+](Checked, Copyable, Input):
+    """The form field named like the field, from an
+    application/x-www-form-urlencoded or multipart/form-data body (its text
+    parts). An empty value counts as absent, as in FastAPI. A route's form
+    fields are its body: not with a `Body` input."""
+
+    comptime Value = Self.T
+    comptime source = _FORM
+    comptime fallback = Self.default
+    comptime at_least = Self.ge
+    comptime above = Self.gt
+    comptime at_most = Self.le
+    comptime below = Self.lt
+    comptime shortest = Self.min_length
+    comptime longest = Self.max_length
     var value: Self.T
 
 
@@ -403,6 +500,235 @@ struct _Query(Movable):
             i = j + 1
 
 
+def _latin1(b: Span[UInt8, _]) -> String:
+    """Bytes as Latin-1 text, as Starlette decodes a request field."""
+    var ascii = True
+    for x in b:
+        if x >= 0x80:
+            ascii = False
+            break
+    if ascii:
+        return String(span(Int(b.unsafe_ptr()), len(b)))
+    var out = String()
+    for x in b:
+        out += chr(Int(x))
+    return out^
+
+
+def _unquote_cookie(v: String) -> String:
+    """Python's `http.cookies._unquote`: a value in double quotes loses them,
+    with `\\x` for x and `\\ooo` (octal) for that byte."""
+    var b = v.as_bytes()
+    var n = len(b)
+    if n < 2 or b[0] != 0x22 or b[n - 1] != 0x22:
+        return v
+    var out = String()
+    var i = 1
+    while i < n - 1:
+        if b[i] == 0x5C and i + 1 < n - 1:
+            if i + 3 < n - 1 and b[i + 1] >= 0x30 and b[i + 1] <= 0x33 and b[i + 2] >= 0x30 and b[i + 2] <= 0x37 and b[i + 3] >= 0x30 and b[i + 3] <= 0x37:
+                out += chr((Int(b[i + 1]) - 0x30) * 64 + (Int(b[i + 2]) - 0x30) * 8 + Int(b[i + 3]) - 0x30)
+                i += 4
+                continue
+            i += 1  # the escaped character itself
+        var start = i
+        i += 1
+        while i < n - 1 and (Int(b[i]) & 0xC0) == 0x80:
+            i += 1  # the rest of a UTF-8 character
+        out += span(Int(b.unsafe_ptr()) + start, i - start)
+    return out^
+
+
+def _cookies(req: Request) -> _Query:
+    """The request's cookies, as Starlette's `cookie_parser` reads its (first)
+    Cookie field: `;`-separated, a part without `=` a value with no name."""
+    var out = _Query("")
+    if not req.has_header("cookie"):
+        return out^
+    var text = _latin1(req.header_bytes("cookie"))
+    for chunk in text.split(";"):
+        var c = String(chunk)
+        var eq = c.find("=")
+        var key = String(c[byte=:eq].strip()) if eq >= 0 else String()
+        var val = String(c[byte = eq + 1 :].strip()) if eq >= 0 else String(c.strip())
+        if key.byte_length() > 0 or val.byte_length() > 0:
+            out.keys.append(key^)
+            out.values.append(_unquote_cookie(val))
+    return out^
+
+
+def _find(p: Int, n: Int, at: Int, needle: StringSpan) -> Int:
+    """Where `needle` starts in the `n` bytes at `p`, from `at`; -1 if not."""
+    var m = needle.byte_length()
+    var q = needle.as_bytes()
+    var i = at
+    while i + m <= n:
+        var same = True
+        for k in range(m):
+            if _byte(p + i, k) != q[k]:
+                same = False
+                break
+        if same:
+            return i
+        i += 1
+    return -1
+
+
+def _byte(addr: Int, i: Int) -> UInt8:
+    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i]
+
+
+def _param(header: String, key: String) -> String:
+    """A parameter of a field value (`boundary=...`, `name="..."`), quotes
+    removed; empty if absent."""
+    for part in header.split(";"):
+        var t = String(part.strip())
+        var eq = t.find("=")
+        if eq > 0 and String(t[byte=:eq].strip()).lower() == key:
+            var v = String(t[byte = eq + 1 :].strip())
+            if v.byte_length() >= 2 and v.startswith('"') and v.endswith('"'):
+                return String(v[byte = 1 : v.byte_length() - 1])
+            return v^
+    return String()
+
+
+def _form(req: Request) -> _Query:
+    """The request's form fields: an urlencoded body, or the text parts of a
+    multipart one (file parts aside). Another body has none."""
+    var ct = String(req.header("content-type")).lower()
+    var b = req.body_bytes()
+    var p = Int(b.unsafe_ptr())
+    var n = len(b)
+    if ct.startswith("application/x-www-form-urlencoded"):
+        return _Query(span(p, n))
+    var out = _Query("")
+    if not ct.startswith("multipart/form-data"):
+        return out^
+    var boundary = _param(String(req.header("content-type")), "boundary")
+    if boundary.byte_length() == 0:
+        return out^
+    var delim = String("--", boundary)
+    var i = _find(p, n, 0, delim)
+    while i >= 0:
+        i += delim.byte_length()
+        if i + 2 > n or (_byte(p, i) == 0x2D and _byte(p, i + 1) == 0x2D):
+            break  # the closing delimiter
+        var head_end = _find(p, n, i, "\r\n\r\n")
+        if head_end < 0:
+            break
+        var head = _text(span(p + i, head_end - i))
+        var start = head_end + 4
+        var end = _find(p, n, start, String("\r\n", delim))
+        if end < 0:
+            break
+        var name = String()
+        var file = False
+        for line in head.split("\r\n"):
+            var l = String(line)
+            if l.lower().startswith("content-disposition:"):
+                name = _param(l, "name")
+                file = l.lower().find("filename") >= 0
+        if name.byte_length() > 0 and not file:
+            out.keys.append(name^)
+            out.values.append(_text(span(p + start, end - start)))
+        i = end + 2
+    return out^
+
+
+def _last(fields: _Query, name: StringSpan) -> Optional[String]:
+    """The last value of `name` in `fields`, or None."""
+    var k = len(fields.keys) - 1
+    while k >= 0:
+        if fields.keys[k] == name:
+            return fields.values[k].copy()
+        k -= 1
+    return None
+
+
+def _chars(s: StringSpan) -> Int:
+    """The characters (code points) of UTF-8 text."""
+    var n = 0
+    for b in s.as_bytes():
+        if (b & 0xC0) != 0x80:
+            n += 1
+    return n
+
+
+def _error_ctx(type: StringSpan, loc: String, msg: String, input: String, ctx: String) -> String:
+    var e = error_json(type, loc, msg, input)
+    return String(e[byte = 0 : e.byte_length() - 1], ',"ctx":{', ctx, "}}")
+
+
+def _bound(mut errors: List[String], type: StringSpan, words: StringSpan, key: StringSpan, b: Int, float: Bool, loc: String, text: StringSpan):
+    """One number constraint broken: Pydantic's error (the bound as an
+    integer in the message, as the field's type in the context)."""
+    var shown = String(Float64(b)) if float else String(b)
+    errors.append(_error_ctx(type, loc, String("Input should be ", words, " ", b), quote(text), String('"', key, '":', shown)))
+
+
+def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, name: StringSpan, mut errors: List[String]):
+    """FT's constraints on the V just read from `text` without an error."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        _constrain[FT, E](text, where, name, errors)
+    elif K == K_INT or K == K_FLOAT:
+        var loc = _loc(where, name, -1)
+        comptime float = K == K_FLOAT
+        var v = parse_float(text).or_else(0.0) if float else Float64(parse_int(text).or_else(0))
+        var iv = parse_int(text).or_else(0)
+        comptime if FT.above != _LOW:
+            if (v <= Float64(FT.above)) if float else (iv <= FT.above):
+                _bound(errors, "greater_than", "greater than", "gt", FT.above, float, loc, text)
+                return
+        comptime if FT.at_least != _LOW:
+            if (v < Float64(FT.at_least)) if float else (iv < FT.at_least):
+                _bound(errors, "greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, text)
+                return
+        comptime if FT.below != _HIGH:
+            if (v >= Float64(FT.below)) if float else (iv >= FT.below):
+                _bound(errors, "less_than", "less than", "lt", FT.below, float, loc, text)
+                return
+        comptime if FT.at_most != _HIGH:
+            if (v > Float64(FT.at_most)) if float else (iv > FT.at_most):
+                _bound(errors, "less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, text)
+                return
+    elif K == K_STRING:
+        var n = _chars(text)
+        comptime if FT.shortest >= 0:
+            if n < FT.shortest:
+                errors.append(_error_ctx(
+                    "string_too_short", _loc(where, name, -1),
+                    String("String should have at least ", FT.shortest, " character", "" if FT.shortest == 1 else "s"),
+                    quote(text), String('"min_length":', FT.shortest),
+                ))
+                return
+        comptime if FT.longest >= 0:
+            if n > FT.longest:
+                errors.append(_error_ctx(
+                    "string_too_long", _loc(where, name, -1),
+                    String("String should have at most ", FT.longest, " character", "" if FT.longest == 1 else "s"),
+                    quote(text), String('"max_length":', FT.longest),
+                ))
+
+
+def _input[FT: Checked, V: AnyType](text: Optional[String], where: StaticString, name: StringSpan, mut errors: List[String], addr: Int):
+    """An input from its text (None: absent): the default, None or a missing
+    error when absent; else read as a V, then checked against FT."""
+    if not text:
+        comptime if FT.fallback != NO_DEFAULT:
+            var ignored = List[String]()  # checked when the route was added
+            _from_text[V](FT.fallback, ignored, where, name, -1, addr)
+        else:
+            _missing[V](errors, where, name, addr)
+        return
+    var t = text.value().copy()
+    var before = len(errors)
+    _from_text[V](t, errors, where, name, -1, addr)
+    if len(errors) == before:
+        _constrain[FT, V](t, where, name, errors)
+
+
 def _plain(s: StringSpan, plus: Bool) -> Bool:
     """ASCII with nothing to decode: usable as it is."""
     for b in s.as_bytes():
@@ -554,6 +880,8 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     var query = Optional[_Query](None)
+    var cookies = Optional[_Query](None)
+    var form = Optional[_Query](None)
     comptime for i in range(N):
         comptime FT = types[i]
         var a = base + reflect[R].field_offset[index=i]()
@@ -561,24 +889,33 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
             comptime V = FT.Value
             var va = a + reflect[FT].field_offset[index=0]()
             var name = materialize[names[i]]()
-            comptime if FT.source == _PATH:
+            comptime if FT.source == _PATH and conforms_to(FT, Checked):
                 var raw = req.param(name)
-                if _plain(raw, False):
-                    _from_text[V](raw, errors, "path", name, -1, va)
-                else:
-                    _from_text[V](unquote(raw, False), errors, "path", name, -1, va)
-            elif FT.source == _QUERY:
+                var text = String(raw) if _plain(raw, False) else unquote(raw, False)
+                _input[FT, V](text, "path", name, errors, va)
+            elif FT.source == _QUERY and conforms_to(FT, Checked):
                 if not query:
                     query = _Query(req.query())
-                _from_query[V](query.value(), name, errors, va)
-            elif FT.source == _HEADER:
-                var h = header_name(name)
-                if not req.has_header(h):
-                    _missing[V](errors, "header", h, va)
-                elif _plain(req.header(h), False):
-                    _from_text[V](req.header(h), errors, "header", h, -1, va)
+                comptime if kind[V]() == K_LIST:
+                    _from_query[V](query.value(), name, errors, va)
                 else:
-                    _from_text[V](_text(req.header(h)), errors, "header", h, -1, va)
+                    _input[FT, V](_last(query.value(), name), "query", name, errors, va)
+            elif FT.source == _HEADER and conforms_to(FT, Checked):
+                var h = header_name(name)
+                var text = Optional[String](_latin1(req.header_bytes(h))) if req.has_header(h) else Optional[String](None)
+                _input[FT, V](text, "header", h, errors, va)
+            elif FT.source == _COOKIE and conforms_to(FT, Checked):
+                if not cookies:
+                    cookies = _cookies(req)
+                _input[FT, V](_last(cookies.value(), name), "cookie", name, errors, va)
+            elif FT.source == _FORM and conforms_to(FT, Checked):
+                comptime assert kind[V]() != K_LIST, "mojo_http.api: a Form input is a String, Int, Float64, Bool, or an Optional of one"
+                if not form:
+                    form = _form(req)
+                var text = _last(form.value(), name)
+                if text and text.value().byte_length() == 0:
+                    text = None  # an empty form field is absent, as in FastAPI
+                _input[FT, V](text, "body", name, errors, va)
             elif FT.source == _BODY:
                 _from_body[V](req, errors, va)
             elif FT.source == _DEPENDS:
@@ -595,7 +932,7 @@ def _build[R: Route](req: Request, res: Response, mut errors: List[String], base
         elif reflect[FT].name() == reflect[Response].name():
             put(a, res)
         else:
-            comptime assert False, "mojo_http.api: a route's fields are inputs (Path, Query, Header, Body, Depends, State), or the Request or Response"
+            comptime assert False, "mojo_http.api: a route's fields are inputs (Path, Query, Header, Cookie, Form, Body, Depends, State), or the Request or Response"
 
 
 # ------------------------------------------------------- the application
@@ -680,26 +1017,131 @@ def _has_inputs[R: AnyType]() -> Bool:
     return False
 
 
+def _constraint_keys[FT: Checked, V: AnyType]() -> String:
+    """FT's constraints as JSON Schema keys (one order everywhere; FastAPI's
+    varies between parameters and form bodies, which means nothing)."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        return _constraint_keys[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+    var out = String()
+    comptime if K == K_STRING:
+        comptime if FT.shortest >= 0:
+            out += String(',"minLength":', FT.shortest)
+        comptime if FT.longest >= 0:
+            out += String(',"maxLength":', FT.longest)
+    elif K == K_INT or K == K_FLOAT:
+        comptime if FT.at_least != _LOW:
+            out += String(',"minimum":', FT.at_least)
+        comptime if FT.at_most != _HIGH:
+            out += String(',"maximum":', FT.at_most)
+        comptime if FT.above != _LOW:
+            out += String(',"exclusiveMinimum":', FT.above)
+        comptime if FT.below != _HIGH:
+            out += String(',"exclusiveMaximum":', FT.below)
+    if out.byte_length() > 0:
+        return String(out[byte=1:])
+    return out^
+
+
+def _default_json[FT: Checked, V: AnyType]() -> String:
+    """FT's default as JSON, empty if it has none."""
+    comptime if FT.fallback == NO_DEFAULT:
+        return String()
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        return _default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+    elif K == K_STRING:
+        return quote(FT.fallback)
+    elif K == K_INT:
+        return String(parse_int(FT.fallback).or_else(0))
+    elif K == K_FLOAT:
+        return String(parse_float(FT.fallback).or_else(0.0))
+    elif K == K_BOOL:
+        return "true" if parse_bool(FT.fallback).or_else(False) else "false"
+    return String()
+
+
+def _inject(schema: String, keys: String) -> String:
+    """`keys` added to a schema: inside its first alternative if it is an
+    anyOf (an Optional's), else at its end."""
+    if keys.byte_length() == 0:
+        return schema
+    if schema.startswith('{"anyOf":['):
+        var close = schema.find("}")
+        return String(schema[byte=:close], ",", keys, schema[byte=close:])
+    return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")
+
+
+def _with_default(schema: String, default: String) -> String:
+    if default.byte_length() == 0:
+        return schema
+    return String(schema[byte = 0 : schema.byte_length() - 1], ',"default":', default, "}")
+
+
+def _required[FT: Input]() -> Bool:
+    """Whether an input must be given: not an Optional, and no default."""
+    comptime if conforms_to(FT, Checked):
+        comptime if FT.fallback != NO_DEFAULT:
+            return False
+    return kind[FT.Value]() != K_OPTIONAL
+
+
 def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String):
-    """The document's parameters of one source (path, query or header)."""
+    """The document's parameters of one source (path, query, header or
+    cookie)."""
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
-        comptime if conforms_to(FT, Input):
-            comptime if FT.source == _PATH or FT.source == _QUERY or FT.source == _HEADER:
+        comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
+            comptime if FT.source == _PATH or FT.source == _QUERY or FT.source == _HEADER or FT.source == _COOKIE:
                 if FT.source == source:
                     var name = materialize[names[i]]()
                     var shown = header_name(name) if source == _HEADER else name
-                    var where = "path" if source == _PATH else ("query" if source == _QUERY else "header")
-                    var required = source == _PATH or kind[FT.Value]() != K_OPTIONAL
+                    var where = "path" if source == _PATH else (
+                        "query" if source == _QUERY else ("header" if source == _HEADER else "cookie")
+                    )
+                    var required = source == _PATH or _required[FT]()
+                    var sch = _inject(schema[FT.Value](s), _constraint_keys[FT, FT.Value]())
+                    sch = _with_default(sch, _default_json[FT, FT.Value]())
                     if out.byte_length() > 0:
                         out += ","
                     out += String(
                         '{"name":', quote(shown), ',"in":"', where, '","required":',
                         "true" if required else "false",
-                        ',"schema":', with_title(schema[FT.Value](s), title(shown)), "}",
+                        ',"schema":', with_title(sch, title(shown)), "}",
                     )
+
+
+def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
+    """The requestBody of a route with Form inputs (empty if it has none):
+    FastAPI's `Body_<operation id>` component."""
+    comptime names = reflect[R].field_names()
+    comptime types = reflect[R].field_types()
+    var props = String()
+    var required = String()
+    comptime for i in range(reflect[R].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
+            comptime if FT.source == _FORM:
+                var name = materialize[names[i]]()
+                var sch = _inject(schema[FT.Value](s), _constraint_keys[FT, FT.Value]())
+                sch = with_title(_with_default(sch, _default_json[FT, FT.Value]()), title(name))
+                props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
+                if _required[FT]():
+                    required += String("," if required.byte_length() > 0 else "", quote(name))
+    if props.byte_length() == 0:
+        return String()
+    var name = String("Body_", op_id)
+    var body = String('{"properties":{', props, '},"type":"object"')
+    if required.byte_length() > 0:
+        body += String(',"required":[', required, "]")
+    body += String(',"title":', quote(name), "}")
+    s.add(name, name.copy(), body^)
+    return String(
+        ',"requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/',
+        name, '"}}},"required":', "true" if required.byte_length() > 0 else "false", "}",
+    )
 
 
 def _operation[R: Route](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, mut s: Schemas) -> String:
@@ -727,8 +1169,10 @@ def _operation[R: Route](method: StringSpan, path: StringSpan, summary: StringSp
     _parameters[R](_PATH, s, params)
     _parameters[R](_QUERY, s, params)
     _parameters[R](_HEADER, s, params)
+    _parameters[R](_COOKIE, s, params)
     if params.byte_length() > 0:
         out += String(',"parameters":[', params, "]")
+    out += _form_body[R](op_id, s)
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
@@ -803,8 +1247,22 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         comptime names = reflect[R].field_names()
         comptime types = reflect[R].field_types()
         var bodies = 0
+        var forms = 0
         comptime for i in range(reflect[R].field_count()):
             comptime FT = types[i]
+            comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
+                comptime if FT.source == _FORM:
+                    forms += 1
+                comptime if FT.fallback != NO_DEFAULT:
+                    # The default is read when the input is absent: it must
+                    # be a valid value of the input's type.
+                    var errors = List[String]()
+                    var slot = unsafe_alloc[FT.Value](1)
+                    _from_text[FT.Value](FT.fallback, errors, "query", "", -1, Int(slot))
+                    drop[FT.Value](Int(slot))
+                    slot.unsafe_free()
+                    if len(errors) > 0:
+                        abort(String("mojo_http.api: ", reflect[R].base_name(), ".", materialize[names[i]](), "'s default \"", FT.fallback, "\" isn't a valid value of its type"))
             comptime if conforms_to(FT, Input):
                 comptime if FT.source == _STATE:
                     comptime assert reflect[FT.Value].name() == reflect[Self.S].name(), "mojo_http.api: a State input must have the Api's state type"
@@ -816,6 +1274,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                         abort(String("mojo_http.api: ", reflect[R].base_name(), ".", name, " is a path input, but ", path, " has no {", name, "}"))
         if bodies > 1:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
+        if bodies > 0 and forms > 0:
+            abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form and Body inputs: its form fields are its body"))
         self.router.route(method, router_pattern(path), _serve[R])
         self._ops.append(document_path(path))
         self._ops.append(String(method).lower())

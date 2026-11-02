@@ -1,0 +1,877 @@
+{
+ "search, defaults": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "pen",
+   "limit": 10,
+   "page": 1,
+   "ratio": 0.5
+  }
+ },
+ "search, at the bounds": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "ab",
+   "limit": 100,
+   "page": 999,
+   "ratio": 1.0
+  }
+ },
+ "search, bounds broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "a",
+     "ctx": {
+      "min_length": 2
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be greater than or equal to 1",
+     "input": "0",
+     "ctx": {
+      "ge": 1
+     }
+    },
+    {
+     "type": "less_than",
+     "loc": [
+      "query",
+      "page"
+     ],
+     "msg": "Input should be less than 1000",
+     "input": "1000",
+     "ctx": {
+      "lt": 1000
+     }
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "ratio"
+     ],
+     "msg": "Input should be less than or equal to 1",
+     "input": "1.5",
+     "ctx": {
+      "le": 1.0
+     }
+    }
+   ]
+  }
+ },
+ "search, too long and not a number": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at most 10 characters",
+     "input": "abcdefghijk",
+     "ctx": {
+      "max_length": 10
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "search, below": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "101",
+     "ctx": {
+      "le": 100
+     }
+    },
+    {
+     "type": "greater_than",
+     "loc": [
+      "query",
+      "page"
+     ],
+     "msg": "Input should be greater than 0",
+     "input": "0",
+     "ctx": {
+      "gt": 0
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "query",
+      "ratio"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": "-0.1",
+     "ctx": {
+      "ge": 0.0
+     }
+    }
+   ]
+  }
+ },
+ "search, characters, not bytes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "éééééééééé",
+   "limit": 10,
+   "page": 1,
+   "ratio": 0.5
+  }
+ },
+ "search, empty value": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "",
+     "ctx": {
+      "min_length": 2
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": ""
+    }
+   ]
+  }
+ },
+ "session, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "cookie",
+      "session_id"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "session, too short": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "cookie",
+      "session_id"
+     ],
+     "msg": "String should have at least 4 characters",
+     "input": "abc",
+     "ctx": {
+      "min_length": 4
+     }
+    }
+   ]
+  }
+ },
+ "session, repeated: last wins": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "wxyz",
+   "theme": "dark"
+  }
+ },
+ "session, quoted": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "a b c",
+   "theme": null
+  }
+ },
+ "session, escaped quote": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "ab\"cd",
+   "theme": null
+  }
+ },
+ "session, a part with no name": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "wxyz",
+   "theme": null
+  }
+ },
+ "login": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "al",
+   "remember": true,
+   "attempts": 2
+  }
+ },
+ "login, empty and negative": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "body",
+      "attempts"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": "-1",
+     "ctx": {
+      "ge": 0
+     }
+    }
+   ]
+  }
+ },
+ "login, JSON is not a form": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "login, multipart": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "bo",
+   "remember": false,
+   "attempts": 0
+  }
+ },
+ "login, percent and plus": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "bool_parsing",
+     "loc": [
+      "body",
+      "remember"
+     ],
+     "msg": "Input should be a valid boolean, unable to interpret input",
+     "input": "maybe"
+    }
+   ]
+  }
+ },
+ "login, too long": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "String should have at most 20 characters",
+     "input": "uuuuuuuuuuuuuuuuuuuuu",
+     "ctx": {
+      "max_length": 20
+     }
+    }
+   ]
+  }
+ },
+ "agent, defaults": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": "unknown",
+   "x_count": 0
+  }
+ },
+ "agent, over the limit": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "header",
+      "x-count"
+     ],
+     "msg": "Input should be less than or equal to 10",
+     "input": "11",
+     "ctx": {
+      "le": 10
+     }
+    }
+   ]
+  }
+ },
+ "agent, Latin-1 header": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": "café",
+   "x_count": 0
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Inputs",
+    "version": "1.0.0"
+   },
+   "paths": {
+    "/search": {
+     "get": {
+      "summary": "Search",
+      "operationId": "search_search_get",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "minLength": 2,
+         "maxLength": 10,
+         "default": "pen",
+         "title": "Q"
+        }
+       },
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "minimum": 1,
+         "default": 10,
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "page",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "exclusiveMaximum": 1000,
+         "exclusiveMinimum": 0,
+         "default": 1,
+         "title": "Page"
+        }
+       },
+       {
+        "name": "ratio",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "number",
+         "maximum": 1,
+         "minimum": 0,
+         "default": 0.5,
+         "title": "Ratio"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Found"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/session": {
+     "get": {
+      "summary": "Session",
+      "operationId": "read_session_session_get",
+      "parameters": [
+       {
+        "name": "session_id",
+        "in": "cookie",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "minLength": 4,
+         "title": "Session Id"
+        }
+       },
+       {
+        "name": "theme",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Theme"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Session"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/login": {
+     "post": {
+      "summary": "Login",
+      "operationId": "do_login_login_post",
+      "requestBody": {
+       "content": {
+        "application/x-www-form-urlencoded": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_login_login_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Login"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/agent": {
+     "get": {
+      "summary": "Agent",
+      "operationId": "read_agent_agent_get",
+      "parameters": [
+       {
+        "name": "user-agent",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "unknown",
+         "title": "User-Agent"
+        }
+       },
+       {
+        "name": "x-count",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 10,
+         "default": 0,
+         "title": "X-Count"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Agent"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Agent": {
+      "properties": {
+       "user_agent": {
+        "type": "string",
+        "title": "User Agent"
+       },
+       "x_count": {
+        "type": "integer",
+        "title": "X Count"
+       }
+      },
+      "type": "object",
+      "required": [
+       "user_agent",
+       "x_count"
+      ],
+      "title": "Agent"
+     },
+     "Body_do_login_login_post": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "maxLength": 20,
+        "minLength": 1,
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "title": "Password"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember",
+        "default": false
+       },
+       "attempts": {
+        "type": "integer",
+        "minimum": 0.0,
+        "title": "Attempts",
+        "default": 0
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "password"
+      ],
+      "title": "Body_do_login_login_post"
+     },
+     "Found": {
+      "properties": {
+       "q": {
+        "type": "string",
+        "title": "Q"
+       },
+       "limit": {
+        "type": "integer",
+        "title": "Limit"
+       },
+       "page": {
+        "type": "integer",
+        "title": "Page"
+       },
+       "ratio": {
+        "type": "number",
+        "title": "Ratio"
+       }
+      },
+      "type": "object",
+      "required": [
+       "q",
+       "limit",
+       "page",
+       "ratio"
+      ],
+      "title": "Found"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Login": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember"
+       },
+       "attempts": {
+        "type": "integer",
+        "title": "Attempts"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "remember",
+       "attempts"
+      ],
+      "title": "Login"
+     },
+     "Session": {
+      "properties": {
+       "session_id": {
+        "type": "string",
+        "title": "Session Id"
+       },
+       "theme": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Theme"
+       }
+      },
+      "type": "object",
+      "required": [
+       "session_id"
+      ],
+      "title": "Session"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

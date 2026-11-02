@@ -129,18 +129,43 @@ return `None`).
 |---|---|
 | `Path[T]` | the path parameter named like the field, percent-decoded |
 | `Query[T]` | the query parameter named like the field: its last value, or every value for a `List` |
-| `Header[T]` | the request field named like the field, with `-` for `_`, in any case (`user_agent` reads `User-Agent`) |
+| `Header[T]` | the request field named like the field, with `-` for `_`, in any case (`user_agent` reads `User-Agent`); its bytes read as Latin-1, as Starlette reads them |
+| `Cookie[T]` | the cookie named like the field, as Starlette parses the Cookie field: the last of a repeated name, a quoted value unquoted |
+| `Form[T]` | the form field named like the field, from an urlencoded or multipart body (its text parts); an empty value is absent, as in FastAPI. A route's form fields are its body: no `Body` with them |
 | `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
 | `Depends[T]` | `T.resolve(req)`, where `T` implements `Dependency` |
 | `State[T]` | the worker's copy of the application state; `self.store[]` |
 | `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
 
-- **`T`.** For path, query and header inputs, `T` is a `String`, `Int`,
-  `Float64` or `Bool`, or an `Optional` or `List` of one.
+- **`T`.** For path, query, header, cookie and form inputs, `T` is a
+  `String`, `Int`, `Float64` or `Bool`, or an `Optional` of one; a query
+  or header input may also be a `List` of one.
 - **Handler access.** The value is in `.value`: `self.item_id.value`.
 - **Optional inputs.** An `Optional` input may be absent; any other input
   is required.
 - **Validation.** Every input is checked before `handle` runs.
+
+**Defaults and constraints** are the input's parameters, as FastAPI's
+`Query(10, ge=1, le=100)`:
+
+```mojo
+struct Search(Route):
+    comptime Out = Found
+    var q: Query[String, default="pen", min_length=2, max_length=10]
+    var limit: Query[Int, default="10", ge=1, le=100]
+    var page: Query[Int, default="1", gt=0, lt=1000]
+```
+
+- **`default`** is text, read as the input's type when the input is
+  absent (an absent input with neither a default nor `Optional` is
+  missing). It is checked when the route is added: one that isn't a valid
+  value stops the program.
+- **`ge`, `gt`, `le`, `lt`** bound a number, `min_length` and `max_length`
+  a string, in characters. A value that breaks one gets Pydantic's error
+  (`greater_than_equal`, `string_too_short`, ...), with its `ctx`. The
+  bounds are integers.
+- **`Path`, `Query`, `Header`, `Cookie` and `Form`** take them (`Path` no
+  default). The document shows them, as FastAPI's does.
 
 **Dependencies** take the place of FastAPI's `Depends`: authentication, a
 connection from a pool, anything computed from the request:
@@ -203,11 +228,33 @@ UI (from a CDN), as FastAPI does. They follow FastAPI's output:
 
 ## Compatibility with FastAPI
 
+The aim is FastAPI's contract, not its accidents:
+- **What clients and tools rely on is kept:** statuses, the error bodies
+  (`detail`, `loc`, `type`, `msg`), the OpenAPI document's content, and
+  well-known behaviour such as Pydantic's lax numbers.
+- **What is only a side effect is not copied:** for instance, FastAPI
+  orders a schema's keys one way for a query parameter and another for a
+  form field, and writes some integer bounds as `0.0`. The checker
+  compares the document as data, so neither counts.
+- **Where FastAPI is wrong, mojo-http departs from it,** and says so (the
+  table below).
+
 `pixi run api-check` sends the same 42 requests to the example and compares
 the answers with ones recorded from FastAPI 0.162.0 and Pydantic 2.14.2:
 status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI document is
 compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
 [uv](https://docs.astral.sh/uv/).
+
+A second suite, **inputs** (`--suite inputs`, 23 requests), checks
+[tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
+[tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
+- defaults and every constraint, at and past their bounds, with characters
+  counted rather than bytes;
+- cookies: missing, repeated, quoted, escaped, a part with no name;
+- forms: urlencoded, multipart, empty fields, a JSON body sent instead;
+- a Latin-1 header.
+
+The ASGI checks run it against FastAPI itself through the bridge too.
 
 The cases cover:
 - creating, reading, updating and deleting;
@@ -239,6 +286,7 @@ it too. What the two share, as of 2026-11-01:
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
 | `AsyncRoute`, `AsyncDependency` | no: they need raising await, which the stock compiler can't lower yet | yes (its patched compiler) |
+| `Cookie`, `Form`, defaults and constraints | yes (2026-11-01) | not yet; `http_app.api` leaves them out until it has them |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -258,24 +306,29 @@ pixi run mojo build -I . server.mojo -o build/server
 
 **What it writes:**
 - a struct for each schema;
-- a `Route` for each operation, with its `Path`, `Query`, `Header` and
-  `Body` inputs, its response model and status;
-- the registrations, with tags.
+- a `Route` for each operation, with its response model and status, and
+  its inputs: `Path`, `Query`, `Header` and `Cookie`, with their defaults
+  and constraints (`Query[Int, default="10", ge=1]`), and a JSON `Body` or
+  an urlencoded form's `Form` fields;
+- the registrations, with tags, and summaries where FastAPI's were set by
+  hand.
 
-Operation names come from FastAPI's summaries (`Read Item` becomes
-`ReadItem`), so the operation ids match FastAPI's. Each handler raises 501
+Operation names come from FastAPI's operation ids, which hold its function
+names (`read_item_items__item_id__get` becomes `ReadItem`), so the
+operation ids match FastAPI's. Each handler raises 501
 until it is written; everything around it already works (validation,
 errors, the document).
 
-**The check:** `api-check` generates the server for
-[tests/api/fastapi_app.py](../tests/api/fastapi_app.py) from FastAPI's own
-document, builds and serves it, and requires the server's `/openapi.json`
-to equal FastAPI's. It does, to the last field.
+**The check:** `api-check` generates the servers for
+[tests/api/fastapi_app.py](../tests/api/fastapi_app.py) and
+[tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py) from
+FastAPI's own documents, builds and serves them, and requires each
+server's `/openapi.json` to equal FastAPI's. Both do.
 
-**Not supported:** enums, `oneOf`, dictionaries and constraints are
-reported, and generation stops. A property with a default becomes
-`Optional`, with the default in a comment, since the layer has no defaults
-yet.
+**Not supported:** enums, `oneOf`, dictionaries, non-integer bounds and
+constraints on a model's properties are reported, and generation stops. A
+model's property with a default becomes `Optional`, with the default in a
+comment, since a model has no defaults yet.
 
 ## Performance
 
@@ -301,9 +354,11 @@ CPU per request.
   stock compiler to lower an awaited function that raises
   (modular/modular#7257); mojo-native-http's `AsyncRoute` shows the shape
   ([above](#the-same-api-on-mojo-native-http)).
-- **No defaults** other than `None` for `Optional`; no `Field`
-  constraints (`gt`, `max_length`), enums, dictionaries, dates or UUIDs.
-- **No form data, file uploads or cookies** yet, and one body per route.
+- **Defaults and constraints on inputs only:** a model's fields have
+  neither yet. No enums, dictionaries, dates or UUIDs; integer bounds
+  only.
+- **No file uploads** yet (a multipart form's file parts are skipped), and
+  one body per route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
 - **Dependencies get only the request.** They don't nest, and their own

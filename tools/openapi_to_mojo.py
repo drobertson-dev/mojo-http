@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Generate a mojo_http.api server from an OpenAPI 3 document: one struct per
 schema, one Route per operation (typed Path, Query, Header and Body inputs,
-the response model, the status), and the registrations. The handlers raise
+the response model, the status), and the registrations. Path, query,
+header and cookie parameters and form fields keep their defaults and
+constraints (`Query[Int, default="10", ge=1]`). The handlers raise
 501 until they are written; the API surface, validation, errors and
 document are complete.
 
@@ -14,12 +16,14 @@ tests/api/codegen_check.py regenerates tests/api/fastapi_app.py's API and
 checks that the generated server publishes the same document.
 
 What maps (docs/API.md lists the layer's types): string, integer, number,
-boolean, arrays, $ref to a schema (a struct), anyOf with null (Optional).
-A property that isn't required, or has a default, becomes Optional (the
-default is noted in a comment: the layer has no defaults yet). Operation
-names come from FastAPI's summaries ("Read Item" -> ReadItem), so the
-operation ids come out the same. Enums, oneOf, dictionaries and
-constraints aren't supported yet: they are reported, and generation stops.
+boolean, arrays, $ref to a schema (a struct), anyOf with null (Optional);
+an urlencoded form body's fields. A model's property that isn't required,
+or has a default, becomes Optional (the default is noted in a comment: a
+model has no defaults yet). Operation names come from FastAPI's operation
+ids (its function names: `read_item_items__item_id__get` -> ReadItem), or
+else from the summaries, so the operation ids come out the same. Enums,
+oneOf, dictionaries, non-integer bounds and constraints on a model's
+properties aren't supported yet: they are reported, and generation stops.
 Standard library only.
 """
 
@@ -72,6 +76,62 @@ def ref_name(ref):
     return ref.rsplit("/", 1)[-1]
 
 
+CONSTRAINTS = {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt",
+               "minLength": "min_length", "maxLength": "max_length"}
+
+
+def function_name(op_id, path, method):
+    """FastAPI's operation id is the function's name, the path with every
+    non-word character as "_", then the method: the name, or None."""
+    suffix = re.sub(r"\W", "_", path) + "_" + method
+    if op_id and op_id.endswith(suffix) and len(op_id) > len(suffix):
+        return op_id[: -len(suffix)]
+    return None
+
+
+def default_text(value, where):
+    """A default as the text an input's `default` parameter takes."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, str)):
+        return str(value)
+    raise Unsupported(f"{where}: default {value!r}")
+
+
+def input_params(schema, where):
+    """An input's `default=` and constraint parameters, from its schema."""
+    inner = schema
+    if "anyOf" in schema:
+        inner = next((s for s in schema["anyOf"] if s.get("type") != "null"), {})
+    params = []
+    if "default" in schema and schema["default"] is not None:
+        params.append(f"default={json.dumps(default_text(schema['default'], where))}")
+    for key, name in CONSTRAINTS.items():
+        if key in inner:
+            v = inner[key]
+            if isinstance(v, float) and v.is_integer():
+                v = int(v)
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise Unsupported(f"{where}: {key} {v!r} (bounds are integers)")
+            params.append(f"{name}={v}")
+    for key in ("pattern", "multipleOf", "format"):
+        if key in inner:
+            raise Unsupported(f"{where}: {key}")
+    return params
+
+
+def input_field(kind, field, schema, required, where):
+    """`var field: Kind[T, default=..., ...]`: Optional when it may be absent
+    with no default."""
+    t, already = mojo_type(schema, where)
+    if not required and "default" not in schema and not already:
+        t = f"Optional[{t}]"
+    if "default" in schema and schema["default"] is None and not already:
+        t = f"Optional[{t}]"
+    params = input_params(schema, where)
+    return f"    var {ident(field, where)}: {kind}[{', '.join([t] + params)}]"
+
+
 def mojo_type(schema, where):
     """The Mojo type of a JSON Schema, and whether it is already Optional."""
     if "$ref" in schema:
@@ -122,31 +182,43 @@ def model(name, schema):
         lines.append("    pass")
     for prop, sub in props.items():
         where = f"{name}.{prop}"
+        inner = next((s for s in sub.get("anyOf", []) if s.get("type") != "null"), sub)
+        for key in list(CONSTRAINTS) + ["pattern"]:
+            if key in inner:
+                raise Unsupported(f"{where}: {key} (a model's fields have no constraints yet)")
         t = optional(sub, prop in required and "default" not in sub, where)
         note = f"  # default: {json.dumps(sub['default'])}" if "default" in sub else ""
         lines.append(f"    var {ident(prop, where)}: {t}{note}")
     return "\n".join(lines)
 
 
-def operation(path, method, op):
+def operation(path, method, op, schemas):
     summary = op.get("summary") or op.get("operationId") or f"{method} {path}"
-    name = camel(summary)
+    function = function_name(op.get("operationId"), path, method)
+    name = camel(function) if function else camel(summary)
     fields = []
     for p in op.get("parameters", []):
         where = f"{name} {p['in']} {p['name']}"
-        kind = {"path": "Path", "query": "Query", "header": "Header"}.get(p["in"])
+        kind = {"path": "Path", "query": "Query", "header": "Header", "cookie": "Cookie"}.get(p["in"])
         if kind is None:
             raise Unsupported(f"{where}: {p['in']} parameters")
         field = p["name"].replace("-", "_") if p["in"] == "header" else p["name"]
-        t = optional(p.get("schema", {}), p.get("required", False), where)
-        fields.append(f"    var {ident(field, where)}: {kind}[{t}]")
+        fields.append(input_field(kind, field, p.get("schema", {}), p.get("required", False), where))
     body = op.get("requestBody")
     if body:
         content = body.get("content", {})
-        if "application/json" not in content:
-            raise Unsupported(f"{name}: a request body that isn't JSON")
-        t = optional(content["application/json"].get("schema", {}), body.get("required", False), f"{name} body")
-        fields.append(f"    var body: Body[{t}]")
+        if "application/x-www-form-urlencoded" in content:
+            # A form: the fields of its Body_... component.
+            ref = content["application/x-www-form-urlencoded"].get("schema", {}).get("$ref", "")
+            form = schemas.get(ref_name(ref), {})
+            required = set(form.get("required", []))
+            for prop, sub in form.get("properties", {}).items():
+                fields.append(input_field("Form", prop, sub, prop in required, f"{name} form {prop}"))
+        elif "application/json" in content:
+            t = optional(content["application/json"].get("schema", {}), body.get("required", False), f"{name} body")
+            fields.append(f"    var body: Body[{t}]")
+        else:
+            raise Unsupported(f"{name}: a request body that is neither JSON nor an urlencoded form")
     status, out = 200, "NoneType"
     for code, resp in sorted(op.get("responses", {}).items()):
         if code.startswith("2"):
@@ -167,6 +239,8 @@ def operation(path, method, op):
     lines.append(f"        # TODO: {summary}")
     lines.append(f'        raise HTTPException(501, "Not implemented: {name}")')
     registration = f'    api.{method}[{name}]("{path}"'
+    if function and op.get("summary") and op["summary"] != function.replace("_", " ").title():
+        registration += f", summary={json.dumps(op['summary'])}"
     if op.get("tags"):
         registration += f', tags="{", ".join(op["tags"])}"'
     registration += ")"
@@ -184,11 +258,18 @@ def generate(doc):
         "",
         "from std.sys import argv",
         "",
-        "from mojo_http.api import Api, Body, HTTPException, Header, Path, Query, Route, serve",
+        "from mojo_http.api import Api, Body, Cookie, Form, HTTPException, Header, Path, Query, Route, serve",
         "",
     ]
+    forms = set()
+    for ops in doc.get("paths", {}).values():
+        for op in ops.values():
+            content = op.get("requestBody", {}).get("content", {}) if isinstance(op, dict) else {}
+            ref = content.get("application/x-www-form-urlencoded", {}).get("schema", {}).get("$ref")
+            if ref:
+                forms.add(ref_name(ref))  # a form's fields become Form inputs, not a model
     for name, schema in schemas.items():
-        if name in SKIP_SCHEMAS:
+        if name in SKIP_SCHEMAS or name in forms:
             continue
         parts.append("")
         parts.append(model(name, schema))
@@ -199,7 +280,7 @@ def generate(doc):
         for method in ("get", "post", "put", "patch", "delete"):
             if method not in ops:
                 continue
-            name, code, registration = operation(path, method, ops[method])
+            name, code, registration = operation(path, method, ops[method], schemas)
             if name in seen:
                 raise Unsupported(f"two operations named {name}")
             seen.add(name)

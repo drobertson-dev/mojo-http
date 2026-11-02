@@ -21,6 +21,7 @@ LOGS=$CONF/logs
 PORT=${API_PORT:-18580}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
 UVICORN=${UVICORN:-uvicorn==0.54.0}
+MULTIPART=${MULTIPART:-python-multipart==0.0.33}  # for FastAPI's Form (the inputs suite)
 
 RUN_ENV=""
 FLAGS=""
@@ -102,27 +103,66 @@ else
     failed=$((failed + 1))
 fi
 
-# tools/openapi_to_mojo.py: a server generated from FastAPI's document.
-GEN=$CONF/generated_server
-if python3 -I tools/openapi_to_mojo.py tests/api/fastapi_expected.json -o "$GEN.mojo" >"$LOGS/codegen.log" 2>&1 &&
-    mojo build -I . $FLAGS "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen.log" 2>&1; then
+# The inputs suite: tests/api/inputs_server.mojo against FastAPI's answers
+# for tests/api/fastapi_inputs_app.py (defaults and constraints, cookies,
+# forms); live with REFERENCE=1.
+# shellcheck disable=SC2086
+if mojo build -I . $FLAGS tests/api/inputs_server.mojo -o "$CONF/inputs_server" >"$LOGS/inputs-build.log" 2>&1; then
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
-        "$RUN_ENV" "$GEN" $((PORT + 2)) 1 >"$LOGS/codegen-server.log" 2>&1 &
-    GPID=$!
-    wait_for $((PORT + 2)) || echo "the generated server didn't start (see $LOGS/codegen-server.log)"
-    if perl -e 'alarm 60; exec @ARGV' python3 -I tests/api/codegen_check.py "http://127.0.0.1:$((PORT + 2))" >"$LOGS/codegen-check.log" 2>&1; then
-        printf 'ok   %-40s %s\n' "codegen_check.py" "$(tail -1 "$LOGS/codegen-check.log")"
+        "$RUN_ENV" "$CONF/inputs_server" $((PORT + 4)) 1 >"$LOGS/inputs-server.log" 2>&1 &
+    IPID=$!
+    IREF=""
+    iargs=""
+    if [ "${REFERENCE:-0}" = 1 ]; then
+        uv run --no-project --with "$FASTAPI" --with "$UVICORN" --with "$MULTIPART" uvicorn --app-dir tests/api \
+            fastapi_inputs_app:app --port $((PORT + 5)) --log-level warning >"$LOGS/inputs-fastapi.log" 2>&1 &
+        IREF=$!
+        iargs="--reference http://127.0.0.1:$((PORT + 5))"
+        wait_for $((PORT + 5)) || echo "FastAPI didn't start (see $LOGS/inputs-fastapi.log)"
+    fi
+    wait_for $((PORT + 4)) || echo "the inputs server didn't start (see $LOGS/inputs-server.log)"
+    # shellcheck disable=SC2086
+    if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --suite inputs $iargs >"$LOGS/inputs-check.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "api_check.py --suite inputs" "$(tail -1 "$LOGS/inputs-check.log")"
     else
-        echo "FAIL codegen_check.py:"
-        sed 's/^/       /' "$LOGS/codegen-check.log"
+        echo "FAIL api_check.py --suite inputs:"
+        grep -A 12 '^FAIL' "$LOGS/inputs-check.log" | sed 's/^/       /'
         failed=$((failed + 1))
     fi
-    kill "$GPID" 2>/dev/null
-    wait "$GPID" 2>/dev/null
+    kill "$IPID" 2>/dev/null
+    [ -n "$IREF" ] && kill "$IREF" 2>/dev/null
+    wait "$IPID" 2>/dev/null
 else
-    echo "FAIL generating or building the server (see $LOGS/codegen.log)"
+    echo "FAIL building tests/api/inputs_server.mojo (see $LOGS/inputs-build.log)"
     failed=$((failed + 1))
 fi
+
+# tools/openapi_to_mojo.py: servers generated from FastAPI's documents, of
+# the items app and of the inputs app.
+for suite in items inputs; do
+    GEN=$CONF/generated_$suite
+    DOC=tests/api/fastapi_expected.json
+    [ "$suite" = inputs ] && DOC=tests/api/fastapi_inputs_expected.json
+    if python3 -I tools/openapi_to_mojo.py "$DOC" -o "$GEN.mojo" >"$LOGS/codegen-$suite.log" 2>&1 &&
+        mojo build -I . $FLAGS "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen-$suite.log" 2>&1; then
+        perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+            "$RUN_ENV" "$GEN" $((PORT + 2)) 1 >"$LOGS/codegen-$suite-server.log" 2>&1 &
+        GPID=$!
+        wait_for $((PORT + 2)) || echo "the generated server didn't start (see $LOGS/codegen-$suite-server.log)"
+        if perl -e 'alarm 60; exec @ARGV' python3 -I tests/api/codegen_check.py "http://127.0.0.1:$((PORT + 2))" --suite $suite >"$LOGS/codegen-$suite-check.log" 2>&1; then
+            printf 'ok   %-40s %s\n' "codegen_check.py ($suite)" "$(tail -1 "$LOGS/codegen-$suite-check.log")"
+        else
+            echo "FAIL codegen_check.py ($suite):"
+            sed 's/^/       /' "$LOGS/codegen-$suite-check.log"
+            failed=$((failed + 1))
+        fi
+        kill "$GPID" 2>/dev/null
+        wait "$GPID" 2>/dev/null
+    else
+        echo "FAIL generating or building the $suite server (see $LOGS/codegen-$suite.log)"
+        failed=$((failed + 1))
+    fi
+done
 if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/api-server.log"; then
     echo "FAIL api-server.log:"
     grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/api-server.log" | sed 's/^/       /'
