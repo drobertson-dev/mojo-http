@@ -137,6 +137,40 @@ else
     failed=$((failed + 1))
 fi
 
+# The dependencies suite: tests/api/deps_server.mojo against FastAPI's
+# answers for tests/api/fastapi_deps_app.py (dependencies with inputs,
+# nested, cached, raising); live with REFERENCE=1.
+# shellcheck disable=SC2086
+if mojo build -I . $FLAGS tests/api/deps_server.mojo -o "$CONF/deps_server" >"$LOGS/deps-build.log" 2>&1; then
+    perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+        "$RUN_ENV" "$CONF/deps_server" $((PORT + 6)) 1 >"$LOGS/deps-server.log" 2>&1 &
+    DPID=$!
+    DREF=""
+    dargs=""
+    if [ "${REFERENCE:-0}" = 1 ]; then
+        uv run --no-project --with "$FASTAPI" --with "$UVICORN" --with "$MULTIPART" uvicorn --app-dir tests/api \
+            fastapi_deps_app:app --port $((PORT + 7)) --log-level warning >"$LOGS/deps-fastapi.log" 2>&1 &
+        DREF=$!
+        dargs="--reference http://127.0.0.1:$((PORT + 7))"
+        wait_for $((PORT + 7)) || echo "FastAPI didn't start (see $LOGS/deps-fastapi.log)"
+    fi
+    wait_for $((PORT + 6)) || echo "the deps server didn't start (see $LOGS/deps-server.log)"
+    # shellcheck disable=SC2086
+    if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$((PORT + 6))" --suite deps $dargs >"$LOGS/deps-check.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "api_check.py --suite deps" "$(tail -1 "$LOGS/deps-check.log")"
+    else
+        echo "FAIL api_check.py --suite deps:"
+        grep -A 12 '^FAIL' "$LOGS/deps-check.log" | sed 's/^/       /'
+        failed=$((failed + 1))
+    fi
+    kill "$DPID" 2>/dev/null
+    [ -n "$DREF" ] && kill "$DREF" 2>/dev/null
+    wait "$DPID" 2>/dev/null
+else
+    echo "FAIL building tests/api/deps_server.mojo (see $LOGS/deps-build.log)"
+    failed=$((failed + 1))
+fi
+
 # tools/openapi_to_mojo.py: servers generated from FastAPI's documents, of
 # the items app and of the inputs app.
 for suite in items inputs; do
@@ -163,11 +197,13 @@ for suite in items inputs; do
         failed=$((failed + 1))
     fi
 done
-if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/api-server.log"; then
-    echo "FAIL api-server.log:"
-    grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/api-server.log" | sed 's/^/       /'
-    failed=$((failed + 1))
-fi
+for log in api-server inputs-server deps-server; do
+    if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/$log.log" 2>/dev/null; then
+        echo "FAIL $log.log:"
+        grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/$log.log" | sed 's/^/       /'
+        failed=$((failed + 1))
+    fi
+done
 if [ $failed -eq 0 ]; then
     echo "== all passed"
     exit 0

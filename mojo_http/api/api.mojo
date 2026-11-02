@@ -38,8 +38,9 @@ The field types say where each input comes from: `Path[T]` (the path
 parameter of the field's name), `Query[T]` (the last value of the query
 parameter of that name; all of them for a `List`), `Header[T]` (the field
 of that name with `_` as `-`, any case), `Body[T]` (the JSON body),
-`Depends[T]` (`T.resolve(req)`, for authentication and the like) and
-`State[T]` (the application's state). A field of type `Request` or
+`Depends[T]` (a dependency's value: `T.resolve(req)` for a `Dependency`;
+for `Inputs` and `Resolver`, whose fields are inputs too, the struct or
+its `resolve()`) and `State[T]` (the application's state). A field of type `Request` or
 `Response` gets the request or the response itself. Values are `String`,
 `Int`, `Float64`, `Bool`, `Optional` and, for bodies, `List` and models
 (`json.mojo`). An `Optional` input may be absent; any other is required.
@@ -341,7 +342,9 @@ struct Body[T: Copyable & Deinitable](Copyable, Input):
 
 
 trait _DependencyValue(Copyable, Deinitable):
-    pass
+    comptime Out: Copyable & Deinitable = Self
+    """What a `Depends` of it holds: the dependency itself, or a
+    `Resolver`'s result."""
 
 
 trait Dependency(_DependencyValue):
@@ -370,11 +373,54 @@ trait AsyncDependency(_DependencyValue):
         ...
 
 
-@fieldwise_init
-struct Depends[T: _DependencyValue](Copyable, Input):
-    comptime Value = Self.T
+trait Inputs(_DependencyValue):
+    """A dependency whose fields are inputs, as a route's are (FastAPI's
+    class dependency, `Depends()`): `Path`, `Query`, `Header`, `Cookie`,
+    `Form`, `File`, other `Depends`, `State`, the `Request` or the
+    `Response`. A `Depends` of it holds the struct itself, filled."""
+
+    pass
+
+
+trait Resolver(_DependencyValue):
+    """A dependency whose fields are inputs, as an `Inputs`' are, and whose
+    value is `resolve`'s (FastAPI's dependency function): `comptime Out =
+    User`, `def resolve(self) raises -> User`. It runs once its inputs are
+    valid; it may raise an `HTTPException`."""
+
+    def resolve(self) raises -> Self.Out:
+        ...
+
+
+trait AsyncResolver(_DependencyValue):
+    """A `Resolver` whose `resolve` waits: `__async def resolve(self) raises
+    -> Self.Out`, as mojo-native-http's. On Mojo 1.2 it runs as a task of
+    its own, joined, as `AsyncDependency.resolve` does, and keeps to the
+    async envelope; a route with one, at any depth, is served as an async
+    route."""
+
+    __async def resolve(self) raises -> Self.Out:
+        ...
+
+
+trait _Depending(Input):
+    comptime Dep: _DependencyValue
+
+
+struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out](Copyable, _Depending):
+    """A dependency's value: `T.resolve(req)` for a `Dependency`, `T` itself
+    filled for `Inputs`, `T.resolve()` for a `Resolver`. Each dependency
+    runs at most once per request; every `Depends` of it gets a copy of its
+    value. (`V` is `T.Out`: a field typed `T.Out` directly doesn't build on
+    Mojo 1.2.)"""
+
+    comptime Value = Self.V
+    comptime Dep = Self.T
     comptime source = _DEPENDS
-    var value: Self.T
+    var value: Self.V
+
+    def __init__(out self, var value: Self.V):
+        self.value = value^
 
 
 struct State[T: Copyable & Deinitable](ImplicitlyCopyable, Input):
@@ -435,16 +481,27 @@ trait AsyncRoute(_RouteMetadata):
 comptime _MARK = "\x00mojo_http.api.HTTPException "
 
 
-@fieldwise_init
 struct HTTPException(Writable):
     """`raise HTTPException(404, "Item not found")`: a response of that
-    status with `{"detail": "Item not found"}`."""
+    status with `{"detail": "Item not found"}`, and the fields in `headers`
+    (`headers=[("WWW-Authenticate", "Bearer")]`)."""
 
     var status_code: Int
     var detail: String
+    var headers: List[Tuple[String, String]]
+
+    def __init__(out self, status_code: Int, detail: String, *, var headers: List[Tuple[String, String]] = []):
+        self.status_code = status_code
+        self.detail = detail
+        self.headers = headers^
 
     def write_to(self, mut w: Some[Writer]):
-        w.write(_MARK, self.status_code, " ", self.detail)
+        # The error's text carries it: the status, the count of fields, each
+        # name and value after its length, then the detail.
+        w.write(_MARK, self.status_code, " ", len(self.headers), " ")
+        for h in self.headers:
+            w.write(h[0].byte_length(), ":", h[0], h[1].byte_length(), ":", h[1])
+        w.write(self.detail)
 
 
 def _send_json(res: Response, body: StringSpan):
@@ -455,13 +512,27 @@ def _send_json(res: Response, body: StringSpan):
 def _send_error(res: Response, message: String, route: StringSpan):
     """An exception from a dependency or a handler."""
     if message.startswith(_MARK):
-        var rest = message[byte = _MARK.byte_length() :]
+        var rest = String(message[byte = _MARK.byte_length() :])
         var sp = rest.find(" ")
         var code = parse_int(rest[byte = 0 : max(sp, 0)])
-        if sp > 0 and code and code.value() >= 200 and code.value() <= 999:
-            res.status(code.value())
-            _send_json(res, String('{"detail":', quote(rest[byte = sp + 1 :]), "}"))
-            return
+        var sp2 = rest.find(" ", sp + 1) if sp > 0 else -1
+        var count = parse_int(rest[byte = sp + 1 : max(sp2, sp + 1)]) if sp2 > 0 else Optional[Int](None)
+        if code and count and code.value() >= 200 and code.value() <= 999:
+            var at = sp2 + 1
+            var fields = List[String]()
+            for _ in range(2 * count.value()):
+                var colon = rest.find(":", at)
+                var n = parse_int(rest[byte = at : max(colon, at)]) if colon > at else Optional[Int](None)
+                if not n or colon + 1 + n.value() > rest.byte_length():
+                    break
+                fields.append(String(rest[byte = colon + 1 : colon + 1 + n.value()]))
+                at = colon + 1 + n.value()
+            if len(fields) == 2 * count.value():
+                res.status(code.value())
+                for k in range(count.value()):
+                    res.header(fields[2 * k], fields[2 * k + 1])
+                _send_json(res, String('{"detail":', quote(rest[byte = at :]), "}"))
+                return
     print("mojo_http.api: ", route, " raised: ", message, sep="", file=stderr)
     res.status(500)
     res.header("Content-Type", "text/plain; charset=utf-8")
@@ -469,58 +540,38 @@ def _send_error(res: Response, message: String, route: StringSpan):
 
 
 def _serve[R: Route](req: Request, res: Response):
-    """What a route's requests run: build R from the request, then 422, or
-    `handle` and its result as JSON."""
-    var errors = List[String]()
-    var slot = unsafe_alloc[R](1)
-    try:
-        _build[R](req, res, errors, Int(slot))
-    except e:
-        slot.unsafe_free()
-        _send_error(res, String(e), reflect[R].base_name())
-        return
-    var r = slot.unsafe_take_pointee()
-    slot.unsafe_free()
-    if len(errors) > 0:
-        res.status(422)
-        _send_json(res, detail_json(errors))
-        return
-    res.status(R.status)
-    try:
-        var out = r.handle()
-        comptime if R.status == 204 or R.status == 304:
-            _ = out^
-        else:
-            var body = String(capacity_bytes=256)
-            encode(out, body)
-            _send_json(res, body)
-    except e:
-        _send_error(res, String(e), reflect[R].base_name())
+    """What a route's requests run: its dependencies, then R built from the
+    request, then the error or the 422, or `handle` and its result as
+    JSON."""
+    var deps = _Deps(0)
+    var addr = _resolve[R](req, res, deps)
+    if addr > 0:
+        _ = _handle_now[R](req, res, addr)
+
+
+def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) -> Int:
+    """A synchronous route's dependencies, then `_conclude`. `deps` is an
+    argument, so its initialization is done before the helpers use it
+    through its address (a local's stores could be dropped: the envelope's
+    rule 8)."""
+    var ctx = Int(Pointer(to=deps))
+    _walk[R](req, res, ctx)
+    return _conclude[R](req, res, ctx)
 
 
 __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
-    """What an AsyncRoute's requests run, and a Route's with an
-    AsyncDependency or a File input: the body (a multipart one streamed,
-    its files spooled); R built from the request, each async
-    dependency resolved by a task of its own, joined, in field order; its
-    422; then `handle` (an AsyncRoute's as a task too) and its result as
-    JSON. The frame holds Ints only; a single return (the envelope's rule
-    6)."""
-    comptime types = reflect[R].field_types()
+    """What an AsyncRoute's requests run, and a Route's with an async
+    dependency (at any depth) or a Form or File input: the body (a
+    multipart one streamed, its files spooled); the dependencies, an async
+    one's `resolve` run as a task of its own, joined; R built from the
+    request; the error or the 422; then `handle` (an AsyncRoute's as a task
+    too) and its result as JSON. The frame holds Ints only; a single return
+    (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
-    var ctx = _prepare_async[R](req, res, code, spool)
-    comptime for i in range(reflect[R].field_count()):
-        comptime FT = types[i]
-        comptime if conforms_to(FT, Input):
-            comptime if FT.source == _DEPENDS and conforms_to(FT.Value, AsyncDependency):
-                if _build_async[R, _segment_start[R, i](), i](req, res, ctx):
-                    var d = spawn_raising(FT.Value.resolve(req))
-                    try:
-                        var value = __await d^.join_linked()
-                        _resolved[R, i](ctx, value^)
-                    except e:
-                        _unresolved[R, i](ctx, String(e))
+    var ctx = _prepare_async(req, res, code, spool)
+    if ctx != 0:
+        _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
     var result = min(addr, 0)
     if addr > 0:
@@ -537,58 +588,259 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     return result
 
 
-struct _AsyncBuild(Movable):
-    """An async route's R as it is built, between the waits for its
-    dependencies: on the heap, so the request's frame holds its address."""
+# ------------------------------------------------------------ dependencies
 
-    var slot: Int
-    """The R, its fields initialized in order."""
+
+struct _Deps(Movable):
+    """A request's dependencies as they resolve: each one's value, by its
+    key (its type), and the request's errors so far, in FastAPI's order."""
+
+    var keys: List[StaticString]
+    var values: List[Int]
+    """Each one's value's address; 0 once freed, or if it never resolved."""
+    var ok: List[Bool]
+    """Whether each one resolved (False: its inputs, or a dependency's,
+    failed)."""
+    var errors: List[String]
     var spool: Int
     """The streamed form's `_Spool`, or 0."""
-    var errors: List[String]
     var failed: Bool
-    """A dependency raised, or the client left: the fields are destroyed,
-    `message` is the error."""
+    """A dependency raised, or the client left: `message` is the error."""
     var message: String
 
-    def __init__(out self, slot: Int, spool: Int):
-        self.slot = slot
-        self.spool = spool
+    def __init__(out self, spool: Int):
+        self.keys = List[StaticString]()
+        self.values = List[Int]()
+        self.ok = List[Bool]()
         self.errors = List[String]()
+        self.spool = spool
         self.failed = False
         self.message = String()
 
+    def find(self, key: StaticString) -> Int:
+        for k in range(len(self.keys)):
+            if self.keys[k] == key:
+                return k
+        return -1
 
-def _segment_start[R: AnyType, upto: Int]() -> Int:
-    """The first field after the last async dependency before `upto`."""
-    comptime types = reflect[R].field_types()
-    var start = 0
-    comptime for j in range(reflect[R].field_count()):
-        comptime if j < upto and _async_field[types[j]]():
-            start = j + 1
-    return start
+    def add(mut self, key: StaticString, addr: Int):
+        self.keys.append(key)
+        self.values.append(addr)
+        self.ok.append(addr != 0)
 
 
-def _async_field[T: AnyType]() -> Bool:
-    comptime if conforms_to(T, Input):
-        comptime if T.source == _DEPENDS:
-            return conforms_to(T.Value, AsyncDependency)
+def _deps(ctx: Int) -> Pointer[_Deps, MutUntrackedOrigin]:
+    return Pointer[_Deps, MutUntrackedOrigin](unsafe_from_address=ctx)
+
+
+def _key[FT: _Depending]() -> StaticString:
+    """The dependency's key: it runs once per request per key."""
+    return reflect[FT.Dep].name()
+
+
+def _with_inputs[D: AnyType]() -> Bool:
+    """Whether D's fields are inputs: `Inputs`, `Resolver`, `AsyncResolver`."""
+    return conforms_to(D, Inputs) or conforms_to(D, Resolver) or conforms_to(D, AsyncResolver)
+
+
+def _async_node[D: AnyType]() -> Bool:
+    """Whether resolving D waits: it is async, or has an async dependency in
+    its tree."""
+    comptime if conforms_to(D, AsyncDependency) or conforms_to(D, AsyncResolver):
+        return True
+    comptime if _with_inputs[D]():
+        return _async_tree[D]()
     return False
 
 
-def _async_dependencies[R: AnyType]() -> Bool:
-    comptime types = reflect[R].field_types()
-    comptime for i in range(reflect[R].field_count()):
-        comptime if _async_field[types[i]]():
-            return True
+def _async_tree[T: AnyType]() -> Bool:
+    """Whether a dependency of T's, at any depth, waits."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            comptime if _async_node[types[i].Dep]():
+                return True
     return False
+
+
+def _begin[FT: _Depending](req: Request, ctx: Int) -> Bool:
+    """Whether the dependency is to run: nothing has failed, the client is
+    still there, and it hasn't run in this request."""
+    var c = _deps(ctx)
+    if c[].failed:
+        return False
+    if req.context().cancelled():
+        c[].failed = True
+        return False
+    return c[].find(_key[FT]()) < 0
+
+
+def _store[FT: _Depending](ctx: Int, var value: FT.Value):
+    var p = unsafe_alloc[FT.Value](1)
+    p.unsafe_write(value^)
+    _deps(ctx)[].add(_key[FT](), Int(p))
+
+
+def _fail(ctx: Int, message: String):
+    var c = _deps(ctx)
+    c[].failed = True
+    c[].message = message
+
+
+def _destroy[T: AnyType](addr: Int):
+    """Destroy the T at `addr` and free its memory."""
+    var p = Pointer[T, MutUntrackedOrigin](unsafe_from_address=addr)
+    comptime if conforms_to(T, Deinitable):
+        p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[T].single()))
+
+
+def _walk[T: AnyType](req: Request, res: Response, ctx: Int):
+    """T's dependencies, depth-first in field order, none of them waiting."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            _node[types[i]](req, res, ctx)
 
 
 @no_inline
-def _prepare_async[R: _RouteMetadata](req: Request, res: Response, code: Int, spool: Int) -> Int:
-    """Before R is built: the body's outcome (`code`; 413, 408 or 400 for one
-    that failed, FastAPI's 400 for a form past its limits). The address of
-    an `_AsyncBuild`, or 0 when the request is answered already, or the
+def _node[FT: _Depending](req: Request, res: Response, ctx: Int):
+    """A dependency that doesn't wait, unless it has run already: a
+    `Dependency`'s `resolve(req)`; or for one with inputs, its own
+    dependencies, then its fields, then (if they're all valid) its value."""
+    comptime D = FT.Dep
+    if not _begin[FT](req, ctx):
+        return
+    comptime if conforms_to(D, Dependency):
+        try:
+            _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
+        except e:
+            _fail(ctx, String(e))
+    elif conforms_to(D, Inputs) or conforms_to(D, Resolver):
+        _walk[D](req, res, ctx)
+        _ = _fill_node[FT](req, res, ctx)
+    else:
+        comptime assert False, "mojo_http.api: an async dependency, walked synchronously"
+
+
+@no_inline
+def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
+    """A dependency with inputs, its own dependencies done: its fields, then
+    its value (an `Inputs`' the struct, a `Resolver`'s `resolve()`). For an
+    `AsyncResolver`, the filled struct's address, for `_walk_async` to
+    resolve; else 0. If an input (or a dependency of its) failed, it
+    doesn't resolve, and every later use of it fails too."""
+    comptime D = FT.Dep
+    var c = _deps(ctx)
+    if c[].failed:
+        return 0
+    var before = len(c[].errors)
+    var slot = unsafe_alloc[D](1)
+    var complete: Bool
+    try:
+        complete = _fill[D](req, res, ctx, Int(slot))
+    except e:
+        slot.unsafe_free()
+        _fail(ctx, String(e))
+        return 0
+    if not complete or len(c[].errors) > before:
+        _drop_filled[D](Int(slot), reflect[D].field_count(), ctx)
+        slot.unsafe_free()
+        c[].add(_key[FT](), 0)
+        return 0
+    comptime if conforms_to(D, Inputs):
+        _store[FT](ctx, rebind_var[FT.Value](slot.unsafe_take_pointee()))
+        slot.unsafe_free()
+    elif conforms_to(D, Resolver):
+        try:
+            _store[FT](ctx, rebind_var[FT.Value](Pointer[D, ImmUntrackedOrigin](unsafe_from_address=Int(slot))[].resolve()))
+        except e:
+            _fail(ctx, String(e))
+        _destroy[D](Int(slot))
+    else:
+        return Int(slot)
+    return 0
+
+
+@always_inline
+__async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> Int:
+    """T's dependencies, depth-first in field order, the ones that wait
+    awaited. An async one's `resolve` runs as a task of its own, joined
+    (Mojo 1.2 can't await a raising function); one with an async dependency
+    in its tree is walked here, and the rest by `_node`. The frame holds
+    Ints only."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            comptime D = FT.Dep
+            comptime if conforms_to(D, AsyncDependency):
+                if _begin[FT](req, ctx):
+                    var d = spawn_raising(D.resolve(req))
+                    try:
+                        var value = __await d^.join_linked()
+                        _store[FT](ctx, rebind_var[FT.Value](value^))
+                    except e:
+                        _fail(ctx, String(e))
+            elif _async_node[D]():
+                if _begin[FT](req, ctx):
+                    _ = __await _walk_async[D](req, res, ctx)
+                    var slot = _fill_node[FT](req, res, ctx)
+                    comptime if conforms_to(D, AsyncResolver):
+                        if slot != 0:
+                            var d = spawn_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
+                            try:
+                                var value = __await d^.join_linked()
+                                _store[FT](ctx, rebind_var[FT.Value](value^))
+                            except e:
+                                _fail(ctx, String(e))
+                            _destroy[D](slot)
+            else:
+                _node[FT](req, res, ctx)
+    return 0
+
+
+def _filled[FT: _Depending](ctx: Int) -> Bool:
+    """Whether a `Depends` field got its value (its dependency resolved)."""
+    var c = _deps(ctx)
+    var k = c[].find(_key[FT]())
+    return k >= 0 and c[].ok[k]
+
+
+def _drop_filled[T: AnyType](base: Int, upto: Int, ctx: Int):
+    """Destroy the first `upto` fields of the T at `base`, but for a
+    `Depends` whose dependency didn't resolve (never filled)."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        if i < upto:
+            comptime if conforms_to(types[i], _Depending):
+                if _filled[types[i]](ctx):
+                    drop[types[i]](base + reflect[T].field_offset[index=i]())
+            else:
+                drop[types[i]](base + reflect[T].field_offset[index=i]())
+
+
+def _free_deps[T: AnyType](ctx: Int):
+    """The values of the dependencies in T's tree: they're copied to their
+    fields by now."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            var c = _deps(ctx)
+            var k = c[].find(_key[FT]())
+            if k >= 0 and c[].values[k] != 0:
+                _destroy[FT.Value](c[].values[k])
+                c[].values[k] = 0
+            comptime if _with_inputs[FT.Dep]():
+                _free_deps[FT.Dep](ctx)
+
+
+@no_inline
+def _prepare_async(req: Request, res: Response, code: Int, spool: Int) -> Int:
+    """Before the dependencies: the body's outcome (`code`; 413, 408 or 400
+    for one that failed, FastAPI's 400 for a form past its limits). The
+    address of a `_Deps`, or 0 when the request is answered already, or the
     client left."""
     if code != 0:
         if code == ERR_FORM:
@@ -597,84 +849,52 @@ def _prepare_async[R: _RouteMetadata](req: Request, res: Response, code: Int, sp
         elif code != ERR_CANCELLED and code != ERR_CLOSED:
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
-    var ctx = unsafe_alloc[_AsyncBuild](1)
-    ctx.unsafe_write(_AsyncBuild(Int(unsafe_alloc[R](1)), spool))
+    var ctx = unsafe_alloc[_Deps](1)
+    ctx.unsafe_write(_Deps(spool))
     return Int(ctx)
 
 
-def _ctx(ctx: Int) -> Pointer[_AsyncBuild, MutUntrackedOrigin]:
-    return Pointer[_AsyncBuild, MutUntrackedOrigin](unsafe_from_address=ctx)
-
-
 @no_inline
-def _build_async[R: _RouteMetadata, lo: Int, hi: Int](req: Request, res: Response, ctx: Int) -> Bool:
-    """Fields `lo` to `hi` of R (none an async dependency), then whether the
-    next one, an async dependency, is to be resolved."""
-    if ctx == 0 or _ctx(ctx)[].failed:
-        return False
-    var c = _ctx(ctx)
-    if req.context().cancelled():
-        _drop_fields[R](c[].slot, lo)
-        c[].failed = True
-        return False
+def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
+    """After the dependencies: R built from the request, its address for
+    `handle`; or once the request is answered (a dependency's error, or the
+    422), 0; or ERR_CANCELLED when the client left."""
+    var c = _deps(ctx)
+    if c[].failed or req.context().cancelled():
+        _free_deps[R](ctx)
+        if req.context().cancelled():
+            return ERR_CANCELLED
+        _send_error(res, c[].message, reflect[R].base_name())
+        return 0
+    var slot = unsafe_alloc[R](1)
+    var complete: Bool
     try:
-        _build[R, lo, hi](req, res, c[].errors, c[].slot, c[].spool)
+        complete = _fill[R](req, res, ctx, Int(slot))
     except e:
-        c[].failed = True
-        c[].message = String(e)
-        return False
-    return True
-
-
-@no_inline
-def _resolved[R: _RouteMetadata, i: Int, V: Movable](ctx: Int, var value: V):
-    """Async dependency `i` resolved: its field gets the value."""
-    comptime FT = reflect[R].field_types()[i]
-    put(_ctx(ctx)[].slot + reflect[R].field_offset[index=i]() + reflect[FT].field_offset[index=0](), value^)
-
-
-@no_inline
-def _unresolved[R: _RouteMetadata, i: Int](ctx: Int, message: String):
-    """Async dependency `i` raised (or was cancelled): the fields before it
-    are destroyed."""
-    var c = _ctx(ctx)
-    _drop_fields[R](c[].slot, i)
-    c[].failed = True
-    c[].message = message
+        _free_deps[R](ctx)
+        slot.unsafe_free()
+        _send_error(res, String(e), reflect[R].base_name())
+        return 0
+    if not complete or len(c[].errors) > 0:
+        _drop_filled[R](Int(slot), reflect[R].field_count(), ctx)
+        _free_deps[R](ctx)
+        slot.unsafe_free()
+        res.status(422)
+        _send_json(res, detail_json(c[].errors))
+        return 0
+    _free_deps[R](ctx)
+    res.status(R.status)
+    return Int(slot)
 
 
 @no_inline
 def _conclude_async[R: _RouteMetadata](req: Request, res: Response, ctx: Int, code: Int) -> Int:
-    """The fields after the last async dependency, then R's address for
-    `handle`, or the request's result (0, or ERR_CANCELLED or ERR_CLOSED
-    when the client left) once it is answered: a dependency's error, or the
-    422."""
+    """`_conclude`, then the `_Deps` freed."""
     if ctx == 0:
         return code if code == ERR_CANCELLED or code == ERR_CLOSED else 0
-    comptime N = reflect[R].field_count()
-    _ = _build_async[R, _segment_start[R, N](), N](req, res, ctx)
-    var c = _ctx(ctx)
-    var slot = c[].slot
-    var failed = c[].failed
-    var message = c[].message.copy()
-    var errors = c[].errors.copy()
-    _ = c.unsafe_take_pointee()
-    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_AsyncBuild].single()))
-    var p = Pointer[R, MutUntrackedOrigin](unsafe_from_address=slot)
-    if failed or len(errors) > 0:
-        if not failed:
-            p.unsafe_deinit_pointee()
-        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[R].single()))
-        if req.context().cancelled():
-            return ERR_CANCELLED
-        if failed:
-            _send_error(res, message, reflect[R].base_name())
-        else:
-            res.status(422)
-            _send_json(res, detail_json(errors))
-        return 0
-    res.status(R.status)
-    return slot
+    var addr = _conclude[R](req, res, ctx)
+    _destroy[_Deps](ctx)
+    return addr
 
 
 @no_inline
@@ -1264,11 +1484,16 @@ def _utf8(b: Span[UInt8, _]) -> Bool:
 
 
 def _has_form[R: AnyType]() -> Bool:
+    """Whether R, or a dependency in its tree, has a Form or File input."""
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime if conforms_to(types[i], Input):
             comptime if types[i].source == _FILE or types[i].source == _FORM:
                 return True
+        comptime if conforms_to(types[i], _Depending):
+            comptime if _with_inputs[types[i].Dep]():
+                comptime if _has_form[types[i].Dep]():
+                    return True
     return False
 
 
@@ -1909,87 +2134,97 @@ def header_name(field: StringSpan) -> String:
     return String(field).replace("_", "-")
 
 
-def _drop_fields[R: AnyType](base: Int, upto: Int):
-    """Destroy the first `upto` fields of the R at `base`."""
-    comptime types = reflect[R].field_types()
-    comptime for i in range(reflect[R].field_count()):
-        if i < upto:
-            drop[types[i]](base + reflect[R].field_offset[index=i]())
-
-
-def _build[R: _RouteMetadata, lo: Int = 0, hi: Int = -1](req: Request, res: Response, mut errors: List[String], base: Int, spool: Int = 0) raises:
-    """Initialize the R at `base` from the request, recording input errors:
-    its fields from `lo` to `hi` (all, by default), the ones before `lo`
-    done already. If a dependency raises, the fields done so far are
-    destroyed and the error propagates (the memory is left uninitialized).
-    An async dependency is left to `_serve_async`."""
-    comptime N = reflect[R].field_count()
-    comptime H = N if hi < 0 else hi
-    comptime names = reflect[R].field_names()
-    comptime types = reflect[R].field_types()
+def _fill[T: AnyType](req: Request, res: Response, ctx: Int, base: Int) raises -> Bool:
+    """Initialize the T at `base` (a route, or a dependency with inputs)
+    from the request: each input read and checked, its errors added to the
+    request's in FastAPI's order (path, query, header, cookie, then the
+    body's, each in field order); each `Depends` a copy of its dependency's
+    value. False if a dependency didn't resolve: its field is left
+    uninitialized (`_drop_filled`). If a file can't be read, the fields done
+    so far are destroyed and the error propagates."""
+    comptime names = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
+    var spool = _deps(ctx)[].spool
     var query = Optional[_Query](None)
     var cookies = Optional[_Query](None)
     var form = Optional[_FormData](None)
-    comptime for i in range(N):
-        comptime if i >= lo and i < H:
-            comptime FT = types[i]
-            var a = base + reflect[R].field_offset[index=i]()
-            comptime if conforms_to(FT, Input):
-                comptime V = FT.Value
-                var va = a + reflect[FT].field_offset[index=0]()
-                var name = materialize[names[i]]()
-                comptime if FT.source == _PATH and conforms_to(FT, Checked):
-                    var raw = req.param(name)
-                    var text = String(raw) if _plain(raw, False) else unquote(raw, False)
-                    _input[FT, V](text, "path", name, errors, va)
-                elif FT.source == _QUERY and conforms_to(FT, Checked):
-                    if not query:
-                        query = _Query(req.query())
-                    comptime if kind[V]() == K_LIST:
-                        _from_query[V](query.value(), name, errors, va)
-                    else:
-                        _input[FT, V](_last(query.value(), name), "query", name, errors, va)
-                elif FT.source == _HEADER and conforms_to(FT, Checked):
-                    var h = header_name(name)
-                    var text = Optional[String](_latin1(req.header_bytes(h))) if req.has_header(h) else Optional[String](None)
-                    _input[FT, V](text, "header", h, errors, va)
-                elif FT.source == _COOKIE and conforms_to(FT, Checked):
-                    if not cookies:
-                        cookies = _cookies(req)
-                    _input[FT, V](_last(cookies.value(), name), "cookie", name, errors, va)
-                elif FT.source == _FORM and conforms_to(FT, Checked):
-                    comptime assert kind[V]() != K_LIST, "mojo_http.api: a Form input is a String, Int, Float64, Bool, or an Optional of one"
-                    if not form:
-                        form = _form(req, spool)
-                    var text = _last(form.value().fields, name)
-                    if text and text.value().byte_length() == 0:
-                        text = None  # an empty form field is absent, as in FastAPI
-                    _input[FT, V](text, "body", name, errors, va)
-                elif FT.source == _FILE:
-                    if not form:
-                        form = _form(req, spool)
-                    try:
-                        _from_files[V](req, form.value(), name, errors, va)
-                    except e:
-                        _drop_fields[R](base, i + 1)
-                        raise e^
-                elif FT.source == _BODY:
-                    _from_body[V](req, errors, va)
-                elif FT.source == _DEPENDS:
-                    comptime if conforms_to(V, Dependency):
-                        try:
-                            put(va, V.resolve(req))
-                        except e:
-                            _drop_fields[R](base, i)
-                            raise e^
-                elif FT.source == _STATE:
-                    put(va, Int(req.param("*state").unsafe_ptr()))
-            elif reflect[FT].name() == reflect[Request].name():
-                put(a, req)
-            elif reflect[FT].name() == reflect[Response].name():
-                put(a, res)
-            else:
-                comptime assert False, "mojo_http.api: a route's fields are inputs (Path, Query, Header, Cookie, Form, File, Body, Depends, State), or the Request or Response"
+    var at_path = List[String]()
+    var at_query = List[String]()
+    var at_header = List[String]()
+    var at_cookie = List[String]()
+    var at_body = List[String]()
+    var complete = True
+    comptime for i in range(reflect[T].field_count()):
+        comptime FT = types[i]
+        var a = base + reflect[T].field_offset[index=i]()
+        comptime if conforms_to(FT, Input):
+            comptime V = FT.Value
+            var va = a + reflect[FT].field_offset[index=0]()
+            var name = materialize[names[i]]()
+            comptime if FT.source == _PATH and conforms_to(FT, Checked):
+                var raw = req.param(name)
+                var text = String(raw) if _plain(raw, False) else unquote(raw, False)
+                _input[FT, V](text, "path", name, at_path, va)
+            elif FT.source == _QUERY and conforms_to(FT, Checked):
+                if not query:
+                    query = _Query(req.query())
+                comptime if kind[V]() == K_LIST:
+                    _from_query[V](query.value(), name, at_query, va)
+                else:
+                    _input[FT, V](_last(query.value(), name), "query", name, at_query, va)
+            elif FT.source == _HEADER and conforms_to(FT, Checked):
+                var h = header_name(name)
+                var text = Optional[String](_latin1(req.header_bytes(h))) if req.has_header(h) else Optional[String](None)
+                _input[FT, V](text, "header", h, at_header, va)
+            elif FT.source == _COOKIE and conforms_to(FT, Checked):
+                if not cookies:
+                    cookies = _cookies(req)
+                _input[FT, V](_last(cookies.value(), name), "cookie", name, at_cookie, va)
+            elif FT.source == _FORM and conforms_to(FT, Checked):
+                comptime assert kind[V]() != K_LIST, "mojo_http.api: a Form input is a String, Int, Float64, Bool, or an Optional of one"
+                if not form:
+                    form = _form(req, spool)
+                var text = _last(form.value().fields, name)
+                if text and text.value().byte_length() == 0:
+                    text = None  # an empty form field is absent, as in FastAPI
+                _input[FT, V](text, "body", name, at_body, va)
+            elif FT.source == _FILE:
+                if not form:
+                    form = _form(req, spool)
+                try:
+                    _from_files[V](req, form.value(), name, at_body, va)
+                except e:
+                    _drop_filled[T](base, i + 1, ctx)
+                    raise e^
+            elif FT.source == _BODY:
+                _from_body[V](req, at_body, va)
+            elif FT.source == _DEPENDS and conforms_to(FT, _Depending):
+                var c = _deps(ctx)
+                var k = c[].find(_key[FT]())
+                if k >= 0 and c[].ok[k]:
+                    put(va, Pointer[V, ImmUntrackedOrigin](unsafe_from_address=c[].values[k])[].copy())
+                else:
+                    complete = False
+            elif FT.source == _STATE:
+                put(va, Int(req.param("*state").unsafe_ptr()))
+        elif reflect[FT].name() == reflect[Request].name():
+            put(a, req)
+        elif reflect[FT].name() == reflect[Response].name():
+            put(a, res)
+        else:
+            comptime assert False, "mojo_http.api: a route's or a dependency's fields are inputs (Path, Query, Header, Cookie, Form, File, Body, Depends, State), or the Request or Response"
+    ref errors = _deps(ctx)[].errors
+    for e in at_path:
+        errors.append(e.copy())
+    for e in at_query:
+        errors.append(e.copy())
+    for e in at_header:
+        errors.append(e.copy())
+    for e in at_cookie:
+        errors.append(e.copy())
+    for e in at_body:
+        errors.append(e.copy())
+    return complete
 
 
 # ------------------------------------------------------- the application
@@ -2063,14 +2298,18 @@ def document_path(path: StringSpan) -> String:
 
 
 def _has_inputs[R: AnyType]() -> Bool:
-    """Whether R has inputs that can fail validation (FastAPI documents a
-    422 response then)."""
+    """Whether R, or a dependency in its tree, has inputs that can fail
+    validation (FastAPI documents a 422 response then)."""
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
         comptime if conforms_to(FT, Input):
             comptime if FT.source != _DEPENDS and FT.source != _STATE:
                 return True
+        comptime if conforms_to(FT, _Depending):
+            comptime if _with_inputs[FT.Dep]():
+                if _has_inputs[FT.Dep]():
+                    return True
     return False
 
 
@@ -2082,9 +2321,10 @@ def _required[FT: Input]() -> Bool:
     return kind[FT.Value]() != K_OPTIONAL
 
 
-def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String):
+def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String, mut seen: List[String]):
     """The document's parameters of one source (path, query, header or
-    cookie)."""
+    cookie): R's own, then its dependencies', depth-first, each name once
+    (FastAPI's order)."""
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
@@ -2097,16 +2337,24 @@ def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String):
                     var where = "path" if source == _PATH else (
                         "query" if source == _QUERY else ("header" if source == _HEADER else "cookie")
                     )
-                    var required = source == _PATH or _required[FT]()
-                    var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
-                    sch = with_default(sch, default_json[FT, FT.Value]())
-                    if out.byte_length() > 0:
-                        out += ","
-                    out += String(
-                        '{"name":', quote(shown), ',"in":"', where, '","required":',
-                        "true" if required else "false",
-                        ',"schema":', with_title(sch, title(shown)), "}",
-                    )
+                    var key = String(where, ":", shown)
+                    if key not in seen:
+                        seen.append(key^)
+                        var required = source == _PATH or _required[FT]()
+                        var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
+                        sch = with_default(sch, default_json[FT, FT.Value]())
+                        if out.byte_length() > 0:
+                            out += ","
+                        out += String(
+                            '{"name":', quote(shown), ',"in":"', where, '","required":',
+                            "true" if required else "false",
+                            ',"schema":', with_title(sch, title(shown)), "}",
+                        )
+    comptime for i in range(reflect[R].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            comptime if _with_inputs[FT.Dep]():
+                _parameters[FT.Dep](source, s, out, seen)
 
 
 comptime _BINARY = '{"type":"string","contentMediaType":"application/octet-stream"}'
@@ -2123,29 +2371,14 @@ def _file_schema[V: AnyType]() -> String:
 
 
 def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
-    """The requestBody of a route with Form or File inputs (empty if it has
-    neither): FastAPI's `Body_<operation id>` component, urlencoded, or
-    multipart when there are files."""
-    comptime names = reflect[R].field_names()
-    comptime types = reflect[R].field_types()
+    """The requestBody of a route with Form or File inputs, its own or its
+    dependencies' (empty if it has neither): FastAPI's `Body_<operation id>`
+    component, urlencoded, or multipart when there are files."""
     var props = String()
     var required = String()
     var files = False
-    comptime for i in range(reflect[R].field_count()):
-        comptime FT = types[i]
-        comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
-            comptime if FT.source == _FORM or FT.source == _FILE:
-                var name = materialize[names[i]]()
-                var sch: String
-                comptime if FT.source == _FILE:
-                    sch = with_title(_file_schema[FT.Value](), title(name))
-                    files = True
-                else:
-                    sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
-                    sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
-                props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
-                if _required[FT]():
-                    required += String("," if required.byte_length() > 0 else "", quote(name))
+    var seen = List[String]()
+    _form_fields[R](s, props, required, files, seen)
     if props.byte_length() == 0:
         return String()
     var name = String("Body_", op_id)
@@ -2159,6 +2392,35 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
         '":{"schema":{"$ref":"#/components/schemas/', name, '"}}},"required":',
         "true" if required.byte_length() > 0 else "false", "}",
     )
+
+
+def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: String, mut files: Bool, mut seen: List[String]):
+    """The form fields of R, then of its dependencies, depth-first, each
+    name once."""
+    comptime names = reflect[R].field_names()
+    comptime types = reflect[R].field_types()
+    comptime for i in range(reflect[R].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
+            comptime if FT.source == _FORM or FT.source == _FILE:
+                var name = materialize[names[i]]()
+                if name not in seen:
+                    seen.append(name)
+                    var sch: String
+                    comptime if FT.source == _FILE:
+                        sch = with_title(_file_schema[FT.Value](), title(name))
+                        files = True
+                    else:
+                        sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
+                        sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
+                    props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
+                    if _required[FT]():
+                        required += String("," if required.byte_length() > 0 else "", quote(name))
+    comptime for i in range(reflect[R].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            comptime if _with_inputs[FT.Dep]():
+                _form_fields[FT.Dep](s, props, required, files, seen)
 
 
 def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, mut s: Schemas) -> String:
@@ -2183,10 +2445,11 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
     op_id += String(method).lower()
     out += String(',"operationId":', quote(op_id))
     var params = String()
-    _parameters[R](_PATH, s, params)
-    _parameters[R](_QUERY, s, params)
-    _parameters[R](_HEADER, s, params)
-    _parameters[R](_COOKIE, s, params)
+    var seen = List[String]()
+    _parameters[R](_PATH, s, params, seen)
+    _parameters[R](_QUERY, s, params, seen)
+    _parameters[R](_HEADER, s, params, seen)
+    _parameters[R](_COOKIE, s, params, seen)
     if params.byte_length() > 0:
         out += String(',"parameters":[', params, "]")
     out += _form_body[R](op_id, s)
@@ -2266,11 +2529,31 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         """Route `method` requests for `path` (FastAPI's syntax:
         `/items/{item_id}`, `/files/{rest:path}`) to R. `tags` is a
         comma-separated list, for the document."""
-        comptime names = reflect[R].field_names()
-        comptime types = reflect[R].field_types()
         var bodies = 0
         var forms = 0
-        comptime for i in range(reflect[R].field_count()):
+        self._check[R, True](path, bodies, forms)
+        if bodies > 1:
+            abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
+        if bodies > 0 and forms > 0:
+            abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
+        comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]():
+            self.router.route[_serve_async[R]](method, router_pattern(path))
+        else:
+            comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
+            self.router.route(method, router_pattern(path), _serve[R])
+        self._ops.append(document_path(path))
+        self._ops.append(String(method).lower())
+        self._ops.append(_operation[R](method, document_path(path), summary, tags, self._schemas))
+        if _has_inputs[R]():
+            self._validation = True
+
+    def _check[T: AnyType, route: Bool](self, path: StringSpan, mut bodies: Int, mut forms: Int):
+        """T's inputs, then its dependencies': each default a valid value,
+        a State of the Api's type, each path input in `path`; counts the
+        Body and the form inputs. A dependency has no Body (not yet)."""
+        comptime names = reflect[T].field_names()
+        comptime types = reflect[T].field_types()
+        comptime for i in range(reflect[T].field_count()):
             comptime FT = types[i]
             comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
                 comptime if FT.source == _FORM or FT.source == _FILE:
@@ -2284,30 +2567,20 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                     drop[FT.Value](Int(slot))
                     slot.unsafe_free()
                     if len(errors) > 0:
-                        abort(String("mojo_http.api: ", reflect[R].base_name(), ".", materialize[names[i]](), "'s default \"", FT.fallback, "\" isn't a valid value of its type"))
+                        abort(String("mojo_http.api: ", reflect[T].base_name(), ".", materialize[names[i]](), "'s default \"", FT.fallback, "\" isn't a valid value of its type"))
             comptime if conforms_to(FT, Input):
                 comptime if FT.source == _STATE:
                     comptime assert reflect[FT.Value].name() == reflect[Self.S].name(), "mojo_http.api: a State input must have the Api's state type"
                 comptime if FT.source == _BODY:
+                    comptime assert route, "mojo_http.api: a dependency has no Body input (a route's JSON body is its own)"
                     bodies += 1
                 comptime if FT.source == _PATH:
                     var name = materialize[names[i]]()
                     if String("{", name, "}") not in path and String("{", name, ":") not in path:
-                        abort(String("mojo_http.api: ", reflect[R].base_name(), ".", name, " is a path input, but ", path, " has no {", name, "}"))
-        if bodies > 1:
-            abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
-        if bodies > 0 and forms > 0:
-            abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
-        comptime if conforms_to(R, AsyncRoute) or _async_dependencies[R]() or _has_form[R]():
-            self.router.route[_serve_async[R]](method, router_pattern(path))
-        else:
-            comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
-            self.router.route(method, router_pattern(path), _serve[R])
-        self._ops.append(document_path(path))
-        self._ops.append(String(method).lower())
-        self._ops.append(_operation[R](method, document_path(path), summary, tags, self._schemas))
-        if _has_inputs[R]():
-            self._validation = True
+                        abort(String("mojo_http.api: ", reflect[T].base_name(), ".", name, " is a path input, but ", path, " has no {", name, "}"))
+            comptime if conforms_to(FT, _Depending):
+                comptime if _with_inputs[FT.Dep]():
+                    self._check[FT.Dep, False](path, bodies, forms)
 
     def get[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("GET", path, summary=summary, tags=tags)

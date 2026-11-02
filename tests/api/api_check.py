@@ -16,6 +16,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         tests/api/fastapi_inputs_app.py (fastapi_inputs_expected.json):
         defaults and constraints on inputs and on a model's fields,
         cookies, forms
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite deps
+        the dependencies suite: tests/api/deps_server.mojo against
+        tests/api/fastapi_deps_app.py (fastapi_deps_expected.json):
+        dependencies with inputs, nested, cached, raising
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -245,7 +249,48 @@ DIFFERENT_INPUTS = {
     ),
 }
 
-SUITES = {"items": (CASES, "fastapi_expected.json"), "inputs": (INPUT_CASES, "fastapi_inputs_expected.json")}
+# The dependencies suite (--suite deps): tests/api/deps_server.mojo against
+# tests/api/fastapi_deps_app.py (fastapi_deps_expected.json). Its answers'
+# WWW-Authenticate and X- fields are compared too.
+TOKEN = {"X-Token": "ana"}
+DEP_CASES = [
+    ("page, defaults", "GET", "/items", {}, None),
+    ("page, given", "GET", "/items?limit=5&offset=2&q=7", {}, None),
+    ("page, the dependency's errors first", "GET", "/items?q=x&limit=500&offset=y", {}, None),
+    ("errors by kind: path before query", "GET", "/things/x?q=y", {}, None),
+    ("nested, header missing", "GET", "/me", {}, None),
+    ("nested, refused with a header", "GET", "/me", {"X-Token": "bad"}, None),
+    ("nested, with a cookie", "GET", "/me", {"X-Token": "ana", "Cookie": "lang=fr"}, None),
+    ("async below a route", "GET", "/me/slow", {"X-Token": "root"}, None),
+    ("sync over async, refused", "GET", "/admin", TOKEN, None),
+    ("sync over async", "GET", "/admin?limit=3", {"X-Token": "root"}, None),
+    ("a raise wins over earlier errors", "GET", "/admin?limit=500", {"X-Token": "bad"}, None),
+    ("errors in resolution order", "GET", "/admin?limit=500", {}, None),
+    ("one run per request", "GET", "/stamps", {}, None),
+    ("a dependency sets a header", "GET", "/marked", {}, None),
+    ("form dependency", "POST", "/login", FORM, "username=ana&password=secret&remember=true"),
+    ("form dependency, errors", "POST", "/login", FORM, "username=ana&password=no"),
+    ("form dependency, missing", "POST", "/login", FORM, ""),
+    ("path in a dependency", "GET", "/users/3/items?limit=2", {}, None),
+    ("path in a dependency, invalid", "GET", "/users/0/items?limit=x", {}, None),
+    ("shared dependency, errors once", "GET", "/twice", {}, None),
+    ("shared dependency", "GET", "/twice", TOKEN, None),
+    ("HTTPException headers", "GET", "/teapot", {}, None),
+]
+
+# The dependencies suite's deliberate differences.
+DIFFERENT_DEPS = {
+    "shared dependency, errors once": (
+        {"json": {"detail": [{"type": "missing", "loc": ["header", "x-token"], "msg": "Field required", "input": None}]}},
+        "a dependency used twice is checked once, so its error is listed once; FastAPI lists it once per use",
+    ),
+}
+
+SUITES = {
+    "items": (CASES, "fastapi_expected.json"),
+    "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
+    "deps": (DEP_CASES, "fastapi_deps_expected.json"),
+}
 
 
 # Answers that differ from FastAPI's on purpose: what mojo_http sends, and why.
@@ -264,7 +309,7 @@ def methods(allow):
     return ", ".join(sorted({m.strip() for m in allow.split(",") if m.strip()})) if allow else allow
 
 
-def request(base, method, path, headers, body):
+def request(base, method, path, headers, body, fields=False):
     u = urllib.parse.urlsplit(base)
     conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
     conn.putrequest(method, path, skip_accept_encoding=True, skip_host=False)
@@ -285,6 +330,10 @@ def request(base, method, path, headers, body):
         "allow": methods(r.getheader("Allow")),
         "location": r.getheader("Location"),
     }
+    if fields:
+        for k, v in r.getheaders():
+            if k.lower() == "www-authenticate" or k.lower().startswith("x-"):
+                out[k.lower()] = v
     try:
         out["json"] = json.loads(raw) if raw else None
     except ValueError:
@@ -297,7 +346,7 @@ def run(base, cases):
     results = {}
     for name, method, path, headers, body in cases:
         try:
-            results[name] = request(base, method, path, headers, body)
+            results[name] = request(base, method, path, headers, body, cases is DEP_CASES)
         except OSError as e:
             raise SystemExit(f"FAIL {name}: {type(e).__name__}: {e}") from e
     results["openapi"] = request(base, "GET", "/openapi.json", {}, None)
@@ -363,7 +412,7 @@ def main():
         if want.get("allow"):
             want["allow"] = methods(want["allow"])
         note = ""
-        different = DIFFERENT_INPUTS if cases is INPUT_CASES else DIFFERENT
+        different = DIFFERENT_INPUTS if cases is INPUT_CASES else (DIFFERENT_DEPS if cases is DEP_CASES else DIFFERENT)
         if name in different and "--exact" not in args:
             want.update(different[name][0])
             note = f" (differs on purpose: {different[name][1]})"

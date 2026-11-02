@@ -245,7 +245,7 @@ return `None`).
 | `Form[T]` | the form field named like the field, from an urlencoded or multipart body (its text parts); an empty value is absent, as in FastAPI. A route's form fields are its body: no `Body` with them |
 | `File[T]` | the multipart body's file part named like the field: `T` is an `UploadFile`, a `List` of them, an `Optional` one, or the bytes, `List[UInt8]` (a text part's too) |
 | `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
-| `Depends[T]` | `T.resolve(req)`, where `T` implements `Dependency` |
+| `Depends[T]` | a dependency's value: `T.resolve(req)` for a `Dependency`; for `Inputs`, `T` itself with its inputs filled; for a `Resolver`, `T.resolve()` (below) |
 | `State[T]` | the worker's copy of the application state; `self.store[]` |
 | `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
 
@@ -335,6 +335,74 @@ struct Token(Dependency):
 A dependency that raises stops the request with its error, over the
 inputs' 422, as FastAPI's does. The route's dependencies resolve in the
 order of its fields.
+
+**Dependencies with inputs** are FastAPI's dependency functions and class
+dependencies. Their fields are inputs, as a route's are: `Path`, `Query`,
+`Header`, `Cookie`, `Form` and `File` inputs, other `Depends`, `State`,
+and the `Request` or the `Response`.
+
+```mojo
+struct Page(Inputs):                  # FastAPI's class dependency, Depends()
+    var limit: Query[Int, default="10", le=100]
+    var offset: Query[Int, default="0"]
+
+
+struct Token(Resolver):               # a dependency function
+    comptime Out = String
+    var x_token: Header[String]
+
+    def resolve(self) raises -> String:
+        if self.x_token.value == "bad":
+            raise HTTPException(401, "Invalid token", headers=[("WWW-Authenticate", "Bearer")])
+        return self.x_token.value.copy()
+
+
+struct CurrentUser(Resolver):
+    comptime Out = User
+    var token: Depends[Token]         # nested
+    var lang: Cookie[String, default="en"]
+
+    def resolve(self) raises -> User:
+        return User(String(self.token.value, ":", self.lang.value))
+
+
+struct ListItems(Route):
+    comptime Out = Listed
+    var page: Depends[Page]           # self.page.value.limit.value
+    var user: Depends[CurrentUser]    # self.user.value: a User
+    ...
+```
+
+- **The three kinds:**
+  - **`Inputs`:** the value is the struct, filled.
+  - **`Resolver`:** the value is `resolve()`'s, typed `Out`.
+  - **`AsyncResolver`:** the same, but `__async def resolve(self)` may
+    wait.
+- **Order:** a route's dependencies resolve depth-first, in field order,
+  before the route's own inputs are read.
+- **Errors:**
+  - A dependency whose inputs (or whose own dependencies) fail doesn't
+    resolve. Its errors join the 422 ahead of the route's own, which come
+    by source: path, query, header, cookie, then the body's. This is
+    FastAPI's order.
+  - A dependency that raises answers the request at once, over the 422
+    errors gathered so far.
+- **Once per request:** each dependency runs at most once per request,
+  however many routes' fields and dependencies use it. Each field gets a
+  copy of its value: a value to be shared mutably holds a reference
+  (`ArcPointer`), or lives in `State`.
+- **Async ones, at any depth:** an `AsyncResolver` or `AsyncDependency`
+  anywhere in the tree serves the route as an async one. Each `resolve`
+  runs as a task of its own, joined, and a client that leaves cancels it
+  at its next wait.
+- **In the document:** dependencies' parameters join the route's, the
+  route's own first, then each dependency's once, grouped by source.
+  Their form fields join the route's form body.
+- **Not yet:** a JSON `Body` input in a dependency (a route's body is its
+  own), which doesn't compile.
+
+**`HTTPException(status, detail, headers=[...])`** sends those fields with
+its response, as FastAPI's `headers=` does.
 
 **An `AsyncDependency`** waits, as FastAPI's `async def` dependency does:
 
@@ -486,6 +554,21 @@ A second suite, **inputs** (`--suite inputs`, 93 requests), checks
 
 The ASGI checks run it against FastAPI itself through the bridge too.
 
+A third suite, **deps** (`--suite deps`, 22 requests), checks
+[tests/api/deps_server.mojo](../tests/api/deps_server.mojo) against
+[tests/api/fastapi_deps_app.py](../tests/api/fastapi_deps_app.py):
+- dependencies with inputs, nested three deep, with an async one under a
+  sync one;
+- their errors' order, and a raise over earlier errors;
+- one run per request;
+- a dependency that sets a response field;
+- a form dependency;
+- a path input in a dependency;
+- `HTTPException` headers;
+- the document.
+
+It compares `WWW-Authenticate` and `X-` fields too.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -508,6 +591,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path, with HEAD where there's GET (compared as a set) |
+| a dependency used twice in a route's tree, with an error | the error once per use | the error once: a dependency is checked once per request |
 
 ## The same API on mojo-native-http
 
@@ -526,6 +610,7 @@ it too. What the two share, as of 2026-11-02:
 | `AsyncDependency` | yes (2026-11-01): each `resolve` runs as a task of its own, joined | yes: awaited directly |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
 | `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
+| `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an

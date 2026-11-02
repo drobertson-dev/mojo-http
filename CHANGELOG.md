@@ -99,6 +99,18 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Pydantic reads them, Unix timestamps included, and checked against 394
   of its answers; cookies as Starlette parses them. A second suite of 87
   requests checks them against FastAPI.
+- Dependencies with inputs, as FastAPI's dependency functions and class
+  dependencies:
+  - **The kinds:** `Inputs` (the struct itself, filled), `Resolver` (its
+    `resolve()`) and `AsyncResolver`. Their fields are inputs, and they
+    nest.
+  - **Resolution:** depth-first, before the route's own inputs, each at
+    most once per request.
+  - **Errors:** in FastAPI's order (a dependency's first, then the
+    route's by source); a raise wins over the 422.
+  - **The document:** their parameters and form fields are in it.
+  - **Checked:** a third `api-check` suite of 22 requests, against
+    FastAPI. `HTTPException` takes `headers=`.
 - `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->
   Out` and `__async def resolve(req) raises -> Self`, as in
   mojo-native-http. On the stock compiler each runs as a task of its own,

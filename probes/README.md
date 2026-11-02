@@ -75,6 +75,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | c09_indirect_async_handler_table | Same error as c08, for the shapes a handler table needs: raising callees, owned `String` arguments, a table in a struct, spawning the returned coroutine on the mojo_http runtime, a million indirect awaits without growth |
 | c10_owned_arg_await | Awaiting a coroutine with an owned memory-only argument (`var String`, `var List`; a temporary, a moved local or a default), inlined or not -> `use of uninitialized value` (envelope rule 11). mojo-native-http's patches build it; their patch 0025 fixes the dead-storage read that came with that. Borrowed parameters build and are correct |
 | c11_raising_result_across_wait | (Mojo 1.2.0) An `Int` returned by a raising call, live after a later `__await` in a raising root -> `'pop.store' op failed to verify that pointer element type` (envelope rule 12; the standalone reduction of the "raising root ... then awaits" item below). mojo-native-http's patch 0005 builds it |
+| c12_associated_type_field | (Mojo 1.2.0) A field typed by a trait's associated type (`var value: Self.T.Out`) -> "use of uninitialized value" at its first use, at -O0 and -O3; mojo-native-http's toolchain too (it plans a repair). A type parameter defaulting to it (`V = T.Out`, `var value: Self.V`) builds: mojo_http.api's `Depends` uses that |
 
 c05 replaces `c05_same_call_both_arms`, which depended on the runtime's first
 `Channel.recv` API and stopped compiling for an unrelated reason once that API

@@ -1,0 +1,1119 @@
+{
+ "page, defaults": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "limit": 10,
+   "offset": 0,
+   "q": null
+  }
+ },
+ "page, given": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "limit": 5,
+   "offset": 2,
+   "q": 7
+  }
+ },
+ "page, the dependency's errors first": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "500",
+     "ctx": {
+      "le": 100
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "offset"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "y"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "errors by kind: path before query": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "thing_id"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "nested, header missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-token"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "nested, refused with a header": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Invalid token"
+  }
+ },
+ "nested, with a cookie": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "ana:fr",
+   "admin": false
+  }
+ },
+ "async below a route": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "root:en",
+   "admin": true
+  }
+ },
+ "sync over async, refused": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not an admin"
+  }
+ },
+ "sync over async": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "root:en",
+   "limit": 3
+  }
+ },
+ "a raise wins over earlier errors": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Invalid token"
+  }
+ },
+ "errors in resolution order": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "500",
+     "ctx": {
+      "le": 100
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-token"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "one run per request": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "same": true
+  }
+ },
+ "a dependency sets a header": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "x-dep": "seen",
+  "json": {
+   "ok": true
+  }
+ },
+ "form dependency": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "ana",
+   "remember": true
+  }
+ },
+ "form dependency, errors": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "String should have at least 3 characters",
+     "input": "no",
+     "ctx": {
+      "min_length": 3
+     }
+    }
+   ]
+  }
+ },
+ "form dependency, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "path in a dependency": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_id": 3,
+   "limit": 2,
+   "offset": 0
+  }
+ },
+ "path in a dependency, invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "path",
+      "user_id"
+     ],
+     "msg": "Input should be greater than or equal to 1",
+     "input": "0",
+     "ctx": {
+      "ge": 1
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "shared dependency, errors once": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-token"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-token"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "shared dependency": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "ana:en",
+   "token": "ana"
+  }
+ },
+ "HTTPException headers": {
+  "status": 418,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "x-reason": "tea",
+  "json": {
+   "detail": "I'm a teapot"
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Dependencies",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/items": {
+     "get": {
+      "summary": "List Items",
+      "operationId": "list_items_items_get",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Q"
+        }
+       },
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "default": 10,
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "default": 0,
+         "title": "Offset"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Listed"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/things/{thing_id}": {
+     "get": {
+      "summary": "Read Thing",
+      "operationId": "read_thing_things__thing_id__get",
+      "parameters": [
+       {
+        "name": "thing_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Thing Id"
+        }
+       },
+       {
+        "name": "q",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Q"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Thing"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/me": {
+     "get": {
+      "summary": "Read Me",
+      "operationId": "read_me_me_get",
+      "parameters": [
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       },
+       {
+        "name": "lang",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "en",
+         "title": "Lang"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/User"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/me/slow": {
+     "get": {
+      "summary": "Read Me Slowly",
+      "operationId": "read_me_slowly_me_slow_get",
+      "parameters": [
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       },
+       {
+        "name": "lang",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "en",
+         "title": "Lang"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/User"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/admin": {
+     "get": {
+      "summary": "Read Admin",
+      "operationId": "read_admin_admin_get",
+      "parameters": [
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "default": 10,
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "default": 0,
+         "title": "Offset"
+        }
+       },
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       },
+       {
+        "name": "lang",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "en",
+         "title": "Lang"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Paged"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/stamps": {
+     "get": {
+      "summary": "Read Stamps",
+      "operationId": "read_stamps_stamps_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Same"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/marked": {
+     "get": {
+      "summary": "Read Marked",
+      "operationId": "read_marked_marked_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Flag"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/login": {
+     "post": {
+      "summary": "Log In",
+      "operationId": "log_in_login_post",
+      "requestBody": {
+       "content": {
+        "application/x-www-form-urlencoded": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_log_in_login_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Welcome"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/users/{user_id}/items": {
+     "get": {
+      "summary": "User Items",
+      "operationId": "user_items_users__user_id__items_get",
+      "parameters": [
+       {
+        "name": "user_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "minimum": 1,
+         "title": "User Id"
+        }
+       },
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "default": 10,
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "default": 0,
+         "title": "Offset"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Owned"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/twice": {
+     "get": {
+      "summary": "Read Twice",
+      "operationId": "read_twice_twice_get",
+      "parameters": [
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       },
+       {
+        "name": "lang",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "en",
+         "title": "Lang"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Pair"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/teapot": {
+     "get": {
+      "summary": "Read Teapot",
+      "operationId": "read_teapot_teapot_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Flag"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Body_log_in_login_post": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "minLength": 3,
+        "title": "Password"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember",
+        "default": false
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "password"
+      ],
+      "title": "Body_log_in_login_post"
+     },
+     "Flag": {
+      "properties": {
+       "ok": {
+        "type": "boolean",
+        "title": "Ok"
+       }
+      },
+      "type": "object",
+      "required": [
+       "ok"
+      ],
+      "title": "Flag"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Listed": {
+      "properties": {
+       "limit": {
+        "type": "integer",
+        "title": "Limit"
+       },
+       "offset": {
+        "type": "integer",
+        "title": "Offset"
+       },
+       "q": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Q"
+       }
+      },
+      "type": "object",
+      "required": [
+       "limit",
+       "offset"
+      ],
+      "title": "Listed"
+     },
+     "Owned": {
+      "properties": {
+       "user_id": {
+        "type": "integer",
+        "title": "User Id"
+       },
+       "limit": {
+        "type": "integer",
+        "title": "Limit"
+       },
+       "offset": {
+        "type": "integer",
+        "title": "Offset"
+       }
+      },
+      "type": "object",
+      "required": [
+       "user_id",
+       "limit",
+       "offset"
+      ],
+      "title": "Owned"
+     },
+     "Paged": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "limit": {
+        "type": "integer",
+        "title": "Limit"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "limit"
+      ],
+      "title": "Paged"
+     },
+     "Pair": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "token": {
+        "type": "string",
+        "title": "Token"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "token"
+      ],
+      "title": "Pair"
+     },
+     "Same": {
+      "properties": {
+       "same": {
+        "type": "boolean",
+        "title": "Same"
+       }
+      },
+      "type": "object",
+      "required": [
+       "same"
+      ],
+      "title": "Same"
+     },
+     "Thing": {
+      "properties": {
+       "thing_id": {
+        "type": "integer",
+        "title": "Thing Id"
+       },
+       "q": {
+        "type": "integer",
+        "title": "Q"
+       }
+      },
+      "type": "object",
+      "required": [
+       "thing_id",
+       "q"
+      ],
+      "title": "Thing"
+     },
+     "User": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "admin": {
+        "type": "boolean",
+        "title": "Admin"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "admin"
+      ],
+      "title": "User"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     },
+     "Welcome": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "remember"
+      ],
+      "title": "Welcome"
+     }
+    }
+   }
+  }
+ }
+}

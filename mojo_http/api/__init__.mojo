@@ -7,6 +7,7 @@ from mojo_http.http import Request, Response, serve, serve_tls
 from .api import (
     Api,
     AsyncDependency,
+    AsyncResolver,
     AsyncRoute,
     Body,
     Checked,
@@ -21,6 +22,7 @@ from .api import (
     HTTPException,
     Header,
     Input,
+    Inputs,
     IntChoice,
     IntEnum,
     IntOneOf,
@@ -29,6 +31,7 @@ from .api import (
     OneOf,
     Path,
     Query,
+    Resolver,
     Route,
     State,
     UploadFile,
