@@ -335,10 +335,27 @@ def scalars_near(ranges, rng, extra):
     return sorted(c for c in points if 0 <= c <= MAX and not 0xD800 <= c <= 0xDFFF)
 
 
+# The properties regex-syntax queries by value (`\p{gc=Lu}`), by their
+# keys in the corpus and the tables.
+VALUE_PROPERTIES = {"General_Category": "gc", "Script": "sc", "Script_Extensions": "scx", "Age": "age",
+                    "Grapheme_Cluster_Break": "gcb", "Word_Break": "wb", "Sentence_Break": "sb"}
+
+
 def check_tables(oracle, tables, perl, values, names, fold, rng):
     """Every table against Pydantic at its ends and random points; every
-    alias, in two spellings; every fold pair both ways."""
-    checked = {"tables": 0, "points": 0, "aliases": 0, "folds": 0}
+    property name alias and value alias, in several spellings (see
+    `aliases` in the result); every fold pair both ways. Nothing here but
+    the table points draws from `rng`, so the corpus after doesn't move."""
+    checked = {"tables": 0, "points": 0, "folds": 0}
+    aliases = {
+        "boolean_names": {"aliases": 0, "checks": 0,
+                          "spellings": "as listed, upper case, an Is prefix, the long form, the long form spaced"},
+        "value_property_names": {"aliases": 0, "values": 0, "checks": 0,
+                                 "spellings": "as listed, the long form, the long form in upper case, the long form spaced",
+                                 "with": "every value that has a table"},
+        "value_aliases": {"records": 0, "checks": 0, "spellings": "as listed, and upper case with spaces (compiles)"},
+        "unsupported_names": {"aliases": 0, "refused": 0, "form": "name=x"},
+    }
     queries = []
     for key, prefix in (("gc", "gc"), ("sc", "sc"), ("scx", "scx"), ("gcb", "gcb"), ("wb", "wb"), ("sb", "sb")):
         for name, ranges in tables[key].items():
@@ -372,20 +389,41 @@ def check_tables(oracle, tables, perl, values, names, fold, rng):
     sample = [0x41, 0x61, 0x3B1, 0x5D0, 0x627, 0x4E00, 0x1F600, 0x30, 0x660, 0x20, 0xA0, 0x10FFFF]
     def same_set(p, q):
         return all(oracle.match("^" + p + "$", chr(c)) == oracle.match("^" + q + "$", chr(c)) for c in sample)
+    def family_of(key):
+        return tables[key] if key != "gc" else dict(tables["gc"], Any=1, Assigned=1, ASCII=1)
     for alias, canon in names:
-        if canon not in tables["bool"]:
-            continue  # a property queried by value (gc=, sc=, ...)
-        for spelled in (alias, alias.upper(), "Is" + alias):
-            p = f"\\p{{{spelled}}}"
-            assert oracle.compile(p)[0] == "ok", p
-            assert same_set(p, f"\\p{{{canon}}}"), (p, canon)
-            checked["aliases"] += 1
+        if canon in tables["bool"]:
+            aliases["boolean_names"]["aliases"] += 1
+            for spelled in (alias, alias.upper(), "Is" + alias, canon, canon.replace("_", " ")):
+                p = f"\\p{{{spelled}}}"
+                assert oracle.compile(p)[0] == "ok", p
+                assert same_set(p, f"\\p{{{canon}}}"), (p, canon)
+                aliases["boolean_names"]["checks"] += 1
+        elif canon in VALUE_PROPERTIES:
+            # The property's own name, in each spelling, with each of its
+            # values against the key the corpus uses.
+            key = VALUE_PROPERTIES[canon]
+            aliases["value_property_names"]["aliases"] += 1
+            for value in sorted(family_of(key)):
+                for spelled in (alias, canon, canon.upper(), canon.replace("_", " ")):
+                    p = f"\\p{{{spelled}={value}}}"
+                    assert oracle.compile(p)[0] == "ok", p
+                    assert same_set(p, f"\\p{{{key}={value}}}"), (p, key, value)
+                    aliases["value_property_names"]["checks"] += 1
+        else:
+            # A property regex-syntax doesn't support (Block, Bidi_Class,
+            # ...): refused with a value. (Alone, some alias another value:
+            # Lowercase_Mapping's `lc` is also gc=LC.)
+            aliases["unsupported_names"]["aliases"] += 1
+            p = f"\\p{{{alias}=x}}"
+            assert oracle.compile(p)[0] == "syntax", p
+            aliases["unsupported_names"]["refused"] += 1
+    aliases["value_property_names"]["values"] = sum(len(family_of(k)) for k in set(VALUE_PROPERTIES.values()))
     for prop, vals in values.items():
-        key = {"General_Category": "gc", "Script": "sc", "Script_Extensions": "scx", "Age": "age",
-               "Grapheme_Cluster_Break": "gcb", "Word_Break": "wb", "Sentence_Break": "sb"}.get(prop)
+        key = VALUE_PROPERTIES.get(prop)
         if key is None:
             continue
-        family = tables[key] if key != "gc" else dict(tables["gc"], Any=1, Assigned=1, ASCII=1)
+        family = family_of(key)
         for alias, canon in vals:
             p, q = f"\\p{{{key}={alias}}}", f"\\p{{{key}={canon}}}"
             if canon not in family:
@@ -398,12 +436,14 @@ def check_tables(oracle, tables, perl, values, names, fold, rng):
             assert same_set(p, q), (p, q)
             spaced = f"\\p{{ {key} = {alias.upper()} }}"
             assert oracle.compile(spaced)[0] == "ok", spaced
-            checked["aliases"] += 1
+            aliases["value_aliases"]["records"] += 1
+            aliases["value_aliases"]["checks"] += 2
     for c, targets in fold:
         for t in targets:
             pc = "(?i)^" + esc(c) + "$"
             assert oracle.match(pc, chr(t)), f"(?i) U+{c:04X} should match U+{t:04X}"
             checked["folds"] += 1
+    checked["aliases"] = aliases
     return checked
 
 

@@ -15,7 +15,7 @@
   "python": "3.14.10",
   "seed": 59,
   "generated_patterns": 1500,
-  "generator_sha256": "db71237063ba3af71e2cf962d68b01f27f75b7cb3351db748ba198e40fa88b4a",
+  "generator_sha256": "1f8fc95755b177649fada74fa905513f3bd499cf37f714bdf51d20e60673501e",
   "rows": 8831,
   "rows_by_compile": {
     "ok": 8773,
@@ -35,7 +35,6 @@
   "checked_against_oracle": {
     "tables": 516,
     "points": 155621,
-    "aliases": 1237,
     "folds": 3034,
     "unreachable": [
       "InCB"
@@ -58,7 +57,31 @@
       "wb=E_Modifier",
       "wb=Glue_After_Zwj",
       "wb=Other"
-    ]
+    ],
+    "aliases": {
+      "boolean_names": {
+        "aliases": 121,
+        "checks": 605,
+        "spellings": "as listed, upper case, an Is prefix, the long form, the long form spaced"
+      },
+      "value_property_names": {
+        "aliases": 13,
+        "values": 452,
+        "checks": 3508,
+        "spellings": "as listed, the long form, the long form in upper case, the long form spaced",
+        "with": "every value that has a table"
+      },
+      "value_aliases": {
+        "records": 874,
+        "checks": 1748,
+        "spellings": "as listed, and upper case with spaces (compiles)"
+      },
+      "unsupported_names": {
+        "aliases": 137,
+        "refused": 137,
+        "form": "name=x"
+      }
+    }
   },
   "outputs": {
     "corpus.jsonl": "d428eda2f39c07931418a40cb7290754ca182c62f610517ba0bbde14ddb6b766",

@@ -6,6 +6,12 @@ NFA and the lazy DFA) answer differently from each other.
 
     pixi run regex-check          (builds the oracle, then runs this)
     python3 tests/regex/check.py build/fuzz/oracle [--show N]
+
+Compilation is compared exactly: `ok`, `syntax` and `size` must each be
+Pydantic's. A size refusal here where Pydantic compiles, or the reverse, is
+a size-limit difference (each core has its own limit, limits.jsonl): it is
+reported apart and fails the check, as nothing records one today. The
+oracle must exit with status 0 too.
 """
 import json
 import subprocess
@@ -29,26 +35,31 @@ def main():
         if not line:
             sys.exit(f"the oracle stopped on {row}")
         got = json.loads(line)
-        # A size refusal is per core: only syntax refusals must agree.
-        want_ok = row["compile"] == "ok"
-        if got["compile"] == "size" and row["compile"] == "size":
-            continue
-        if want_ok and got["compile"] == "ok" and got["engines_agree"] is False:
-            kinds["NFA and DFA disagree"] += 1
-            bad.append((row, got))
-            continue
-        if (got["compile"] == "ok") != want_ok or (want_ok and got["match"] != row["match"]):
-            kind = f"compile {row['compile']} vs {got['compile']}" if (got["compile"] == "ok") != want_ok else f"match {row['match']} vs {got['match']}"
+        want, have = row["compile"], got["compile"]
+        if want != have:
+            sized = {want, have} == {"ok", "size"}
+            kind = f"size-limit difference: Pydantic {want}, here {have}" if sized else f"compile {want} vs {have}"
             kinds[kind] += 1
             bad.append((row, got))
+            continue
+        if want != "ok":
+            continue  # the same refusal
+        if got["engines_agree"] is False:
+            kinds["NFA and DFA disagree"] += 1
+            bad.append((row, got))
+        elif got["match"] != row["match"]:
+            kinds[f"match {row['match']} vs {got['match']}"] += 1
+            bad.append((row, got))
     p.stdin.close()
-    p.wait()
+    status = p.wait()
     print(f"{len(rows) - len(bad)} of {len(rows)} rows agree with Pydantic")
+    if status != 0:
+        print(f"  the oracle exited with status {status}")
     for k, n in kinds.most_common():
         print(f"  {n:5d}  {k}")
     for row, got in bad[:show]:
         print("  ", json.dumps({"pattern": row["pattern"], "input": row["input"], "pydantic": [row["compile"], row["match"]], "ours": [got["compile"], got["match"], got["why"]]}, ensure_ascii=False))
-    sys.exit(1 if bad else 0)
+    sys.exit(1 if bad or status != 0 else 0)
 
 
 if __name__ == "__main__":
