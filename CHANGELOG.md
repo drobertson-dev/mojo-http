@@ -195,6 +195,20 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (finding C19, crasher c13) breaks a plain borrowed value of a
   register-passable type.
 
+**App- and router-wide dependencies** ([guide](docs/API.md))
+- **The calls:** `Api.depends[Depends[T]]()`, `ApiRouter(prefix=, tags=)`
+  with its own `depends`, and `Api.include[*Uses](router, prefix=, tags=)`.
+  These are FastAPI's `dependencies=` on the app, a router and an
+  inclusion, and `include_router`.
+- **The rule:** a route gets what was registered before it (the board's
+  N2). The run order is app's, inclusion's, router's, then the route's
+  own. A shared value resolves once, and their errors come first.
+- **The document:** the route's own parameters first, then theirs.
+  Prefixes and tags are concatenated. An async one serves the route async,
+  and overrides reach them.
+- **Checked** against FastAPI by an eighth `api-check` suite (9
+  requests), and by tests/api/test_app_deps.mojo.
+
 **Bodies in dependencies** ([guide](docs/API.md))
 - **A dependency may have a JSON `Body` input.** With several in a route's
   tree, or `Body[T, embed=True]`, the body is an object with a member per

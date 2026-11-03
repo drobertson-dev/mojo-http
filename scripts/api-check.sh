@@ -160,7 +160,7 @@ fi
 # tests/api/fastapi_overrides_app.py (dependency overrides); live with
 # REFERENCE=1.
 n=6
-for suite in deps auth cleanup overrides bodies; do
+for suite in deps auth cleanup overrides bodies routers; do
     # shellcheck disable=SC2086
     if mojo build -I . $FLAGS tests/api/${suite}_server.mojo -o "$CONF/${suite}_server" >"$LOGS/$suite-build.log" 2>&1; then
         perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
@@ -220,7 +220,7 @@ for suite in items inputs; do
         failed=$((failed + 1))
     fi
 done
-for log in api-server inputs-server deps-server auth-server cleanup-server overrides-server bodies-server; do
+for log in api-server inputs-server deps-server auth-server cleanup-server overrides-server bodies-server routers-server; do
     if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/$log.log" 2>/dev/null; then
         echo "FAIL $log.log:"
         grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/$log.log" | sed 's/^/       /'

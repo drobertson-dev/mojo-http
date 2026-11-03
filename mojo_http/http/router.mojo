@@ -84,6 +84,9 @@ struct Router(App):
     var _segs: List[Int]
     var _fallback: Endpoint
     var _not_allowed: Handler
+    var last_match: Int
+    """The index of the route `endpoint` last matched, or -1 (for
+    mojo_http.api, which keeps per-route data by it)."""
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
@@ -91,6 +94,7 @@ struct Router(App):
         self._segs = List[Int]()
         self._fallback = Endpoint.call(_not_found)
         self._not_allowed = _method_not_allowed
+        self.last_match = -1
 
     # ---------------------------------------------------------- building
 
@@ -277,9 +281,11 @@ struct Router(App):
                 continue
             if self._method_ok(k, mp, mn, head):
                 _ = self._match(k, p, n, req, True)
+                self.last_match = k
                 return self._routes[k].endpoint
             if other < 0:
                 other = k
+        self.last_match = -1
         if other >= 0:
             var r = self._routes[other]
             req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))

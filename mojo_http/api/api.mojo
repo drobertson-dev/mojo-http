@@ -717,7 +717,7 @@ def _serve[R: Route](req: Request, res: Response):
     request, then the error or the 422, or `handle` and its result as
     JSON."""
     var reg = _overrides_of(req)
-    var deps = _Deps(0, reg, _embedded_for[R](reg))
+    var deps = _Deps(0, reg, _embedded_for[R](reg), _extras_of(req))
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
@@ -732,6 +732,7 @@ def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) ->
     var ctx = Int(Pointer(to=deps))
     if _json_bodied[R](deps.overrides):
         _check_json_body(req, ctx)
+    _walk_extras(req, res, ctx)
     _walk[R](req, res, ctx)
     return _conclude[R](req, res, ctx)
 
@@ -748,6 +749,12 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     var code = __await _receive(req, spool)
     var ctx = _prepare_async(req, res, code, spool, _embedded_for[R](_overrides_of(req)), _json_bodied[R](_overrides_of(req)))
     if ctx != 0:
+        # Its app and router dependencies first, each in a task of its own.
+        var k = _next_extra(ctx)
+        while k >= 0:
+            var h = _spawn_extra(req, res, ctx, k)
+            _ = __await h^.join_linked()
+            k = _next_extra(ctx)
         _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
     var result = min(addr, 0)
@@ -823,6 +830,11 @@ struct _Deps(Movable):
     """The Api's overrides (a `List[_Override]`'s address), or 0."""
     var embed: Bool
     """The route's body is embedded: each body input reads its member."""
+    var extras: Int
+    """The route's app and router dependencies (a `List[_Extra]`'s
+    address), or 0."""
+    var extra_at: Int
+    """The next of them to resolve (`_next_extra`)."""
     var halted: Bool
     """The JSON body is malformed (checked before any dependency, as FastAPI
     parses it first): nothing more resolves, and its error is the 422's."""
@@ -834,7 +846,7 @@ struct _Deps(Movable):
     """The dependencies being resolved by name, key and lifetime: a stack.
     A replacement's value is stored under its original's."""
 
-    def __init__(out self, spool: Int, overrides: Int, embed: Bool = False):
+    def __init__(out self, spool: Int, overrides: Int, embed: Bool = False, extras: Int = 0):
         self.names = List[StaticString]()
         self.scope_keys = List[String]()
         self.values = List[Int]()
@@ -851,6 +863,8 @@ struct _Deps(Movable):
         self.embed = embed
         self.body_bad = False
         self.halted = False
+        self.extras = extras
+        self.extra_at = 0
         self.t_names = List[StaticString]()
         self.t_keys = List[String]()
         self.t_function = List[Bool]()
@@ -1910,6 +1924,188 @@ def _lifetimes_ok[T: AnyType, under_request: Bool]() -> Bool:
 
 
 
+# ------------------------------------------------------ app and router dependencies
+#
+# `Api.depends[U]()`, `ApiRouter.depends[U]()` and `Api.include[*Us]`
+# (FastAPI's `dependencies=` on the app, a router and an inclusion): uses of
+# dependencies (`Depends[T]`, `Security[T, ...]`, the types a route's
+# field would declare) whose values are discarded, resolved before a
+# route's own, app's first. Each is an `_Extra`, made when it is
+# registered: its functions over `_One[U]`, a one-field struct the walks
+# take as they take a route, and its document entries. A route keeps the
+# list it was added with (the rule of the board's N2: what was registered
+# before it), and a request reaches it through its `_Deps` (`extras`).
+
+
+struct _One[U: _Depending & Copyable & Deinitable]:
+    """One dependency use, to be walked as a route's fields are."""
+
+    var d: Self.U
+
+
+comptime _ExtraWalk = def(Request, Response, Int) thin -> None
+comptime _ExtraSpawn = def(Request, Response, Int) thin -> JoinHandle[Int]
+comptime _ExtraMaker = def(mut Schemas) thin -> _Extra
+
+
+struct _Extra(Copyable):
+    var name: StaticString
+    var walk: _ExtraWalk
+    """Resolved without waiting (`_walk`)."""
+    var spawn: _ExtraSpawn
+    """Resolved in a task of its own (`_walk_async`)."""
+    var free: _Free
+    var waits: _OvQuery
+    """With the overrides, whether it makes a route wait (or has an async
+    cleanup, or a form)."""
+    var check: _RouteCheck
+    var declared_async: Bool
+    var has_inputs: Bool
+    var param_sources: List[Int]
+    var param_keys: List[String]
+    var param_jsons: List[String]
+    var sec_names: List[String]
+    var sec_scopes: List[List[String]]
+    var sec_required: List[Bool]
+    var sec_entries: List[String]
+
+    def __init__(
+        out self,
+        name: StaticString,
+        walk: _ExtraWalk,
+        spawn: _ExtraSpawn,
+        free: _Free,
+        waits: _OvQuery,
+        check: _RouteCheck,
+        declared_async: Bool,
+        has_inputs: Bool,
+    ):
+        self.name = name
+        self.walk = walk
+        self.spawn = spawn
+        self.free = free
+        self.waits = waits
+        self.check = check
+        self.declared_async = declared_async
+        self.has_inputs = has_inputs
+        self.param_sources = List[Int]()
+        self.param_keys = List[String]()
+        self.param_jsons = List[String]()
+        self.sec_names = List[String]()
+        self.sec_scopes = List[List[String]]()
+        self.sec_required = List[Bool]()
+        self.sec_entries = List[String]()
+
+
+def _extra_of[U: _Depending & Copyable & Deinitable](mut s: Schemas) -> _Extra:
+    """The registered use U, as an `_Extra`, its document entries taken now
+    (its schemas join `s`)."""
+    comptime T = _One[U]
+    comptime assert not _has_form[T]() and not _has_body[T](), "mojo_http.api: an app or router dependency with Body, Form or File inputs isn't supported yet"
+    var e = _Extra(
+        reflect[U.Dep].base_name(),
+        _extra_walk[U],
+        _extra_spawn[U],
+        _free_deps[T],
+        _eff_needs_async[T],
+        _eff_check_tree[T],
+        _async_tree[T]() or _async_cleanup[T](),
+        _has_inputs[T](),
+    )
+    for source in [_PATH, _QUERY, _HEADER, _COOKIE]:
+        var keys = List[String]()
+        var jsons = List[String]()
+        _parameters[T](source, s, keys, jsons)
+        for k in range(len(keys)):
+            e.param_sources.append(source)
+            e.param_keys.append(keys[k].copy())
+            e.param_jsons.append(jsons[k].copy())
+    var doc = _SecurityDoc()
+    _security[T](doc, String())
+    e.sec_names = doc.names.copy()
+    e.sec_scopes = doc.scopes.copy()
+    e.sec_required = doc.required.copy()
+    e.sec_entries = doc.entries.copy()
+    return e^
+
+
+def _extra_walk[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int):
+    """`_walk`, for one that doesn't wait (a route with one that does is
+    served async, which spawns it)."""
+    comptime if _async_tree[_One[U]]():
+        _fail(ctx, String("mojo_http.api: ", reflect[U.Dep].base_name(), " waits, but was resolved without waiting"))
+    else:
+        _walk[_One[U]](req, res, ctx)
+
+
+def _extra_spawn[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int) -> JoinHandle[Int]:
+    return spawn(_extra_task[U](req, res, ctx))
+
+
+__async def _extra_task[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int) -> Int:
+    _ = __await _walk_async[_One[U]](req, res, ctx)
+    return 0
+
+
+comptime _ExtrasPtr = Pointer[List[_Extra], MutUntrackedOrigin]
+
+
+def _extras_of(req: Request) -> Int:
+    """The route's app and router dependencies (`Api.endpoint`), or 0."""
+    var p = req.param("*extras")
+    if p.byte_length() == 1:
+        return Int(p.unsafe_ptr())
+    return 0
+
+
+@no_inline
+def _walk_extras(req: Request, res: Response, ctx: Int):
+    """A synchronous route's app and router dependencies, in order."""
+    var e = _deps(ctx)[].extras
+    if e == 0:
+        return
+    var l = _ExtrasPtr(unsafe_from_address=e)
+    for k in range(len(l[])):
+        l[][k].walk(req, res, ctx)
+
+
+@no_inline
+def _next_extra(ctx: Int) -> Int:
+    """The next app or router dependency for `_serve_async` to resolve, or
+    -1 (the index lives on the `_Deps`: no counter is carried across a
+    wait)."""
+    var c = _deps(ctx)
+    if c[].extras == 0:
+        return -1
+    var l = _ExtrasPtr(unsafe_from_address=c[].extras)
+    if c[].extra_at >= len(l[]):
+        return -1
+    c[].extra_at += 1
+    return c[].extra_at - 1
+
+
+@no_inline
+def _spawn_extra(req: Request, res: Response, ctx: Int, k: Int) -> JoinHandle[Int]:
+    return _ExtrasPtr(unsafe_from_address=_deps(ctx)[].extras)[][k].spawn(req, res, ctx)
+
+
+@no_inline
+def _free_extras(ctx: Int):
+    var e = _deps(ctx)[].extras
+    if e == 0:
+        return
+    var l = _ExtrasPtr(unsafe_from_address=e)
+    for k in range(len(l[])):
+        l[][k].free(ctx)
+
+
+def _free_route_deps[R: AnyType](ctx: Int):
+    """A route's dependencies' values: its app and router dependencies',
+    then its own."""
+    _free_extras(ctx)
+    _free_deps[R](ctx)
+
+
 # --------------------------------------------------------------- overrides
 #
 # `Api.override[T, U]()`, FastAPI's `app.dependency_overrides[t] = u` (the
@@ -2366,7 +2562,7 @@ def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bo
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
     var ctx = unsafe_alloc[_Deps](1)
-    ctx.unsafe_write(_Deps(spool, _overrides_of(req), embed))
+    ctx.unsafe_write(_Deps(spool, _overrides_of(req), embed, _extras_of(req)))
     if bodied:
         _check_json_body(req, Int(ctx))
     return Int(ctx)
@@ -2379,14 +2575,14 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
     422), 0; or ERR_CANCELLED when the client left."""
     var c = _deps(ctx)
     if c[].halted and not req.context().cancelled():
-        _free_deps[R](ctx)
+        _free_route_deps[R](ctx)
         res.status(422)
         var detail = detail_json(c[].errors)
         _note(req, Ending(True, False, 422, detail.copy(), False))
         _send_json(res, detail)
         return 0
     if c[].failed or req.context().cancelled():
-        _free_deps[R](ctx)
+        _free_route_deps[R](ctx)
         if req.context().cancelled():
             _note(req, Ending(True, True, 0, String("cancelled"), False))
             return ERR_CANCELLED
@@ -2398,21 +2594,21 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
     try:
         complete = _fill[R](req, res, ctx, Int(slot))
     except e:
-        _free_deps[R](ctx)
+        _free_route_deps[R](ctx)
         slot.unsafe_free()
         _note(req, _ending_of(String(e), False, False))
         _send_error(res, String(e), reflect[R].base_name())
         return 0
     if not complete or len(c[].errors) > 0:
         _drop_filled[R](Int(slot), reflect[R].field_count(), ctx)
-        _free_deps[R](ctx)
+        _free_route_deps[R](ctx)
         slot.unsafe_free()
         res.status(422)
         var detail = detail_json(c[].errors)
         _note(req, Ending(True, False, 422, detail.copy(), False))
         _send_json(res, detail)
         return 0
-    _free_deps[R](ctx)
+    _free_route_deps[R](ctx)
     res.status(R.status)
     return Int(slot)
 
@@ -4056,40 +4252,41 @@ def _required[FT: Input]() -> Bool:
     return kind[FT.Value]() != K_OPTIONAL
 
 
-def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String, mut seen: List[String]):
+def _parameters[R: AnyType](source: Int, mut s: Schemas, mut keys: List[String], mut jsons: List[String], own: Bool = True, deps: Bool = True):
     """The document's parameters of one source (path, query, header or
-    cookie): R's own, then its dependencies', depth-first, each name once
-    (FastAPI's order)."""
+    cookie): R's own, then its dependencies', depth-first, each once
+    (FastAPI's order); `keys` (`where:name`) are those seen so far, and
+    `jsons` the parameter objects, in order. `own` and `deps` choose the
+    parts (a route's app and router dependencies go between them)."""
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
         comptime FT = types[i]
         comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
             comptime if FT.source == _PATH or FT.source == _QUERY or FT.source == _HEADER or FT.source == _COOKIE:
-                if FT.source == source:
+                if own and FT.source == source:
                     var name = materialize[names[i]]()
                     var shown = header_name(name) if source == _HEADER else String(name)
                     var where = "path" if source == _PATH else (
                         "query" if source == _QUERY else ("header" if source == _HEADER else "cookie")
                     )
                     var key = String(where, ":", shown)
-                    if key not in seen:
-                        seen.append(key^)
+                    if key not in keys:
+                        keys.append(key^)
                         var required = source == _PATH or _required[FT]()
                         var sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
                         sch = with_default(sch, default_json[FT, FT.Value]())
-                        if out.byte_length() > 0:
-                            out += ","
-                        out += String(
+                        jsons.append(String(
                             '{"name":', quote(shown), ',"in":"', where, '","required":',
                             "true" if required else "false",
                             ',"schema":', with_title(sch, title(shown)), "}",
-                        )
-    comptime for i in range(reflect[R].field_count()):
-        comptime FT = types[i]
-        comptime if conforms_to(FT, _Depending):
-            comptime if _with_inputs[FT.Dep]():
-                _parameters[FT.Dep](source, s, out, seen)
+                        ))
+    if deps:
+        comptime for i in range(reflect[R].field_count()):
+            comptime FT = types[i]
+            comptime if conforms_to(FT, _Depending):
+                comptime if _with_inputs[FT.Dep]():
+                    _parameters[FT.Dep](source, s, keys, jsons)
 
 
 comptime _BINARY = '{"type":"string","contentMediaType":"application/octet-stream"}'
@@ -4246,8 +4443,11 @@ def _security[T: AnyType](mut doc: _SecurityDoc, scopes: String):
                     _security[D](doc, child)
 
 
-def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, security: StringSpan, mut s: Schemas) -> String:
-    """The document's operation object for route R."""
+def _operation[R: _RouteMetadata](
+    method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, security: StringSpan, mut s: Schemas, extras: List[_Extra]
+) -> String:
+    """The document's operation object for route R, with its app and router
+    dependencies (`extras`)."""
     var name = String(reflect[R].base_name())
     var out = String("{")
     if tags.byte_length() > 0:
@@ -4269,13 +4469,22 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
     out += String(',"operationId":', quote(op_id))
     if security.byte_length() > 0:
         out += String(',"security":[', security, "]")
-    var params = String()
-    var seen = List[String]()
-    _parameters[R](_PATH, s, params, seen)
-    _parameters[R](_QUERY, s, params, seen)
-    _parameters[R](_HEADER, s, params, seen)
-    _parameters[R](_COOKIE, s, params, seen)
-    if params.byte_length() > 0:
+    var keys = List[String]()
+    var jsons = List[String]()
+    for source in [_PATH, _QUERY, _HEADER, _COOKIE]:
+        # The route's own, its app and router dependencies' (in their
+        # order), then its own dependencies': FastAPI's.
+        _parameters[R](source, s, keys, jsons, deps=False)
+        for e in extras:
+            for j in range(len(e.param_keys)):
+                if e.param_sources[j] == source and e.param_keys[j] not in keys:
+                    keys.append(e.param_keys[j].copy())
+                    jsons.append(e.param_jsons[j].copy())
+        _parameters[R](source, s, keys, jsons, own=False)
+    if len(jsons) > 0:
+        var params = String()
+        for k in range(len(jsons)):
+            params += String("," if k > 0 else "", jsons[k])
         out += String(',"parameters":[', params, "]")
     out += _form_body[R](op_id, s)
     out += _json_body[R](op_id, s)
@@ -4288,10 +4497,105 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
             var response = with_title(schema[R.Out](s), title(String("Response_", op_id)))
             out += String(',"content":{"application/json":{"schema":', response, "}}")
     out += "}"
-    if _has_inputs[R]():
+    var inputs = _has_inputs[R]()
+    for e in extras:
+        inputs = inputs or e.has_inputs
+    if inputs:
         out += ',"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}'
     out += "}}"
     return out^
+
+
+def _joined_tags(a: StringSpan, b: StringSpan) -> String:
+    """Two comma-separated tag lists, `a`'s first."""
+    if a.byte_length() == 0:
+        return String(b)
+    if b.byte_length() == 0:
+        return String(a)
+    return String(a, ",", b)
+
+
+struct _Pending[S: Copyable & Deinitable](Copyable):
+    """A route an `ApiRouter` holds until it's included: how to add it, and
+    how many of the router's dependencies were registered before it."""
+
+    var method: String
+    var path: String
+    var summary: String
+    var tags: String
+    var extras: Int
+    var register: def(mut Api[Self.S], String, String, String, String, List[_Extra]) thin -> None
+
+    def __init__(
+        out self,
+        var method: String,
+        var path: String,
+        var summary: String,
+        var tags: String,
+        extras: Int,
+        register: def(mut Api[Self.S], String, String, String, String, List[_Extra]) thin -> None,
+    ):
+        self.method = method^
+        self.path = path^
+        self.summary = summary^
+        self.tags = tags^
+        self.extras = extras
+        self.register = register
+
+
+def _register_route[S: Copyable & Deinitable, R: _RouteMetadata](
+    mut api: Api[S], method: String, path: String, summary: String, tags: String, extras: List[_Extra]
+):
+    api._add[R](method, path, summary, tags, extras)
+
+
+struct ApiRouter[S: Copyable & Deinitable = NoState](Movable):
+    """FastAPI's `APIRouter`: routes under a prefix, with tags and
+    dependencies, added to an `Api` by `include` (`Api[S]`'s state type).
+
+        var items = ApiRouter(prefix="/items", tags="items")
+        items.depends[Depends[VerifyKey]]()
+        items.get[ListItems]("/")
+        api.include(items^, prefix="/v1")"""
+
+    var prefix: String
+    var tags: String
+    var _makers: List[_ExtraMaker]
+    var _pending: List[_Pending[Self.S]]
+
+    def __init__(out self, *, prefix: StringSpan = "", tags: StringSpan = ""):
+        self.prefix = String(prefix)
+        self.tags = String(tags)
+        self._makers = List[_ExtraMaker]()
+        self._pending = List[_Pending[Self.S]]()
+
+    def depends[U: _Depending & Copyable & Deinitable](mut self):
+        """FastAPI's `APIRouter(dependencies=[...])`: U runs, its value
+        discarded, before each route added to this router after this (after
+        the app's and the inclusion's)."""
+        comptime if not _lifetimes_ok[_One[U], False]():
+            abort(String("mojo_http.api: ", reflect[U.Dep].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+        self._makers.append(_extra_of[U])
+
+    def add[R: _RouteMetadata](mut self, method: StringSpan, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self._pending.append(
+            _Pending[Self.S](String(method), String(path), String(summary), String(tags), len(self._makers), _register_route[Self.S, R])
+        )
+
+    def get[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self.add[R]("GET", path, summary=summary, tags=tags)
+
+    def post[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self.add[R]("POST", path, summary=summary, tags=tags)
+
+    def put[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self.add[R]("PUT", path, summary=summary, tags=tags)
+
+    def patch[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self.add[R]("PATCH", path, summary=summary, tags=tags)
+
+    def delete[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
+        self.add[R]("DELETE", path, summary=summary, tags=tags)
 
 
 comptime _RouteCheck = def(Int, Int, Bool, StringSpan) thin -> String
@@ -4309,8 +4613,20 @@ struct _ApiRoute(Copyable):
     var alt: Endpoint
     var check: _RouteCheck
     var needs_async: _OvQuery
+    var extras: List[_Extra]
+    """Its app and router dependencies (the request's `*extras`)."""
 
-    def __init__(out self, index: Int, name: StaticString, var path: String, served_async: Bool, alt: Endpoint, check: _RouteCheck, needs_async: _OvQuery):
+    def __init__(
+        out self,
+        index: Int,
+        name: StaticString,
+        var path: String,
+        served_async: Bool,
+        alt: Endpoint,
+        check: _RouteCheck,
+        needs_async: _OvQuery,
+        var extras: List[_Extra],
+    ):
         self.index = index
         self.name = name
         self.path = path^
@@ -4318,6 +4634,7 @@ struct _ApiRoute(Copyable):
         self.alt = alt
         self.check = check
         self.needs_async = needs_async
+        self.extras = extras^
 
 
 struct Api[S: Copyable & Deinitable = NoState](App):
@@ -4351,6 +4668,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     var _overrides: List[_Override]
     var _routes: List[_ApiRoute]
     """What `start` needs of each route, for the overrides."""
+    var _route_at: List[Int]
+    """By router index: the route's place in `_routes`, or -1."""
+    var _extras: List[_Extra]
+    """The app's dependencies (`depends`), for the routes added after."""
     var _scheme_names: List[String]
     var _scheme_entries: List[String]
     """The routes' security schemes: `securitySchemes`."""
@@ -4378,6 +4699,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self._ops = List[String]()
         self._overrides = List[_Override]()
         self._routes = List[_ApiRoute]()
+        self._route_at = List[Int]()
+        self._extras = List[_Extra]()
         self._scheme_names = List[String]()
         self._scheme_entries = List[String]()
         self._schemas = Schemas()
@@ -4391,7 +4714,13 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     def add[R: _RouteMetadata](mut self, method: StringSpan, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         """Route `method` requests for `path` (FastAPI's syntax:
         `/items/{item_id}`, `/files/{rest:path}`) to R. `tags` is a
-        comma-separated list, for the document."""
+        comma-separated list, for the document. The app's dependencies
+        registered so far (`depends`) run before R's."""
+        var extras = self._extras.copy()
+        self._add[R](method, path, summary, tags, extras)
+
+    def _add[R: _RouteMetadata](mut self, method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, extras: List[_Extra]):
+        """`add`, with the app and router dependencies to run first."""
         var bodies = 0
         var forms = 0
         self._check[R, True](path, bodies, forms)
@@ -4399,16 +4728,34 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
         comptime if not _lifetimes_ok[R, False]():
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+        var extras_wait = False
+        for e in extras:
+            extras_wait = extras_wait or e.declared_async
+            for k in range(len(e.param_keys)):
+                if e.param_sources[k] == _PATH:
+                    var name = String(e.param_keys[k][byte = 5:])
+                    if String("{", name, "}") not in path and String("{", name, ":") not in path:
+                        abort(String("mojo_http.api: ", e.name, " (a dependency of ", reflect[R].base_name(), ") has a path input ", name, ", but ", path, " has no {", name, "}"))
         var index = self.router.route_count()
         comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R]))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy()))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
-            self.router.route(method, router_pattern(path), _serve[R])
+            if extras_wait:
+                # An app or router dependency waits: served async.
+                self.router.route[_serve_async[R]](method, router_pattern(path))
+            else:
+                self.router.route(method, router_pattern(path), _serve[R])
             # Served async instead if an override in it waits (`start`).
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), False, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R]))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), extras_wait, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy()))
+        while len(self._route_at) <= index:
+            self._route_at.append(-1)
+        self._route_at[index] = len(self._routes) - 1
         var doc = _SecurityDoc()
+        for e in extras:
+            for k in range(len(e.sec_names)):
+                doc.add(e.sec_names[k].copy(), e.sec_scopes[k].copy(), e.sec_required[k], e.sec_entries[k].copy())
         _security[R](doc, String())
         comptime if R.anonymous:
             if doc.count(True) > 0:
@@ -4421,9 +4768,45 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                 self._scheme_entries.append(doc.entries[k].copy())
         self._ops.append(document_path(path))
         self._ops.append(String(method).lower())
-        self._ops.append(_operation[R](method, document_path(path), summary, tags, doc.json(R.anonymous), self._schemas))
-        if _has_inputs[R]():
+        self._ops.append(_operation[R](method, document_path(path), summary, tags, doc.json(R.anonymous), self._schemas, extras))
+        var inputs = _has_inputs[R]()
+        for e in extras:
+            inputs = inputs or e.has_inputs
+        if inputs:
             self._validation = True
+
+    # --------------------------------------------- app and router dependencies
+
+    def depends[U: _Depending & Copyable & Deinitable](mut self):
+        """FastAPI's `FastAPI(dependencies=[...])`: U (`Depends[T]`, or
+        `Security[T, "scope"]`, as a route's field would declare it) is
+        resolved, and its value discarded, before each route added after
+        this, and each router included after this. Several run in the order
+        given. Its cleanup, scope and caching are a field's."""
+        comptime if not _lifetimes_ok[_One[U], False]():
+            abort(String("mojo_http.api: ", reflect[U.Dep].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+        self._extras.append(_extra_of[U](self._schemas))
+
+    def include[*Uses: _Depending & Copyable & Deinitable](mut self, var router: ApiRouter[Self.S], prefix: StringSpan = "", tags: StringSpan = ""):
+        """FastAPI's `app.include_router`: the router's routes, under
+        `prefix`, with `tags` before theirs. Each runs the app's
+        dependencies registered so far, then `Uses` (this inclusion's),
+        then the router's registered before it was added."""
+        var mine = self._extras.copy()
+        comptime for i in range(len(Uses)):
+            comptime if not _lifetimes_ok[_One[Uses[i]], False]():
+                abort(String("mojo_http.api: ", reflect[Uses[i].Dep].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+            mine.append(_extra_of[Uses[i]](self._schemas))
+        var its = List[_Extra]()
+        for k in range(len(router._makers)):
+            its.append(router._makers[k](self._schemas))
+        for k in range(len(router._pending)):
+            ref p = router._pending[k]
+            var extras = mine.copy()
+            for j in range(p.extras):
+                extras.append(its[j].copy())
+            var all_tags = _joined_tags(_joined_tags(String(tags), router.tags), p.tags)
+            p.register(self, p.method, String(prefix, router.prefix, p.path), p.summary, all_tags, extras)
 
     def _check[T: AnyType, route: Bool](self, path: StringSpan, mut bodies: Int, mut forms: Int, paths: Bool = True):
         """T's inputs, then its dependencies': each default a valid value,
@@ -4532,7 +4915,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             var reg = Int(Pointer(to=self._overrides))
             for k in range(len(self._routes)):
                 ref r = self._routes[k]
-                if not r.served_async and r.needs_async(reg):
+                var waits = r.needs_async(reg)
+                for e in r.extras:
+                    waits = waits or e.waits(reg)
+                if not r.served_async and waits:
                     self.router.set_endpoint(r.index, r.alt)
 
     def _override_problem(self) -> String:
@@ -4542,6 +4928,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         for k in range(len(self._routes)):
             ref r = self._routes[k]
             var err = _effective_problem(r.check, reg, r.path)
+            for e in r.extras:
+                if err.byte_length() == 0:
+                    err = _effective_problem(e.check, reg, r.path)
             if err.byte_length() > 0:
                 return String(r.name, " (", r.path, "), with its overrides: ", err)
         return String()
@@ -4612,4 +5001,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             if self.docs_url.byte_length() > 0 and self.swagger_ui_oauth2_redirect_url.byte_length() > 0 and p == self.swagger_ui_oauth2_redirect_url:
                 req.add_param("*page", self._redirect_page)
                 return Endpoint.call(_serve_page)
-        return self.router.endpoint(req)
+        var ep = self.router.endpoint(req)
+        var k = self.router.last_match
+        if k >= 0 and k < len(self._route_at) and self._route_at[k] >= 0:
+            ref r = self._routes[self._route_at[k]]
+            if len(r.extras) > 0:
+                req.add_param("*extras", span(Int(Pointer(to=r.extras)), 1))
+        return ep

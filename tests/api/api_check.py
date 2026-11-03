@@ -37,6 +37,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the bodies suite: tests/api/bodies_server.mojo against
         tests/api/fastapi_bodies_app.py (fastapi_bodies_expected.json):
         JSON Body inputs in dependencies, alone or embedded
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite routers
+        the routers suite: tests/api/routers_server.mojo against
+        tests/api/fastapi_routers_app.py (fastapi_routers_expected.json):
+        app, router and inclusion dependencies, prefixes and tags
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -540,6 +544,19 @@ DIFFERENT_BODIES = {
     ),
 }
 
+# The routers suite (--suite routers): tests/api/routers_server.mojo against
+# tests/api/fastapi_routers_app.py (fastapi_routers_expected.json). Each
+# request is followed by GET /log, which runs the app's dependencies too.
+APP_OK = {"X-App": "ok"}
+ROUTER_CASES = [("start", "GET", "/log", APP_OK, None)]
+for _name, _path, _headers in [
+    ("their order, a shared value once", "/inc/r/x?q=1", APP_OK),
+    ("an app dependency refuses", "/inc/r/x", {"X-App": "bad"}),
+    ("their errors first, the others still run", "/inc/r/x?q=z", {}),
+    ("the route's own errors after theirs", "/inc/r/x?q=z", {"X-Router": "r"}),
+]:
+    ROUTER_CASES += [(_name, "GET", _path, _headers, None), (_name + ", log", "GET", "/log", APP_OK, None)]
+
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
@@ -548,6 +565,7 @@ SUITES = {
     "cleanup": (CLEANUP_CASES, "fastapi_cleanup_expected.json"),
     "overrides": (OVERRIDE_CASES, "fastapi_overrides_expected.json"),
     "bodies": (BODY_CASES, "fastapi_bodies_expected.json"),
+    "routers": (ROUTER_CASES, "fastapi_routers_expected.json"),
 }
 
 

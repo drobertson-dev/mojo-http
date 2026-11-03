@@ -532,6 +532,36 @@ struct Transfer(Route):
 - **A graceful shutdown waits** for the cleanups still running, within its
   grace period.
 
+**App- and router-wide dependencies** are FastAPI's `dependencies=` on the
+app, a router (`APIRouter`) and an inclusion (`include_router`):
+
+```mojo
+var api = Api(title="Shop")
+api.depends[Depends[VerifyToken]]()        # the type a field would declare
+var items = ApiRouter(prefix="/items", tags="items")
+items.depends[Security[CurrentUser, "items"]]()
+items.get[ListItems]("/")                  # GET /v1/items/
+api.include[Depends[Audit]](items^, prefix="/v1", tags="v1")
+```
+
+- **What they are:** uses of dependencies whose values are discarded, as a
+  route's unused `Depends` field is. Each is `Depends[T]` or
+  `Security[T, ...]`, so its cleanup scope and OAuth scopes are given as a
+  field's would be.
+- **When they apply:** a route gets the app's registered before it is
+  added or its router included, then the inclusion's, then its router's
+  registered before it. Nothing already added changes.
+- **Order:** they run before the route's own dependencies: app's, the
+  inclusion's, the router's, each in the order given. A value one shares
+  with the route resolves once; their errors come before the route's own,
+  and one that raises stops the request.
+- **The document:** the route's own parameters first, then theirs, then
+  its dependencies'. The tags are concatenated (inclusion, router,
+  route), and so are the prefixes.
+- **Async ones** serve the route async. Overrides reach them.
+- **Not yet:** one with `Body`, `Form` or `File` inputs, which doesn't
+  compile.
+
 **Overrides** are FastAPI's `app.dependency_overrides`, for tests:
 
 ```mojo
@@ -872,6 +902,16 @@ cases:
 - `embed=True` alone;
 - the document's `Body_` schemas.
 
+An eighth, **routers** (`--suite routers`, 9 requests), checks
+[tests/api/routers_server.mojo](../tests/api/routers_server.mojo) against
+[tests/api/fastapi_routers_app.py](../tests/api/fastapi_routers_app.py),
+each request followed by `GET /log`. The cases:
+- the order of the app's, the inclusion's, the router's and the route's
+  dependencies, with a value shared once;
+- an app dependency refusing;
+- their errors before the route's own, the others still running;
+- the document's parameters, tags and prefixes.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -924,6 +964,7 @@ it too. What the two share, as of 2026-11-02:
 | `pattern` as Pydantic's regular expressions, on inputs and `Field` | yes (2026-11-03) | agreed (handoffs 59-60): the shared corpus, an engine of its own |
 | Dependency cleanup: `Cleanup`, `AsyncCleanup`, `Ending`, `CleanupContext`, `scope="function"` | yes (2026-11-03) | agreed (handoffs 59-62); in |
 | Dependency overrides: `override[T, U]`, `clear_overrides` | yes (2026-11-03) | agreed (handoffs 59-60) |
+| `Body` in dependencies; `OAuth2AuthorizationCodeBearer`, `OpenIdConnect`, `/docs/oauth2-redirect`; app and router dependencies, `ApiRouter` | yes (2026-11-03) | agreed (handoff 63, the board's N2) |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -1000,7 +1041,6 @@ CPU per request.
   piece of the body (the page cache usually absorbs it).
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
-- **No app- or router-wide dependencies.**
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.
