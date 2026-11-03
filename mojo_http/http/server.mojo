@@ -51,6 +51,7 @@ from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_step, h2_stream_send, h2_tables_free
+from .compress import compress_buffered, compressor_free
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
     LINGER_BYTES,
@@ -273,6 +274,9 @@ struct ServerCtx(Movable):
     """The transport's listener-wide configuration (0 for plain TCP)."""
     var h2_tables: Int
     """HPACK tables (built by the first HTTP/2 connection), or 0."""
+    var gzip: Int
+    """The response compressor (made by the first response `Compress`
+    codes), or 0."""
     var args: Int
     """The server's `_ServeArgs` (for the shutdown grace period)."""
     var conns: List[Int]
@@ -319,6 +323,7 @@ struct ServerCtx(Movable):
         self.tx = tx
         self.tx_config = tx_config
         self.h2_tables = 0
+        self.gzip = 0
         self.args = args
         self.conns = List[Int]()
         self.holders = 1
@@ -494,6 +499,9 @@ struct Conn(Movable):
     """`Response.content_length` (-1: not declared)."""
     var file_got: Int
     """The bytes `Response.send_file` read for the write in progress."""
+    var compress_level: Int
+    """`Request.compress_response`'s level for this response (0: none)."""
+    var compress_min: Int
     var head_made: Bool
     """A response head was produced (else `ResponseInfo.status` is 0)."""
     var ws: Int
@@ -569,6 +577,8 @@ struct Conn(Movable):
         self.after_write = False
         self.declared_len = -1
         self.file_got = 0
+        self.compress_level = 0
+        self.compress_min = 0
         self.head_made = False
         self.ws = 0
 
@@ -699,6 +709,7 @@ def _req_begin(ca: Int):
     c[].aborted = False
     c[].after_write = False
     c[].declared_len = -1
+    c[].compress_level = 0
     c[].head_made = False
 
 
@@ -950,6 +961,16 @@ struct Request(TrivialRegisterPassable):
                 return _bytes(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
             i += 1
         return _bytes(Int("".ptr()), 0)
+
+    def compress_response(self, level: Int = 1, min_size: Int = 1024):
+        """Let the server gzip this request's response, if it's buffered and
+        the client and the response allow it (`mojo_http.http.Compress`,
+        which calls this, has the rules). `level` 1 (fastest) to 9."""
+        var a = self._c()
+        if a != 0:
+            var c = _conn(a)
+            c[].compress_level = max(1, min(level, 9))
+            c[].compress_min = max(0, min_size)
 
     def has_header(self, name: StringSpan) -> Bool:
         var a = self._c()
@@ -1917,6 +1938,7 @@ def _begin_response(c: ConnPtr, code: Int):
 
 
 def _assemble(c: ConnPtr):
+    compress_buffered(c)
     var code = c[].status
     _begin_response(c, code)
     var bodyless = code == 204 or code == 304 or code < 200
@@ -2716,6 +2738,7 @@ def _ctx_free(addr: Int):
     var p = _ctx(addr)
     if p[].h2_tables != 0:
         h2_tables_free(p[].h2_tables)
+    compressor_free(p[].gzip)
     p[].app_drop(p[].app)
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[ServerCtx].single()))

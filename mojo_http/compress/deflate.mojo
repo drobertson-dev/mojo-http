@@ -252,14 +252,10 @@ struct Deflater(Movable):
     var fixed_dist_code: List[Int]
 
     def __init__(out self, level: Int = 6):
-        var l = max(1, min(level, 9))
-        # (probes, good enough length, lazy) per level.
-        var chains = [4, 8, 16, 16, 32, 64, 128, 512, 2048]
-        var nices = [16, 32, 32, 64, 128, 128, 258, 258, 258]
-        self.max_chain = chains[l - 1]
-        self.nice = nices[l - 1]
-        self.lazy = l >= 4
-        self.max_insert = [4, 5, 6][l - 1] if l <= 3 else _MAX_MATCH
+        self.max_chain = 0
+        self.nice = 0
+        self.lazy = False
+        self.max_insert = 0
         self.sc = _Scratch()
         self.all_lens = List[Int](capacity=LITLEN_CODES + DIST_CODES)
         self.runs = List[Int](capacity=LITLEN_CODES + DIST_CODES)
@@ -302,6 +298,18 @@ struct Deflater(Movable):
         var five = List[Int](length=DIST_CODES, fill=5)
         self.fixed_dist_code = List[Int](length=DIST_CODES, fill=0)
         _build_codes(five, DIST_CODES, _MAX_BITS, self.fixed_dist_code, self.sc)
+        self.set_level(level)
+
+    def set_level(mut self, level: Int):
+        """1 (fastest) to 9 (smallest), as zlib's: the probes per position,
+        the length that's good enough, and whether matching is lazy."""
+        var l = max(1, min(level, 9))
+        var chains = [4, 8, 16, 16, 32, 64, 128, 512, 2048]
+        var nices = [16, 32, 32, 64, 128, 128, 258, 258, 258]
+        self.max_chain = chains[l - 1]
+        self.nice = nices[l - 1]
+        self.lazy = l >= 4
+        self.max_insert = [4, 5, 6][l - 1] if l <= 3 else _MAX_MATCH
 
     @always_inline
     def _dist_code(self, dist: Int) -> Int:

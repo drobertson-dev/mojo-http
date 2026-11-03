@@ -3,6 +3,7 @@
 from .access_log import AccessLog
 from .proxy import Forwarded, ProxyHeaders, SCHEME_HTTP, SCHEME_HTTPS
 from .app import App, Async, AsyncHandler, Endpoint, FnApp, ResponseInfo
+from .compress import Compress
 from .router import Router
 from .static import Static
 from .server import (

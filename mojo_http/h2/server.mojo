@@ -81,6 +81,7 @@ from mojo_http.http.server import (
     _resolve_endpoint,
     _stream_result,
 )
+from mojo_http.http.compress import compress_buffered
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
@@ -1209,6 +1210,7 @@ def _respond(h: H2Ptr, i: Int):
     """Send the response's HEADERS; its body follows through _schedule."""
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
+    compress_buffered(sc)
     var code = sc[].status
     var bodyless = code == 204 or code == 304
     var streaming = sc[].streaming and not bodyless and not s[].is_head

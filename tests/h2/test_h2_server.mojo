@@ -28,7 +28,8 @@ from mojo_http.h2.frame import (
     u32,
 )
 from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Static, Stream
+from mojo_http.compress import INFLATE_OK, Gzip
+from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
 from mojo_http.platform.fs import list_dir
@@ -216,12 +217,14 @@ struct Client(Movable):
         b[].append(Int(PREFACE.ptr()), 24)
         append_frame_header(b[], 0, SETTINGS, 0, 0)
 
-    def request(mut self, sid: Int, method: StringSpan, path: StringSpan, body: StringSpan = ""):
+    def request(mut self, sid: Int, method: StringSpan, path: StringSpan, body: StringSpan = "", accept_encoding: StringSpan = ""):
         var block = ByteBuf(256)
         self._field(block, ":method", method)
         self._field(block, ":scheme", "http")
         self._field(block, ":authority", "example.test")
         self._field(block, ":path", path)
+        if accept_encoding.byte_length() > 0:
+            self._field(block, "accept-encoding", accept_encoding)
         var b = BufPtr(unsafe_from_address=self.addr)
         var end = FLAG_END_STREAM if body.byte_length() == 0 else 0
         append_frame_header(b[], block.readable(), HEADERS, FLAG_END_HEADERS | end, sid)
@@ -245,6 +248,8 @@ struct Reply(Copyable, Movable):
     var body: String
     var reset: Int
     var ended: Bool
+    var raw: List[UInt8]
+    """The body as bytes."""
 
 
 def text(p: Int, n: Int) -> String:
@@ -260,7 +265,7 @@ def parse(addr: Int, sid: Int, mut goaway: Int) raises -> Reply:
     gets the error code of a GOAWAY (-1 if none)."""
     var t = HpackTables()
     var d = HpackDecoder()
-    var r = Reply(String(), String(), String(), -1, False)
+    var r = Reply(String(), String(), String(), -1, False, List[UInt8]())
     var p = buf_ptr(addr)
     var end = p + buf_len(addr)
     goaway = -1
@@ -288,6 +293,8 @@ def parse(addr: Int, sid: Int, mut goaway: Int) raises -> Reply:
         if s == sid:
             if kind == DATA:
                 r.body += text(p + 9, n)
+                for k in range(n):
+                    r.raw.append(UInt8(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + 9 + k)[]))
             if kind == RST_STREAM:
                 r.reset = u32(p + 9)
             if (kind == DATA or kind == HEADERS) and (frame_flags(p) & FLAG_END_STREAM) != 0:
@@ -639,6 +646,62 @@ def test_h2c_static_files() raises:
     assert_true(head.fields.find("content-length: 300000\n") != -1, head.fields)
     assert_equal(head.body, "")
     assert_true(head.ended)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def json_text() -> String:
+    var s = String("[")
+    for i in range(80):
+        if i > 0:
+            s += ","
+        s += String("{\"id\":", i, ",\"kind\":\"widget\",\"in_stock\":true}")
+    return s + "]"
+
+
+def json_handler(req: Request, res: Response):
+    res.header("Content-Type", "application/json")
+    res.text(json_text())
+
+
+def buf_text(b: ByteBuf) -> String:
+    """By reference, so `b` lives while it's read (runtime finding R3)."""
+    return text(b.read_ptr(), b.readable())
+
+
+def decoded(raw: List[UInt8]) -> String:
+    var g = Gzip()
+    var out = ByteBuf(256)
+    if g.decompress(Int(raw.unsafe_ptr()), len(raw), out, 1 << 24) != INFLATE_OK:
+        return "REFUSED"
+    return buf_text(out)
+
+
+def test_h2c_compressed() raises:
+    """`Compress` over HTTP/2: the coded body in DATA, content-encoding and
+    vary in HEADERS, content-length the coded size; without
+    accept-encoding, the body as it is."""
+    var config = ServerConfig.default()
+    config.h2 = True
+    var r = Router()
+    r.get("/json", json_handler)
+    var server = HttpServer.start(Compress(r^), "127.0.0.1", 0, workers=1, config=config)
+    var c = Client()
+    c.request(1, "GET", "/json", accept_encoding="gzip, br")
+    c.request(3, "GET", "/json")
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var coded = parse(resp, 1, goaway)
+    assert_equal(coded.status, "200")
+    assert_true(coded.fields.find("content-encoding: gzip\n") != -1, coded.fields)
+    assert_true(coded.fields.find("vary: Accept-Encoding\n") != -1, coded.fields)
+    assert_true(coded.fields.find(String("content-length: ", len(coded.raw), "\n")) != -1, coded.fields)
+    assert_equal(decoded(coded.raw), json_text())
+    var plain = parse(resp, 3, goaway)
+    assert_true(plain.fields.find("content-encoding") == -1, plain.fields)
+    assert_equal(plain.body, json_text())
     free_buf(c.addr)
     free_buf(resp)
 

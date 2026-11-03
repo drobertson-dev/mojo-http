@@ -72,10 +72,22 @@ with it.
 | `max_connections` (whole server) | unlimited | wait in the listen backlog |
 | Buffered response body / fields | 64 MiB / 64 KiB | 500 |
 
+**Compression** (`Compress`, [mojo_http/http/compress.mojo](../mojo_http/http/compress.mojo)):
+- gzip for buffered responses, on HTTP/1.1 and HTTP/2, negotiated with
+  `Accept-Encoding` (q-values, `*`, refusal with `q=0`);
+- for compressible types only (text, JSON, JavaScript, XML, SVG,
+  WebAssembly), from `min_size` bytes, never over a `Content-Encoding` of
+  the handler's or `no-transform`;
+- `Vary: Accept-Encoding` on every response it considered, and strong
+  ETags weakened;
+- the coder is `mojo_http.compress`, in Mojo, checked against zlib
+  (`pixi run compress-check`).
+
 **Not implemented:**
 - the `Upgrade: h2c` upgrade (prior knowledge works; see HTTP/2);
 - response trailers;
-- compression;
+- compressing streamed responses, brotli, and decoding coded request
+  bodies;
 - CONNECT tunnels.
 
 **Checked by:** `tests/http/` (in `pixi run check`) and the soak.

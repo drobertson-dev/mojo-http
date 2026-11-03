@@ -9,9 +9,12 @@
 #
 # See bench/httparena/README.md for what it covers and skips.
 
+from std.ffi import _Global
+from std.os import getenv
 from std.sys import argv
 
-from mojo_http.http import WS_TEXT, Request, Response, Router, ServerConfig, Static, serve, serve_tls
+from mojo_http.api import from_json, to_json
+from mojo_http.http import WS_TEXT, Compress, Request, Response, Router, ServerConfig, Static, serve, serve_tls
 from mojo_http.runtime import sleep_ms
 
 comptime _AMP = UInt8(38)  # &
@@ -95,6 +98,110 @@ def echo_body(req: Request, res: Response):
     res.write_bytes(req.body_bytes())
 
 
+@fieldwise_init
+struct Rating(Copyable, Movable):
+    var score: Int
+    var count: Int
+
+
+@fieldwise_init
+struct Item(Copyable, Movable):
+    """An item of /data/dataset.json."""
+
+    var id: Int
+    var name: String
+    var category: String
+    var price: Int
+    var quantity: Int
+    var active: Bool
+    var tags: List[String]
+    var rating: Rating
+
+
+@fieldwise_init
+struct Priced(Copyable, Movable):
+    """An item as /json answers it: with its total."""
+
+    var id: Int
+    var name: String
+    var category: String
+    var price: Int
+    var quantity: Int
+    var active: Bool
+    var tags: List[String]
+    var rating: Rating
+    var total: Int
+
+
+@fieldwise_init
+struct JsonItems(Copyable, Movable):
+    var items: List[Priced]
+    var count: Int
+
+
+def _load_dataset() -> List[Item]:
+    """Read once per process ($DATASET_PATH, else /data/dataset.json), and
+    only read after."""
+    try:
+        return from_json[List[Item]](_read_file(getenv("DATASET_PATH", "/data/dataset.json")))
+    except:
+        return List[Item]()
+
+
+comptime _DATASET = _Global["httparena.dataset", _load_dataset]
+
+
+def _query_int(q: StringSpan, name: StringSpan, default: Int) -> Int:
+    """The integer value of `name` in the query, or `default`."""
+    var b = q.as_bytes()
+    var n = len(b)
+    var key = name.as_bytes()
+    var i = 0
+    while i < n:
+        var start = i
+        while i < n and b[i] != _AMP:
+            i += 1
+        var k = len(key)
+        if i - start > k and b[start + k] == _EQ:
+            var same = True
+            for j in range(k):
+                if b[start + j] != key[j]:
+                    same = False
+                    break
+            if same:
+                var ok = False
+                var v = _int_at(b, start + k + 1, i, ok)
+                return v if ok else default
+        i += 1
+    return default
+
+
+def json_items(req: Request, res: Response):
+    """GET /json/{count}?m={multiplier}: the dataset's first `count` items
+    with total = price x quantity x m, through the API layer's JSON writer
+    (and, for a client that accepts it, `Compress`'s gzip)."""
+    var text = req.param("count")
+    var ok = False
+    var count = _int_at(text.as_bytes(), 0, text.byte_length(), ok)
+    if not ok or count < 0:
+        count = 0
+    var m = _query_int(req.query(), "m", 1)
+    if m == 0:
+        m = 1
+    try:
+        ref data = _DATASET.get_or_create_ptr()[]
+        count = min(count, len(data))
+        var items = List[Priced](capacity=count)
+        for i in range(count):
+            ref d = data[i]
+            items.append(Priced(d.id, d.name, d.category, d.price, d.quantity, d.active, d.tags.copy(), d.rating.copy(), d.price * d.quantity * m))
+        res.header("Content-Type", "application/json")
+        res.text(to_json(JsonItems(items^, count)))
+    except:
+        res.status(500)
+        res.text("no dataset\n")
+
+
 __async def delay(req: Request, res: Response) -> Int:
     """GET /delay/{ms}: waits that long without holding up the worker."""
     var text = req.param("ms")
@@ -152,11 +259,13 @@ def main() raises:
     router.post("/baseline11", baseline)
     router.get("/baseline2", baseline)
     router.get("/pipeline", pipeline)
+    router.get("/json/:count", json_items)
     router.post("/echo", echo_body)
     router.get[delay]("/delay/:ms")
     router.get[ws_echo]("/ws")
-    # /static/{file}: mojo_http's static handler, from the mounted directory.
-    var app = Static(router^, "/data/static", prefix="/static/")
+    # /static/{file}: mojo_http's static handler, from the mounted directory;
+    # buffered responses gzip-coded for clients that accept it (json-comp).
+    var app = Compress(Static(router^, "/data/static", prefix="/static/"))
     var config = ServerConfig.default()
     if mode == "plain":
         serve(app^, "0.0.0.0", port, workers=workers, config=config)

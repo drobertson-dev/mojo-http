@@ -65,6 +65,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   async handlers. Async handlers await, stream, and read bodies as they
   arrive.
 - `Router` (path parameters, a rest segment, 405 with `Allow`).
+- `Compress`: buffered responses gzip-coded for clients that accept it,
+  on HTTP/1.1 and HTTP/2, with `Vary` and weakened ETags. The coder,
+  `mojo_http.compress` (deflate, gzip, CRC-32, inflate), is in Mojo and
+  faster than zlib at every level, with output as small or smaller.
 - Generation-checked request handles, and a per-request `Context`.
 - `Static` file serving: conditional requests, single ranges, safe paths.
   Any `If-Range` gets the whole file, since none of its validators is
@@ -363,9 +367,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   conda package `mojo-http` (rattler-build, `recipe/`), tested the same way
   in a fresh environment; `package-wheel`: the `mojo-http-asgi` wheel with
   the server and its libraries inside, run from a fresh venv.
+- `compress-check`: the compressor against Python's zlib, both ways, with
+  sizes and speeds.
 
 **Known limits**
-- No response compression, WebSockets over HTTP/2, or HTTP/3.
+- Streamed responses aren't compressed, and there's no brotli; no
+  WebSockets over HTTP/2, or HTTP/3.
 - The protocol parsers (HTTP/1.1, HPACK, TLS records, WebSocket frames)
   have not been fuzzed; the API layer's are, against their references.
 
