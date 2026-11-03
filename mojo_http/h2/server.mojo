@@ -1695,7 +1695,9 @@ def _reap(h: H2Ptr) -> Bool:
             _release(h, i)
         elif s[].task and not s[].head_sent:
             # An async handler that never sent: its response, buffered.
-            if not ok or sc[].resp_overflow or _declared_mismatch(sc):
+            if sc[].aborted:
+                _abort(h, i, INTERNAL_ERROR)  # abandoned (`Response.abort`)
+            elif not ok or sc[].resp_overflow or _declared_mismatch(sc):
                 _simple(h, i, 500)
             else:
                 sc[].streaming = sc[].stream_quiet

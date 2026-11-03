@@ -775,7 +775,8 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
         if _early_async(rec):
             var p = _early_phase_start(rec)
             _ = __await p^.join()
-            _early_phase_done(req, res, rec)
+            if _early_phase_done(req, res, rec):
+                result = 1  # abandoned: nothing is sent
         else:
             _early_request_hooks(req, res, rec)
         _hand_over(rec)
@@ -1360,6 +1361,9 @@ struct _Cleanups(Movable):
     var replacement: String
     """An early request phase's last cleanup error, to replace the response
     with, or ""."""
+    var abort: Bool
+    """An early phase's cleanup raised after the phase's deadline: no
+    response replaces the error; the attempt is abandoned (board Q6)."""
 
     def __init__(out self, timeout_ms: Int, request: Context):
         self.hooks = List[_Hook]()
@@ -1374,6 +1378,7 @@ struct _Cleanups(Movable):
         self.error = String()
         self.early = False
         self.replacement = String()
+        self.abort = False
 
 
 comptime _CleanupsPtr = Pointer[_Cleanups, MutUntrackedOrigin]
@@ -1597,7 +1602,13 @@ def _cleanup_failed_late(rec: Int, error: String):
     it's reported. The later cleanups see it in their ending either way."""
     var r = _record(rec)
     if r[].early:
-        r[].replacement = error.copy()
+        if _phase_over(rec):
+            # Past the phase's deadline (or a shutdown's grace): nothing may
+            # replace the pending response; the attempt is abandoned.
+            print("mojo_http.api: a dependency's cleanup raised after its phase's deadline: ", _described(error), sep="", file=stderr)
+            r[].abort = True
+        else:
+            r[].replacement = error.copy()
         r[].ending = _ending_of(error, False, False)
         return
     print("mojo_http.api: a dependency's cleanup raised after the response: ", _described(error), sep="", file=stderr)
@@ -1694,16 +1705,28 @@ def _early_phase_start(rec: Int) -> JoinHandle[Int]:
     return spawn(_request_phase(rec))
 
 
+def _phase_over(rec: Int) -> Bool:
+    """The request phase's deadline has passed, or its task was cancelled
+    (a shutdown's grace period ended)."""
+    var r = _record(rec)
+    return (r[].deadline != 0 and current_executor()[].now() >= r[].deadline) or cancel_requested()
+
+
 @no_inline
-def _early_phase_done(req: Request, res: Response, rec: Int):
+def _early_phase_done(req: Request, res: Response, rec: Int) -> Bool:
     """The early phase is over: its last error, if any, replaces the
-    response."""
+    response; or, if one raised past the phase's deadline, the response is
+    abandoned (True)."""
     var r = _record(rec)
     r[].early = False
+    if r[].abort:
+        res.abort()
+        return True
     if r[].replacement.byte_length() > 0:
         var error = r[].replacement.copy()
         r[].replacement = String()
         _cleanup_failed_early(req, res, rec, error)
+    return False
 
 
 @no_inline

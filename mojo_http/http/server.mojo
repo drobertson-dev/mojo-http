@@ -481,6 +481,10 @@ struct Conn(Movable):
     """Response body bytes handed to the connection so far."""
     var resp_done: Bool
     """The response was produced completely (`ResponseInfo.complete`)."""
+    var aborted: Bool
+    """The response is abandoned (`Response.abort`): when the handler
+    returns, nothing is sent and the connection (an HTTP/2 stream) is
+    reset."""
     var after_write: Bool
     """The request ends only once its response is written
     (`request_ends_after_write`): it isn't coalesced with a pipelined
@@ -558,6 +562,7 @@ struct Conn(Movable):
         self.req_start = 0
         self.resp_bytes = 0
         self.resp_done = False
+        self.aborted = False
         self.after_write = False
         self.declared_len = -1
         self.head_made = False
@@ -685,6 +690,7 @@ def _req_begin(ca: Int):
     c[].req_start = exec_at(cx[].executor)[].now()
     c[].resp_bytes = 0
     c[].resp_done = False
+    c[].aborted = False
     c[].after_write = False
     c[].declared_len = -1
     c[].head_made = False
@@ -1247,6 +1253,17 @@ struct Response(TrivialRegisterPassable):
         c[].resp_body.clear()
         c[].resp_overflow = False
         c[].declared_len = -1
+
+    def abort(self):
+        """Abandon the response while it isn't committed: an async handler
+        that then returns sends nothing, and the connection closes (an
+        HTTP/2 stream is reset). The request ends incomplete. For a
+        failure with no response to give (mojo_http.api: a dependency's
+        cleanup raising after its phase's deadline)."""
+        var a = self._open()
+        if a == 0:
+            return
+        _conn(a)[].aborted = True
 
     def status(self, code: Int):
         var a = self._open()
@@ -2019,7 +2036,7 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
         return
     if not ok and not c[].head_out:
         var ex = exec_at(_ctx(c[].ctx)[].executor)
-        if c[].peer_eof or rec_at(ex[].current)[].cancel_requested:
+        if c[].aborted or c[].peer_eof or rec_at(ex[].current)[].cancel_requested:
             c[].keep_alive = False
             c[].state = S_CLOSE
             return

@@ -500,6 +500,11 @@ struct Transfer(Route):
     function-scope commit that fails turns a success into its error.
   - After the response, the error is reported on stderr. Either way, the
     later cleanups see it in their `Ending`.
+  - Once a failing request's phase deadline has passed, no cleanup may
+    replace its error. One that returns leaves the error as it was. One
+    that raises abandons the response: nothing is sent, and the connection
+    closes (over HTTP/2, the stream is reset). This is agreed with
+    mojo-native-http as the bound on FastAPI's unbounded exit stacks.
   - Returning keeps the ending: an error can't be swallowed. (FastAPI
     answers 500 when a dependency swallows one, an accident of `yield`.)
 - **Async cleanups** (`AsyncCleanup`) wait on their `CleanupContext`:

@@ -185,6 +185,23 @@ struct AsyncTranslate(AsyncCleanup, Resolver):
             raise HTTPException(409, "translated late")
 
 
+struct Overdue[raises_late: Bool](AsyncCleanup, Resolver):
+    """Request scope: waits past its phase's deadline (cut short there),
+    then raises an HTTPException, or returns."""
+
+    comptime Out = Int
+
+    def resolve(self) raises -> Int:
+        log("od:setup")
+        return 0
+
+    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+        var st = __await context.context().sleep_ms(2000)
+        log(String("od:exit ", "slept" if st == Status.OK else "cancelled", " ", told(ending)))
+        comptime if Self.raises_late:
+            raise HTTPException(409, "too late to replace it")
+
+
 struct Commit(Cleanup, Resolver):
     """Function scope: a commit that fails after the handler succeeded."""
 
@@ -393,6 +410,14 @@ struct BoomAsync(Route):
         raise Error("boom")
 
 
+struct TeapotOverdue[raises_late: Bool](Route):
+    comptime Out = Out
+    var o: Depends[Overdue[Self.raises_late]]
+
+    def handle(self) raises -> Out:
+        raise HTTPException(418, "teapot")
+
+
 struct Committed(Route):
     comptime Out = Out
     var c: Depends[Commit, scope="function"]
@@ -547,6 +572,8 @@ def start(timeout_ms: Int = 10000, h2: Bool = False) raises -> HttpServer:
     api.get[LooksBack]("/looks-back")
     api.get[Hang]("/hang")
     api.get[Big]("/big")
+    api.get[TeapotOverdue[True]]("/overdue-raises")
+    api.get[TeapotOverdue[False]]("/overdue-returns")
     api.get[CallsUp[5000]]("/calls-up-late")
     api.get[CallsUp[30]]("/calls-up-early")
     var config = ServerConfig.default()
@@ -1041,6 +1068,50 @@ def blocked_reader(port: Int, req: Int) raises:
         sent += k
     sleep(0.3)
     _ = sys_close(fd)
+
+
+def test_after_the_phase_deadline() raises:
+    """A failing request's request-scope cleanup that waits past its phase's
+    deadline: if it then raises, nothing replaces the pending error, and the
+    response is abandoned (the connection closes); if it returns, the error
+    goes out (board Q6)."""
+    _ = take_log()
+    var server = start(timeout_ms=100)
+    var p = server.port()
+    var raised = get(p, "/overdue-raises")
+    var t1 = take_log()
+    var returned = get(p, "/overdue-returns")
+    finish(server)
+    assert_equal(raised, "")
+    assert_equal(t1, "od:setup|od:exit cancelled failed418/open")
+    assert_true(returned.startswith("HTTP/1.1 418 ") and body(returned) == '{"detail":"teapot"}', returned)
+    assert_equal(take_log(), "od:setup|od:exit cancelled failed418/open")
+
+
+def test_after_the_phase_deadline_h2() raises:
+    """The same over HTTP/2: the abandoned response's stream is reset."""
+    _ = take_log()
+    var server = start(timeout_ms=100, h2=True)
+    var t = HpackTables()
+    var first = alloc_buf()
+    var b = BufPtr(unsafe_from_address=first)
+    b[].append(Int(PREFACE.ptr()), 24)
+    append_frame_header(b[], 0, SETTINGS, 0, 0)
+    h2_get(b[], t, 1, "/overdue-raises")
+    var second = alloc_buf()
+    var c = BufPtr(unsafe_from_address=second)
+    append_frame_header(c[], 8, GOAWAY, 0, 0)
+    for _ in range(8):
+        c[].append_byte(0)
+    var rt = Runtime()
+    var out = rt.block_on(h2_reset_exchange(server.port(), first, second))
+    finish(server)
+    var s1 = h2_reply(out, 1)
+    free_buf(first)
+    free_buf(second)
+    free_buf(out)
+    assert_equal(s1, "reset")
+    assert_equal(take_log(), "od:setup|od:exit cancelled failed418/open")
 
 
 def test_shutdown_cancels_a_cleanup() raises:

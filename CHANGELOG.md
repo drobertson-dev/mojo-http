@@ -176,7 +176,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   runs before it.
 - **Failing requests:** every cleanup runs before the error response, and
   each may replace it, as in FastAPI. A function-scope cleanup that raises
-  turns a success into its error.
+  turns a success into its error. Past the phase's deadline nothing
+  replaces it: a cleanup raising then abandons the response
+  (`Response.abort`: the connection closes, or the HTTP/2 stream is
+  reset).
 - **Order:** reverse order of setup, once per resolved dependency. The
   scope is part of the cache key. A request-scope cleanup over a
   function-scope one is refused when the route is added.
