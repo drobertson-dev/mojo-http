@@ -42,6 +42,23 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
     -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_tls_server.mojo -o build/my_tls_server'
 ```
 
+### Depending on it without the source
+
+`pixi run package` builds the three packages, `mojo_http`, `http_client`
+and `http_app`, as precompiled `.mojoc` files in `build/package/lib/mojo/`,
+with a `MANIFEST` of the version, commit, compiler, platform and digests.
+It then copies two examples (`api_server`, `outbound_app`) out of the
+repository, builds them against those files alone, and has the first serve
+a request.
+
+A `.mojoc` works only with the compiler that built it, Mojo 1.2.0 here. A
+consumer passes the directory as an import path and links AWS-LC, as above:
+
+```sh
+mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
+    -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_server.mojo -o my_server
+```
+
 ## Tasks
 
 | Command | What it does |
@@ -64,6 +81,7 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
 | `pixi run bench-linux` | The standard HTTP benchmark in the OrbStack Linux machine |
 | `pixi run build-tools` | Go load generators and reference servers, and a C syscall benchmark |
 | `pixi run build-examples` | The example servers, into `build/` |
+| `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from mojo-native-http, if one is validated there |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
