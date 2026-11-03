@@ -60,6 +60,7 @@ def main():
     dataset = sys.argv[2] if len(sys.argv) > 2 else None
     failures = 0
     rows = []
+    rows_stream = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, data in corpus(dataset).items():
             src = os.path.join(tmp, "in")
@@ -96,10 +97,41 @@ def main():
                         z.flush()
                     zns = (time.perf_counter_ns() - start) // runs
                     rows.append((name, level, len(data), size, len(theirs), ns, zns))
+        # Streams of pieces: zlib reads the whole member, and after each
+        # piece's sync flush, exactly the bytes sent so far.
+        for name, data in corpus(dataset).items():
+            if len(data) < 2:
+                continue
+            for piece in (100, 4096, 70_000):
+                src = os.path.join(tmp, "in")
+                with open(src, "wb") as f:
+                    f.write(data)
+                ours = os.path.join(tmp, "stream.gz")
+                subprocess.run([gz, "s", "1", src, ours, str(piece)], check=True)
+                packed = open(ours, "rb").read()
+                ok = gzip.decompress(packed) == data
+                # Feed it in pieces' worth of input: a sync flush means the
+                # output so far is a prefix of the data, never ahead of it.
+                d = zlib.decompressobj(31)
+                got = b""
+                for i in range(0, len(packed), 997):
+                    got += d.decompress(packed[i : i + 997])
+                    if not data.startswith(got):
+                        ok = False
+                        break
+                got += d.flush()
+                ok = ok and got == data
+                if not ok:
+                    failures += 1
+                    print(f"FAIL {name} as a stream of {piece}-byte pieces")
+                rows_stream.append((name, piece, len(data), len(packed)))
     print(f"{'input':<22} {'level':>5} {'bytes':>9} {'ours':>9} {'zlib':>9} {'ours MB/s':>10} {'zlib MB/s':>10}")
     for name, level, n, size, zsize, ns, zns in rows:
         print(f"{name:<22} {level:>5} {n:>9} {size:>9} {zsize:>9} {n / ns * 1000:>10.0f} {n / zns * 1000:>10.0f}")
-    total = len(corpus(dataset)) * len(LEVELS)
+    print(f"{'stream of pieces':<22} {'piece':>6} {'bytes':>9} {'coded':>9}")
+    for name, piece, n, size in rows_stream:
+        print(f"{name:<22} {piece:>6} {n:>9} {size:>9}")
+    total = len(corpus(dataset)) * len(LEVELS) + len(rows_stream)
     if failures:
         print(f"FAIL {failures} of {total} round trips")
         sys.exit(1)

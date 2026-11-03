@@ -81,7 +81,7 @@ from mojo_http.http.server import (
     _resolve_endpoint,
     _stream_result,
 )
-from mojo_http.http.compress import compress_buffered
+from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
@@ -1735,6 +1735,13 @@ def _reap(h: H2Ptr) -> Bool:
         elif ok and s[].task and sc[].declared_len >= 0 and sc[].resp_bytes != sc[].declared_len:
             _abort(h, i, INTERNAL_ERROR)  # fewer bytes than declared
         elif ok:
+            if sc[].zstream:
+                # A gzip-coded stream's last block and trailer, as its last DATA.
+                var size = 0
+                var end = stream_end(sc, size)
+                sc[].resp_body.append(end, size)
+                sc[].resp_bytes += size
+                sc[].zstream = False
             s[].end_pending = True
         else:
             _abort(h, i, INTERNAL_ERROR)
@@ -1815,7 +1822,7 @@ def _schedule(h: H2Ptr) -> Bool:
 
 
 @no_inline
-def _h2_send_head(ca: Int, n: Int) -> Int:
+def _h2_send_head(ca: Int, n: Int, compress: Bool = True) -> Int:
     """Before an async handler's first piece of body on its stream: HEADERS
     (with a declared length, else none), refusing a first send of `n`
     bytes past a declared length. 0 to go on, ERR_TOO_LARGE (nothing
@@ -1833,8 +1840,13 @@ def _h2_send_head(ca: Int, n: Int) -> Int:
         if quiet:
             sc[].stream_quiet = True
         else:
-            # The handler's first send: HEADERS now, without a length.
+            # The handler's first send: HEADERS now, without a length,
+            # gzip-coded as it goes if `Compress` may (not for a file).
             sc[].streaming = True
+            if compress:
+                compress_buffered(sc)
+            else:
+                sc[].compress_level = 0
             _send_headers(h, s[].id, sc, code, sc[].declared_len, False)
             s[].head_sent = True
             s[].end_pending = False
@@ -1889,8 +1901,14 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
             return 0
         if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
             return ERR_TOO_LARGE
-        sc[].resp_body.append(data, n)
-        sc[].resp_bytes += n
+        if sc[].zstream:
+            var size = 0
+            var coded = compress_piece(sc, data, n, size)
+            sc[].resp_body.append(coded, size)
+            sc[].resp_bytes += size
+        else:
+            sc[].resp_body.append(data, n)
+            sc[].resp_bytes += n
         if h[].notify_rec != 0:
             _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
     if sc[].resp_body.readable() < _STREAM_BUF:
@@ -1921,13 +1939,28 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     if n <= 0:
         return 0
     if not resumed:
-        var head = _h2_send_head(ca, n)
+        var head = _h2_send_head(ca, n, compress=False)
         if head < 0:
             return head
         if head == 1:
             return n  # quiet: the bytes are taken, none go out
         if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
             return ERR_TOO_LARGE
+    if sc[].zstream:
+        # Within a gzip-coded stream: read and coded as a piece, queued as
+        # `h2_stream_send` queues one (waiting while the queue is full).
+        if sc[].resp_body.readable() >= _STREAM_BUF:
+            return _h2_wait_room(ca)
+        var got = 0
+        var size = 0
+        var coded = compress_file_piece(sc, fd, offset, n, got, size)
+        if got <= 0:
+            return ERR_FILE
+        sc[].resp_body.append(coded, size)
+        sc[].resp_bytes += size
+        if h[].notify_rec != 0:
+            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        return got
     if s[].file_left > 0 or sc[].resp_body.readable() > 0:
         return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
     var own = dup_fd(fd)

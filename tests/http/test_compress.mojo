@@ -5,7 +5,9 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.compress import INFLATE_OK, Gzip
-from mojo_http.http import Compress, HttpServer, Request, Response, Router
+from std.os import makedirs, remove, rmdir
+
+from mojo_http.http import Compress, HttpServer, Request, Response, Router, Static, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import accepts_gzip, compressible_type
 from mojo_http.net import connect
@@ -69,8 +71,66 @@ def h_noise(req: Request, res: Response):
     res.write_bytes(Span(noise(4000)))
 
 
+def piece(i: Int) -> String:
+    return String("{\"event\":", i, ",\"kind\":\"tick\",\"note\":\"the same words again and again\"}\n")
+
+
+def all_pieces() -> String:
+    var s = String()
+    for i in range(3):
+        s += piece(i)
+    return s^
+
+
+__async def h_events(req: Request, res: Response) -> Int:
+    res.header("Content-Type", "application/x-ndjson")
+    var i = 0  # no `for` around an await (docs/ASYNC-ENVELOPE.md)
+    while i < 3:
+        if __await res.send(piece(i)) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+__async def ticker(s: Stream) -> Int:
+    var i = 0
+    while i < 3:
+        if __await s.send(piece(i)) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+def h_produce(req: Request, res: Response):
+    res.header("Content-Type", "text/plain")
+    res.stream[ticker]()
+
+
+__async def h_declared(req: Request, res: Response) -> Int:
+    res.header("Content-Type", "text/plain")
+    res.content_length(all_pieces().byte_length())
+    var i = 0  # no `for` around an await (docs/ASYNC-ENVELOPE.md)
+    while i < 3:
+        if __await res.send(piece(i)) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+comptime STATIC_ROOT = "/tmp/mojo-http-compress-test"
+
+
 def start() raises -> HttpServer:
+    try:
+        makedirs(STATIC_ROOT)
+    except:
+        pass
+    with open(STATIC_ROOT + "/page.html", "w") as f:
+        f.write(json_body())
     var r = Router()
+    r.get[h_events]("/events")
+    r.get("/produce", h_produce)
+    r.get[h_declared]("/declared")
     r.get("/json", h_json)
     r.get("/small", h_small)
     r.get("/png", h_png)
@@ -78,7 +138,7 @@ def start() raises -> HttpServer:
     r.get("/no-transform", h_no_transform)
     r.get("/etag", h_etag)
     r.get("/noise", h_noise)
-    return HttpServer.start(Compress(r^, level=4, min_size=256), "127.0.0.1", 0, workers=1)
+    return HttpServer.start(Compress(Static(r^, STATIC_ROOT, prefix="/files/"), level=4, min_size=256), "127.0.0.1", 0, workers=1)
 
 
 # ------------------------------------------------------------ client side
@@ -179,6 +239,25 @@ def req(method: StringSpan, path: StringSpan, accept: StringSpan = "") -> String
     return String(method, " ", path, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n", extra, "\r\n")
 
 
+def dechunk(body: List[UInt8]) -> List[UInt8]:
+    """A chunked body's data (RFC 9112 7.1), or empty if it's malformed."""
+    var out = List[UInt8]()
+    var i = 0
+    while i < len(body):
+        var size = 0
+        while i < len(body) and body[i] != 13:
+            var d = Int(body[i])
+            size = size * 16 + (d - 48 if d <= 57 else (d | 32) - 87)
+            i += 1
+        i += 2
+        if size == 0:
+            return out^
+        for k in range(size):
+            out.append(body[i + k])
+        i += size + 2
+    return List[UInt8]()
+
+
 def as_text(b: ByteBuf) -> String:
     """By reference, so `b` lives while it's read (runtime finding R3)."""
     var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b.read_ptr())
@@ -273,6 +352,42 @@ def test_left_alone() raises:
     assert_equal(etag.field("Content-Encoding"), "gzip")
     assert_equal(etag.field("ETag"), "W/\"v1\"")
     assert_equal(gunzip(etag.body), json_body())
+
+
+def test_streams_gzipped_as_they_go() raises:
+    var server = start()
+    var port = server.port()
+    var events = get(port, req("GET", "/events", "gzip"))
+    var plain = get(port, req("GET", "/events"))
+    var produced = get(port, req("GET", "/produce", "gzip"))
+    var head = get(port, req("HEAD", "/events", "gzip"))
+    var declared = get(port, req("GET", "/declared", "gzip"))
+    var file = get(port, req("GET", "/files/page.html", "gzip"))
+    server.stop()
+    _ = server.join()
+    # An async handler's sends, chunked, each piece coded as it went.
+    assert_equal(events.field("Content-Encoding"), "gzip")
+    assert_equal(events.field("Transfer-Encoding"), "chunked")
+    assert_equal(events.field("Vary"), "Accept-Encoding")
+    assert_equal(gunzip(dechunk(events.body)), all_pieces())
+    assert_equal(plain.field("Content-Encoding"), "MISSING")
+    assert_equal(String(unsafe_from_utf8=Span(dechunk(plain.body))), all_pieces())
+    # A producer's (`Response.stream`).
+    assert_equal(produced.field("Content-Encoding"), "gzip")
+    assert_equal(gunzip(dechunk(produced.body)), all_pieces())
+    # HEAD: a GET's fields, no body.
+    assert_equal(head.field("Content-Encoding"), "gzip")
+    assert_equal(len(head.body), 0)
+    # A declared length, and a file: left as they are.
+    assert_equal(declared.field("Content-Encoding"), "MISSING")
+    assert_equal(declared.text(), all_pieces())
+    assert_equal(file.field("Content-Encoding"), "MISSING")
+    assert_equal(file.text(), json_body())
+    try:
+        remove(STATIC_ROOT + "/page.html")
+        rmdir(STATIC_ROOT)
+    except:
+        pass
 
 
 def ae(text: StringSpan) -> Bool:

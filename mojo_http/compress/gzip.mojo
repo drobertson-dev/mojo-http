@@ -50,6 +50,30 @@ struct Gzip(Movable):
         _append32(out, self.crc.update(0, src, n))
         _append32(out, UInt32(n & 0xFFFFFFFF))
 
+    @staticmethod
+    def start_stream(mut out: ByteBuf):
+        """A gzip member's header, before the pieces of a stream."""
+        out.append_byte(0x1F)
+        out.append_byte(0x8B)
+        out.append_byte(8)
+        for _ in range(6):
+            out.append_byte(0)
+        out.append_byte(255)
+
+    def piece(mut self, src: Int, n: Int, crc: UInt32, mut out: ByteBuf) -> UInt32:
+        """Code the next `n` bytes of a stream (see `Deflater.compress` with
+        `final` false) and return its CRC carried over them."""
+        self.deflater.compress(src, n, out, final=False)
+        return self.crc.update(crc, src, n)
+
+    @staticmethod
+    def end_stream(crc: UInt32, size: Int, mut out: ByteBuf):
+        """A stream's last block and the member's trailer: the CRC and
+        length (mod 2^32) of everything it held."""
+        Deflater.finish_stream(out)
+        _append32(out, crc)
+        _append32(out, UInt32(size & 0xFFFFFFFF))
+
     def decompress(mut self, src: Int, n: Int, mut out: ByteBuf, limit: Int) -> Int:
         """Append what the gzip member at `src` holds to `out`, at most
         `limit` bytes: INFLATE_OK, or an INFLATE_ error (a bad header, a

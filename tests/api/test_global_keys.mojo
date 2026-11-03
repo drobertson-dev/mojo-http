@@ -6,6 +6,7 @@
 # grow a server's memory without bound.
 
 from std.ffi import external_call
+from std.os import getenv
 from std.sys.info import CompilationTarget
 from std.testing import assert_true, TestSuite
 
@@ -35,6 +36,12 @@ def _peak_rss() -> Int:
     return usage[4] * 1024
 
 
+def under_asan() -> Bool:
+    """The sanitize lane runs with ASAN_OPTIONS set. ASAN keeps freed memory
+    out of use for a while (its quarantine), so peak RSS grows by design."""
+    return getenv("ASAN_OPTIONS").byte_length() > 0
+
+
 def test_regex_cache_lookups_do_not_grow() raises:
     assert_true(matches["^[a-z]+[0-9]{3}$"]("abc123"))
     var before = _peak_rss()
@@ -44,7 +51,7 @@ def test_regex_cache_lookups_do_not_grow() raises:
             hits += 1
     assert_true(hits == LOOKUPS)
     var grew = _peak_rss() - before
-    assert_true(grew < ALLOWED, String("peak RSS grew ", grew, " bytes"))
+    assert_true(under_asan() or grew < ALLOWED, String("peak RSS grew ", grew, " bytes"))
 
 
 def test_body_plan_lookups_do_not_grow() raises:
@@ -56,7 +63,7 @@ def test_body_plan_lookups_do_not_grow() raises:
             embedded += 1
     assert_true(embedded == 0)
     var grew = _peak_rss() - before
-    assert_true(grew < ALLOWED, String("peak RSS grew ", grew, " bytes"))
+    assert_true(under_asan() or grew < ALLOWED, String("peak RSS grew ", grew, " bytes"))
 
 
 def main() raises:

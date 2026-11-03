@@ -677,6 +677,23 @@ def decoded(raw: List[UInt8]) -> String:
     return buf_text(out)
 
 
+__async def json_stream(req: Request, res: Response) -> Int:
+    res.header("Content-Type", "application/x-ndjson")
+    var i = 0  # no `for` around an await (docs/ASYNC-ENVELOPE.md)
+    while i < 3:
+        if __await res.send(String("{\"tick\":", i, ",\"words\":\"over and over and over\"}\n")) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+def stream_text() -> String:
+    var s = String()
+    for i in range(3):
+        s += String("{\"tick\":", i, ",\"words\":\"over and over and over\"}\n")
+    return s^
+
+
 def test_h2c_compressed() raises:
     """`Compress` over HTTP/2: the coded body in DATA, content-encoding and
     vary in HEADERS, content-length the coded size; without
@@ -685,10 +702,12 @@ def test_h2c_compressed() raises:
     config.h2 = True
     var r = Router()
     r.get("/json", json_handler)
+    r.get[json_stream]("/stream")
     var server = HttpServer.start(Compress(r^), "127.0.0.1", 0, workers=1, config=config)
     var c = Client()
     c.request(1, "GET", "/json", accept_encoding="gzip, br")
     c.request(3, "GET", "/json")
+    c.request(5, "GET", "/stream", accept_encoding="gzip")
     var resp = run(server.port(), c.addr)
     server.stop()
     _ = server.join()
@@ -702,6 +721,13 @@ def test_h2c_compressed() raises:
     var plain = parse(resp, 3, goaway)
     assert_true(plain.fields.find("content-encoding") == -1, plain.fields)
     assert_equal(plain.body, json_text())
+    # An async handler's sends, coded as they went: DATA frames that
+    # together are one gzip member.
+    var streamed = parse(resp, 5, goaway)
+    assert_true(streamed.fields.find("content-encoding: gzip\n") != -1, streamed.fields)
+    assert_true(streamed.fields.find("content-length") == -1, streamed.fields)
+    assert_true(streamed.ended)
+    assert_equal(decoded(streamed.raw), stream_text())
     free_buf(c.addr)
     free_buf(resp)
 

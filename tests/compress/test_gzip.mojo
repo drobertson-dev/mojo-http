@@ -247,6 +247,38 @@ def test_gzip_round_trip_and_refusals() raises:
     assert_equal(gunzip(g, raw, out5, 100), INFLATE_TOO_LARGE)
 
 
+def gzip_piece(mut g: Gzip, data: List[UInt8], crc: UInt32, mut out: ByteBuf) -> UInt32:
+    return g.piece(Int(data.unsafe_ptr()), len(data), crc, out)
+
+
+def test_gzip_stream_of_pieces() raises:
+    """A stream coded a piece at a time (each flushed, none matching into
+    another), then ended: one member that decodes to them all."""
+    var g = Gzip(1)
+    var pieces = List[List[UInt8]]()
+    pieces.append(json_like(10))
+    pieces.append(bytes_of("x"))
+    pieces.append(words(70_000, 4))  # several blocks in one piece
+    pieces.append(lcg_bytes(3000, 2))  # stored
+    pieces.append(json_like(3))
+    var out = ByteBuf(64)
+    Gzip.start_stream(out)
+    var crc = UInt32(0)
+    var whole = List[UInt8]()
+    for k in range(len(pieces)):
+        crc = gzip_piece(g, pieces[k], crc, out)
+        whole.extend(pieces[k].copy())
+        # Each piece ends with a sync flush: 00 00 FF FF.
+        var tail = contents(out)
+        var t = len(tail)
+        assert_true(tail[t - 4] == 0 and tail[t - 3] == 0 and tail[t - 2] == 0xFF and tail[t - 1] == 0xFF, String(k))
+    Gzip.end_stream(crc, len(whole), out)
+    var raw = contents(out)
+    var back = ByteBuf(64)
+    assert_equal(gunzip(g, raw, back, 1 << 24), INFLATE_OK)
+    assert_true(same(contents(back), whole))
+
+
 def test_inflate_refuses_malformed() raises:
     var inf = Inflater()
     # Block type 3.

@@ -2,6 +2,7 @@
 #   gz c LEVEL IN OUT       gzip IN into OUT
 #   gz d IN OUT             gunzip IN into OUT (exit 1 if it's refused)
 #   gz bench LEVEL IN N     compress IN N times: "<ns per run> <bytes out>"
+#   gz s LEVEL IN OUT K     gzip IN into OUT as a stream of K-byte pieces
 
 from std.sys import argv, exit
 from std.time import perf_counter_ns
@@ -28,6 +29,10 @@ def compress(mut g: Gzip, data: List[UInt8], mut out: ByteBuf):
     g.compress(Int(data.unsafe_ptr()), len(data), out)
 
 
+def piece(mut g: Gzip, data: List[UInt8], at: Int, n: Int, crc: UInt32, mut out: ByteBuf) -> UInt32:
+    return g.piece(Int(data.unsafe_ptr()) + at, n, crc, out)
+
+
 def decompress(mut g: Gzip, data: List[UInt8], mut out: ByteBuf) -> Int:
     return g.decompress(Int(data.unsafe_ptr()), len(data), out, 1 << 30)
 
@@ -48,6 +53,20 @@ def main() raises:
         if decompress(g, data, out) != INFLATE_OK:
             exit(1)
         write_buf(String(args[3]), out)
+    elif mode == "s":
+        var g = Gzip(Int(String(args[2])))
+        var data = read_file(String(args[3]))
+        var k = Int(String(args[5]))
+        var out = ByteBuf(len(data) + 64)
+        Gzip.start_stream(out)
+        var crc = UInt32(0)
+        var at = 0
+        while at < len(data):
+            var m = min(k, len(data) - at)
+            crc = piece(g, data, at, m, crc, out)
+            at += m
+        Gzip.end_stream(crc, len(data), out)
+        write_buf(String(args[4]), out)
     else:
         var g = Gzip(Int(String(args[2])))
         var data = read_file(String(args[3]))

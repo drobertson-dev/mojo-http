@@ -132,9 +132,27 @@ __async def report(req: Request, res: Response) -> Int:
     return 0
 
 
+comptime GREETING_TAIL = ", a greeting longer than twenty-three bytes"
+
+
+__async def greet(req: Request, res: Response) -> Int:
+    """Sends a temporary String (heap-held, past 23 bytes) as its first
+    message: `send_text` takes its bytes when called, before the temporary
+    goes (runtime finding R3; ASAN checks it)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    if __await ws.send_text(String("welcome", GREETING_TAIL)) != 0:
+        return 0
+    while True:
+        if __await ws.receive() < 0:
+            return 0
+
+
 def start() raises -> HttpServer:
     var r = Router()
     r.get[echo]("/ws")
+    r.get[greet]("/greet")
     r.get[report]("/report")
     return HttpServer.start(r^, "127.0.0.1", 0, workers=1)
 
@@ -201,10 +219,12 @@ __async def exchange(port: Int, p: Int, n: Int) -> List[UInt8]:
 comptime HANDSHAKE = "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 
 
-def session(port: Int, frames: List[UInt8]) -> Tuple[String, List[UInt8]]:
-    """Send the handshake and `frames`; the 101 head and the frames back."""
+def session(port: Int, frames: List[UInt8], path: StringSpan = "/ws") -> Tuple[String, List[UInt8]]:
+    """Send the handshake (for `path`) and `frames`; the 101 head and the
+    frames back."""
     var req = List[UInt8]()
-    for b in HANDSHAKE.as_bytes():
+    var hs = String(HANDSHAKE).replace("GET /ws ", String("GET ", path, " "))
+    for b in hs.as_bytes():
         req.append(b)
     for i in range(len(frames)):
         req.append(frames[i])
@@ -262,6 +282,22 @@ def test_echo_and_close() raises:
     assert_equal(len(r[1]), len(want))
     for i in range(len(want)):
         assert_equal(Int(r[1][i]), Int(want[i]), String("byte ", i))
+
+
+def test_send_takes_a_temporary() raises:
+    var server = start()
+    var close = bytes_of([0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
+    var r = session(server.port(), close, path="/greet")
+    server.stop()
+    _ = server.join()
+    var want = String("welcome", GREETING_TAIL)
+    assert_true(len(r[1]) >= 2 + want.byte_length(), String(len(r[1])))
+    assert_equal(Int(r[1][0]), 0x81)
+    assert_equal(Int(r[1][1]), want.byte_length())
+    var got = String()
+    for i in range(want.byte_length()):
+        got += chr(Int(r[1][2 + i]))
+    assert_equal(got, want)
 
 
 def test_unmasked_frame_fails_1002() raises:

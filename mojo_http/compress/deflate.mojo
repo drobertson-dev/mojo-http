@@ -364,12 +364,17 @@ struct Deflater(Movable):
             chain -= 1
         return best
 
-    def compress(mut self, src: Int, n: Int, mut out: ByteBuf):
+    def compress(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True):
         """Append the raw deflate stream of the `n` bytes at `src` to `out`.
         A body of _MAX_BASE / 2 bytes or more goes out in stored blocks
-        (positions are Int32)."""
+        (positions are Int32).
+
+        Not `final`: a piece of a longer stream, its blocks not the last,
+        then a sync flush (an empty stored block, 00 00 FF FF), so that what
+        came so far decodes whole on arrival. Each piece is coded on its own,
+        with no matches into earlier ones; `finish_stream` ends the stream."""
         if n >= _MAX_BASE // 2:
-            self._stored_only(src, n, out)
+            self._stored_only(src, n, out, final)
             return
         if self.base + n + WINDOW > _MAX_BASE:
             for k in range(_HASH_SIZE):
@@ -382,7 +387,7 @@ struct Deflater(Movable):
         # Never more than stored blocks would take: each block has at least
         # _BLOCK_SYMBOLS - 2 symbols, and a stored block's header, length
         # and padding are 6 bytes at most per 65535.
-        out.reserve(n + 6 * (n // (_BLOCK_SYMBOLS - 2) + n // _STORED_MAX + 2) + 1024)
+        out.reserve(n + 6 * (n // (_BLOCK_SYMBOLS - 2) + n // _STORED_MAX + 2) + 1032)
         var w = _Bits(out.write_ptr())
         var start = out.write_ptr()
         self._start_block()
@@ -431,18 +436,27 @@ struct Deflater(Movable):
                 self._flush(w, src + block_start, pos - block_start, False)
                 block_start = pos
                 self._start_block()
-        self._flush(w, src + block_start, pos - block_start, True)
+        self._flush(w, src + block_start, pos - block_start, final)
+        if not final:
+            _sync_flush(w)
         w.flush()
         out.commit(w.dst - start)
 
-    def _stored_only(mut self, src: Int, n: Int, mut out: ByteBuf):
-        out.reserve(n + 6 * (n // _STORED_MAX + 1))
+    @staticmethod
+    def finish_stream(mut out: ByteBuf):
+        """End a stream of pieces: a final, empty block with the fixed code
+        (its header and end-of-block code, 03 00)."""
+        out.append_byte(3)
+        out.append_byte(0)
+
+    def _stored_only(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True):
+        out.reserve(n + 6 * (n // _STORED_MAX + 1) + 8)
         var w = _Bits(out.write_ptr())
         var start = out.write_ptr()
         var at = 0
         while True:
             var k = min(n - at, _STORED_MAX)
-            w.put(1 if at + k == n else 0, 1)
+            w.put(1 if final and at + k == n else 0, 1)
             w.put(0, 2)
             w.flush()
             w.put(k | ((~k & 0xFFFF) << 16), 32)
@@ -456,6 +470,8 @@ struct Deflater(Movable):
             at += k
             if at == n:
                 break
+        if not final:
+            _sync_flush(w)
         out.commit(w.dst - start)
 
     def _start_block(mut self):
@@ -625,6 +641,16 @@ struct Deflater(Movable):
                 if de > 0:
                     w.put(dist - dist_base[unsafe_offset=d], de)
         w.put(lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
+
+
+def _sync_flush(mut w: _Bits):
+    """An empty stored block that isn't the last: everything before it
+    decodes whole (zlib's Z_SYNC_FLUSH)."""
+    w.put(0, 1)
+    w.put(0, 2)
+    w.flush()
+    w.put(0xFFFF0000, 32)
+    w.flush()
 
 
 def _run_lengths(lens: List[Int], mut runs: List[Int]):

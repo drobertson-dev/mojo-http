@@ -65,8 +65,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   async handlers. Async handlers await, stream, and read bodies as they
   arrive.
 - `Router` (path parameters, a rest segment, 405 with `Allow`).
-- `Compress`: buffered responses gzip-coded for clients that accept it,
-  on HTTP/1.1 and HTTP/2, with `Vary` and weakened ETags. The coder,
+- `Compress`: responses gzip-coded for clients that accept it, on
+  HTTP/1.1 and HTTP/2, with `Vary` and weakened ETags: buffered ones
+  whole, streamed ones a send at a time, each flushed as it goes. The coder,
   `mojo_http.compress` (deflate, gzip, CRC-32, inflate), is in Mojo and
   faster than zlib at every level, with output as small or smaller.
 - Generation-checked request handles, and a per-request `Context`.
@@ -371,8 +372,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   sizes and speeds.
 
 **Known limits**
-- Streamed responses aren't compressed, and there's no brotli; no
-  WebSockets over HTTP/2, or HTTP/3.
+- No brotli, and no compression of files; no WebSockets over HTTP/2, or
+  HTTP/3.
 - The protocol parsers (HTTP/1.1, HPACK, TLS records, WebSocket frames)
   have not been fuzzed; the API layer's are, against their references.
 

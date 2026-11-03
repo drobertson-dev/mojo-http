@@ -1171,8 +1171,10 @@ struct WebSocket(TrivialRegisterPassable):
 
 
 struct WsOp:
-    """One WebSocket operation (accept, receive, a send or close); the
-    bytes are copied before it can wait."""
+    """One WebSocket operation (accept, receive, a send or close). Its first
+    step runs when it's made, so a send's bytes are copied while the
+    caller's surely live: a temporary passed to `send_text` is destroyed
+    before the await (runtime finding R3), so this must not wait for it."""
 
     var h: Int
     var g: Int
@@ -1181,6 +1183,8 @@ struct WsOp:
     var code: Int
     var data: Int
     var n: Int
+    var first: Int
+    """The first step's result."""
 
     def __init__(out self, h: Int, g: Int, op: Int, code: Int, data: Int, n: Int):
         self.h = h
@@ -1189,10 +1193,11 @@ struct WsOp:
         self.code = code
         self.data = data
         self.n = n
+        self.first = _op_step(h, g, op, code, data, n, False)
 
     @always_inline
     def __await__(self) -> Int:
-        var code = _op_step(self.h, self.g, self.op, self.code, self.data, self.n, False)
+        var code = self.first
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))
             code = _op_step(self.h, self.g, self.op, self.code, self.data, self.n, True)

@@ -22,8 +22,16 @@ representation). Every response that passes the type, size and status
 checks gets `Vary: Accept-Encoding`, whatever this client accepts. A HEAD
 is coded as its GET would be, for the same fields.
 
-Streamed responses (an async handler's `send`, `Static`'s files) aren't
-compressed yet."""
+Streamed responses (an async handler's `send`, a `Response.stream`
+producer) are compressed by the same rules, less the two that need the
+whole body (`min_size`, and getting smaller): the gzip header goes with the
+head, each `send` is coded as it comes and flushed (so the client can read
+everything sent so far, as for an event stream), and the last block and the
+trailer go with the end. A piece is coded on its own, without matches into
+earlier pieces, so a stream holds no compression state but a CRC and a
+length. Not compressed: a streamed response with a declared length (it's
+the handler's), and one whose first send is a file (`Static`'s:
+pre-compressed variants are planned instead)."""
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
@@ -171,15 +179,17 @@ def contains_ignore_case(p: Int, n: Int, word: StringSpan) -> Bool:
 
 
 struct _Compressor(Movable):
-    """A worker's gzip coder, and a buffer swapped with each body it codes
-    (so no copy is made)."""
+    """A worker's gzip coder, a buffer swapped with each body it codes (so
+    no copy is made), and one a file's piece is read into."""
 
     var gzip: Gzip
     var spare: ByteBuf
+    var file_in: ByteBuf
 
     def __init__(out self):
         self.gzip = Gzip(DEFAULT_LEVEL)
         self.spare = ByteBuf(4096)
+        self.file_in = ByteBuf(0)
 
 
 comptime _CompressorPtr = Pointer[_Compressor, MutUntrackedOrigin]
@@ -214,6 +224,127 @@ def _field(p: Int, n: Int, name: StringSpan, mut value: Int, mut value_len: Int)
     return False
 
 
+def _compressor(c: ConnPtr) -> _CompressorPtr:
+    var ctx = _ctx(c[].ctx)
+    if ctx[].gzip == 0:
+        var mem = alloc(Layout[_Compressor].single())
+        mem.unsafe_ptr().unsafe_write(_Compressor())
+        ctx[].gzip = Int(mem^.unsafe_leak())
+    return _CompressorPtr(unsafe_from_address=ctx[].gzip)
+
+
+def _accepted(c: ConnPtr) -> Bool:
+    """The request's Accept-Encoding takes gzip (HTTP/2 lays its fields out
+    as HTTP/1.1's)."""
+    var base = c[].inbuf.ptr()
+    for i in range(c[].head.header_count()):
+        if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], "accept-encoding"):
+            return accepts_gzip(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
+    return False
+
+
+def _weaken_etag(c: ConnPtr):
+    """A strong ETag names the uncoded body; the coded one gets it weak."""
+    var hp = c[].resp_headers.read_ptr()
+    var hn = c[].resp_headers.readable()
+    var v = 0
+    var vn = 0
+    if _field(hp, hn, "etag", v, vn) and not (vn >= 2 and _b(v) == 87 and _b(v + 1) == 47):  # W/
+        var at = v - hp
+        var fields = ByteBuf(hn + 2)
+        fields.append(hp, at)
+        fields.append_str("W/")
+        fields.append(v, hn - at)
+        swap(c[].resp_headers, fields)
+
+
+def _eligible(c: ConnPtr) -> Bool:
+    """The rules a response's own status and fields decide (the module
+    docs): no coding of its own, no no-transform, a type that compresses."""
+    var code = c[].status
+    if code < 200 or code == 204 or code == 206 or code == 304:
+        return False
+    if c[].declared_len >= 0:
+        return False  # a length of its own is the handler's to keep
+    var hp = c[].resp_headers.read_ptr()
+    var hn = c[].resp_headers.readable()
+    var v = 0
+    var vn = 0
+    if _field(hp, hn, "content-encoding", v, vn):
+        return False
+    if _field(hp, hn, "cache-control", v, vn) and contains_ignore_case(v, vn, "no-transform"):
+        return False
+    return _field(hp, hn, "content-type", v, vn) and compressible_type(v, vn)
+
+
+def _start_stream(c: ConnPtr, level: Int):
+    """A streamed response's head is about to go: code it if allowed, the
+    body set before its first send (if any) becoming the first piece."""
+    if not _eligible(c):
+        return
+    c[].resp_headers.append_str("Vary: Accept-Encoding\r\n")
+    if not _accepted(c):
+        return
+    c[].resp_headers.append_str("Content-Encoding: gzip\r\n")
+    _weaken_etag(c)
+    if c[].is_head:
+        return  # a GET's fields, and no body to code
+    c[].zstream = True
+    c[].zlevel = level
+    c[].zcrc = 0
+    c[].zsize = 0
+    var z = _compressor(c)
+    z[].spare.clear()
+    Gzip.start_stream(z[].spare)
+    var n = c[].resp_body.readable()
+    if n > 0:
+        z[].gzip.deflater.set_level(level)
+        c[].zcrc = z[].gzip.piece(c[].resp_body.read_ptr(), n, c[].zcrc, z[].spare)
+        c[].zsize = n
+    swap(c[].resp_body, z[].spare)
+
+
+def compress_piece(c: ConnPtr, src: Int, n: Int, mut size: Int) -> Int:
+    """Code the next `n` bytes of a compressed stream: their address in the
+    worker's spare buffer, valid until the next coding; `size` gets their
+    length."""
+    var z = _compressor(c)
+    z[].spare.clear()
+    z[].gzip.deflater.set_level(c[].zlevel)
+    c[].zcrc = z[].gzip.piece(src, n, c[].zcrc, z[].spare)
+    c[].zsize += n
+    size = z[].spare.readable()
+    return z[].spare.read_ptr()
+
+
+def compress_file_piece(c: ConnPtr, fd: Int, offset: Int, n: Int, mut got: Int, mut size: Int) -> Int:
+    """`Response.send_file` within a compressed stream: up to 64 KiB of the
+    file read and coded as a piece (`compress_piece`); `got` gets the bytes
+    read (0 or less: the read failed)."""
+    from mojo_http.platform.fs import pread
+
+    var z = _compressor(c)
+    var m = min(n, 65536)
+    z[].file_in.clear()
+    z[].file_in.reserve(m)
+    got = pread(fd, z[].file_in.write_ptr(), m, offset)
+    if got <= 0:
+        size = 0
+        return 0
+    z[].file_in.commit(got)
+    return compress_piece(c, z[].file_in.read_ptr(), got, size)
+
+
+def stream_end(c: ConnPtr, mut size: Int) -> Int:
+    """A compressed stream's last block and trailer, as `compress_piece`
+    returns a piece."""
+    var z = _compressor(c)
+    z[].spare.clear()
+    Gzip.end_stream(c[].zcrc, c[].zsize, z[].spare)
+    size = z[].spare.readable()
+    return z[].spare.read_ptr()
+
+
 @no_inline
 def compress_buffered(c: ConnPtr):
     """Code a buffered response's body with gzip, when `Compress` asked for
@@ -223,40 +354,18 @@ def compress_buffered(c: ConnPtr):
     if level == 0:
         return
     c[].compress_level = 0
-    var code = c[].status
-    if code < 200 or code == 204 or code == 206 or code == 304:
+    if c[].streaming:
+        _start_stream(c, level)
         return
-    if c[].streaming or c[].declared_len >= 0:
-        return  # a length of its own is the handler's to keep
+    if not _eligible(c):
+        return
     var n = c[].resp_body.readable()
     if n < c[].compress_min:
         return
-    var hp = c[].resp_headers.read_ptr()
-    var hn = c[].resp_headers.readable()
-    var v = 0
-    var vn = 0
-    if _field(hp, hn, "content-encoding", v, vn):
-        return
-    if _field(hp, hn, "cache-control", v, vn) and contains_ignore_case(v, vn, "no-transform"):
-        return
-    if not _field(hp, hn, "content-type", v, vn) or not compressible_type(v, vn):
-        return
     c[].resp_headers.append_str("Vary: Accept-Encoding\r\n")
-    # The request's Accept-Encoding (HTTP/2 lays its fields out the same way).
-    var base = c[].inbuf.ptr()
-    var accepted = False
-    for i in range(c[].head.header_count()):
-        if eq_ignore_case(base + c[].head.headers[4 * i], c[].head.headers[4 * i + 1], "accept-encoding"):
-            accepted = accepts_gzip(base + c[].head.headers[4 * i + 2], c[].head.headers[4 * i + 3])
-            break
-    if not accepted:
+    if not _accepted(c):
         return
-    var ctx = _ctx(c[].ctx)
-    if ctx[].gzip == 0:
-        var mem = alloc(Layout[_Compressor].single())
-        mem.unsafe_ptr().unsafe_write(_Compressor())
-        ctx[].gzip = Int(mem^.unsafe_leak())
-    var z = _CompressorPtr(unsafe_from_address=ctx[].gzip)
+    var z = _compressor(c)
     z[].gzip.deflater.set_level(level)
     z[].spare.clear()
     z[].gzip.compress(c[].resp_body.read_ptr(), n, z[].spare)
@@ -264,13 +373,4 @@ def compress_buffered(c: ConnPtr):
         return  # no smaller: sent as it is
     swap(c[].resp_body, z[].spare)
     c[].resp_headers.append_str("Content-Encoding: gzip\r\n")
-    # A strong ETag names the uncoded body; the coded one gets it weakened.
-    hp = c[].resp_headers.read_ptr()
-    hn = c[].resp_headers.readable()
-    if _field(hp, hn, "etag", v, vn) and not (vn >= 2 and _b(v) == 87 and _b(v + 1) == 47):  # W/
-        var at = v - hp
-        var fields = ByteBuf(hn + 2)
-        fields.append(hp, at)
-        fields.append_str("W/")
-        fields.append(v, hn - at)
-        swap(c[].resp_headers, fields)
+    _weaken_etag(c)

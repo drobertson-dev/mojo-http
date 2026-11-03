@@ -45,6 +45,24 @@ ServerHello was copied from a buffer whose last use was the copy call's own
 "unexpected message". The first real handshake found it; the ASAN build of
 the interop run reports it as a heap-use-after-free when the fix is removed.
 
+And in the public API (2026-11-03, found by the ASAN lane on compression's
+tests): `__await res.send(String(...))`. The temporary's last use was the
+`send` call building the awaitable from its address, so it was freed
+before the await's first step copied the bytes, while the docs promised
+they needn't outlive the call. Short strings (23 bytes or less) live inside
+the `String` and never showed it; longer ones read freed memory, plain or
+compressed. `WebSocket.send_text` had the same shape.
+
+The awaitables now take their first step, the copy, when they're made
+(`StreamSend`, `WsOp`), while any temporary argument is surely alive, and
+hold only integers across the waits. Keeping the temporary alive past the
+await was the other way, but it would hold a heap value across a
+suspension, which the [async envelope](../ASYNC-ENVELOPE.md) avoids. Tests:
+`test_compress`'s streamed pieces and `test_websocket`'s greeting, both
+past 23 bytes, under `pixi run sanitize`. Further instances (2026-11-03) in
+new test code alone: buffers passed as `x.read_ptr(), x.readable()`, the
+second argument their last use. Helpers that borrow the buffer avoid it.
+
 ## R4. Edge-triggered kqueue: never mark a hung-up socket drained
 
 The "short read means the socket is drained" shortcut lost wake-ups when the

@@ -73,8 +73,11 @@ with it.
 | Buffered response body / fields | 64 MiB / 64 KiB | 500 |
 
 **Compression** (`Compress`, [mojo_http/http/compress.mojo](../mojo_http/http/compress.mojo)):
-- gzip for buffered responses, on HTTP/1.1 and HTTP/2, negotiated with
-  `Accept-Encoding` (q-values, `*`, refusal with `q=0`);
+- gzip for buffered and streamed responses, on HTTP/1.1 and HTTP/2,
+  negotiated with `Accept-Encoding` (q-values, `*`, refusal with `q=0`);
+- a stream's sends are each coded as they come and flushed, so a client
+  reads everything sent so far; each is coded on its own (no state per
+  stream but a CRC and a length), which costs little from a few KB a send;
 - for compressible types only (text, JSON, JavaScript, XML, SVG,
   WebAssembly), from `min_size` bytes, never over a `Content-Encoding` of
   the handler's or `no-transform`;
@@ -86,8 +89,8 @@ with it.
 **Not implemented:**
 - the `Upgrade: h2c` upgrade (prior knowledge works; see HTTP/2);
 - response trailers;
-- compressing streamed responses, brotli, and decoding coded request
-  bodies;
+- brotli; decoding coded request bodies; compressing files (`Static`;
+  pre-compressed variants are planned) and streams with a declared length;
 - CONNECT tunnels.
 
 **Checked by:** `tests/http/` (in `pixi run check`) and the soak.

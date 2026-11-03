@@ -51,7 +51,7 @@ from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_step, h2_stream_send, h2_tables_free
-from .compress import compress_buffered, compressor_free
+from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
     LINGER_BYTES,
@@ -502,6 +502,11 @@ struct Conn(Movable):
     var compress_level: Int
     """`Request.compress_response`'s level for this response (0: none)."""
     var compress_min: Int
+    var zstream: Bool
+    """This streamed response is gzip-coded as it goes (`compress.mojo`)."""
+    var zlevel: Int
+    var zcrc: UInt32
+    var zsize: Int
     var head_made: Bool
     """A response head was produced (else `ResponseInfo.status` is 0)."""
     var ws: Int
@@ -579,6 +584,10 @@ struct Conn(Movable):
         self.file_got = 0
         self.compress_level = 0
         self.compress_min = 0
+        self.zstream = False
+        self.zlevel = 0
+        self.zcrc = 0
+        self.zsize = 0
         self.head_made = False
         self.ws = 0
 
@@ -710,6 +719,7 @@ def _req_begin(ca: Int):
     c[].after_write = False
     c[].declared_len = -1
     c[].compress_level = 0
+    c[].zstream = False
     c[].head_made = False
 
 
@@ -1397,7 +1407,8 @@ struct Response(TrivialRegisterPassable):
         needn't outlive it. Returns 0, or a negative error: ERR_CLOSED (the
         client went away, the stream was reset), ERR_TIMED_OUT
         (`write_timeout_ms`), ERR_CANCELLED, ERR_BUSY (another task is
-        sending on this request). Stop then and return nonzero."""
+        sending on this request). Stop then and return nonzero. Await it
+        before anything else: the bytes are taken when it's called."""
         return StreamSend(self._h, self._g, Int(text.unsafe_ptr()), text.byte_length())
 
     def send_bytes(self, b: Span[UInt8, _]) -> StreamSend:
@@ -1453,18 +1464,22 @@ struct StreamSend:
     var g: Int
     var data: Int
     var n: Int
+    var first: Int
+    """The first step's result: it copies the bytes into the connection.
+    It runs here, when `send` is called, while the caller's bytes surely
+    live: a temporary passed to `send` is destroyed before the await
+    (runtime finding R3), so the copy can't wait for it."""
 
     def __init__(out self, h: Int, g: Int, data: Int, n: Int):
         self.h = h
         self.g = g
         self.data = data
         self.n = n
+        self.first = _send_step(h, g, data, n, False)
 
     @always_inline
     def __await__(self) -> Int:
-        # The bytes are copied into the connection by the first step (before
-        # any suspension), so the caller's buffer may be a temporary.
-        var code = _send_step(self.h, self.g, self.data, self.n, False)
+        var code = self.first
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))
             code = _send_step(self.h, self.g, self.data, self.n, True)
@@ -1593,7 +1608,10 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
                 return ERR_TOO_LARGE
         c[].stream_out.clear()
         if not c[].head_out:
-            # An async handler's first send: the head goes first.
+            # An async handler's first send: the head goes first. A file
+            # starting the body isn't compressed (`compress.mojo`).
+            if fd >= 0:
+                c[].compress_level = 0
             _begin_streamed_response(c)
             c[].stream_out.append(c[].out.read_ptr(), c[].out.readable())
             c[].out.clear()
@@ -1602,7 +1620,27 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
             # (HEAD, 204, 304) takes a file's bytes without sending them.
             return 0 if fd < 0 else max(m, 0)
         c[].file_got = max(m, 0) if c[].stream_quiet else 0
-        if m > 0 and not c[].stream_quiet:
+        if m > 0 and not c[].stream_quiet and c[].zstream:
+            # Coded as it goes: the piece's coded bytes framed as one chunk.
+            var size = 0
+            var got = m
+            var coded: Int
+            if fd < 0:
+                coded = compress_piece(c, data, m, size)
+            else:
+                coded = compress_file_piece(c, fd, offset, m, got, size)
+                if got <= 0:
+                    c[].stream_out.clear()
+                    return ERR_FILE
+                c[].file_got = got
+            if c[].stream_chunked:
+                c[].stream_out.append_hex(size)
+                c[].stream_out.append_str("\r\n")
+            c[].stream_out.append(coded, size)
+            if c[].stream_chunked:
+                c[].stream_out.append_str("\r\n")
+            c[].resp_bytes += size
+        elif m > 0 and not c[].stream_quiet:
             if c[].declared_len >= 0 and c[].resp_bytes + m > c[].declared_len:
                 c[].stream_out.clear()
                 return ERR_TOO_LARGE
@@ -1974,6 +2012,7 @@ def _stream_result(t: RawTask) -> Bool:
 def _assemble_stream_head(c: ConnPtr):
     """Head for a streamed body; any body already set becomes the first
     piece. HTTP/1.1 uses chunked coding, 1.0 a close-delimited body."""
+    compress_buffered(c)  # `Compress`: gzip as it goes, if allowed
     _begin_response(c, c[].status)
     c[].stream_chunked = c[].head.version_minor == 1
     if c[].stream_chunked:
@@ -2017,6 +2056,21 @@ def _begin_streamed_response(c: ConnPtr):
         c[].stream_chunked = False
         return
     _assemble_stream_head(c)
+
+
+def _append_stream_end(c: ConnPtr):
+    """A gzip-coded stream's last block and trailer, as a chunk (or as is,
+    for a close-delimited body)."""
+    var size = 0
+    var end = stream_end(c, size)
+    if c[].stream_chunked:
+        c[].out.append_hex(size)
+        c[].out.append_str("\r\n")
+    c[].out.append(end, size)
+    if c[].stream_chunked:
+        c[].out.append_str("\r\n")
+    c[].resp_bytes += size
+    c[].zstream = False
 
 
 def _head_error(c: ConnPtr, code: Int):
@@ -2167,6 +2221,8 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
         var complete = ok and (not declared or c[].stream_quiet or c[].resp_bytes == c[].declared_len)
         if not complete or not (c[].stream_chunked or c[].stream_quiet or declared):
             c[].keep_alive = False  # failed, short, or a close-delimited body
+        if complete and c[].zstream and not c[].stream_quiet:
+            _append_stream_end(c)
         if complete and c[].stream_chunked and not c[].stream_quiet:
             c[].out.append_str("0\r\n\r\n")
         c[].resp_done = complete
@@ -2454,6 +2510,8 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             c[].streaming = False
             if not ok:
                 c[].keep_alive = False
+            if ok and c[].zstream and not c[].stream_quiet:
+                _append_stream_end(c)
             if c[].stream_chunked and ok:
                 c[].out.append_str("0\r\n\r\n")
             else:
