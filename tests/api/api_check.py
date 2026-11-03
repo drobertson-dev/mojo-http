@@ -20,6 +20,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the dependencies suite: tests/api/deps_server.mojo against
         tests/api/fastapi_deps_app.py (fastapi_deps_expected.json):
         dependencies with inputs, nested, cached, raising
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite auth
+        the auth suite: tests/api/auth_server.mojo against
+        tests/api/fastapi_auth_app.py (fastapi_auth_expected.json):
+        security schemes, the token form, scopes, the document's security
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -286,10 +290,90 @@ DIFFERENT_DEPS = {
     ),
 }
 
+# The auth suite (--suite auth): tests/api/auth_server.mojo against
+# tests/api/fastapi_auth_app.py (fastapi_auth_expected.json): the security
+# schemes, the token form, scopes, and the document's security.
+def basic_auth(text):
+    return {"Authorization": "Basic " + __import__("base64").b64encode(text.encode("latin-1")).decode()}
+
+
+AUTH_CASES = [
+    ("token", "POST", "/token", FORM, "username=ana&password=pw&scope=items%20me"),
+    ("token, another grant", "POST", "/token", FORM, "username=ana&password=pw&grant_type=client"),
+    ("token, password grant", "POST", "/token", FORM, "username=ana&password=pw&grant_type=password"),
+    ("token, missing", "POST", "/token", FORM, "password=pw"),
+    ("token, strict without grant", "POST", "/token/strict", FORM, "username=ana&password=pw"),
+    ("token, strict", "POST", "/token/strict", FORM, "grant_type=password&username=ana&password=pw"),
+    ("oauth, none", "GET", "/oauth", {}, None),
+    ("oauth, another scheme", "GET", "/oauth", {"Authorization": "Basic abc"}, None),
+    ("oauth, spaces and case", "GET", "/oauth", {"Authorization": "bearer  abc "}, None),
+    ("oauth, no token", "GET", "/oauth", {"Authorization": "Bearer"}, None),
+    ("oauth maybe, none", "GET", "/oauth/maybe", {}, None),
+    ("oauth maybe, another scheme", "GET", "/oauth/maybe", {"Authorization": "Basic abc"}, None),
+    ("oauth maybe, no token", "GET", "/oauth/maybe", {"Authorization": "Bearer"}, None),
+    ("oauth maybe", "GET", "/oauth/maybe", {"Authorization": "Bearer t"}, None),
+    ("bearer, none", "GET", "/bearer", {}, None),
+    ("bearer, no credentials", "GET", "/bearer", {"Authorization": "Bearer"}, None),
+    ("bearer, another scheme", "GET", "/bearer", {"Authorization": "Token x"}, None),
+    ("bearer, scheme as sent", "GET", "/bearer", {"Authorization": "bEaRer  x y "}, None),
+    ("bearer maybe, none", "GET", "/bearer/maybe", {}, None),
+    ("bearer maybe, another scheme", "GET", "/bearer/maybe", {"Authorization": "Token x"}, None),
+    ("bearer maybe", "GET", "/bearer/maybe", {"Authorization": "Bearer t"}, None),
+    ("basic, none", "GET", "/basic", {}, None),
+    ("basic, bad base64", "GET", "/basic", {"Authorization": "Basic !!"}, None),
+    ("basic, no colon", "GET", "/basic", basic_auth("nocolon"), None),
+    ("basic, not ASCII", "GET", "/basic", basic_auth("an\u00e9:pw"), None),
+    ("basic, colons and case", "GET", "/basic", {"Authorization": "basic YW5hOnA6dw=="}, None),
+    ("basic maybe, none", "GET", "/basic/maybe", {}, None),
+    ("basic maybe, another scheme", "GET", "/basic/maybe", {"Authorization": "Bearer x"}, None),
+    ("basic maybe, malformed", "GET", "/basic/maybe", {"Authorization": "Basic !!"}, None),
+    ("basic maybe", "GET", "/basic/maybe", basic_auth("ana:pw"), None),
+    ("keys, none", "GET", "/keys", {}, None),
+    ("keys, empty header", "GET", "/keys", {"X-Key": ""}, None),
+    ("keys, query only", "GET", "/keys?key=k2", {}, None),
+    ("keys, both", "GET", "/keys?key=k2", {"x-key": "k1"}, None),
+    ("session cookie", "GET", "/session", {"Cookie": "session=s1"}, None),
+    ("session, none", "GET", "/session", {}, None),
+    ("scopes, refused", "GET", "/items", {"Authorization": "Bearer bad"}, None),
+    ("scopes", "GET", "/items", {"Authorization": "Bearer good"}, None),
+    ("scopes, none", "GET", "/items", {}, None),
+    ("route-level security, refused", "GET", "/me", {"Authorization": "Bearer bad"}, None),
+    ("route-level security", "GET", "/me", {"Authorization": "Bearer good"}, None),
+    ("two schemes, one missing", "GET", "/both", {"Authorization": "Bearer t"}, None),
+    ("two schemes", "GET", "/both", {"Authorization": "Bearer t", "X-Key": "k"}, None),
+]
+
+
+def _auth_document(want):
+    """The document's security, as handoffs 51-52 settle it: required
+    schemes ANDed in one requirement, optional ones each beside them."""
+    paths = want["json"]["paths"]
+    paths["/keys"]["get"]["security"] = [{"APIKeyHeader": []}, {"APIKeyHeader": [], "APIKeyQuery": []}]
+    paths["/both"]["get"]["security"] = [{"OAuth2PasswordBearer": [], "APIKeyHeader": []}]
+    return want
+
+
+# The auth suite's deliberate differences.
+DIFFERENT_AUTH = {
+    "oauth, no token": (
+        {"status": 401, "json": {"detail": "Not authenticated"}, "www-authenticate": "Bearer"},
+        "a bearer header with no token is refused, as HTTPBearer refuses it; OAuth2PasswordBearer passes on the token \"\"",
+    ),
+    "oauth maybe, no token": (
+        {"json": {"token": None}},
+        "with auto_error=False, a bearer header with no token is no token",
+    ),
+    "openapi": (
+        _auth_document,
+        "required schemes are ANDed in one security requirement (the route needs them all); FastAPI lists each as an alternative",
+    ),
+}
+
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
     "deps": (DEP_CASES, "fastapi_deps_expected.json"),
+    "auth": (AUTH_CASES, "fastapi_auth_expected.json"),
 }
 
 
@@ -346,7 +430,7 @@ def run(base, cases):
     results = {}
     for name, method, path, headers, body in cases:
         try:
-            results[name] = request(base, method, path, headers, body, cases is DEP_CASES)
+            results[name] = request(base, method, path, headers, body, cases is DEP_CASES or cases is AUTH_CASES)
         except OSError as e:
             raise SystemExit(f"FAIL {name}: {type(e).__name__}: {e}") from e
     results["openapi"] = request(base, "GET", "/openapi.json", {}, None)
@@ -412,9 +496,10 @@ def main():
         if want.get("allow"):
             want["allow"] = methods(want["allow"])
         note = ""
-        different = DIFFERENT_INPUTS if cases is INPUT_CASES else (DIFFERENT_DEPS if cases is DEP_CASES else DIFFERENT)
+        different = {id(INPUT_CASES): DIFFERENT_INPUTS, id(DEP_CASES): DIFFERENT_DEPS, id(AUTH_CASES): DIFFERENT_AUTH}.get(id(cases), DIFFERENT)
         if name in different and "--exact" not in args:
-            want.update(different[name][0])
+            change = different[name][0]
+            want = change(json.loads(json.dumps(want))) if callable(change) else {**want, **change}
             note = f" (differs on purpose: {different[name][1]})"
         d = diff(results[name], want)
         contract.append({"case_id": "api." + name.replace(" ", "_"), "status": "fail" if d else "pass",

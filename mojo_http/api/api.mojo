@@ -100,6 +100,7 @@ from .json import (
     error_json,
     kind,
     length_error,
+    pattern_error,
     parse_bool,
     parse_float,
     parse_int,
@@ -123,6 +124,8 @@ from .rules import (
     OneOf,
     is_choice,
     is_int_choice,
+    matches,
+    supported_pattern,
 )
 from .types import (
     Date,
@@ -177,7 +180,7 @@ trait Input:
 @fieldwise_init
 struct Path[
     T: Copyable & Deinitable, *, ge: Int = _LOW, gt: Int = _LOW, le: Int = _HIGH, lt: Int = _HIGH,
-    min_length: Int = -1, max_length: Int = -1,
+    min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
 ](Checked, Copyable, Input):
     """The path parameter named like the field: `/items/{item_id}`."""
 
@@ -190,13 +193,14 @@ struct Path[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
     var value: Self.T
 
 
 @fieldwise_init
 struct Query[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
 ](Checked, Copyable, Input):
     """The query parameter named like the field (its last value, or all of
     them for a `List`)."""
@@ -210,13 +214,14 @@ struct Query[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
     var value: Self.T
 
 
 @fieldwise_init
 struct Header[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
 ](Checked, Copyable, Input):
     """The request field named like the field, with `-` for `_`
     (`user_agent` reads User-Agent). Its bytes are read as Latin-1, as
@@ -231,13 +236,14 @@ struct Header[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
     var value: Self.T
 
 
 @fieldwise_init
 struct Cookie[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
 ](Checked, Copyable, Input):
     """The cookie named like the field, from the Cookie field as Starlette
     reads it (the last of a repeated name; a quoted value unquoted)."""
@@ -251,13 +257,15 @@ struct Cookie[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
     var value: Self.T
 
 
 @fieldwise_init
 struct Form[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1,
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    format: StaticString = "",
 ](Checked, Copyable, Input):
     """The form field named like the field, from an
     application/x-www-form-urlencoded or multipart/form-data body (its text
@@ -273,6 +281,8 @@ struct Form[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
+    comptime schema_format = Self.format
     var value: Self.T
 
 
@@ -403,8 +413,33 @@ trait AsyncResolver(_DependencyValue):
         ...
 
 
+trait SecurityScheme(_DependencyValue):
+    """An authentication scheme (FastAPI's `fastapi.security` classes; see
+    `mojo_http.api.security`): its value read from the request, as a
+    `Dependency`'s is, and its entry in the document's `securitySchemes`
+    (named `security_name`). `security_required` is FastAPI's `auto_error`:
+    a missing credential is a 401, not `None`."""
+
+    comptime security_name: StaticString
+    comptime security_required: Bool
+
+    @staticmethod
+    def authenticate(req: Request) raises -> Self.Out:
+        ...
+
+    @staticmethod
+    def scheme_json() -> String:
+        ...
+
+
 trait _Depending(Input):
     comptime Dep: _DependencyValue
+    comptime scoped: Bool
+    """Whether it asks for scopes (a `Security` with some)."""
+
+    @staticmethod
+    def own_scopes() -> List[String]:
+        ...
 
 
 struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out](Copyable, _Depending):
@@ -417,10 +452,49 @@ struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out](Copyable, 
     comptime Value = Self.V
     comptime Dep = Self.T
     comptime source = _DEPENDS
+    comptime scoped = False
     var value: Self.V
 
     def __init__(out self, var value: Self.V):
         self.value = value^
+
+    @staticmethod
+    def own_scopes() -> List[String]:
+        return List[String]()
+
+
+struct Security[T: _DependencyValue, *scopes: StaticString, V: Copyable & Deinitable = T.Out](Copyable, _Depending):
+    """FastAPI's `Security(dep, scopes=[...])`: a `Depends` that asks for
+    OAuth2 scopes, `Security[CurrentUser, "items"]`. The scopes reach a
+    `SecurityScopes` field below it, and the document's `security` for the
+    schemes below it. A dependency that uses scopes runs once per request
+    per set of scopes."""
+
+    comptime Value = Self.V
+    comptime Dep = Self.T
+    comptime source = _DEPENDS
+    comptime scoped = len(Self.scopes) > 0
+    var value: Self.V
+
+    def __init__(out self, var value: Self.V):
+        self.value = value^
+
+    @staticmethod
+    def own_scopes() -> List[String]:
+        var out = List[String]()
+        comptime for i in range(len(Self.scopes)):
+            out.append(String(Self.scopes[i]))
+        return out^
+
+
+@fieldwise_init
+struct SecurityScopes(Copyable):
+    """A dependency's field that gets the scopes asked for above it
+    (FastAPI's `SecurityScopes`): `scopes`, in order, each once, and
+    `scope_str`, them joined by spaces."""
+
+    var scopes: List[String]
+    var scope_str: String
 
 
 struct State[T: Copyable & Deinitable](ImplicitlyCopyable, Input):
@@ -451,6 +525,11 @@ struct NoState(Copyable, Defaultable):
 trait _RouteMetadata(Deinitable, Movable):
     comptime Out: Movable & Deinitable
     comptime status: Int = 200
+    comptime anonymous: Bool = False
+    """Whether the route takes callers without credentials too: its
+    optional schemes (`auto_error=False`) are then alternatives to none,
+    `{}` in the document's `security`. A route with a required scheme, or
+    with none at all, can't say so."""
 
 
 trait Route(_RouteMetadata):
@@ -593,14 +672,24 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
 
 struct _Deps(Movable):
     """A request's dependencies as they resolve: each one's value, by its
-    key (its type), and the request's errors so far, in FastAPI's order."""
+    key (its type, and for one that uses scopes, the scopes asked for), and
+    the request's errors so far, in FastAPI's order."""
 
-    var keys: List[StaticString]
+    var names: List[StaticString]
+    var scope_keys: List[String]
+    """With `names`, each one's key: its scopes, sorted, or ""."""
     var values: List[Int]
     """Each one's value's address; 0 once freed, or if it never resolved."""
     var ok: List[Bool]
     """Whether each one resolved (False: its inputs, or a dependency's,
     failed)."""
+    var checked: List[StaticString]
+    var checked_ok: List[Bool]
+    """The types whose own inputs were read, and whether they were valid:
+    read once per request, whatever the scopes."""
+    var scopes: List[String]
+    """The scopes asked for above the dependency being walked, space-
+    separated: a stack, the walk's current one last."""
     var errors: List[String]
     var spool: Int
     """The streamed form's `_Spool`, or 0."""
@@ -609,22 +698,27 @@ struct _Deps(Movable):
     var message: String
 
     def __init__(out self, spool: Int):
-        self.keys = List[StaticString]()
+        self.names = List[StaticString]()
+        self.scope_keys = List[String]()
         self.values = List[Int]()
         self.ok = List[Bool]()
+        self.checked = List[StaticString]()
+        self.checked_ok = List[Bool]()
+        self.scopes = [String()]
         self.errors = List[String]()
         self.spool = spool
         self.failed = False
         self.message = String()
 
-    def find(self, key: StaticString) -> Int:
-        for k in range(len(self.keys)):
-            if self.keys[k] == key:
+    def find(self, name: StaticString, scope_key: StringSpan) -> Int:
+        for k in range(len(self.names)):
+            if self.names[k] == name and self.scope_keys[k] == scope_key:
                 return k
         return -1
 
-    def add(mut self, key: StaticString, addr: Int):
-        self.keys.append(key)
+    def add(mut self, name: StaticString, var scope_key: String, addr: Int):
+        self.names.append(name)
+        self.scope_keys.append(scope_key^)
         self.values.append(addr)
         self.ok.append(addr != 0)
 
@@ -633,14 +727,88 @@ def _deps(ctx: Int) -> Pointer[_Deps, MutUntrackedOrigin]:
     return Pointer[_Deps, MutUntrackedOrigin](unsafe_from_address=ctx)
 
 
-def _key[FT: _Depending]() -> StaticString:
-    """The dependency's key: it runs once per request per key."""
-    return reflect[FT.Dep].name()
-
-
 def _with_inputs[D: AnyType]() -> Bool:
     """Whether D's fields are inputs: `Inputs`, `Resolver`, `AsyncResolver`."""
     return conforms_to(D, Inputs) or conforms_to(D, Resolver) or conforms_to(D, AsyncResolver)
+
+
+def _has_scopes_field[D: AnyType]() -> Bool:
+    comptime types = reflect[D].field_types()
+    comptime for i in range(reflect[D].field_count()):
+        comptime if reflect[types[i]].name() == reflect[SecurityScopes].name():
+            return True
+    return False
+
+
+def _uses_scopes[FT: _Depending]() -> Bool:
+    """Whether the dependency's value can depend on the scopes asked for
+    (FastAPI's `_uses_scopes`): it asks for some, is a security scheme, has
+    a `SecurityScopes` field, or has a dependency that uses them."""
+    comptime D = FT.Dep
+    comptime if FT.scoped or conforms_to(D, SecurityScheme):
+        return True
+    comptime if _with_inputs[D]():
+        comptime if _has_scopes_field[D]():
+            return True
+        comptime types = reflect[D].field_types()
+        comptime for i in range(reflect[D].field_count()):
+            comptime if conforms_to(types[i], _Depending):
+                comptime if _uses_scopes[types[i]]():
+                    return True
+    return False
+
+
+def _split_scopes(scopes: StringSpan) -> List[String]:
+    var out = List[String]()
+    var text = String(scopes)
+    if text.byte_length() > 0:
+        for p in text.split(" "):
+            out.append(String(p))
+    return out^
+
+
+def _merge_scopes(above: StringSpan, var own: List[String]) -> String:
+    """The scopes above, then the dependency's own that aren't among them."""
+    var have = _split_scopes(above)
+    var out = String(above)
+    for s in own:
+        if s not in have:
+            if out.byte_length() > 0:
+                out += " "
+            out += s
+            have.append(s.copy())
+    return out^
+
+
+def _child_scopes[FT: _Depending](ctx: Int) -> String:
+    """The scopes the dependency of field FT sees: those above, and its
+    own."""
+    ref above = _deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]
+    comptime if FT.scoped:
+        return _merge_scopes(above, FT.own_scopes())
+    return above.copy()
+
+
+def _scope_key[FT: _Depending](scopes: StringSpan) -> String:
+    """The scopes' part of the dependency's key: sorted, if it uses them."""
+    comptime if _uses_scopes[FT]():
+        if scopes.byte_length() == 0:
+            return String()
+        var parts = _split_scopes(scopes)
+        sort(parts)
+        var out = String()
+        for p in parts:
+            if out.byte_length() > 0:
+                out += " "
+            out += p
+        return out^
+    return String()
+
+
+def _find[FT: _Depending](ctx: Int) -> Int:
+    """The cache entry of field FT's dependency, seen from the current walk,
+    or -1."""
+    return _deps(ctx)[].find(reflect[FT.Dep].name(), _scope_key[FT](_child_scopes[FT](ctx)))
 
 
 def _async_node[D: AnyType]() -> Bool:
@@ -663,22 +831,35 @@ def _async_tree[T: AnyType]() -> Bool:
     return False
 
 
-def _begin[FT: _Depending](req: Request, ctx: Int) -> Bool:
-    """Whether the dependency is to run: nothing has failed, the client is
-    still there, and it hasn't run in this request."""
+def _enter[FT: _Depending](req: Request, ctx: Int) -> Bool:
+    """Starts field FT's dependency: its scopes pushed (`_leave` pops
+    them). Whether it is to run: nothing has failed, the client is still
+    there, and it hasn't run in this request (with these scopes)."""
     var c = _deps(ctx)
+    var scopes = _child_scopes[FT](ctx)
+    var key = _scope_key[FT](scopes)
+    c[].scopes.append(scopes^)
     if c[].failed:
         return False
     if req.context().cancelled():
         c[].failed = True
         return False
-    return c[].find(_key[FT]()) < 0
+    return c[].find(reflect[FT.Dep].name(), key) < 0
+
+
+def _leave(ctx: Int):
+    _ = _deps(ctx)[].scopes.pop()
 
 
 def _store[FT: _Depending](ctx: Int, var value: FT.Value):
+    """The value of the dependency being walked (its scopes on top)."""
     var p = unsafe_alloc[FT.Value](1)
     p.unsafe_write(value^)
-    _deps(ctx)[].add(_key[FT](), Int(p))
+    _deps(ctx)[].add(reflect[FT.Dep].name(), _scope_key[FT](_deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]), Int(p))
+
+
+def _store_failed[FT: _Depending](ctx: Int):
+    _deps(ctx)[].add(reflect[FT.Dep].name(), _scope_key[FT](_deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]), 0)
 
 
 def _fail(ctx: Int, message: String):
@@ -706,21 +887,27 @@ def _walk[T: AnyType](req: Request, res: Response, ctx: Int):
 @no_inline
 def _node[FT: _Depending](req: Request, res: Response, ctx: Int):
     """A dependency that doesn't wait, unless it has run already: a
-    `Dependency`'s `resolve(req)`; or for one with inputs, its own
-    dependencies, then its fields, then (if they're all valid) its value."""
+    `Dependency`'s `resolve(req)`, a scheme's `authenticate(req)`; or for
+    one with inputs, its own dependencies, then its fields, then (if
+    they're all valid) its value."""
     comptime D = FT.Dep
-    if not _begin[FT](req, ctx):
-        return
-    comptime if conforms_to(D, Dependency):
-        try:
-            _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
-        except e:
-            _fail(ctx, String(e))
-    elif conforms_to(D, Inputs) or conforms_to(D, Resolver):
-        _walk[D](req, res, ctx)
-        _ = _fill_node[FT](req, res, ctx)
-    else:
-        comptime assert False, "mojo_http.api: an async dependency, walked synchronously"
+    if _enter[FT](req, ctx):
+        comptime if conforms_to(D, Dependency):
+            try:
+                _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
+            except e:
+                _fail(ctx, String(e))
+        elif conforms_to(D, SecurityScheme):
+            try:
+                _store[FT](ctx, rebind_var[FT.Value](D.authenticate(req)))
+            except e:
+                _fail(ctx, String(e))
+        elif conforms_to(D, Inputs) or conforms_to(D, Resolver):
+            _walk[D](req, res, ctx)
+            _ = _fill_node[FT](req, res, ctx)
+        else:
+            comptime assert False, "mojo_http.api: an async dependency, walked synchronously"
+    _leave(ctx)
 
 
 @no_inline
@@ -729,10 +916,19 @@ def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
     its value (an `Inputs`' the struct, a `Resolver`'s `resolve()`). For an
     `AsyncResolver`, the filled struct's address, for `_walk_async` to
     resolve; else 0. If an input (or a dependency of its) failed, it
-    doesn't resolve, and every later use of it fails too."""
+    doesn't resolve, and every later use of it fails too. Its own inputs
+    are checked once per request: if they failed under other scopes, it
+    fails again here without repeating their errors."""
     comptime D = FT.Dep
     var c = _deps(ctx)
     if c[].failed:
+        return 0
+    var seen = -1
+    for k in range(len(c[].checked)):
+        if c[].checked[k] == reflect[D].name():
+            seen = k
+    if seen >= 0 and not c[].checked_ok[seen]:
+        _store_failed[FT](ctx)
         return 0
     var before = len(c[].errors)
     var slot = unsafe_alloc[D](1)
@@ -743,10 +939,13 @@ def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
         slot.unsafe_free()
         _fail(ctx, String(e))
         return 0
+    if seen < 0:
+        c[].checked.append(reflect[D].name())
+        c[].checked_ok.append(len(c[].errors) == before)
     if not complete or len(c[].errors) > before:
         _drop_filled[D](Int(slot), reflect[D].field_count(), ctx)
         slot.unsafe_free()
-        c[].add(_key[FT](), 0)
+        _store_failed[FT](ctx)
         return 0
     comptime if conforms_to(D, Inputs):
         _store[FT](ctx, rebind_var[FT.Value](slot.unsafe_take_pointee()))
@@ -768,22 +967,24 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
     awaited. An async one's `resolve` runs as a task of its own, joined
     (Mojo 1.2 can't await a raising function); one with an async dependency
     in its tree is walked here, and the rest by `_node`. The frame holds
-    Ints only."""
+    Ints only (the scopes are on the `_Deps`' stack: no String is kept
+    across a wait)."""
     comptime types = reflect[T].field_types()
     comptime for i in range(reflect[T].field_count()):
         comptime FT = types[i]
         comptime if conforms_to(FT, _Depending):
             comptime D = FT.Dep
             comptime if conforms_to(D, AsyncDependency):
-                if _begin[FT](req, ctx):
+                if _enter[FT](req, ctx):
                     var d = spawn_raising(D.resolve(req))
                     try:
                         var value = __await d^.join_linked()
                         _store[FT](ctx, rebind_var[FT.Value](value^))
                     except e:
                         _fail(ctx, String(e))
+                _leave(ctx)
             elif _async_node[D]():
-                if _begin[FT](req, ctx):
+                if _enter[FT](req, ctx):
                     _ = __await _walk_async[D](req, res, ctx)
                     var slot = _fill_node[FT](req, res, ctx)
                     comptime if conforms_to(D, AsyncResolver):
@@ -795,6 +996,7 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
                             except e:
                                 _fail(ctx, String(e))
                             _destroy[D](slot)
+                _leave(ctx)
             else:
                 _node[FT](req, res, ctx)
     return 0
@@ -802,9 +1004,8 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
 
 def _filled[FT: _Depending](ctx: Int) -> Bool:
     """Whether a `Depends` field got its value (its dependency resolved)."""
-    var c = _deps(ctx)
-    var k = c[].find(_key[FT]())
-    return k >= 0 and c[].ok[k]
+    var k = _find[FT](ctx)
+    return k >= 0 and _deps(ctx)[].ok[k]
 
 
 def _drop_filled[T: AnyType](base: Int, upto: Int, ctx: Int):
@@ -828,12 +1029,14 @@ def _free_deps[T: AnyType](ctx: Int):
         comptime FT = types[i]
         comptime if conforms_to(FT, _Depending):
             var c = _deps(ctx)
-            var k = c[].find(_key[FT]())
+            var k = _find[FT](ctx)
             if k >= 0 and c[].values[k] != 0:
                 _destroy[FT.Value](c[].values[k])
                 c[].values[k] = 0
             comptime if _with_inputs[FT.Dep]():
+                c[].scopes.append(_child_scopes[FT](ctx))
                 _free_deps[FT.Dep](ctx)
+                _leave(ctx)
 
 
 @no_inline
@@ -1935,6 +2138,10 @@ def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, n
         comptime if FT.longest >= 0:
             if n > FT.longest:
                 errors.append(length_error(False, FT.longest, _loc(where, name, -1), quote(text)))
+                return
+        comptime if FT.matching.byte_length() > 0:
+            if not matches(FT.matching, text):
+                errors.append(pattern_error(FT.matching, _loc(where, name, -1), quote(text)))
 
 
 def _input[FT: Checked, V: AnyType](text: Optional[String], where: StaticString, name: StringSpan, mut errors: List[String], addr: Int):
@@ -2200,7 +2407,7 @@ def _fill[T: AnyType](req: Request, res: Response, ctx: Int, base: Int) raises -
                 _from_body[V](req, at_body, va)
             elif FT.source == _DEPENDS and conforms_to(FT, _Depending):
                 var c = _deps(ctx)
-                var k = c[].find(_key[FT]())
+                var k = _find[FT](ctx)
                 if k >= 0 and c[].ok[k]:
                     put(va, Pointer[V, ImmUntrackedOrigin](unsafe_from_address=c[].values[k])[].copy())
                 else:
@@ -2211,8 +2418,11 @@ def _fill[T: AnyType](req: Request, res: Response, ctx: Int, base: Int) raises -
             put(a, req)
         elif reflect[FT].name() == reflect[Response].name():
             put(a, res)
+        elif reflect[FT].name() == reflect[SecurityScopes].name():
+            ref top = _deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]
+            put(a, SecurityScopes(_split_scopes(top), top.copy()))
         else:
-            comptime assert False, "mojo_http.api: a route's or a dependency's fields are inputs (Path, Query, Header, Cookie, Form, File, Body, Depends, State), or the Request or Response"
+            comptime assert False, "mojo_http.api: a route's or a dependency's fields are inputs (Path, Query, Header, Cookie, Form, File, Body, Depends, Security, State), or the Request, Response or SecurityScopes"
     ref errors = _deps(ctx)[].errors
     for e in at_path:
         errors.append(e.copy())
@@ -2412,7 +2622,11 @@ def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: St
                         files = True
                     else:
                         sch = inject(schema[FT.Value](s), constraint_keys[FT, FT.Value]())
-                        sch = with_title(with_default(sch, default_json[FT, FT.Value]()), title(name))
+                        sch = with_default(sch, default_json[FT, FT.Value]())
+                        comptime if FT.schema_format.byte_length() > 0:
+                            var open = String(sch[byte = 0 : sch.byte_length() - 1])
+                            sch = String(open, ',"format":', quote(FT.schema_format), "}")
+                        sch = with_title(sch, title(name))
                     props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
                     if _required[FT]():
                         required += String("," if required.byte_length() > 0 else "", quote(name))
@@ -2423,7 +2637,91 @@ def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: St
                 _form_fields[FT.Dep](s, props, required, files, seen)
 
 
-def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, mut s: Schemas) -> String:
+struct _SecurityDoc(Movable):
+    """A route's security schemes, for the document: each scheme's name,
+    its scopes (merged, in order), whether it is required, and its
+    `securitySchemes` entry."""
+
+    var names: List[String]
+    var scopes: List[List[String]]
+    var required: List[Bool]
+    var entries: List[String]
+    var visited: List[String]
+
+    def __init__(out self):
+        self.names = List[String]()
+        self.scopes = List[List[String]]()
+        self.required = List[Bool]()
+        self.entries = List[String]()
+        self.visited = List[String]()
+
+    def add(mut self, name: String, var scopes: List[String], required: Bool, var entry: String):
+        for k in range(len(self.names)):
+            if self.names[k] == name:
+                for sc in scopes:
+                    if sc not in self.scopes[k]:
+                        self.scopes[k].append(sc.copy())
+                return
+        self.names.append(name)
+        self.scopes.append(scopes^)
+        self.required.append(required)
+        self.entries.append(entry^)
+
+    def count(self, required: Bool) -> Int:
+        var n = 0
+        for r in self.required:
+            if r == required:
+                n += 1
+        return n
+
+    def _requirement(self, k: Int) -> String:
+        var out = String(quote(self.names[k]), ":[")
+        for j in range(len(self.scopes[k])):
+            if j > 0:
+                out += ","
+            out += quote(self.scopes[k][j])
+        return out + "]"
+
+    def json(self, anonymous: Bool) -> String:
+        """The operation's `security`: the required schemes ANDed in one
+        requirement; each optional one an alternative, beside the required
+        ones; `{}` too for a route that takes anonymous callers. Empty
+        without schemes."""
+        var all = String()
+        for k in range(len(self.names)):
+            if self.required[k]:
+                all += String("," if all.byte_length() > 0 else "", self._requirement(k))
+        var out = String()
+        if all.byte_length() > 0:
+            out = String("{", all, "}")
+        for k in range(len(self.names)):
+            if not self.required[k]:
+                var one = String("{", all, "," if all.byte_length() > 0 else "", self._requirement(k), "}")
+                out += String("," if out.byte_length() > 0 else "", one)
+        if anonymous and out.byte_length() > 0:
+            out += ",{}"
+        return out^
+
+
+def _security[T: AnyType](mut doc: _SecurityDoc, scopes: String):
+    """The security schemes in T's tree, depth-first, each dependency (with
+    its scopes) once: FastAPI's order."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            comptime D = FT.Dep
+            var child = _merge_scopes(scopes, FT.own_scopes()) if FT.scoped else scopes.copy()
+            var key = String(reflect[D].name(), "|", _scope_key[FT](child))
+            if key not in doc.visited:
+                doc.visited.append(key^)
+                comptime if conforms_to(D, SecurityScheme):
+                    doc.add(String(D.security_name), _split_scopes(child), D.security_required, D.scheme_json())
+                comptime if _with_inputs[D]():
+                    _security[D](doc, child)
+
+
+def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary: StringSpan, tags: StringSpan, security: StringSpan, mut s: Schemas) -> String:
     """The document's operation object for route R."""
     var name = String(reflect[R].base_name())
     var out = String("{")
@@ -2444,6 +2742,8 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
     op_id += "_"
     op_id += String(method).lower()
     out += String(',"operationId":', quote(op_id))
+    if security.byte_length() > 0:
+        out += String(',"security":[', security, "]")
     var params = String()
     var seen = List[String]()
     _parameters[R](_PATH, s, params, seen)
@@ -2499,6 +2799,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     1 GiB. Past it, 413."""
     var _ops: List[String]
     """Three strings per route: document path, method, operation."""
+    var _scheme_names: List[String]
+    var _scheme_entries: List[String]
+    """The routes' security schemes: `securitySchemes`."""
     var _schemas: Schemas
     var _validation: Bool
     var _document: String
@@ -2518,6 +2821,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.docs_url = "/docs"
         self.max_upload = 1 << 30
         self._ops = List[String]()
+        self._scheme_names = List[String]()
+        self._scheme_entries = List[String]()
         self._schemas = Schemas()
         self._validation = False
         self._document = String()
@@ -2541,9 +2846,20 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
             self.router.route(method, router_pattern(path), _serve[R])
+        var doc = _SecurityDoc()
+        _security[R](doc, String())
+        comptime if R.anonymous:
+            if doc.count(True) > 0:
+                abort(String("mojo_http.api: ", reflect[R].base_name(), " takes anonymous callers, but has a required security scheme"))
+            if len(doc.names) == 0:
+                abort(String("mojo_http.api: ", reflect[R].base_name(), " takes anonymous callers, but has no security scheme"))
+        for k in range(len(doc.names)):
+            if doc.names[k] not in self._scheme_names:
+                self._scheme_names.append(doc.names[k].copy())
+                self._scheme_entries.append(doc.entries[k].copy())
         self._ops.append(document_path(path))
         self._ops.append(String(method).lower())
-        self._ops.append(_operation[R](method, document_path(path), summary, tags, self._schemas))
+        self._ops.append(_operation[R](method, document_path(path), summary, tags, doc.json(R.anonymous), self._schemas))
         if _has_inputs[R]():
             self._validation = True
 
@@ -2558,6 +2874,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
                 comptime if FT.source == _FORM or FT.source == _FILE:
                     forms += 1
+                comptime if FT.matching.byte_length() > 0:
+                    if not supported_pattern(FT.matching):
+                        abort(String("mojo_http.api: ", reflect[T].base_name(), ".", materialize[names[i]](), "'s pattern \"", FT.matching, "\" isn't a literal (with ^ and $): not supported yet"))
                 comptime if FT.fallback != NO_DEFAULT:
                     # The default is read when the input is absent: it must
                     # be a valid value of the input's type.
@@ -2625,8 +2944,16 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                     done[m] = True
             out += "}"
         out += "}"
+        var components = String()
         if s.count() > 0:
-            out += String(',"components":{"schemas":', s.json(), "}")
+            components = String('"schemas":', s.json())
+        if len(self._scheme_names) > 0:
+            var schemes = String()
+            for k in range(len(self._scheme_names)):
+                schemes += String("," if k > 0 else "", quote(self._scheme_names[k]), ":", self._scheme_entries[k])
+            components += String("," if components.byte_length() > 0 else "", '"securitySchemes":{', schemes, "}")
+        if components.byte_length() > 0:
+            out += String(',"components":{', components, "}")
         out += "}"
         return out^
 

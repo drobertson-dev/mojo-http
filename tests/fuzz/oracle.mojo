@@ -12,6 +12,8 @@
 #   text BYTES                      the bytes as text, as the layer decodes them
 #   scalar int|float|bool TEXT      a query parameter's value of that type
 #   ftext NUMBER                    the number written as JSON
+#   b64 TEXT                        HTTPBasic's base64 decoding: the bytes, or
+#                                   an error
 
 from std.collections import Optional
 from std.ffi import external_call
@@ -19,6 +21,7 @@ from std.ffi import external_call
 from mojo_http.api import Date, DateTime, Field, IntEnum, Map, OneOf, UUID, from_json, to_json
 from mojo_http.api.api import _Spool, _body_bytes, _close_spool, _feed, _from_text, _spool_at, _spool_end, _text
 from mojo_http.api.json import detail_json, quote
+from mojo_http.api.security import b64decode
 from mojo_http.api.types import Invalid, date_from_text, datetime_from_text, uuid_from_text
 
 
@@ -315,6 +318,9 @@ def main() raises:
             out = model(unhex(words[1]))
         elif cmd == "scalar":
             out = scalar(String(words[1]), text_of(unhex(words[2])))
+        elif cmd == "b64":
+            var decoded = b64decode(text_of(unhex(words[1])))
+            out = String('{"bytes":"', tohex(decoded.value()), '"}') if decoded else String('{"error":true}')
         elif cmd == "ftext":
             out = String('{"text":', quote(to_json(atof(text_of(unhex(words[1]))))), "}")
         elif cmd == "text":

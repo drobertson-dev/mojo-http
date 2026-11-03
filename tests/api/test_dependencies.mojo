@@ -1,13 +1,19 @@
 # Dependencies with inputs (mojo_http/api/api.mojo), beyond the FastAPI
-# suite (tests/api/api_check.py --suite deps): HTTPException's fields and
-# detail carried intact through the error's text; a dependency's plain
-# error is a 500; and a client that leaves cancelling an AsyncResolver two
-# levels down, at its wait, so the route's handler never runs.
+# suites (tests/api/api_check.py --suite deps, --suite auth): HTTPException's
+# fields and detail carried intact through the error's text; a dependency's
+# plain error is a 500; a client that leaves cancelling an AsyncResolver two
+# levels down, at its wait, so the route's handler never runs; a dependency
+# under two sets of scopes resolved once for each, the plain one below it
+# once, and its own inputs checked once; and a route that takes anonymous
+# callers, in the document.
 
 from std.testing import assert_equal, assert_true, TestSuite
 from std.time import monotonic
 
-from mojo_http.api import Api, AsyncResolver, Depends, HTTPException, Request, Resolver, Route, State
+from mojo_http.api import (
+    Api, AsyncResolver, Depends, HTTPBearer, HTTPException, Header, Request, Resolver, Route, Security, SecurityScopes,
+    State,
+)
 from mojo_http.http import HttpServer
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
@@ -93,6 +99,62 @@ struct ReadSeen(Route):
         return Note(String(self.seen[].ran))
 
 
+struct Stamp(Resolver):
+    """Counts its runs (in the state): it doesn't use scopes."""
+
+    comptime Out = Int
+    var seen: State[Seen]
+
+    def resolve(self) raises -> Int:
+        self.seen[].ran += 1
+        return self.seen[].ran
+
+
+struct Scoped(Resolver):
+    comptime Out = String
+    var scopes: SecurityScopes
+    var stamp: Depends[Stamp]
+
+    def resolve(self) raises -> String:
+        return String(self.scopes.scope_str, ":", self.stamp.value)
+
+
+struct TwoScopes(Route):
+    comptime Out = Note
+    var a: Security[Scoped, "items"]
+    var b: Security[Scoped, "me", "items"]
+
+    def handle(self) raises -> Note:
+        return Note(String(self.a.value, "|", self.b.value))
+
+
+struct Keyed(Resolver):
+    comptime Out = String
+    var scopes: SecurityScopes
+    var x_key: Header[String]
+
+    def resolve(self) raises -> String:
+        return self.x_key.value.copy()
+
+
+struct KeyedTwice(Route):
+    comptime Out = Note
+    var a: Security[Keyed, "a"]
+    var b: Security[Keyed, "b"]
+
+    def handle(self) raises -> Note:
+        return Note(String(self.a.value, self.b.value))
+
+
+struct Anonymous(Route):
+    comptime Out = Note
+    comptime anonymous = True
+    var token: Depends[HTTPBearer[scheme_name="MaybeBearer", auto_error=False]]
+
+    def handle(self) raises -> Note:
+        return Note("hi")
+
+
 @no_inline
 def seen_at(req: Request) raises -> Int:
     return Int(String(req.header("x-seen")))
@@ -109,6 +171,8 @@ def start() raises -> HttpServer:
     api.get[UsesBroken]("/broken")
     api.get[Patient]("/patient")
     api.get[ReadSeen]("/seen")
+    api.get[TwoScopes]("/scopes")
+    api.get[KeyedTwice]("/keyed")
     return HttpServer.start(api^, "127.0.0.1", 0, workers=1)
 
 
@@ -213,6 +277,29 @@ def test_plain_error_is_a_500() raises:
     _ = server.join()
     assert_true(resp.startswith("HTTP/1.1 500 "), resp)
     assert_equal(body(resp), "Internal Server Error")
+
+
+def test_scopes_per_set() raises:
+    var server = start()
+    var p = server.port()
+    var both = run(p, "GET /scopes HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var missing = run(p, "GET /keyed HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    # Scoped ran once per set of scopes (in the order asked for); Stamp,
+    # which doesn't use them, once.
+    assert_equal(body(both), '{"text":"items:1|me items:1"}')
+    # Keyed's own input was read once: its error is listed once.
+    assert_true(missing.startswith("HTTP/1.1 422 "), missing)
+    assert_equal(body(missing), '{"detail":[{"type":"missing","loc":["header","x-key"],"msg":"Field required","input":null}]}')
+
+
+def test_anonymous_callers_in_the_document() raises:
+    var api = Api(title="Anonymous")
+    api.get[Anonymous]("/anonymous")
+    var doc = api.openapi()
+    assert_true('"security":[{"MaybeBearer":[]},{}]' in doc, doc)
+    assert_true('"MaybeBearer":{"type":"http","scheme":"bearer"}' in doc, doc)
 
 
 def test_departure_cancels_a_nested_resolver() raises:

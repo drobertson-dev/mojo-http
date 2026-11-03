@@ -137,39 +137,45 @@ else
     failed=$((failed + 1))
 fi
 
-# The dependencies suite: tests/api/deps_server.mojo against FastAPI's
-# answers for tests/api/fastapi_deps_app.py (dependencies with inputs,
-# nested, cached, raising); live with REFERENCE=1.
-# shellcheck disable=SC2086
-if mojo build -I . $FLAGS tests/api/deps_server.mojo -o "$CONF/deps_server" >"$LOGS/deps-build.log" 2>&1; then
-    perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
-        "$RUN_ENV" "$CONF/deps_server" $((PORT + 6)) 1 >"$LOGS/deps-server.log" 2>&1 &
-    DPID=$!
-    DREF=""
-    dargs=""
-    if [ "${REFERENCE:-0}" = 1 ]; then
-        uv run --no-project --with "$FASTAPI" --with "$UVICORN" --with "$MULTIPART" uvicorn --app-dir tests/api \
-            fastapi_deps_app:app --port $((PORT + 7)) --log-level warning >"$LOGS/deps-fastapi.log" 2>&1 &
-        DREF=$!
-        dargs="--reference http://127.0.0.1:$((PORT + 7))"
-        wait_for $((PORT + 7)) || echo "FastAPI didn't start (see $LOGS/deps-fastapi.log)"
-    fi
-    wait_for $((PORT + 6)) || echo "the deps server didn't start (see $LOGS/deps-server.log)"
+# The dependencies and auth suites: tests/api/deps_server.mojo and
+# tests/api/auth_server.mojo against FastAPI's answers for
+# tests/api/fastapi_deps_app.py (dependencies with inputs, nested, cached,
+# raising) and tests/api/fastapi_auth_app.py (security schemes, the token
+# form, scopes, the document's security); live with REFERENCE=1.
+n=6
+for suite in deps auth; do
     # shellcheck disable=SC2086
-    if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$((PORT + 6))" --suite deps $dargs >"$LOGS/deps-check.log" 2>&1; then
-        printf 'ok   %-40s %s\n' "api_check.py --suite deps" "$(tail -1 "$LOGS/deps-check.log")"
+    if mojo build -I . $FLAGS tests/api/${suite}_server.mojo -o "$CONF/${suite}_server" >"$LOGS/$suite-build.log" 2>&1; then
+        perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
+            "$RUN_ENV" "$CONF/${suite}_server" $((PORT + n)) 1 >"$LOGS/$suite-server.log" 2>&1 &
+        SPID=$!
+        SREF=""
+        sargs=""
+        if [ "${REFERENCE:-0}" = 1 ]; then
+            uv run --no-project --with "$FASTAPI" --with "$UVICORN" --with "$MULTIPART" uvicorn --app-dir tests/api \
+                fastapi_${suite}_app:app --port $((PORT + n + 1)) --log-level warning >"$LOGS/$suite-fastapi.log" 2>&1 &
+            SREF=$!
+            sargs="--reference http://127.0.0.1:$((PORT + n + 1))"
+            wait_for $((PORT + n + 1)) || echo "FastAPI didn't start (see $LOGS/$suite-fastapi.log)"
+        fi
+        wait_for $((PORT + n)) || echo "the $suite server didn't start (see $LOGS/$suite-server.log)"
+        # shellcheck disable=SC2086
+        if perl -e 'alarm 120; exec @ARGV' python3 -I tests/api/api_check.py "http://127.0.0.1:$((PORT + n))" --suite $suite $sargs >"$LOGS/$suite-check.log" 2>&1; then
+            printf 'ok   %-40s %s\n' "api_check.py --suite $suite" "$(tail -1 "$LOGS/$suite-check.log")"
+        else
+            echo "FAIL api_check.py --suite $suite:"
+            grep -A 12 '^FAIL' "$LOGS/$suite-check.log" | sed 's/^/       /'
+            failed=$((failed + 1))
+        fi
+        kill "$SPID" 2>/dev/null
+        [ -n "$SREF" ] && kill "$SREF" 2>/dev/null
+        wait "$SPID" 2>/dev/null
     else
-        echo "FAIL api_check.py --suite deps:"
-        grep -A 12 '^FAIL' "$LOGS/deps-check.log" | sed 's/^/       /'
+        echo "FAIL building tests/api/${suite}_server.mojo (see $LOGS/$suite-build.log)"
         failed=$((failed + 1))
     fi
-    kill "$DPID" 2>/dev/null
-    [ -n "$DREF" ] && kill "$DREF" 2>/dev/null
-    wait "$DPID" 2>/dev/null
-else
-    echo "FAIL building tests/api/deps_server.mojo (see $LOGS/deps-build.log)"
-    failed=$((failed + 1))
-fi
+    n=$((n + 2))
+done
 
 # tools/openapi_to_mojo.py: servers generated from FastAPI's documents, of
 # the items app and of the inputs app.
@@ -197,7 +203,7 @@ for suite in items inputs; do
         failed=$((failed + 1))
     fi
 done
-for log in api-server inputs-server deps-server; do
+for log in api-server inputs-server deps-server auth-server; do
     if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/$log.log" 2>/dev/null; then
         echo "FAIL $log.log:"
         grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/$log.log" | sed 's/^/       /'

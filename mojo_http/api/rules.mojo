@@ -28,6 +28,44 @@ trait Checked:
     comptime below: Int
     comptime shortest: Int
     comptime longest: Int
+    comptime matching: StaticString = ""
+    """A string's `pattern`: for now a literal, `^` and `$` anchoring it
+    (`supported_pattern`)."""
+    comptime schema_format: StaticString = ""
+    """A form field's `format` in the document (`"password"`)."""
+
+
+def supported_pattern(pattern: StringSpan) -> Bool:
+    """Whether `matches` handles `pattern`: a literal, with no regex
+    syntax, optionally anchored by a leading `^` and a trailing `$`."""
+    var b = pattern.as_bytes()
+    var start = 1 if len(b) > 0 and b[0] == 0x5E else 0
+    var end = len(b) - 1 if len(b) > start and b[len(b) - 1] == 0x24 else len(b)
+    for i in range(start, end):
+        var c = b[i]
+        if c == 0x2E or c == 0x5E or c == 0x24 or c == 0x2A or c == 0x2B or c == 0x3F or c == 0x28 or c == 0x29:
+            return False
+        if c == 0x5B or c == 0x5D or c == 0x7B or c == 0x7D or c == 0x7C or c == 0x5C:
+            return False
+    return True
+
+
+def matches(pattern: StringSpan, text: StringSpan) -> Bool:
+    """Whether `text` matches a `supported_pattern` as a regex search does:
+    anywhere, at its start (`^`), its end (`$`), or exactly (both)."""
+    var b = pattern.as_bytes()
+    var start = len(b) > 0 and b[0] == 0x5E
+    var s = 1 if start else 0
+    var end = len(b) > s and b[len(b) - 1] == 0x24
+    var literal = String(pattern[byte = s : len(b) - (1 if end else 0)])
+    var t = String(text)
+    if start and end:
+        return t == literal
+    if start:
+        return t.startswith(literal)
+    if end:
+        return t.endswith(literal)
+    return literal in t
 
 
 trait ModelField(Checked):

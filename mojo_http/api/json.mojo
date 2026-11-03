@@ -542,6 +542,12 @@ def length_error(short: Bool, n: Int, loc: StringSpan, input: StringSpan) -> Str
     return error_ctx("string_too_long", loc, String("String should have at most ", n, " character", s), input, String('"max_length":', n))
 
 
+def pattern_error(pattern: StringSpan, loc: StringSpan, input: StringSpan) -> String:
+    """A string that doesn't match its pattern: Pydantic's error."""
+    var msg = quote(String("String should match pattern '", pattern, "'"))
+    return error_ctx("string_pattern_mismatch", loc, msg[byte = 1 : msg.byte_length() - 1], input, String('"pattern":', quote(pattern)))
+
+
 def choice_error[T: Choice](loc: StringSpan, input: StringSpan) -> String:
     """A value that isn't one of T's: Pydantic's `enum` error for a named
     choice (an Enum class), `literal_error` for an inline one (Literal)."""

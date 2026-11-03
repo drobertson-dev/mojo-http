@@ -19,6 +19,7 @@ pixi run fuzz --target json --iterations 20000 --seed 7
 | `scalars` | `Int`, `Float64`, `Bool` from text (a query parameter) | Pydantic's `int`, `float`, `bool` |
 | `floats` | a `Float64` written as JSON | Python's `repr` (FastAPI's responses go through `json.dumps`) |
 | `json` | a JSON request body, as the server reads it (`_body_bytes`) | FastAPI itself (`TestClient`), with tests/fuzz/fuzz_app.py's model |
+| `base64` | HTTPBasic's credentials, decoded (`b64decode`) | Python's `base64.b64decode`, not strict, as FastAPI calls it |
 
 [oracle.mojo](oracle.mojo) answers for mojo_http (one command per line on
 stdin); [fuzz.py](fuzz.py) generates the inputs, asks both sides, and

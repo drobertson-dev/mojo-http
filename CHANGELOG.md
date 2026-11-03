@@ -111,6 +111,21 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   - **The document:** their parameters and form fields are in it.
   - **Checked:** a third `api-check` suite of 22 requests, against
     FastAPI. `HTTPException` takes `headers=`.
+- Security, as `fastapi.security`:
+  - **Schemes:** `OAuth2PasswordBearer` (with `Scope` declarations),
+    `HTTPBearer`, `HTTPBasic`, `APIKeyHeader`, `APIKeyQuery` and
+    `APIKeyCookie`, each with FastAPI's 401s and `auto_error=False`.
+  - **The token forms:** `OAuth2PasswordRequestForm` and its `Strict`
+    variant.
+  - **Scopes:** `Security[T, scopes…]` and `SecurityScopes`.
+  - **The document:** `securitySchemes`, and each route's `security`
+    (required schemes ANDed). `comptime anonymous = True` lets a route
+    take callers without credentials.
+  - **Inputs** take `pattern=` (a literal for now), and form fields
+    `format=`.
+  - **Checked:** a fourth `api-check` suite of 43 requests, against
+    FastAPI. A fuzz target compares the Basic credentials' base64 with
+    Python's.
 - `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->
   Out` and `__async def resolve(req) raises -> Self`, as in
   mojo-native-http. On the stock compiler each runs as a task of its own,

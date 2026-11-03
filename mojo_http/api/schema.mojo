@@ -138,6 +138,8 @@ def constraint_keys[FT: Checked, V: AnyType]() -> String:
             out += String(',"minLength":', FT.shortest)
         comptime if FT.longest >= 0:
             out += String(',"maxLength":', FT.longest)
+        comptime if FT.matching.byte_length() > 0:
+            out += String(',"pattern":', quote(FT.matching))
     elif K == K_INT or K == K_FLOAT:
         comptime if FT.at_least != LOW:
             out += String(',"minimum":', FT.at_least)

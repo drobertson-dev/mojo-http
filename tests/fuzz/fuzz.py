@@ -20,6 +20,8 @@ counted apart. Exit status 1 if anything else differs.
 """
 
 import asyncio
+import base64
+import binascii
 import json
 import re
 import struct
@@ -610,6 +612,44 @@ def fuzz_floats(oracle, rng, n, seed):
     return f
 
 
+# ------------------------------------------------------------------ base64
+
+_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def fuzz_base64(oracle, rng, n, seed):
+    """HTTPBasic's credentials: Python's base64.b64decode (not strict, as
+    FastAPI calls it) on text that is mostly base64, with padding, white
+    space, other characters and the odd non-ASCII one mixed in."""
+    f = Findings()
+    for it in range(n):
+        k = rng.random()
+        if k < 0.4:
+            text = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 12)))).decode()
+            chars = list(text)
+            for _ in range(rng.randint(0, 3)):
+                at = rng.randint(0, len(chars))
+                chars.insert(at, rng.choice(["=", " ", "\t", "!", "-", "_", ".", rng.choice(_B64)]))
+            for _ in range(rng.randint(0, 2)):
+                if chars:
+                    del chars[rng.randrange(len(chars))]
+            text = "".join(chars)
+        else:
+            alphabet = _B64 + "====" + " \t\n!-_.:*" + ("\u00e9\u00a0" if rng.random() < 0.1 else "")
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 14)))
+        try:
+            ref = {"bytes": base64.b64decode(text).hex()}
+        except (binascii.Error, ValueError):
+            ref = {"error": True}
+        ours = oracle.ask("b64", text.encode().hex())
+        f.cases += 1
+        if ours == ref:
+            f.agree["error" if "error" in ref else "decoded"] += 1
+        else:
+            f.add(f"{'error' if 'error' in ref else 'bytes'} vs {'error' if 'error' in ours else 'bytes'}", {"seed": seed, "it": it, "text": text, "python": ref, "ours": ours})
+    return f
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -619,7 +659,7 @@ def main():
     oracle = Oracle(arg("--oracle", os.path.join(ROOT, "build", "fuzz", "oracle")))
     ok = True
     print(f"seed {seed}", flush=True)
-    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json)):
+    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json), ("base64", fuzz_base64)):
         if target in (name, "all"):
             ok = fn(oracle, random.Random(f"{seed}-{name}"), n, seed).report(name) and ok
     oracle.close()

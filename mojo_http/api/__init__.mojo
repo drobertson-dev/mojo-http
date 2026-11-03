@@ -33,8 +33,25 @@ from .api import (
     Query,
     Resolver,
     Route,
+    Security,
+    SecurityScheme,
+    SecurityScopes,
     State,
     UploadFile,
 )
 from .json import from_json, to_json
+from .security import (
+    APIKeyCookie,
+    APIKeyHeader,
+    APIKeyQuery,
+    HTTPAuthorizationCredentials,
+    HTTPBasic,
+    HTTPBasicCredentials,
+    HTTPBearer,
+    OAuth2PasswordBearer,
+    OAuth2PasswordRequestForm,
+    OAuth2PasswordRequestFormStrict,
+    Scope,
+    ScopeDecl,
+)
 from .types import Date, DateTime, UUID

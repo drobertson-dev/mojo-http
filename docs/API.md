@@ -404,6 +404,76 @@ struct ListItems(Route):
 **`HTTPException(status, detail, headers=[...])`** sends those fields with
 its response, as FastAPI's `headers=` does.
 
+**Security** is FastAPI's `fastapi.security`
+([security.mojo](../mojo_http/api/security.mojo)). Each scheme is a
+dependency:
+
+```mojo
+comptime oauth2 = OAuth2PasswordBearer["token", Scope["items", "Read items"], Scope["me", "Read me"]]
+
+
+struct CurrentUser(Resolver):
+    comptime Out = User
+    var scopes: SecurityScopes        # the scopes asked for above
+    var token: Depends[oauth2]        # the bearer token
+
+    def resolve(self) raises -> User:
+        if not valid(self.token.value, self.scopes.scopes):
+            raise HTTPException(401, "Invalid token", headers=[("WWW-Authenticate", "Bearer")])
+        ...
+
+
+struct LogIn(Route):                  # the tokenUrl
+    comptime Out = Token
+    var form: Depends[OAuth2PasswordRequestForm]
+    ...
+
+
+struct ReadItems(Route):
+    comptime Out = List[Item]
+    var user: Security[CurrentUser, "items"]
+    ...
+```
+
+- **The schemes** and what each gives:
+  - `OAuth2PasswordBearer[token_url, Scope…]`: the bearer token, a
+    `String`;
+  - `HTTPBearer`: `HTTPAuthorizationCredentials` (`scheme` as sent,
+    `credentials`);
+  - `HTTPBasic[realm=…]`: `HTTPBasicCredentials`, from base64 decoded as
+    Python 3.14's `b64decode` decodes it (fuzzed against it);
+  - `APIKeyHeader[name]`, `APIKeyQuery[name]`, `APIKeyCookie[name]`: the
+    key, a `String`.
+- **A missing credential** gets FastAPI's 401, `{"detail":"Not
+  authenticated"}`, with its `WWW-Authenticate` field.
+- **`auto_error=False`** makes the value an `Optional`: None when the
+  credential is missing. A malformed Basic credential is still a 401, as
+  in FastAPI.
+- **`scheme_name=`** names the scheme in the document; it defaults to the
+  type's name.
+- **The token forms:** `OAuth2PasswordRequestForm` (and `…Strict`, which
+  requires `grant_type`) is an `Inputs`. It has FastAPI's fields, and its
+  scopes are `scopes()`.
+- **Scopes:**
+  - `Security[T, "a", "b"]` is a `Depends` that asks for scopes.
+  - A `SecurityScopes` field gets the scopes gathered on the way down
+    (`scopes`, `scope_str`).
+  - A dependency that uses scopes runs once per set of them. One that
+    doesn't, such as a database session, still runs once.
+  - A dependency's own inputs are checked once, whatever the scopes.
+- **In the document:** each scheme is in `components.securitySchemes`, and
+  each route has its `security`:
+  - the required schemes, ANDed, in one requirement;
+  - each optional one (`auto_error=False`) as an alternative beside them.
+
+  With one scheme, as in most routes, this is FastAPI's document.
+- **Anonymous callers:** `comptime anonymous = True` on a route whose
+  schemes are all optional adds `{}`, "no credentials", to its `security`.
+  A route with a required scheme, or with none, can't declare it.
+- **A field never read is a route-level dependency,** as FastAPI's
+  `dependencies=[Security(...)]` is: `var _user: Security[CurrentUser,
+  "me"]`.
+
 **An `AsyncDependency`** waits, as FastAPI's `async def` dependency does:
 
 ```mojo
@@ -569,6 +639,17 @@ A third suite, **deps** (`--suite deps`, 22 requests), checks
 
 It compares `WWW-Authenticate` and `X-` fields too.
 
+A fourth, **auth** (`--suite auth`, 43 requests), checks
+[tests/api/auth_server.mojo](../tests/api/auth_server.mojo) against
+[tests/api/fastapi_auth_app.py](../tests/api/fastapi_auth_app.py):
+- every scheme: missing, malformed, another scheme, case and spaces;
+- with and without `auto_error`;
+- the token forms and their 422s;
+- scopes through `Security` and `SecurityScopes`, and a route-level
+  scheme;
+- two schemes on one route;
+- the document's `security` and `securitySchemes`.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -592,6 +673,8 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
 | 405 | `Allow` lists the first route's method | `Allow` lists every method of the path, with HEAD where there's GET (compared as a set) |
 | a dependency used twice in a route's tree, with an error | the error once per use | the error once: a dependency is checked once per request |
+| `Authorization: Bearer` with no token, for `OAuth2PasswordBearer` | the token "" (200) | 401, as FastAPI's `HTTPBearer` answers it (None with `auto_error=False`) |
+| `security` of a route with two required schemes, or a required and an optional one | each scheme an alternative (either one would do) | the required ones ANDed, each optional one beside them: what the route enforces |
 
 ## The same API on mojo-native-http
 
@@ -611,6 +694,7 @@ it too. What the two share, as of 2026-11-02:
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
 | `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
 | `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
+| The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous`, `pattern` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -688,7 +772,14 @@ CPU per request.
   route.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
-- **Dependencies get only the request.** They don't nest, and their own
-  inputs don't appear in the document.
-- **No security schemes, callbacks or examples** in the document.
+- **A dependency has no JSON `Body` input,** a route's body being its own.
+  And there are no dependency overrides, no cleanup after the response
+  (FastAPI's `yield`), and no app- or router-wide dependencies.
+- **A `pattern` is a literal,** anchored by `^` and `$` or not. Anything
+  else is refused when the route is added; regular expressions are to
+  come.
+- **OAuth2's password flow only:** no `OAuth2AuthorizationCodeBearer` or
+  `OpenIdConnect`, so no `/docs/oauth2-redirect` page, which only those
+  flows use.
+- **No callbacks or examples** in the document.
 - **No `response_model` filtering.** What `handle` returns is what is sent.
