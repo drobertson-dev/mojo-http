@@ -1,12 +1,15 @@
 #!/bin/sh
 # HttpArena's listeners, one mojo-http server each, with a worker per CPU:
-# 8080 plaintext (HTTP/1.1, h2c by prior knowledge, /ws), and when the
-# certificates are mounted, 8081 (TLS, HTTP/1.1 only) and 8443 (TLS, h2).
+# 8080 plaintext (HTTP/1.1, h2c by prior knowledge, /ws), 8082 the same
+# (the h2c profiles' port), and when the certificates are mounted, 8081
+# (TLS, HTTP/1.1 only) and 8443 (TLS, h2).
 W=${WORKERS:-$(nproc)}
 CERT=${TLS_CERT:-/certs/server.crt}
 KEY=${TLS_KEY:-/certs/server.key}
 arena-server plain 8080 "$W" &
 pids=$!
+arena-server plain 8082 "$W" &
+pids="$pids $!"
 if [ -r "$CERT" ] && [ -r "$KEY" ]; then
     arena-server tls 8081 "$W" "$CERT" "$KEY" &
     pids="$pids $!"

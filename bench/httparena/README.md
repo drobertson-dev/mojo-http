@@ -20,8 +20,9 @@ upstream.
     (HttpArena's staleness probe).
 
   One program per listener, a worker per CPU.
-- `entrypoint.sh` starts three of them:
+- `entrypoint.sh` starts four of them:
   - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
+  - 8082: the same, for the h2c profiles;
   - 8081: TLS 1.3, ALPN `http/1.1` only;
   - 8443: TLS 1.3 with h2.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
@@ -57,9 +58,10 @@ compare with each other, not with HttpArena's leaderboard.
 Covered:
 - `baseline`, `pipelined` and `limited-conn` (HTTP/1.1);
 - `json-comp` (gzip from `Compress`) and `json-tls`;
-- `8gbit` (a 10 KB echo over TLS);
+- `8gbit` (a 10 KB echo over TLS) and `static-tls` (HTTP/1.1 over TLS);
 - `baseline-h2` and `static-h2` (HTTP/2 over TLS);
-- `echo-ws` (WebSockets).
+- `baseline-h2c` and `json-h2c` (HTTP/2 cleartext, prior knowledge);
+- `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets).
 
 The `async` profile's endpoint is implemented, but `benchmark-lite.sh`
 doesn't run that profile.
