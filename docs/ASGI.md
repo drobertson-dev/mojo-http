@@ -12,10 +12,16 @@
 From the application's own Python environment, as uvicorn is run:
 
 ```sh
-pixi run build-examples                       # once, in the mojo-http checkout
-pip install -e /path/to/mojo-http/python      # once, into the application's environment
+pip install mojo_http_asgi-0.1.0-py3-none-macosx_13_0_arm64.whl   # once, into the application's environment
 mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
 ```
+
+The wheel carries the server and the libraries it loads, so it needs no
+Mojo or Pixi: one per platform, for any CPython 3.12+, free-threaded too.
+`pixi run package-wheel` builds it for this platform into `build/wheel/`
+(it isn't published yet; [building](BUILDING.md#depending-on-it-without-the-source)).
+From a checkout instead: `pixi run build-examples`, then
+`pip install -e /path/to/mojo-http/python`.
 
 The application, its packages and its environment stay as they are
 ([the launcher](#the-launcher)). Or from Mojo:
@@ -59,8 +65,8 @@ options:
   the default, is uvloop if it is installed. The server names the loop it
   runs on stderr.
 - **`--server PATH`:** the `asgi_server` program. The default is
-  `$MOJO_HTTP_ASGI_SERVER`, else `build/asgi_server` in the checkout the
-  launcher was installed from (editable).
+  `$MOJO_HTTP_ASGI_SERVER`, else the wheel's own, else `build/asgi_server`
+  in the checkout the launcher was installed from (editable).
 
 Options it doesn't have (`--reload`, `--log-level`, ...) are refused.
 
@@ -170,7 +176,7 @@ find 3.14t) pixi run asgi-check` runs the checks this way. With the
 launcher:
 
 ```sh
-python3.14t -m venv .venv && .venv/bin/pip install -e /path/to/mojo-http/python fastapi
+python3.14t -m venv .venv && .venv/bin/pip install mojo_http_asgi-*.whl fastapi
 .venv/bin/mojo-http main:app --workers 4 --worker-mode thread
 ```
 

@@ -358,7 +358,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `package`: the packages as precompiled `.mojoc` files with a manifest,
   checked by building two examples against them alone; `package-conda`: the
   conda package `mojo-http` (rattler-build, `recipe/`), tested the same way
-  in a fresh environment.
+  in a fresh environment; `package-wheel`: the `mojo-http-asgi` wheel with
+  the server and its libraries inside, run from a fresh venv.
 
 **Known limits**
 - No response compression, WebSockets over HTTP/2, or HTTP/3.

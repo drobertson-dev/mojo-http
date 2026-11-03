@@ -70,6 +70,21 @@ mojo-http = "*"
 `pixi run mojo build main.mojo` then builds it. A program that serves TLS
 links AWS-LC, as above.
 
+`pixi run package-wheel` builds the other package, for Python
+applications: the `mojo-http-asgi` wheel ([the ASGI bridge](ASGI.md)), in
+`build/wheel/`. It holds the launcher and `examples/asgi_server.mojo` built
+for a baseline machine, not the host: Apple silicon from the M1 on macOS 13,
+ARMv8.2 (Graviton2-class) or x86-64-v3 on Linux (`WHEEL_TARGET` overrides).
+Beside the server are the libraries it loads (Mojo's runtime, AWS-LC's
+libcrypto) and their license files; delocate or auditwheel bundles them, so
+the wheel runs with no Mojo or Pixi. It's tagged `py3-none-<platform>`,
+since the server loads whichever CPython runs the launcher. On Linux,
+Modular's runtime needs glibc 2.35 and GCC 12's libstdc++ (Ubuntu 22.04,
+Debian 12). The script then installs the wheel into a fresh uv venv and,
+with an environment emptied of Pixi's paths, serves an ASGI application on
+CPython 3.14 and 3.14t, checking that every library the server loaded came
+from the wheel.
+
 `pixi run package` is the quicker loop: the same `.mojoc` files in
 `build/package/lib/mojo/`, a `MANIFEST` of the version, commit, compiler,
 platform and digests in `build/package/share/mojo-http/`, and the same two
@@ -104,6 +119,7 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run build-examples` | The example servers, into `build/` |
 | `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
 | `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |
+| `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from mojo-native-http, if one is validated there |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
