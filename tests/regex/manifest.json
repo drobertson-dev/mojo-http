@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "oracle": {
+    "pydantic": "2.14.2",
+    "pydantic-core": "2.50.2",
+    "regex": "1.13.1",
+    "regex-automata": "0.4.18",
+    "regex-syntax": "0.8.11"
+  },
+  "unicode": {
+    "tables": "16.0.0",
+    "python_unicodedata": "16.0.0"
+  },
+  "crate_sha256": "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4",
+  "python": "3.14.10",
+  "seed": 59,
+  "generated_patterns": 1500,
+  "generator_sha256": "192b940ed8279c15f84f967b8141fb93196e385311b2e551f8c4a52b3f49ed3f",
+  "rows": 8831,
+  "rows_by_compile": {
+    "ok": 8773,
+    "syntax": 58,
+    "size": 0
+  },
+  "tables": {
+    "GC": 29,
+    "SC": 170,
+    "SCX": 170,
+    "BOOL": 64,
+    "AGE": 27,
+    "GCB": 13,
+    "WB": 18,
+    "SB": 14
+  },
+  "checked_against_oracle": {
+    "tables": 516,
+    "points": 155621,
+    "aliases": 1237,
+    "folds": 3034,
+    "unreachable": [
+      "InCB"
+    ],
+    "values_without_tables": [
+      "age=Unassigned",
+      "gc=Surrogate",
+      "gcb=E_Base",
+      "gcb=E_Base_GAZ",
+      "gcb=E_Modifier",
+      "gcb=Glue_After_Zwj",
+      "gcb=Other",
+      "sb=Other",
+      "sc=Katakana_Or_Hiragana",
+      "sc=Unknown",
+      "scx=Katakana_Or_Hiragana",
+      "scx=Unknown",
+      "wb=E_Base",
+      "wb=E_Base_GAZ",
+      "wb=E_Modifier",
+      "wb=Glue_After_Zwj",
+      "wb=Other"
+    ]
+  },
+  "outputs": {
+    "corpus.jsonl": "d428eda2f39c07931418a40cb7290754ca182c62f610517ba0bbde14ddb6b766",
+    "limits.jsonl": "640bb91a31d27ff4a95e2c36ffecad3a1eb3033bcf76a7eeecb3d484e03c0fd5",
+    "mojo_http/api/regex_unicode.mojo": "6750abe14a2fceaacb385103eb20fa86c482e9cb16ad2462f8d136fc2359777c"
+  }
+}
