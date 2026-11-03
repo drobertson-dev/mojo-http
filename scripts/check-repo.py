@@ -77,7 +77,7 @@ def tasks():
     names, in_tasks = set(), False
     for line in (ROOT / "pixi.toml").read_text().splitlines():
         if line.startswith("["):
-            in_tasks = line.strip() == "[tasks]"
+            in_tasks = re.fullmatch(r"\[(feature\.[a-z0-9-]+\.)?tasks\]", line.strip()) is not None
             continue
         m = re.match(r"([a-z0-9][a-z0-9-]*)\s*=", line)
         if in_tasks and m:
