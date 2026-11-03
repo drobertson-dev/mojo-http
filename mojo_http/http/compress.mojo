@@ -30,8 +30,8 @@ everything sent so far, as for an event stream), and the last block and the
 trailer go with the end. A piece is coded on its own, without matches into
 earlier pieces, so a stream holds no compression state but a CRC and a
 length. Not compressed: a streamed response with a declared length (it's
-the handler's), and one whose first send is a file (`Static`'s:
-pre-compressed variants are planned instead)."""
+the handler's), and one whose first send is a file (`Static`'s, whose
+pre-compressed twins serve that case instead)."""
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
