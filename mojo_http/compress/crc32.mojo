@@ -1,7 +1,13 @@
 """CRC-32 as gzip and zlib use it (the reflected polynomial 0xEDB88320),
-eight bytes at a time: with ARM64's CRC32 instructions (every ARMv8.1
-core and later has them), else with slicing-by-8 tables that `Crc32`
-builds once (a worker's compressor keeps one)."""
+eight bytes at a time: with ARM64's CRC32 instructions when the build's
+target has them, else with slicing-by-8 tables that `Crc32` builds once (a
+worker's compressor keeps one).
+
+Every ARMv8.1 core and later has the instructions, but a build for a
+generic ARMv8 target doesn't enable them, and LLVM then can't select the
+intrinsic at all. That's the default where the compiler doesn't recognise
+the host: Linux in a VM on Apple silicon. So the check is the target's
+`crc` feature, at compile time, not the architecture."""
 
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -31,7 +37,7 @@ struct Crc32(Movable):
 
     def update(self, crc: UInt32, src: Int, n: Int) -> UInt32:
         """`crc` (0 to start) carried over the `n` bytes at `src`."""
-        comptime if CompilationTarget.is_arm():
+        comptime if CompilationTarget.is_arm() and CompilationTarget._has_feature["crc"]():
             var h = ~crc
             var j = 0
             while j + 8 <= n:
