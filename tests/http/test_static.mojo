@@ -1,15 +1,22 @@
 # Static files (`mojo_http/http/static.mojo`) over HTTP/1.1: a fixture
 # directory with text, a nested stylesheet, a 300 kB binary, a dotfile and
-# a symlink pointing outside it; raw TCP clients as in test_app.mojo.
+# a symlink pointing outside it; raw TCP clients as in test_app.mojo. The
+# cases run with the worker's cache holding the files, holding only the
+# small ones, and holding none.
 
+from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
-from std.os import makedirs, remove, rmdir, symlink
+from std.os import getenv, makedirs, remove, rmdir, symlink
 from std.os.path import exists
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.time import sleep
 
 from mojo_http.http import HttpServer, Request, Response, Router, Static
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX
 from mojo_http.net import connect
+from mojo_http.platform.fs import FileInfo, path_info
 from mojo_http.runtime import Runtime, now_ns
 
 comptime ROOT = "/tmp/mojo-http-static-test/public"
@@ -48,7 +55,21 @@ def setup() raises:
 
 
 def teardown():
-    for p in [ROOT + "/index.html", ROOT + "/a.txt", ROOT + "/sub/b.css", ROOT + "/.secret", ROOT + "/big.bin", ROOT + "/link.txt", OUTSIDE]:
+    for p in [
+        ROOT + "/index.html",
+        ROOT + "/a.txt",
+        ROOT + "/sub/b.css",
+        ROOT + "/.secret",
+        ROOT + "/big.bin",
+        ROOT + "/link.txt",
+        ROOT + "/alias.txt",
+        ROOT + "/tmp.txt",
+        ROOT + "/app.js",
+        ROOT + "/app.js.br",
+        ROOT + "/app.js.gz",
+        ROOT + "/only.js.gz",
+        OUTSIDE,
+    ]:
         try:
             remove(p)
         except:
@@ -60,10 +81,62 @@ def teardown():
             pass
 
 
-def start() raises -> HttpServer:
+def start(
+    cache_bytes: Int = DEFAULT_CACHE_BYTES, cache_file_max: Int = DEFAULT_CACHE_FILE_MAX, workers: Int = 2
+) raises -> HttpServer:
     var r = Router()
     r.get("/api", api)
-    return HttpServer.start(Static(r^, ROOT, cache_control="max-age=60"), "127.0.0.1", 0, workers=2)
+    var site = Static(r^, ROOT, cache_control="max-age=60", cache_bytes=cache_bytes, cache_file_max=cache_file_max)
+    return HttpServer.start(site^, "127.0.0.1", 0, workers=workers)
+
+
+def start_precompressed() raises -> HttpServer:
+    var r = Router()
+    r.get("/api", api)
+    return HttpServer.start(Static(r^, ROOT, precompressed=True), "127.0.0.1", 0, workers=1)
+
+
+def write_file(path: String, text: StringSpan) raises:
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _cstr(s: StringSpan) -> List[UInt8]:
+    var z = List[UInt8](capacity=s.byte_length() + 1)
+    for b in s.as_bytes():
+        z.append(b)
+    z.append(0)
+    return z^
+
+
+def _rename_z(a: List[UInt8], b: List[UInt8]) -> Int:
+    """By reference, so the names live through the call (runtime finding R3)."""
+    return Int(external_call["rename", c_int](a.unsafe_ptr(), b.unsafe_ptr()))
+
+
+def rename(src: String, dst: String) raises:
+    if _rename_z(_cstr(src), _cstr(dst)) != 0:
+        raise Error("rename failed: ", src)
+
+
+def _utimens_z(z: List[UInt8], times: List[Int]) -> Int:
+    comptime at_fdcwd = -2 if CompilationTarget.is_macos() else -100
+    return Int(external_call["utimensat", c_int](c_int(at_fdcwd), z.unsafe_ptr(), times.unsafe_ptr(), c_int(0)))
+
+
+def set_mtime(path: String, info: FileInfo) raises:
+    """Give the file `info`'s modification time (and access time), as
+    `cp -p` or `touch -r` would."""
+    var times: List[Int] = [info.mtime, info.mtime_ns, info.mtime, info.mtime_ns]
+    if _utimens_z(_cstr(path), times) != 0:
+        raise Error("utimensat failed: ", path)
+
+
+def stat(path: String) raises -> FileInfo:
+    var info = FileInfo.empty()
+    if not path_info(path, info):
+        raise Error("stat failed: ", path)
+    return info
 
 
 # ------------------------------------------------------------ client side
@@ -166,9 +239,9 @@ def req(method: StringSpan, path: StringSpan, extra: StringSpan = "") -> String:
 # ------------------------------------------------------------------ tests
 
 
-def test_files_and_fields() raises:
+def files_and_fields(cache_bytes: Int, cache_file_max: Int) raises:
     setup()
-    var server = start()
+    var server = start(cache_bytes, cache_file_max)
     var p = server.port()
     var a = get(p, req("GET", "/a.txt"))
     var home = get(p, req("GET", "/"))
@@ -203,9 +276,9 @@ def test_files_and_fields() raises:
     assert_equal(len(head.body), 0)
 
 
-def test_conditional_and_ranges() raises:
+def conditional_and_ranges(cache_bytes: Int, cache_file_max: Int) raises:
     setup()
-    var server = start()
+    var server = start(cache_bytes, cache_file_max)
     var p = server.port()
     var first = get(p, req("GET", "/big.bin"))
     var etag = first.field("ETag")
@@ -246,6 +319,184 @@ def test_conditional_and_ranges() raises:
     # 8.8.2.2): an exactly matching If-Range date still gets the whole file.
     assert_true(by_date.head.startswith("HTTP/1.1 200 ") and len(by_date.body) == BIG, by_date.head)
     assert_true(strong.head.startswith("HTTP/1.1 304 "), strong.head)
+
+
+def test_files_and_fields() raises:
+    files_and_fields(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX)
+
+
+def test_files_and_fields_big_from_disk() raises:
+    files_and_fields(DEFAULT_CACHE_BYTES, 1000)
+
+
+def test_files_and_fields_uncached() raises:
+    files_and_fields(0, DEFAULT_CACHE_FILE_MAX)
+
+
+def test_conditional_and_ranges() raises:
+    conditional_and_ranges(DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX)
+
+
+def test_conditional_and_ranges_from_disk() raises:
+    conditional_and_ranges(0, DEFAULT_CACHE_FILE_MAX)
+
+
+def follows_the_disk(cache_bytes: Int) raises:
+    """The cache answers for the file on disk now: replaced by a rename
+    (even with its old modification time, as HttpArena's probe puts it
+    back), rewritten in place under its old modification time, a symlink
+    retargeted, the file gone and back. One worker, so one cache sees it
+    all."""
+    setup()
+    symlink(ROOT + "/a.txt", ROOT + "/alias.txt")
+    var server = start(cache_bytes, DEFAULT_CACHE_FILE_MAX, workers=1)
+    var p = server.port()
+    var first = get(p, req("GET", "/a.txt"))
+    var again = get(p, req("GET", "/a.txt"))
+    var old = stat(ROOT + "/a.txt")
+    write_file(ROOT + "/tmp.txt", "HELLO, FILE")  # the same length
+    set_mtime(ROOT + "/tmp.txt", old)
+    rename(ROOT + "/tmp.txt", ROOT + "/a.txt")
+    var renamed = get(p, req("GET", "/a.txt"))
+    sleep(0.05)  # past the file system's coarsest change-time tick
+    var before = stat(ROOT + "/a.txt")
+    write_file(ROOT + "/a.txt", "hello, FILE")
+    set_mtime(ROOT + "/a.txt", before)
+    var rewritten = get(p, req("GET", "/a.txt"))
+    var alias = get(p, req("GET", "/alias.txt"))
+    remove(ROOT + "/alias.txt")
+    symlink(ROOT + "/sub/b.css", ROOT + "/alias.txt")
+    var retargeted = get(p, req("GET", "/alias.txt"))
+    remove(ROOT + "/a.txt")
+    var gone = get(p, req("GET", "/a.txt"))
+    write_file(ROOT + "/a.txt", "back")
+    var back = get(p, req("GET", "/a.txt"))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(first.text(), "hello, file")
+    assert_equal(again.text(), "hello, file")
+    assert_equal(renamed.field("Content-Length"), "11")
+    assert_equal(renamed.text(), "HELLO, FILE")
+    assert_equal(rewritten.text(), "hello, FILE")
+    assert_equal(alias.text(), "hello, FILE")
+    assert_equal(alias.field("Content-Type"), "text/plain; charset=utf-8")
+    assert_equal(retargeted.text(), "body{}")
+    assert_equal(retargeted.field("Content-Type"), "text/plain; charset=utf-8")  # by the name asked for
+    assert_true(gone.head.startswith("HTTP/1.1 404 "), gone.head)
+    assert_equal(gone.text(), "404 Not Found\n")
+    assert_equal(back.text(), "back")
+
+
+def test_follows_the_disk() raises:
+    follows_the_disk(DEFAULT_CACHE_BYTES)
+
+
+def test_follows_the_disk_uncached() raises:
+    follows_the_disk(0)
+
+
+def peak_rss() -> Int:
+    """The process's peak resident size in bytes (ru_maxrss: bytes on macOS,
+    KiB on Linux)."""
+    var usage = List[Int](length=18, fill=0)
+    _ = external_call["getrusage", Int32](Int32(0), usage.unsafe_ptr())
+    comptime if CompilationTarget.is_macos():
+        return usage[4]
+    return usage[4] * 1024
+
+
+def test_replaced_files_are_freed() raises:
+    """Each replacement drops the cached copy, and each response its
+    reference: 100 replacements of a 256 kB file, each served, leave no
+    25 MB behind. Not under ASAN, which holds freed memory back."""
+    if getenv("ASAN_OPTIONS").byte_length() > 0:
+        return
+    setup()
+    comptime SIZE = 256 * 1024
+    var server = start(workers=1)
+    var p = server.port()
+    var fill = String(capacity_bytes=SIZE)
+    for _ in range(SIZE):
+        fill += "x"
+    write_file(ROOT + "/tmp.txt", fill)
+    rename(ROOT + "/tmp.txt", ROOT + "/a.txt")
+    _ = get(p, req("GET", "/a.txt"))
+    var before = peak_rss()
+    var served = 0
+    for i in range(100):
+        write_file(ROOT + "/tmp.txt", fill)
+        rename(ROOT + "/tmp.txt", ROOT + "/a.txt")  # a new inode each time
+        var r = get(p, req("GET", "/a.txt", "Range: bytes=0-0\r\n" if i % 2 == 0 else ""))
+        if r.head.startswith("HTTP/1.1 20"):
+            served += 1
+    var grew = peak_rss() - before
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(served, 100)
+    assert_true(grew < 8 * 1024 * 1024, String("peak RSS grew ", grew, " bytes"))
+
+
+def test_precompressed_twins() raises:
+    """`precompressed=True`: the twin the client's Accept-Encoding prefers
+    (brotli on a tie), with the original's type, its own validators and
+    length, and Vary on every response; the original for a range, for a
+    client that takes neither, and once a twin is gone."""
+    setup()
+    write_file(ROOT + "/app.js", "console.log('hi')")
+    write_file(ROOT + "/app.js.br", "BR-TWIN")
+    write_file(ROOT + "/app.js.gz", "GZIP-TWIN")
+    write_file(ROOT + "/only.js.gz", "ORPHAN")
+    var server = start_precompressed()
+    var p = server.port()
+    var arena = get(p, req("GET", "/app.js", "Accept-Encoding: br;q=1, gzip;q=0.8\r\n"))
+    var gz = get(p, req("GET", "/app.js", "Accept-Encoding: gzip\r\n"))
+    var gz_first = get(p, req("GET", "/app.js", "Accept-Encoding: gzip;q=1, br;q=0.5\r\n"))
+    var star = get(p, req("GET", "/app.js", "Accept-Encoding: *\r\n"))
+    var refused = get(p, req("GET", "/app.js", "Accept-Encoding: br;q=0, gzip;q=0\r\n"))
+    var plain = get(p, req("GET", "/app.js"))
+    var ranged = get(p, req("GET", "/app.js", "Accept-Encoding: br\r\nRange: bytes=0-6\r\n"))
+    var head = get(p, req("HEAD", "/app.js", "Accept-Encoding: br\r\n"))
+    var tag = arena.field("ETag")
+    var cached = get(p, req("GET", "/app.js", String("Accept-Encoding: br\r\nIf-None-Match: ", tag, "\r\n")))
+    var orphan = get(p, req("GET", "/only.js", "Accept-Encoding: gzip\r\n"))
+    remove(ROOT + "/app.js.br")
+    var no_br = get(p, req("GET", "/app.js", "Accept-Encoding: br, gzip\r\n"))
+    server.stop()
+    _ = server.join()
+    var off = start()
+    write_file(ROOT + "/app.js.br", "BR-TWIN")
+    var unasked = get(off.port(), req("GET", "/app.js", "Accept-Encoding: br\r\n"))
+    off.stop()
+    _ = off.join()
+    teardown()
+    assert_equal(arena.text(), "BR-TWIN")
+    assert_equal(arena.field("Content-Encoding"), "br")
+    assert_equal(arena.field("Content-Type"), "text/javascript; charset=utf-8")
+    assert_equal(arena.field("Content-Length"), "7")
+    assert_equal(arena.field("Vary"), "Accept-Encoding")
+    assert_equal(gz.text(), "GZIP-TWIN")
+    assert_equal(gz.field("Content-Encoding"), "gzip")
+    assert_equal(gz_first.text(), "GZIP-TWIN")
+    assert_equal(star.text(), "BR-TWIN")
+    assert_equal(refused.text(), "console.log('hi')")
+    assert_equal(refused.field("Content-Encoding"), "MISSING")
+    assert_equal(refused.field("Vary"), "Accept-Encoding")
+    assert_equal(plain.text(), "console.log('hi')")
+    assert_true(plain.field("ETag") != tag, tag)
+    assert_true(ranged.head.startswith("HTTP/1.1 206 "), ranged.head)
+    assert_equal(ranged.text(), "console")
+    assert_equal(ranged.field("Content-Encoding"), "MISSING")
+    assert_equal(head.field("Content-Length"), "7")
+    assert_equal(head.field("Content-Encoding"), "br")
+    assert_equal(len(head.body), 0)
+    assert_true(cached.head.startswith("HTTP/1.1 304 "), cached.head)
+    assert_equal(cached.field("Vary"), "Accept-Encoding")
+    assert_true(orphan.head.startswith("HTTP/1.1 404 "), orphan.head)
+    assert_equal(no_br.text(), "GZIP-TWIN")
+    assert_equal(unasked.text(), "console.log('hi')")
+    assert_equal(unasked.field("Vary"), "MISSING")
 
 
 def test_refused_paths_fall_through() raises:

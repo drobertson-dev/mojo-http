@@ -9,7 +9,7 @@ from std.os import makedirs, remove, rmdir
 
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, Static, Stream
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.compress import accepts_gzip, compressible_type
+from mojo_http.http.compress import accepts_gzip, coding_q, compressible_type
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns
 
@@ -394,6 +394,10 @@ def ae(text: StringSpan) -> Bool:
     return accepts_gzip(Int(text.unsafe_ptr()), text.byte_length())
 
 
+def q(text: StringSpan, coding: StringSpan) -> Int:
+    return coding_q(Int(text.unsafe_ptr()), text.byte_length(), coding)
+
+
 def ct(text: StringSpan) -> Bool:
     return compressible_type(Int(text.unsafe_ptr()), text.byte_length())
 
@@ -407,6 +411,19 @@ def test_rules() raises:
     assert_false(ae("gzip; q=0"))
     assert_false(ae(""))
     assert_false(ae("br, zstd"))
+    assert_equal(q("br;q=1, gzip;q=0.8", "br"), 1000)
+    assert_equal(q("br;q=1, gzip;q=0.8", "gzip"), 800)
+    assert_equal(q("gzip", "br"), 0)
+    assert_equal(q("", "br"), 0)
+    assert_equal(q("*", "br"), 1000)
+    assert_equal(q("*;q=0.5, gzip", "br"), 500)
+    assert_equal(q("*;q=0.5, gzip", "gzip"), 1000)
+    assert_equal(q("br;q=0, *", "br"), 0)
+    assert_equal(q(" BR ; Q=0.25 ", "br"), 250)
+    assert_equal(q("br;q=0.1239", "br"), 123)
+    assert_equal(q("br;level=5;q=0.7", "br"), 700)
+    assert_equal(q("br;q=2", "br"), 0)
+    assert_equal(q("br;q=", "br"), 0)
     assert_true(ct("application/json"))
     assert_true(ct("text/html; charset=utf-8"))
     assert_true(ct("application/problem+json"))

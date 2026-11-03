@@ -50,7 +50,8 @@ from std.os import getenv
 from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
-from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_step, h2_stream_send, h2_tables_free
+from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_shared_send, h2_step, h2_stream_send, h2_tables_free
+from .shared import shared_bytes
 from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
@@ -1428,6 +1429,17 @@ struct Response(TrivialRegisterPassable):
         or ended early)."""
         return FileSend(self._h, self._g, fd, offset, n)
 
+    def send_shared(self, block: Int, offset: Int, n: Int) -> SharedSend:
+        """Awaitable (async handlers): send `n` bytes of a shared block
+        (`mojo_http/http/shared.mojo`), from `offset`, as the next piece of
+        the body: on HTTP/2 the stream takes a reference and its DATA is
+        copied from the block as it goes (no buffer per stream); on
+        HTTP/1.1 at most 64 KiB is copied into the connection at a time.
+        The caller keeps its own reference until this returns. Returns how
+        many bytes went, or a negative error as `send`'s. Like a file, it
+        doesn't start compression."""
+        return SharedSend(self._h, self._g, block, offset, n)
+
     def websocket(self) -> WebSocket:
         """This request as a WebSocket (async handlers; HTTP/1.1): accept it
         with `__await ws.accept()`, which checks the handshake and sends
@@ -1483,6 +1495,31 @@ struct StreamSend:
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))
             code = _send_step(self.h, self.g, self.data, self.n, True)
+        return code
+
+
+struct SharedSend:
+    """Awaitable for `Response.send_shared`: the bytes sent, or an error."""
+
+    var h: Int
+    var g: Int
+    var block: Int
+    var offset: Int
+    var n: Int
+
+    def __init__(out self, h: Int, g: Int, block: Int, offset: Int, n: Int):
+        self.h = h
+        self.g = g
+        self.block = block
+        self.offset = offset
+        self.n = n
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _shared_send_step(self.h, self.g, self.block, self.offset, self.n, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _shared_send_step(self.h, self.g, self.block, self.offset, self.n, True)
         return code
 
 
@@ -1686,6 +1723,37 @@ def _send_step(h: Int, g: Int, data: Int, n: Int, resumed: Bool) -> Int:
     if not resumed and c[].send_busy:
         return ERR_BUSY
     var r = _stream_send_step(ca, data, n, resumed)
+    c[].send_busy = r == IO_PENDING
+    return r
+
+
+@no_inline
+def _shared_send_step(h: Int, g: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_shared` through a handle, as `_send_step`."""
+    var ca = _live(h, g)
+    if ca == 0:
+        return ERR_CLOSED
+    var c = _conn(ca)
+    if c[].ws != 0:
+        return ERR_CLOSED
+    if not resumed and c[].send_busy:
+        return ERR_BUSY
+    var r: Int
+    if c[].h2_slot >= 0:
+        r = h2_shared_send(ca, block, offset, n, resumed)
+    elif not resumed:
+        if not c[].head_out:
+            c[].compress_level = 0  # a file's bytes: not compressed
+        var m = min(n, _FILE_STEP)
+        r = _h1_send_step(ca, shared_bytes(block) + offset, m, -1, 0, False)
+        if r == 0:
+            r = m
+        elif r == IO_PENDING:
+            c[].file_got = m  # what the resumed step reports
+    else:
+        r = _h1_send_step(ca, 0, 0, -1, 0, True)
+        if r == 0:
+            r = c[].file_got
     c[].send_busy = r == IO_PENDING
     return r
 

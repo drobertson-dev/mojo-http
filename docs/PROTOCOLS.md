@@ -89,8 +89,9 @@ with it.
 **Not implemented:**
 - the `Upgrade: h2c` upgrade (prior knowledge works; see HTTP/2);
 - response trailers;
-- brotli; decoding coded request bodies; compressing files (`Static`;
-  pre-compressed variants are planned) and streams with a declared length;
+- brotli coding (a file's pre-compressed `.br` twin is sent: `Static`);
+  decoding coded request bodies; compressing files on the fly and streams
+  with a declared length;
 - CONNECT tunnels.
 
 **Checked by:** `tests/http/` (in `pixi run check`) and the soak.
@@ -242,17 +243,18 @@ checks are in [OUTBOUND.md](OUTBOUND.md#https).
 
 ## Static files
 
-`Static(app, root, prefix, cache_control)` serves files from under a root
-for GET and HEAD, and passes everything else to the wrapped application.
+`Static(app, root, prefix, cache_control, precompressed, cache_bytes,
+cache_file_max)` serves files from under a root for GET and HEAD, and
+passes everything else to the wrapped application.
 - **Refused paths go to the application:**
   - `..`;
   - empty or dotfile segments;
   - NUL or an encoded `/`;
   - malformed escapes;
   - any path whose canonical form (`realpath`) is outside the root.
-- **Fields:** Content-Type by extension, Content-Length, Last-Modified, a
-  weak ETag (modification time and size), Accept-Ranges, and
-  `X-Content-Type-Options: nosniff`.
+- **Fields:** Content-Type by the extension of the name requested,
+  Content-Length, Last-Modified, a weak ETag (modification time and size),
+  Accept-Ranges, and `X-Content-Type-Options: nosniff`.
 - **Conditional requests:** `If-None-Match` (weak comparison), else an exact
   `If-Modified-Since`, gives a 304.
 - **Ranges:** one byte range gives a 206, and a range past the end gives a
@@ -260,5 +262,23 @@ for GET and HEAD, and passes everything else to the wrapped application.
   If-Range needs a strong validator, the ETags are weak, and a file's
   modification time can't show that it didn't change twice within that
   second (RFC 9110, 13.1.5 and 8.8.2.2).
-- **Reading:** files are read with `pread`, 64 KiB at a time. No `sendfile`
-  yet.
+- **Pre-compressed twins** (`precompressed=True`): `app.js.br` or
+  `app.js.gz` beside `app.js` goes to a client whose `Accept-Encoding`
+  takes that coding (the higher q, brotli on a tie), with the original's
+  Content-Type, `Content-Encoding`, and the twin's own ETag, Last-Modified
+  and length. Every response under the option says `Vary:
+  Accept-Encoding`; a range request gets the original. A twin is sent
+  whatever its age, as nginx's `gzip_static` does.
+- **The cache:** each worker keeps the files it served, up to
+  `cache_bytes` (32 MiB) in all and `cache_file_max` (1 MiB) each. Every
+  request `stat`s the file as named (symlinks followed) and compares inode,
+  size, and modification and change times (to the nanosecond) with the
+  cached copy's, so an edit, a rename over it, a retargeted symlink or a
+  file put back with its old modification time is served on that very
+  response. A hit costs that `stat`, one more for a twin; a miss, the
+  `realpath` and the read. Requests and HTTP/2 streams hold references to
+  the copy they send, so a replacement never disturbs a response under
+  way.
+- **Reading:** a cached copy is copied into the output (HTTP/2: each DATA
+  frame as it goes); a larger file is read with `pread`, 64 KiB at a time.
+  No `sendfile` yet.

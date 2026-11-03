@@ -263,9 +263,11 @@ def main() raises:
     router.post("/echo", echo_body)
     router.get[delay]("/delay/:ms")
     router.get[ws_echo]("/ws")
-    # /static/{file}: mojo_http's static handler, from the mounted directory;
-    # buffered responses gzip-coded for clients that accept it (json-comp).
-    var app = Compress(Static(router^, "/data/static", prefix="/static/"))
+    # /static/{file}: mojo_http's static handler, from the mounted directory
+    # (each worker caches the files, checking the disk on every request),
+    # its .br/.gz twins for clients that take them; buffered responses
+    # gzip-coded for clients that accept it (json-comp).
+    var app = Compress(Static(router^, "/data/static", prefix="/static/", precompressed=True))
     var config = ServerConfig.default()
     if mode == "plain":
         serve(app^, "0.0.0.0", port, workers=workers, config=config)

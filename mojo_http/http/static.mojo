@@ -4,17 +4,19 @@
     ...
     serve(Static(app^, "./public"), "0.0.0.0", 8080)             # files first, then routes
     serve(Static(app^, "./assets", prefix="/assets/"), ...)      # only under /assets/
+    serve(Static(app^, "./dist", precompressed=True), ...)        # app.js.br, app.js.gz
 
 A GET or HEAD whose path names a file under the root is served from it;
 anything else (other methods, paths with no such file) goes to the wrapped
 application. A directory is served by its `index.html`.
 
 What it sends:
-- `Content-Type` from the extension (`application/octet-stream` if
-  unknown), `Content-Length`, `Last-Modified`, a weak `ETag` (modification
-  time and size: a same-size edit within the timestamp's resolution would
-  keep both, so it can't be a strong validator), `Accept-Ranges: bytes`,
-  `X-Content-Type-Options: nosniff`, and `Cache-Control` if one was given.
+- `Content-Type` from the extension of the name requested
+  (`application/octet-stream` if unknown), `Content-Length`,
+  `Last-Modified`, a weak `ETag` (modification time and size: a same-size
+  edit within the timestamp's resolution would keep both, so it can't be a
+  strong validator), `Accept-Ranges: bytes`, `X-Content-Type-Options:
+  nosniff`, and `Cache-Control` if one was given.
 - 304 Not Modified for `If-None-Match` (weak comparison: any listed tag, or
   `*`) or, failing that, an exactly matching `If-Modified-Since`.
 - 206 Partial Content for one byte range (`bytes=a-b`, `a-`, `-n`), 416 for
@@ -29,21 +31,65 @@ for a missing file): paths with `..`, empty or `.`-prefixed segments
 (dotfiles), NUL or malformed percent-escapes, and anything whose canonical
 path (`realpath`, symlinks resolved) is outside the root.
 
-The body goes out through `Response.send_file`, which works the same over
-HTTP/1.1, HTTP/2 and TLS: `pread` reads it straight into the connection's
-(an HTTP/2 stream's) buffer, at most 64 kB at a time and only once there's
-room, so a response holds at most one buffer of its file and no copy. A
-read from a cold disk blocks the worker while it lasts (no asynchronous
-file I/O yet); `sendfile` for plain HTTP/1.1 is a later optimisation.
+Pre-compressed files (`precompressed=True`): beside `app.js`, an
+`app.js.br` or `app.js.gz` is sent instead to a client whose
+`Accept-Encoding` takes that coding (the higher q wins; brotli on a tie),
+with the original's `Content-Type`, `Content-Encoding: br` or `gzip`, and
+that file's own `ETag`, `Last-Modified` and length. Every response under
+this option says `Vary: Accept-Encoding`. A range request gets the
+original. Keeping the twins in step with the originals is the deployer's
+part, as with nginx's `gzip_static`: a twin is sent whatever its age.
+
+The cache: each worker keeps the files it has served in memory, up to
+`cache_bytes` in all (32 MiB) and `cache_file_max` each (1 MiB); larger
+files, and any once the budget is spent, are read from the disk for each
+response. It follows the disk: every request `stat`s the file as named
+(symlinks followed) and compares its inode, size and modification time (to
+the nanosecond) with the cached copy's, so a file edited in place or
+replaced (a rename, a retargeted symlink) is read again for that very
+response. What a request costs, then, is that `stat` (one more for a
+twin), against the `realpath` (a `stat` per path segment) and the open a
+miss pays. `cache_bytes=0` keeps no file's bytes, only what was found.
+
+The body goes out through `Response.send_shared` from the cached copy, or
+`Response.send_file` from the disk; either works the same over HTTP/1.1,
+HTTP/2 and TLS. An HTTP/2 stream copies its DATA from the cached copy as
+it goes (it holds a reference: a file replaced meanwhile doesn't disturb
+it), HTTP/1.1 64 kB at a time. A file from the disk is read (`pread`)
+straight into the connection's (an HTTP/2 stream's) buffer, at most 64 kB
+at a time and only once there's room, so a response holds at most one
+buffer of its file. A read from a cold disk blocks the worker while it
+lasts (no asynchronous file I/O yet); `sendfile` for plain HTTP/1.1 is a
+later optimisation.
 """
 
-from mojo_http.platform.fs import FileInfo, S_IFDIR, S_IFREG, close_file, file_info, open_read, pread, real_path
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+
+from mojo_http.platform.fs import (
+    FileInfo,
+    S_IFDIR,
+    S_IFREG,
+    close_file,
+    file_info,
+    open_read,
+    path_info,
+    pread,
+    real_path,
+)
 
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
+from .compress import coding_q
 from .parser import byte
 from .response import append_http_date
 from .server import Request, Response
+from .shared import shared_bytes, shared_new, shared_release, shared_retain
+
+comptime DEFAULT_CACHE_BYTES = 32 * 1024 * 1024
+"""What a worker's cache may hold of files' bytes, in all."""
+comptime DEFAULT_CACHE_FILE_MAX = 1024 * 1024
+"""The largest file a worker's cache keeps."""
+
 
 struct Static[A: App](App):
     var app: Self.A
@@ -51,73 +97,401 @@ struct Static[A: App](App):
     """As given; made canonical (realpath) on each worker at `start`."""
     var prefix: String
     var cache_control: String
+    var precompressed: Bool
+    var cache_bytes: Int
+    var cache_file_max: Int
+    var cache: Int
+    """The worker's `_Cache`, from `start` to `stop` (0 outside them)."""
 
-    def __init__(out self, var app: Self.A, root: StringSpan, prefix: StringSpan = "/", cache_control: StringSpan = ""):
+    def __init__(
+        out self,
+        var app: Self.A,
+        root: StringSpan,
+        prefix: StringSpan = "/",
+        cache_control: StringSpan = "",
+        precompressed: Bool = False,
+        cache_bytes: Int = DEFAULT_CACHE_BYTES,
+        cache_file_max: Int = DEFAULT_CACHE_FILE_MAX,
+    ):
         self.app = app^
         self.root = String(root)
         self.prefix = String(prefix)
         if not self.prefix.endswith("/"):
             self.prefix += "/"
         self.cache_control = String(cache_control)
+        self.precompressed = precompressed
+        self.cache_bytes = max(cache_bytes, 0)
+        self.cache_file_max = max(cache_file_max, 0)
+        self.cache = 0
 
     def start(mut self, worker: Int):
         var canonical = real_path(self.root)
         if canonical.byte_length() > 0:
             self.root = canonical
+        var mem = alloc(Layout[_Cache].single())
+        mem.unsafe_ptr().unsafe_write(_Cache(self.cache_bytes, self.cache_file_max, self.precompressed))
+        self.cache = Int(mem^.unsafe_leak())
+        _cache(self.cache)[].owner = self.cache
         self.app.start(worker)
 
     def stop(mut self):
         self.app.stop()
+        if self.cache != 0:
+            var p = _cache(self.cache)
+            p[].clear()
+            p.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Cache].single()))
+            self.cache = 0
 
     def on_response(mut self, req: Request, info: ResponseInfo):
+        # The request's reference to the block it was served from (taken
+        # by `endpoint`; a nested Static's block is that one's to drop).
+        var block = _block_of(req)
+        if block != 0 and _get(block, _M_OWNER) == self.cache:
+            shared_release(block)
         self.app.on_response(req, info)
 
     def endpoint(mut self, req: Request) -> Endpoint:
         var m = req.method()
-        if (m == "GET" or m == "HEAD") and resolve_file(self.root, self.prefix, req.path()).byte_length() > 0:
-            # The handler is a plain function: it learns the root and
-            # prefix from parameters naming this instance's own strings.
-            req.add_param("*static-root", self.root)
-            req.add_param("*static-prefix", self.prefix)
-            req.add_param("*static-cache", self.cache_control)
-            return Endpoint.task[_serve_file]()
+        if (m == "GET" or m == "HEAD") and self.cache != 0:
+            var block = _cache(self.cache)[].pick(self.root, self.prefix, req)
+            if block != 0:
+                # The handler is a plain function: it finds the block and
+                # the Cache-Control from parameters (the request holds the
+                # block until `on_response`; the string is this instance's).
+                req.add_param(_BLOCK_PARAM, _block_view(block))
+                req.add_param("*static-cache", self.cache_control)
+                return Endpoint.task[_serve_file]()
         return self.app.endpoint(req)
+
+
+# --------------------------------------------------------------- the cache
+
+comptime _META = 80
+"""A served file's block: these bytes about it, then its bytes (cached) or
+its canonical path (read from the disk for each response)."""
+comptime _M_OWNER = 0
+"""The `_Cache` that made the block."""
+comptime _M_FLAGS = 8
+comptime _M_CODING = 16
+comptime _M_TYPE = 24
+"""Content-Type: a static string's address, then its length."""
+comptime _M_TYPE_LEN = 32
+comptime _M_SIZE = 40
+comptime _M_MTIME = 48
+comptime _M_MTIME_NS = 56
+comptime _M_INO = 64
+comptime _M_DATA = 72
+"""How many bytes follow the metadata."""
+comptime _F_BYTES = 1
+"""The file's bytes follow (else its canonical path)."""
+comptime _F_VARY = 2
+"""Responses say `Vary: Accept-Encoding`."""
+
+comptime _IDENTITY = 0
+comptime _BR = 1
+comptime _GZIP = 2
+
+comptime _MAX_ENTRIES = 4096
+"""Distinct request paths a worker remembers; past that it starts over (a
+path can be spelled many ways: `%61` for `a`)."""
+comptime _BLOCK_PARAM = "*static-file"
+
+
+@always_inline
+def _word(addr: Int) -> Pointer[Int, MutUntrackedOrigin]:
+    return Pointer[Int, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+@always_inline
+def _get(block: Int, at: Int) -> Int:
+    return _word(shared_bytes(block) + at)[]
+
+
+@always_inline
+def _put(block: Int, at: Int, v: Int):
+    _word(shared_bytes(block) + at)[] = v
+
+
+def _bytes_view(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    return StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+            length=n,
+        )
+    )
+
+
+def _block_view(block: Int) -> StringSpan[ImmUntrackedOrigin]:
+    """A parameter carrying a block: a view whose address is the block's
+    (never read as text)."""
+    return _bytes_view(block, 1)
+
+
+def _block_of(req: Request) -> Int:
+    """The block the request is served from, or 0 (none, or the request is
+    over)."""
+    var v = req.param(_BLOCK_PARAM)
+    return Int(v.unsafe_ptr()) if v.byte_length() == 1 else 0
+
+
+def _meta_info(block: Int) -> FileInfo:
+    return FileInfo(_get(block, _M_SIZE), _get(block, _M_MTIME), S_IFREG, _get(block, _M_INO), _get(block, _M_MTIME_NS), 0)
+
+
+def _hash(s: StringSpan) -> Int:
+    """FNV-1a."""
+    var h = UInt64(0xCBF29CE484222325)
+    for b in s.as_bytes():
+        h = (h ^ UInt64(b)) * UInt64(0x100000001B3)
+    return Int(h)
+
+
+struct _Rep(Copyable, Movable):
+    """One representation of a path: the file itself, or a twin."""
+
+    var path: String
+    """The file as named under the root, which `stat` follows."""
+    var info: FileInfo
+    var block: Int
+    """Its block, holding a reference; 0 if none."""
+
+    def __init__(out self, var path: String):
+        self.path = path^
+        self.info = FileInfo.empty()
+        self.block = 0
+
+
+struct _Cache(Movable):
+    """A worker's files: three representations per request path (the file,
+    its .br, its .gz), found by an open-addressing table of the paths."""
+
+    var keys: List[String]
+    var reps: List[_Rep]
+    var slots: List[Int]
+    """An entry's index + 1, or 0."""
+    var used: Int
+    """Files' bytes held."""
+    var budget: Int
+    var file_max: Int
+    var precompressed: Bool
+    var owner: Int
+
+    def __init__(out self, budget: Int, file_max: Int, precompressed: Bool):
+        self.keys = List[String]()
+        self.reps = List[_Rep]()
+        self.slots = List[Int](length=2 * _MAX_ENTRIES, fill=0)
+        self.used = 0
+        self.budget = budget
+        self.file_max = file_max
+        self.precompressed = precompressed
+        self.owner = 0
+
+    def find(self, key: StringSpan) -> Int:
+        var mask = len(self.slots) - 1
+        var i = _hash(key) & mask
+        while True:
+            var e = self.slots[i]
+            if e == 0:
+                return -1
+            if self.keys[e - 1] == key:
+                return e - 1
+            i = (i + 1) & mask
+
+    def add(mut self, key: StringSpan) -> Int:
+        var mask = len(self.slots) - 1
+        var i = _hash(key) & mask
+        while self.slots[i] != 0:
+            i = (i + 1) & mask
+        self.keys.append(String(key))
+        self.slots[i] = len(self.keys)
+        self.reps.append(_Rep(String()))
+        self.reps.append(_Rep(String()))
+        self.reps.append(_Rep(String()))
+        return len(self.keys) - 1
+
+    def drop(mut self, r: Int):
+        """Let go of a representation's block (requests and streams sending
+        from it keep their own references)."""
+        var b = self.reps[r].block
+        if b == 0:
+            return
+        if (_get(b, _M_FLAGS) & _F_BYTES) != 0:
+            self.used -= _get(b, _M_SIZE)
+        shared_release(b)
+        self.reps[r].block = 0
+
+    def clear(mut self):
+        for r in range(len(self.reps)):
+            self.drop(r)
+        self.keys.clear()
+        self.reps.clear()
+        for i in range(len(self.slots)):
+            self.slots[i] = 0
+
+    def load(mut self, r: Int, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
+        """Open the file and make representation `r`'s block: its bytes if
+        they fit, else its canonical path."""
+        var fd = open_read(canonical)
+        if fd < 0:
+            return False
+        var info = FileInfo.empty()
+        if not file_info(fd, info) or info.kind != S_IFREG:
+            close_file(fd)
+            return False
+        var keep = info.size <= self.file_max and self.used + info.size <= self.budget
+        var b = 0
+        if keep:
+            b = shared_new(_META + info.size)
+            var got = 0
+            while got < info.size:
+                var n = pread(fd, shared_bytes(b) + _META + got, info.size - got, got)
+                if n <= 0:
+                    break
+                got += n
+            if got < info.size:  # it shrank under us: from the disk, then
+                shared_release(b)
+                keep = False
+        close_file(fd)
+        if not keep:
+            b = shared_new(_META + canonical.byte_length())
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _META),
+                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(canonical.unsafe_ptr())),
+                count=canonical.byte_length(),
+            )
+        _put(b, _M_OWNER, self.owner)
+        _put(b, _M_FLAGS, (_F_BYTES if keep else 0) | (_F_VARY if self.precompressed else 0))
+        _put(b, _M_CODING, coding)
+        _put(b, _M_TYPE, Int(type.unsafe_ptr()))
+        _put(b, _M_TYPE_LEN, type.byte_length())
+        _put(b, _M_SIZE, info.size)
+        _put(b, _M_MTIME, info.mtime)
+        _put(b, _M_MTIME_NS, info.mtime_ns)
+        _put(b, _M_INO, info.ino)
+        _put(b, _M_DATA, info.size if keep else canonical.byte_length())
+        if keep:
+            self.used += info.size
+        self.reps[r].info = info
+        self.reps[r].block = b
+        return True
+
+    def twin(mut self, i: Int, root: StringSpan, coding: Int) -> Bool:
+        """Whether entry `i`'s .br (.gz) twin is there, its block current."""
+        var r = 3 * i + coding
+        var info = FileInfo.empty()
+        if not path_info(self.reps[r].path, info) or info.kind != S_IFREG:
+            self.drop(r)
+            return False
+        if self.reps[r].block != 0 and info.same_file(self.reps[r].info):
+            return True
+        self.drop(r)
+        var canonical = real_path(self.reps[r].path)
+        if not _inside(canonical, root):
+            return False
+        return self.load(r, canonical, content_type(self.reps[3 * i].path), coding)
+
+    def pick(mut self, root: StringSpan, prefix: StringSpan, req: Request) -> Int:
+        """The block to answer `req` from, with a reference taken for it;
+        0 if the path names no file under the root."""
+        var path = req.path()
+        if not _under(path, prefix):
+            return 0
+        var i = self.find(path)
+        if i >= 0:
+            var info = FileInfo.empty()
+            var r = 3 * i
+            if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
+                self.drop(r)
+                self.drop(r + 1)
+                self.drop(r + 2)
+                if not self.locate(i, root, prefix, path):
+                    return 0
+        else:
+            if len(self.keys) >= _MAX_ENTRIES:
+                self.clear()
+            var named = String()
+            var canonical = String()
+            if not _locate(root, prefix, path, named, canonical):
+                return 0
+            i = self.add(path)
+            self.name(i, named)
+            if not self.load(3 * i, canonical, content_type(named), _IDENTITY):
+                return 0
+        var block = self.reps[3 * i].block
+        if self.precompressed and not req.has_header("range"):
+            var ae = req.header("accept-encoding")
+            if ae.byte_length() > 0:
+                var p = Int(ae.unsafe_ptr())
+                var qb = coding_q(p, ae.byte_length(), "br")
+                var qg = coding_q(p, ae.byte_length(), "gzip")
+                if qb > 0 and qb >= qg and self.twin(i, root, _BR):
+                    block = self.reps[3 * i + _BR].block
+                elif qg > 0 and self.twin(i, root, _GZIP):
+                    block = self.reps[3 * i + _GZIP].block
+                elif qb > 0 and qb < qg and self.twin(i, root, _BR):
+                    block = self.reps[3 * i + _BR].block
+        shared_retain(block)
+        return block
+
+    def name(mut self, i: Int, named: String):
+        self.reps[3 * i].path = String(named)
+        self.reps[3 * i + _BR].path = named + ".br"
+        self.reps[3 * i + _GZIP].path = named + ".gz"
+
+    def locate(mut self, i: Int, root: StringSpan, prefix: StringSpan, path: StringSpan) -> Bool:
+        """Find entry `i`'s file again (it changed, or went)."""
+        var named = String()
+        var canonical = String()
+        if not _locate(root, prefix, path, named, canonical):
+            return False
+        self.name(i, named)
+        return self.load(3 * i, canonical, content_type(named), _IDENTITY)
+
+
+@always_inline
+def _cache(addr: Int) -> Pointer[_Cache, MutUntrackedOrigin]:
+    return Pointer[_Cache, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+def _under(path: StringSpan, prefix: StringSpan) -> Bool:
+    return path.startswith(prefix) or path == prefix[byte = 0 : prefix.byte_length() - 1]
+
+
+def _locate(root: StringSpan, prefix: StringSpan, path: StringSpan, mut named: String, mut canonical: String) -> Bool:
+    """Find the regular file `path` names under `root` (a directory's
+    index.html): `named`, as named there (what `stat` follows, symlinks and
+    all), and `canonical`, its realpath, which must be inside the root."""
+    if not _under(path, prefix):
+        return False
+    var rest = String(path[byte = prefix.byte_length() :]) if path.byte_length() >= prefix.byte_length() else String()
+    var rel = _decode_path(rest)
+    if rel.byte_length() == 0 and rest.byte_length() > 0:
+        return False  # malformed or forbidden
+    named = String(root) + "/" + rel if rel.byte_length() > 0 else String(root)
+    canonical = real_path(named)
+    if not _inside(canonical, root):
+        return False
+    var info = FileInfo.empty()
+    if not path_info(canonical, info):
+        return False
+    if info.kind == S_IFREG:
+        return True
+    if info.kind != S_IFDIR:
+        return False
+    named += "/index.html"
+    canonical = real_path(named)
+    return _inside(canonical, root) and path_info(canonical, info) and info.kind == S_IFREG
 
 
 def resolve_file(root: StringSpan, prefix: StringSpan, path: StringSpan) -> String:
     """The canonical path of the regular file `path` names under `root`
     (a directory's index.html), or empty."""
-    if not path.startswith(prefix) and not (path == prefix[byte = 0 : prefix.byte_length() - 1]):
-        return String()
-    var rest = String(path[byte = prefix.byte_length() :]) if path.byte_length() >= prefix.byte_length() else String()
-    var rel = _decode_path(rest)
-    if rel.byte_length() == 0 and rest.byte_length() > 0:
-        return String()  # malformed or forbidden
-    var candidate = String(root) + "/" + rel
-    var canonical = real_path(candidate)
-    if not _inside(canonical, root):
-        return String()
-    var fd = open_read(canonical)
-    if fd < 0:
-        return String()
-    var info = FileInfo(0, 0, 0)
-    var ok = file_info(fd, info)
-    close_file(fd)
-    if not ok:
-        return String()
-    if info.kind == S_IFREG:
-        return canonical
-    if info.kind != S_IFDIR:
-        return String()
-    var index = real_path(canonical + "/index.html")
-    if not _inside(index, root):
-        return String()
-    var ifd = open_read(index)
-    if ifd < 0:
-        return String()
-    ok = file_info(ifd, info)
-    close_file(ifd)
-    return index if ok and info.kind == S_IFREG else String()
+    var named = String()
+    var canonical = String()
+    if _locate(root, prefix, path, named, canonical):
+        return canonical^
+    return String()
 
 
 def _inside(canonical: String, root: StringSpan) -> Bool:
@@ -253,10 +627,14 @@ def content_type(path: StringSpan) -> StaticString:
 
 @fieldwise_init
 struct _Plan(ImplicitlyCopyable, TrivialRegisterPassable):
-    var fd: Int
-    """The open file to send from, or -1: the response is complete."""
+    var source: Int
+    """The open file to send from, _FROM_BLOCK, or -1: the response is
+    complete."""
     var offset: Int
     var length: Int
+
+
+comptime _FROM_BLOCK = -2
 
 
 def _etag(info: FileInfo) -> String:
@@ -314,18 +692,20 @@ def _parse_range(spec: StringSpan, size: Int, mut start: Int, mut end: Int) -> I
 
 
 @no_inline
-def _prepare(req: Request, res: Response) -> _Plan:
-    """Everything before the body: open the file, answer conditional and
-    range requests, set the fields. The body (if any) is the plan's."""
-    var path = resolve_file(req.param("*static-root"), req.param("*static-prefix"), req.path())
-    var fd = open_read(path) if path.byte_length() > 0 else -1
-    var info = FileInfo(0, 0, 0)
-    if fd < 0 or not file_info(fd, info):
-        if fd >= 0:
-            close_file(fd)
-        res.status(404)
-        res.text("404 Not Found\n")
-        return _Plan(-1, 0, 0)
+def _prepare(req: Request, res: Response, block: Int) -> _Plan:
+    """Everything before the body: answer conditional and range requests,
+    set the fields. The body (if any) is the plan's: the block's bytes, or
+    the file opened again."""
+    var info = _meta_info(block)
+    var fd = -1
+    if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
+        fd = open_read(_bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA)))
+        if fd < 0 or not file_info(fd, info):
+            if fd >= 0:
+                close_file(fd)
+            res.status(404)
+            res.text("404 Not Found\n")
+            return _Plan(-1, 0, 0)
     var etag = _etag(info)
     var modified = ByteBuf(32)
     append_http_date(modified, info.mtime)
@@ -334,16 +714,24 @@ def _prepare(req: Request, res: Response) -> _Plan:
     res.header("Last-Modified", last_modified)
     res.header("Accept-Ranges", "bytes")
     res.header("X-Content-Type-Options", "nosniff")
+    if (_get(block, _M_FLAGS) & _F_VARY) != 0:
+        res.header("Vary", "Accept-Encoding")
     var cache = req.param("*static-cache")
     if cache.byte_length() > 0:
         res.header("Cache-Control", cache)
     var inm = req.header("if-none-match")
     var not_modified = _etag_matches(inm, etag) if inm.byte_length() > 0 else req.header("if-modified-since") == last_modified
     if not_modified:
-        close_file(fd)
+        if fd >= 0:
+            close_file(fd)
         res.status(304)
         return _Plan(-1, 0, 0)
-    res.header("Content-Type", content_type(path))
+    res.header("Content-Type", _bytes_view(_get(block, _M_TYPE), _get(block, _M_TYPE_LEN)))
+    var coding = _get(block, _M_CODING)
+    if coding == _BR:
+        res.header("Content-Encoding", "br")
+    elif coding == _GZIP:
+        res.header("Content-Encoding", "gzip")
     var start = 0
     var end = info.size - 1
     var ranged = 0
@@ -354,7 +742,8 @@ def _prepare(req: Request, res: Response) -> _Plan:
         if not req.has_header("if-range"):
             ranged = _parse_range(range, info.size, start, end)
     if ranged < 0:
-        close_file(fd)
+        if fd >= 0:
+            close_file(fd)
         res.status(416)
         res.header("Content-Range", String("bytes */", info.size))
         return _Plan(-1, 0, 0)
@@ -367,24 +756,37 @@ def _prepare(req: Request, res: Response) -> _Plan:
     var length = end - start + 1 if info.size > 0 else 0
     res.content_length(length)
     if req.method() == "HEAD" or length == 0:
-        close_file(fd)
+        if fd >= 0:
+            close_file(fd)
         return _Plan(-1, 0, 0)
-    return _Plan(fd, start, length)
+    return _Plan(fd if fd >= 0 else _FROM_BLOCK, start, length)
 
 
 __async def _serve_file(req: Request, res: Response) -> Int:
-    var plan = _prepare(req, res)
-    var fd = plan.fd
+    var block = _block_of(req)
+    if block == 0:
+        return 1  # the request is already over
+    var plan = _prepare(req, res, block)
+    var source = plan.source
     var offset = plan.offset
     var left = plan.length
-    if fd < 0:
+    if source == -1:
+        return 0
+    if source == _FROM_BLOCK:
+        # The request holds the block until it's over (`on_response`).
+        while left > 0:
+            var n = __await res.send_shared(block, _META + offset, left)
+            if n <= 0:
+                return 1  # the client went away
+            offset += n
+            left -= n
         return 0
     while left > 0:
-        var n = __await res.send_file(fd, offset, left)
+        var n = __await res.send_file(source, offset, left)
         if n <= 0:
-            close_file(fd)
+            close_file(source)
             return 1  # the client went away, or the file shrank under us
         offset += n
         left -= n
-    close_file(fd)
+    close_file(source)
     return 0

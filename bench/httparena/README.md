@@ -13,7 +13,11 @@ upstream.
   - `GET /delay/{ms}` waits asynchronously;
   - `POST /echo` sends the body back;
   - `/ws` echoes WebSocket messages;
-  - `/static/{file}` serves `/data/static` through `Static`.
+  - `/static/{file}` serves `/data/static` through `Static`, with
+    `precompressed=True`: a file's `.br` or `.gz` twin for a client that
+    takes it. Each worker caches the files in memory and `stat`s the file
+    on every request, so a replaced file is served on the next response
+    (HttpArena's staleness probe).
 
   One program per listener, a worker per CPU.
 - `entrypoint.sh` starts three of them:
@@ -52,6 +56,7 @@ compare with each other, not with HttpArena's leaderboard.
 
 Covered:
 - `baseline`, `pipelined` and `limited-conn` (HTTP/1.1);
+- `json-comp` (gzip from `Compress`) and `json-tls`;
 - `8gbit` (a 10 KB echo over TLS);
 - `baseline-h2` and `static-h2` (HTTP/2 over TLS);
 - `echo-ws` (WebSockets).
@@ -70,8 +75,6 @@ Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
   validates but can't be measured.
 
 Skipped, for features mojo-http doesn't have:
-- `json-comp` and the static profiles' compression (no response
-  compression);
 - `async-db`, `fortunes` and `production-stack` (no database driver);
 - the HTTP/3 and gRPC profiles;
 - the gateway profiles (no reverse proxy).

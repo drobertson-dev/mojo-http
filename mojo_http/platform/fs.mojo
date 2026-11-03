@@ -20,6 +20,11 @@ comptime _STAT_SIZE = 144 if _X86 else platform_map["STAT_SIZE", linux=128, maco
 comptime _MODE_AT = 24 if _X86 else platform_map["MODE_AT", linux=16, macos=4]()
 comptime _SIZE_AT = platform_map["SIZE_AT", linux=48, macos=96]()
 comptime _MTIME_AT = platform_map["MTIME_AT", linux=88, macos=48]()
+comptime _CTIME_AT = _MTIME_AT + 16
+"""st_ctim follows st_mtim on all three."""
+comptime _INO_AT = 8
+"""st_ino: after a 64-bit st_dev on Linux, after st_dev, st_mode and
+st_nlink (4 + 2 + 2) on macOS."""
 comptime _PATH_MAX = platform_map["PATH_MAX", linux=4096, macos=1024]()
 comptime _DIRENT_RECLEN_AT = 16
 comptime _DIRENT_NAME_AT = platform_map["DIRENT_NAME_AT", linux=19, macos=21]()
@@ -35,6 +40,30 @@ struct FileInfo(ImplicitlyCopyable, TrivialRegisterPassable):
     """Seconds since the epoch."""
     var kind: Int
     """S_IFREG, S_IFDIR, or another file type (S_IFMT bits)."""
+    var ino: Int
+    var mtime_ns: Int
+    """The modification time's nanoseconds."""
+    var ctime: Int
+    """The status change time, in nanoseconds since the epoch."""
+
+    @staticmethod
+    def empty() -> FileInfo:
+        return FileInfo(0, 0, 0, 0, 0, 0)
+
+    def same_file(self, other: Self) -> Bool:
+        """The same file, unchanged: inode, size, and modification and
+        status change times (to the nanosecond, as the file system keeps
+        them). A file replaced by a rename has another inode; one written
+        in place, another modification time; one put back with its old
+        modification time (`cp -p`, `touch -r`), another change time."""
+        return (
+            self.ino == other.ino
+            and self.size == other.size
+            and self.mtime == other.mtime
+            and self.mtime_ns == other.mtime_ns
+            and self.ctime == other.ctime
+            and self.kind == other.kind
+        )
 
 
 def _cstr(path: StringSpan) -> List[UInt8]:
@@ -53,24 +82,48 @@ def open_read(path: StringSpan) -> Int:
     return Int(fd)
 
 
+def _info_at(p: Int) -> FileInfo:
+    """The fields of the `struct stat` at `p`."""
+    var mode: Int
+    comptime if _MODE_AT == 4:
+        mode = Int(Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=p + _MODE_AT)[])
+    else:
+        mode = Int(Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=p + _MODE_AT)[])
+    return FileInfo(
+        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _SIZE_AT)[],
+        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _MTIME_AT)[],
+        mode & _S_IFMT,
+        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _INO_AT)[],
+        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _MTIME_AT + 8)[],
+        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _CTIME_AT)[] * 1_000_000_000
+        + Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _CTIME_AT + 8)[],
+    )
+
+
+def _stat_info(buf: List[UInt8]) -> FileInfo:
+    """By reference, so the buffer lives while it's read (runtime finding R3)."""
+    return _info_at(Int(buf.unsafe_ptr()))
+
+
 def file_info(fd: Int, mut info: FileInfo) -> Bool:
     """fstat(2) on an open file; False if it fails."""
     var buf = List[UInt8](length=_STAT_SIZE + 16, fill=0)
     var rc = external_call["fstat", c_int](c_int(fd), buf.unsafe_ptr())
     if rc != 0:
         return False
-    var p = Int(buf.unsafe_ptr())
-    var mode: Int
-    comptime if _MODE_AT == 4:
-        mode = Int(Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=p + _MODE_AT)[])
-    else:
-        mode = Int(Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=p + _MODE_AT)[])
-    info = FileInfo(
-        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _SIZE_AT)[],
-        Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=p + _MTIME_AT)[],
-        mode & _S_IFMT,
-    )
-    _ = buf^
+    info = _stat_info(buf)
+    return True
+
+
+def path_info(path: StringSpan, mut info: FileInfo) -> Bool:
+    """stat(2) by path (symlinks followed); False if it fails."""
+    var z = _cstr(path)
+    var buf = List[UInt8](length=_STAT_SIZE + 16, fill=0)
+    var rc = external_call["stat", c_int](z.unsafe_ptr(), buf.unsafe_ptr())
+    _ = z^
+    if rc != 0:
+        return False
+    info = _stat_info(buf)
     return True
 
 

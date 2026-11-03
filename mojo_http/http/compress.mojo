@@ -107,6 +107,61 @@ def _q_zero(p: Int, start: Int, end: Int) -> Bool:
     return False
 
 
+def _q_value(p: Int, start: Int, end: Int) -> Int:
+    """The q in the parameters [start, end), in thousandths (1000 if none);
+    0 for q=0 and anything malformed."""
+    var i = start
+    while i < end:
+        while i < end and (_b(p + i) == 59 or _b(p + i) == 32 or _b(p + i) == 9):
+            i += 1
+        if i + 1 < end and (_b(p + i) | 32) == 113 and _b(p + i + 1) == 61:  # q=
+            var k = i + 2
+            if k >= end:
+                return 0
+            var whole = _b(p + k) - 48
+            if whole < 0 or whole > 1:
+                return 0
+            var q = whole * 1000
+            k += 1
+            if k < end and _b(p + k) == 46:  # .
+                k += 1
+                var scale = 100
+                while k < end and _b(p + k) >= 48 and _b(p + k) <= 57 and scale > 0:
+                    q += (_b(p + k) - 48) * scale
+                    scale //= 10
+                    k += 1
+            return min(q, 1000)
+        while i < end and _b(p + i) != 59:
+            i += 1
+    return 1000
+
+
+def coding_q(p: Int, n: Int, coding: StringSpan) -> Int:
+    """How much an `Accept-Encoding` value wants `coding` (RFC 9110 12.5.3),
+    in thousandths: its own q, else `*`'s, else 0."""
+    var named = -1
+    var star = -1
+    var i = 0
+    while i < n:
+        var start = i
+        while i < n and _b(p + i) != 44:  # ,
+            i += 1
+        var end = i
+        i += 1
+        _trim(p, start, end)
+        var name_end = start
+        while name_end < end and _b(p + name_end) != 59 and _b(p + name_end) != 32 and _b(p + name_end) != 9:
+            name_end += 1
+        var nl = name_end - start
+        if nl == coding.byte_length() and eq_ignore_case(p + start, nl, coding):
+            named = _q_value(p, name_end, end)
+        elif nl == 1 and _b(p + start) == 42:  # *
+            star = _q_value(p, name_end, end)
+    if named >= 0:
+        return named
+    return max(star, 0)
+
+
 def accepts_gzip(p: Int, n: Int) -> Bool:
     """Whether an `Accept-Encoding` value takes gzip (RFC 9110 12.5.3)."""
     var gzip = -1  # -1 not named, 0 refused, 1 taken

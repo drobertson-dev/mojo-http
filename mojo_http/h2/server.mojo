@@ -54,7 +54,7 @@ to arrive (408), `write_timeout_ms` for a stalled stream (reset) or
 socket (close), `idle_timeout_ms` with no streams (GOAWAY).
 """
 
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf
@@ -83,6 +83,7 @@ from mojo_http.http.server import (
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
+from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
@@ -226,10 +227,14 @@ struct _Slot(ImplicitlyCopyable, Movable):
     var file_left: Int
     """The file's bytes still to send; the response's queued bytes
     (`resp_body`) go after them."""
+    var mem_block: Int
+    """Or a shared block the body continues from (`Response.send_shared`):
+    the stream holds a reference, and DATA is copied from it, from
+    `file_off`; 0 if none."""
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -639,10 +644,14 @@ def _wake_waiter(h: H2Ptr, s: SlotPtr):
 
 
 def _drop_file(s: SlotPtr):
-    """Close the stream's file, if it has one (sent, reset, or closing)."""
+    """Close the stream's file, or let go of its shared block, if it has
+    one (sent, reset, or closing)."""
     if s[].file_fd >= 0:
         close_file(s[].file_fd)
         s[].file_fd = -1
+    if s[].mem_block != 0:
+        shared_release(s[].mem_block)
+        s[].mem_block = 0
     s[].file_left = 0
 
 
@@ -1788,7 +1797,15 @@ def _schedule(h: H2Ptr) -> Bool:
                 # Read the frame's payload straight into the output, after
                 # room for its header, then write the header for what came.
                 out[].reserve(9 + m)
-                var got = pread(s[].file_fd, out[].write_ptr() + 9, m, s[].file_off)
+                var got = m
+                if s[].mem_block != 0:
+                    unsafe_memcpy(
+                        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=out[].write_ptr() + 9),
+                        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=shared_bytes(s[].mem_block) + s[].file_off),
+                        count=m,
+                    )
+                else:
+                    got = pread(s[].file_fd, out[].write_ptr() + 9, m, s[].file_off)
                 if got <= 0:
                     _abort(h, i, INTERNAL_ERROR)  # the file ended early or failed
                     sent = True
@@ -1967,6 +1984,54 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     if own < 0:
         return ERR_FILE
     s[].file_fd = own
+    s[].file_off = offset
+    s[].file_left = n
+    sc[].resp_bytes += n
+    if h[].notify_rec != 0:
+        _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    return n
+
+
+@no_inline
+def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_shared` on an HTTP/2 stream: as `h2_file_send`, with
+    the block as the body's source (the stream takes a reference)."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    if resumed:
+        var w = io_wake_check(h[].ex)
+        if w != 0:
+            return w
+    var s = _slot(h, sc[].h2_slot)
+    var live = s[].state == _RESPONDING or (s[].task and s[].state == _OPEN)
+    if not live or s[].ctx != ca or h[].closing == _ABORTING:
+        return ERR_CLOSED
+    if n <= 0:
+        return 0
+    if not resumed:
+        var head = _h2_send_head(ca, n, compress=False)
+        if head < 0:
+            return head
+        if head == 1:
+            return n  # quiet: the bytes are taken, none go out
+        if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
+            return ERR_TOO_LARGE
+    if sc[].zstream:
+        if sc[].resp_body.readable() >= _STREAM_BUF:
+            return _h2_wait_room(ca)
+        var m = min(n, 65536)
+        var size = 0
+        var coded = compress_piece(sc, shared_bytes(block) + offset, m, size)
+        sc[].resp_body.append(coded, size)
+        sc[].resp_bytes += size
+        if h[].notify_rec != 0:
+            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        return m
+    if s[].file_left > 0 or sc[].resp_body.readable() > 0:
+        return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
+    shared_retain(block)
+    s[].mem_block = block
     s[].file_off = offset
     s[].file_left = n
     sc[].resp_bytes += n

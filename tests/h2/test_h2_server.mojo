@@ -31,6 +31,7 @@ from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
 from mojo_http.compress import INFLATE_OK, Gzip
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.static import DEFAULT_CACHE_FILE_MAX
 from mojo_http.net import connect
 from mojo_http.platform.fs import list_dir
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
@@ -566,10 +567,12 @@ def static_setup() raises:
         f.write_bytes(Span(big))
     with open(STATIC_ROOT + "/small.txt", "w") as f:
         f.write("small file")
+    with open(STATIC_ROOT + "/small.txt.gz", "w") as f:
+        f.write("gzip twin")
 
 
 def static_teardown():
-    for p in [STATIC_ROOT + "/big.bin", STATIC_ROOT + "/small.txt"]:
+    for p in [STATIC_ROOT + "/big.bin", STATIC_ROOT + "/small.txt", STATIC_ROOT + "/small.txt.gz"]:
         try:
             remove(p)
         except:
@@ -594,17 +597,19 @@ def open_fds() raises -> Int:
     return len(list_dir("/proc/self/fd"))
 
 
-def test_h2c_static_files() raises:
-    """`Static` over HTTP/2, a file body read from the file by the
-    connection (`Response.send_file`): three streams of a file several
-    frames long, beside a small file and a HEAD, each byte for byte, and
+def h2c_static_files(cache_file_max: Int) raises:
+    """`Static` over HTTP/2, the body copied from the worker's cache by the
+    connection (`Response.send_shared`) or read from the file
+    (`Response.send_file`): three streams of a file several frames long,
+    beside a small file, its gzip twin and a HEAD, each byte for byte, and
     one reset while its file is going out. Every descriptor the streams
     took is closed by the end."""
     static_setup()
     var fds = open_fds()
     var config = ServerConfig.default()
     config.h2 = True
-    var server = HttpServer.start(Static(Router(), STATIC_ROOT), "127.0.0.1", 0, workers=1, config=config)
+    var site = Static(Router(), STATIC_ROOT, precompressed=True, cache_file_max=cache_file_max)
+    var server = HttpServer.start(site^, "127.0.0.1", 0, workers=1, config=config)
     var c = Client()
     # Windows wide enough for the whole of every body: this client never
     # sends WINDOW_UPDATE.
@@ -623,6 +628,7 @@ def test_h2c_static_files() raises:
     c.request(11, "GET", "/big.bin")
     append_frame_header(b[], 4, RST_STREAM, 0, 11)
     append_u32(b[], 8)  # CANCEL
+    c.request(13, "GET", "/small.txt", accept_encoding="br;q=1, gzip;q=0.8")
     var resp = run(server.port(), c.addr, 10000)
     server.stop()
     _ = server.join()
@@ -646,8 +652,22 @@ def test_h2c_static_files() raises:
     assert_true(head.fields.find("content-length: 300000\n") != -1, head.fields)
     assert_equal(head.body, "")
     assert_true(head.ended)
+    var twin = parse(resp, 13, goaway)
+    assert_equal(twin.status, "200")
+    assert_equal(twin.body, "gzip twin")
+    assert_true(twin.fields.find("content-encoding: gzip\n") != -1, twin.fields)
+    assert_true(twin.fields.find("content-type: text/plain; charset=utf-8\n") != -1, twin.fields)
+    assert_true(twin.fields.find("vary: Accept-Encoding\n") != -1, twin.fields)
     free_buf(c.addr)
     free_buf(resp)
+
+
+def test_h2c_static_files() raises:
+    h2c_static_files(DEFAULT_CACHE_FILE_MAX)
+
+
+def test_h2c_static_files_from_disk() raises:
+    h2c_static_files(1000)
 
 
 def json_text() -> String:
