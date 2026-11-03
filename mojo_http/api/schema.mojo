@@ -338,9 +338,14 @@ def html_escape(s: StringSpan) -> String:
 comptime SWAGGER_UI = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14"
 
 
-def swagger_page(title: StringSpan, openapi_url: StringSpan) -> String:
-    """FastAPI's `/docs`: Swagger UI from a CDN, reading the document."""
+def swagger_page(title: StringSpan, openapi_url: StringSpan, oauth2_redirect_url: StringSpan = "") -> String:
+    """FastAPI's `/docs`: Swagger UI from a CDN, reading the document, and
+    told where its OAuth2 redirect page is (`oauth2_redirect_page`), if
+    anywhere."""
     var t = html_escape(title)
+    var redirect = String()
+    if oauth2_redirect_url.byte_length() > 0:
+        redirect = String(" oauth2RedirectUrl: window.location.origin + ", quote(oauth2_redirect_url), ",")
     return String(
         "<!DOCTYPE html>\n<html>\n<head>\n",
         '<link type="text/css" rel="stylesheet" href="', SWAGGER_UI, '/swagger-ui.css">\n',
@@ -349,7 +354,38 @@ def swagger_page(title: StringSpan, openapi_url: StringSpan) -> String:
         '<script src="', SWAGGER_UI, '/swagger-ui-bundle.js"></script>\n',
         "<script>\nconst ui = SwaggerUIBundle({url: ", quote(openapi_url),
         ", dom_id: '#swagger-ui', layout: 'BaseLayout', deepLinking: true,",
-        " showExtensions: true, showCommonExtensions: true,",
+        " showExtensions: true, showCommonExtensions: true,", redirect,
         " presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset]})\n",
         "</script>\n</body>\n</html>\n",
+    )
+
+
+def oauth2_redirect_page() -> String:
+    """Where Swagger UI's OAuth2 authorization comes back to (FastAPI's
+    `/docs/oauth2-redirect`): hands the code, or the token, to the `/docs`
+    window that opened it (`window.opener.swaggerUIRedirectOauth2`), then
+    closes. Swagger UI's redirect protocol, written here."""
+    return String(
+        '<!doctype html>\n<html lang="en-US">\n<head>\n<title>Swagger UI: OAuth2 Redirect</title>\n</head>\n<body>\n',
+        "<script>\n'use strict';\n(function () {\n",
+        "  var oauth2 = window.opener && window.opener.swaggerUIRedirectOauth2;\n",
+        "  if (!oauth2) {\n    document.body.textContent = 'No OAuth2 authorization is in progress.';\n    return;\n  }\n",
+        "  var flow = oauth2.auth.schema.get('flow');\n",
+        "  var text = /code|token|error/.test(window.location.hash) ? window.location.hash.substring(1)",
+        " : window.location.search.substring(1);\n",
+        "  var params = {};\n  new URLSearchParams(text).forEach(function (v, k) { params[k] = v; });\n",
+        "  var stateOk = params.state === oauth2.state;\n",
+        "  if ((flow === 'accessCode' || flow === 'authorizationCode' || flow === 'authorization_code') && !oauth2.auth.code) {\n",
+        "    if (!stateOk) {\n",
+        "      oauth2.errCb({authId: oauth2.auth.name, source: 'auth', level: 'warning',",
+        " message: 'Authorization may be unsafe: the state returned does not match the one sent.'});\n    }\n",
+        "    if (params.code) {\n      delete oauth2.state;\n      oauth2.auth.code = params.code;\n",
+        "      oauth2.callback({auth: oauth2.auth, redirectUrl: oauth2.redirectUrl});\n",
+        "    } else {\n",
+        "      var message = params.error ? '[' + params.error + ']: ' + (params.error_description || 'no code received')",
+        " + (params.error_uri ? '. More: ' + params.error_uri : '') : '[Authorization failed]: no code received.';\n",
+        "      oauth2.errCb({authId: oauth2.auth.name, source: 'auth', level: 'error', message: message});\n    }\n",
+        "  } else {\n",
+        "    oauth2.callback({auth: oauth2.auth, token: params, isValid: stateOk, redirectUrl: oauth2.redirectUrl});\n",
+        "  }\n  window.close();\n})();\n</script>\n</body>\n</html>\n",
     )

@@ -10,8 +10,9 @@ from std.sys import argv
 
 from mojo_http.api import (
     APIKeyCookie, APIKeyHeader, APIKeyQuery, Api, Depends, HTTPAuthorizationCredentials, HTTPBasic,
-    HTTPBasicCredentials, HTTPBearer, HTTPException, OAuth2PasswordBearer, OAuth2PasswordRequestForm,
-    OAuth2PasswordRequestFormStrict, Resolver, Route, Scope, Security, SecurityScopes, serve,
+    HTTPBasicCredentials, HTTPBearer, HTTPException, OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer,
+    OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, OpenIdConnect, Resolver, Route, Scope, Security,
+    SecurityScopes, serve,
 )
 
 comptime oauth2 = OAuth2PasswordBearer["token", Scope["items", "Read items"], Scope["me", "Read me"]]
@@ -23,6 +24,16 @@ comptime maybe_basic = HTTPBasic[scheme_name="MaybeBasic", auto_error=False]
 comptime key_header = APIKeyHeader["X-Key"]
 comptime key_query = APIKeyQuery["key", auto_error=False]
 comptime key_cookie = APIKeyCookie["session"]
+comptime code = OAuth2AuthorizationCodeBearer[
+    "https://auth.example/authorize",
+    "https://auth.example/token",
+    Scope["read", "Read things"],
+    scheme_name="Code",
+    refresh_url="https://auth.example/refresh",
+]
+comptime maybe_code = OAuth2AuthorizationCodeBearer["/authorize", "/token", scheme_name="MaybeCode", auto_error=False]
+comptime oidc = OpenIdConnect["https://auth.example/.well-known/openid-configuration"]
+comptime maybe_oidc = OpenIdConnect["/openid", scheme_name="MaybeOidc", auto_error=False]
 
 
 @fieldwise_init
@@ -128,6 +139,38 @@ struct ReadMaybeOauth(Route):
         return Maybe(self.token.value.copy())
 
 
+struct ReadCode(Route):
+    comptime Out = Bearer
+    var token: Depends[code]
+
+    def handle(self) raises -> Bearer:
+        return Bearer(self.token.value.copy())
+
+
+struct ReadMaybeCode(Route):
+    comptime Out = Maybe
+    var token: Depends[maybe_code]
+
+    def handle(self) raises -> Maybe:
+        return Maybe(self.token.value.copy())
+
+
+struct ReadOidc(Route):
+    comptime Out = Bearer
+    var token: Depends[oidc]
+
+    def handle(self) raises -> Bearer:
+        return Bearer(self.token.value.copy())
+
+
+struct ReadMaybeOidc(Route):
+    comptime Out = Maybe
+    var token: Depends[maybe_oidc]
+
+    def handle(self) raises -> Maybe:
+        return Maybe(self.token.value.copy())
+
+
 struct ReadBearer(Route):
     comptime Out = Credentials
     var c: Depends[bearer]
@@ -224,6 +267,10 @@ def main() raises:
     api.post[LogInStrictly]("/token/strict")
     api.get[ReadOauth]("/oauth")
     api.get[ReadMaybeOauth]("/oauth/maybe")
+    api.get[ReadCode]("/code")
+    api.get[ReadMaybeCode]("/code/maybe")
+    api.get[ReadOidc]("/oidc")
+    api.get[ReadMaybeOidc]("/oidc/maybe")
     api.get[ReadBearer]("/bearer")
     api.get[ReadMaybeBearer]("/bearer/maybe")
     api.get[ReadBasic]("/basic")

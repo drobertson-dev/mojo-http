@@ -117,9 +117,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   - **Checked:** a third `api-check` suite of 22 requests, against
     FastAPI. `HTTPException` takes `headers=`.
 - Security, as `fastapi.security`:
-  - **Schemes:** `OAuth2PasswordBearer` (with `Scope` declarations),
-    `HTTPBearer`, `HTTPBasic`, `APIKeyHeader`, `APIKeyQuery` and
-    `APIKeyCookie`, each with FastAPI's 401s and `auto_error=False`.
+  - **Schemes:** `OAuth2PasswordBearer` and
+    `OAuth2AuthorizationCodeBearer` (with `Scope` declarations),
+    `OpenIdConnect`, `HTTPBearer`, `HTTPBasic`, `APIKeyHeader`,
+    `APIKeyQuery` and `APIKeyCookie`, each with FastAPI's 401s and
+    `auto_error=False`. `/docs/oauth2-redirect` serves Swagger UI's
+    OAuth2 redirect page (`swagger_ui_oauth2_redirect_url`).
   - **The token forms:** `OAuth2PasswordRequestForm` and its `Strict`
     variant.
   - **Scopes:** `Security[T, scopes…]` and `SecurityScopes`.
@@ -128,7 +131,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
     take callers without credentials.
   - **Inputs** take `pattern=` (a literal for now), and form fields
     `format=`.
-  - **Checked:** a fourth `api-check` suite of 43 requests, against
+  - **Checked:** a fourth `api-check` suite of 54 requests, against
     FastAPI. A fuzz target compares the Basic credentials' base64 with
     Python's.
 - `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->

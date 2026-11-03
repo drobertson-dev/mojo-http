@@ -583,6 +583,10 @@ struct ReadItems(Route):
 - **The schemes** and what each gives:
   - `OAuth2PasswordBearer[token_url, Scope…]`: the bearer token, a
     `String`;
+  - `OAuth2AuthorizationCodeBearer[authorization_url, token_url, Scope…,
+    refresh_url=…]`: the same, documented as the authorization code flow;
+  - `OpenIdConnect[open_id_connect_url]`: the whole `Authorization` value,
+    whatever its scheme (checking it is the application's);
   - `HTTPBearer`: `HTTPAuthorizationCredentials` (`scheme` as sent,
     `credentials`);
   - `HTTPBasic[realm=…]`: `HTTPBasicCredentials`, from base64 decoded as
@@ -724,6 +728,12 @@ UI (from a CDN), as FastAPI does. They follow FastAPI's output:
 `api.openapi()` returns the document. Set `api.openapi_url = ""` or
 `api.docs_url = ""` to serve neither, or only the document.
 
+With `/docs`, the Api serves Swagger UI's OAuth2 redirect page at
+`api.swagger_ui_oauth2_redirect_url` (FastAPI's name and default,
+`/docs/oauth2-redirect`; "" for none), and `/docs` tells Swagger UI about
+it. The page is this layer's own implementation of Swagger UI's redirect
+protocol, so it isn't byte for byte FastAPI's.
+
 ## Compatibility with FastAPI
 
 The aim is FastAPI's contract, not its accidents:
@@ -784,7 +794,7 @@ A third suite, **deps** (`--suite deps`, 22 requests), checks
 
 It compares `WWW-Authenticate` and `X-` fields too.
 
-A fourth, **auth** (`--suite auth`, 44 requests), checks
+A fourth, **auth** (`--suite auth`, 54 requests), checks
 [tests/api/auth_server.mojo](../tests/api/auth_server.mojo) against
 [tests/api/fastapi_auth_app.py](../tests/api/fastapi_auth_app.py):
 - every scheme: missing, malformed, another scheme, case and spaces;
@@ -958,8 +968,5 @@ CPU per request.
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.
-- **OAuth2's password flow only:** no `OAuth2AuthorizationCodeBearer` or
-  `OpenIdConnect`, so no `/docs/oauth2-redirect` page, which only those
-  flows use.
 - **No callbacks or examples** in the document.
 - **No `response_model` filtering.** What `handle` returns is what is sent.

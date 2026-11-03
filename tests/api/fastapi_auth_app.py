@@ -18,9 +18,11 @@ from fastapi.security import (
     HTTPBasic,
     HTTPBasicCredentials,
     HTTPBearer,
+    OAuth2AuthorizationCodeBearer,
     OAuth2PasswordBearer,
     OAuth2PasswordRequestForm,
     OAuth2PasswordRequestFormStrict,
+    OpenIdConnect,
     SecurityScopes,
 )
 from pydantic import BaseModel
@@ -36,6 +38,18 @@ maybe_basic = HTTPBasic(scheme_name="MaybeBasic", auto_error=False)
 key_header = APIKeyHeader(name="X-Key")
 key_query = APIKeyQuery(name="key", auto_error=False)
 key_cookie = APIKeyCookie(name="session")
+code = OAuth2AuthorizationCodeBearer(
+    authorizationUrl="https://auth.example/authorize",
+    tokenUrl="https://auth.example/token",
+    refreshUrl="https://auth.example/refresh",
+    scopes={"read": "Read things"},
+    scheme_name="Code",
+)
+maybe_code = OAuth2AuthorizationCodeBearer(
+    authorizationUrl="/authorize", tokenUrl="/token", scheme_name="MaybeCode", auto_error=False
+)
+oidc = OpenIdConnect(openIdConnectUrl="https://auth.example/.well-known/openid-configuration")
+maybe_oidc = OpenIdConnect(openIdConnectUrl="/openid", scheme_name="MaybeOidc", auto_error=False)
 
 
 class Token(BaseModel):
@@ -109,6 +123,26 @@ def read_oauth(token: Annotated[str, Depends(oauth2)]) -> Bearer:
 
 @app.get("/oauth/maybe")
 def read_maybe_oauth(token: Annotated[str | None, Depends(maybe_oauth2)]) -> Maybe:
+    return Maybe(token=token)
+
+
+@app.get("/code")
+def read_code(token: Annotated[str, Depends(code)]) -> Bearer:
+    return Bearer(token=token)
+
+
+@app.get("/code/maybe")
+def read_maybe_code(token: Annotated[str | None, Depends(maybe_code)]) -> Maybe:
+    return Maybe(token=token)
+
+
+@app.get("/oidc")
+def read_oidc(token: Annotated[str, Depends(oidc)]) -> Bearer:
+    return Bearer(token=token)
+
+
+@app.get("/oidc/maybe")
+def read_maybe_oidc(token: Annotated[str | None, Depends(maybe_oidc)]) -> Maybe:
     return Maybe(token=token)
 
 

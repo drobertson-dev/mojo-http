@@ -189,6 +189,99 @@
    "token": "t"
   }
  },
+ "authorization code, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "authorization code, another scheme": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "authorization code": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "abc"
+  }
+ },
+ "authorization code maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "authorization code maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "t"
+  }
+ },
+ "openid connect, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "openid connect, bearer": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Bearer abc"
+  }
+ },
+ "openid connect, any scheme, as sent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Whatever  xyz"
+  }
+ },
+ "openid connect maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "openid connect maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Token t"
+  }
+ },
  "bearer, none": {
   "status": 401,
   "content-type": "application/json",
@@ -603,6 +696,98 @@
       "security": [
        {
         "MaybeOAuth2": []
+       }
+      ]
+     }
+    },
+    "/code": {
+     "get": {
+      "summary": "Read Code",
+      "operationId": "read_code_code_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Bearer"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "Code": []
+       }
+      ]
+     }
+    },
+    "/code/maybe": {
+     "get": {
+      "summary": "Read Maybe Code",
+      "operationId": "read_maybe_code_code_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeCode": []
+       }
+      ]
+     }
+    },
+    "/oidc": {
+     "get": {
+      "summary": "Read Oidc",
+      "operationId": "read_oidc_oidc_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Bearer"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OpenIdConnect": []
+       }
+      ]
+     }
+    },
+    "/oidc/maybe": {
+     "get": {
+      "summary": "Read Maybe Oidc",
+      "operationId": "read_maybe_oidc_oidc_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeOidc": []
        }
       ]
      }
@@ -1204,6 +1389,37 @@
         "tokenUrl": "token"
        }
       }
+     },
+     "Code": {
+      "type": "oauth2",
+      "flows": {
+       "authorizationCode": {
+        "refreshUrl": "https://auth.example/refresh",
+        "scopes": {
+         "read": "Read things"
+        },
+        "authorizationUrl": "https://auth.example/authorize",
+        "tokenUrl": "https://auth.example/token"
+       }
+      }
+     },
+     "MaybeCode": {
+      "type": "oauth2",
+      "flows": {
+       "authorizationCode": {
+        "scopes": {},
+        "authorizationUrl": "/authorize",
+        "tokenUrl": "/token"
+       }
+      }
+     },
+     "OpenIdConnect": {
+      "type": "openIdConnect",
+      "openIdConnectUrl": "https://auth.example/.well-known/openid-configuration"
+     },
+     "MaybeOidc": {
+      "type": "openIdConnect",
+      "openIdConnectUrl": "/openid"
      },
      "HTTPBearer": {
       "type": "http",

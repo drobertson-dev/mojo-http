@@ -104,6 +104,81 @@ struct OAuth2PasswordBearer[
 
 
 @fieldwise_init
+struct OAuth2AuthorizationCodeBearer[
+    authorization_url: StaticString,
+    token_url: StaticString,
+    *scopes: ScopeDecl,
+    scheme_name: StaticString = "OAuth2AuthorizationCodeBearer",
+    auto_error: Bool = True,
+    refresh_url: StaticString = "",
+    description: StaticString = "",
+](SecurityScheme):
+    """FastAPI's `OAuth2AuthorizationCodeBearer`: the token of an
+    `Authorization: Bearer <token>` field, as `OAuth2PasswordBearer` reads
+    it. The document gets an OAuth2 authorization code flow with the two
+    URLs, the refresh URL if given, and the scopes."""
+
+    comptime Out = String if Self.auto_error else Optional[String]
+    comptime security_name = Self.scheme_name
+    comptime security_required = Self.auto_error
+
+    @staticmethod
+    def authenticate(req: Request) raises -> Self.Out:
+        var sp = _scheme_param(_authorization(req))
+        if _ascii_lower(sp[0]) == "bearer" and sp[1].byte_length() > 0:
+            return _found[Self.Out](sp[1])
+        comptime if Self.auto_error:
+            raise _not_authenticated("Bearer")
+        else:
+            return _missing[Self.Out, String]()
+
+    @staticmethod
+    def scheme_json() -> String:
+        var declared = String()
+        comptime for i in range(len(Self.scopes)):
+            comptime S = Self.scopes[i]
+            declared += String("," if i > 0 else "", quote(S.scope_name), ":", quote(S.scope_description))
+        var flow = String(
+            '{"scopes":{', declared, '},"authorizationUrl":', quote(Self.authorization_url), ',"tokenUrl":', quote(Self.token_url)
+        )
+        comptime if Self.refresh_url.byte_length() > 0:
+            flow += String(',"refreshUrl":', quote(Self.refresh_url))
+        return _with_description(String('{"type":"oauth2","flows":{"authorizationCode":', flow, "}}}"), Self.description)
+
+
+@fieldwise_init
+struct OpenIdConnect[
+    open_id_connect_url: StaticString,
+    scheme_name: StaticString = "OpenIdConnect",
+    auto_error: Bool = True,
+    description: StaticString = "",
+](SecurityScheme):
+    """FastAPI's `OpenIdConnect`: the whole `Authorization` field, whatever
+    its scheme, a `String` (checking it is the application's). The
+    document gets an OpenID Connect scheme with its discovery URL."""
+
+    comptime Out = String if Self.auto_error else Optional[String]
+    comptime security_name = Self.scheme_name
+    comptime security_required = Self.auto_error
+
+    @staticmethod
+    def authenticate(req: Request) raises -> Self.Out:
+        var authorization = _authorization(req)
+        if authorization.byte_length() > 0:
+            return _found[Self.Out](authorization^)
+        comptime if Self.auto_error:
+            raise _not_authenticated("Bearer")
+        else:
+            return _missing[Self.Out, String]()
+
+    @staticmethod
+    def scheme_json() -> String:
+        return _with_description(
+            String('{"type":"openIdConnect","openIdConnectUrl":', quote(Self.open_id_connect_url), "}"), Self.description
+        )
+
+
+@fieldwise_init
 struct HTTPBearer[
     scheme_name: StaticString = "HTTPBearer",
     auto_error: Bool = True,

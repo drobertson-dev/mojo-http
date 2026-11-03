@@ -158,6 +158,7 @@ from .schema import (
     Schemas,
     schema,
     snake,
+    oauth2_redirect_page,
     swagger_page,
     title,
     with_title,
@@ -3992,6 +3993,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     """Where the document is served; "" for nowhere (and no `/docs`)."""
     var docs_url: String
     """Where Swagger UI is served; "" for nowhere."""
+    var swagger_ui_oauth2_redirect_url: String
+    """Where Swagger UI's OAuth2 authorizations come back to, served with
+    `/docs` (FastAPI's name and default); "" for nowhere."""
     var max_upload: Int
     """The most bytes a multipart body may have on a route with File
     inputs, which is streamed (not bounded by the server's `max_body`):
@@ -4012,6 +4016,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     var _validation: Bool
     var _document: String
     var _page: String
+    var _redirect_page: String
 
     def __init__(out self, *, title: String = "Mojo API", version: String = "0.1.0") where conforms_to(Self.S, Defaultable):
         self = Self(Self.S(), title=title, version=version)
@@ -4025,6 +4030,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.version = version
         self.openapi_url = "/openapi.json"
         self.docs_url = "/docs"
+        self.swagger_ui_oauth2_redirect_url = "/docs/oauth2-redirect"
         self.max_upload = 1 << 30
         self.cleanup_timeout_ms = 10000
         self._ops = List[String]()
@@ -4036,6 +4042,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self._validation = False
         self._document = String()
         self._page = String()
+        self._redirect_page = String()
 
     # ------------------------------------------------------ routes
 
@@ -4177,7 +4184,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
 
     def start(mut self, worker: Int):
         self._document = self.openapi()
-        self._page = swagger_page(self.title, self.openapi_url)
+        self._page = swagger_page(self.title, self.openapi_url, self.swagger_ui_oauth2_redirect_url)
+        self._redirect_page = oauth2_redirect_page()
         if len(self._overrides) > 0:
             var err = self._override_problem()
             if err.byte_length() > 0:
@@ -4259,5 +4267,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                 return Endpoint.call(_serve_document)
             if self.docs_url.byte_length() > 0 and p == self.docs_url:
                 req.add_param("*page", self._page)
+                return Endpoint.call(_serve_page)
+            if self.docs_url.byte_length() > 0 and self.swagger_ui_oauth2_redirect_url.byte_length() > 0 and p == self.swagger_ui_oauth2_redirect_url:
+                req.add_param("*page", self._redirect_page)
                 return Endpoint.call(_serve_page)
         return self.router.endpoint(req)
