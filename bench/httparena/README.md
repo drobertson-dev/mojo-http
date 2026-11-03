@@ -65,8 +65,10 @@ Covered:
 - `baseline-h3` and `static-h3` (HTTP/3; validation needs HttpArena's
   `h2load-h3` image, built from its `docker/h2load-h3.Dockerfile`).
 
-The `async` profile's endpoint is implemented, but `benchmark-lite.sh`
-doesn't run that profile.
+`async` (`GET /delay/{ms}` over held connections) isn't in
+`benchmark-lite.sh`'s table; to run it locally, add a row for it (fewer
+connections than the full 32,000 if the machine's ephemeral port range is
+the default).
 
 Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
 - **`benchmark-lite.sh` replaces the profile table with its lite subset,

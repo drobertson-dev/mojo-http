@@ -14,7 +14,7 @@
   "repo": "https://github.com/daver987/mojo-http",
   "enabled": true,
   "tests": [
-    "baseline", "pipelined", "limited-conn",
+    "baseline", "pipelined", "limited-conn", "async",
     "json-comp", "json-tls",
     "8gbit", "static-tls",
     "baseline-h2", "static-h2",

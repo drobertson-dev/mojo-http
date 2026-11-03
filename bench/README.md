@@ -1065,6 +1065,22 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   - baseline-h2 is unchanged by the QUIC endpoint idling beside it: in one
     session, 1.69-1.70M with HTTP/3 on, 1.69-1.70M off, and 1.70-1.71M at
     `e78dac3`, before QUIC.
+- **async** (2026-11-03, `901f7fc`): HttpArena's `GET /delay/10` over held
+  connections, through a copy of the lite driver with a row for it (lite
+  doesn't carry the profile), at 16,000 connections rather than 32,000: the
+  box's default ephemeral port range holds about 28k. Best of three, two
+  passes; validation 104/104 with `async` subscribed.
+
+  | Server | req/s | CPU | memory | mean latency |
+  |---|---|---|---|---|
+  | mojo-http | **153.5k / 157.0k** | 202-204% | 302-373 MiB | 104-115 ms |
+  | actix | 125.9k / 123.7k | 217% | 490-502 MiB | 128-130 ms |
+  | axum | 104.0k / 101.1k | 214-215% | 523-650 MiB | 164-166 ms |
+  | go-stdlib | 83.0k / 84.3k | 246-251% | 683-690 MiB | 165-173 ms (tail to 2.8 s) |
+
+  The ceiling, connections over delay, is 1.6M: every server here is
+  CPU-bound on the shared four vCPUs, so this is each one's cost per
+  pending request and timer.
 - **json-comp** (`/json/{count}` through the API layer's JSON writer, behind
   `Compress` at level 1): 1.16 times actix, 1.8 times axum, 2.6 times
   go-stdlib, every response a 2xx. On the 64-core board, actix's 541k at
