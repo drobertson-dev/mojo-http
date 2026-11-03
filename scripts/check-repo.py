@@ -16,6 +16,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_BYTES = 512 * 1024
+# Recorded answers shared with mojo-native-http, kept whole.
+LARGE_FIXTURES = {"tests/regex/corpus.jsonl"}
 FORBIDDEN_PARTS = {".pixi", "build", "__pycache__", ".claude"}
 FORBIDDEN_NAMES = {".DS_Store"}
 HOME_PATH = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
@@ -94,7 +96,7 @@ def main():
             continue
         if not path.is_file():
             continue
-        if path.stat().st_size > MAX_BYTES:
+        if path.stat().st_size > MAX_BYTES and rel.as_posix() not in LARGE_FIXTURES:
             problems.append("%s: %d bytes (limit %d)" % (rel, path.stat().st_size, MAX_BYTES))
         if path.suffix not in TEXT_SUFFIXES:
             continue
