@@ -26,6 +26,17 @@ certificate and its signature are skipped. No 0-RTT, so no replay
 protection is needed.
 
 Not yet: 0-RTT, client certificates.
+
+Over QUIC (RFC 9001; `quic_session`) the same handshake runs without the
+record layer: QUIC hands in the client's CRYPTO bytes at each encryption
+level (`quic_crypto`), takes ours from three buffers (Initial: the
+ServerHello or HelloRetryRequest; Handshake: the encrypted flight; 1-RTT:
+the ticket) and the secrets for its packet keys (`quic_secrets`). There is
+no ChangeCipherSpec and no KeyUpdate (QUIC updates its own keys); ALPN is
+required, and so is the client's quic_transport_parameters, whose bytes
+are kept for QUIC (`quic_peer_params`) while ours go in
+EncryptedExtensions. A ClientHello with a legacy_session_id is refused
+(RFC 9001 8.4: no middlebox compatibility mode).
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
@@ -78,6 +89,7 @@ from .messages import (
     ALERT_ILLEGAL_PARAMETER,
     ALERT_INTERNAL_ERROR,
     ALERT_MISSING_EXTENSION,
+    ALERT_NO_APPLICATION_PROTOCOL,
     ALERT_RECORD_OVERFLOW,
     ALERT_UNEXPECTED_MESSAGE,
     HS_CLIENT_HELLO,
@@ -262,6 +274,17 @@ struct TlsConn(Movable):
     var resumed: Bool
     var ticket_psk: Array[UInt8, MAX_HASH]
     """The PSK for the ticket sent once the client's Finished arrives."""
+    var quic: Bool
+    """Over QUIC: handshake messages in and out by level, no records."""
+    var quic_out: List[ByteBuf]
+    """Over QUIC, our handshake bytes for each level not yet taken: Initial,
+    Handshake, 1-RTT (QUIC_INITIAL...)."""
+    var quic_params: List[UInt8]
+    """Over QUIC, our transport parameters (EncryptedExtensions)."""
+    var peer_params: List[UInt8]
+    """Over QUIC, the client's transport parameters, as sent."""
+    var server_hs: Array[UInt8, MAX_HASH]
+    """Over QUIC, the server's handshake traffic secret."""
 
     def __init__(out self, config: Int):
         self.config = config
@@ -301,6 +324,11 @@ struct TlsConn(Movable):
         self.drained = 0
         self.resumed = False
         self.ticket_psk = Array[UInt8, MAX_HASH](fill=0)
+        self.quic = False
+        self.quic_out = List[ByteBuf]()
+        self.quic_params = List[UInt8]()
+        self.peer_params = List[UInt8]()
+        self.server_hs = Array[UInt8, MAX_HASH](fill=0)
 
     def __deinit__(deinit self):
         wipe(Int(self.client_secret.unsafe_ptr()), MAX_HASH)
@@ -308,6 +336,7 @@ struct TlsConn(Movable):
         wipe(Int(self.client_app.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.ticket_psk.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.exporter.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.server_hs.unsafe_ptr()), MAX_HASH)
         self.ks.wipe()
 
 
@@ -403,10 +432,13 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
     var hrr = ByteBuf(128)
     build_hello_retry_request(hrr, msg + ch.session_id_off, ch.session_id_len, chosen.suite, chosen.group)
     _transcript_add(t, hrr, 0)
-    append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
+    if t[].quic:
+        t[].quic_out[QUIC_INITIAL].append(hrr.read_ptr(), hrr.readable())
+    else:
+        append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
+        t[].tx.append_str(_CCS_RECORD)
+        t[].ccs_sent = True
     _ = hrr^  # keep alive past the copy (R3)
-    t[].tx.append_str(_CCS_RECORD)
-    t[].ccs_sent = True
     t[].hello1_psk = ch.psk_identities_len > 0
     if not hello_retry_digest(msg, msg_len, Int(t[].hello1.unsafe_ptr())):
         return ALERT_INTERNAL_ERROR
@@ -499,6 +531,11 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     var code = parse_client_hello(msg, msg_len, ch)
     if code != 0:
         return code
+    if t[].quic:
+        if ch.session_id_len > 0:
+            return ALERT_ILLEGAL_PARAMETER  # no compatibility mode (RFC 9001 8.4)
+        if not ch.saw_quic_params:
+            return ALERT_MISSING_EXTENSION  # RFC 9001 8.2
     if second:
         # Only the key shares, early_data, cookie, PSK and padding may
         # change after a HelloRetryRequest (RFC 8446 4.1.2).
@@ -515,6 +552,8 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen, cfg[].groups, cfg[].sig_mask)
     if code != 0 and code != NEED_HELLO_RETRY:
         return code
+    if t[].quic and chosen.alpn_len == 0:
+        return ALERT_NO_APPLICATION_PROTOCOL  # QUIC requires ALPN (RFC 9001 8.1)
     if second:
         # The retry keeps the suite the HelloRetryRequest named.
         if not _offered(ch, t[].retry_suite):
@@ -567,6 +606,10 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     for i in range(t[].sni_len):
         t[].sni[i] = UInt8(_byte(msg + ch.sni_off + i))
     t[].group = chosen.group
+    if t[].quic:
+        t[].peer_params.clear()
+        for i in range(ch.quic_params_len):
+            t[].peer_params.append(UInt8(_byte(msg + ch.quic_params_off + i)))
 
     # Key exchange and ServerHello (plaintext, then compatibility CCS).
     var share = Int(sc[].share.unsafe_ptr())
@@ -590,9 +633,12 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         psk_index,
     )
     _transcript_add(t, sh, 0)
-    append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable(), cfg[].max_fragment)
+    if t[].quic:
+        t[].quic_out[QUIC_INITIAL].append(sh.read_ptr(), sh.readable())
+    else:
+        append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable(), cfg[].max_fragment)
     _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (R3)
-    if not t[].ccs_sent:
+    if not t[].ccs_sent and not t[].quic:
         # Always, as BoringSSL does: every TLS 1.3 client must drop it
         # (RFC 8446 5), and middleboxes expect it.
         t[].tx.append_str(_CCS_RECORD)
@@ -606,14 +652,25 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     ok = ok and t[].transcript.current(h) == s.hash_len
     ok = ok and t[].ks.derive(server_hs, "s hs traffic", h)
     ok = ok and t[].ks.derive(_arr(t[].client_secret), "c hs traffic", h)
-    ok = ok and t[].write.set(s, server_hs) and t[].read.set(s, _arr(t[].client_secret))
+    if t[].quic:
+        for i in range(MAX_HASH):
+            t[].server_hs[i] = sc[].server_hs[i]
+    else:
+        ok = ok and t[].write.set(s, server_hs) and t[].read.set(s, _arr(t[].client_secret))
     if not ok:
         return ALERT_INTERNAL_ERROR
 
     # The encrypted flight; a resumption skips the certificate.
     var flight = ByteBuf(4096)
     # Acknowledge SNI, except when resuming (RFC 6066 3).
-    build_encrypted_extensions(flight, Int(t[].alpn.unsafe_ptr()), t[].alpn_len, ch.sni_len > 0 and not t[].resumed)
+    build_encrypted_extensions(
+        flight,
+        Int(t[].alpn.unsafe_ptr()),
+        t[].alpn_len,
+        ch.sni_len > 0 and not t[].resumed,
+        Int(t[].quic_params.unsafe_ptr()),
+        len(t[].quic_params) if t[].quic else -1,
+    )
     _transcript_add(t, flight, 0)
     var mark = flight.end
     if not t[].resumed:
@@ -646,8 +703,10 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     mark = flight.end
     build_finished(flight, mac, s.hash_len)
     _transcript_add(t, flight, mark)
+    if t[].quic:
+        t[].quic_out[QUIC_HANDSHAKE].append(flight.read_ptr(), flight.readable())
     var done = 0
-    while done < flight.readable():
+    while done < flight.readable() and not t[].quic:
         var k = min(flight.readable() - done, cfg[].max_fragment)
         if not t[].write.seal(t[].tx, CT_HANDSHAKE, flight.read_ptr() + done, k):
             return ALERT_INTERNAL_ERROR
@@ -661,7 +720,7 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     ok = ok and t[].ks.derive(_arr(t[].exporter), "exp master", h)
     ok = ok and finished_key(s, _arr(t[].client_secret), fkey)
     ok = ok and finished_mac(s, fkey, h, _arr(t[].expected_finished))
-    ok = ok and t[].write.set(s, _arr(t[].server_secret))
+    ok = ok and (t[].quic or t[].write.set(s, _arr(t[].server_secret)))
     # Without client certificates the client's Finished is known now, so the
     # resumption secret is too (RFC 8446 4.6.1); the ticket waits for it.
     var fin = ByteBuf(4 + MAX_HASH)
@@ -694,7 +753,10 @@ def _send_ticket(t: TlsPtr) -> Bool:
         build_new_session_ticket(
             nst, TICKET_LIFETIME, add, Int(_TICKET_NONCE.ptr()), 1, Int(ticket.unsafe_ptr()), n, grease
         )
-        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, nst.read_ptr(), nst.readable())
+        if t[].quic:
+            t[].quic_out[QUIC_APP].append(nst.read_ptr(), nst.readable())
+        else:
+            ok = t[].write.seal(t[].tx, CT_HANDSHAKE, nst.read_ptr(), nst.readable())
         _ = nst^
     _ = ticket^
     _ = rnd^
@@ -710,7 +772,7 @@ def _handle_finished(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     for i in range(MAX_HASH):
         t[].client_secret[i] = t[].client_app[i]
     wipe(_arr(t[].client_app), MAX_HASH)
-    if not t[].read.set(t[].s, _arr(t[].client_secret)):
+    if not t[].quic and not t[].read.set(t[].s, _arr(t[].client_secret)):
         return ALERT_INTERNAL_ERROR
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
     if cfg[].issue_tickets and t[].send_ticket and not _send_ticket(t):
@@ -753,8 +815,8 @@ def _handle_handshake(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
         return _handle_client_hello(t, msg, msg_len)
     if t[].state == _WAIT_FINISHED and kind == HS_FINISHED:
         return _handle_finished(t, msg, msg_len)
-    if t[].state == _OPEN and kind == HS_KEY_UPDATE:
-        return _handle_key_update(t, msg, msg_len)
+    if t[].state == _OPEN and kind == HS_KEY_UPDATE and not t[].quic:
+        return _handle_key_update(t, msg, msg_len)  # QUIC has its own (RFC 9001 6)
     return ALERT_UNEXPECTED_MESSAGE
 
 
@@ -1136,3 +1198,123 @@ def tls_key_update(state: Int, request_peer: Bool) -> Bool:
         t[].server_secret[i] = t[].scratch[i]
     wipe(_arr(t[].scratch), MAX_HASH)
     return ok and t[].write.set(t[].s, _arr(t[].server_secret))
+
+
+# --------------------------------------------------------------------------
+# TLS over QUIC (RFC 9001): the handshake without records
+# --------------------------------------------------------------------------
+
+comptime QUIC_INITIAL = 0
+comptime QUIC_HANDSHAKE = 1
+comptime QUIC_APP = 2
+"""Encryption levels, for `quic_crypto`, `quic_output` and `quic_secrets`
+(QUIC's 0-RTT level carries no handshake data)."""
+
+
+def quic_session(config: Int, params: Int, params_len: Int) -> Int:
+    """A server session for one QUIC connection, sending our transport
+    parameters (the `params_len` bytes at `params`): its address, for the
+    `quic_*` and `tls_*` functions and `quic_free`; or 0."""
+    if config == 0:
+        return 0
+    var mem = alloc(Layout[TlsConn].single())
+    mem.unsafe_ptr().unsafe_write(TlsConn(config))
+    var state = Int(mem^.unsafe_leak())
+    var t = _tls(state)
+    t[].quic = True
+    for _ in range(3):
+        t[].quic_out.append(ByteBuf(1024))
+    for i in range(params_len):
+        t[].quic_params.append(UInt8(_byte(params + i)))
+    return state
+
+
+def quic_free(state: Int):
+    if state == 0:
+        return
+    var t = _tls(state)
+    t.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsConn].single()))
+
+
+def _quic_level(t: TlsPtr) -> Int:
+    """The level the client's next handshake bytes belong to."""
+    if t[].state == _WAIT_HELLO or t[].state == _WAIT_HELLO2:
+        return QUIC_INITIAL
+    if t[].state == _WAIT_FINISHED:
+        return QUIC_HANDSHAKE
+    return QUIC_APP
+
+
+def quic_crypto(state: Int, level: Int, data: Int, n: Int) -> Int:
+    """The client's CRYPTO data at `level`, in order (QUIC reassembles the
+    frames): 0, or the TLS alert that ends the connection (QUIC sends it as
+    CRYPTO_ERROR, 0x100 plus the alert). Bytes at a level the handshake
+    isn't at are refused: unexpected_message (RFC 9001 4.1.3)."""
+    var t = _tls(state)
+    if t[].state == _FAILED or t[].state == _PEER_CLOSED:
+        return ALERT_UNEXPECTED_MESSAGE
+    if n == 0:
+        return 0
+    if level != _quic_level(t):
+        t[].state = _FAILED
+        return ALERT_UNEXPECTED_MESSAGE
+    var code = _handshake_bytes(t, data, n)
+    if code != 0:
+        t[].state = _FAILED
+    return code
+
+
+def quic_output(state: Int, level: Int) -> Pointer[ByteBuf, MutUntrackedOrigin]:
+    """Our handshake bytes at `level` not yet sent: QUIC takes them into
+    CRYPTO frames and consumes what it took."""
+    return Pointer(to=_tls(state)[].quic_out[level]).unsafe_origin_cast[MutUntrackedOrigin]()
+
+
+def quic_secrets(state: Int, level: Int, client_dst: Int, server_dst: Int) -> Int:
+    """The client's and the server's traffic secrets at QUIC_HANDSHAKE or
+    QUIC_APP, into buffers of MAX_HASH bytes: their length (the suite's
+    hash), or 0 while the handshake doesn't have them. The handshake
+    secrets are there from the ServerHello until the client's Finished, so
+    QUIC takes them as soon as `quic_crypto` has handled the ClientHello;
+    the 1-RTT ones from then on."""
+    var t = _tls(state)
+    var n = t[].s.hash_len
+    var client: Int
+    if level == QUIC_HANDSHAKE and t[].state == _WAIT_FINISHED:
+        client = _arr(t[].client_secret)
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=server_dst),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=_arr(t[].server_hs)),
+            count=n,
+        )
+    elif level == QUIC_APP and (t[].state == _WAIT_FINISHED or t[].state == _OPEN):
+        client = _arr(t[].client_app) if t[].state == _WAIT_FINISHED else _arr(t[].client_secret)
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=server_dst),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=_arr(t[].server_secret)),
+            count=n,
+        )
+    else:
+        return 0
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=client_dst),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=client),
+        count=n,
+    )
+    return n
+
+
+def quic_cipher(state: Int) -> Int:
+    """The negotiated cipher suite (its IANA code), once there is one."""
+    return _tls(state)[].s.id
+
+
+def quic_handshake_done(state: Int) -> Bool:
+    """The client's Finished arrived and checked out."""
+    return _tls(state)[].state == _OPEN
+
+
+def quic_peer_params(state: Int) -> List[UInt8]:
+    """The client's transport parameters, as it sent them."""
+    return _tls(state)[].peer_params.copy()

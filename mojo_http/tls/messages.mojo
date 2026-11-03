@@ -37,6 +37,8 @@ comptime EXT_COOKIE = 44
 comptime EXT_PSK_KEY_EXCHANGE_MODES = 45
 comptime EXT_KEY_SHARE = 51
 comptime EXT_PADDING = 21
+comptime EXT_QUIC_TRANSPORT_PARAMETERS = 57
+"""quic_transport_parameters (RFC 9001 8.2)."""
 
 comptime TLS13 = 0x0304
 comptime GROUP_X25519 = 0x001D
@@ -190,10 +192,16 @@ struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
     var saw_key_share: Bool
     var saw_groups: Bool
     var saw_sigs: Bool
+    var quic_params_off: Int
+    var quic_params_len: Int
+    """The body of quic_transport_parameters, if sent (`saw_quic_params`)."""
+    var saw_quic_params: Bool
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, 0, 0, 0, 0, 0, 0, 0, False, False, 0, 0, 0, 0, False, 0, 0, 0, 0, False, False, False, False)
+        return Self(
+            0, 0, 0, 0, 0, 0, 0, 0, False, False, 0, 0, 0, 0, False, 0, 0, 0, 0, False, False, False, False, 0, 0, False
+        )
 
 
 def _suite_bit(id: Int) -> Int:
@@ -281,6 +289,10 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
             groups_ext = body
         elif ext_type == EXT_KEY_SHARE:
             shares_ext = body
+        elif ext_type == EXT_QUIC_TRANSPORT_PARAMETERS:
+            ch.quic_params_off = body.pos
+            ch.quic_params_len = body.end - body.pos
+            ch.saw_quic_params = True
         var code = _parse_extension(ext_type, body, ch)
         if code != 0:
             return code
@@ -678,11 +690,16 @@ def _append_u24(mut buf: ByteBuf, v: Int):
 # --------------------------------------------------------------------------
 
 
-def build_encrypted_extensions(mut buf: ByteBuf, alpn: Int, alpn_len: Int, sni_ack: Bool = False):
+def build_encrypted_extensions(
+    mut buf: ByteBuf, alpn: Int, alpn_len: Int, sni_ack: Bool = False, quic_params: Int = 0, quic_params_len: Int = -1
+):
     """EncryptedExtensions (RFC 8446 4.3.1), carrying the chosen ALPN
-    protocol when there is one (`alpn_len` > 0), and with `sni_ack` an empty
-    server_name, acknowledging the client's (RFC 6066 3)."""
+    protocol when there is one (`alpn_len` > 0), with `sni_ack` an empty
+    server_name, acknowledging the client's (RFC 6066 3), and over QUIC
+    (`quic_params_len` >= 0) the server's transport parameters."""
     var exts_len = (0 if alpn_len == 0 else 4 + 2 + 1 + alpn_len) + (4 if sni_ack else 0)
+    if quic_params_len >= 0:
+        exts_len += 4 + quic_params_len
     buf.append_byte(UInt8(HS_ENCRYPTED_EXTENSIONS))
     _append_u24(buf, 2 + exts_len)
     _append_u16(buf, exts_len)
@@ -695,6 +712,10 @@ def build_encrypted_extensions(mut buf: ByteBuf, alpn: Int, alpn_len: Int, sni_a
         _append_u16(buf, 1 + alpn_len)
         buf.append_byte(UInt8(alpn_len))
         buf.append(alpn, alpn_len)
+    if quic_params_len >= 0:
+        _append_u16(buf, EXT_QUIC_TRANSPORT_PARAMETERS)
+        _append_u16(buf, quic_params_len)
+        buf.append(quic_params, quic_params_len)
 
 
 def build_certificate(mut buf: ByteBuf, chain: List[List[UInt8]]):
