@@ -311,42 +311,42 @@ def _length_value(b: Span[UInt8, _], start: Int, end: Int) -> Int:
 
 def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mut response: Response) -> Tuple[Int, Int, String]:
     """A response head at the start of `b`: (its length, its framing, "")
-    once complete; (0, 0, "") if more bytes are needed; (an error code, 0,
-    why) if it is malformed or past the limits. `response` gets the status,
+    once complete; (0, 0, "") if more bytes are needed; (minus an error
+    code, 0, why) if it is malformed or past the limits. `response` gets the status,
     the fields, `length`, `chunked` and `reusable`. A 1xx head comes back
     as such (FRAME_NONE); the caller reads the next one."""
     var n = len(b)
     var end = find_head_end(Int(b.unsafe_ptr()), n, 0)
     if end < 0:
         if n > MAX_HEAD:
-            return (ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
+            return (-ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
         for i in range(n):
             if b[i] == 0x0A and (i == 0 or b[i - 1] != 0x0D):
-                return (ERR_HTTP_CLIENT, 0, String("a line without CRLF"))  # (it would never end)
+                return (-ERR_HTTP_CLIENT, 0, String("a line without CRLF"))  # (it would never end)
         return (0, 0, String())
     if end > MAX_HEAD:
-        return (ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
+        return (-ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
     # The status line: HTTP/1.x SP 3DIGIT [SP reason] CRLF.
     var line_end = 0
     while b[line_end] != 0x0A:
         line_end += 1
     if line_end < 13 or b[line_end - 1] != 0x0D:
-        return (ERR_HTTP_CLIENT, 0, String("malformed status line"))
+        return (-ERR_HTTP_CLIENT, 0, String("malformed status line"))
     var version = String(StringSlice(unsafe_from_utf8=b[0:8]))
     if version != "HTTP/1.1" and version != "HTTP/1.0":
-        return (ERR_HTTP_CLIENT, 0, String("unsupported response version"))
+        return (-ERR_HTTP_CLIENT, 0, String("unsupported response version"))
     if b[8] != 0x20:
-        return (ERR_HTTP_CLIENT, 0, String("malformed status line"))
+        return (-ERR_HTTP_CLIENT, 0, String("malformed status line"))
     var status = 0
     for k in range(9, 12):
         if b[k] < 0x30 or b[k] > 0x39:
-            return (ERR_HTTP_CLIENT, 0, String("malformed status code"))
+            return (-ERR_HTTP_CLIENT, 0, String("malformed status code"))
         status = status * 10 + Int(b[k] - 0x30)
     if status < 100:
-        return (ERR_HTTP_CLIENT, 0, String("malformed status code"))
+        return (-ERR_HTTP_CLIENT, 0, String("malformed status code"))
     if line_end - 1 > 12:
         if b[12] != 0x20 or not field_value_ok(Int(b.unsafe_ptr()) + 13, line_end - 1 - 13):
-            return (ERR_HTTP_CLIENT, 0, String("malformed reason phrase"))
+            return (-ERR_HTTP_CLIENT, 0, String("malformed reason phrase"))
     response.status = status
     response.headers = List[Header]()
     response.length = -1
@@ -362,35 +362,35 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
         while b[le] != 0x0A:
             le += 1
         if b[le - 1] != 0x0D:
-            return (ERR_HTTP_CLIENT, 0, String("a field line without CRLF"))
+            return (-ERR_HTTP_CLIENT, 0, String("a field line without CRLF"))
         if b[at] == 0x20 or b[at] == 0x09:
-            return (ERR_HTTP_CLIENT, 0, String("obsolete line folding"))
+            return (-ERR_HTTP_CLIENT, 0, String("obsolete line folding"))
         var colon = at
         while colon < le - 1 and b[colon] != 0x3A:
             colon += 1
         if colon == le - 1 or not is_token(Int(b.unsafe_ptr()) + at, colon - at):
-            return (ERR_HTTP_CLIENT, 0, String("malformed field"))
+            return (-ERR_HTTP_CLIENT, 0, String("malformed field"))
         var vs = colon + 1
         var ve = le - 1
         _trim(b, vs, ve)
         if not field_value_ok(Int(b.unsafe_ptr()) + vs, ve - vs):
-            return (ERR_HTTP_CLIENT, 0, String("malformed field value"))
+            return (-ERR_HTTP_CLIENT, 0, String("malformed field value"))
         count += 1
         if count > MAX_FIELDS:
-            return (ERR_HTTP_LIMIT, 0, String("too many response fields"))
+            return (-ERR_HTTP_LIMIT, 0, String("too many response fields"))
         var name = ascii_lower(StringSlice(unsafe_from_utf8=b[at:colon]))
         if name == "content-length":
             var v = _length_value(b, vs, ve)
             if v == -2:
-                return (ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
+                return (-ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
             if v < 0 or (length >= 0 and v != length):
-                return (ERR_HTTP_CLIENT, 0, String("invalid Content-Length"))
+                return (-ERR_HTTP_CLIENT, 0, String("invalid Content-Length"))
             length = v
         elif name == "transfer-encoding":
             transfer = True
             chunked = eq_ignore_case(Int(b.unsafe_ptr()) + vs, ve - vs, "chunked") and not chunked
             if not chunked:
-                return (ERR_HTTP_CLIENT, 0, String("unsupported Transfer-Encoding"))
+                return (-ERR_HTTP_CLIENT, 0, String("unsupported Transfer-Encoding"))
         elif name == "connection":
             var close = False
             var i = vs
@@ -412,13 +412,13 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
         response.length = length
         return (end, FRAME_NONE, String())
     if transfer and length >= 0:
-        return (ERR_HTTP_CLIENT, 0, String("both Transfer-Encoding and Content-Length"))
+        return (-ERR_HTTP_CLIENT, 0, String("both Transfer-Encoding and Content-Length"))
     if chunked:
         response.chunked = True
         return (end, FRAME_CHUNKED, String())
     if length >= 0:
         if length > max_body:
-            return (ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
+            return (-ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
         response.length = length
         return (end, FRAME_LENGTH, String())
     response.reusable = False

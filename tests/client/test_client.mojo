@@ -1,0 +1,184 @@
+# The outbound client (mojo_http/client/client.mojo) against this server:
+# a response read, its connection pooled and reused; a chunked response; a
+# body sent; HTTP errors as ordinary responses; HEAD; a deadline that
+# passes; a refused connection; a name looked up (localhost); and the
+# requests it refuses (HTTPS for now, a field it writes itself).
+
+from std.os import abort
+from std.testing import assert_equal, assert_true, TestSuite
+
+from mojo_http.client.client import Client, ClientTlsConfig
+from mojo_http.client.outcome import TaskOutcome
+from mojo_http.client.protocol import ERR_HTTP_CLIENT, Request, Response
+from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router
+from mojo_http.runtime import Runtime, now_ns, sleep_ms
+from mojo_http.runtime.io import ERR_TIMED_OUT
+
+
+def hello(req: ServerRequest, res: ServerResponse):
+    res.header("Content-Type", "text/plain")
+    res.text("hello")
+
+
+__async def parts(req: ServerRequest, res: ServerResponse) -> Int:
+    res.text("p0;")
+    var i = 1
+    while i < 4:
+        if __await res.send(String("p", i, ";")) != 0:
+            return 1
+        _ = __await sleep_ms(5)
+        i += 1
+    return 0
+
+
+__async def echo(req: ServerRequest, res: ServerResponse) -> Int:
+    if __await req.read_body() != 0:
+        return 1
+    res.header("X-Method", String(req.method()))
+    res.write_bytes(req.body_bytes())
+    return 0
+
+
+__async def sleepy(req: ServerRequest, res: ServerResponse) -> Int:
+    _ = __await sleep_ms(300)
+    res.text("slept")
+    return 0
+
+
+def start() raises -> HttpServer:
+    var r = Router()
+    r.get("/hello", hello)
+    r.get[parts]("/parts")
+    r.post[echo]("/echo")
+    r.get[sleepy]("/sleepy")
+    return HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+
+
+# ------------------------------------------------------------ client side
+
+
+@no_inline
+def make_client() -> Client:
+    try:
+        return Client(ClientTlsConfig(), capacity=4, per_origin=2)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def make(url: String, method: StaticString = "GET", body: StaticString = "") -> Request:
+    try:
+        return Request(url, method, body)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def url(port: Int, path: StaticString, host: StaticString = "127.0.0.1") -> String:
+    return String("http://", host, ":", port, path)
+
+
+@no_inline
+def record(dest: Int, i: Int, var o: TaskOutcome[Response]):
+    """status|body|reused|chunked, or "failed CODE: message" or "cancelled",
+    to the `i`th String at `dest`."""
+    var s = Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)
+    var text: String
+    if o.is_success():
+        var r = o.take_value()
+        var body = String(StringSlice(unsafe_from_utf8=Span(r.body)))
+        var x = String()
+        for h in r.headers:
+            if h.name == "x-method":
+                x = String(StringSlice(unsafe_from_utf8=Span(h.value)))
+        text = String(r.status, "|", body, "|", r.reused, "|", r.chunked, "|", x)
+    elif o.is_cancelled():
+        text = "cancelled"
+    else:
+        text = String("failed ", o.error.code, ": ", o.error.message)
+    s[][i] = text^
+
+
+@no_inline
+def idle(client: Client) -> Int:
+    return client.idle_count()
+
+
+@no_inline
+def with_field(var r: Request, name: StaticString) -> Request:
+    r.header(name, "x")
+    return r^
+
+
+__async def scenario(port: Int, closed_port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var hello_req = make(url(port, "/hello"))
+    var o1 = __await client.request(hello_req)
+    record(dest, 0, o1^)
+    var o2 = __await client.request(hello_req)
+    record(dest, 1, o2^)
+    var parts_req = make(url(port, "/parts"))
+    var o3 = __await client.request(parts_req)
+    record(dest, 2, o3^)
+    var post = make(url(port, "/echo"), "POST", "a body")
+    var o4 = __await client.request(post)
+    record(dest, 3, o4^)
+    var missing = make(url(port, "/missing"))
+    var o5 = __await client.request(missing)
+    record(dest, 4, o5^)
+    var head = make(url(port, "/hello"), "HEAD")
+    var o6 = __await client.request(head)
+    record(dest, 5, o6^)
+    var slow = make(url(port, "/sleepy"))
+    var o7 = __await client.request(slow, now_ns() + 50_000_000)
+    record(dest, 6, o7^)
+    var refused = make(url(closed_port, "/"))
+    var o8 = __await client.request(refused)
+    record(dest, 7, o8^)
+    var named = make(url(port, "/hello", "localhost"))
+    var o9 = __await client.request(named)
+    record(dest, 8, o9^)
+    var https = make(String("https://127.0.0.1:", port, "/"))
+    var o10 = __await client.request(https)
+    record(dest, 9, o10^)
+    var bad = with_field(make(url(port, "/hello")), "Content-Length")
+    var o11 = __await client.request(bad)
+    record(dest, 10, o11^)
+    Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)[][11] = String(idle(client))
+    return 0
+
+
+def closed_port() raises -> Int:
+    """A port nothing listens on: a server's, once it has stopped."""
+    var s = start()
+    var p = s.port()
+    s.stop()
+    _ = s.join()
+    return p
+
+
+def test_requests() raises:
+    var server = start()
+    var port = server.port()
+    var nobody = closed_port()
+    var out = List[String](length=12, fill=String())
+    var rt = Runtime()
+    _ = rt.block_on(scenario(port, nobody, Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    assert_equal(out[0], "200|hello|False|False|")
+    assert_equal(out[1], "200|hello|True|False|")  # the pooled connection
+    assert_equal(out[2], "200|p0;p1;p2;p3;|True|True|")  # chunked
+    assert_equal(out[3], "200|a body|True|False|POST")
+    assert_true(out[4].startswith("404|"), out[4])  # an ordinary response
+    assert_equal(out[5], "200||True|False|")  # HEAD: no body
+    assert_equal(out[6], String("failed ", ERR_TIMED_OUT, ": the request's deadline passed"))
+    assert_true(out[7].startswith(String("failed ", ERR_HTTP_CLIENT, ": can't connect")), out[7])
+    assert_true(out[8].startswith("200|hello|"), out[8])  # looked up
+    assert_equal(out[9], String("failed ", ERR_HTTP_CLIENT, ": HTTPS isn't supported yet"))
+    assert_true(out[10].startswith(String("failed ", ERR_HTTP_CLIENT, ": the client writes")), out[10])
+    assert_true(Int(out[11]) >= 1, out[11])
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

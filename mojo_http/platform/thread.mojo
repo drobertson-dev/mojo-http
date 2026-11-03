@@ -54,6 +54,12 @@ struct Thread(TrivialRegisterPassable):
     def join(self):
         _ = external_call["pthread_join", c_int](self.handle, Int(0))
 
+    def detach(self):
+        """Let the thread end on its own, its resources freed then: for work
+        whose result its waiter may stop waiting for (a DNS lookup past its
+        deadline)."""
+        _ = external_call["pthread_detach", c_int](self.handle)
+
 
 def spawn_thread(entry: ThreadEntry, arg: Int) -> Thread:
     """Start a native thread running `entry(arg)`. Aborts on failure."""

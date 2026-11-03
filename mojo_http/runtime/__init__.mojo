@@ -27,6 +27,6 @@ from .ops import (
     yield_now,
 )
 from .channel import Channel, Ready, Reserve
-from .notice import Notice, post_notice, wait_notice
+from .notice import Notice, post_notice, wait_notice, wait_notice_until
 from .task import Status
 from .workers import WorkerGroup, WorkerMain

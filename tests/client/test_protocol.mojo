@@ -139,14 +139,14 @@ def test_response_errors() raises:
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
     ]:
-        assert_equal(head(bad)[0], ERR_HTTP_CLIENT, bad)
-    assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n", max_body=10)[0], ERR_HTTP_LIMIT)
-    assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n")[0], ERR_HTTP_LIMIT)
+        assert_equal(head(bad)[0], -ERR_HTTP_CLIENT, bad)
+    assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n", max_body=10)[0], -ERR_HTTP_LIMIT)
+    assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n")[0], -ERR_HTTP_LIMIT)
     var many = String("HTTP/1.1 200 OK\r\n")
     for i in range(101):
         many += String("x-", i, ": v\r\n")
-    assert_equal(head(many + "\r\n")[0], ERR_HTTP_LIMIT)
-    assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 70000))[0], ERR_HTTP_LIMIT)
+    assert_equal(head(many + "\r\n")[0], -ERR_HTTP_LIMIT)
+    assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 70000))[0], -ERR_HTTP_LIMIT)
 
 
 def test_outcome() raises:

@@ -842,6 +842,16 @@ struct Connect:
         return _connect_finish(op, code)
 
 
+def connect_address(ip: Int, v6: Ipv6, port: Int, deadline_ns: Int = -1) -> Connect:
+    """Awaitable: `connect` to an address already parsed or resolved: an
+    IPv4 address (host order), or `IPV6` with `v6`."""
+    return Connect(ip, v6, port, Int(current_executor()), deadline_ns, 1, 0)
+
+
+comptime IPV6 = _IPV6
+"""`connect_address`'s `ip` for an IPv6 address."""
+
+
 def connect(
     host: StringSpan,
     port: Int,

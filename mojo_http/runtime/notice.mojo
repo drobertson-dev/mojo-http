@@ -36,7 +36,7 @@ from std.ffi import c_int, external_call
 
 from ._coro import suspend_into
 from .executor import ExecPtr, _cont_slot, current_executor, remote_wake
-from .task import Status, WAKE_NOTIFY, WaitToken, rec_at
+from .task import Status, WAKE_NOTIFY, WAKE_TIMER, WaitToken, rec_at
 
 comptime _IDLE = 0
 comptime _WAITING = 1
@@ -114,8 +114,9 @@ def post_notice_here(addr: Int):
 
 
 @no_inline
-def _notice_step(addr: Int, resumed: Bool) -> Int:
-    """0: posted; 1: cancelled; 2: the wait is registered."""
+def _notice_step(addr: Int, resumed: Bool, deadline: Int) -> Int:
+    """0: posted; 1: cancelled; 2: the wait is registered; 3: the deadline
+    (absolute, as the executor's clock; -1 for none) passed first."""
     var ex = current_executor()
     if resumed:
         ex[].parked -= 1
@@ -124,18 +125,20 @@ def _notice_step(addr: Int, resumed: Bool) -> Int:
     if n[].posted():
         return 0
     if resumed:
-        # Woken without a post: cancelled (nothing else wakes this wait).
-        # Withdraw, so that a later post doesn't wake this executor; if a
-        # post got in first, it is a post after all.
+        # Woken without a post: cancelled, or the deadline's timer. Withdraw,
+        # so that a later post doesn't wake this executor; if a post got in
+        # first, it is a post after all.
         var waiting = _WAITING
         if n[].state.compare_exchange[
             success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
         ](waiting, _IDLE):
-            return 1
+            return 3 if rec_at(ex[].current)[].wake_reason == WAKE_TIMER else 1
         _settle(n)
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return 1
+    if deadline >= 0 and deadline <= ex[].now():
+        return 3
     var tok = ex[].begin_wait()
     n[].token = tok
     n[].executor = ex[].addr()
@@ -145,6 +148,8 @@ def _notice_step(addr: Int, resumed: Bool) -> Int:
     ](expected, _WAITING):
         # Posted between the check and here: resume at once.
         _ = ex[].wake(tok, WAKE_NOTIFY)
+    elif deadline >= 0:
+        ex[].arm_timer(deadline, tok)
     ex[].parked += 1
     return 2
 
@@ -152,14 +157,15 @@ def _notice_step(addr: Int, resumed: Bool) -> Int:
 @fieldwise_init
 struct WaitNotice:
     var addr: Int
+    var deadline: Int
 
     @always_inline
     def __await__(self) -> Status:
-        var code = _notice_step(self.addr, False)
+        var code = _notice_step(self.addr, False, self.deadline)
         while code == 2:
             suspend_into(_cont_slot(current_executor()[].current))
-            code = _notice_step(self.addr, True)
-        return Status.OK if code == 0 else Status.CANCELLED
+            code = _notice_step(self.addr, True, self.deadline)
+        return Status.OK if code == 0 else (Status.TIMED_OUT if code == 3 else Status.CANCELLED)
 
 
 def rearm_notice(addr: Int):
@@ -177,4 +183,12 @@ def rearm_notice(addr: Int):
 def wait_notice(addr: Int) -> WaitNotice:
     """Awaitable: OK once the notice at `addr` is posted, CANCELLED if the
     task is cancelled first."""
-    return WaitNotice(addr)
+    return WaitNotice(addr, -1)
+
+
+@always_inline
+def wait_notice_until(addr: Int, deadline: Int) -> WaitNotice:
+    """`wait_notice`, or TIMED_OUT once `deadline` (absolute, on the
+    executor's clock, `now_ns()`; -1 for none) passes first. The wait is
+    withdrawn then, as for cancellation: a later post wakes nothing."""
+    return WaitNotice(addr, deadline)

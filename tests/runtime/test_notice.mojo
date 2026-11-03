@@ -9,9 +9,9 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.time import sleep
 
 from mojo_http.platform.thread import spawn_thread
-from mojo_http.runtime import ExecPtr, Runtime, Status, request_stop, sleep_ms, spawn
+from mojo_http.runtime import ExecPtr, Runtime, Status, now_ns, request_stop, sleep_ms, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, DRIVE_IDLE, drive_executor
-from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice
+from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rearm_notice, wait_notice, wait_notice_until
 
 
 def _notices(n: Int) -> Int:
@@ -124,6 +124,39 @@ def test_cancelled_wait_then_late_post() raises:
     t.join()
     post_notice(base)  # wakes nothing: the task is gone, its token stale
     assert_true(Pointer[Notice, MutUntrackedOrigin](unsafe_from_address=base)[].posted())
+
+
+__async def wait_for(addr: Int, ms: Int) -> Int:
+    """The status of a wait with a deadline `ms` from now (-1: none)."""
+    var st = __await wait_notice_until(addr, now_ns() + ms * 1_000_000 if ms >= 0 else -1)
+    return st.code
+
+
+__async def wait_past(addr: Int) -> Int:
+    var st = __await wait_notice_until(addr, now_ns() - 1)
+    return st.code
+
+
+def test_deadline_before_a_late_post() raises:
+    var base = _notices(2)
+    var rt = Runtime()
+    # Posted in time: OK.
+    var t = spawn_thread(_post_after_20ms, base)
+    assert_equal(rt.block_on(wait_for(base, 2000)), Status.OK.code)
+    t.join()
+    # Not posted in time: TIMED_OUT, the wait withdrawn, so the late post
+    # wakes nothing and the next wait on a fresh notice is unaffected.
+    var late = _addr(base, 1)
+    var t2 = spawn_thread(_post_after_20ms, late)
+    assert_equal(rt.block_on(wait_for(late, 1)), Status.TIMED_OUT.code)
+    t2.join()
+    assert_true(Pointer[Notice, MutUntrackedOrigin](unsafe_from_address=late)[].posted())
+    # A deadline already past times out at once; a posted notice is OK
+    # whatever the deadline.
+    var past = _notices(1)
+    assert_equal(rt.block_on(wait_past(past)), Status.TIMED_OUT.code)
+    post_notice(past)
+    assert_equal(rt.block_on(wait_past(past)), Status.OK.code)
 
 
 # ------------------------------------------- driven executors (inline mode)
