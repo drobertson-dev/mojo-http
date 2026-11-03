@@ -30,6 +30,11 @@ def aead_aes_128_gcm() -> Int:
     return external_call["EVP_aead_aes_128_gcm", Int]()
 
 
+def aead_aes_256_gcm() -> Int:
+    """AES-256-GCM with caller-chosen nonces (QUIC: packet numbers)."""
+    return external_call["EVP_aead_aes_256_gcm", Int]()
+
+
 def aead_xchacha20_poly1305() -> Int:
     """ChaCha20-Poly1305 with 24-byte nonces, safe to choose at random
     (session tickets). AWS-LC allows one context to be used from several
@@ -128,6 +133,32 @@ struct Aead(Movable):
         self, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
     ) -> Int:
         return aead_open(self._ctx, dst, max_out, nonce, nonce_len, data, n, ad, ad_len)
+
+
+# --------------------------------------------------------------------------
+# Block and stream ciphers (QUIC header protection, RFC 9001 5.4)
+# --------------------------------------------------------------------------
+
+comptime AES_KEY_SIZE = 256
+"""Room for AWS-LC's `AES_KEY` (60 round-key words and a count: 244
+bytes)."""
+
+
+def aes_set_encrypt_key(key: Int, key_len: Int, schedule: Int) -> Bool:
+    """Expand a 16- or 32-byte key into the `AES_KEY` at `schedule`
+    (AES_KEY_SIZE bytes, 4-aligned)."""
+    return external_call["AES_set_encrypt_key", c_int](key, c_int(key_len * 8), schedule) == 0
+
+
+def aes_encrypt_block(schedule: Int, src: Int, dst: Int):
+    """One AES block (16 bytes): ECB, for a header protection mask."""
+    external_call["AES_encrypt", NoneType](src, dst, schedule)
+
+
+def chacha20(dst: Int, src: Int, n: Int, key: Int, nonce: Int, counter: UInt32):
+    """`n` bytes of ChaCha20 (RFC 8439) under a 32-byte key, a 12-byte
+    nonce and a block counter, XORed with `src` into `dst`."""
+    external_call["CRYPTO_chacha_20", NoneType](dst, src, n, key, nonce, counter)
 
 
 def wipe(p: Int, n: Int):
