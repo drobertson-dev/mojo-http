@@ -1,0 +1,67 @@
+# mojo-http in HttpArena, locally
+
+[HttpArena](https://github.com/MDA2AV/HttpArena) is an HTTP benchmark with
+standard workloads ("profiles"), a validation suite, and entries for a few
+hundred servers and frameworks. This directory is a mojo-http entry for
+running it on our own machines, beside its other entries. It isn't submitted
+upstream.
+
+- `server.mojo`: the endpoints the profiles call, on mojo_http's `Router`:
+  - `GET`/`POST /baseline11` and `GET /baseline2`: sum the query's
+    integers, plus a POST body's (Content-Length or chunked);
+  - `GET /pipeline` answers `ok`;
+  - `GET /delay/{ms}` waits asynchronously;
+  - `POST /echo` sends the body back;
+  - `/ws` echoes WebSocket messages;
+  - `/static/{file}` serves `/data/static` through `Static`.
+
+  One program per listener, a worker per CPU.
+- `entrypoint.sh` starts three of them:
+  - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
+  - 8081: TLS 1.3, ALPN `http/1.1` only;
+  - 8443: TLS 1.3 with h2.
+- `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
+  builds the server for the machine it runs on.
+- `meta.json` subscribes to the profiles that pass validation.
+- `prepare.sh` stages the entry into an HttpArena checkout as
+  `frameworks/mojo-http`, with a `git archive` of the commit to measure.
+
+## Running it
+
+```sh
+git clone --depth 1 https://github.com/MDA2AV/HttpArena.git ~/httparena
+sh bench/httparena/prepare.sh ~/httparena                # or: ... ~/httparena <commit>
+cd ~/httparena
+./scripts/validate.sh mojo-http
+./scripts/benchmark-lite.sh mojo-http baseline,pipelined
+```
+
+It needs Docker. `benchmark-lite.sh` is HttpArena's driver for small
+machines: load generators in containers, no CPU pinning, threads at half the
+cores.
+
+HttpArena's `scripts/lib/system.sh` tunes the host before a run with
+`sudo`: the CPU governor, `somaxconn`, `tcp_tw_reuse`, the local port range,
+and a 1500-byte loopback MTU. It also restarts Docker and drops the page
+cache. On a shared machine, put a `sudo` that refuses first on `PATH`.
+Every one of those calls tolerates failure, so the run goes on untuned. The
+loopback MTU then stays at Linux's 65536 for every entry, so local numbers
+compare with each other, not with HttpArena's leaderboard.
+
+## Profiles
+
+Covered:
+- `baseline`, `pipelined` and `limited-conn` (HTTP/1.1);
+- `8gbit` (a 10 KB echo over TLS);
+- `baseline-h2` and `static-h2` (HTTP/2 over TLS);
+- `echo-ws` (WebSockets).
+
+The `async` profile's endpoint is implemented, but `benchmark-lite.sh`
+doesn't run that profile.
+
+Skipped, for features mojo-http doesn't have:
+- `json-comp` and the static profiles' compression (no response
+  compression);
+- `async-db`, `fortunes` and `production-stack` (no database driver);
+- the HTTP/3 and gRPC profiles;
+- the gateway profiles (no reverse proxy).

@@ -1,0 +1,22 @@
+# mojo-http's HttpArena entry. The build context (frameworks/mojo-http in an
+# HttpArena checkout, staged by bench/httparena/prepare.sh) holds this file,
+# entrypoint.sh, server.mojo and mojo-http.tar (`git archive` of the commit
+# measured). Pixi installs the pinned toolchain from pixi.lock (Mojo 1.2.0,
+# AWS-LC); the server is built for the machine it runs on.
+FROM ubuntu:24.04
+ARG PIXI_VERSION=0.62.2
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VERSION}/pixi-$(uname -m)-unknown-linux-musl.tar.gz" \
+    | tar -xz -C /usr/local/bin pixi
+WORKDIR /src
+COPY mojo-http.tar /tmp/mojo-http.tar
+RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install --locked
+COPY server.mojo entrypoint.sh /src/arena/
+RUN pixi run mojo build -I /src \
+        -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
+        -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
+        /src/arena/server.mojo -o /usr/local/bin/arena-server
+EXPOSE 8080 8081 8443
+CMD ["sh", "/src/arena/entrypoint.sh"]
