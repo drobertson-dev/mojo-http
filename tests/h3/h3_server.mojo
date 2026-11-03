@@ -58,11 +58,25 @@ def big(req: Request, res: Response):
     res.text(s)
 
 
+def trailed(req: Request, res: Response):
+    res.text("trailed body")
+    res.trailer("x-checksum", "abc123")
+
+
+__async def trailed_stream(req: Request, res: Response) -> Int:
+    if __await res.send("a;") != 0 or __await res.send("b;") != 0:
+        return 1
+    res.trailer("x-pieces", "2")
+    return 0
+
+
 def app() -> Router:
     var r = Router()
     r.get("/hello", hello)
     r.get("/baseline2", sum_query)
     r.get("/big", big)
+    r.get("/t/body", trailed)
+    r.get[trailed_stream]("/t/stream")
     r.get[stream_parts]("/parts")
     r.post[echo_body]("/echo")
     return r^

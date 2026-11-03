@@ -519,6 +519,7 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
     sc[].inbuf.clear()
     sc[].head.reset()
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].body_len = 0
     sc[].status = 200
@@ -1128,6 +1129,7 @@ def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
     sc[].chunk_len = 0
     sc[].status = 200
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].keep_alive = True
     # DATA is appended behind the head while the handler may hold views of
@@ -1209,6 +1211,7 @@ def _dispatch(h: H2Ptr, i: Int):
     var cx = _ctx(sc[].ctx)
     sc[].status = 200
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].streaming = False
     sc[].streamer = _no_stream
@@ -1234,6 +1237,7 @@ def _simple(h: H2Ptr, i: Int, code: Int):
     sc[].status = code
     sc[].streaming = False
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
     sc[].resp_body.clear()
     sc[].resp_body.append_int(code)
@@ -1255,12 +1259,15 @@ def _respond(h: H2Ptr, i: Int):
     if s[].is_head and not bodyless and sc[].declared_len >= 0:
         length = sc[].declared_len  # what a GET would send
     var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
+    var trailers = _has_trailers(s, sc) and not bodyless
     if not bodyless and not s[].is_head:
         sc[].resp_bytes = sc[].resp_body.readable()
-    _send_headers(h, s[].id, sc, code, length, end)
+    _send_headers(h, s[].id, sc, code, length, end and not trailers)
     s[].head_sent = True
     s[].deadline = -1
     if end:
+        if trailers:
+            _send_trailers(h, s[].id, sc)
         sc[].resp_body.clear()
         _close_slot(h, i)
         return
@@ -1292,10 +1299,33 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         num[].clear()
         num[].append_int(length)
         enc[].field(hb[], t[], Int("content-length".ptr()), 14, num[].read_ptr(), num[].readable(), 28)
-    # The handler's fields, as Response.header wrote them: "name: value\r\n"
-    # (already free of CR, LF and NUL).
-    var p = sc[].resp_headers.read_ptr()
-    var e = p + sc[].resp_headers.readable()
+    _encode_fields(h, sc[].resp_headers.read_ptr(), sc[].resp_headers.readable())
+    _emit_block(h, sid, end)
+
+
+def _has_trailers(s: SlotPtr, sc: ConnPtr) -> Bool:
+    return sc[].resp_trailers.readable() > 0 and not s[].is_head
+
+
+def _send_trailers(h: H2Ptr, sid: Int, sc: ConnPtr):
+    """The response's trailers (`Response.trailer`): a HEADERS block that
+    ends the stream."""
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    hb[].clear()
+    var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
+    enc[].begin_block(hb[])
+    _encode_fields(h, sc[].resp_trailers.read_ptr(), sc[].resp_trailers.readable())
+    _emit_block(h, sid, True)
+
+
+def _encode_fields(h: H2Ptr, start: Int, n: Int):
+    """Fields as Response.header (or `trailer`) wrote them, "name: value\r\n"
+    (already free of CR, LF and NUL), into the block being built."""
+    var t = _t(h)
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
+    var p = start
+    var e = p + n
     while p < e:
         var colon = p
         while colon < e and _b(colon) != 0x3A:
@@ -1312,7 +1342,12 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         if colon > p and colon < e and not _connection_specific(p, colon - p):
             enc[].field(hb[], t[], p, colon - p, v, ve - v)
         p = cr + 2
-    # HEADERS, then CONTINUATION frames if the block is larger than a frame.
+
+
+def _emit_block(h: H2Ptr, sid: Int, end: Bool):
+    """The block built: HEADERS, then CONTINUATION frames if it's larger
+    than a frame."""
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     var out = _out(h)
     var total = hb[].readable()
     var src = hb[].read_ptr()
@@ -1811,7 +1846,10 @@ def _schedule(h: H2Ptr) -> Bool:
             var pending = s[].file_left if from_file else sc[].resp_body.readable()
             if pending == 0:
                 if s[].end_pending:
-                    append_frame_header(out[], 0, DATA, FLAG_END_STREAM, s[].id)
+                    if _has_trailers(s, sc):
+                        _send_trailers(h, s[].id, sc)
+                    else:
+                        append_frame_header(out[], 0, DATA, FLAG_END_STREAM, s[].id)
                     _close_slot(h, i)
                     sent = True
                 continue
@@ -1840,7 +1878,7 @@ def _schedule(h: H2Ptr) -> Bool:
                     continue
                 m = got
                 last = s[].end_pending and m == pending and sc[].resp_body.readable() == 0
-                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
+                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
                 out[].commit(m)
                 s[].file_off += m
                 s[].file_left -= m
@@ -1848,7 +1886,7 @@ def _schedule(h: H2Ptr) -> Bool:
                     _drop_file(s)
             else:
                 last = s[].end_pending and m == pending
-                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
+                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
                 out[].append(sc[].resp_body.read_ptr(), m)
                 sc[].resp_body.consume(m)
             s[].send_window -= m
@@ -1856,6 +1894,8 @@ def _schedule(h: H2Ptr) -> Bool:
             s[].deadline = -1
             sent = True
             if last:
+                if _has_trailers(s, sc):
+                    _send_trailers(h, s[].id, sc)
                 _close_slot(h, i)
             elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
                 _wake_waiter(h, s)

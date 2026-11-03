@@ -28,10 +28,12 @@ class Client(QuicConnectionProtocol):
     def quic_event_received(self, event):
         for ev in self.http.handle_event(event):
             if isinstance(ev, (HeadersReceived, DataReceived)):
-                r = self.responses.setdefault(ev.stream_id, {"headers": {}, "body": bytearray()})
+                r = self.responses.setdefault(ev.stream_id, {"headers": {}, "body": bytearray(), "trailers": {}})
                 if isinstance(ev, HeadersReceived):
+                    # A second field section is the trailers.
+                    into = r["trailers"] if ":status" in r["headers"] else r["headers"]
                     for k, v in ev.headers:
-                        r["headers"][k.decode()] = v.decode()
+                        into[k.decode()] = v.decode()
                 else:
                     r["body"] += ev.data
                 if ev.stream_ended:
@@ -91,6 +93,10 @@ async def main(port):
         # against its DATA even for HEAD (it doesn't know the method), so it
         # refuses a HEAD response carrying the GET's length, as RFC 9110 9.3.2
         # allows and this server sends.
+        r = await c.request(b"GET", b"/t/body")
+        check(r["body"] == b"trailed body" and r["trailers"] == {"x-checksum": "abc123"}, "trailers after a buffered body")
+        r = await c.request(b"GET", b"/t/stream")
+        check(r["body"] == b"a;b;" and r["trailers"] == {"x-pieces": "2"}, "trailers after a streamed body")
         r = await c.request(b"GET", b"/nope")
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])

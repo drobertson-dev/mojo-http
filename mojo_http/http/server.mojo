@@ -413,6 +413,8 @@ struct Conn(Movable):
     var inbuf: ByteBuf
     var out: ByteBuf
     var resp_headers: ByteBuf
+    var resp_trailers: ByteBuf
+    """Fields to send after the body (`Response.trailer`), as "name: value\r\n"."""
     var resp_body: ByteBuf
     var head: RequestHead
     var dec: ChunkedDecoder
@@ -560,6 +562,7 @@ struct Conn(Movable):
         self.inbuf = ByteBuf(4096)
         self.out = ByteBuf(4096)
         self.resp_headers = ByteBuf(256)
+        self.resp_trailers = ByteBuf(64)
         self.resp_body = ByteBuf(1024)
         self.head = RequestHead()
         self.dec = ChunkedDecoder()
@@ -1330,6 +1333,7 @@ struct Response(TrivialRegisterPassable):
         var c = _conn(a)
         c[].status = 200
         c[].resp_headers.clear()
+        c[].resp_trailers.clear()
         c[].resp_body.clear()
         c[].resp_overflow = False
         c[].declared_len = -1
@@ -1380,6 +1384,34 @@ struct Response(TrivialRegisterPassable):
         c[].resp_headers.append_str(": ")
         c[].resp_headers.append(vp, vn)
         c[].resp_headers.append_str("\r\n")
+
+    def trailer(self, name: StringSpan, value: StringSpan):
+        """Add a field to send after the body: HTTP/2's and HTTP/3's
+        trailing HEADERS, HTTP/1.1's last chunk (a buffered body is sent
+        chunked for it; HTTP/1.0 and HEAD drop them). What gRPC's
+        `grpc-status` rides in. Refused as `header` refuses, and the fields
+        that describe or route the content (Content-Type, Content-Encoding,
+        Content-Range, Host), which RFC 9110 keeps out of trailers. Taken
+        until the response ends, after a streamed body's `send`s too."""
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].resp_done:
+            return
+        var p = Int(name.unsafe_ptr())
+        var n = name.byte_length()
+        if not _safe_field_bytes(name, True) or not _safe_field_bytes(value, False):
+            return
+        if _server_field(p, n) or eq_ignore_case(p, n, "content-type") or eq_ignore_case(p, n, "content-encoding"):
+            return
+        if eq_ignore_case(p, n, "content-range") or eq_ignore_case(p, n, "host"):
+            return
+        var c = _conn(a)
+        if c[].resp_trailers.readable() + n + value.byte_length() + 4 > _MAX_RESPONSE_FIELDS:
+            c[].resp_overflow = True
+            return
+        c[].resp_trailers.append_str(name)
+        c[].resp_trailers.append_str(": ")
+        c[].resp_trailers.append_str(value)
+        c[].resp_trailers.append_str("\r\n")
 
     def text(self, s: StringSpan):
         """Replace the buffered body."""
@@ -2155,6 +2187,28 @@ def _assemble_stream_head(c: ConnPtr):
             c[].out.append(c[].resp_body.read_ptr(), first)
 
 
+def _append_last_chunk(c: ConnPtr):
+    """A chunked body's end: the last chunk, then the trailers."""
+    c[].out.append_str("0\r\n")
+    c[].out.append(c[].resp_trailers.read_ptr(), c[].resp_trailers.readable())
+    c[].out.append_str("\r\n")
+
+
+def _assemble_buffered(c: ConnPtr):
+    """A buffered response's bytes: `_assemble`'s, or, when it has trailers
+    and HTTP/1.1 can carry them, the body as one chunk and the trailers
+    after it."""
+    var code = c[].status
+    var bodyless = code == 204 or code == 304 or code < 200
+    if c[].resp_trailers.readable() == 0 or bodyless or c[].is_head or c[].declared_len >= 0 or c[].head.version_minor != 1:
+        _assemble(c)
+        return
+    _assemble_stream_head(c)
+    _append_last_chunk(c)
+    c[].stream_chunked = False
+    c[].resp_done = True
+
+
 def _begin_streamed_response(c: ConnPtr):
     """An async handler's first `send`: its head (and any body it set) into
     `out`. A response that may have no body (HEAD, 204, 304, 1xx) gets the
@@ -2210,6 +2264,7 @@ def _error_response(c: ConnPtr, code: Int):
     c[].status = code
     c[].is_head = False
     c[].resp_headers.clear()
+    c[].resp_trailers.clear()
     c[].resp_headers.append_str("Content-Type: text/plain\r\n")
     c[].resp_body.clear()
     c[].resp_body.append_int(code)
@@ -2226,6 +2281,7 @@ def _dispatch(ca: Int):
     var ctx = _ctx(c[].ctx)
     c[].status = 200
     c[].resp_headers.clear()
+    c[].resp_trailers.clear()
     c[].resp_body.clear()
     c[].endpoint._call(_req(ca), _res(ca))
     _count_request(c)
@@ -2243,7 +2299,7 @@ def _dispatch(ca: Int):
             c[].state = S_STREAM_HEAD
     else:
         c[].streaming = False
-        _assemble(c)
+        _assemble_buffered(c)
         c[].state = S_WRITE
 
 
@@ -2301,6 +2357,7 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         c[].continue_due = h[].expect_continue and avail <= end
     c[].status = 200
     c[].resp_headers.clear()
+    c[].resp_trailers.clear()
     c[].resp_body.clear()
     c[].head_out = False
     c[].stream_quiet = False
@@ -2343,14 +2400,14 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
         if complete and c[].zstream and not c[].stream_quiet:
             _append_stream_end(c)
         if complete and c[].stream_chunked and not c[].stream_quiet:
-            c[].out.append_str("0\r\n\r\n")
+            _append_last_chunk(c)
         c[].resp_done = complete
         c[].state = S_WRITE
     elif not ok:
         _error_response(c, 500)
     else:
         c[].streaming = False
-        _assemble(c)
+        _assemble_buffered(c)
         c[].state = S_WRITE
 
 
@@ -2632,7 +2689,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             if ok and c[].zstream and not c[].stream_quiet:
                 _append_stream_end(c)
             if c[].stream_chunked and ok:
-                c[].out.append_str("0\r\n\r\n")
+                _append_last_chunk(c)
             else:
                 c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
             c[].resp_done = ok

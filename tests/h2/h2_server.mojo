@@ -8,6 +8,7 @@ from std.sys import argv
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
+from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, ProtoWriter
 from mojo_http.http import ERR_TOO_LARGE, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.runtime import sleep_ms
 
@@ -304,8 +305,73 @@ __async def declared_edges(req: Request, res: Response) -> Int:
     return 0
 
 
+def with_trailers(req: Request, res: Response):
+    """/t/body: a body and two trailers; ?empty: no body, the trailers."""
+    res.header("Content-Type", "text/plain")
+    if not (req.query() == "empty"):
+        res.text("trailed body")
+    res.trailer("x-checksum", "abc123")
+    res.trailer("x-count", "2")
+    res.trailer("content-type", "refused")  # not a trailer field
+
+
+__async def stream_trailers(req: Request, res: Response) -> Int:
+    """/a/t/stream: three pieces sent, then trailers."""
+    var i = 0
+    while i < 3:
+        if __await res.send(String("piece", i, ";")) != 0:
+            return 1
+        i += 1
+    res.trailer("x-pieces", "3")
+    return 0
+
+
+def get_sum(req: Request, res: Response):
+    """The benchmark's GetSum: SumRequest{a=1, b=2} to SumReply{result=1}."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    var r = call.reader()
+    var a = 0
+    var b = 0
+    while r.next():
+        if r.field == 1:
+            a = r.int32()
+        elif r.field == 2:
+            b = r.int32()
+    if r.bad:
+        call.fail(GRPC_INVALID_ARGUMENT, "malformed SumRequest")
+        return
+    var w = ProtoWriter()
+    w.int32(1, a + b)
+    call.reply(w)
+
+
+def grpc_fail(req: Request, res: Response):
+    """The test.Check/Fail method: INVALID_ARGUMENT, its message %-encoded."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    call.fail(GRPC_INVALID_ARGUMENT, "bad input: 100% ünïcode")
+
+
+def grpc_echo(req: Request, res: Response):
+    """The test.Check/Echo method: the message back, and a metadata value
+    as a response field."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    res.header("x-seen", String(call.metadata("x-tag")))
+    call.reply_bytes(call.message())
+
+
 def app() -> Router:
     var r = Router()
+    r.get("/t/body", with_trailers)
+    r.get[stream_trailers]("/a/t/stream")
+    r.post("/benchmark.BenchmarkService/GetSum", get_sum)
+    r.post("/test.Check/Fail", grpc_fail)
+    r.post("/test.Check/Echo", grpc_echo)
     r.post[count_body]("/a/count")
     r.post[slow_count]("/a/slow-count")
     r.post[echo_all]("/a/echo")

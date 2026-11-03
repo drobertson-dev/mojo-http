@@ -271,6 +271,7 @@ def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
     sc[].inbuf.clear()
     sc[].head.reset()
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].body_len = 0
     sc[].status = 200
@@ -368,8 +369,19 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
         h[].num.clear()
         h[].num.append_int(length)
         qpack_field(hb[], t[], Int("content-length".ptr()), 14, h[].num.read_ptr(), h[].num.readable())
-    var p = sc[].resp_headers.read_ptr()
-    var e = p + sc[].resp_headers.readable()
+    _encode_fields(hb, t, sc[].resp_headers.read_ptr(), sc[].resp_headers.readable())
+    var i = _qstream(q, hs[].id)
+    if i >= 0:
+        _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
+    hs[].head_sent = True
+    sc[].head_out = True
+
+
+def _encode_fields(hb: Pointer[ByteBuf, MutUntrackedOrigin], t: Pointer[QpackTables, MutUntrackedOrigin], start: Int, n: Int):
+    """Fields as Response.header (or `trailer`) wrote them, "name: value\r\n",
+    into the field section being built."""
+    var p = start
+    var e = p + n
     while p < e:
         var colon = p
         while colon < e and _b(colon) != 0x3A:
@@ -386,11 +398,17 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
         if colon > p and colon < e and not _connection_specific(p, colon - p):
             qpack_field(hb[], t[], p, colon - p, v, ve - v)
         p = cr + 2
-    var i = _qstream(q, hs[].id)
-    if i >= 0:
-        _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
-    hs[].head_sent = True
-    sc[].head_out = True
+
+
+def _send_trailers(h: H3Ptr, q: QuicPtr, i: Int, sc: ConnPtr):
+    """The response's trailers (`Response.trailer`): a HEADERS frame after
+    the body."""
+    var t = _tables(_ctx(sc[].ctx))
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    hb[].clear()
+    qpack_begin(hb[])
+    _encode_fields(hb, t, sc[].resp_trailers.read_ptr(), sc[].resp_trailers.readable())
+    _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
 
 
 def _finish(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
@@ -400,6 +418,10 @@ def _finish(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
         return
     var i = _qstream(q, hs[].id)
     if i >= 0:
+        if hs[].ctx != 0:
+            var sc = _conn(hs[].ctx)
+            if sc[].resp_trailers.readable() > 0 and not sc[].is_head and hs[].head_sent:
+                _send_trailers(h, q, i, sc)
         q[].stream_finish(i)
     hs[].finished = True
     if hs[].ctx != 0:
@@ -469,6 +491,7 @@ def _simple(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
     sc[].status = code
     sc[].streaming = False
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
     sc[].resp_body.clear()
     sc[].resp_body.append_int(code)
@@ -520,6 +543,7 @@ def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     var cx = _ctx(sc[].ctx)
     sc[].status = 200
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].streaming = False
     sc[].streamer = _no_stream
@@ -541,6 +565,7 @@ def _start_task(h: H3Ptr, hs: H3StreamPtr):
     sc[].chunk_len = 0
     sc[].status = 200
     sc[].resp_headers.clear()
+    sc[].resp_trailers.clear()
     sc[].resp_body.clear()
     sc[].keep_alive = True
     # The body is appended behind the head while the handler may hold

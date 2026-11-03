@@ -9,7 +9,8 @@
 #
 # h2spec (MIT) is fetched at a pinned commit into build/conformance and built
 # with Go; h2_check.py's client libraries (hyperframe, hpack, both MIT) go
-# into a virtualenv there, at pinned versions. Nothing is vendored. An h2spec
+# into a virtualenv there, at pinned versions, as does grpcio (Apache-2.0)
+# for tests/grpc/grpc_check.py. Nothing is vendored. An h2spec
 # failure is accepted only when tests/h2/h2spec-expected.txt lists it.
 # Logs: build/conformance/logs.
 set -u
@@ -126,7 +127,43 @@ for lane in h2c tls; do
     fi
 done
 
+# gRPC with gRPC's own client (grpcio, pinned, in its own virtualenv).
+GPY=$CONF/grpcvenv/bin/python3
+if [ ! -x "$GPY" ]; then
+    python3 -m venv "$CONF/grpcvenv" && "$CONF/grpcvenv/bin/pip" install -q grpcio==1.76.0 ||
+        { echo "grpcio virtualenv setup failed"; exit 1; }
+fi
+if [ -z "$FILTER" ] || [ "$FILTER" = grpc ]; then
+    for lane in h2c tls; do
+        if [ $lane = tls ]; then args="$TLS_PORT --tls $D/test_ecdsa_cert.pem"; else args="$PORT"; fi
+        log=$LOGS/grpc-check-$lane.log
+        # shellcheck disable=SC2086
+        if perl -e 'alarm 120; exec @ARGV' "$GPY" -I tests/grpc/grpc_check.py $args >"$log" 2>&1; then
+            printf 'ok   %-40s %s checks\n' "grpc_check.py ($lane)" "$(grep -c '^ok' "$log")"
+        else
+            echo "FAIL grpc_check.py ($lane):"
+            grep '^FAIL\|Error' "$log" | sed 's/^/       /'
+            failed=$((failed + 1))
+        fi
+    done
+fi
+
 if [ -z "$FILTER" ] && command -v curl >/dev/null; then
+    # A compressed message: refused, as UNIMPLEMENTED (Trailers-Only).
+    printf '\001\000\000\000\002\010\001' > "$CONF/grpc-compressed.bin"
+    status=$(curl -s --http2-prior-knowledge -X POST --data-binary "@$CONF/grpc-compressed.bin" \
+        -H 'content-type: application/grpc' -H 'te: trailers' -D - -o /dev/null \
+        http://127.0.0.1:$PORT/benchmark.BenchmarkService/GetSum | tr -d '\r' | sed -n 's/^grpc-status: //p')
+    # Trailers: after the body on HTTP/2, in the last chunk on HTTP/1.1.
+    t2=$(curl -s --http2-prior-knowledge -D - http://127.0.0.1:$PORT/a/t/stream | tr -d '\r' | sed -n '/^piece/,$p' | tr '\n' '|')
+    t1=$(curl -s --http1.1 --raw http://127.0.0.1:$PORT/t/body | tr -d '\r' | tr '\n' '|')
+    if [ "$status" = 12 ] && [ "$t2" = "piece0;piece1;piece2;x-pieces: 3|" ] &&
+        [ "$t1" = "c|trailed body|0|x-checksum: abc123|x-count: 2||" ]; then
+        printf 'ok   %-40s %s\n' "curl: trailers, gRPC" "compressed message refused, h2 and h1 trailers"
+    else
+        echo "FAIL curl trailers/gRPC: status '$status', h2 '$t2', h1 '$t1'"
+        failed=$((failed + 1))
+    fi
     # Prior knowledge, ALPN, and HTTP/1.1 on the same ports.
     out=$(curl -s --http2-prior-knowledge -w ' %{http_version}' http://127.0.0.1:$PORT/ 2>&1)
     out_tls=$(curl -s --http2 -w ' %{http_version}' --resolve example.test:$TLS_PORT:127.0.0.1 \
