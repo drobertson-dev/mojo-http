@@ -61,7 +61,7 @@ would place it on HttpArena's 64-core board, as of 2026-11-03:
 | pipelined x16 | fiber 17.2M, actix 16.3M | about 27M |
 | HTTP/2 baseline | h2o 15.6M | about 15.4M |
 | WebSocket echo | actix 3.34M | about 4.1M |
-| HTTP/2 static files | nginx 797k, php-fpm 730k, bun 600k | about 390k |
+| HTTP/2 static files | nginx 797k, php-fpm 730k, bun 600k | about 1.1M with the `.br` twins (440k without) |
 
 The board's leaders overall are bare engines (Zig, C, C#) without routing,
 validation or TLS. Nothing here is proven at 64 cores yet: the worker model
@@ -78,11 +78,15 @@ In order:
    streamed ones a send at a time, on HTTP/1.1 and HTTP/2
    ([protocols](PROTOCOLS.md)). Brotli comes later, if a measurement
    asks for it.
-2. **Static files at nginx's level.**
-   - A per-worker cache of small files, revalidated by size and
-     modification time.
-   - Pre-compressed `.br` and `.gz` variants, negotiated.
-   - `sendfile`, with kTLS where it helps.
+2. **Static files at nginx's level: done** (`8c9bf93`). Each worker
+   caches the files it serves and `stat`s them on every request (inode,
+   size, modification and change times), so a replaced file is served at
+   once; `precompressed=True` negotiates `.br` and `.gz` twins. On the dev
+   box, static-h2 went from hyper's rate to 1.13 times it on the same
+   bytes and 2.9 times with the twins
+   ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
+   `sendfile` (with kTLS) is left for later: no HttpArena profile serves
+   files over plain HTTP/1.1.
 3. **HTTP/3.** QUIC (RFC 9000), its use of TLS 1.3 (RFC 9001), loss
    recovery and congestion control (RFC 9002), QPACK (RFC 9204) and
    HTTP/3 (RFC 9114), in stages. HttpArena's `baseline-h3` and

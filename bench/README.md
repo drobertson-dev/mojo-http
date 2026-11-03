@@ -1014,6 +1014,28 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   | a file body read by the connection (`7d5c0ce`) | **285 MiB** | **48.4-49.1k** | 597-646 MiB |
   | hyper, for reference | | 48.5-49.5k | 372-397 MiB |
 
+  Then `Static`'s per-worker cache (`8c9bf93`), measured 2026-11-03 at
+  `e78dac3`, with hyper rerun in the same session:
+
+  | Build | req/s (best of three) | server CPU | container peak |
+  |---|---|---|---|
+  | the cache, the files' own bytes | 54.5-55.3k | 197-199% | 673-689 MiB |
+  | the cache with `precompressed=True` (the `.br` twins, as the profile sends `Accept-Encoding: br;q=1, gzip;q=0.8`) | **141.2-142.0k** | 240-250% | 494-580 MiB |
+  | hyper | 48.6-48.8k | 189-190% | 365-391 MiB |
+
+  - **The cache alone** serves 1.13 times hyper's rate on the same bytes,
+    at about its CPU: no `pread` per frame, and no `realpath` per request
+    (a `stat` instead).
+  - **The twins** cut the bytes per response from about 62 KB to 16 KB
+    (11.7 GB for 717k responses, against 18.7 GB for 294k), so the same
+    machine answers 2.9 times as many. HttpArena allows them through a
+    documented option; hyper's entry serves the files as they are.
+  - The container also runs a fourth listener now (8082, for the h2c
+    profiles), idle in this profile.
+  - Validation passes all 94 checks for the 14 profiles the entry
+    subscribes to, the staleness probe (a file replaced on disk, then put
+    back with `cp -p`) included.
+
   - **After the first step,** a stream held one 64 KB buffer instead of a
     chunk plus a copy. The buffers doubled their way to 64 KB and pooled
     contexts kept them.
@@ -1025,8 +1047,8 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
     before. The HTTP/2 baseline (1.80M) and HTTP/1.1 baseline (458k)
     didn't move.
   - **CPU** is 229% against hyper's 188%: a `pread` per 16 KB frame,
-    where hyper's entry serves bytes it keeps in memory. A per-worker
-    cache of small files would close that.
+    where hyper's entry serves bytes it keeps in memory. The per-worker
+    cache below closes that.
 - **json-comp** (`/json/{count}` through the API layer's JSON writer, behind
   `Compress` at level 1): 1.16 times actix, 1.8 times axum, 2.6 times
   go-stdlib, every response a 2xx. On the 64-core board, actix's 541k at
