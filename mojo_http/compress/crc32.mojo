@@ -1,6 +1,10 @@
 """CRC-32 as gzip and zlib use it (the reflected polynomial 0xEDB88320),
-eight bytes at a time with slicing-by-8 tables that `Crc32` builds once
-(a worker's compressor keeps one)."""
+eight bytes at a time: with ARM64's CRC32 instructions (every ARMv8.1
+core and later has them), else with slicing-by-8 tables that `Crc32`
+builds once (a worker's compressor keeps one)."""
+
+from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget
 
 from .bytes import byte_at, load64
 
@@ -27,6 +31,16 @@ struct Crc32(Movable):
 
     def update(self, crc: UInt32, src: Int, n: Int) -> UInt32:
         """`crc` (0 to start) carried over the `n` bytes at `src`."""
+        comptime if CompilationTarget.is_arm():
+            var h = ~crc
+            var j = 0
+            while j + 8 <= n:
+                h = llvm_intrinsic["llvm.aarch64.crc32x", UInt32](h, load64(src + j))
+                j += 8
+            while j < n:
+                h = llvm_intrinsic["llvm.aarch64.crc32b", UInt32](h, UInt32(byte_at(src + j)))
+                j += 1
+            return ~h
         var t = self.table.unsafe_ptr()
         var c = ~crc
         var i = 0
