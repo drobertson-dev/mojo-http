@@ -26,6 +26,9 @@ each milestone's notes, measurements and decisions, in order.
 | 15: outbound HTTP | Done: HTTP/1.1 and HTTPS (a TLS 1.3 client to mojo-native-http's profile) with lookups, a worker-local pool, deadlines and cancellation, checked against h11 and mojo-native-http's wire harness ([OUTBOUND.md](OUTBOUND.md)); streaming bodies later |
 | 16: packaging | Done locally: the conda package `mojo-http` (the packages as `.mojoc`, beside the standard library) and the `mojo-http-asgi` wheel (the launcher, the server and its libraries; any CPython 3.12+), each tested from a fresh environment ([BUILDING.md](BUILDING.md#depending-on-it-without-the-source)). linux-64 builds need an x86 host; no channel or upload yet |
 | 17: HTTP/3 | Working: QUIC and HTTP/3 with QPACK for the same applications, checked against aioquic; off by default (`ServerConfig.h3`); see Next |
+| 18: PostgreSQL | Done: a client in Mojo (`mojo_http.pg`), protocol 3.0 with SCRAM-SHA-256, prepared statements, pipelined worker-local pools; checked against postgres:18 (`pixi run pg-check`); TLS to the server later |
+| 19: gRPC | Done for unary calls: `mojo_http.grpc` and response trailers on HTTP/1.1, HTTP/2 and HTTP/3; checked with grpcio; streaming calls later |
+| 20: reverse proxy | Done for HTTP/1.1 upstreams: `Upstream`, pipelined worker-local pools, retries of idempotent requests, 502 and 504; TLS upstreams, upgrades and streaming later |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -95,14 +98,20 @@ In order:
    `static-h3` on the dev box (its ngtcp2 h2load), then what they show;
    GOAWAY and a graceful drain, Alt-Svc, larger datagrams (path MTU
    discovery), GSO and `recvmmsg` on Linux, Retry.
-4. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
+4. **The database, gRPC and proxy profiles: done** for HttpArena's
+   async-db, unary-grpc(-tls) and gateway-64/h3
+   ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
+   Left: fortunes (a template engine, which the standard tier requires),
+   production-stack (Redis and an auth sidecar), streaming gRPC, TLS to
+   PostgreSQL and to upstreams.
+5. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
    parsers, and the new deflate and QUIC ones (the API layer's already
    are: `pixi run fuzz`).
-5. **Proof on many cores.**
+6. **Proof on many cores.**
    - HttpArena's own 64-core runs, through a pull request once the
      repositories are public.
    - Before that, a 64-vCPU AWS instance (the quota needs raising).
-6. **Release.** The packages exist; linux-64 builds, a channel and the
+7. **Release.** The packages exist; linux-64 builds, a channel and the
    uploads come with the public release.
 
 After 1.0:

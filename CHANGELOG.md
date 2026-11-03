@@ -38,6 +38,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Flow control and streamed responses.
 - Abuse limits and a GOAWAY drain.
 - h2spec: 146 of 146 cases over TLS.
+- Response trailers (`Response.trailer`), on HTTP/2 and HTTP/3 and in
+  HTTP/1.1's last chunk.
 
 **HTTP/3 and QUIC**
 - QUIC (RFC 9000, 9001, 9002) in Mojo on AWS-LC's primitives: packet
@@ -49,6 +51,24 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   default).
 - Checked against aioquic (`pixi run quic-check`, plain and under ASAN);
   the packet protection against RFC 9001's sample packets byte for byte.
+
+**gRPC**
+- Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per
+  method, `grpc-status` in the trailers, Trailers-Only errors, and
+  Protocol Buffers' wire format (`ProtoReader`, `ProtoWriter`) without
+  generated code. Checked with grpcio over h2c and TLS.
+
+**PostgreSQL**
+- A client in Mojo (`mojo_http.pg`): protocol 3.0, trust, cleartext, md5
+  and SCRAM-SHA-256 authentication, statements prepared once per
+  connection, queries pipelined over worker-local pools, deadlines and
+  cancellation. Checked against postgres:18 (`pixi run pg-check`).
+
+**Reverse proxy**
+- `Upstream`: requests forwarded from a handler to an HTTP/1.1 server over
+  worker-local pools of pipelined connections, hop-by-hop fields dropped,
+  `X-Forwarded-*` added, idempotent requests retried once on a lost
+  connection, 502 and 504.
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from

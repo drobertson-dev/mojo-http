@@ -1,0 +1,30 @@
+# The gateway profiles' edge (HttpArena gateway-64 and gateway-h3): TLS on
+# 8443 with HTTP/1.1, HTTP/2 and HTTP/3 (QUIC, UDP 8443); /static/* from
+# the mounted directory, its .br/.gz twins when the client takes them;
+# everything else to mojo-http on 127.0.0.1:8080 over pooled HTTP/1.1.
+{
+	auto_https off
+	admin off
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+:8443 {
+	tls /certs/server.crt /certs/server.key
+	handle /static/* {
+		root * /data
+		file_server {
+			precompressed br gzip
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			transport http {
+				keepalive 120s
+				keepalive_idle_conns 1024
+				keepalive_idle_conns_per_host 1024
+			}
+		}
+	}
+}

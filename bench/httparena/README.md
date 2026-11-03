@@ -13,6 +13,12 @@ upstream.
   - `GET /delay/{ms}` waits asynchronously;
   - `POST /echo` sends the body back;
   - `/ws` echoes WebSocket messages;
+  - `GET /async-db?min=&max=&limit=` queries PostgreSQL
+    ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
+    connection, queries pipelined over each worker's pool, its share of
+    $DATABASE_MAX_CONN less the three superuser slots;
+  - `POST /benchmark.BenchmarkService/GetSum` is gRPC's unary call
+    (`mojo_http.grpc`), over h2c on 8080 and h2 on 8443;
   - `/static/{file}` serves `/data/static` through `Static`, with
     `precompressed=True`: a file's `.br` or `.gz` twin for a client that
     takes it. Each worker caches the files in memory and `stat`s the file
@@ -27,6 +33,13 @@ upstream.
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
+- `compose.gateway.yml` and `compose.gateway-h3.yml`: the gateway profiles'
+  stacks, Caddy at the edge (`proxy/`: TLS with h2 and h3 on 8443, the
+  static files with their `.br`/`.gz` twins) and mojo-http behind it on
+  8080 over pooled HTTP/1.1. The standard tier wants a production proxy at
+  the edge. `compose.gateway-mojo.yml` (not a profile's file) puts
+  mojo-http there instead (`arena-server gateway`, through
+  `mojo_http.http.upstream`), to compare.
 - `meta.json` subscribes to the profiles that pass validation.
 - `prepare.sh` stages the entry into an HttpArena checkout as
   `frameworks/mojo-http`, with a `git archive` of the commit to measure.
@@ -63,7 +76,9 @@ Covered:
 - `baseline-h2c` and `json-h2c` (HTTP/2 cleartext, prior knowledge);
 - `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets);
 - `baseline-h3` and `static-h3` (HTTP/3; validation needs HttpArena's
-  `h2load-h3` image, built from its `docker/h2load-h3.Dockerfile`).
+  `h2load-h3` image, built from its `docker/h2load-h3.Dockerfile`);
+- `async-db`, `unary-grpc`, `unary-grpc-tls`, `gateway-64` and `gateway-h3`
+  (below).
 
 `async` (`GET /delay/{ms}` over held connections) isn't in
 `benchmark-lite.sh`'s table; to run it locally, add a row for it (fewer
@@ -80,7 +95,15 @@ Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
   the lite script doesn't build its image. On an ARM64 machine the profile
   validates but can't be measured.
 
-Skipped, for features mojo-http doesn't have:
-- `async-db`, `fortunes` and `production-stack` (no database driver);
-- the gRPC profiles;
-- the gateway profiles (no reverse proxy).
+Also covered: `async-db` (PostgreSQL), `unary-grpc` and `unary-grpc-tls`,
+and `gateway-64` and `gateway-h3` (validation needs Docker Compose; on the
+4-vCPU dev box, cut the compose files' cpusets to its CPUs). Neither the
+lite driver nor the gateway profiles' cpusets fit a 4-vCPU box, so the
+gateway numbers in [bench/README.md](../README.md) come from h2load run by
+hand with the driver's arguments.
+
+Skipped:
+- `fortunes`: the standard tier wants a real template engine, which
+  mojo-http doesn't have yet;
+- `production-stack` (it needs Redis and an auth sidecar);
+- the streaming gRPC profiles.

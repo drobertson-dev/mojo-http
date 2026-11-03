@@ -125,6 +125,10 @@ live metrics and an access log through `App.on_response` and
 - Nonblocking TCP, HTTP/1.1 persistence and streaming, HTTP/2 with HPACK and flow
   control, and graceful service shutdown.
 - WebSockets (RFC 6455) over HTTP/1.1 and TLS.
+- HTTP/3 over QUIC (off by default), response trailers, and unary gRPC
+  with a Protocol Buffers codec.
+- A PostgreSQL client (SCRAM-SHA-256, prepared statements, pipelined
+  worker-local pools) and a reverse proxy to HTTP/1.1 upstreams.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
   X25519MLKEM768 exchange and ticket resumption.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
@@ -153,7 +157,9 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run probes` | Compiler behavior and retained failure reproducers |
 | `pixi run tls-interop` | Independent TLS clients |
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
-| `pixi run h2-check` | h2spec and independent H2 checks |
+| `pixi run h2-check` | h2spec, independent H2 checks, and gRPC with grpcio |
+| `pixi run quic-check` | QUIC and HTTP/3 against aioquic |
+| `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker |
 | `pixi run ws-check` | WebSocket (RFC 6455) checks, cleartext and TLS |
 | `pixi run api-check` | The API layer's answers compared with FastAPI's |
 | `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |

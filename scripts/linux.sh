@@ -35,7 +35,7 @@ if [ ! -d "$LINUX_HOME" ]; then
     exit 1
 fi
 mkdir -p "$LINUX_HOME/$DEST"
-rsync -a --inplace --delete --exclude .pixi/ --exclude build/ --exclude .git/ \
+rsync -a --inplace --delete --exclude .pixi/ --exclude build/ --exclude .git/ --exclude .DS_Store \
     "$ROOT/" "$LINUX_HOME/$DEST/"
 # Quote the command for the remote shell.
 CMD=""

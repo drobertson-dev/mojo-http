@@ -1099,6 +1099,45 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   that ratio would put mojo-http near fiber-tuned (659k), the best of the
   full frameworks there. The entry validates 74 of 74, json-comp and
   json-tls included.
+- **async-db** (2026-11-03): `GET /async-db?min=&max=&limit=` against
+  HttpArena's postgres:18 sidecar (100,000 items, no index on price),
+  through `mojo_http.pg`: each worker's share of 253 connections, a
+  prepared statement per connection, queries pipelined. Lite driver, 512
+  connections, two passes; validation 107/107 with async-db subscribed.
+
+  | Server | req/s | server CPU | memory |
+  |---|---|---|---|
+  | mojo-http | **30.6k / 30.4k** | 107-108% | 63-65 MiB |
+  | go-stdlib | 17.5k / 17.6k | 194-196% | 40-51 MiB |
+  | actix (tokio-postgres, a pooled client per request) | 16.4k / 16.5k | 187% | 38-39 MiB |
+
+  Postgres shares the four vCPUs, so this is how much of the database each
+  server leaves for itself. Pipelining is the likely difference (not
+  profiled yet): a write carries every query queued on a connection and
+  Postgres reads them as a batch, where a client per request pays a
+  round trip and a backend wakeup per query.
+- **unary-grpc and unary-grpc-tls** (2026-11-03): `GetSum` through
+  `mojo_http.grpc`, h2load at 512 connections x 100 streams, two passes:
+  **1.10M / 1.11M** req/s over h2c (179-181% CPU, 73-74 MiB) and **1.00M /
+  1.00M** over TLS (171%, 102-104 MiB). No entry in this checkout serves
+  gRPC; validation passes its four checks and the TLS probes.
+- **gateway-64 and gateway-h3** (2026-11-03): the gateway stack, edge
+  and server on two vCPUs each, HttpArena's URI mix (30% static, 20%
+  /baseline2, 35% /json, 15% /async-db, `Accept-Encoding: br, gzip`),
+  h2load run by hand with the driver's arguments (the lite driver doesn't
+  start compose stacks): 256 connections x 32 streams over h2, 64 over
+  h3, two interleaved rounds of 5 s. Every response a 2xx. Validation
+  passes all 24 gateway checks with Caddy at the edge.
+
+  | Edge (mojo-http behind it on 8080) | gateway-64 (h2) | gateway-h3 |
+  |---|---|---|
+  | Caddy 2.10 (`compose.gateway.yml`) | 13.0k / 12.9k | 13.9k / 13.8k |
+  | mojo-http, `Upstream` (`compose.gateway-mojo.yml`) | **61.2k / 61.9k** | **45.9k / 43.7k** |
+
+  The standard tier wants a production proxy at the edge, so the entry
+  subscribes with Caddy; mojo-http as its own edge is what the engine
+  tier would allow, 4.7 times Caddy's rate over h2 and 3.2 times over h3
+  on the same cores.
 - **Not measured:**
   - `8gbit` validates, but its load generator ships x86-64 only;
   - `async` and `json-tls` aren't in the lite driver.

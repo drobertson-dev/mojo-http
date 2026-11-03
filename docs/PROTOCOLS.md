@@ -309,6 +309,117 @@ checks are in [OUTBOUND.md](OUTBOUND.md#https).
   under ASAN.
 - `tests/http/test_websocket.mojo`, and the soak.
 
+## Response trailers
+
+`Response.trailer(name, value)` adds a field sent after the body, up to
+the response's end (after a streamed body's sends too):
+- **HTTP/2 and HTTP/3:** a HEADERS frame after the last DATA, which ends
+  the stream (with no body: the head, then the trailers).
+- **HTTP/1.1:** in the last chunk. A buffered body with trailers is sent
+  chunked, as one chunk; one with a declared length, HTTP/1.0 and HEAD
+  drop them.
+- **Refused:** what `header` refuses, and the fields that describe or
+  route the content (Content-Type, Content-Encoding, Content-Range,
+  Host), which RFC 9110 6.5.1 keeps out of trailers.
+
+Checked by `pixi run h2-check` (curl reads them over HTTP/2 and
+HTTP/1.1) and `pixi run quic-check` (aioquic over HTTP/3).
+
+## gRPC over HTTP/2
+
+`mojo_http.grpc`: unary calls on the server's routes, one route a method
+(`POST /package.Service/Method`), with no generated code.
+- **`GrpcCall(req, res)`** checks `application/grpc` (else HTTP 415) and
+  takes the request's one message: uncompressed (a compressed one is
+  UNIMPLEMENTED; `grpc-accept-encoding: identity` says so), at most 4 MiB
+  (RESOURCE_EXHAUSTED), whole (INTERNAL otherwise). `reply` frames the
+  answer and puts `grpc-status: 0` in the trailers; `fail(code, message)`
+  answers Trailers-Only, the message %-encoded. An unrouted method is
+  HTTP 404, which clients read as UNIMPLEMENTED.
+- **Protocol Buffers' wire format** (`ProtoReader`, `ProtoWriter`):
+  varints, zigzag, the fixed widths, floats, length-delimited fields and
+  nested messages; groups and malformed input refused. The typed writers
+  follow proto3's implicit presence (zero values left out).
+- **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
+  HTTP/3.
+
+**Not implemented:** streaming calls (server, client, bidirectional),
+compressed messages, deadlines from `grpc-timeout`, reflection, code
+generation from `.proto` files.
+
+**Checked by:** `pixi run h2-check`, with gRPC's own client (grpcio, its C
+core): sums, zero and negative values, an error and its message,
+metadata, a 100 KB echo, an unrouted method, 200 calls at once on one
+channel, over h2c and TLS; `tests/grpc/test_proto.mojo`.
+
+## PostgreSQL (protocol 3.0), client side
+
+`mojo_http.pg`: `Postgres(url)` is a handle any worker queries through;
+each worker opens its own connections as queries need them, up to
+`max_conns`.
+- **Authentication:** trust, cleartext, md5 and SCRAM-SHA-256 (RFC 5802
+  and 7677; the server's signature checked, and an AuthenticationOk that
+  skips it refused). The password as its UTF-8 bytes, no SASLprep.
+  PBKDF2, HMAC and the hashes are AWS-LC's.
+- **Statements:** the extended protocol, each query its own Sync. A
+  statement is prepared once per connection the first time it runs there
+  (Parse and Describe ride ahead of its Bind), keyed by its SQL, up to
+  `statement_cache` per worker; past that it runs unnamed. A failed
+  Parse is retried next time; `26000` and `0A000` (the session lost the
+  statement, or its plan's shape changed) prepare it again.
+- **Pipelining:** a query goes to the connection with the fewest
+  outstanding; what's queued goes out in one write, and the results come
+  back in order. The pool grows while every connection is busy, up to
+  four connecting at once; a server out of slots (`53300`) lowers the
+  cap.
+- **Text both ways:** parameters as the server would read them in SQL,
+  results as it writes them (`Rows.text`, `int`, `float`, `bool`,
+  `is_null`, column names and type OIDs).
+- **Failures:** a server error is `ERR_PG` with `SQLSTATE message`
+  (`sqlstate` takes the code out); a connection lost mid-query fails what
+  it had sent (`ERR_PG_LOST`) and moves the rest; a query given up on
+  (its deadline, 30 s by default, or its task cancelled) still runs, its
+  result dropped. Results past `max_result` (64 MiB) are refused.
+- **Shutdown:** a graceful stop closes each connection once idle; `stop`
+  at once; `close()` the calling worker's.
+
+**Not implemented:** TLS to the server (`sslmode` past `prefer` is
+refused), Unix sockets, COPY, LISTEN/NOTIFY, transactions over several
+statements (the connections are shared), binary formats, cancel
+requests.
+
+**Checked by:** `pixi run pg-check` (postgres:18 in Docker: every
+password method and their failures, types, errors that leave the
+connection usable, a deadline, 50,000 rows, DML, 500 queries at once over
+four connections, handlers on two workers and a graceful shutdown; also
+under ASAN); `tests/pg/test_wire.mojo` (the messages, and SCRAM against
+RFC 7677's example).
+
+## Reverse proxy (an upstream)
+
+`Upstream(url)` forwards requests from an async handler
+(`__await up.forward(req, res)`) to an HTTP/1.1 server, over each
+worker's pool of pipelined connections, as the PostgreSQL client pools.
+- **Up:** the method and target; the fields less the hop-by-hop ones (and
+  the fields `Connection` names) and Expect; the client's Host (or the
+  upstream's: `preserve_host`); `X-Forwarded-For` appended,
+  `X-Forwarded-Host`, `X-Forwarded-Proto` if configured; the body, read
+  whole first, with its length.
+- **Down:** the status, the fields less the hop-by-hop ones and Date, the
+  body (chunked decoded); a HEAD keeps the upstream's length.
+- **Failures:** a lost connection sends its idempotent requests again,
+  once, and fails the rest with 502; an unreachable upstream is 502, a
+  late one 504. `Connection: close` from the upstream sends what was
+  queued behind it elsewhere.
+
+**Not implemented:** TLS to the upstream, upgrades (WebSockets),
+streaming either way (bodies are whole, up to `max_body`), load
+balancing over several upstreams, health checks.
+
+**Checked by:** `tests/http/test_upstream.mojo` (both servers in the
+test: fields, bodies, chunked, HEAD, an upstream closing after each
+response, 300 requests at once over four connections, 502 and 504).
+
 ## Static files
 
 `Static(app, root, prefix, cache_control, precompressed, cache_bytes,

@@ -21,6 +21,7 @@ needs 2.35. `epoll_pwait2` needs a 5.11 kernel; older ones fall back to
   - Python 3, for the checkers (lanes that need packages make their own
     virtualenv under `build/`);
   - curl, used by `tls-interop` and `h2-check` if present;
+  - Docker, for `pg-check` (postgres:18);
   - [OrbStack](https://orbstack.dev), for the Linux lanes run from macOS.
 
   Each script's header lists what it needs.
@@ -105,7 +106,9 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
 | `pixi run probes` | Re-checks the compiler behaviour the runtime relies on (`probes/`) |
 | `pixi run tail-scan` | Scans the examples' LLVM IR for two known compiler bugs (C16, C17) |
-| `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS |
+| `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS; gRPC with grpcio (pinned, in a virtualenv); trailers through curl |
+| `pixi run quic-check` | QUIC and HTTP/3 against aioquic (pinned) |
+| `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker, seeded from `tests/pg/data` |
 | `pixi run ws-check` | WebSockets: raw-frame checks, cleartext and TLS |
 | `pixi run asgi-check` | The ASGI bridge: `examples/asgi_server.mojo` serving a raw ASGI application and FastAPI itself (from a venv, `build/asgi-venv-<version>`), directly and through the launcher, with its server options (HTTPS, HTTP/2, root path, proxy headers, access log); `ASGI_PYTHON` picks another CPython, a free-threaded one for instance |
 | `pixi run api-check` | The API layer: `examples/api_server.mojo` compared with answers recorded from FastAPI (`REFERENCE=1`: a live FastAPI, through uv), and a server generated from FastAPI's document (`tools/openapi_to_mojo.py`) |

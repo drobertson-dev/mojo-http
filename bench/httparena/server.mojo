@@ -6,15 +6,25 @@
 #   server plain PORT WORKERS             HTTP/1.1, h2c by prior knowledge, /ws
 #   server tls PORT WORKERS CERT KEY      TLS 1.3, ALPN http/1.1 only
 #   server h2 PORT WORKERS CERT KEY       TLS 1.3, ALPN h2 (then http/1.1)
+#   server gateway PORT WORKERS CERT KEY UPSTREAM
+#                                         mojo-http as its own edge: TLS,
+#                                         h2 and h3, /static/* from disk,
+#                                         the rest forwarded to UPSTREAM
+#                                         (compose.gateway-mojo.yml)
 #
 # See bench/httparena/README.md for what it covers and skips.
 
 from std.ffi import _Global
-from std.os import getenv
+from std.os import getenv, setenv
 from std.sys import argv
 
 from mojo_http.api import from_json, to_json
+from mojo_http.api.json import write_string
+from mojo_http.client.outcome import TaskOutcome
+from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, ProtoWriter
 from mojo_http.http import WS_TEXT, Compress, Request, Response, Router, ServerConfig, Static, serve, serve_tls
+from mojo_http.http.upstream import Upstream, UpstreamConfig
+from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.runtime import sleep_ms
 
 comptime _AMP = UInt8(38)  # &
@@ -218,6 +228,189 @@ __async def delay(req: Request, res: Response) -> Int:
     return 0
 
 
+# ---------------------------------------------------------------- the database
+
+
+struct _Db(Movable):
+    """The database handle, if $DATABASE_URL names one: each worker's pool
+    opens on its first query, up to $MOJO_PG_POOL connections (main sets
+    it from $DATABASE_MAX_CONN)."""
+
+    var db: Optional[Postgres]
+
+    def __init__(out self):
+        self.db = None
+        var url = getenv("DATABASE_URL")
+        if url.byte_length() == 0:
+            return
+        try:
+            self.db = Postgres(url, max_conns=_env_int("MOJO_PG_POOL", 16))
+        except:
+            self.db = None
+
+
+def _make_db() -> _Db:
+    return _Db()
+
+
+comptime _DB = _Global["httparena.db", _make_db]
+
+
+@no_inline
+def _env_int(name: StringSpan, default: Int) -> Int:
+    try:
+        var v = getenv(String(name))
+        return Int(v) if v.byte_length() > 0 else default
+    except:
+        return default
+
+
+@no_inline
+def _db_addr() -> Int:
+    """The handle's address, or 0 when there's no database."""
+    try:
+        var h = _DB.get_or_create_ptr()
+        if not h[].db:
+            return 0
+        return Int(Pointer(to=h[].db.value()))
+    except:
+        return 0
+
+
+comptime _ITEMS = "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count FROM items WHERE price BETWEEN $1 AND $2 LIMIT $3"
+comptime _NO_ITEMS = "{\"items\":[],\"count\":0}"
+
+
+@no_inline
+def _items_params(req: Request) -> Params:
+    var q = req.query()
+    var p = Params()
+    p.add_int(_query_int(q, "min", 10))
+    p.add_int(_query_int(q, "max", 50))
+    p.add_int(min(max(_query_int(q, "limit", 50), 1), 50))
+    return p^
+
+
+@no_inline
+def _items_json(res: Response, var o: TaskOutcome[Rows]):
+    """The rows as /async-db answers them: integers and the tags (jsonb)
+    as the server wrote them, text JSON-escaped, `active` a boolean."""
+    res.header("Content-Type", "application/json")
+    if not o.is_success():
+        res.text(_NO_ITEMS)
+        return
+    var rows = o.take_value()
+    var out = String()
+    out.reserve(256 * len(rows) + 32)
+    out += "{\"items\":["
+    for r in range(len(rows)):
+        out += "{\"id\":" if r == 0 else ",{\"id\":"
+        out += rows.text(r, 0)
+        out += ",\"name\":"
+        write_string(rows.text(r, 1), out)
+        out += ",\"category\":"
+        write_string(rows.text(r, 2), out)
+        out += ",\"price\":"
+        out += rows.text(r, 3)
+        out += ",\"quantity\":"
+        out += rows.text(r, 4)
+        out += ",\"active\":true" if rows.bool(r, 5) else ",\"active\":false"
+        out += ",\"tags\":"
+        out += rows.text(r, 6)
+        out += ",\"rating\":{\"score\":"
+        out += rows.text(r, 7)
+        out += ",\"count\":"
+        out += rows.text(r, 8)
+        out += "}}"
+    out += "],\"count\":"
+    out += String(len(rows))
+    out += "}"
+    res.text(out)
+
+
+__async def async_db(req: Request, res: Response) -> Int:
+    """GET /async-db?min=&max=&limit=: items priced in range, from
+    PostgreSQL (a prepared statement per connection, queries pipelined)."""
+    var db = _db_addr()
+    if db == 0:
+        res.header("Content-Type", "application/json")
+        res.text(_NO_ITEMS)
+        return 0
+    var p = _items_params(req)
+    var o = __await Pointer[Postgres, MutUntrackedOrigin](unsafe_from_address=db)[].query(_ITEMS, p)
+    _items_json(res, o^)
+    return 0
+
+
+def get_sum(req: Request, res: Response):
+    """gRPC benchmark.BenchmarkService/GetSum (unary-grpc, unary-grpc-tls):
+    SumRequest{a, b} to SumReply{result: a + b}, over HTTP/2."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    var r = call.reader()
+    var a = 0
+    var b = 0
+    while r.next():
+        if r.field == 1:
+            a = r.int32()
+        elif r.field == 2:
+            b = r.int32()
+    if r.bad:
+        call.fail(GRPC_INVALID_ARGUMENT, "malformed SumRequest")
+        return
+    var w = ProtoWriter()
+    w.int32(1, a + b)
+    call.reply(w)
+
+
+# ---------------------------------------------------------------- the edge
+
+
+struct _Edge(Movable):
+    """The gateway mode's upstream ($MOJO_UPSTREAM, which main sets)."""
+
+    var up: Optional[Upstream]
+
+    def __init__(out self):
+        self.up = None
+        try:
+            var cfg = UpstreamConfig(getenv("MOJO_UPSTREAM"), max_conns=_env_int("MOJO_UPSTREAM_CONNS", 64))
+            cfg.forwarded_proto = "https"
+            self.up = Upstream(cfg^)
+        except:
+            self.up = None
+
+
+def _make_edge() -> _Edge:
+    return _Edge()
+
+
+comptime _EDGE = _Global["httparena.edge", _make_edge]
+
+
+@no_inline
+def _edge_addr() -> Int:
+    try:
+        var e = _EDGE.get_or_create_ptr()
+        if not e[].up:
+            return 0
+        return Int(Pointer(to=e[].up.value()))
+    except:
+        return 0
+
+
+__async def edge_forward(req: Request, res: Response) -> Int:
+    """Everything but /static/*: to the server behind (pipelined HTTP/1.1
+    over each worker's pool)."""
+    var up = _edge_addr()
+    if up == 0:
+        res.status(502)
+        res.text("no upstream\n")
+        return 0
+    return __await Pointer[Upstream, MutUntrackedOrigin](unsafe_from_address=up)[].forward(req, res)
+
+
 __async def ws_echo(req: Request, res: Response) -> Int:
     """/ws: each message back as it came (text or binary)."""
     var ws = res.websocket()
@@ -254,6 +447,11 @@ def main() raises:
     var mode = String(args[1]) if len(args) > 1 else String("plain")
     var port = _arg_int(2, 8080)
     var workers = _arg_int(3, 1)
+    # Each worker's database pool: its share of the server's connections,
+    # less the three it keeps for superusers.
+    if getenv("MOJO_PG_POOL").byte_length() == 0:
+        var share = max((_env_int("DATABASE_MAX_CONN", 256) - 3) // max(workers, 1), 1)
+        _ = setenv("MOJO_PG_POOL", String(share))
     var router = Router()
     router.get("/baseline11", baseline)
     router.post("/baseline11", baseline)
@@ -262,6 +460,8 @@ def main() raises:
     router.get("/json/:count", json_items)
     router.post("/echo", echo_body)
     router.get[delay]("/delay/:ms")
+    router.get[async_db]("/async-db")
+    router.post("/benchmark.BenchmarkService/GetSum", get_sum)
     router.get[ws_echo]("/ws")
     # /static/{file}: mojo_http's static handler, from the mounted directory
     # (each worker caches the files, checking the disk on every request),
@@ -269,6 +469,15 @@ def main() raises:
     # gzip-coded for clients that accept it (json-comp).
     var app = Compress(Static(router^, "/data/static", prefix="/static/", precompressed=True))
     var config = ServerConfig.default()
+    if mode == "gateway":
+        _ = setenv("MOJO_UPSTREAM", String(args[6]) if len(args) > 6 else String("http://127.0.0.1:8080"))
+        var edge = Router()
+        edge.fallback[edge_forward]()
+        var front = Static(edge^, "/data/static", prefix="/static/", precompressed=True)
+        config.h2 = True
+        config.h3 = True
+        serve_tls(front^, "0.0.0.0", port, _read_file(args[4]), _read_file(args[5]), workers=workers, config=config)
+        return
     if mode == "plain":
         serve(app^, "0.0.0.0", port, workers=workers, config=config)
         return
