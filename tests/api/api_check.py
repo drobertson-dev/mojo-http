@@ -556,6 +556,11 @@ for _name, _path, _headers in [
     ("the route's own errors after theirs", "/inc/r/x?q=z", {"X-Router": "r"}),
 ]:
     ROUTER_CASES += [(_name, "GET", _path, _headers, None), (_name + ", log", "GET", "/log", APP_OK, None)]
+for _name, _body in [
+    ("a router dependency's body beside the route's", '{"item": {"text": "i"}, "note": {"text": "n"}}'),
+    ("a router dependency's body beside the route's, sent flat", '{"text": "i"}'),
+]:
+    ROUTER_CASES += [(_name, "POST", "/notes/item", dict(APP_OK, **JSON), _body), (_name + ", log", "GET", "/log", APP_OK, None)]
 
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),

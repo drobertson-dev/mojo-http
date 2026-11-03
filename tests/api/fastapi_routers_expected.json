@@ -148,6 +148,72 @@
    ]
   }
  },
+ "a router dependency's body beside the route's": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "i"
+  }
+ },
+ "a router dependency's body beside the route's, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared",
+    "audit:n",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "a router dependency's body beside the route's, sent flat": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "note"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a router dependency's body beside the route's, sent flat, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared",
+    "app",
+    "shared"
+   ]
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -230,6 +296,55 @@
       }
      }
     },
+    "/notes/item": {
+     "post": {
+      "summary": "Post Item",
+      "operationId": "post_item_notes_item_post",
+      "parameters": [
+       {
+        "name": "x-app",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-App"
+        }
+       }
+      ],
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_post_item_notes_item_post"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
     "/log": {
      "get": {
       "summary": "Read Log",
@@ -272,6 +387,22 @@
    },
    "components": {
     "schemas": {
+     "Body_post_item_notes_item_post": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Note"
+       },
+       "note": {
+        "$ref": "#/components/schemas/Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item",
+       "note"
+      ],
+      "title": "Body_post_item_notes_item_post"
+     },
      "HTTPValidationError": {
       "properties": {
        "detail": {
@@ -300,6 +431,19 @@
        "log"
       ],
       "title": "Log"
+     },
+     "Note": {
+      "properties": {
+       "text": {
+        "type": "string",
+        "title": "Text"
+       }
+      },
+      "type": "object",
+      "required": [
+       "text"
+      ],
+      "title": "Note"
      },
      "Out": {
       "properties": {

@@ -206,7 +206,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - **The document:** the route's own parameters first, then theirs.
   Prefixes and tags are concatenated. An async one serves the route async,
   and overrides reach them.
-- **Checked** against FastAPI by an eighth `api-check` suite (9
+- **Their bodies and forms:** a body in one joins the route's plan
+  (embedding included), and a form in one is read. Each route keeps its
+  plan, worked out when it's added and again at start with the overrides.
+- **Checked** against FastAPI by an eighth `api-check` suite (13
   requests), and by tests/api/test_app_deps.mojo.
 
 **Bodies in dependencies** ([guide](docs/API.md))

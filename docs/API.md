@@ -559,8 +559,10 @@ api.include[Depends[Audit]](items^, prefix="/v1", tags="v1")
   its dependencies'. The tags are concatenated (inclusion, router,
   route), and so are the prefixes.
 - **Async ones** serve the route async. Overrides reach them.
-- **Not yet:** one with `Body`, `Form` or `File` inputs, which doesn't
-  compile.
+- **Bodies and forms:** a JSON body in one joins the route's, embedded
+  beside others, its member after the route's own and before its
+  dependencies' in the document. A form in one is read, and the route
+  served async.
 
 **Overrides** are FastAPI's `app.dependency_overrides`, for tests:
 
@@ -902,7 +904,7 @@ cases:
 - `embed=True` alone;
 - the document's `Body_` schemas.
 
-An eighth, **routers** (`--suite routers`, 9 requests), checks
+An eighth, **routers** (`--suite routers`, 13 requests), checks
 [tests/api/routers_server.mojo](../tests/api/routers_server.mojo) against
 [tests/api/fastapi_routers_app.py](../tests/api/fastapi_routers_app.py),
 each request followed by `GET /log`. The cases:
@@ -910,7 +912,8 @@ each request followed by `GET /log`. The cases:
   dependencies, with a value shared once;
 - an app dependency refusing;
 - their errors before the route's own, the others still running;
-- the document's parameters, tags and prefixes.
+- a router dependency's JSON body beside the route's own;
+- the document's parameters, body, tags and prefixes.
 
 The cases cover:
 - creating, reading, updating and deleting;

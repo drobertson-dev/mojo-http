@@ -10,7 +10,7 @@
 from std.ffi import _Global
 from std.sys import argv
 
-from mojo_http.api import Api, ApiRouter, Depends, HTTPException, Header, Query, Resolver, Route, serve
+from mojo_http.api import Api, ApiRouter, Body, Depends, HTTPException, Header, Query, Resolver, Route, serve
 
 
 struct Store(Movable):
@@ -109,6 +109,30 @@ struct ReadX(Route):
         return Out(String(self.s.value, self.q.value))
 
 
+@fieldwise_init
+struct Note(Copyable):
+    var text: String
+
+
+struct Audit(Resolver):
+    """A router dependency with a JSON body."""
+
+    comptime Out = Int
+    var note: Body[Note]
+
+    def resolve(self) raises -> Int:
+        log(String("audit:", self.note.value.text))
+        return 0
+
+
+struct PostItem(Route):
+    comptime Out = Out
+    var item: Body[Note]
+
+    def handle(self) raises -> Out:
+        return Out(self.item.value.text.copy())
+
+
 struct ReadLog(Route):
     comptime Out = Log
 
@@ -134,5 +158,9 @@ def main() raises:
     router.depends[Depends[RouterDep]]()
     router.get[ReadX]("/x", tags="x")
     api.include[Depends[IncludeDep]](router^, prefix="/inc", tags="inc")
+    var notes = ApiRouter(prefix="/notes")
+    notes.depends[Depends[Audit]]()
+    notes.post[PostItem]("/item")
+    api.include(notes^)
     api.get[ReadLog]("/log")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

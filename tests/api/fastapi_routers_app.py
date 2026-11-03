@@ -70,6 +70,26 @@ def read_x(s: Annotated[str, Depends(shared)], q: int = 0) -> Out:
 app.include_router(router, prefix="/inc", tags=["inc"], dependencies=[Depends(include_dep)])
 
 
+class Note(BaseModel):
+    text: str
+
+
+def audit(note: Note) -> int:
+    Store.log.append("audit:" + note.text)
+    return 0
+
+
+notes = APIRouter(prefix="/notes", dependencies=[Depends(audit)])
+
+
+@notes.post("/item")
+def post_item(item: Note) -> Out:
+    return Out(text=item.text)
+
+
+app.include_router(notes)
+
+
 @app.get("/log")
 def read_log() -> Log:
     out = Log(log=list(Store.log))

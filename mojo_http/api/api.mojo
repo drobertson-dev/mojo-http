@@ -717,7 +717,9 @@ def _serve[R: Route](req: Request, res: Response):
     request, then the error or the 422, or `handle` and its result as
     JSON."""
     var reg = _overrides_of(req)
-    var deps = _Deps(0, reg, _embedded_for[R](reg), _extras_of(req))
+    var rec = _route_rec(req)
+    var embed = _ApiRoutePtr(unsafe_from_address=rec)[].embed if rec != 0 else _embedded_for[R](reg)
+    var deps = _Deps(0, reg, embed, _extras_of(req))
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
@@ -730,7 +732,8 @@ def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) ->
     through its address (a local's stores could be dropped: the envelope's
     rule 8)."""
     var ctx = Int(Pointer(to=deps))
-    if _json_bodied[R](deps.overrides):
+    var rec = _route_rec(req)
+    if (_ApiRoutePtr(unsafe_from_address=rec)[].bodied if rec != 0 else _json_bodied[R](deps.overrides)):
         _check_json_body(req, ctx)
     _walk_extras(req, res, ctx)
     _walk[R](req, res, ctx)
@@ -747,7 +750,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
-    var ctx = _prepare_async(req, res, code, spool, _embedded_for[R](_overrides_of(req)), _json_bodied[R](_overrides_of(req)))
+    var ctx = _prepare_async(req, res, code, spool, _plan_embed[R](req), _plan_bodied[R](req))
     if ctx != 0:
         # Its app and router dependencies first, each in a task of its own.
         var k = _next_extra(ctx)
@@ -1968,6 +1971,20 @@ struct _Extra(Copyable):
     var sec_scopes: List[List[String]]
     var sec_required: List[Bool]
     var sec_entries: List[String]
+    var body_embed: Bool
+    """A body input of its tree is declared `embed=True`."""
+    var body_doc_names: List[String]
+    var body_doc_schemas: List[String]
+    var body_doc_required: List[Bool]
+    var form_files: Bool
+    var form_doc_names: List[String]
+    var form_doc_schemas: List[String]
+    var form_doc_required: List[Bool]
+    var has_form: Bool
+    var bodies: _OvBodies
+    """With the overrides: its tree's body names and embedding."""
+    var forms: _OvQuery
+    """With the overrides: whether its tree has a form."""
 
     def __init__(
         out self,
@@ -1995,13 +2012,23 @@ struct _Extra(Copyable):
         self.sec_scopes = List[List[String]]()
         self.sec_required = List[Bool]()
         self.sec_entries = List[String]()
+        self.body_embed = False
+        self.body_doc_names = List[String]()
+        self.body_doc_schemas = List[String]()
+        self.body_doc_required = List[Bool]()
+        self.form_files = False
+        self.form_doc_names = List[String]()
+        self.form_doc_schemas = List[String]()
+        self.form_doc_required = List[Bool]()
+        self.has_form = False
+        self.bodies = _no_bodies
+        self.forms = _no_forms
 
 
 def _extra_of[U: _Depending & Copyable & Deinitable](mut s: Schemas) -> _Extra:
     """The registered use U, as an `_Extra`, its document entries taken now
     (its schemas join `s`)."""
     comptime T = _One[U]
-    comptime assert not _has_form[T]() and not _has_body[T](), "mojo_http.api: an app or router dependency with Body, Form or File inputs isn't supported yet"
     var e = _Extra(
         reflect[U.Dep].base_name(),
         _extra_walk[U],
@@ -2026,7 +2053,24 @@ def _extra_of[U: _Depending & Copyable & Deinitable](mut s: Schemas) -> _Extra:
     e.sec_scopes = doc.scopes.copy()
     e.sec_required = doc.required.copy()
     e.sec_entries = doc.entries.copy()
+    _body_schemas[T](s, e.body_doc_names, e.body_doc_schemas, e.body_doc_required, e.body_embed)
+    _form_fields[T](s, e.form_doc_names, e.form_doc_schemas, e.form_doc_required, e.form_files)
+    e.has_form = _has_form[T]()
+    e.bodies = _extra_bodies[U]
+    e.forms = _eff_has_form_tree[T]
     return e^
+
+
+def _extra_bodies[U: _Depending & Copyable & Deinitable](reg: Int, names: Int, embed: Int):
+    _eff_body_names[_One[U]](reg, Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=names)[], Pointer[Bool, MutUntrackedOrigin](unsafe_from_address=embed)[])
+
+
+def _no_bodies(reg: Int, names: Int, embed: Int):
+    pass
+
+
+def _no_forms(reg: Int) -> Bool:
+    return False
 
 
 def _extra_walk[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int):
@@ -2051,11 +2095,13 @@ comptime _ExtrasPtr = Pointer[List[_Extra], MutUntrackedOrigin]
 
 
 def _extras_of(req: Request) -> Int:
-    """The route's app and router dependencies (`Api.endpoint`), or 0."""
-    var p = req.param("*extras")
-    if p.byte_length() == 1:
-        return Int(p.unsafe_ptr())
-    return 0
+    """The route's app and router dependencies (a `List[_Extra]`'s
+    address), or 0."""
+    var rec = _route_rec(req)
+    if rec == 0:
+        return 0
+    var r = _ApiRoutePtr(unsafe_from_address=rec)
+    return Int(Pointer(to=r[].extras)) if len(r[].extras) > 0 else 0
 
 
 @no_inline
@@ -2316,19 +2362,22 @@ def _eff_needs_async[R: AnyType](reg: Int) -> Bool:
     return _eff_waits_tree[R](reg) or _eff_async_cleanup_tree[R](reg) or _eff_has_form_tree[R](reg)
 
 
-def _eff_body_names[T: AnyType](reg: Int, mut names: List[String], mut embed: Bool):
+def _eff_body_names[T: AnyType](reg: Int, mut names: List[String], mut embed: Bool, own: Bool = True, deps: Bool = True):
     """`_body_names`, of the effective graph: an overridden dependency's
     replacement's bodies instead of its own."""
     comptime fields = reflect[T].field_names()
     comptime types = reflect[T].field_types()
-    comptime for i in range(reflect[T].field_count()):
-        comptime if conforms_to(types[i], Input):
-            comptime if types[i].source == _BODY:
-                var name = materialize[fields[i]]()
-                if name not in names:
-                    names.append(name)
-                comptime if types[i].embedded:
-                    embed = True
+    if own:
+        comptime for i in range(reflect[T].field_count()):
+            comptime if conforms_to(types[i], Input):
+                comptime if types[i].source == _BODY:
+                    var name = materialize[fields[i]]()
+                    if name not in names:
+                        names.append(name)
+                    comptime if types[i].embedded:
+                        embed = True
+    if not deps:
+        return
     comptime for i in range(reflect[T].field_count()):
         comptime if conforms_to(types[i], _Depending):
             var o = _override_index(reg, reflect[types[i].Dep].name())
@@ -3190,7 +3239,10 @@ def _open_spool[R: AnyType](req: Request) -> Int:
     route). Without a boundary, the spool refuses it. With overrides, the
     forms of the effective graph."""
     var forms = _has_form[R]()
-    if not forms:
+    var rec = _route_rec(req)
+    if rec != 0:
+        forms = _ApiRoutePtr(unsafe_from_address=rec)[].forms
+    elif not forms:
         var reg = _overrides_of(req)
         forms = reg != 0 and _eff_has_form_tree[R](reg)
     if forms:
@@ -3879,23 +3931,26 @@ def _body_plan[R: AnyType]() -> _BodyPlan:
     return _BodyPlan(embed or len(names) > 1)
 
 
-def _body_names[T: AnyType](mut names: List[String], mut embed: Bool):
+def _body_names[T: AnyType](mut names: List[String], mut embed: Bool, own: Bool = True, deps: Bool = True):
     """T's body inputs, then its dependencies', depth-first, each name once
-    (FastAPI's order: the route's own first)."""
+    (FastAPI's order: the route's own first). `own` and `deps` choose the
+    parts (a route's app and router dependencies go between them)."""
     comptime fields = reflect[T].field_names()
     comptime types = reflect[T].field_types()
-    comptime for i in range(reflect[T].field_count()):
-        comptime if conforms_to(types[i], Input):
-            comptime if types[i].source == _BODY:
-                var name = materialize[fields[i]]()
-                if name not in names:
-                    names.append(name)
-                comptime if types[i].embedded:
-                    embed = True
-    comptime for i in range(reflect[T].field_count()):
-        comptime if conforms_to(types[i], _Depending):
-            comptime if _with_inputs[types[i].Dep]():
-                _body_names[types[i].Dep](names, embed)
+    if own:
+        comptime for i in range(reflect[T].field_count()):
+            comptime if conforms_to(types[i], Input):
+                comptime if types[i].source == _BODY:
+                    var name = materialize[fields[i]]()
+                    if name not in names:
+                        names.append(name)
+                    comptime if types[i].embedded:
+                        embed = True
+    if deps:
+        comptime for i in range(reflect[T].field_count()):
+            comptime if conforms_to(types[i], _Depending):
+                comptime if _with_inputs[types[i].Dep]():
+                    _body_names[types[i].Dep](names, embed)
 
 
 def _embedded[R: AnyType]() -> Bool:
@@ -3905,6 +3960,20 @@ def _embedded[R: AnyType]() -> Bool:
         return G.get_or_create_ptr()[].embed
     except:
         return False
+
+
+def _plan_embed[R: AnyType](req: Request) -> Bool:
+    var rec = _route_rec(req)
+    if rec != 0:
+        return _ApiRoutePtr(unsafe_from_address=rec)[].embed
+    return _embedded_for[R](_overrides_of(req))
+
+
+def _plan_bodied[R: AnyType](req: Request) -> Bool:
+    var rec = _route_rec(req)
+    if rec != 0:
+        return _ApiRoutePtr(unsafe_from_address=rec)[].bodied
+    return _json_bodied[R](_overrides_of(req))
 
 
 def _json_bodied[R: AnyType](reg: Int) -> Bool:
@@ -3988,23 +4057,37 @@ def _from_member[T: AnyType](req: Request, name: StringSpan, ctx: Int, mut error
         errors.append(m.errors[k].copy())
 
 
-def _json_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
-    """The requestBody of a route with JSON body inputs, its own or its
-    dependencies' (empty if it has none): the one input's schema, or, when
-    embedded, FastAPI's `Body_<operation id>` component."""
-    var props = String()
-    var required = String()
-    var single = String()
-    var optional = False
+def _json_body[R: AnyType](op_id: StringSpan, mut s: Schemas, extras: List[_Extra]) -> String:
+    """The requestBody of a route with JSON body inputs: its own, its app
+    and router dependencies', its dependencies' (empty if none has one).
+    The one input's schema, or, when embedded, FastAPI's
+    `Body_<operation id>` component."""
     var names = List[String]()
-    _body_schemas[R](s, props, required, single, optional, names)
+    var schemas = List[String]()
+    var needed = List[Bool]()
+    var embed = False
+    _body_schemas[R](s, names, schemas, needed, embed, deps=False)
+    for e in extras:
+        embed = embed or e.body_embed
+        for k in range(len(e.body_doc_names)):
+            if e.body_doc_names[k] not in names:
+                names.append(e.body_doc_names[k].copy())
+                schemas.append(e.body_doc_schemas[k].copy())
+                needed.append(e.body_doc_required[k])
+    _body_schemas[R](s, names, schemas, needed, embed, own=False)
     if len(names) == 0:
         return String()
-    if not _embedded[R]():
+    if not embed and len(names) == 1:
         # Alone, titled after its input, as FastAPI does (a model's
         # reference isn't).
-        var sch = with_title(single^, title(names[0]), field=False)
-        return String(',"requestBody":{"content":{"application/json":{"schema":', sch, "}}", "" if optional else ',"required":true', "}")
+        var sch = with_title(schemas[0].copy(), title(names[0]), field=False)
+        return String(',"requestBody":{"content":{"application/json":{"schema":', sch, "}}", ',"required":true' if needed[0] else "", "}")
+    var props = String()
+    var required = String()
+    for k in range(len(names)):
+        props += String("," if k > 0 else "", quote(names[k]), ":", with_title(schemas[k].copy(), title(names[k])))
+        if needed[k]:
+            required += String("," if required.byte_length() > 0 else "", quote(names[k]))
     var name = String("Body_", op_id)
     var body = String('{"properties":{', props, '},"type":"object"')
     if required.byte_length() > 0:
@@ -4018,27 +4101,30 @@ def _json_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
     )
 
 
-def _body_schemas[T: AnyType](mut s: Schemas, mut props: String, mut required: String, mut single: String, mut optional: Bool, mut names: List[String]):
-    """`_body_names`' walk, with each input's schema: as a property (and in
-    `required` unless optional), and the last one's alone in `single`."""
+def _body_schemas[T: AnyType](
+    mut s: Schemas, mut names: List[String], mut schemas: List[String], mut needed: List[Bool], mut embed: Bool,
+    own: Bool = True, deps: Bool = True,
+):
+    """`_body_names`' walk, with each input's schema (untitled) and whether
+    it's required (not optional)."""
     comptime fields = reflect[T].field_names()
     comptime types = reflect[T].field_types()
-    comptime for i in range(reflect[T].field_count()):
-        comptime if conforms_to(types[i], Input):
-            comptime if types[i].source == _BODY:
-                var name = materialize[fields[i]]()
-                if name not in names:
-                    names.append(name.copy())
-                    comptime is_optional = kind[types[i].Value]() == K_OPTIONAL
-                    single = schema[types[i].Value](s)
-                    optional = is_optional
-                    props += String("," if props.byte_length() > 0 else "", quote(name), ":", with_title(single.copy(), title(name)))
-                    comptime if not is_optional:
-                        required += String("," if required.byte_length() > 0 else "", quote(name))
-    comptime for i in range(reflect[T].field_count()):
-        comptime if conforms_to(types[i], _Depending):
-            comptime if _with_inputs[types[i].Dep]():
-                _body_schemas[types[i].Dep](s, props, required, single, optional, names)
+    if own:
+        comptime for i in range(reflect[T].field_count()):
+            comptime if conforms_to(types[i], Input):
+                comptime if types[i].source == _BODY:
+                    var name = materialize[fields[i]]()
+                    comptime if types[i].embedded:
+                        embed = True
+                    if name not in names:
+                        names.append(name.copy())
+                        schemas.append(schema[types[i].Value](s))
+                        needed.append(kind[types[i].Value]() != K_OPTIONAL)
+    if deps:
+        comptime for i in range(reflect[T].field_count()):
+            comptime if conforms_to(types[i], _Depending):
+                comptime if _with_inputs[types[i].Dep]():
+                    _body_schemas[types[i].Dep](s, names, schemas, needed, embed)
 
 
 def _has_body[T: AnyType]() -> Bool:
@@ -4302,17 +4388,32 @@ def _file_schema[V: AnyType]() -> String:
     return _BINARY
 
 
-def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
-    """The requestBody of a route with Form or File inputs, its own or its
-    dependencies' (empty if it has neither): FastAPI's `Body_<operation id>`
-    component, urlencoded, or multipart when there are files."""
+def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas, extras: List[_Extra]) -> String:
+    """The requestBody of a route with Form or File inputs: its own, its
+    app and router dependencies', its dependencies' (empty if none has
+    any). FastAPI's `Body_<operation id>` component, urlencoded, or
+    multipart when there are files."""
+    var names = List[String]()
+    var schemas = List[String]()
+    var needed = List[Bool]()
+    var files = False
+    _form_fields[R](s, names, schemas, needed, files, deps=False)
+    for e in extras:
+        files = files or e.form_files
+        for k in range(len(e.form_doc_names)):
+            if e.form_doc_names[k] not in names:
+                names.append(e.form_doc_names[k].copy())
+                schemas.append(e.form_doc_schemas[k].copy())
+                needed.append(e.form_doc_required[k])
+    _form_fields[R](s, names, schemas, needed, files, own=False)
+    if len(names) == 0:
+        return String()
     var props = String()
     var required = String()
-    var files = False
-    var seen = List[String]()
-    _form_fields[R](s, props, required, files, seen)
-    if props.byte_length() == 0:
-        return String()
+    for k in range(len(names)):
+        props += String("," if k > 0 else "", quote(names[k]), ":", schemas[k])
+        if needed[k]:
+            required += String("," if required.byte_length() > 0 else "", quote(names[k]))
     var name = String("Body_", op_id)
     var body = String('{"properties":{', props, '},"type":"object"')
     if required.byte_length() > 0:
@@ -4326,9 +4427,12 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
     )
 
 
-def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: String, mut files: Bool, mut seen: List[String]):
+def _form_fields[R: AnyType](
+    mut s: Schemas, mut seen: List[String], mut schemas: List[String], mut needed: List[Bool], mut files: Bool,
+    own: Bool = True, deps: Bool = True,
+):
     """The form fields of R, then of its dependencies, depth-first, each
-    name once."""
+    name once: names (`seen`), schemas (titled), and whether required."""
     comptime names = reflect[R].field_names()
     comptime types = reflect[R].field_types()
     comptime for i in range(reflect[R].field_count()):
@@ -4336,7 +4440,7 @@ def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: St
         comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
             comptime if FT.source == _FORM or FT.source == _FILE:
                 var name = materialize[names[i]]()
-                if name not in seen:
+                if own and name not in seen:
                     seen.append(name)
                     var sch: String
                     comptime if FT.source == _FILE:
@@ -4349,14 +4453,14 @@ def _form_fields[R: AnyType](mut s: Schemas, mut props: String, mut required: St
                             var open = String(sch[byte = 0 : sch.byte_length() - 1])
                             sch = String(open, ',"format":', quote(FT.schema_format), "}")
                         sch = with_title(sch, title(name))
-                    props += String("," if props.byte_length() > 0 else "", quote(name), ":", sch)
-                    if _required[FT]():
-                        required += String("," if required.byte_length() > 0 else "", quote(name))
-    comptime for i in range(reflect[R].field_count()):
-        comptime FT = types[i]
-        comptime if conforms_to(FT, _Depending):
-            comptime if _with_inputs[FT.Dep]():
-                _form_fields[FT.Dep](s, props, required, files, seen)
+                    schemas.append(sch^)
+                    needed.append(_required[FT]())
+    if deps:
+        comptime for i in range(reflect[R].field_count()):
+            comptime FT = types[i]
+            comptime if conforms_to(FT, _Depending):
+                comptime if _with_inputs[FT.Dep]():
+                    _form_fields[FT.Dep](s, seen, schemas, needed, files)
 
 
 struct _SecurityDoc(Movable):
@@ -4486,8 +4590,8 @@ def _operation[R: _RouteMetadata](
         for k in range(len(jsons)):
             params += String("," if k > 0 else "", jsons[k])
         out += String(',"parameters":[', params, "]")
-    out += _form_body[R](op_id, s)
-    out += _json_body[R](op_id, s)
+    out += _form_body[R](op_id, s, extras)
+    out += _json_body[R](op_id, s, extras)
     out += String(',"responses":{"', R.status, '":{"description":"Successful Response"')
     comptime if R.status != 204 and R.status != 304:
         comptime if kind[R.Out]() == K_NONE:
@@ -4599,6 +4703,59 @@ struct ApiRouter[S: Copyable & Deinitable = NoState](Movable):
 
 
 comptime _RouteCheck = def(Int, Int, Bool, StringSpan) thin -> String
+comptime _RoutePlan = def(Int, Int) thin -> None
+"""A route's plan worked out: (the overrides or 0, its `_ApiRoute`)."""
+
+
+def _route_plan[R: AnyType](reg: Int, rec: Int):
+    """Route R's body and form plan, with its app and router dependencies
+    between its own inputs and its dependencies' (FastAPI's order), and
+    with the overrides (`reg`, or 0 for none), into its `_ApiRoute`."""
+    var r = Pointer[_ApiRoute, MutUntrackedOrigin](unsafe_from_address=rec)
+    var names = List[String]()
+    var embed = False
+    _body_names[R](names, embed, deps=False)
+    var forms = False
+    for e in r[].extras:
+        if reg == 0:
+            embed = embed or e.body_embed
+            for n in e.body_doc_names:
+                if n not in names:
+                    names.append(n.copy())
+            forms = forms or e.has_form
+        else:
+            # The heap holds them for the call (envelope rule 8).
+            var nb = unsafe_alloc[List[String]](1)
+            nb.unsafe_write(names.copy())
+            var eb = unsafe_alloc[Bool](1)
+            eb.unsafe_write(embed)
+            e.bodies(reg, Int(nb), Int(eb))
+            names = nb[].copy()
+            embed = eb[]
+            _destroy[List[String]](Int(nb))
+            _destroy[Bool](Int(eb))
+            forms = forms or e.forms(reg)
+    if reg == 0:
+        _body_names[R](names, embed, own=False)
+        forms = forms or _has_form[R]()
+    else:
+        _eff_body_names[R](reg, names, embed, own=False)
+        forms = forms or _eff_has_form_tree[R](reg)
+    r[].embed = embed or len(names) > 1
+    r[].bodied = len(names) > 0
+    r[].forms = forms
+
+
+def _route_rec(req: Request) -> Int:
+    """The request's route's `_ApiRoute` (`Api.endpoint`, when it has app
+    or router dependencies, or there are overrides), or 0."""
+    var p = req.param("*route")
+    if p.byte_length() == 1:
+        return Int(p.unsafe_ptr())
+    return 0
+
+
+comptime _ApiRoutePtr = Pointer[_ApiRoute, MutUntrackedOrigin]
 
 
 struct _ApiRoute(Copyable):
@@ -4614,7 +4771,13 @@ struct _ApiRoute(Copyable):
     var check: _RouteCheck
     var needs_async: _OvQuery
     var extras: List[_Extra]
-    """Its app and router dependencies (the request's `*extras`)."""
+    """Its app and router dependencies."""
+    var plan: _RoutePlan
+    var embed: Bool
+    """Its plan, with its app and router dependencies (and, from `start`,
+    the overrides): the body embedded, a JSON body, a form."""
+    var bodied: Bool
+    var forms: Bool
 
     def __init__(
         out self,
@@ -4626,6 +4789,7 @@ struct _ApiRoute(Copyable):
         check: _RouteCheck,
         needs_async: _OvQuery,
         var extras: List[_Extra],
+        plan: _RoutePlan,
     ):
         self.index = index
         self.name = name
@@ -4635,6 +4799,10 @@ struct _ApiRoute(Copyable):
         self.check = check
         self.needs_async = needs_async
         self.extras = extras^
+        self.plan = plan
+        self.embed = False
+        self.bodied = False
+        self.forms = False
 
 
 struct Api[S: Copyable & Deinitable = NoState](App):
@@ -4730,7 +4898,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
         var extras_wait = False
         for e in extras:
-            extras_wait = extras_wait or e.declared_async
+            extras_wait = extras_wait or e.declared_async or e.has_form
             for k in range(len(e.param_keys)):
                 if e.param_sources[k] == _PATH:
                     var name = String(e.param_keys[k][byte = 5:])
@@ -4739,7 +4907,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         var index = self.router.route_count()
         comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy()))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy(), _route_plan[R]))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
             if extras_wait:
@@ -4748,10 +4916,14 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             else:
                 self.router.route(method, router_pattern(path), _serve[R])
             # Served async instead if an override in it waits (`start`).
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), extras_wait, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy()))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), extras_wait, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R], extras.copy(), _route_plan[R]))
         while len(self._route_at) <= index:
             self._route_at.append(-1)
         self._route_at[index] = len(self._routes) - 1
+        ref added = self._routes[len(self._routes) - 1]
+        added.plan(0, Int(Pointer(to=added)))
+        if added.forms and added.bodied:
+            abort(String("mojo_http.api: ", reflect[R].base_name(), ", with its app and router dependencies, has both Form or File and Body inputs: its form is its body"))
         var doc = _SecurityDoc()
         for e in extras:
             for k in range(len(e.sec_names)):
@@ -4915,7 +5087,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             var reg = Int(Pointer(to=self._overrides))
             for k in range(len(self._routes)):
                 ref r = self._routes[k]
-                var waits = r.needs_async(reg)
+                r.plan(reg, Int(Pointer(to=r)))
+                if r.forms and r.bodied:
+                    abort(String("mojo_http.api: ", r.name, " (", r.path, "), with its overrides, has both Form or File and Body inputs: its form is its body"))
+                var waits = r.needs_async(reg) or r.forms
                 for e in r.extras:
                     waits = waits or e.waits(reg)
                 if not r.served_async and waits:
@@ -5005,6 +5180,6 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         var k = self.router.last_match
         if k >= 0 and k < len(self._route_at) and self._route_at[k] >= 0:
             ref r = self._routes[self._route_at[k]]
-            if len(r.extras) > 0:
-                req.add_param("*extras", span(Int(Pointer(to=r.extras)), 1))
+            if len(r.extras) > 0 or len(self._overrides) > 0:
+                req.add_param("*route", span(Int(Pointer(to=r)), 1))
         return ep

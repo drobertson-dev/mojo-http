@@ -7,7 +7,10 @@
 # still run; the document lists the route's own parameters, then theirs,
 # with the tags and prefixes concatenated; the snapshot rule (what was
 # registered before a route is added); an async router dependency serves
-# a synchronous route async; their cleanups run; overrides reach them.
+# a synchronous route async; their cleanups run; overrides reach them; a
+# JSON body in one joins the route's (embedded, theirs after the route's
+# own in the document), and a form in one is read (the route served
+# async).
 
 from std.ffi import _Global
 from std.testing import assert_equal, assert_true, TestSuite
@@ -16,9 +19,11 @@ from mojo_http.api import (
     Api,
     ApiRouter,
     AsyncResolver,
+    Body,
     Cleanup,
     Depends,
     Ending,
+    Form,
     HTTPException,
     Header,
     Query,
@@ -143,6 +148,48 @@ struct Held(Cleanup, Resolver):
 @fieldwise_init
 struct Out(Copyable):
     var text: String
+
+
+@fieldwise_init
+struct Note(Copyable):
+    var text: String
+
+
+struct Audit(Resolver):
+    """An app dependency with a JSON body."""
+
+    comptime Out = Int
+    var note: Body[Note]
+
+    def resolve(self) raises -> Int:
+        log(String("audit:", self.note.value.text))
+        return 0
+
+
+struct Signed(Resolver):
+    """A router dependency with a form."""
+
+    comptime Out = Int
+    var signature: Form[String]
+
+    def resolve(self) raises -> Int:
+        log(String("signed:", self.signature.value))
+        return 0
+
+
+struct PostItem(Route):
+    comptime Out = Out
+    var item: Body[Note]
+
+    def handle(self) raises -> Out:
+        return Out(self.item.value.text.copy())
+
+
+struct PostPlain(Route):
+    comptime Out = Out
+
+    def handle(self) raises -> Out:
+        return Out("posted")
 
 
 struct ReadX(Route):
@@ -347,6 +394,52 @@ def test_an_override_reaches_an_app_dependency() raises:
     finish(server)
     assert_equal(body(r), '{"text":"s0"}')
     assert_equal(take_log(), "allowed|shared|include|router|route|handler")
+
+
+def post(port: Int, target: StringSpan, content_type: StringSpan, data: StringSpan) -> String:
+    var req = String(
+        "POST ", target, " HTTP/1.1\r\nHost: t\r\nContent-Type: ", content_type, "\r\nContent-Length: ",
+        data.byte_length(), "\r\nConnection: close\r\n\r\n", data,
+    )
+    var rt = Runtime()
+    var s = rt.block_on(exchange(port, Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    return s
+
+
+def test_a_body_in_an_app_dependency() raises:
+    _ = take_log()
+    var api = Api(title="Bodies")
+    api.depends[Depends[Audit]]()
+    api.post[PostItem]("/items")
+    api.post[PostPlain]("/plain")
+    var server = serve(api^)
+    var both = post(server.port(), "/items", "application/json", '{"item": {"text": "i"}, "note": {"text": "n"}}')
+    var alone = post(server.port(), "/plain", "application/json", '{"text": "n2"}')
+    var doc = body(get(server.port(), "/openapi.json"))
+    finish(server)
+    # Beside the route's own, embedded; alone, the body.
+    assert_equal(body(both), '{"text":"i"}')
+    assert_equal(body(alone), '{"text":"posted"}')
+    assert_equal(take_log(), "audit:n|audit:n2")
+    var schema = String(doc[byte = doc.find('"Body_post_item_items_post"') :])
+    var item = schema.find('"item"')
+    var note = schema.find('"note"')
+    assert_true(item >= 0 and item < note, schema)
+
+
+def test_a_form_in_a_router_dependency() raises:
+    _ = take_log()
+    var api = Api(title="Forms")
+    var r = ApiRouter(prefix="/f")
+    r.depends[Depends[Signed]]()
+    r.post[PostPlain]("/p")
+    api.include(r^)
+    var server = serve(api^)
+    var resp = post(server.port(), "/f/p", "application/x-www-form-urlencoded", "signature=ana")
+    finish(server)
+    assert_equal(body(resp), '{"text":"posted"}')
+    assert_equal(take_log(), "signed:ana")
 
 
 def main() raises:
