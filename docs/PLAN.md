@@ -71,14 +71,13 @@ has only been measured on 4.
 
 In order:
 
-1. **Response compression, in Mojo.**
-   - gzip first: a deflate encoder (LZ77 with hash chains, Huffman
-     coding) and CRC-32.
-   - A `Compress` wrapper negotiating `Accept-Encoding`, with
-     `Vary: Accept-Encoding`, skipping small, already-encoded, ranged and
-     bodiless responses, and compressing streamed ones.
-   - Checked against Python's zlib, fuzzed, and measured with HttpArena's
-     `json-comp`. Brotli after.
+1. **Response compression, in Mojo: done** (`990353d`), but for brotli.
+   `mojo_http.compress` (deflate, gzip, CRC-32, inflate) is faster than
+   zlib at every level with output as small or smaller (`pixi run
+   compress-check`). `Compress` codes buffered responses whole and
+   streamed ones a send at a time, on HTTP/1.1 and HTTP/2
+   ([protocols](PROTOCOLS.md)). Brotli comes later, if a measurement
+   asks for it.
 2. **Static files at nginx's level.**
    - A per-worker cache of small files, revalidated by size and
      modification time.
