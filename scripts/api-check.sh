@@ -77,6 +77,19 @@ else
     tail -1 "$log" | sed 's/^/       /'
     failed=$((failed + 1))
 fi
+# The OAuth2 redirect page's script, run in Node with a fake window
+# (tests/api/redirect_check.mjs), when Node is installed.
+if command -v node >/dev/null 2>&1; then
+    if perl -e 'alarm 60; exec @ARGV' node tests/api/redirect_check.mjs "http://127.0.0.1:$PORT" >"$LOGS/redirect-check.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "redirect_check.mjs" "$(tail -1 "$LOGS/redirect-check.log")"
+    else
+        echo "FAIL redirect_check.mjs:"
+        grep -v '^ok' "$LOGS/redirect-check.log" | sed 's/^/       /'
+        failed=$((failed + 1))
+    fi
+else
+    echo "skip redirect_check.mjs                      (no node)"
+fi
 kill "$SERVER" 2>/dev/null
 [ -n "$REF" ] && kill "$REF" 2>/dev/null
 wait "$SERVER" 2>/dev/null

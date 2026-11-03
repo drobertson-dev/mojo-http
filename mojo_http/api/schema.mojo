@@ -349,19 +349,25 @@ def swagger_page(title: StringSpan, openapi_url: StringSpan, oauth2_redirect_url
     var t = html_escape(title)
     var redirect = String()
     if oauth2_redirect_url.byte_length() > 0:
-        redirect = String(" oauth2RedirectUrl: window.location.origin + ", quote(oauth2_redirect_url), ",")
+        redirect = String(" oauth2RedirectUrl: window.location.origin + ", _script_string(oauth2_redirect_url), ",")
     return String(
         "<!DOCTYPE html>\n<html>\n<head>\n",
         '<link type="text/css" rel="stylesheet" href="', SWAGGER_UI, '/swagger-ui.css">\n',
         "<title>", t, " - Swagger UI</title>\n</head>\n<body>\n",
         '<div id="swagger-ui"></div>\n',
         '<script src="', SWAGGER_UI, '/swagger-ui-bundle.js"></script>\n',
-        "<script>\nconst ui = SwaggerUIBundle({url: ", quote(openapi_url),
+        "<script>\nconst ui = SwaggerUIBundle({url: ", _script_string(openapi_url),
         ", dom_id: '#swagger-ui', layout: 'BaseLayout', deepLinking: true,",
         " showExtensions: true, showCommonExtensions: true,", redirect,
         " presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset]})\n",
         "</script>\n</body>\n</html>\n",
     )
+
+
+def _script_string(s: StringSpan) -> String:
+    """A JavaScript string literal safe inside a `<script>` element: JSON's,
+    with `<` escaped, so no `</script>` can end the element early."""
+    return quote(s).replace("<", "\\u003c")
 
 
 def oauth2_redirect_page() -> String:

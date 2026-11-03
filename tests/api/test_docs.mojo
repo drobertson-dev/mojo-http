@@ -1,7 +1,10 @@
 # The Swagger UI pages (mojo_http/api/schema.mojo): `/docs`, which tells
 # Swagger UI where its OAuth2 redirect page is, and that page,
 # `/docs/oauth2-redirect` (FastAPI's `swagger_ui_oauth2_redirect_url`),
-# served whenever `/docs` is; with "" for the URL, neither mentions it.
+# served whenever `/docs` is; with "" for the URL, neither mentions it; a
+# custom URL, served there; one that would end the script, escaped; no
+# `/docs`, no page. The page's script itself is run in Node by
+# tests/api/redirect_check.mjs (api-check).
 
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -128,6 +131,44 @@ def test_no_redirect_page() raises:
     var page = get(server.port(), "/docs/oauth2-redirect")
     finish(server)
     assert_true("oauth2RedirectUrl" not in body(docs), body(docs))
+    assert_equal(status(page), "404")
+
+
+def test_a_custom_redirect_url() raises:
+    var api = Api(title="Docs")
+    api.swagger_ui_oauth2_redirect_url = "/auth/back"
+    api.get[Hello]("/hello")
+    var server = HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    var docs = get(server.port(), "/docs")
+    var page = get(server.port(), "/auth/back")
+    var default = get(server.port(), "/docs/oauth2-redirect")
+    finish(server)
+    assert_true('oauth2RedirectUrl: window.location.origin + "/auth/back",' in body(docs), body(docs))
+    assert_equal(status(page), "200")
+    assert_equal(status(default), "404")
+
+
+def test_the_urls_stay_inside_the_script() raises:
+    """A URL that would end the script element early is escaped."""
+    var api = Api(title="Docs")
+    api.swagger_ui_oauth2_redirect_url = '/x"</script><b>'
+    api.get[Hello]("/hello")
+    var server = HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    var docs = body(get(server.port(), "/docs"))
+    finish(server)
+    assert_true('"/x\\"\\u003c/script>\\u003cb>"' in docs, docs)
+    assert_equal(docs.count("</script>"), 2, docs)  # the two elements' own
+
+
+def test_without_docs() raises:
+    var api = Api(title="Docs")
+    api.docs_url = ""
+    api.get[Hello]("/hello")
+    var server = HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    var docs = get(server.port(), "/docs")
+    var page = get(server.port(), "/docs/oauth2-redirect")
+    finish(server)
+    assert_equal(status(docs), "404")
     assert_equal(status(page), "404")
 
 
