@@ -21,15 +21,30 @@ LIB=$OUT/lib/mojo
 rm -rf "$OUT"
 mkdir -p "$LIB"
 cd "$ROOT"
+# Package the tracked sources (with any edits), not whatever else sits in the
+# tree: `mojo package` compiles every .mojo file it finds, a scratch file or
+# the ._ files macOS's tar adds to a copy.
+SRC=$OUT/src
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git ls-files -- mojo_http http_client http_app
+else
+    find mojo_http http_client http_app -name '*.mojo' ! -name '._*'
+fi | while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    mkdir -p "$SRC/$(dirname "$f")"
+    cp "$f" "$SRC/$f"
+done
 for p in mojo_http http_client http_app; do
-    mojo package "$p" -I "$ROOT" -o "$LIB/$p.mojoc" >"$OUT/$p.log" 2>&1 || {
+    mojo package "$SRC/$p" -I "$SRC" -o "$LIB/$p.mojoc" >"$OUT/$p.log" 2>&1 || {
         echo "FAIL packaging $p (see $OUT/$p.log)"
         exit 1
     }
 done
 {
     echo "mojo-http $(sed -n 's/^version = "\(.*\)"/\1/p' pixi.toml | head -1)"
-    echo "commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+    git diff --quiet HEAD -- mojo_http http_client http_app 2>/dev/null || [ "$COMMIT" = unknown ] || COMMIT="$COMMIT-dirty"
+    echo "commit $COMMIT"
     echo "compiler $(mojo --version 2>&1 | head -1)"
     echo "platform $(uname -s)-$(uname -m)"
     for f in "$LIB"/*.mojoc; do
