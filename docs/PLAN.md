@@ -18,7 +18,7 @@ each milestone's notes, measurements and decisions, in order.
 | 7: transport seam | Done: TCP and TLS behind one transport interface. HTTP/1.1 and HTTP/2 keep their own connection drivers |
 | 8: TLS 1.3 | Done: the protocol in Mojo on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK with indexed responses, flow control, streamed responses, abuse limits; h2spec 146/146 over TLS |
-| 10: application interface | Done: an `App` interface bound at compile time, async handlers, a router, graceful shutdown, on HTTP/1.1 and HTTP/2. The [portable contract](APP-CONTRACT.md) is shared with mojo-native-http (v1 agreed; v1.1 proposed) |
+| 10: application interface | Done: an `App` interface bound at compile time, async handlers, a router, graceful shutdown, on HTTP/1.1 and HTTP/2. The [portable contract](APP-CONTRACT.md) is shared with mojo-native-http (v1 agreed 2026-10-26; v1.1 and v1.2 agreed since) |
 | 11: production basics | Done: a connection cap, server statistics, a per-request hook, an access log, static files, a soak lane |
 | 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |

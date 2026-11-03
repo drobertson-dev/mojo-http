@@ -235,12 +235,12 @@ path parameters with `req.add_param(name, value)`; handlers read them with
     nothing at all: no 500. The connection closes, or the stream is
     already gone.
 
-### Client departure (v1.2, proposed 2026-11-01)
+### Client departure (v1.2, agreed 2026-11-01)
 
 The wording is mojo-native-http's (handoff 36), refining mojo-http's
-proposal (handoff 35). It becomes agreed once both cores pass A22.
-mojo-http implements it; mojo-native-http's native handlers are in
-progress.
+proposal (handoff 35). mojo-http adopted it with case A22 (handoff 37), and
+mojo-native-http's "Departure follow-through" (its CONTRACT-NOTES) marks it
+agreed, with its native handlers observing departure.
 
 - **Client departure.** Once an HTTP/1.1 request body has been consumed,
   observing peer input EOF or a connection failure requests cooperative
