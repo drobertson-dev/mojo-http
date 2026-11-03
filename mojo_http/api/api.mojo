@@ -64,8 +64,18 @@ from std.os import abort, remove
 from std.tempfile import NamedTemporaryFile
 from std.sys import stderr
 
-from mojo_http.http import App, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, Router
-from mojo_http.runtime.executor import spawn_raising
+from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
+from mojo_http.http.server import (
+    app_work_begin,
+    app_work_end,
+    app_work_track,
+    app_work_untrack,
+    cleanup_context,
+    close_cleanup_context,
+    worker_drain_deadline,
+)
+from mojo_http.runtime.executor import JoinHandle, current_executor, spawn, spawn_raising
+from mojo_http.runtime.ops import cancel_requested
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 
 from .json import (
@@ -431,27 +441,114 @@ trait SecurityScheme(_DependencyValue):
         ...
 
 
+@fieldwise_init
+struct Ending(Copyable):
+    """How the request ended, for a dependency's cleanup (FastAPI's code after
+    `yield`): a snapshot for the hook being called, rebuilt when a cleanup's
+    error replaces the response (handoffs 59-61)."""
+
+    var failed: Bool
+    """The handler, a dependency or a cleanup raised, the request failed
+    validation, or it was cancelled."""
+    var cancelled: Bool
+    """The client left, the stream was reset, or the server cancelled it."""
+    var status: Int
+    """An HTTPException's status, or 422 for validation; else 0 (success,
+    another error, cancellation)."""
+    var message: String
+    """The HTTPException's detail, or a diagnostic; "" on success."""
+    var committed: Bool
+    """The response's head has gone out (its status can't change)."""
+
+    @staticmethod
+    def success() -> Self:
+        return Self(False, False, 0, String(), False)
+
+
+struct CleanupContext(ImplicitlyCopyable, TrivialRegisterPassable):
+    """What an `AsyncCleanup` may wait on: `context()` is a `Context` for
+    sleeping and for outbound calls (`client.request(cleanup.context(),
+    request)`), live for this hook's call only. A request-scope cleanup's
+    waits end at its phase's deadline (`deadline_ns()`, the Api's
+    `cleanup_timeout_ms` from the phase's start; 0 for none) or when a
+    shutdown's grace period ends, cancelled; a function-scope one's are the
+    request's own. A copy, and every Context taken from it, goes stale when
+    the hook returns."""
+
+    var _context: Context
+
+    def __init__(out self, context: Context):
+        self._context = context
+
+    def cancelled(self) -> Bool:
+        return self._context.cancelled()
+
+    def deadline_ns(self) -> Int:
+        """The phase deadline (monotonic ns), or 0 for none: metadata, not an
+        outbound deadline (outbound through `context()` is capped by it)."""
+        return self._context.deadline_ns()
+
+    def context(self) -> Context:
+        return self._context
+
+
+trait Cleanup(_DependencyValue):
+    """A dependency with cleanup (FastAPI's dependency with `yield`): after
+    the request, `cleanup` gets the value it resolved to and how the request
+    ended. A request-scope one (the default) runs once the response has gone
+    out; `Depends[T, scope="function"]`, once the handler is done, before the
+    response does. A failing request runs both before its error response,
+    as FastAPI does. Cleanups run in reverse order of resolution, each once
+    per request, and only for dependencies that resolved. Raising while
+    nothing is committed replaces the response (an HTTPException's, else a
+    500); later, the error is reported. Returning keeps the ending: an error
+    can't be swallowed."""
+
+    def cleanup(self, value: Self.Out, ending: Ending) raises:
+        ...
+
+
+trait AsyncCleanup(_DependencyValue):
+    """A `Cleanup` whose `cleanup` waits (on its `CleanupContext`: a
+    connection returned over the network, say). On Mojo 1.2 it runs as a
+    task of its own, joined; a request-scope one runs in a task the server
+    supervises (after the response, or before a failing request's), even
+    when the client has left. The
+    value is taken by `ref`, in the conformance too (`ref value: Int`): with
+    a plain borrowed one, Mojo 1.2 can't build a generic call when the value
+    is register-passable (probes/crashers/c13)."""
+
+    __async def cleanup(self, ref value: Self.Out, ending: Ending, context: CleanupContext) raises:
+        ...
+
+
 trait _Depending(Input):
     comptime Dep: _DependencyValue
     comptime scoped: Bool
     """Whether it asks for scopes (a `Security` with some)."""
+    comptime lifetime: StaticString
+    """Its cleanup's scope: "request" (after the response; before a failing
+    request's) or "function" (after the handler)."""
 
     @staticmethod
     def own_scopes() -> List[String]:
         ...
 
 
-struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out](Copyable, _Depending):
+struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out, *, scope: StaticString = "request"](Copyable, _Depending):
     """A dependency's value: `T.resolve(req)` for a `Dependency`, `T` itself
     filled for `Inputs`, `T.resolve()` for a `Resolver`. Each dependency
     runs at most once per request; every `Depends` of it gets a copy of its
     value. (`V` is `T.Out`: a field typed `T.Out` directly doesn't build on
-    Mojo 1.2.)"""
+    Mojo 1.2.) `scope="function"` runs T's cleanup (`Cleanup`) once the
+    handler is done, before the response goes out; the same dependency at
+    both scopes resolves once for each."""
 
     comptime Value = Self.V
     comptime Dep = Self.T
     comptime source = _DEPENDS
     comptime scoped = False
+    comptime lifetime = Self.scope
     var value: Self.V
 
     def __init__(out self, var value: Self.V):
@@ -473,6 +570,7 @@ struct Security[T: _DependencyValue, *scopes: StaticString, V: Copyable & Deinit
     comptime Dep = Self.T
     comptime source = _DEPENDS
     comptime scoped = len(Self.scopes) > 0
+    comptime lifetime = "request"
     var value: Self.V
 
     def __init__(out self, var value: Self.V):
@@ -588,29 +686,16 @@ def _send_json(res: Response, body: StringSpan):
 
 
 def _send_error(res: Response, message: String, route: StringSpan):
-    """An exception from a dependency or a handler."""
-    if message.startswith(_MARK):
-        var rest = String(message[byte = _MARK.byte_length() :])
-        var sp = rest.find(" ")
-        var code = parse_int(rest[byte = 0 : max(sp, 0)])
-        var sp2 = rest.find(" ", sp + 1) if sp > 0 else -1
-        var count = parse_int(rest[byte = sp + 1 : max(sp2, sp + 1)]) if sp2 > 0 else Optional[Int](None)
-        if code and count and code.value() >= 200 and code.value() <= 999:
-            var at = sp2 + 1
-            var fields = List[String]()
-            for _ in range(2 * count.value()):
-                var colon = rest.find(":", at)
-                var n = parse_int(rest[byte = at : max(colon, at)]) if colon > at else Optional[Int](None)
-                if not n or colon + 1 + n.value() > rest.byte_length():
-                    break
-                fields.append(String(rest[byte = colon + 1 : colon + 1 + n.value()]))
-                at = colon + 1 + n.value()
-            if len(fields) == 2 * count.value():
-                res.status(code.value())
-                for k in range(count.value()):
-                    res.header(fields[2 * k], fields[2 * k + 1])
-                _send_json(res, String('{"detail":', quote(rest[byte = at :]), "}"))
-                return
+    """An exception from a dependency, a handler or a cleanup."""
+    var status = 0
+    var detail = String()
+    var fields = List[String]()
+    if _exception_parts(message, status, detail, fields):
+        res.status(status)
+        for k in range(len(fields) // 2):
+            res.header(fields[2 * k], fields[2 * k + 1])
+        _send_json(res, String('{"detail":', quote(detail), "}"))
+        return
     print("mojo_http.api: ", route, " raised: ", message, sep="", file=stderr)
     res.status(500)
     res.header("Content-Type", "text/plain; charset=utf-8")
@@ -625,6 +710,7 @@ def _serve[R: Route](req: Request, res: Response):
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
+    _function_phase(req, res)
 
 
 def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) -> Int:
@@ -662,6 +748,27 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
                 result = _fail_async[R](req, res, addr, String(e))
         else:
             result = _handle_now[R](req, res, addr)
+    # Function-scope cleanups, the async ones awaited (a route with one is
+    # always served here); a failing request's request-scope ones, before
+    # its error response; then the record handed over.
+    var rec = _cleanups(req, False)
+    if rec != 0:
+        var i = _next_hook(rec, True)
+        while i >= 0:
+            if _hook_async(rec, i):
+                var h = _start_function_hook(res, rec, i)
+                _ = __await h^.join_linked()
+                _function_hook_done(req, res, rec, i)
+            else:
+                _run_function_hook(req, res, rec, i)
+            i = _next_hook(rec, True)
+        if _early_async(rec):
+            var p = _early_phase_start(rec)
+            _ = __await p^.join()
+            _early_phase_done(req, res, rec)
+        else:
+            _early_request_hooks(req, res, rec)
+        _hand_over(rec)
     _close_spool(spool)
     return result
 
@@ -695,11 +802,15 @@ struct _Deps(Movable):
     var failed: Bool
     """A dependency raised, or the client left: `message` is the error."""
     var message: String
+    var retained: List[Bool]
+    """With `values`: kept for a cleanup (which frees it), not freed with the
+    rest."""
 
     def __init__(out self, spool: Int):
         self.names = List[StaticString]()
         self.scope_keys = List[String]()
         self.values = List[Int]()
+        self.retained = List[Bool]()
         self.ok = List[Bool]()
         self.checked = List[StaticString]()
         self.checked_ok = List[Bool]()
@@ -719,6 +830,7 @@ struct _Deps(Movable):
         self.names.append(name)
         self.scope_keys.append(scope_key^)
         self.values.append(addr)
+        self.retained.append(False)
         self.ok.append(addr != 0)
 
 
@@ -789,7 +901,14 @@ def _child_scopes[FT: _Depending](ctx: Int) -> String:
 
 
 def _scope_key[FT: _Depending](scopes: StringSpan) -> String:
-    """The scopes' part of the dependency's key: sorted, if it uses them."""
+    """The scopes' part of the dependency's key: sorted, if it uses them;
+    and a function-scope cleanup's lifetime (a separate resolution)."""
+    comptime if _has_cleanup[FT.Dep]() and FT.lifetime == "function":
+        return String(_scope_key_of[FT](scopes), "\x00function")
+    return _scope_key_of[FT](scopes)
+
+
+def _scope_key_of[FT: _Depending](scopes: StringSpan) -> String:
     comptime if _uses_scopes[FT]():
         if scopes.byte_length() == 0:
             return String()
@@ -894,6 +1013,7 @@ def _node[FT: _Depending](req: Request, res: Response, ctx: Int):
         comptime if conforms_to(D, Dependency):
             try:
                 _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
+                _register[FT](req, ctx, 0)
             except e:
                 _fail(ctx, String(e))
         elif conforms_to(D, SecurityScheme):
@@ -949,11 +1069,18 @@ def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
     comptime if conforms_to(D, Inputs):
         _store[FT](ctx, rebind_var[FT.Value](slot.unsafe_take_pointee()))
         slot.unsafe_free()
+        _register[FT](req, ctx, 0)
     elif conforms_to(D, Resolver):
+        var resolved = False
         try:
             _store[FT](ctx, rebind_var[FT.Value](Pointer[D, ImmUntrackedOrigin](unsafe_from_address=Int(slot))[].resolve()))
+            resolved = True
         except e:
             _fail(ctx, String(e))
+        comptime if _has_cleanup[D]():
+            if resolved:
+                _register[FT](req, ctx, Int(slot))  # the filled struct: the cleanup's `self`
+                return 0
         _destroy[D](Int(slot))
     else:
         return Int(slot)
@@ -979,6 +1106,7 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
                     try:
                         var value = __await d^.join_linked()
                         _store[FT](ctx, rebind_var[FT.Value](value^))
+                        _register[FT](req, ctx, 0)
                     except e:
                         _fail(ctx, String(e))
                 _leave(ctx)
@@ -992,9 +1120,10 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
                             try:
                                 var value = __await d^.join_linked()
                                 _store[FT](ctx, rebind_var[FT.Value](value^))
+                                _keep_node[FT](req, ctx, slot)
                             except e:
                                 _fail(ctx, String(e))
-                            _destroy[D](slot)
+                                _destroy[D](slot)
                 _leave(ctx)
             else:
                 _node[FT](req, res, ctx)
@@ -1030,12 +1159,592 @@ def _free_deps[T: AnyType](ctx: Int):
             var c = _deps(ctx)
             var k = _find[FT](ctx)
             if k >= 0 and c[].values[k] != 0:
-                _destroy[FT.Value](c[].values[k])
+                if not c[].retained[k]:
+                    _destroy[FT.Value](c[].values[k])
                 c[].values[k] = 0
             comptime if _with_inputs[FT.Dep]():
                 c[].scopes.append(_child_scopes[FT](ctx))
                 _free_deps[FT.Dep](ctx)
                 _leave(ctx)
+
+
+# ----------------------------------------------------------------- cleanup
+#
+# A dependency with cleanup (`Cleanup`, `AsyncCleanup`) that resolves keeps
+# its value, and a resolver its filled struct, in the request's `_Cleanups`
+# record (found by the request's "*cleanups" parameter), in order. The
+# record holds the worker (`app_work_begin`) from its first hook on.
+# - Function scope: once the handler is done (and its response built),
+#   before the response is committed, in reverse order (`_function_phase`
+#   for synchronous routes; `_serve_async`'s loop, which awaits the async
+#   ones, for the others).
+# - Request scope: once the handler has handed the record over AND the
+#   server has called `on_response` (whichever comes second starts it),
+#   in reverse order: inline when every hook is synchronous, else in a task
+#   the server supervises (`_request_phase`), each async hook with a fresh
+#   `cleanup_context`, all of them under one phase deadline.
+
+comptime _CleanupRun = def(Int, Int, Int) thin -> String
+"""A synchronous cleanup: (its `self`, its value, the `Ending`) -> its
+error, or ""."""
+comptime _CleanupSpawn = def(Int, Int, Int, Context, Int) thin -> JoinHandle[Int]
+"""An async cleanup, spawned as a task of its own: (its `self`, its value,
+the `Ending`, its context, where its error goes)."""
+comptime _Free = def(Int) thin -> None
+
+
+def _has_cleanup[D: AnyType]() -> Bool:
+    return conforms_to(D, Cleanup) or conforms_to(D, AsyncCleanup)
+
+
+@fieldwise_init
+struct _Hook(Copyable, Movable):
+    var function_scope: Bool
+    var is_async: Bool
+    var node: Int
+    """The cleanup's `self`: a resolver's filled struct, or the value."""
+    var value: Int
+    var run: _CleanupRun
+    var spawn: _CleanupSpawn
+    var free_node: _Free
+    var free_value: _Free
+    var done: Bool
+
+
+struct _Cleanups(Movable):
+    var hooks: List[_Hook]
+    var ending: Ending
+    var worker: Int
+    """The worker, held while the record lives (`app_work_begin`), or 0."""
+    var timeout_ms: Int
+    """The request phase's bound (the Api's `cleanup_timeout_ms`; 0: none)."""
+    var handed_over: Bool
+    """The handler is done (its function phase too)."""
+    var responded: Bool
+    """The server has called `on_response`."""
+    var deadline: Int
+    """The request phase's deadline (monotonic ns), once it starts; 0: none."""
+    var context: Context
+    """The running async hook's cleanup context."""
+    var request: Context
+    """The request's own: a function-scope async hook's."""
+    var error: String
+    """The running async hook's error, or "" (written by its task)."""
+    var early: Bool
+    """The request phase runs before the response: the request is failing,
+    and its error response, not yet sent, may be replaced (FastAPI's
+    order)."""
+    var replacement: String
+    """An early request phase's last cleanup error, to replace the response
+    with, or ""."""
+
+    def __init__(out self, timeout_ms: Int, request: Context):
+        self.hooks = List[_Hook]()
+        self.ending = Ending.success()
+        self.worker = 0
+        self.timeout_ms = timeout_ms
+        self.handed_over = False
+        self.responded = False
+        self.deadline = 0
+        self.context = request
+        self.request = request
+        self.error = String()
+        self.early = False
+        self.replacement = String()
+
+
+comptime _CleanupsPtr = Pointer[_Cleanups, MutUntrackedOrigin]
+
+
+def _record(addr: Int) -> _CleanupsPtr:
+    return _CleanupsPtr(unsafe_from_address=addr)
+
+
+def _cleanups(req: Request, create: Bool) -> Int:
+    """The request's record, or 0 (made, when `create`)."""
+    var p = req.param("*cleanups")
+    if p.byte_length() == 1:
+        return Int(p.unsafe_ptr())
+    if not create:
+        return 0
+    var t = req.param("*cleanup_ms")
+    var timeout = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(t.unsafe_ptr()))[] if t.byte_length() == 1 else 10000
+    var mem = unsafe_alloc[_Cleanups](1)
+    mem.unsafe_write(_Cleanups(timeout, req.context()))
+    var addr = Int(mem)
+    _record(addr)[].worker = app_work_begin(req)
+    req.add_param("*cleanups", span(addr, 1))
+    return addr
+
+
+def _no_free(addr: Int):
+    pass
+
+
+def _run_cleanup[FT: _Depending](node: Int, value: Int, ending: Int) -> String:
+    comptime D = FT.Dep
+    comptime if conforms_to(D, Cleanup):
+        try:
+            Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
+                Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
+                Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
+            )
+        except e:
+            return String(e)
+    return String()
+
+
+def _spawn_cleanup[FT: _Depending](node: Int, value: Int, ending: Int, context: Context, error: Int) -> JoinHandle[Int]:
+    return spawn(_cleanup_task[FT](node, value, ending, context, error))
+
+
+__async def _cleanup_task[FT: _Depending](node: Int, value: Int, ending: Int, context: Context, error: Int) -> Int:
+    """An async cleanup: its `cleanup` as a task of its own (Mojo 1.2 can't
+    await a raising function), joined linked (a cancellation of this task
+    reaches it); its error, if any, to `error`."""
+    comptime D = FT.Dep
+    comptime if conforms_to(D, AsyncCleanup):
+        var t = spawn_raising(
+            Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
+                Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
+                Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
+                CleanupContext(context),
+            )
+        )
+        try:
+            __await t^.join_linked()
+        except e:
+            _put_error(error, String(e))
+    return 0
+
+
+@no_inline
+def _put_error(addr: Int, var message: String):
+    Pointer[String, MutUntrackedOrigin](unsafe_from_address=addr)[] = message^
+
+
+@no_inline
+def _register[FT: _Depending](req: Request, ctx: Int, node: Int):
+    """The dependency just stored resolved: if it has a cleanup, keep its
+    value (and `node`, a resolver's filled struct, when not 0) for it."""
+    comptime D = FT.Dep
+    comptime if _has_cleanup[D]():
+        comptime assert not (conforms_to(D, Cleanup) and conforms_to(D, AsyncCleanup)), "mojo_http.api: a dependency has one kind of cleanup, Cleanup or AsyncCleanup"
+        var c = _deps(ctx)
+        var k = len(c[].values) - 1
+        c[].retained[k] = True
+        var value = c[].values[k]
+        var rec = _cleanups(req, True)
+        var free_node: _Free = _no_free
+        if node != 0:
+            free_node = _destroy[D]
+        _record(rec)[].hooks.append(
+            _Hook(
+                FT.lifetime == "function",
+                conforms_to(D, AsyncCleanup),
+                node if node != 0 else value,
+                value,
+                _run_cleanup[FT],
+                _spawn_cleanup[FT],
+                free_node,
+                _destroy[FT.Value],
+                False,
+            )
+        )
+
+
+@no_inline
+def _keep_node[FT: _Depending](req: Request, ctx: Int, slot: Int):
+    """An async resolver resolved: its filled struct is its cleanup's `self`
+    if it has one, else freed."""
+    comptime if _has_cleanup[FT.Dep]():
+        _register[FT](req, ctx, slot)
+    else:
+        _destroy[FT.Dep](slot)
+
+
+def _exception_parts(message: String, mut status: Int, mut detail: String, mut fields: List[String]) -> Bool:
+    """An HTTPException's status, fields and detail from its error text."""
+    if not message.startswith(_MARK):
+        return False
+    var rest = String(message[byte = _MARK.byte_length() :])
+    var sp = rest.find(" ")
+    var code = parse_int(rest[byte = 0 : max(sp, 0)])
+    var sp2 = rest.find(" ", sp + 1) if sp > 0 else -1
+    var count = parse_int(rest[byte = sp + 1 : max(sp2, sp + 1)]) if sp2 > 0 else Optional[Int](None)
+    if not code or not count or code.value() < 200 or code.value() > 999:
+        return False
+    var at = sp2 + 1
+    fields.clear()
+    for _ in range(2 * count.value()):
+        var colon = rest.find(":", at)
+        var n = parse_int(rest[byte = at : max(colon, at)]) if colon > at else Optional[Int](None)
+        if not n or colon + 1 + n.value() > rest.byte_length():
+            return False
+        fields.append(String(rest[byte = colon + 1 : colon + 1 + n.value()]))
+        at = colon + 1 + n.value()
+    status = code.value()
+    detail = String(rest[byte = at :])
+    return True
+
+
+def _described(message: String) -> String:
+    """An error as a report shows it: an HTTPException's status and detail,
+    or the error's text."""
+    var status = 0
+    var detail = String()
+    var fields = List[String]()
+    if _exception_parts(message, status, detail, fields):
+        return String("HTTPException(", status, ", ", quote(detail), ")")
+    return message
+
+
+def _ending_of(message: String, cancelled: Bool, committed: Bool) -> Ending:
+    """The ending an error makes: an HTTPException's status and detail, or
+    status 0 and the error's text."""
+    if cancelled:
+        return Ending(True, True, 0, String("cancelled"), committed)
+    var status = 0
+    var detail = String()
+    var fields = List[String]()
+    if _exception_parts(message, status, detail, fields):
+        return Ending(True, False, status, detail^, committed)
+    return Ending(True, False, 0, message, committed)
+
+
+def _note(req: Request, var ending: Ending):
+    """The request's outcome so far, for its cleanups (if it has any)."""
+    var rec = _cleanups(req, False)
+    if rec != 0:
+        _record(rec)[].ending = ending^
+
+
+def _next_hook(rec: Int, function_scope: Bool) -> Int:
+    """The next cleanup to run (the latest registered still to run), or -1."""
+    var r = _record(rec)
+    var i = len(r[].hooks) - 1
+    while i >= 0:
+        if not r[].hooks[i].done and r[].hooks[i].function_scope == function_scope:
+            return i
+        i -= 1
+    return -1
+
+
+def _hook_async(rec: Int, i: Int) -> Bool:
+    return _record(rec)[].hooks[i].is_async
+
+
+def _hook_done(rec: Int, i: Int):
+    """A cleanup ran: its value (and node) go."""
+    var r = _record(rec)
+    ref h = r[].hooks[i]
+    h.done = True
+    if h.node != h.value:
+        h.free_node(h.node)
+    h.free_value(h.value)
+
+
+def _cleanup_failed_early(req: Request, res: Response, rec: Int, error: String):
+    """A function-scope cleanup raised: while nothing is committed (and the
+    request isn't cancelled), its error replaces the response; the ending
+    changes either way."""
+    var r = _record(rec)
+    var committed = res.committed()
+    var cancelled = req.context().cancelled()
+    if not committed and not cancelled:
+        res.reset()
+        _send_error(res, error, "a dependency's cleanup")
+    else:
+        print("mojo_http.api: a dependency's cleanup raised: ", _described(error), sep="", file=stderr)
+    r[].ending = _ending_of(error, cancelled, committed)
+
+
+def _cleanup_failed_late(rec: Int, error: String):
+    """A request-scope cleanup raised. Before a failing request's response
+    (an early phase), its error is the one to send; after the response,
+    it's reported. The later cleanups see it in their ending either way."""
+    var r = _record(rec)
+    if r[].early:
+        r[].replacement = error.copy()
+        r[].ending = _ending_of(error, False, False)
+        return
+    print("mojo_http.api: a dependency's cleanup raised after the response: ", _described(error), sep="", file=stderr)
+    r[].ending = _ending_of(error, False, r[].ending.committed)
+
+
+@no_inline
+def _run_function_hook(req: Request, res: Response, rec: Int, i: Int):
+    """A synchronous cleanup before the response: a function-scope one, or
+    a failing request's request-scope one."""
+    var r = _record(rec)
+    r[].ending.committed = res.committed()
+    ref h = r[].hooks[i]
+    var error = h.run(h.node, h.value, Int(Pointer(to=r[].ending)))
+    _hook_done(rec, i)
+    if error.byte_length() > 0:
+        _cleanup_failed_early(req, res, rec, error)
+
+
+@no_inline
+def _start_function_hook(res: Response, rec: Int, i: Int) -> JoinHandle[Int]:
+    """A function-scope async cleanup, spawned: its context is the
+    request's own (cancelled with it)."""
+    var r = _record(rec)
+    r[].ending.committed = res.committed()
+    r[].error = String()
+    ref h = r[].hooks[i]
+    return h.spawn(h.node, h.value, Int(Pointer(to=r[].ending)), r[].request, Int(Pointer(to=r[].error)))
+
+
+@no_inline
+def _function_hook_done(req: Request, res: Response, rec: Int, i: Int):
+    _hook_done(rec, i)
+    var error = _record(rec)[].error.copy()
+    if error.byte_length() > 0:
+        _cleanup_failed_early(req, res, rec, error)
+
+
+@no_inline
+def _function_phase(req: Request, res: Response):
+    """A synchronous route's function-scope cleanups, then, if the request
+    is failing, its request-scope ones (it has no async one: a route with
+    one is served async), then the record handed over."""
+    var rec = _cleanups(req, False)
+    if rec == 0:
+        return
+    var i = _next_hook(rec, True)
+    while i >= 0:
+        _run_function_hook(req, res, rec, i)
+        i = _next_hook(rec, True)
+    _early_request_hooks(req, res, rec)
+    _hand_over(rec)
+
+
+def _failing(rec: Int) -> Bool:
+    """The request failed (not cancelled): an error response is ready, not
+    sent. Its request-scope cleanups then run before it, and may replace
+    it: FastAPI's order, where an error passes through every dependency's
+    exit before its handler answers (handoff 62)."""
+    var r = _record(rec)
+    return r[].ending.failed and not r[].ending.cancelled
+
+
+def _early_async(rec: Int) -> Bool:
+    """A failing request has an async request-scope cleanup still to run."""
+    if not _failing(rec):
+        return False
+    var r = _record(rec)
+    for k in range(len(r[].hooks)):
+        if not r[].hooks[k].done and not r[].hooks[k].function_scope and r[].hooks[k].is_async:
+            return True
+    return False
+
+
+@no_inline
+def _early_request_hooks(req: Request, res: Response, rec: Int):
+    """A failing request's synchronous request-scope cleanups, before its
+    response (none of them async: `_early_async` said so)."""
+    if not _failing(rec):
+        return
+    var i = _next_hook(rec, False)
+    while i >= 0:
+        _run_function_hook(req, res, rec, i)
+        i = _next_hook(rec, False)
+
+
+@no_inline
+def _early_phase_start(rec: Int) -> JoinHandle[Int]:
+    """A failing request's request-scope cleanups, async ones among them, as
+    the request phase's supervised task, run before the response: joined
+    unlinked, so the client leaving doesn't cancel them (their contexts are
+    their own, as after the response)."""
+    _record(rec)[].early = True
+    return spawn(_request_phase(rec))
+
+
+@no_inline
+def _early_phase_done(req: Request, res: Response, rec: Int):
+    """The early phase is over: its last error, if any, replaces the
+    response."""
+    var r = _record(rec)
+    r[].early = False
+    if r[].replacement.byte_length() > 0:
+        var error = r[].replacement.copy()
+        r[].replacement = String()
+        _cleanup_failed_early(req, res, rec, error)
+
+
+@no_inline
+def _hand_over(rec: Int):
+    """The handler is done: the request phase starts if the server is done
+    with the request too, else at `on_response`."""
+    var r = _record(rec)
+    r[].handed_over = True
+    if r[].responded:
+        _start_request_phase(rec)
+
+
+@no_inline
+def _responded(rec: Int, info: ResponseInfo):
+    """The server is done with the request (`Api.on_response`)."""
+    var r = _record(rec)
+    r[].responded = True
+    r[].ending.committed = info.status != 0
+    if not info.complete and not r[].ending.failed:
+        # The response didn't get out whole: the client left, or the
+        # connection failed or was cancelled.
+        r[].ending = Ending(True, True, 0, String("cancelled"), info.status != 0)
+    if r[].handed_over:
+        _start_request_phase(rec)
+
+
+@no_inline
+def _start_request_phase(rec: Int):
+    """Request-scope cleanups: inline when none waits, else in a supervised
+    task."""
+    var r = _record(rec)
+    var any_async = False
+    for k in range(len(r[].hooks)):
+        if not r[].hooks[k].done and not r[].hooks[k].function_scope and r[].hooks[k].is_async:
+            any_async = True
+    if not any_async or r[].worker == 0:
+        var i = _next_hook(rec, False)
+        while i >= 0:
+            if _hook_async(rec, i):
+                # No worker to supervise it: never expected (a record is made
+                # while its request is live), so reported, not run.
+                _cleanup_failed_late(rec, String("an async cleanup had no worker to run on"))
+                _hook_done(rec, i)
+            else:
+                _run_request_hook(rec, i)
+            i = _next_hook(rec, False)
+        _free_cleanups(rec)
+        return
+    spawn(_request_phase(rec)).detach()
+
+
+@no_inline
+def _run_request_hook(rec: Int, i: Int):
+    var r = _record(rec)
+    ref h = r[].hooks[i]
+    var error = h.run(h.node, h.value, Int(Pointer(to=r[].ending)))
+    _hook_done(rec, i)
+    if error.byte_length() > 0:
+        _cleanup_failed_late(rec, error)
+
+
+@no_inline
+def _phase_begin(rec: Int):
+    """The request phase's task starts: supervised, its deadline fixed now
+    (shortened by a shutdown's grace deadline)."""
+    var r = _record(rec)
+    var live = app_work_track(r[].worker)
+    var now = current_executor()[].now()
+    r[].deadline = now + r[].timeout_ms * 1_000_000 if r[].timeout_ms > 0 else 0
+    var grace = worker_drain_deadline(r[].worker)
+    if grace > 0 and (r[].deadline == 0 or grace < r[].deadline):
+        r[].deadline = grace
+    if not live:
+        r[].deadline = 1  # the grace period has ended: every wait is cancelled
+
+
+@no_inline
+def _start_request_hook(rec: Int, i: Int) -> JoinHandle[Int]:
+    """A request-scope async cleanup, spawned with a fresh cleanup context
+    under the phase deadline (expired already once the phase is cancelled)."""
+    var r = _record(rec)
+    var deadline = r[].deadline
+    if cancel_requested():
+        deadline = 1
+    r[].context = cleanup_context(r[].worker, deadline)
+    r[].error = String()
+    ref h = r[].hooks[i]
+    return h.spawn(h.node, h.value, Int(Pointer(to=r[].ending)), r[].context, Int(Pointer(to=r[].error)))
+
+
+@no_inline
+def _request_hook_done(rec: Int, i: Int):
+    var r = _record(rec)
+    close_cleanup_context(r[].worker, r[].context)
+    _hook_done(rec, i)
+    var error = r[].error.copy()
+    if error.byte_length() > 0:
+        _cleanup_failed_late(rec, error)
+
+
+__async def _request_phase(rec: Int) -> Int:
+    """The request-scope cleanups, in reverse order, the async ones awaited
+    (a cancellation of this task reaches theirs). Ints only across waits."""
+    _phase_begin(rec)
+    var i = _next_hook(rec, False)
+    while i >= 0:
+        if _hook_async(rec, i):
+            var h = _start_request_hook(rec, i)
+            _ = __await h^.join_linked()
+            _request_hook_done(rec, i)
+        else:
+            _run_request_hook(rec, i)
+        i = _next_hook(rec, False)
+    _phase_end(rec)
+    return 0
+
+
+@no_inline
+def _phase_end(rec: Int):
+    """After the response, the record goes. Before it (an early phase), the
+    request still has it: only this task's supervision ends."""
+    var r = _record(rec)
+    if r[].early:
+        app_work_untrack(r[].worker)
+    else:
+        _free_cleanups(rec)
+
+
+@no_inline
+def _free_cleanups(rec: Int):
+    """Every cleanup has run: the record goes, and its hold on the worker
+    (which may free the worker's context: nothing of it is used after)."""
+    var r = _record(rec)
+    for k in range(len(r[].hooks)):
+        if not r[].hooks[k].done:
+            _hook_done(rec, k)
+    var worker = r[].worker
+    _destroy[_Cleanups](rec)
+    if worker != 0:
+        app_work_end(worker)
+
+
+def _async_cleanup[T: AnyType]() -> Bool:
+    """Whether an async cleanup is in T's dependency tree. Its route is then
+    served async: a function-scope one is awaited before the response, and
+    so is a request-scope one when the request fails."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            comptime FT = types[i]
+            comptime if conforms_to(FT.Dep, AsyncCleanup):
+                return True
+            comptime if _with_inputs[FT.Dep]():
+                comptime if _async_cleanup[FT.Dep]():
+                    return True
+    return False
+
+
+def _lifetimes_ok[T: AnyType, under_request: Bool]() -> Bool:
+    """No request-scope cleanup depends (through any dependency) on a
+    function-scope one: its value would be cleaned up first (handoff 59;
+    FastAPI checks direct uses only)."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            comptime FT = types[i]
+            comptime cleans = _has_cleanup[FT.Dep]()
+            comptime if under_request and cleans and FT.lifetime == "function":
+                return False
+            comptime if _with_inputs[FT.Dep]():
+                comptime if not _lifetimes_ok[FT.Dep, under_request or (cleans and FT.lifetime == "request")]():
+                    return False
+    return True
 
 
 @no_inline
@@ -1065,7 +1774,9 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
     if c[].failed or req.context().cancelled():
         _free_deps[R](ctx)
         if req.context().cancelled():
+            _note(req, Ending(True, True, 0, String("cancelled"), False))
             return ERR_CANCELLED
+        _note(req, _ending_of(c[].message, False, False))
         _send_error(res, c[].message, reflect[R].base_name())
         return 0
     var slot = unsafe_alloc[R](1)
@@ -1075,6 +1786,7 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
     except e:
         _free_deps[R](ctx)
         slot.unsafe_free()
+        _note(req, _ending_of(String(e), False, False))
         _send_error(res, String(e), reflect[R].base_name())
         return 0
     if not complete or len(c[].errors) > 0:
@@ -1082,7 +1794,9 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
         _free_deps[R](ctx)
         slot.unsafe_free()
         res.status(422)
-        _send_json(res, detail_json(c[].errors))
+        var detail = detail_json(c[].errors)
+        _note(req, Ending(True, False, 422, detail.copy(), False))
+        _send_json(res, detail)
         return 0
     _free_deps[R](ctx)
     res.status(R.status)
@@ -1123,6 +1837,7 @@ def _finish_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, var
     _free_route[R](addr)
     if req.context().cancelled():
         _ = out^
+        _note(req, Ending(True, True, 0, String("cancelled"), False))
         return ERR_CANCELLED
     comptime if R.status == 204 or R.status == 304:
         _ = out^
@@ -1138,7 +1853,9 @@ def _fail_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, messa
     """An async handler raised: its HTTPException, or a 500."""
     _free_route[R](addr)
     if req.context().cancelled():
+        _note(req, Ending(True, True, 0, String("cancelled"), False))
         return ERR_CANCELLED
+    _note(req, _ending_of(message, False, False))
     _send_error(res, message, reflect[R].base_name())
     return 0
 
@@ -2793,6 +3510,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     """The most bytes a multipart body may have on a route with File
     inputs, which is streamed (not bounded by the server's `max_body`):
     1 GiB. Past it, 413."""
+    var cleanup_timeout_ms: Int
+    """How long a request's request-scope cleanups may wait, together, from
+    the start of their phase (`CleanupContext`): 10 s. 0: no bound (a
+    shutdown's grace period still ends them)."""
     var _ops: List[String]
     """Three strings per route: document path, method, operation."""
     var _scheme_names: List[String]
@@ -2816,6 +3537,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.openapi_url = "/openapi.json"
         self.docs_url = "/docs"
         self.max_upload = 1 << 30
+        self.cleanup_timeout_ms = 10000
         self._ops = List[String]()
         self._scheme_names = List[String]()
         self._scheme_entries = List[String]()
@@ -2837,7 +3559,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
-        comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]():
+        comptime if not _lifetimes_ok[R, False]():
+            abort(String("mojo_http.api: ", reflect[R].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+        comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
@@ -2960,10 +3684,18 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self._document = self.openapi()
         self._page = swagger_page(self.title, self.openapi_url)
 
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        """The server is done with a request: its request-scope cleanups
+        start (if its handler is done too)."""
+        var rec = _cleanups(req, False)
+        if rec != 0:
+            _responded(rec, info)
+
     def endpoint(mut self, req: Request) -> Endpoint:
         comptime if reflect[Self.S].name() != reflect[NoState].name():
             req.add_param("*state", span(Int(Pointer(to=self.state)), 0))
         req.add_param("*upload", span(Int(Pointer(to=self.max_upload)), 0))
+        req.add_param("*cleanup_ms", span(Int(Pointer(to=self.cleanup_timeout_ms)), 1))
         if self.openapi_url.byte_length() > 0:
             var p = req.path()
             if p == self.openapi_url:

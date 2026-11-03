@@ -24,6 +24,11 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the auth suite: tests/api/auth_server.mojo against
         tests/api/fastapi_auth_app.py (fastapi_auth_expected.json):
         security schemes, the token form, scopes, the document's security
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite cleanup
+        the cleanup suite: tests/api/cleanup_server.mojo against
+        tests/api/fastapi_cleanup_app.py (fastapi_cleanup_expected.json):
+        dependencies with yield, each request followed by the log of what
+        its cleanups saw
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -396,11 +401,46 @@ DIFFERENT_AUTH = {
     ),
 }
 
+# The cleanup suite (--suite cleanup): tests/api/cleanup_server.mojo against
+# tests/api/fastapi_cleanup_app.py (fastapi_cleanup_expected.json). Each
+# request is followed by GET /log: the cleanups' order and what each one saw
+# (ok, a status, error), once they have all run, then forgotten.
+CLEANUP_REQUESTS = [
+    ("ok, in reverse order, once each", "/ok"),
+    ("the same dependency at both scopes", "/scopes"),
+    ("an HTTPException seen by each", "/teapot"),
+    ("translated at function scope", "/boom"),
+    ("translated at request scope", "/boom-late"),
+    ("translated by an async one", "/boom-async"),
+    ("an unhandled error", "/crash"),
+    ("a commit failing after success", "/commit"),
+    ("validation after setup", "/invalid"),
+    ("a failed setup", "/setup-fails"),
+    ("async, request scope", "/pooled"),
+    ("async, function scope", "/pooled-early"),
+    ("raising after the response", "/late"),
+    ("an error a cleanup would swallow", "/swallowed"),
+]
+CLEANUP_CASES = [("start", "GET", "/log", {}, None)]
+for _name, _path in CLEANUP_REQUESTS:
+    CLEANUP_CASES += [(_name, "GET", _path, {}, None), (_name + ", log", "GET", "/log", {}, None)]
+
+# The cleanup suite's deliberate differences.
+DIFFERENT_CLEANUP = {
+    "an error a cleanup would swallow": (
+        lambda want: {**{k: v for k, v in want.items() if k != "body"},
+                      "status": 418, "content-type": "application/json", "json": {"detail": "teapot"}},
+        "returning from a cleanup keeps the ending: the error can't be swallowed. FastAPI answers 500"
+        " (\"Response not awaited\"), an accident of yield",
+    ),
+}
+
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
     "deps": (DEP_CASES, "fastapi_deps_expected.json"),
     "auth": (AUTH_CASES, "fastapi_auth_expected.json"),
+    "cleanup": (CLEANUP_CASES, "fastapi_cleanup_expected.json"),
 }
 
 
@@ -523,7 +563,12 @@ def main():
         if want.get("allow"):
             want["allow"] = methods(want["allow"])
         note = ""
-        different = {id(INPUT_CASES): DIFFERENT_INPUTS, id(DEP_CASES): DIFFERENT_DEPS, id(AUTH_CASES): DIFFERENT_AUTH}.get(id(cases), DIFFERENT)
+        different = {
+            id(INPUT_CASES): DIFFERENT_INPUTS,
+            id(DEP_CASES): DIFFERENT_DEPS,
+            id(AUTH_CASES): DIFFERENT_AUTH,
+            id(CLEANUP_CASES): DIFFERENT_CLEANUP,
+        }.get(id(cases), DIFFERENT)
         if name in different and "--exact" not in args:
             change = different[name][0]
             want = change(json.loads(json.dumps(want))) if callable(change) else {**want, **change}

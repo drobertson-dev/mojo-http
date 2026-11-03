@@ -436,6 +436,85 @@ struct ListItems(Route):
 - **Not yet:** a JSON `Body` input in a dependency (a route's body is its
   own), which doesn't compile.
 
+**Cleanup** is FastAPI's dependency with `yield`: a dependency that also
+conforms to `Cleanup` (or `AsyncCleanup`) gets its value back after the
+request, with how the request ended.
+
+```mojo
+struct Session(Resolver, Cleanup):
+    comptime Out = Connection
+    var pool: State[Pool]
+
+    def resolve(self) raises -> Connection:
+        return self.pool[].acquire()
+
+    def cleanup(self, value: Connection, ending: Ending) raises:
+        value.release()
+        if ending.failed and ending.status == 0:
+            raise HTTPException(409, "conflict")   # replaces the 500
+
+
+struct Upstream(Resolver, AsyncCleanup):           # a cleanup that waits
+    comptime Out = Int
+    ...
+    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+        _ = __await client.request(context.context(), goodbye)
+
+
+struct Transfer(Route):
+    comptime Out = Receipt
+    var db: Depends[Session]                       # request scope
+    var tx: Depends[Txn, scope="function"]         # before the response
+    ...
+```
+
+- **When:**
+  - A request-scope cleanup (the default) runs once the response has gone
+    out, even when the client has left.
+  - `Depends[T, scope="function"]` runs once the handler is done, before
+    the response.
+  - On a failing request (an HTTPException, another error, a 422), every
+    cleanup runs before the error response, which each may replace, as in
+    FastAPI.
+- **Order:** reverse order of setup within each scope, function scope
+  first. Each cleanup runs once per request (a dependency used twice is
+  cleaned up once), and only for dependencies that resolved: one that
+  raised isn't, though its resolved dependencies are.
+- **`Ending`:**
+  - `failed`, `cancelled` (the client left, or the server cancelled the
+    request) and `committed` (the response's head has gone out);
+  - `status`: an HTTPException's, or 422; 0 for another error;
+  - `message`: its detail, or the error's text.
+- **Errors:**
+  - Raising before anything is committed replaces the response: an
+    HTTPException's status, detail and headers, else a 500. So a
+    function-scope commit that fails turns a success into its error.
+  - After the response, the error is reported on stderr. Either way, the
+    later cleanups see it in their `Ending`.
+  - Returning keeps the ending: an error can't be swallowed. (FastAPI
+    answers 500 when a dependency swallows one, an accident of `yield`.)
+- **Async cleanups** (`AsyncCleanup`) wait on their `CleanupContext`:
+  - `context.context()` is a `Context` for sleeping and for outbound calls
+    (`http_app.outbound`'s `client.request(context.context(), request)`).
+  - A request-scope one's waits end, cancelled, at the phase's deadline:
+    `cleanup_timeout_ms` (the `Api`'s, 10000 by default, 0 for none),
+    counted once from the phase's start. A shutdown's grace period also
+    ends them, whichever comes first. An outbound call's own earlier
+    deadline still ends it first (ERR_TIMED_OUT).
+  - A function-scope one's waits are the request's own.
+  - The context, and every copy of it, goes stale when its call returns.
+  - A route with an async cleanup is served async.
+  - Mojo 1.2 needs `ref value` in the conformance:
+    `__async def cleanup(self, ref value: Int, ...)`. A plain borrowed
+    value fails to build when its type is register-passable (finding C19).
+- **Lifetimes:** a request-scope cleanup can't depend, directly or through
+  other dependencies, on a function-scope one, which would be cleaned up
+  first. `add` refuses such a route. FastAPI only checks direct uses.
+- **Two scopes, two values:** the same dependency at both scopes resolves
+  twice, as in FastAPI.
+- **A graceful shutdown waits** for the cleanups still running, within its
+  grace period.
+
 **`HTTPException(status, detail, headers=[...])`** sends those fields with
 its response, as FastAPI's `headers=` does.
 
@@ -685,6 +764,23 @@ A fourth, **auth** (`--suite auth`, 44 requests), checks
 - two schemes on one route;
 - the document's `security` and `securitySchemes`.
 
+A fifth, **cleanup** (`--suite cleanup`, 29 requests), checks
+[tests/api/cleanup_server.mojo](../tests/api/cleanup_server.mojo) against
+[tests/api/fastapi_cleanup_app.py](../tests/api/fastapi_cleanup_app.py).
+Each request is followed by `GET /log`, which returns what each cleanup saw
+once every cleanup has run. The cases:
+- the order and once-only rule at both scopes;
+- an HTTPException;
+- errors translated at function scope, at request scope, and by an async
+  cleanup;
+- an unhandled error;
+- a commit that fails after success;
+- validation after setup;
+- a failed setup;
+- async cleanups at both scopes;
+- an error raised after the response;
+- an error a cleanup would swallow.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -710,6 +806,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | a dependency used twice in a route's tree, with an error | the error once per use | the error once: a dependency is checked once per request |
 | `Authorization: Bearer` with no token, for `OAuth2PasswordBearer` | the token "" (200) | 401, as FastAPI's `HTTPBearer` answers it (None with `auto_error=False`) |
 | `security` of a route with two required schemes, or a required and an optional one | each scheme an alternative (either one would do) | the required ones ANDed, each optional one beside them: what the route enforces |
+| a dependency with `yield` that catches the error and doesn't raise again | 500 (`FastAPIError`: "Response not awaited") | the error's own response: returning from a cleanup keeps the ending |
 
 ## The same API on mojo-native-http
 
@@ -731,6 +828,7 @@ it too. What the two share, as of 2026-11-02:
 | `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
 | The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
 | `pattern` as Pydantic's regular expressions, on inputs and `Field` | yes (2026-11-03) | agreed (handoffs 59-60): the shared corpus, an engine of its own |
+| Dependency cleanup: `Cleanup`, `AsyncCleanup`, `Ending`, `CleanupContext`, `scope="function"` | yes (2026-11-03) | agreed (handoffs 59-61); its CleanupContext foundation is in |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -809,8 +907,8 @@ CPU per request.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
 - **A dependency has no JSON `Body` input,** a route's body being its own.
-  And there are no dependency overrides, no cleanup after the response
-  (FastAPI's `yield`), and no app- or router-wide dependencies.
+  And there are no dependency overrides, and no app- or router-wide
+  dependencies.
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.

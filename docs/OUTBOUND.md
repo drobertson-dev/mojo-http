@@ -91,6 +91,14 @@ The deadline (`deadline_ns`, the executor's clock; 30 s by default)
 bounds the whole call, lookup and handshake included. A lookup the call stops waiting
 for runs on in its thread, and frees itself when it returns.
 
+Through `http_app.outbound`, the call is also bound to its `Context`:
+- **Cancellation:** a call whose context is cancelled comes back
+  `CANCELLED`. If the context is cancelled already, the call fails at once.
+- **Cleanup contexts:** a dependency cleanup's context
+  (`CleanupContext.context()`) caps the deadline at its phase's. When that
+  deadline passes, the call comes back `CANCELLED`. An earlier deadline of
+  the call's own still ends it with `ERR_TIMED_OUT`.
+
 ## HTTPS
 
 The TLS 1.3 client ([mojo_http/tls/client.mojo](../mojo_http/tls/client.mojo))

@@ -348,3 +348,28 @@ keeps such a use to its field. Patch 0023 also starts the storage
 lifetime of a register-passable initializer's local `self` before its
 first field store, which `-O0` IR lacked. With the 23-patch candidate,
 `MOJO_FLAGS=-O0 pixi run test-candidate` passes all 16 test files.
+
+## C19. A generic call of an async method with a register-passable associated-type argument
+
+Found 2026-11-03 building dependency cleanup (`AsyncCleanup`), on the Mojo
+1.2.0 release. A trait's `__async` method takes a parameter of the trait's
+associated type (`value: Self.Out`), and generic code calls it
+(`H.finish(value)` with `H: Hook`). When the conforming type's `Out` is
+register-passable (`Int`, `Bool`), the build fails. The message depends on
+the awaits in the method's body: a compiler crash with the runtime's
+`sleep_ms`; with an awaitable of the request context
+(`Context.sleep_ms`), "cannot guarantee tail call due to mismatched return
+types" (`musttail call void`) and "failed to lower module to LLVM IR"; with
+a single-suspension variant of that awaitable, "operand #3 does not
+dominate this use". Calling the same method directly, not through the trait,
+builds; so does `Out = String`, or a struct that isn't register-passable.
+The generic caller passes the borrowed value by address, while the
+register-passable conformance takes it by value, and the coroutine's thunk
+between the two doesn't lower.
+
+Reduced to `probes/crashers/c13_async_witness_register_arg.mojo`. A `ref`
+parameter in both the trait and the conformance (`ref value: Self.Out`,
+`ref value: Int`) builds and runs right (that file with both changed prints
+`c13 42 0`). With `ref` in the trait only, it fails as before. So
+mojo_http.api's `AsyncCleanup.cleanup` takes `ref value: Self.Out`, and
+its documentation asks conformances to write `ref` too.

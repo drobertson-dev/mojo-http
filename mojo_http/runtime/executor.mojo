@@ -809,6 +809,11 @@ struct JoinHandle[T: Deinitable](Movable):
         """Awaitable for the task's result: `var v = __await h^.join()`."""
         return Join[Self.T](self.rec, self.gen)
 
+    def join_linked(deinit self) -> LinkedJoin[Self.T]:
+        """As `join`, and a cancellation of the joining task cancels this
+        one too (once): the API layer's dependency cleanups."""
+        return LinkedJoin[Self.T](self.rec, self.gen)
+
     def detach(deinit self):
         _detach(self.rec, self.gen)
 
@@ -905,6 +910,26 @@ def raw_cancel(t: RawTask):
     var r = rec_at(t.rec)
     if r[].gen == t.gen:
         exec_at(r[].executor)[].cancel(t.rec, t.gen)
+
+
+struct LinkedJoin[T: Deinitable]:
+    var rec: Int
+    var gen: Int
+
+    def __init__(out self, rec: Int, gen: Int):
+        self.rec = rec
+        self.gen = gen
+
+    @always_inline
+    def __await__(self) -> Self.T where conforms_to(Self.T, Movable):
+        _await_done_linked(self.rec, self.gen)
+        var r = rec_at(self.rec)
+        var v = Pointer[Self.T, MutUntrackedOrigin](
+            unsafe_from_address=r[].cell
+        ).unsafe_take_pointee()
+        _free_cells[Self.T](self.rec)
+        exec_at(r[].executor)[]._release_record(self.rec)
+        return v^
 
 
 struct Join[T: Deinitable]:

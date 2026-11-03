@@ -159,6 +159,31 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   rows), by a fuzz target (45,000 random patterns), and by the inputs
   suite against FastAPI.
 
+**Dependency cleanup** (FastAPI's dependencies with `yield`, [guide](docs/API.md))
+- **`Cleanup` and `AsyncCleanup`:** a dependency of any kind gets its
+  value back after the request, with an `Ending` (failed, cancelled,
+  status, message, committed).
+- **Scopes:** a request-scope cleanup (the default) runs after the
+  response, even when the client has left. `Depends[T, scope="function"]`
+  runs before it.
+- **Failing requests:** every cleanup runs before the error response, and
+  each may replace it, as in FastAPI. A function-scope cleanup that raises
+  turns a success into its error.
+- **Order:** reverse order of setup, once per resolved dependency. The
+  scope is part of the cache key. A request-scope cleanup over a
+  function-scope one is refused when the route is added.
+- **Async cleanups** wait on a `CleanupContext`: sleeping, and outbound
+  calls, capped by the phase's deadline (`Api.cleanup_timeout_ms`, 10 s)
+  and a shutdown's grace period. A graceful shutdown waits for cleanups
+  still running.
+- **Checked** against FastAPI by a fifth `api-check` suite (29 requests,
+  each followed by the log of what the cleanups saw), and by
+  tests/api/test_cleanup.mojo (HTTP/2 resets, departures, deadlines,
+  shutdown).
+- **Mojo 1.2:** an async cleanup takes `ref value`: a compiler bug
+  (finding C19, crasher c13) breaks a plain borrowed value of a
+  register-passable type.
+
 **Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
 - **The surface:** mojo-native-http's, with handoff 55's borrowed request
   and `Int` deadline. It is `Client`, `ClientTlsConfig`, `Request`,
@@ -176,7 +201,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   RSA-PSS signatures, KeyUpdate, and close_notify required for the end of
   the data. Pooled connections keep their sessions.
 - **Deadlines and cancellation;** nothing that failed on a reused
-  connection is sent again.
+  connection is sent again. A context cancelled already fails a call at
+  once. A dependency cleanup's context caps the call's deadline by its
+  phase's.
 - **Checked** against h11 by a fuzz target, and by mojo-native-http's
   wire harness against Python ssl and OpenSSL servers (118 cases, and two
   public sites).

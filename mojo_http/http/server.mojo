@@ -297,6 +297,13 @@ struct ServerCtx(Movable):
     """This worker's share of max_connections (0: no limit)."""
     var slot_wait: WaitToken
     """The accept loop waiting for a connection to close (at the cap)."""
+    var pending: Int
+    """The application's supervised work in flight (`app_work_begin`): a
+    graceful shutdown waits for it as for the connections."""
+    var background: List[RawTask]
+    """Those tasks, once running, for the grace period's end to cancel."""
+    var background_cancelled: Bool
+    """The grace period ended: work that starts later starts cancelled."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -323,6 +330,9 @@ struct ServerCtx(Movable):
         self.stats = 0
         self.conn_cap = 0
         self.slot_wait = WaitToken(0, 0, 0)
+        self.pending = 0
+        self.background = List[RawTask]()
+        self.background_cancelled = False
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -598,16 +608,25 @@ comptime _MAX_RESPONSE_FIELDS = 64 * 1024
 struct _Ctl(Movable):
     var gen: Int
     var conn: Int
-    """The request's context while it lasts, else 0."""
+    """The request's context while it lasts, else 0; _CLEANUP_CALL for a
+    dependency cleanup's call (`cleanup_context`)."""
     var ex: Int
     """Its worker's executor (handles suspend on it)."""
     var next: Int
+    var deadline: Int
+    """A cleanup call's phase deadline (monotonic ns), or 0: its contexts'
+    waits end there, cancelled."""
 
     def __init__(out self, ex: Int):
         self.gen = 1
         self.conn = 0
         self.ex = ex
         self.next = 0
+        self.deadline = 0
+
+
+comptime _CLEANUP_CALL = -1
+"""`_Ctl.conn` of a cleanup call: live, but no connection."""
 
 
 comptime _CtlPtr = Pointer[_Ctl, MutUntrackedOrigin]
@@ -1074,9 +1093,24 @@ struct Context(TrivialRegisterPassable):
 
     def cancelled(self) -> Bool:
         """The task was asked to stop (the server is shutting down past its
-        grace period, the stream was reset), or the request is over."""
-        var ex = exec_at(_ctl(self._h)[].ex)
-        return _live(self._h, self._g) == 0 or (ex[].current != 0 and rec_at(ex[].current)[].cancel_requested)
+        grace period, the stream was reset), or the request is over. For a
+        cleanup call's context (`CleanupContext.context()`): also once its
+        phase deadline has passed, or the call has ended."""
+        var k = _ctl(self._h)
+        var ex = exec_at(k[].ex)
+        if _live(self._h, self._g) == 0:
+            return True
+        if k[].deadline != 0 and k[].deadline <= ex[].now():
+            return True
+        return ex[].current != 0 and rec_at(ex[].current)[].cancel_requested
+
+    def deadline_ns(self) -> Int:
+        """A cleanup call's phase deadline (monotonic ns), or 0 for none (a
+        request's context has none). Metadata: an outbound call through
+        this context is capped by it already."""
+        if _live(self._h, self._g) == 0:
+            return 0
+        return _ctl(self._h)[].deadline
 
 
 struct CtxSleep:
@@ -1104,17 +1138,22 @@ def _sleep_step(h: Int, g: Int, deadline: Int, resumed: Bool) -> Int:
     var e = exec_at(ex)
     if _live(h, g) == 0:
         return ERR_CANCELLED  # the request is over
+    var cap = _ctl(h)[].deadline
     if resumed:
         var w = io_wake_check(ex)
         if w == ERR_CANCELLED:
             return w
         if w == ERR_TIMED_OUT:
+            if cap != 0 and cap <= e[].now() and cap < deadline:
+                return ERR_CANCELLED  # a cleanup call's phase ended first
             return 0
     if rec_at(e[].current)[].cancel_requested:
         return ERR_CANCELLED
+    if cap != 0 and cap <= e[].now():
+        return ERR_CANCELLED
     if deadline <= e[].now():
         return 0
-    return io_begin_sleep(ex, deadline)
+    return io_begin_sleep(ex, min(deadline, cap) if cap != 0 else deadline)
 
 
 struct BodyRead:
@@ -1188,6 +1227,20 @@ struct Response(TrivialRegisterPassable):
     def committed(self) -> Bool:
         """Whether the head has been sent (or the request is over)."""
         return self._open() == 0
+
+    def reset(self):
+        """Forget the status (200 again), fields and buffered body, while
+        the response isn't committed: for an error that replaces it (a
+        dependency's cleanup failing, mojo_http.api)."""
+        var a = self._open()
+        if a == 0:
+            return
+        var c = _conn(a)
+        c[].status = 200
+        c[].resp_headers.clear()
+        c[].resp_body.clear()
+        c[].resp_overflow = False
+        c[].declared_len = -1
 
     def status(self, code: Int):
         var a = self._open()
@@ -2404,7 +2457,7 @@ def _conn_free(addr: Int):
         _conn(last)[].reg = c[].reg
     c.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
-    if cx[].watch.rec != 0 and cx[].connections == 0:
+    if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
         _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
         cx[].watch = WaitToken(0, 0, 0)
     _ctx_release(ctx)
@@ -2580,6 +2633,125 @@ def _admit(ctx: Int):
     cx[].holders += 1
 
 
+# ------------------------------------------- the application's own work
+
+
+@no_inline
+def app_work_begin(req: Request) -> Int:
+    """For work an application runs after a request is over, on its worker
+    (mojo_http.api's request-scope dependency cleanup): from `on_response`,
+    while `req` is still live. The worker's context is held until
+    `app_work_end`; a graceful shutdown waits for it, and its grace period's
+    end cancels the task (`app_work_track`). The token to pass on, or 0 if
+    `req` is over."""
+    var a = _live(req._h, req._g)
+    if a == 0 or a == _CLEANUP_CALL:
+        return 0
+    var ctx = _conn(a)[].ctx
+    var cx = _ctx(ctx)
+    cx[].holders += 1
+    cx[].pending += 1
+    return ctx
+
+
+@no_inline
+def app_work_track(ctx: Int) -> Bool:
+    """From the work's task, once it runs: it is cancelled with the
+    connections when the grace period ends. False if that has happened
+    already (the work should take itself as cancelled)."""
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    cx[].background.append(RawTask(ex[].current, rec_at(ex[].current)[].gen))
+    return not cx[].background_cancelled
+
+
+@no_inline
+def app_work_untrack(ctx: Int):
+    """The work's task is done with it, but the work isn't (from that task):
+    a later `app_work_track` and `app_work_end`, from another, finish it."""
+    var cx = _ctx(ctx)
+    var me = exec_at(cx[].executor)[].current
+    var k = 0
+    while k < len(cx[].background):
+        if cx[].background[k].rec == me:
+            cx[].background[k] = cx[].background[len(cx[].background) - 1]
+            _ = cx[].background.pop()
+            break
+        k += 1
+
+
+@no_inline
+def app_work_end(ctx: Int):
+    """The work is done (from its task): the shutdown stops waiting for it,
+    and the context's hold goes."""
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    app_work_untrack(ctx)
+    cx[].pending -= 1
+    if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
+        _ = ex[].wake(cx[].watch, WAKE_NOTIFY)
+        cx[].watch = WaitToken(0, 0, 0)
+    _ctx_release(ctx)
+
+
+@no_inline
+def cleanup_context(ctx: Int, deadline: Int) -> Context:
+    """A context for one dependency cleanup's call (mojo_http.api's
+    `CleanupContext`), on the worker of `ctx` (an `app_work_begin` token):
+    live until `close_cleanup_context`, its waits ending cancelled at
+    `deadline` (0: none). A control record from the worker's pool, like a
+    request's: a stale copy is told by its generation."""
+    var cx = _ctx(ctx)
+    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=cx[].ctl_pool)
+    var k = pool[].free
+    if k != 0:
+        pool[].free = _ctl(k)[].next
+    else:
+        var mem = alloc(Layout[_Ctl].single())
+        mem.unsafe_ptr().unsafe_write(_Ctl(cx[].executor))
+        k = Int(mem^.unsafe_leak())
+        pool[].all.append(k)
+    _ctl(k)[].conn = _CLEANUP_CALL
+    _ctl(k)[].deadline = deadline
+    return Context(k, _ctl(k)[].gen)
+
+
+@no_inline
+def worker_drain_deadline(ctx: Int) -> Int:
+    """The end of a graceful shutdown's grace period on this worker (monotonic
+    ns), or 0 when it isn't draining."""
+    if ctx == 0:
+        return 0
+    var cx = _ctx(ctx)
+    if not cx[].draining:
+        return 0
+    return _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+
+
+@no_inline
+def request_worker(req: Request) -> Int:
+    """The worker context (a token for `cleanup_context`) of a live
+    request, or 0."""
+    var a = _live(req._h, req._g)
+    if a == 0 or a == _CLEANUP_CALL:
+        return 0
+    return _conn(a)[].ctx
+
+
+@no_inline
+def close_cleanup_context(ctx: Int, c: Context):
+    """The cleanup call is over: its contexts, and every copy, go stale."""
+    var k = _ctl(c._h)
+    if k[].gen != c._g:
+        return
+    k[].gen += 1
+    k[].conn = 0
+    k[].deadline = 0
+    var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=_ctx(ctx)[].ctl_pool)
+    k[].next = pool[].free
+    pool[].free = c._h
+
+
 @no_inline
 def _slot_step(ctx: Int, resumed: Bool) -> Int:
     """0 when this worker may accept another connection (under its share of
@@ -2653,6 +2825,11 @@ def _cancel_conns(ctx: Int):
     while k < len(cx[].conns):
         raw_cancel(_conn(cx[].conns[k])[].task)
         k += 1
+    cx[].background_cancelled = True
+    k = 0
+    while k < len(cx[].background):
+        raw_cancel(cx[].background[k])
+        k += 1
 
 
 @no_inline
@@ -2668,7 +2845,7 @@ def _conns_closed_step(ctx: Int, resumed: Bool) -> Int:
         cx[].watch = WaitToken(0, 0, 0)
         if w == ERR_CANCELLED:
             return w
-    if cx[].connections == 0:
+    if cx[].connections == 0 and cx[].pending == 0:
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
