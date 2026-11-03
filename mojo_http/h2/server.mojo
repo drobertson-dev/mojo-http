@@ -59,6 +59,7 @@ from mojo_http.http.server import (
     Request,
     Response,
     Stream,
+    ERR_FILE,
     ERR_TOO_LARGE,
     _declared_mismatch,
     _buf,
@@ -74,6 +75,7 @@ from mojo_http.http.server import (
     _stream_result,
 )
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
+from mojo_http.platform.fs import pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_budget_yield, io_wake_check
@@ -1763,10 +1765,60 @@ def _schedule(h: H2Ptr) -> Bool:
 
 
 @no_inline
+def _h2_send_head(ca: Int, n: Int) -> Int:
+    """Before an async handler's first piece of body on its stream: HEADERS
+    (with a declared length, else none), refusing a first send of `n`
+    bytes past a declared length. 0 to go on, ERR_TOO_LARGE (nothing
+    committed: the response is as it was), or 1 when the response is quiet
+    (HEAD, 204, 304: HEADERS only, when the handler returns)."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    var s = _slot(h, sc[].h2_slot)
+    if s[].task and not s[].head_sent and not sc[].stream_quiet:
+        var code = sc[].status
+        var quiet = s[].is_head or code == 204 or code == 304
+        if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
+            return ERR_TOO_LARGE
+        if quiet:
+            sc[].stream_quiet = True
+        else:
+            # The handler's first send: HEADERS now, without a length.
+            sc[].streaming = True
+            _send_headers(h, s[].id, sc, code, sc[].declared_len, False)
+            s[].head_sent = True
+            s[].end_pending = False
+            sc[].head_out = True
+            sc[].resp_bytes = sc[].resp_body.readable()  # the buffered prefix
+            if h[].notify_rec != 0:
+                _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    return 1 if sc[].stream_quiet else 0
+
+
+@no_inline
+def _h2_wait_room(ca: Int) -> Int:
+    """Wait (IO_PENDING) until the stream's queue drains below half of
+    _STREAM_BUF, or ERR_CANCELLED."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    var s = _slot(h, sc[].h2_slot)
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var tok = ex[].begin_wait()
+    s[].waiter_rec = tok.rec
+    s[].waiter_gen = tok.gen
+    s[].waiter_seq = tok.seq
+    return IO_PENDING
+
+
+@no_inline
 def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     """`Stream.send` on an HTTP/2 stream: 0 once the bytes are buffered
     (waiting while the stream has _STREAM_BUF unsent), IO_PENDING, or an
-    error (the stream was reset or the connection is closing)."""
+    error (the stream was reset or the connection is closing). The bytes
+    are copied at once, since the caller's may be a temporary, so the queue
+    can reach _STREAM_BUF plus one send; `h2_file_send` waits first."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
     var ex = exec_at(h[].ex)
@@ -1779,24 +1831,10 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     if not live or s[].ctx != ca or h[].closing == _ABORTING:
         return ERR_CLOSED
     if not resumed:
-        if s[].task and not s[].head_sent and not sc[].stream_quiet:
-            var code = sc[].status
-            var quiet = s[].is_head or code == 204 or code == 304
-            if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
-                return ERR_TOO_LARGE  # nothing committed: the response is as it was
-            if quiet:
-                sc[].stream_quiet = True  # HEADERS (only) when it returns
-            else:
-                # The handler's first send: HEADERS now, without a length.
-                sc[].streaming = True
-                _send_headers(h, s[].id, sc, code, sc[].declared_len, False)
-                s[].head_sent = True
-                s[].end_pending = False
-                sc[].head_out = True
-                sc[].resp_bytes = sc[].resp_body.readable()  # the buffered prefix
-                if h[].notify_rec != 0:
-                    _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
-        if n <= 0 or sc[].stream_quiet:
+        var head = _h2_send_head(ca, n)
+        if head < 0:
+            return head
+        if n <= 0 or head == 1:
             return 0
         if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
             return ERR_TOO_LARGE
@@ -1806,13 +1844,50 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
             _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
     if sc[].resp_body.readable() < _STREAM_BUF:
         return 0
-    if rec_at(ex[].current)[].cancel_requested:
-        return ERR_CANCELLED
-    var tok = ex[].begin_wait()
-    s[].waiter_rec = tok.rec
-    s[].waiter_gen = tok.gen
-    s[].waiter_seq = tok.seq
-    return IO_PENDING
+    return _h2_wait_room(ca)
+
+
+@no_inline
+def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_file` on an HTTP/2 stream: once the stream's queue is
+    below half of _STREAM_BUF (else IO_PENDING), up to `n` bytes of the file
+    from `offset`, read straight into it and never past _STREAM_BUF; the
+    count read, or an error as `h2_stream_send`'s, or ERR_FILE. A file can
+    be read again, so unlike `h2_stream_send` it waits before taking any."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var ex = exec_at(h[].ex)
+    if resumed:
+        var w = io_wake_check(h[].ex)
+        if w != 0:
+            return w
+    var s = _slot(h, sc[].h2_slot)
+    var live = s[].state == _RESPONDING or (s[].task and s[].state == _OPEN)
+    if not live or s[].ctx != ca or h[].closing == _ABORTING:
+        return ERR_CLOSED
+    if n <= 0:
+        return 0
+    if not resumed:
+        var head = _h2_send_head(ca, min(n, _STREAM_BUF))
+        if head < 0:
+            return head
+        if head == 1:
+            return n  # quiet: the bytes are taken, none go out
+    var queued = sc[].resp_body.readable()
+    if queued >= _STREAM_BUF // 2:
+        return _h2_wait_room(ca)
+    var m = min(n, _STREAM_BUF - queued)
+    if sc[].declared_len >= 0 and sc[].resp_bytes + m > sc[].declared_len:
+        return ERR_TOO_LARGE
+    sc[].resp_body.reserve(m)
+    var got = pread(fd, sc[].resp_body.write_ptr(), m, offset)
+    if got <= 0:
+        return ERR_FILE
+    sc[].resp_body.commit(got)
+    sc[].resp_bytes += got
+    if h[].notify_rec != 0:
+        _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    return got
 
 
 @no_inline

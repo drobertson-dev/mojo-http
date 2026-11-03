@@ -7,6 +7,7 @@ from .router import Router
 from .static import Static
 from .server import (
     ERR_BUSY,
+    ERR_FILE,
     ERR_MALFORMED,
     ERR_TOO_LARGE,
     Context,

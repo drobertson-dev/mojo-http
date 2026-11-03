@@ -50,7 +50,7 @@ from std.os import getenv
 from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
-from mojo_http.h2.server import h2_body_step, h2_drain, h2_step, h2_stream_send, h2_tables_free
+from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_step, h2_stream_send, h2_tables_free
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
     LINGER_BYTES,
@@ -64,6 +64,7 @@ from mojo_http.net.transport import (
     transport_ops,
 )
 from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
@@ -491,6 +492,8 @@ struct Conn(Movable):
     successor's, whose request would end it first."""
     var declared_len: Int
     """`Response.content_length` (-1: not declared)."""
+    var file_got: Int
+    """The bytes `Response.send_file` read for the write in progress."""
     var head_made: Bool
     """A response head was produced (else `ResponseInfo.status` is 0)."""
     var ws: Int
@@ -565,6 +568,7 @@ struct Conn(Movable):
         self.aborted = False
         self.after_write = False
         self.declared_len = -1
+        self.file_got = 0
         self.head_made = False
         self.ws = 0
 
@@ -607,6 +611,8 @@ comptime ERR_TOO_LARGE = -413
 """`Request.read_body`: the body is longer than `max_body`."""
 comptime ERR_BUSY = -409
 """Another task is already reading (or sending) on this request."""
+comptime ERR_FILE = -500
+"""`Response.send_file`: the file couldn't be read, or ended early."""
 
 comptime _MAX_RESPONSE_BODY = 64 * 1024 * 1024
 """A buffered response body (`text`/`write`) beyond this becomes a 500:
@@ -1379,6 +1385,17 @@ struct Response(TrivialRegisterPassable):
     def send_bytes(self, addr: Int, n: Int) -> StreamSend:
         return StreamSend(self._h, self._g, addr, n)
 
+    def send_file(self, fd: Int, offset: Int, n: Int) -> FileSend:
+        """Awaitable (async handlers): send up to `n` bytes of the open file
+        `fd`, from `offset`, as the next piece of the body, as `send` does,
+        but read straight into the connection's (an HTTP/2 stream's)
+        buffer, and only once there's room for them: a response holds at
+        most one buffer of the file, never a copy as well. Returns how many
+        bytes went (fewer than `n` is usual: call again from there), or a
+        negative error as `send`'s, or ERR_FILE (the file couldn't be read,
+        or ended early)."""
+        return FileSend(self._h, self._g, fd, offset, n)
+
     def websocket(self) -> WebSocket:
         """This request as a WebSocket (async handlers; HTTP/1.1): accept it
         with `__await ws.accept()`, which checks the handshake and sends
@@ -1430,6 +1447,31 @@ struct StreamSend:
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))
             code = _send_step(self.h, self.g, self.data, self.n, True)
+        return code
+
+
+struct FileSend:
+    """Awaitable for `Response.send_file`: the bytes sent, or an error."""
+
+    var h: Int
+    var g: Int
+    var fd: Int
+    var offset: Int
+    var n: Int
+
+    def __init__(out self, h: Int, g: Int, fd: Int, offset: Int, n: Int):
+        self.h = h
+        self.g = g
+        self.fd = fd
+        self.offset = offset
+        self.n = n
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _file_send_step(self.h, self.g, self.fd, self.offset, self.n, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _file_send_step(self.h, self.g, self.fd, self.offset, self.n, True)
         return code
 
 
@@ -1494,24 +1536,39 @@ def _conn_executor(ca: Int) -> Int:
     return _ctx(_conn(ca)[].ctx)[].executor
 
 
+comptime _FILE_STEP = 64 * 1024
+"""The most `Response.send_file` reads at a time on HTTP/1.1."""
+
+
 @no_inline
 def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     """One step of `Stream.send`: 0 when sent, IO_PENDING, or an error."""
     var c = _conn(ca)
     if c[].h2_slot >= 0:
         return h2_stream_send(ca, data, n, resumed)
+    return _h1_send_step(ca, data, n, -1, 0, resumed)
+
+
+@no_inline
+def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Bool) -> Int:
+    """HTTP/1.1's send step: the `n` bytes at `data`, or with `fd` >= 0 up to
+    `n` (at most _FILE_STEP) read from the file at `offset` into the
+    output; 0 (a file: the count, kept in `file_got` while the write
+    waits) when written, IO_PENDING, or an error."""
+    var c = _conn(ca)
     if resumed:
         var w = io_wake_check(_ctx(c[].ctx)[].executor)
         if w != 0:
             return w
     else:
+        var m = n if fd < 0 else min(n, _FILE_STEP)
         if not c[].head_out and c[].declared_len >= 0:
             # Check the whole first send (buffered prefix + these bytes)
             # against the declared length before committing anything: a
             # refused send leaves the response as it was.
             var code = c[].status
             var quiet = c[].is_head or code == 204 or code == 304 or code < 200
-            if not quiet and c[].resp_body.readable() + max(n, 0) > c[].declared_len:
+            if not quiet and c[].resp_body.readable() + max(m, 0) > c[].declared_len:
                 return ERR_TOO_LARGE
         c[].stream_out.clear()
         if not c[].head_out:
@@ -1519,24 +1576,38 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
             _begin_streamed_response(c)
             c[].stream_out.append(c[].out.read_ptr(), c[].out.readable())
             c[].out.clear()
-        elif n <= 0 or c[].stream_quiet:
-            return 0  # an empty chunk would terminate the body
-        if n > 0 and not c[].stream_quiet:
-            if c[].declared_len >= 0 and c[].resp_bytes + n > c[].declared_len:
+        elif m <= 0 or c[].stream_quiet:
+            # An empty chunk would terminate the body. A quiet response
+            # (HEAD, 204, 304) takes a file's bytes without sending them.
+            return 0 if fd < 0 else max(m, 0)
+        c[].file_got = max(m, 0) if c[].stream_quiet else 0
+        if m > 0 and not c[].stream_quiet:
+            if c[].declared_len >= 0 and c[].resp_bytes + m > c[].declared_len:
                 c[].stream_out.clear()
                 return ERR_TOO_LARGE
-            c[].resp_bytes += n
             if c[].stream_chunked:
-                c[].stream_out.append_hex(n)
+                c[].stream_out.append_hex(m)
                 c[].stream_out.append_str("\r\n")
-                c[].stream_out.append(data, n)
-                c[].stream_out.append_str("\r\n")
+            if fd < 0:
+                c[].stream_out.append(data, m)
             else:
-                c[].stream_out.append(data, n)
+                c[].stream_out.reserve(m)
+                var got = pread(fd, c[].stream_out.write_ptr(), m, offset)
+                # A chunk's size went out first, so a chunked body takes
+                # only the whole read.
+                if got <= 0 or (got < m and c[].stream_chunked):
+                    c[].stream_out.clear()
+                    return ERR_FILE
+                c[].stream_out.commit(got)
+                m = got
+                c[].file_got = got
+            if c[].stream_chunked:
+                c[].stream_out.append_str("\r\n")
+            c[].resp_bytes += m
         c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
     if r == 1:
-        return 0
+        return 0 if fd < 0 else c[].file_got
     return r
 
 
@@ -1556,6 +1627,26 @@ def _send_step(h: Int, g: Int, data: Int, n: Int, resumed: Bool) -> Int:
     if not resumed and c[].send_busy:
         return ERR_BUSY
     var r = _stream_send_step(ca, data, n, resumed)
+    c[].send_busy = r == IO_PENDING
+    return r
+
+
+@no_inline
+def _file_send_step(h: Int, g: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_file` through a handle, as `_send_step`."""
+    var ca = _live(h, g)
+    if ca == 0:
+        return ERR_CLOSED
+    var c = _conn(ca)
+    if c[].ws != 0:
+        return ERR_CLOSED
+    if not resumed and c[].send_busy:
+        return ERR_BUSY
+    var r: Int
+    if c[].h2_slot >= 0:
+        r = h2_file_send(ca, fd, offset, n, resumed)
+    else:
+        r = _h1_send_step(ca, 0, n, fd, offset, resumed)
     c[].send_busy = r == IO_PENDING
     return r
 

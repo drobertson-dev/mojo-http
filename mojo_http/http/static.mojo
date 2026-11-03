@@ -29,13 +29,13 @@ for a missing file): paths with `..`, empty or `.`-prefixed segments
 (dotfiles), NUL or malformed percent-escapes, and anything whose canonical
 path (`realpath`, symlinks resolved) is outside the root.
 
-The body is read with `pread` 64 kB at a time and sent with
-`Response.send`, which works the same over HTTP/1.1, HTTP/2 and TLS. A read
-from a cold disk blocks the worker while it lasts (no asynchronous file
-I/O yet); `sendfile` for plain HTTP/1.1 is a later optimisation.
+The body goes out through `Response.send_file`, which works the same over
+HTTP/1.1, HTTP/2 and TLS: `pread` reads it straight into the connection's
+(an HTTP/2 stream's) buffer, at most 64 kB at a time and only once there's
+room, so a response holds at most one buffer of its file and no copy. A
+read from a cold disk blocks the worker while it lasts (no asynchronous
+file I/O yet); `sendfile` for plain HTTP/1.1 is a later optimisation.
 """
-
-from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.platform.fs import FileInfo, S_IFDIR, S_IFREG, close_file, file_info, open_read, pread, real_path
 
@@ -44,9 +44,6 @@ from .buffer import ByteBuf
 from .parser import byte
 from .response import append_http_date
 from .server import Request, Response
-
-comptime _CHUNK = 64 * 1024
-
 
 struct Static[A: App](App):
     var app: Self.A
@@ -375,23 +372,6 @@ def _prepare(req: Request, res: Response) -> _Plan:
     return _Plan(fd, start, length)
 
 
-@no_inline
-def _new_chunk() -> Int:
-    return Int(alloc(Layout[UInt8](count=_CHUNK)).unsafe_leak())
-
-
-@no_inline
-def _free_chunk(addr: Int):
-    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
-    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](count=_CHUNK)))
-
-
-@no_inline
-def _finish(fd: Int, chunk: Int):
-    close_file(fd)
-    _free_chunk(chunk)
-
-
 __async def _serve_file(req: Request, res: Response) -> Int:
     var plan = _prepare(req, res)
     var fd = plan.fd
@@ -399,17 +379,12 @@ __async def _serve_file(req: Request, res: Response) -> Int:
     var left = plan.length
     if fd < 0:
         return 0
-    var chunk = _new_chunk()
-    while True:
-        var n = pread(fd, chunk, min(left, _CHUNK), offset)
+    while left > 0:
+        var n = __await res.send_file(fd, offset, left)
         if n <= 0:
-            _finish(fd, chunk)
-            return 1  # the file shrank under us
-        if __await res.send_bytes(chunk, n) != 0:
-            _finish(fd, chunk)
-            return 1
+            close_file(fd)
+            return 1  # the client went away, or the file shrank under us
         offset += n
         left -= n
-        if left == 0:
-            _finish(fd, chunk)
-            return 0
+    close_file(fd)
+    return 0

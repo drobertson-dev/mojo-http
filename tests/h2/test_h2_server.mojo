@@ -3,6 +3,7 @@
 # whose responses are read back with the decoder. The behaviour in detail
 # (limits, timeouts, flow control, TLS) is checked by scripts/h2-check.sh.
 
+from std.os import makedirs, remove, rmdir
 from std.testing import assert_equal, assert_true, TestSuite
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -16,6 +17,8 @@ from mojo_http.h2.frame import (
     PREFACE,
     RST_STREAM,
     SETTINGS,
+    SETTINGS_INITIAL_WINDOW_SIZE,
+    WINDOW_UPDATE,
     append_frame_header,
     frame_flags,
     frame_length,
@@ -24,7 +27,7 @@ from mojo_http.h2.frame import (
     u32,
 )
 from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Stream
+from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
@@ -531,6 +534,95 @@ def test_graceful_shutdown_h2() raises:
     assert_equal(r.status, "200")
     assert_equal(r.body, "slept")
     assert_true(r.ended)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+comptime STATIC_ROOT = "/tmp/mojo-http-h2-static-test"
+comptime BIG = 300_000
+
+
+def big_byte(i: Int) -> UInt8:
+    """Letters, so `text` (a character per byte) reads the body exactly."""
+    return UInt8(65 + (i * 7 + i // 256) % 26)
+
+
+def static_setup() raises:
+    static_teardown()
+    makedirs(STATIC_ROOT)
+    var big = List[UInt8](capacity=BIG)
+    for i in range(BIG):
+        big.append(big_byte(i))
+    with open(STATIC_ROOT + "/big.bin", "w") as f:
+        f.write_bytes(Span(big))
+    with open(STATIC_ROOT + "/small.txt", "w") as f:
+        f.write("small file")
+
+
+def static_teardown():
+    for p in [STATIC_ROOT + "/big.bin", STATIC_ROOT + "/small.txt"]:
+        try:
+            remove(p)
+        except:
+            pass
+    try:
+        rmdir(STATIC_ROOT)
+    except:
+        pass
+
+
+def append_u32(mut b: ByteBuf, v: Int):
+    b.append_byte(UInt8((v >> 24) & 0xFF))
+    b.append_byte(UInt8((v >> 16) & 0xFF))
+    b.append_byte(UInt8((v >> 8) & 0xFF))
+    b.append_byte(UInt8(v & 0xFF))
+
+
+def test_h2c_static_files() raises:
+    """`Static` over HTTP/2, which sends with `Response.send_file`: three
+    streams of a file several times a stream's queue (_STREAM_BUF), beside
+    a small file and a HEAD, each byte for byte."""
+    static_setup()
+    var config = ServerConfig.default()
+    config.h2 = True
+    var server = HttpServer.start(Static(Router(), STATIC_ROOT), "127.0.0.1", 0, workers=1, config=config)
+    var c = Client()
+    # Windows wide enough for the whole of every body: this client never
+    # sends WINDOW_UPDATE.
+    var b = BufPtr(unsafe_from_address=c.addr)
+    append_frame_header(b[], 6, SETTINGS, 0, 0)
+    b[].append_byte(0)
+    b[].append_byte(UInt8(SETTINGS_INITIAL_WINDOW_SIZE))
+    append_u32(b[], 1 << 24)
+    append_frame_header(b[], 4, WINDOW_UPDATE, 0, 0)
+    append_u32(b[], 1 << 24)
+    c.request(1, "GET", "/big.bin")
+    c.request(3, "GET", "/big.bin")
+    c.request(5, "GET", "/small.txt")
+    c.request(7, "GET", "/big.bin")
+    c.request(9, "HEAD", "/big.bin")
+    var resp = run(server.port(), c.addr, 10000)
+    server.stop()
+    _ = server.join()
+    static_teardown()
+    var expected = String(capacity_bytes=BIG)
+    for i in range(BIG):
+        expected += chr(Int(big_byte(i)))
+    var goaway = 0
+    for sid in [1, 3, 7]:
+        var r = parse(resp, sid, goaway)
+        assert_equal(r.status, "200", String("stream ", sid))
+        assert_true(r.fields.find("content-length: 300000\n") != -1, r.fields)
+        assert_true(r.ended and r.reset == -1, String("stream ", sid))
+        assert_true(r.body == expected, String("stream ", sid, ": ", r.body.byte_length(), " bytes"))
+    var small = parse(resp, 5, goaway)
+    assert_equal(small.status, "200")
+    assert_equal(small.body, "small file")
+    var head = parse(resp, 9, goaway)
+    assert_equal(head.status, "200")
+    assert_true(head.fields.find("content-length: 300000\n") != -1, head.fields)
+    assert_equal(head.body, "")
+    assert_true(head.ended)
     free_buf(c.addr)
     free_buf(resp)
 
