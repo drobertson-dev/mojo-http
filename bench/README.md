@@ -890,3 +890,122 @@ rounds, with CPU per message.
   drives websockets' protocol parser from uvicorn's own transport code;
   `websockets` (the older one, which uvicorn says it will retire) runs the
   library's asyncio protocol, with tasks of its own.
+
+## Recheck on AWS, after the API features (2026-11-03)
+
+`scripts/aws-bench.sh` again, on the same pair of machines as 2026-10-31
+(a c8g.xlarge server, a c8g.2xlarge client, one cluster placement group).
+The server code includes everything since then: dependency cleanup,
+overrides, app and router dependencies, body plans, the OAuth and OpenID
+helpers, and the R17 fix. Commits `a7045fc` (hello) and `004bc94` (API,
+ASGI), 10 s per run, no errors in any run.
+
+| Load | mojo-http | hyper | / hyper | 2026-10-31, mojo-http |
+|---|---|---|---|---|
+| **1 worker,** HTTP/1.1, 64 conns | 398k, p99 256 us, 2.48 us CPU | 314k, 286 us, 3.17 us | 1.27 | 391k |
+| HTTP/1.1, 256 conns | 386k, 768 us, 2.57 us | 292k, 963 us, 3.41 us | 1.33 | 377k |
+| pipelined x8, 64 conns | **2.00M**, 356 us, 0.50 us | 1.08M, 673 us, 0.92 us | 1.85 | 1.58M |
+| h2c, 64 conns x 10 streams | 1.33M, 611 us, 0.75 us | 302k, 2.42 ms, 3.30 us | 4.4 | 1.39M |
+| **4 workers,** HTTP/1.1, 64 conns | 508k, 228 us, 4.41 us | 438k, 257 us, 6.42 us | 1.16 | 549k |
+| HTTP/1.1, 256 conns | 960k, 533 us, 3.99 us | 647k, 676 us, 5.62 us | 1.48 | 919k |
+| pipelined x8, 64 conns | 3.75M, 242 us, 0.74 us | 2.72M, 299 us, 1.36 us | 1.38 | 3.68M |
+| h2c, 64 conns x 10 streams | 3.72M, 294 us, 0.90 us | 634k, 2.15 ms, 6.19 us | 5.9 | 3.82M |
+
+| Load | mojo_http.api | axum | FastAPI | 2026-10-31, mojo_http.api |
+|---|---|---|---|---|
+| **1 worker,** GET, 64 conns | 278k, 3.58 us | 223k, 4.46 us | 13.8k, 72 us | 282k, 3.53 us |
+| POST, 256 conns | 225k, 4.43 us | 164k, 6.09 us | 13.0k, 77 us | 232k, 4.28 us |
+| **4 workers,** GET, 256 conns | 746k, 5.24 us | 514k, 7.23 us | 50.0k, 80 us | 761k, 5.15 us |
+| POST, 256 conns | 663k, 5.93 us | 459k, 8.56 us | 49.9k, 80 us | 665k, 5.90 us |
+
+- **hello world:** within the 3-9% spread between runs on fresh instances,
+  except one-worker pipelining, 26% up (1.58M to 2.00M); the header
+  parsing changes after the earlier run are the likely reason. hyper's
+  numbers are unchanged.
+- **The API layer** is 0-5% slower than before its new features, its CPU
+  per request 1-5% higher at one worker (0.05-0.2 us). axum is
+  unchanged, so the lead over it holds: 25-45% more requests with 20-30%
+  less CPU.
+- **The ASGI bridge** (FastAPI on CPython 3.14, uvloop everywhere):
+
+| Load | uvicorn | Granian | bridge | bridge on 3.14t |
+|---|---|---|---|---|
+| **1 worker,** GET, 64 conns | 12.6k, p99 9.8 ms | 15.4k, 4.4 ms | 13.3k, 5.0 ms (inline); 15.4k, 4.3 ms (worker thread) | 11.3k, 6.0 ms |
+| POST, 256 conns | 11.7k, 38 ms | 8.7k, 48 ms | 16.0k, 28 ms; 14.8k, 29 ms | 14.1k, 18 ms |
+| **4 processes,** GET, 64 conns | 51.2k, 2.3 ms | 38.8k, 3.7 ms | 52.5k, 1.5 ms | 30.8k, 3.9 ms (4 loops) |
+| POST, 256 conns | 47.8k, 10.4 ms | 29.9k, 21.1 ms | 48.2k, 6.0 ms | 30.4k, 22.2 ms |
+
+  - **Python sets the throughput** (75-85 us of CPU per request, nearly all
+    FastAPI's), so the clients' mean latency is the connections over the
+    rate for every server. The tail is what differs. p99 over that mean:
+    - with four processes, 1.23-1.24 for the bridge, 1.85-2.1 for
+      uvicorn, 2.1-2.8 for Granian;
+    - with one worker at 64 connections, 1.04-1.05 for the bridge and 1.9
+      for uvicorn.
+
+    Each bridge process has its own `SO_REUSEPORT` listener (R12), while
+    uvicorn's workers share one socket. That may make its split of the
+    connections uneven; not measured yet (count them per worker with
+    `ss -tnp`).
+  - **One worker at 256 connections** is the exception: the bridge's ratio
+    widens to 1.7, uvicorn's too, while Granian's GET stays at 1.07. With
+    256 connections waiting on one Python thread, the bridge serves them
+    less evenly. To study.
+  - **Granian's POST** costs 130-147 us of CPU against about 80 us for its
+    GET. Everything else costs the same for both.
+  - **Four processes** are 5-12% below 2026-10-31's 55k, more than uvicorn
+    moved (1-5%). It may be instance variance; to rerun or profile.
+
+## HttpArena, locally on the dev box (2026-11-03)
+
+[HttpArena](https://github.com/MDA2AV/HttpArena)'s profiles, through its
+`benchmark-lite.sh`, with [our entry](httparena/README.md). Its
+`validate.sh` passes all 61 checks for the seven profiles it subscribes.
+The box is the c8g.xlarge dev machine (4 vCPUs, 8 GB); the load generator
+shares its cores, and HttpArena's host tuning was skipped. Two passes
+(each the best of three 5-second runs), CPU and memory from
+`docker stats`. No 4xx or 5xx anywhere.
+
+| Profile | mojo-http | hyper | actix | axum | go-stdlib | uvicorn | fastapi |
+|---|---|---|---|---|---|---|---|
+| baseline, 512 conns | **462k / 457k**, p99 3.8-4.1 ms | 359k / 406k | 346k / 360k | 269k / 287k | 148k / 178k | 104k / 115k | 52k / 59k |
+| pipelined x16 | **4.53M / 4.55M**, 5.6 ms | 2.73M / 2.71M | 1.96M / 2.05M | 963k / 1.03M | 251k / 271k | 109k / 127k | 57k / 65k |
+| limited-conn (10 requests a connection) | **362k / 365k**, 4.0 ms | 300k / 305k | 239k / 265k | 182k / 205k | 122k / 153k | 80k / 83k | 44k / 46k |
+| baseline-h2, 512 x 100 streams | **1.81M / 1.82M**, 175 MiB | 603k / 609k, 210 MiB | 344k / 372k | | | | |
+| static-h2, 512 x 32 streams | 40.2k / 39.8k, **1.9 GiB** | **48.5k / 49.5k**, 397 MiB | 7.7k / 7.6k | | | | |
+
+| Profile | mojo-http | actix-websocket | go-websocket |
+|---|---|---|---|
+| echo-ws, 512 conns | **533k / 531k**, p99 3.5 ms | 431k / 433k, 3.7 ms | 238k / 237k, 9.3 ms |
+
+- **Where it leads:**
+  - HTTP/1.1 baseline: 1.1-1.3 times hyper;
+  - pipelining: 1.7 times;
+  - HTTP/2: 3 times;
+  - WebSockets: 1.2 times actix's.
+
+  These match the AWS runs, so the shared cores didn't change the order.
+- **static-h2 is the one loss:** hyper serves about 20% more with a fifth
+  of the memory. `-m 32` holds 16,384 streams open, and each costs about
+  81 KB (16,384 streams: 1,468 MiB RSS; 4,096: 731 MiB; 512: 220 MiB).
+  - `Static` keeps a 64 KB read buffer per response, whatever the file's
+    size (`http/static.mojo`, `_new_chunk`).
+  - `h2_stream_send` appends the whole chunk to the stream's `resp_body`
+    before checking `_STREAM_BUF` (64 KB), so a stream holds up to about
+    128 KB. Files under 64 KB (15 of the 20) are therefore held twice.
+  - Every response re-reads and copies its file: the file, the chunk,
+    `resp_body`, the connection's output, then TLS records. hyper's entry
+    serves shared in-memory bytes.
+  - Buffers past `_POOL_BUF_MAX` are freed, not pooled, so large files
+    allocate and free 64-128 KB a response. glibc keeps that memory: 76%
+    of the peak is still resident 10 s after the load ends. Pass 2
+    reused it rather than growing.
+
+  The fixes to make: wait for room before appending, size the chunk to the
+  file, budget the queue per connection, and keep small files in memory.
+- **Not measured:**
+  - `8gbit` validates, but its load generator ships x86-64 only;
+  - `async` isn't in the lite driver.
+- These compare with each other, not with HttpArena's leaderboard:
+  - its tuning was skipped, including a 1500-byte loopback MTU;
+  - the hardware is a twentieth of its reference machine.
