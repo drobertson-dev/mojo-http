@@ -345,6 +345,9 @@ struct Executor(Movable):
         var r = rec_at(addr)
         r[].cont = r[].root
         r[].state = TASK_READY
+        # After a stop, a task spawned late (by a task still finishing) is
+        # cancelled too: `cancel_all` ran once, before it existed.
+        r[].cancel_requested = self.stop_handled
         self.ready.push(addr)
         self.live += 1
         self.spawned += 1
