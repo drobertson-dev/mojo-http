@@ -58,6 +58,7 @@ body has arrived (`max_body`). Each worker serves its own copy of the
 a per-worker store isn't shared between workers.
 """
 
+from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
@@ -3955,7 +3956,7 @@ def _body_names[T: AnyType](mut names: List[String], mut embed: Bool, own: Bool 
 
 def _embedded[R: AnyType]() -> Bool:
     """Whether route R's body is embedded: worked out once per process."""
-    comptime G = _Global["mojo_http.api.body:" + reflect[R].name(), _body_plan[R]]
+    comptime G = _Global[get_static_string["mojo_http.api.body:", reflect[R].name()](), _body_plan[R]]
     try:
         return G.get_or_create_ptr()[].embed
     except:

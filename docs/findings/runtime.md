@@ -233,3 +233,22 @@ Here the globals live for the whole process (each pattern's compiled
 program, each route's body plan, test logs), so it costs nothing until
 exit. The ASAN lanes run with `detect_leaks=0`.
 
+
+## R17. A `_Global` named by joining a parameter allocates on every lookup
+
+mojo-native-http found this, 2026-11-03, under LeakSanitizer; it reproduces
+on the stock 1.2.0 release. A `_Global` whose name joins a literal and a
+parameter (`_Global["prefix:" + name, ...]`) allocates the joined name at
+each `get_or_create_ptr` and never frees it: 64 bytes a lookup for a
+48-byte name ([upstream report 09](../upstream-reports/09-global-joined-name-allocates-per-lookup.md)).
+A literal name, a parameter passed through, a reflected type name and two
+joined literals don't; nor does the same joined name passed to a function
+or a C call, or the runtime's lookup called with a freshly allocated name.
+
+The regex cache (one global per `pattern=`) and each route's body plan were
+named this way and looked up per request, so a server's memory grew with
+its traffic. They're named with `get_static_string["prefix:", name]()` now,
+which keeps the joined name in static memory, and
+`tests/api/test_global_keys.mojo` checks that 400,000 lookups leave peak RSS
+alone (the old names grew it by 19 and 25 MB). The ASAN lanes run with
+`detect_leaks=0`, which is why they didn't catch it.

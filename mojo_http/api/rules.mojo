@@ -3,6 +3,7 @@ constraints (FastAPI's and Pydantic's, for inputs and `Field`), enums
 (`Enum`, `OneOf`, `IntEnum`, `IntOneOf`) and string-keyed objects (`Map`)."""
 
 from std.collections import Dict
+from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
 
 from .regex import Regex, compile_regex
@@ -48,7 +49,7 @@ def matches[pattern: StaticString](text: StringSpan) -> Bool:
     """Whether `text` matches `pattern` as Pydantic's engine does: a
     search (mojo_http/api/regex.mojo). The pattern is compiled once per
     process, then shared (each pattern its own global)."""
-    comptime G = _Global["mojo_http.regex:" + pattern, _compile[pattern]]
+    comptime G = _Global[get_static_string["mojo_http.regex:", pattern](), _compile[pattern]]
     try:
         return G.get_or_create_ptr()[].search(text)
     except:
@@ -58,7 +59,7 @@ def matches[pattern: StaticString](text: StringSpan) -> Bool:
 def pattern_refusal[pattern: StaticString]() -> String:
     """Why Pydantic would refuse `pattern` at schema build (and so does
     this layer, when the route is added), or ""."""
-    comptime G = _Global["mojo_http.regex:" + pattern, _compile[pattern]]
+    comptime G = _Global[get_static_string["mojo_http.regex:", pattern](), _compile[pattern]]
     try:
         ref r = G.get_or_create_ptr()[]
         if r.ok:
