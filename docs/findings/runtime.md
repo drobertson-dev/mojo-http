@@ -221,3 +221,15 @@ that also used `std.os` failed to build ("existing function with
 conflicting signature"). The upload test and `tools/lint.mojo` use it; it
 lists the same names as `listdir` for the directories compared, and is
 clean under ASAN.
+
+## R16. `_Global`'s teardown doesn't destroy its value
+
+mojo-native-http found this, 2026-11-03: LeakSanitizer flagged a list held
+in a `_Global`. It reproduces on the stock 1.2.0 release. `_deinit_wrapper`
+deallocates the storage without destroying the value in it, so a value's
+destructor never runs and what it owns leaks
+([upstream report 08](../upstream-reports/08-global-teardown-skips-the-destructor.md)).
+Here the globals live for the whole process (each pattern's compiled
+program, each route's body plan, test logs), so it costs nothing until
+exit. The ASAN lanes run with `detect_leaks=0`.
+
