@@ -716,7 +716,8 @@ def _serve[R: Route](req: Request, res: Response):
     """What a route's requests run: its dependencies, then R built from the
     request, then the error or the 422, or `handle` and its result as
     JSON."""
-    var deps = _Deps(0, _overrides_of(req), _embedded[R]())
+    var reg = _overrides_of(req)
+    var deps = _Deps(0, reg, _embedded_for[R](reg))
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
@@ -743,7 +744,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
-    var ctx = _prepare_async(req, res, code, spool, _embedded[R]())
+    var ctx = _prepare_async(req, res, code, spool, _embedded_for[R](_overrides_of(req)))
     if ctx != 0:
         _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
@@ -1924,6 +1925,9 @@ comptime _OvQuery = def(Int) thin -> Bool
 """Something of the replacement's effective tree: (the overrides) -> it."""
 comptime _OvFree = def(Int) thin -> None
 """The values of the replacement's own dependencies: (the `_Deps`)."""
+comptime _OvBodies = def(Int, Int, Int) thin -> None
+"""The replacement's tree's body inputs: (the overrides, a `List[String]`
+of names, a `Bool`, whether one is declared embedded), added to."""
 comptime _OvCheck = def(Int, Int, Bool, StringSpan) thin -> String
 """The replacement's effective tree checked: (the overrides, the stack of
 replacements being expanded, under a request-scope cleanup, the route's
@@ -1941,6 +1945,8 @@ struct _Override(Copyable):
     var has_cleanup: Bool
     var free_tree: _OvFree
     var check: _OvCheck
+    var bodies: _OvBodies
+    var has_form: _OvQuery
 
     def __init__(
         out self,
@@ -1954,6 +1960,8 @@ struct _Override(Copyable):
         has_cleanup: Bool,
         free_tree: _OvFree,
         check: _OvCheck,
+        bodies: _OvBodies,
+        has_form: _OvQuery,
     ):
         self.original = original
         self.replacement = replacement
@@ -1965,6 +1973,8 @@ struct _Override(Copyable):
         self.has_cleanup = has_cleanup
         self.free_tree = free_tree
         self.check = check
+        self.bodies = bodies
+        self.has_form = has_form
 
 
 comptime _OverridesPtr = Pointer[List[_Override], MutUntrackedOrigin]
@@ -2099,8 +2109,90 @@ def _eff_cleans_node[FT: _Depending](reg: Int) -> Bool:
 
 def _eff_needs_async[R: AnyType](reg: Int) -> Bool:
     """Whether route R, with the overrides, must be served async: its
-    dependencies wait, or one has an async cleanup."""
-    return _eff_waits_tree[R](reg) or _eff_async_cleanup_tree[R](reg)
+    dependencies wait, one has an async cleanup, or there is a form (its
+    body is streamed)."""
+    return _eff_waits_tree[R](reg) or _eff_async_cleanup_tree[R](reg) or _eff_has_form_tree[R](reg)
+
+
+def _eff_body_names[T: AnyType](reg: Int, mut names: List[String], mut embed: Bool):
+    """`_body_names`, of the effective graph: an overridden dependency's
+    replacement's bodies instead of its own."""
+    comptime fields = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _BODY:
+                var name = materialize[fields[i]]()
+                if name not in names:
+                    names.append(name)
+                comptime if types[i].embedded:
+                    embed = True
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            var o = _override_index(reg, reflect[types[i].Dep].name())
+            if o >= 0:
+                # The heap holds them for the call (envelope rule 8).
+                var n = unsafe_alloc[List[String]](1)
+                n.unsafe_write(names.copy())
+                var e = unsafe_alloc[Bool](1)
+                e.unsafe_write(embed)
+                _ov(reg, o).bodies(reg, Int(n), Int(e))
+                names = n[].copy()
+                embed = e[]
+                _destroy[List[String]](Int(n))
+                _destroy[Bool](Int(e))
+            else:
+                comptime if _with_inputs[types[i].Dep]():
+                    _eff_body_names[types[i].Dep](reg, names, embed)
+
+
+def _eff_embedded[R: AnyType](reg: Int) -> Bool:
+    """Whether route R's body is embedded, with the overrides."""
+    var names = List[String]()
+    var embed = False
+    _eff_body_names[R](reg, names, embed)
+    return embed or len(names) > 1
+
+
+def _embedded_for[R: AnyType](reg: Int) -> Bool:
+    return _embedded[R]() if reg == 0 else _eff_embedded[R](reg)
+
+
+def _eff_has_form_tree[T: AnyType](reg: Int) -> Bool:
+    """`_has_form`, of the effective graph."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _FILE or types[i].source == _FORM:
+                return True
+        comptime if conforms_to(types[i], _Depending):
+            var o = _override_index(reg, reflect[types[i].Dep].name())
+            if o >= 0:
+                if _ov(reg, o).has_form(reg):
+                    return True
+            else:
+                comptime if _with_inputs[types[i].Dep]():
+                    if _eff_has_form_tree[types[i].Dep](reg):
+                        return True
+    return False
+
+
+def _eff_has_body_tree[T: AnyType](reg: Int) -> Bool:
+    var names = List[String]()
+    var embed = False
+    _eff_body_names[T](reg, names, embed)
+    return len(names) > 0
+
+
+def _eff_route_check[R: AnyType](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+    """`_eff_check_tree` for a route, and, as `add` checks the declared
+    graph, no Form or File inputs beside a JSON Body."""
+    var err = _eff_check_tree[R](reg, stack, under_request, path)
+    if err.byte_length() > 0:
+        return err^
+    if _eff_has_form_tree[R](reg) and _eff_has_body_tree[R](reg):
+        return String("has both Form or File and Body inputs: its form is its body")
+    return String()
 
 
 def _eff_check_tree[T: AnyType](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
@@ -2234,9 +2326,18 @@ def _ov_free[U: _DependencyValue](ctx: Int):
         _free_deps[U](ctx)
 
 
+def _ov_bodies[U: _DependencyValue](reg: Int, names: Int, embed: Int):
+    comptime if _with_inputs[U]():
+        _eff_body_names[U](reg, Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=names)[], Pointer[Bool, MutUntrackedOrigin](unsafe_from_address=embed)[])
+
+
+def _ov_has_form[U: _DependencyValue](reg: Int) -> Bool:
+    comptime if _with_inputs[U]():
+        return _eff_has_form_tree[U](reg)
+    return False
+
+
 def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
-    comptime if _has_form[U]() or _has_body[U]():
-        return String(reflect[U].base_name(), " has Form, File or Body inputs: an override with them isn't supported yet")
     comptime if _with_inputs[U]():
         var err = _path_inputs_in[U](path)
         if err.byte_length() > 0:
@@ -2875,8 +2976,13 @@ def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
 def _open_spool[R: AnyType](req: Request) -> Int:
     """A `_Spool` for the request's body, if R has Form or File inputs and
     the body is multipart; else 0 (the body is collected, as for any
-    route). Without a boundary, the spool refuses it."""
-    comptime if _has_form[R]():
+    route). Without a boundary, the spool refuses it. With overrides, the
+    forms of the effective graph."""
+    var forms = _has_form[R]()
+    if not forms:
+        var reg = _overrides_of(req)
+        forms = reg != 0 and _eff_has_form_tree[R](reg)
+    if forms:
         var ct = req.header_bytes("content-type")
         var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
         if not lower.startswith("multipart/form-data"):
@@ -2888,8 +2994,7 @@ def _open_spool[R: AnyType](req: Request) -> Int:
         if not boundary:
             p[].fail("Missing boundary in multipart.")
         return Int(p)
-    else:
-        return 0
+    return 0
 
 
 def _utf8(b: Span[UInt8, _]) -> Bool:
@@ -4244,12 +4349,12 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         var index = self.router.route_count()
         comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_check_tree[R], _eff_needs_async[R]))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R]))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
             self.router.route(method, router_pattern(path), _serve[R])
             # Served async instead if an override in it waits (`start`).
-            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), False, Endpoint.task[_serve_async[R]](), _eff_check_tree[R], _eff_needs_async[R]))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), False, Endpoint.task[_serve_async[R]](), _eff_route_check[R], _eff_needs_async[R]))
         var doc = _SecurityDoc()
         _security[R](doc, String())
         comptime if R.anonymous:
@@ -4415,6 +4520,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             _has_cleanup[U](),
             _ov_free[U],
             _ov_check[U],
+            _ov_bodies[U],
+            _ov_has_form[U],
         )
         for k in range(len(self._overrides)):
             if self._overrides[k].original == reflect[T].name():

@@ -14,8 +14,8 @@ from std.ffi import _Global
 from std.sys import argv
 
 from mojo_http.api import (
-    Api, AsyncResolver, AsyncRoute, Cleanup, Depends, Ending, Header, Query, Resolver, Route, Security, SecurityScopes,
-    serve,
+    Api, AsyncResolver, AsyncRoute, Body, Cleanup, Depends, Ending, Header, Query, Resolver, Route, Security,
+    SecurityScopes, serve,
 )
 from mojo_http.http import Request
 from mojo_http.runtime import now_ns, sleep_ms
@@ -185,6 +185,28 @@ struct Writer(Resolver):
         return self.n.value.copy()
 
 
+@fieldwise_init
+struct Named(Copyable):
+    var name: String
+
+
+struct PlainValue(Resolver):
+    comptime Out = String
+
+    def resolve(self) raises -> String:
+        return "plain"
+
+
+struct WithBody(Resolver):
+    """A replacement with a JSON body, where the original has none."""
+
+    comptime Out = String
+    var item: Body[Named]
+
+    def resolve(self) raises -> String:
+        return String("body:", self.item.value.name)
+
+
 # ------------------------------------------------------------------ routes
 
 
@@ -233,6 +255,14 @@ struct ReadScoped(Route):
         return Out(String(self.r.value, ",", self.w.value))
 
 
+struct ReadPosted(Route):
+    comptime Out = Out
+    var p: Depends[PlainValue]
+
+    def handle(self) raises -> Out:
+        return Out(self.p.value.copy())
+
+
 struct ReadLog(AsyncRoute):
     """The log, once every cleanup has run (up to 2 s), then forgotten."""
 
@@ -263,6 +293,7 @@ def main() raises:
     api.get[ReadSlow]("/slow")
     api.get[ReadFaked]("/faked")
     api.get[ReadScoped]("/scoped")
+    api.post[ReadPosted]("/posted")
     api.get[ReadLog]("/log")
     api.override[NeedsHeader, FromQuery]()
     api.override[FromQuery, Constant]()
@@ -270,4 +301,5 @@ def main() raises:
     api.override[Slowly, Constant]()
     api.override[Plain, Fake]()
     api.override[Blind, ReadsScopes]()
+    api.override[PlainValue, WithBody]()
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

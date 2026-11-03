@@ -466,6 +466,7 @@ OVERRIDE_REQUESTS = [
 OVERRIDE_CASES = [("start", "GET", "/log", {}, None)]
 for _name, _path, _headers in OVERRIDE_REQUESTS:
     OVERRIDE_CASES += [(_name, "GET", _path, _headers, None), (_name + ", log", "GET", "/log", {}, None)]
+OVERRIDE_CASES += [("a replacement with a body, where the original has none", "POST", "/posted", JSON, '{"name": "n"}')]
 
 # The overrides suite's deliberate differences (handoff 59's response).
 DIFFERENT_OVERRIDES = {
@@ -482,6 +483,11 @@ DIFFERENT_OVERRIDES = {
     "scopes through a replaced scope-blind dependency, log": (
         {"json": {"log": ["reads:read", "reads:write"]}},
         "the two resolutions above, one per scopes asked for",
+    ),
+    "a replacement with a body, where the original has none": (
+        {"status": 200, "json": {"text": "body:n"}},
+        "the body is read as the effective graph needs it; FastAPI plans the body from the declared graph, reads"
+        " none, and answers 422 (body missing)",
     ),
 }
 
@@ -512,7 +518,24 @@ BODY_CASES = [
     ("embedded, a scalar member", "POST", "/counted", JSON, '{"count": 2, "item": ' + ITEM + "}"),
     ("an optional body alone", "POST", "/maybe", JSON, ITEM),
     ("an optional body alone, absent", "POST", "/maybe", JSON, ""),
+    ("one name in two dependencies: one body", "POST", "/dup", JSON, '{"name": "n"}'),
+    ("one name in two dependencies, sent embedded", "POST", "/dup", JSON, '{"item": {"name": "n"}}'),
+    ("one name in two dependencies of two types", "POST", "/dup-types", JSON, '{"item": {"name": "n"}}'),
+    ("embed=True in a dependency, a scalar", "POST", "/scalar-embed", JSON, '{"n": 3}'),
+    ("embed=True in a dependency, sent bare", "POST", "/scalar-embed", JSON, "3"),
+    ("a body dependency used twice: one body", "POST", "/twice", JSON, '{"name": "n"}'),
+    ("a body dependency used twice, invalid", "POST", "/twice", JSON, '{"item": {"name": "n"}}'),
 ]
+
+# The bodies suite's deliberate differences.
+DIFFERENT_BODIES = {
+    "a body dependency used twice, invalid": (
+        {"json": {"detail": [{"type": "missing", "loc": ["body", "name"], "msg": "Field required",
+                              "input": {"item": {"name": "n"}}}]}},
+        "a dependency used twice is checked once, so its error is listed once (as in the deps suite); FastAPI lists"
+        " it once per use",
+    ),
+}
 
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
@@ -650,6 +673,7 @@ def main():
             id(AUTH_CASES): DIFFERENT_AUTH,
             id(CLEANUP_CASES): DIFFERENT_CLEANUP,
             id(OVERRIDE_CASES): DIFFERENT_OVERRIDES,
+            id(BODY_CASES): DIFFERENT_BODIES,
         }.get(id(cases), DIFFERENT)
         if name in different and "--exact" not in args:
             change = different[name][0]

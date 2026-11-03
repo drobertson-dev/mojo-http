@@ -130,6 +130,23 @@ def read_scoped(
     return Out(text=f"{r},{w}")
 
 
+class Named(BaseModel):
+    name: str
+
+
+def plain_value() -> str:
+    return "plain"
+
+
+def with_body(item: Named) -> str:
+    return "body:" + item.name
+
+
+@app.post("/posted")
+def read_posted(p: Annotated[str, Depends(plain_value)]) -> Out:
+    return Out(text=p)
+
+
 @app.get("/log")
 async def read_log() -> Log:
     deadline = time.monotonic() + 2
@@ -146,3 +163,4 @@ app.dependency_overrides[wrapper] = wrap_again
 app.dependency_overrides[slowly] = constant
 app.dependency_overrides[plain] = fake
 app.dependency_overrides[blind] = reads_scopes
+app.dependency_overrides[plain_value] = with_body

@@ -550,13 +550,18 @@ api.clear_overrides()                   # every dependency its own again
   is taken from the graph with the overrides. A scope-blind dependency
   replaced by one reading `SecurityScopes` resolves once per scopes.
 - **When:** set them before serving. When the Api starts, the graph with
-  the overrides is checked: no override may lead back to itself, no
-  request-scope cleanup may sit over a function-scope one, and every path
-  input must be in the route's path. A problem stops the program. A route
-  whose dependencies now wait, or have an async cleanup, is served async.
+  the overrides is checked:
+  - no override may lead back to itself;
+  - no request-scope cleanup may sit over a function-scope one;
+  - every path input must be in the route's path;
+  - no form may sit beside a JSON body.
+
+  A problem stops the program. A route whose dependencies now wait, or
+  have an async cleanup or a form, is served async.
+- **Bodies and forms** follow the graph with the overrides: a replacement
+  with a JSON `Body` makes the route read it, embedded beside others. A
+  replacement with a `Form` or `File` makes the route read a form.
 - **The document** describes the originals, as FastAPI's does.
-- **Not yet:** a replacement with `Form` or `File` inputs, refused when the
-  Api starts.
 
 **`HTTPException(status, detail, headers=[...])`** sends those fields with
 its response, as FastAPI's `headers=` does.
@@ -834,7 +839,7 @@ once every cleanup has run. The cases:
 - an error raised after the response;
 - an error a cleanup would swallow.
 
-A sixth, **overrides** (`--suite overrides`, 11 requests), checks
+A sixth, **overrides** (`--suite overrides`, 12 requests), checks
 [tests/api/overrides_server.mojo](../tests/api/overrides_server.mojo)
 against [tests/api/fastapi_overrides_app.py](../tests/api/fastapi_overrides_app.py),
 each request again followed by `GET /log`. The cases:
@@ -843,10 +848,11 @@ each request again followed by `GET /log`. The cases:
 - an async original replaced;
 - one lookup per use;
 - a replacement with a cleanup;
+- a replacement with a body, where the original has none;
 - scopes through a replaced scope-blind dependency;
 - the document, which describes the originals.
 
-A seventh, **bodies** (`--suite bodies`, 21 requests), checks
+A seventh, **bodies** (`--suite bodies`, 28 requests), checks
 [tests/api/bodies_server.mojo](../tests/api/bodies_server.mojo) against
 [tests/api/fastapi_bodies_app.py](../tests/api/fastapi_bodies_app.py). The
 cases:
@@ -856,6 +862,9 @@ cases:
   invalid, a key repeated;
 - a scalar body, alone and embedded;
 - an optional member, and an optional body alone;
+- one body name in two dependencies, of one type or two;
+- `embed=True` on a scalar in a dependency;
+- a body dependency used twice;
 - `embed=True` alone;
 - the document's `Body_` schemas.
 
@@ -887,6 +896,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | a dependency with `yield` that catches the error and doesn't raise again | 500 (`FastAPIError`: "Response not awaited") | the error's own response: returning from a cleanup keeps the ending |
 | an override with `yield` used as `Depends(x)` and `Depends(x, scope="request")` | resolved twice | resolved once: both are request scope |
 | a scope-blind dependency overridden by one reading `SecurityScopes`, under two `Security` uses asking for "read" and "write" | the original's scope-blind key: "read" twice | one resolution per scopes asked for: "read" and "write" |
+| a dependency without a body overridden by one with a `Body` | the body planned from the declared graph: none read, 422 | the replacement's body read |
 
 ## The same API on mojo-native-http
 
@@ -986,8 +996,7 @@ CPU per request.
   piece of the body (the page cache usually absorbs it).
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
-- **No app- or router-wide dependencies,** and an override can't have
-  `Form`, `File` or `Body` inputs.
+- **No app- or router-wide dependencies.**
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.

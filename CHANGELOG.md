@@ -205,8 +205,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   - an optional model's field is untitled;
   - a body alone is titled after its input;
   - a request body says `required` only when it is (forms too).
-- **Checked** against FastAPI by a seventh `api-check` suite (21
-  requests).
+- **Checked** against FastAPI by a seventh `api-check` suite (28
+  requests, one recorded difference).
 
 **Dependency overrides** (FastAPI's `app.dependency_overrides`, [guide](docs/API.md))
 - **`Api.override[T, U]()` and `clear_overrides()`:** every use of T
@@ -215,11 +215,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   U resolves once per request, cached under T's key; its inputs are read
   under their own locations, and its cleanup runs. One lookup per use: a
   replacement isn't replaced again.
-- **The effective graph** decides scope sensitivity. It is checked when
-  the Api starts (cycles, lifetimes, path inputs), and a route that now
-  waits is served async. The document describes the originals.
-- **Checked** against FastAPI by a sixth `api-check` suite (11 requests,
-  with two recorded differences), and by tests/api/test_overrides.mojo.
+- **The effective graph** decides scope sensitivity, the body's plan and
+  forms. It is checked when the Api starts (cycles, lifetimes, path
+  inputs, a form beside a body), and a route that now waits, or reads a
+  form, is served async. The document describes the originals.
+- **Checked** against FastAPI by a sixth `api-check` suite (12 requests,
+  with three recorded differences), and by tests/api/test_overrides.mojo.
 
 **Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
 - **The surface:** mojo-native-http's, with handoff 55's borrowed request

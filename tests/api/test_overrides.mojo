@@ -6,7 +6,9 @@
 # original; an async replacement in a route served synchronously makes it
 # served async, and a synchronous one replaces an async original; a use is
 # looked up once (a replacement isn't replaced again, but its own
-# dependencies are looked up); a replacement's cleanup runs; scope
+# dependencies are looked up); a replacement's cleanup runs; a replacement
+# with a JSON body or a form makes the route read it (embedding the body
+# beside the route's own, serving a form's route async); scope
 # sensitivity comes from the effective graph (a scope-blind dependency
 # replaced by one reading SecurityScopes resolves once per scopes asked
 # for: ["read","write"], where FastAPI answers ["read","read"]); and the
@@ -19,9 +21,11 @@ from std.testing import assert_equal, assert_true, TestSuite
 from mojo_http.api import (
     Api,
     AsyncResolver,
+    Body,
     Cleanup,
     Depends,
     Ending,
+    Form,
     Header,
     Query,
     Resolver,
@@ -184,6 +188,31 @@ struct Held(Cleanup, Resolver):
         pass
 
 
+@fieldwise_init
+struct Item(Copyable):
+    var name: String
+
+
+struct WithBody(Resolver):
+    """A replacement that reads a JSON body."""
+
+    comptime Out = String
+    var item: Body[Item]
+
+    def resolve(self) raises -> String:
+        return String("body:", self.item.value.name)
+
+
+struct WithForm(Resolver):
+    """A replacement that reads a form."""
+
+    comptime Out = String
+    var username: Form[String]
+
+    def resolve(self) raises -> String:
+        return String("form:", self.username.value)
+
+
 struct Blind(Resolver):
     """Scope-blind: one resolution per request, whatever the scopes."""
 
@@ -246,6 +275,27 @@ struct Slow(Route):
         return Out(self.s.value.copy())
 
 
+struct Posted(Route):
+    """No body of its own, declared: Constant has none."""
+
+    comptime Out = Out
+    var c: Depends[Constant]
+
+    def handle(self) raises -> Out:
+        return Out(self.c.value.copy())
+
+
+struct PostedWith(Route):
+    """A body of its own beside Constant's use."""
+
+    comptime Out = Out
+    var c: Depends[Constant]
+    var note: Body[Item]
+
+    def handle(self) raises -> Out:
+        return Out(String(self.c.value, "+", self.note.value.name))
+
+
 struct Holding(Route):
     comptime Out = Out
     var h: Depends[Held]
@@ -268,6 +318,8 @@ def routes() -> Api[]:
     api.get[Who]("/who")
     api.get[Slow]("/slow")
     api.get[Scoped]("/scoped")
+    api.post[Posted]("/posted")
+    api.post[PostedWith]("/posted-with")
     return api^
 
 
@@ -450,6 +502,50 @@ def test_a_replacement_cleans_up() raises:
     assert_equal(take_log(), "fake:setup|handler|fake:exit ok")
 
 
+def post(port: Int, target: StringSpan, content_type: StringSpan, data: StringSpan) -> String:
+    var req = String(
+        "POST ", target, " HTTP/1.1\r\nHost: t\r\nContent-Type: ", content_type, "\r\nContent-Length: ",
+        data.byte_length(), "\r\nConnection: close\r\n\r\n", data,
+    )
+    var rt = Runtime()
+    var s = rt.block_on(exchange(port, Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    return s
+
+
+def test_a_replacement_with_a_body() raises:
+    var api = routes()
+    api.override[Constant, WithBody]()
+    var server = serve(api^)
+    var alone = post(server.port(), "/posted", "application/json", '{"name": "n"}')
+    var beside = post(server.port(), "/posted-with", "application/json", '{"item": {"name": "n"}, "note": {"name": "m"}}')
+    var flat = post(server.port(), "/posted-with", "application/json", '{"name": "n"}')
+    finish(server)
+    # Alone, the replacement's body is the body; beside the route's own,
+    # both are embedded (the effective graph's plan, where FastAPI keeps
+    # the declared one and reads no body for the replacement).
+    assert_equal(body(alone), '{"text":"body:n"}')
+    assert_equal(body(beside), '{"text":"body:n+m"}')
+    assert_equal(status(flat), "422")
+    assert_true('"loc":["body","note"]' in body(flat) and '"loc":["body","item"]' in body(flat), body(flat))
+
+
+def test_a_replacement_with_a_form() raises:
+    # Without /posted-with: a form beside its JSON body is refused at start.
+    var api = Api(title="Forms")
+    api.post[Posted]("/posted")
+    api.override[Constant, WithForm]()
+    var server = serve(api^)
+    var r = post(server.port(), "/posted", "application/x-www-form-urlencoded", "username=ana")
+    var multipart = post(
+        server.port(), "/posted", "multipart/form-data; boundary=b",
+        '--b\r\nContent-Disposition: form-data; name="username"\r\n\r\nbo\r\n--b--\r\n',
+    )
+    finish(server)
+    assert_equal(body(r), '{"text":"form:ana"}')
+    assert_equal(body(multipart), '{"text":"form:bo"}')
+
+
 def test_scope_sensitivity_of_the_effective_graph() raises:
     _ = take_log()
     var plain = serve(routes())
@@ -480,6 +576,10 @@ def test_effective_graph_checks() raises:
     var api3 = routes()
     api3.override[NeedsHeader, FromQuery]()
     assert_equal(api3._override_problem(), "")
+    var api4 = routes()
+    api4.override[Constant, WithForm]()  # a form beside /posted-with's JSON body
+    var both = api4._override_problem()
+    assert_true("PostedWith (/posted-with), with its overrides: has both Form or File and Body inputs" in both, both)
 
 
 def main() raises:

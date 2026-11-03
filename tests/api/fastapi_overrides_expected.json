@@ -121,6 +121,24 @@
    ]
   }
  },
+ "a replacement with a body, where the original has none": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
  "openapi": {
   "status": 200,
   "content-type": "application/json",
@@ -251,6 +269,24 @@
      "get": {
       "summary": "Read Scoped",
       "operationId": "read_scoped_scoped_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/posted": {
+     "post": {
+      "summary": "Read Posted",
+      "operationId": "read_posted_posted_post",
       "responses": {
        "200": {
         "description": "Successful Response",

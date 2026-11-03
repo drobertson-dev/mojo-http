@@ -130,6 +130,116 @@ struct Maybe(Route):
         return Count(1 if self.item.value else 0)
 
 
+@fieldwise_init
+struct Named(Copyable):
+    var name: String
+
+
+@fieldwise_init
+struct Sized(Copyable):
+    var size: Int
+
+
+@fieldwise_init
+struct XY(Copyable):
+    var x: String
+    var y: String
+
+
+@fieldwise_init
+struct N(Copyable):
+    var n: Int
+
+
+struct DepA(Resolver):
+    comptime Out = String
+    var item: Body[Named]
+
+    def resolve(self) raises -> String:
+        return String("a:", self.item.value.name)
+
+
+struct DepB(Resolver):
+    comptime Out = String
+    var item: Body[Named]
+
+    def resolve(self) raises -> String:
+        return String("b:", self.item.value.name)
+
+
+struct DepC(Resolver):
+    comptime Out = String
+    var item: Body[Sized]
+
+    def resolve(self) raises -> String:
+        return String("c:", self.item.value.size)
+
+
+struct Dup(Route):
+    """Two dependencies' bodies of one name: one body, read by both."""
+
+    comptime Out = XY
+    var x: Depends[DepA]
+    var y: Depends[DepB]
+
+    def handle(self) raises -> XY:
+        return XY(self.x.value.copy(), self.y.value.copy())
+
+
+struct DupTypes(Route):
+    """The same, of two types: each reads the body as its own."""
+
+    comptime Out = XY
+    var x: Depends[DepA]
+    var y: Depends[DepC]
+
+    def handle(self) raises -> XY:
+        return XY(self.x.value.copy(), self.y.value.copy())
+
+
+struct ScalarDep(Resolver):
+    comptime Out = Int
+    var n: Body[Int, embed=True]
+
+    def resolve(self) raises -> Int:
+        return self.n.value
+
+
+struct ScalarEmbed(Route):
+    comptime Out = N
+    var n: Depends[ScalarDep]
+
+    def handle(self) raises -> N:
+        return N(self.n.value)
+
+
+struct TwiceInner(Resolver):
+    comptime Out = String
+    var item: Body[Named]
+
+    def resolve(self) raises -> String:
+        return self.item.value.name.copy()
+
+
+struct TwiceOuter(Resolver):
+    comptime Out = String
+    var i: Depends[TwiceInner]
+
+    def resolve(self) raises -> String:
+        return String("o:", self.i.value)
+
+
+struct Twice(Route):
+    """A body dependency used twice (cached): one body."""
+
+    comptime Out = XY
+    var i: Depends[TwiceInner]
+    var o: Depends[TwiceOuter]
+
+    def handle(self) raises -> XY:
+        return XY(self.i.value.copy(), self.o.value.copy())
+
+
 struct ReadCounted(Route):
     comptime Out = Counted
     var c: Depends[CountDep]
@@ -158,5 +268,9 @@ def main() raises:
     api.post[Opt]("/opt")
     api.post[EmbedOne]("/embed-one")
     api.post[Maybe]("/maybe")
+    api.post[Dup]("/dup")
+    api.post[DupTypes]("/dup-types")
+    api.post[ScalarEmbed]("/scalar-embed")
+    api.post[Twice]("/twice")
     api.post[ReadCounted]("/counted")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))
