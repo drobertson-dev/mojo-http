@@ -1,0 +1,237 @@
+"""A query's parameters and its result.
+
+Both travel as text, PostgreSQL's own format for every type: a parameter
+is the text the server would accept in SQL (`42`, `t`, `2026-11-03`), its
+type taken from the statement; a result column is the server's text for
+the value (`42`, `t`, `{"a": 1}` for jsonb). `Rows` keeps them as they
+came, one copy per row, and converts on access.
+
+    var params = Params()
+    params.add_int(10)
+    params.add_text("widget")
+    ...
+    for r in range(len(rows)):
+        var id = rows.int(r, 0)
+        var name = rows.text(r, 1)        # a view of the rows' bytes
+"""
+
+from std.memory import unsafe_memcpy
+
+from .wire import get_i16, get_i32, get_u8, text_at
+
+
+struct Params(Copyable, Defaultable, Movable, Sized):
+    """Parameters `$1`, `$2`, ... in order, as text (`lens[i]` -1: NULL)."""
+
+    var data: List[UInt8]
+    var lens: List[Int]
+
+    def __init__(out self):
+        self.data = List[UInt8]()
+        self.lens = List[Int]()
+
+    def __len__(self) -> Int:
+        return len(self.lens)
+
+    def add_text(mut self, v: StringSpan):
+        self.data.extend(v.as_bytes())
+        self.lens.append(v.byte_length())
+
+    def add_int(mut self, v: Int):
+        var s = String(v)
+        self.add_text(s)
+
+    def add_float(mut self, v: Float64):
+        var s = String(v)
+        self.add_text(s)
+
+    def add_bool(mut self, v: Bool):
+        self.add_text("t" if v else "f")
+
+    def add_null(mut self):
+        self.lens.append(-1)
+
+
+struct Rows(Movable, Sized):
+    """The rows a statement returned, its columns' names and types, and its
+    command tag (`SELECT 3`, `INSERT 0 1`). Cells are text; NULL is told
+    apart by `is_null`."""
+
+    var data: List[UInt8]
+    """Every cell's bytes, row after row."""
+    var cells: List[Int]
+    """Two per cell: its offset in `data` and its length (-1: NULL)."""
+    var columns: Int
+    var count: Int
+    var desc: List[UInt8]
+    """The RowDescription's payload, read on demand."""
+    var tag: String
+
+    def __init__(out self):
+        self.data = List[UInt8]()
+        self.cells = List[Int]()
+        self.columns = 0
+        self.count = 0
+        self.desc = List[UInt8]()
+        self.tag = String()
+
+    def __len__(self) -> Int:
+        return self.count
+
+    def add_row(mut self, p: Int, n: Int) -> Bool:
+        """A DataRow's payload: its column count, then each column's length
+        and bytes. False if it's malformed."""
+        if n < 2:
+            return False
+        var cols = get_i16(p)
+        if cols < 0 or (self.count > 0 and cols != self.columns):
+            return False
+        var at = 2
+        var base = len(self.data)
+        var copy_from = p + 2
+        # One copy of the whole row; the cells point into it.
+        for _ in range(cols):
+            if at + 4 > n:
+                return False
+            var l = get_i32(p + at)
+            at += 4
+            if l < -1 or (l > 0 and at + l > n):
+                return False
+            self.cells.append(base + at - 2)
+            self.cells.append(l)
+            if l > 0:
+                at += l
+        var size = n - 2
+        self.data.resize(base + size, 0)
+        unsafe_memcpy(
+            dest=self.data.unsafe_ptr().unsafe_offset(base),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=copy_from),
+            count=size,
+        )
+        self.columns = cols
+        self.count += 1
+        return True
+
+    def size(self) -> Int:
+        """The bytes the rows hold."""
+        return len(self.data)
+
+    @always_inline
+    def _cell(self, r: Int, c: Int) -> Int:
+        return 2 * (r * self.columns + c)
+
+    def is_null(self, r: Int, c: Int) -> Bool:
+        return self.cells[self._cell(r, c) + 1] < 0
+
+    def cell_ptr(self, r: Int, c: Int) -> Int:
+        """The address of the cell's text (valid while the rows are)."""
+        return Int(self.data.unsafe_ptr()) + self.cells[self._cell(r, c)]
+
+    def cell_len(self, r: Int, c: Int) -> Int:
+        """The length of the cell's text; 0 for NULL."""
+        return max(self.cells[self._cell(r, c) + 1], 0)
+
+    def bytes(ref self, r: Int, c: Int) -> Span[UInt8, origin_of(self.data)]:
+        """The cell's bytes (none for NULL): a view that keeps the rows
+        alive while it's used."""
+        var at = self.cells[self._cell(r, c)]
+        return Span(self.data)[at : at + self.cell_len(r, c)]
+
+    def text(ref self, r: Int, c: Int) -> StringSpan[origin_of(self.data)]:
+        """The cell as text ("" for NULL), a view as `bytes` is."""
+        return StringSpan[origin_of(self.data)](unsafe_from_utf8=self.bytes(r, c))
+
+    def int(self, r: Int, c: Int) -> Int:
+        """The cell as an integer (int2, int4, int8, oid, ...); 0 for NULL
+        or for text that isn't one."""
+        var p = self.cell_ptr(r, c)
+        var n = self.cell_len(r, c)
+        var i = 0
+        var negative = False
+        if n > 0 and (get_u8(p) == 45 or get_u8(p) == 43):
+            negative = get_u8(p) == 45
+            i = 1
+        if i >= n:
+            return 0
+        var v = 0
+        while i < n:
+            var d = get_u8(p + i) - 48
+            if d < 0 or d > 9:
+                return 0
+            v = v * 10 + d
+            i += 1
+        return -v if negative else v
+
+    def float(self, r: Int, c: Int) -> Float64:
+        """The cell as a float (float4, float8, numeric); 0 for NULL or for
+        text that isn't one (NaN and the infinities are read)."""
+        if self.is_null(r, c):
+            return 0.0
+        try:
+            return Float64(String(self.text(r, c)))
+        except:
+            return 0.0
+
+    def bool(self, r: Int, c: Int) -> Bool:
+        """The cell as a boolean: `t` is True."""
+        return self.cell_len(r, c) == 1 and get_u8(self.cell_ptr(r, c)) == 116
+
+    def _desc_field(self, i: Int) -> Int:
+        """Where column `i`'s entry starts in the RowDescription, or -1."""
+        var n = len(self.desc)
+        if n < 2 or i < 0 or i >= get_i16(Int(self.desc.unsafe_ptr())):
+            return -1
+        var p = Int(self.desc.unsafe_ptr())
+        var at = 2
+        for _ in range(i):
+            while at < n and get_u8(p + at) != 0:
+                at += 1
+            at += 1 + 18
+        return at if at < n else -1
+
+    def column_count(self) -> Int:
+        """Columns in the description, which a statement with no rows has
+        too; `columns` is the rows' own count."""
+        return get_i16(Int(self.desc.unsafe_ptr())) if len(self.desc) >= 2 else self.columns
+
+    def column_name(self, i: Int) -> String:
+        var at = self._desc_field(i)
+        if at < 0:
+            return String()
+        var p = Int(self.desc.unsafe_ptr())
+        var end = at
+        while end < len(self.desc) and get_u8(p + end) != 0:
+            end += 1
+        return String(text_at(p + at, end - at))
+
+    def column_type(self, i: Int) -> Int:
+        """Column `i`'s type OID (23 int4, 25 text, 16 bool, 3802 jsonb...),
+        or 0 if unknown."""
+        var at = self._desc_field(i)
+        if at < 0:
+            return 0
+        var p = Int(self.desc.unsafe_ptr())
+        while at < len(self.desc) and get_u8(p + at) != 0:
+            at += 1
+        at += 1 + 6  # the table's OID and the column's number
+        return get_i32(p + at) & 0xFFFFFFFF if at + 4 <= len(self.desc) else 0
+
+    def column(self, name: StringSpan) -> Int:
+        """The index of the column called `name`, or -1."""
+        for i in range(self.column_count()):
+            if self.column_name(i) == name:
+                return i
+        return -1
+
+    def affected(self) -> Int:
+        """The tag's row count: rows inserted, updated, deleted, selected
+        (its last number); 0 if it has none."""
+        var b = self.tag.as_bytes()
+        var i = len(b)
+        var v = 0
+        var scale = 1
+        while i > 0 and b[i - 1] >= 48 and b[i - 1] <= 57:
+            v += Int(b[i - 1] - 48) * scale
+            scale *= 10
+            i -= 1
+        return v if i < len(b) else 0

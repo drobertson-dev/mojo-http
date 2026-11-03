@@ -1,0 +1,1447 @@
+"""A PostgreSQL client for tasks: worker-local connection pools, prepared
+statements, pipelining.
+
+    var db = Postgres("postgres://bench:bench@localhost:5432/benchmark")
+    ...                                       # in a task, on any worker
+    var params = Params()
+    params.add_int(10)
+    var result = __await db.query("SELECT name FROM items WHERE id = $1", params)
+    if result.is_success():
+        var rows = result.take_value()        # rows.text(0, 0)
+
+`Postgres` is a handle: make it once, copy it freely, use it from any
+worker. Each worker has its own connections (a pthread key finds them),
+opened when queries need them, up to `max_conns`. A query goes to the
+connection with the fewest queries outstanding; when every one is busy the
+pool grows in the background while the query waits its turn on the
+least-loaded one. A connection is pipelined: the queries queued on it go
+out in one write, and their results come back in order.
+
+Each statement is prepared once per connection, the first time that
+connection runs it (Parse and Describe ride ahead of its Bind), and the
+name is kept for the worker's later uses: the SQL text is the cache key,
+up to `statement_cache` statements per worker; past that a statement
+runs unnamed. Parameters and results are text (mojo_http/pg/rows.mojo).
+Each query is its own Sync: one failing doesn't touch the others, and
+each runs in its own implicit transaction. So a statement that changes
+the session (`BEGIN`, `SET`, `LISTEN`) is out: the connection is shared.
+
+A connection is driven by a task of its own, which writes what's queued,
+reads what arrives and wakes each query's task when its ReadyForQuery is
+in. A query's wait has a deadline (30 s by default); a query given up on
+(the deadline, or its task cancelled) still runs, and its result is
+dropped. A connection lost mid-query fails what was sent (ERR_PG_LOST: it
+may or may not have run) and moves what wasn't to another. A server that
+refuses another connection (too many clients) lowers that worker's cap.
+
+On a graceful stop (`HttpServer.shutdown`) each connection closes once it
+has nothing outstanding; `stop` closes them at once. `close()` closes the
+calling worker's connections, as when a test is done with the handle.
+
+Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo). Not
+done yet: TLS to the server, Unix sockets, COPY, LISTEN/NOTIFY,
+transactions over several statements, binary formats, cancel requests.
+
+The frames of the awaiting functions hold Ints only (the async envelope,
+docs/ASYNC-ENVELOPE.md); the work is in `@no_inline` helpers over heap
+records.
+"""
+
+from std.atomic import Atomic, Ordering
+from std.collections import Dict
+from std.ffi import c_int, external_call
+from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.memory.alloc import unsafe_alloc
+
+from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
+from mojo_http.client.outcome import TaskOutcome
+from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
+from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
+from mojo_http.platform.tls import pthread_key_t
+from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
+from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.notice import wait_notice_until
+from mojo_http.runtime.ops import wait_drain
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+
+from .auth import SCRAM_SHA_256, Scram, md5_password, new_nonce
+from .rows import Params, Rows
+from .wire import (
+    AUTH_CLEARTEXT,
+    AUTH_MD5,
+    AUTH_OK,
+    AUTH_SASL,
+    AUTH_SASL_CONTINUE,
+    AUTH_SASL_FINAL,
+    HEADER,
+    MSG_AUTH,
+    MSG_BIND_COMPLETE,
+    MSG_CLOSE_COMPLETE,
+    MSG_COMMAND_COMPLETE,
+    MSG_COPY_BOTH,
+    MSG_COPY_IN,
+    MSG_COPY_OUT,
+    MSG_DATA_ROW,
+    MSG_EMPTY_QUERY,
+    MSG_ERROR,
+    MSG_KEY_DATA,
+    MSG_NEGOTIATE_VERSION,
+    MSG_NO_DATA,
+    MSG_NOTICE,
+    MSG_NOTIFICATION,
+    MSG_PARAMETER_DESCRIPTION,
+    MSG_PARAMETER_STATUS,
+    MSG_PARSE_COMPLETE,
+    MSG_PORTAL_SUSPENDED,
+    MSG_READY,
+    MSG_ROW_DESCRIPTION,
+    PgError,
+    cstring_end,
+    get_i32,
+    get_u8,
+    message_header,
+    parse_error,
+    put_bind,
+    put_close_statement,
+    put_describe,
+    put_execute,
+    put_parse,
+    put_password,
+    put_sasl_initial,
+    put_sasl_response,
+    put_startup,
+    put_sync,
+    put_terminate,
+    text_at,
+)
+
+comptime ERR_PG = 7400
+"""The server refused the statement: the message is `SQLSTATE message`
+(`sqlstate` takes the code back out)."""
+comptime ERR_PG_PROTOCOL = 7401
+"""The server said something the driver can't follow; the connection is
+dropped."""
+comptime ERR_PG_AUTH = 7402
+"""Authentication failed on this side: a method the driver doesn't do, or
+a SCRAM exchange that didn't hold up."""
+comptime ERR_PG_LOST = 7403
+"""The connection was lost after the query was sent: it may have run."""
+comptime ERR_PG_LIMIT = 7404
+"""The result was larger than `max_result`."""
+comptime ERR_PG_CONNECT = 7405
+"""The server couldn't be reached (a lookup, a connect)."""
+
+comptime DEFAULT_DEADLINE_NS = 30_000_000_000
+
+
+def sqlstate[T: Movable & Deinitable](outcome: TaskOutcome[T]) -> String:
+    """A server-refused query's SQLSTATE (`23505` for a unique violation),
+    or ""."""
+    if outcome.kind != TaskOutcome[T].FAILED or outcome.error.code != ERR_PG:
+        return String()
+    var m = outcome.error.message
+    return String(m[byte=:5]) if m.byte_length() >= 5 else String()
+
+
+# --------------------------------------------------------------- configuration
+
+
+def _hex_value(b: UInt8) -> Int:
+    if b >= 48 and b <= 57:
+        return Int(b) - 48
+    if b >= 65 and b <= 70:
+        return Int(b) - 55
+    if b >= 97 and b <= 102:
+        return Int(b) - 87
+    return -1
+
+
+def _unescape(s: StringSpan) raises -> String:
+    """A URL part's percent-escapes decoded."""
+    var b = s.as_bytes()
+    var out = List[UInt8](capacity=len(b))
+    var i = 0
+    while i < len(b):
+        if b[i] == 37:  # '%'
+            if i + 2 >= len(b) or _hex_value(b[i + 1]) < 0 or _hex_value(b[i + 2]) < 0:
+                raise Error("postgres URL: a bad %-escape")
+            out.append(UInt8(_hex_value(b[i + 1]) * 16 + _hex_value(b[i + 2])))
+            i += 3
+        else:
+            out.append(b[i])
+            i += 1
+    return String(from_utf8=Span(out))
+
+
+struct PgConfig(Copyable, Movable):
+    var host: String
+    var port: Int
+    var user: String
+    var password: String
+    var database: String
+    var application: String
+    var connect_timeout_ms: Int
+    """Connecting and the startup exchange, together."""
+    var max_conns: Int
+    """Connections per worker."""
+    var max_result: Int
+    """Bytes of rows one query may return."""
+    var statement_cache: Int
+    """Prepared statements per worker (names kept on each connection)."""
+
+    def __init__(out self):
+        self.host = String("localhost")
+        self.port = 5432
+        self.user = String()
+        self.password = String()
+        self.database = String()
+        self.application = String("mojo-http")
+        self.connect_timeout_ms = 10000
+        self.max_conns = 16
+        self.max_result = 64 * 1024 * 1024
+        self.statement_cache = 256
+
+    @staticmethod
+    def parse(url: StringSpan) raises -> PgConfig:
+        """`postgres://user:password@host:port/database?params`, or
+        `postgresql://`: user, password and database percent-decoded; IPv6
+        hosts in brackets; `application_name` and `connect_timeout`
+        (seconds) among the params. `sslmode` may be `disable`, `allow` or
+        `prefer` (TLS isn't done yet, so those are plain); anything
+        stricter is refused rather than quietly ignored."""
+        var c = PgConfig()
+        var text = String(url)
+        var start: Int
+        if text.startswith("postgres://"):
+            start = 11
+        elif text.startswith("postgresql://"):
+            start = 13
+        else:
+            raise Error("postgres URL: expected postgres:// or postgresql://")
+        var end = text.byte_length()
+        var query = String()
+        var q = text.find("?", start)
+        if q >= 0:
+            query = String(text[byte = q + 1 :])
+            end = q
+        var rest = String(text[byte=start:end])
+        var slash = rest.find("/")
+        var authority = rest.copy()
+        if slash >= 0:
+            c.database = _unescape(rest[byte = slash + 1 :])
+            authority = String(rest[byte=:slash])
+        var at = authority.rfind("@")
+        var hostport = authority.copy()
+        if at >= 0:
+            var userinfo = String(authority[byte=:at])
+            hostport = String(authority[byte = at + 1 :])
+            var colon = userinfo.find(":")
+            if colon >= 0:
+                c.user = _unescape(userinfo[byte=:colon])
+                c.password = _unescape(userinfo[byte = colon + 1 :])
+            else:
+                c.user = _unescape(userinfo)
+        if hostport.startswith("["):
+            var close = hostport.find("]")
+            if close < 0:
+                raise Error("postgres URL: an unclosed [ in the host")
+            c.host = String(hostport[byte=1:close])
+            var after = String(hostport[byte = close + 1 :])
+            if after.startswith(":"):
+                c.port = Int(after[byte=1:])
+            elif after.byte_length() > 0:
+                raise Error("postgres URL: junk after the host")
+        else:
+            var colon = hostport.rfind(":")
+            if colon >= 0:
+                c.host = String(hostport[byte=:colon])
+                c.port = Int(hostport[byte = colon + 1 :])
+            elif hostport.byte_length() > 0:
+                c.host = hostport.copy()
+        if c.host.byte_length() == 0:
+            c.host = String("localhost")
+        if c.host.startswith("/"):
+            raise Error("postgres URL: Unix sockets aren't supported yet")
+        if c.port < 1 or c.port > 65535:
+            raise Error("postgres URL: the port is out of range")
+        if query.byte_length() > 0:
+            for part in query.split("&"):
+                var eq = part.find("=")
+                if eq < 0:
+                    continue
+                var key = String(part[byte=:eq])
+                var value = _unescape(part[byte = eq + 1 :])
+                if key == "application_name":
+                    c.application = value
+                elif key == "connect_timeout":
+                    c.connect_timeout_ms = max(Int(value), 1) * 1000
+                elif key == "sslmode":
+                    if value != "disable" and value != "allow" and value != "prefer":
+                        raise Error(String("postgres URL: sslmode=", value, " needs TLS, which isn't supported yet"))
+                elif key == "user":
+                    c.user = value
+                elif key == "password":
+                    c.password = value
+                elif key == "dbname":
+                    c.database = value
+        if c.user.byte_length() == 0:
+            raise Error("postgres URL: no user")
+        if c.database.byte_length() == 0:
+            c.database = c.user.copy()
+        return c^
+
+
+# --------------------------------------------------------------- shared handle
+
+
+struct _Shared(Movable):
+    var refs: Atomic[Int]
+    var key: pthread_key_t
+    var config: PgConfig
+
+    def __init__(out self, var config: PgConfig, key: pthread_key_t):
+        self.refs = Atomic[Int](1)
+        self.key = key
+        self.config = config^
+
+
+comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
+
+comptime _GONE = 1
+"""A worker's key value once `close()` has run there: queries fail."""
+
+
+def _hold(shared: Int):
+    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+
+
+def _release_shared(shared: Int):
+    var s = _SharedPtr(unsafe_from_address=shared)
+    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+        _ = external_call["pthread_key_delete", c_int](s[].key)
+        s.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))
+
+
+def _slot(shared: Int) -> Int:
+    return external_call["pthread_getspecific", Int](_SharedPtr(unsafe_from_address=shared)[].key)
+
+
+def _set_slot(shared: Int, value: Int):
+    _ = external_call["pthread_setspecific", c_int](_SharedPtr(unsafe_from_address=shared)[].key, value)
+
+
+# --------------------------------------------------------------- a worker's pool
+
+
+struct _Worker(Movable):
+    var shared: Int
+    var executor: Int
+    var config: PgConfig
+    var conns: List[Int]
+    var connecting: Int
+    var max_conns: Int
+    var closed: Bool
+    """`close()`: no new queries; connections end when idle."""
+    var draining: Bool
+    """A graceful stop: connections end when idle; queries still run."""
+    var watcher: RawTask
+    var holders: Int
+    """Connections, queries and the watcher that point here."""
+    var stmts: Dict[String, Int]
+    var stmt_sql: List[String]
+    var stmt_desc: List[List[UInt8]]
+    var stmt_names: List[String]
+
+    def __init__(out self, shared: Int, executor: Int):
+        self.shared = shared
+        self.executor = executor
+        self.config = _SharedPtr(unsafe_from_address=shared)[].config.copy()
+        self.conns = List[Int]()
+        self.connecting = 0
+        self.max_conns = max(self.config.max_conns, 1)
+        self.closed = False
+        self.draining = False
+        self.watcher = RawTask(0, 0)
+        self.holders = 0
+        self.stmts = Dict[String, Int]()
+        self.stmt_sql = List[String]()
+        self.stmt_desc = List[List[UInt8]]()
+        self.stmt_names = List[String]()
+
+
+comptime _WorkerPtr = Pointer[_Worker, MutUntrackedOrigin]
+
+
+def _worker(addr: Int) -> _WorkerPtr:
+    return _WorkerPtr(unsafe_from_address=addr)
+
+
+def _worker_for(shared: Int) -> Int:
+    """This worker's pool for the handle, made (with its watcher) on first
+    use; 0 once `close()` has run here, or outside a task."""
+    var ex = current_executor()
+    if Int(ex) == 0:
+        return 0
+    var w = _slot(shared)
+    if w == _GONE:
+        return 0
+    if w != 0 and _worker(w)[].executor == Int(ex):
+        return w
+    var p = unsafe_alloc[_Worker](1)
+    p.unsafe_write(_Worker(shared, Int(ex)))
+    var addr = Int(p)
+    _hold(shared)
+    _set_slot(shared, addr)
+    _worker(addr)[].holders += 1
+    spawn(_watch(addr)).detach()
+    return addr
+
+
+def _worker_unhold(addr: Int):
+    """One holder let go: the pool goes once nothing points to it and it
+    won't serve again here (closed, draining, or the worker stopping)."""
+    var w = _worker(addr)
+    w[].holders -= 1
+    if w[].holders > 0:
+        return
+    var ex = exec_at(w[].executor)
+    if not (w[].closed or w[].draining or ex[].stop_handled):
+        return
+    var shared = w[].shared
+    if _slot(shared) == addr:
+        _set_slot(shared, _GONE if w[].closed else 0)
+    w.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=w).unsafe_with_layout(Layout[_Worker].single()))
+    _release_shared(shared)
+
+
+@no_inline
+def _watch_begin(worker: Int):
+    var ex = exec_at(_worker(worker)[].executor)
+    _worker(worker)[].watcher = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+
+
+@no_inline
+def _watch_end(worker: Int, code: Int):
+    """The worker is stopping gracefully (code 0), or the watcher was
+    cancelled (`stop`, `close()`): idle connections end now."""
+    var w = _worker(worker)
+    w[].watcher = RawTask(0, 0)
+    if code == 0:
+        w[].draining = True
+    for i in range(len(w[].conns)):
+        _wake_driver(w[].conns[i])
+    _worker_unhold(worker)
+
+
+__async def _watch(worker: Int) -> Int:
+    _watch_begin(worker)
+    var st = __await wait_drain()
+    _watch_end(worker, st.code)
+    return 0
+
+
+def _stmt_index(w: _WorkerPtr, sql: StringSpan) -> Int:
+    """The worker's statement for `sql`, registered if there's room; -1 to
+    run it unnamed."""
+    var key = String(sql)
+    var found = w[].stmts.get(key)
+    if found:
+        return found.value()
+    if len(w[].stmt_sql) >= w[].config.statement_cache:
+        return -1
+    var k = len(w[].stmt_sql)
+    w[].stmt_names.append(String("mojo_s", k))
+    w[].stmt_sql.append(key.copy())
+    w[].stmt_desc.append(List[UInt8]())
+    w[].stmts[key^] = k
+    return k
+
+
+# --------------------------------------------------------------- a query
+
+comptime _Q_DONE = 0
+comptime _Q_QUEUED = 1
+comptime _Q_ABANDONED = 2
+
+
+struct _Query(Movable):
+    var worker: Int
+    var conn: Int
+    var stmt: Int
+    """The worker's statement, or -1: `msg` parses it unnamed."""
+    var msg: List[UInt8]
+    """Bind, Execute, Sync (after Parse and Describe if unnamed)."""
+    var parsed: Bool
+    """Its send carried its statement's Parse."""
+    var parse_ok: Bool
+    var deadline: Int
+    var waiter: WaitToken
+    var state: Int
+    var code: Int
+    var message: String
+    var rows: Rows
+    var max_result: Int
+
+    def __init__(out self, worker: Int, deadline: Int):
+        self.worker = worker
+        self.conn = 0
+        self.stmt = -1
+        self.msg = List[UInt8]()
+        self.parsed = False
+        self.parse_ok = False
+        self.deadline = deadline
+        self.waiter = WaitToken(0, 0, 0)
+        self.state = _Q_DONE
+        self.code = 0
+        self.message = String()
+        self.rows = Rows()
+        self.max_result = 0
+
+    def fail(mut self, code: Int, var message: String):
+        if self.code == 0:
+            self.code = code
+            self.message = message^
+
+
+comptime _QueryPtr = Pointer[_Query, MutUntrackedOrigin]
+
+
+def _query(addr: Int) -> _QueryPtr:
+    return _QueryPtr(unsafe_from_address=addr)
+
+
+def _query_free(addr: Int):
+    var q = _query(addr)
+    var worker = q[].worker
+    q.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=q).unsafe_with_layout(Layout[_Query].single()))
+    if worker != 0:
+        _worker_unhold(worker)
+
+
+def _deliver(addr: Int):
+    """A query's result is in (or it failed): its task is woken, or, if it
+    was given up on, it's freed."""
+    var q = _query(addr)
+    if q[].state == _Q_ABANDONED:
+        _query_free(addr)
+        return
+    q[].state = _Q_DONE
+    if q[].waiter.rec != 0:
+        _ = exec_at(_worker(q[].worker)[].executor)[].wake(q[].waiter, WAKE_NOTIFY)
+        q[].waiter = WaitToken(0, 0, 0)
+
+
+@no_inline
+def _query_new(shared: Int, sql: StringSpan, params: Params, has_params: Bool, deadline_ns: Int) -> Int:
+    """A query record, queued on a connection (or done already, failed)."""
+    var mem = unsafe_alloc[_Query](1)
+    mem.unsafe_write(_Query(0, -1))
+    var addr = Int(mem)
+    var q = _query(addr)
+    var ex = current_executor()
+    if Int(ex) == 0:
+        q[].fail(ERR_CLOSED, "a query runs in a task, on a worker")
+        return addr
+    var now = ex[].now()
+    q[].deadline = now + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    if q[].deadline <= now:
+        q[].fail(ERR_TIMED_OUT, "the query's deadline passed")
+        return addr
+    var w_addr = _worker_for(shared)
+    if w_addr == 0:
+        q[].fail(ERR_CLOSED, "the database client is closed")
+        return addr
+    var w = _worker(w_addr)
+    if w[].closed:
+        q[].fail(ERR_CLOSED, "the database client is closed")
+        return addr
+    q[].worker = w_addr
+    w[].holders += 1
+    q[].max_result = w[].config.max_result
+    var k = _stmt_index(w, sql)
+    q[].stmt = k
+    if k < 0:
+        put_parse(q[].msg, "", sql)
+        if has_params:
+            put_bind(q[].msg, "", params.data, params.lens)
+        else:
+            put_bind(q[].msg, "", List[UInt8](), List[Int]())
+        put_describe(q[].msg, 80, "")  # 'P'
+    elif has_params:
+        put_bind(q[].msg, w[].stmt_names[k], params.data, params.lens)
+    else:
+        put_bind(q[].msg, w[].stmt_names[k], List[UInt8](), List[Int]())
+    put_execute(q[].msg)
+    put_sync(q[].msg)
+    q[].state = _Q_QUEUED
+    _route(w_addr, addr, 0)
+    return addr
+
+
+@no_inline
+def _query_wait_step(addr: Int, resumed: Bool) -> Int:
+    """0 once the result is in; ERR_CANCELLED or ERR_TIMED_OUT (the query
+    is given up on); else IO_PENDING."""
+    var q = _query(addr)
+    if q[].state == _Q_DONE:
+        return 0
+    var ex = current_executor()
+    var why = 0
+    if resumed:
+        q[].waiter = WaitToken(0, 0, 0)
+        why = io_wake_check(Int(ex))
+        if q[].state == _Q_DONE:
+            return 0
+    if why == 0 and rec_at(ex[].current)[].cancel_requested:
+        why = ERR_CANCELLED
+    if why == 0 and q[].deadline <= ex[].now():
+        why = ERR_TIMED_OUT
+    if why != 0:
+        q[].state = _Q_ABANDONED
+        return why
+    q[].waiter = ex[].begin_wait()
+    ex[].arm_timer(q[].deadline, q[].waiter)
+    return IO_PENDING
+
+
+struct _QueryWait:
+    var addr: Int
+
+    def __init__(out self, addr: Int):
+        self.addr = addr
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _query_wait_step(self.addr, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(Int(current_executor())))
+            code = _query_wait_step(self.addr, True)
+        return code
+
+
+@no_inline
+def _query_finish(addr: Int, code: Int) -> TaskOutcome[Rows]:
+    """The outcome; the record is freed, unless it was given up on (its
+    connection frees it when the result comes)."""
+    if code == ERR_CANCELLED:
+        return TaskOutcome[Rows].cancelled()
+    if code == ERR_TIMED_OUT:
+        return TaskOutcome[Rows].failed(ERR_TIMED_OUT, "the query's deadline passed")
+    var q = _query(addr)
+    var outcome: TaskOutcome[Rows]
+    if q[].code != 0:
+        outcome = TaskOutcome[Rows].failed(q[].code, q[].message.copy())
+    else:
+        var rows = Rows()
+        swap(rows, q[].rows)
+        outcome = TaskOutcome[Rows].success(rows^)
+    _query_free(addr)
+    return outcome^
+
+
+# --------------------------------------------------------------- connections
+
+comptime _C_LOOKUP = 0
+comptime _C_CONNECT = 1
+comptime _C_STARTUP = 2
+comptime _C_READY = 3
+comptime _C_DEAD = 4
+
+comptime _MAX_CONNECTING = 4
+"""Connections a worker opens at once."""
+comptime _ROOM = 65536
+comptime _MAX_MESSAGE = 1 << 30
+
+
+struct _Conn(Movable):
+    var worker: Int
+    var state: Int
+    var lookup: Int
+    var ips: List[Int]
+    var v6s: List[Ipv6]
+    var next_addr: Int
+    var stream: TcpStream
+    var deadline: Int
+    """Connecting and the startup exchange end by then."""
+    var ctl: List[UInt8]
+    """Startup and authentication messages to send."""
+    var out: List[UInt8]
+    var out_sent: Int
+    var inbuf: List[UInt8]
+    var in_start: Int
+    var in_end: Int
+    var queue: List[Int]
+    """Queries, in order: the first `sent` are on the wire."""
+    var sent: Int
+    var prepared: List[UInt8]
+    """Per worker statement: 0 not here, 1 prepared, 2 to close first."""
+    var notify: WaitToken
+    var task: RawTask
+    var scram: Optional[Scram]
+    var scram_done: Bool
+    var pid: Int
+    var secret: Int
+    var code: Int
+    var message: String
+    """Why it died."""
+    var was_ready: Bool
+    var counted_connecting: Bool
+
+    def __init__(out self, worker: Int, deadline: Int):
+        self.worker = worker
+        self.state = _C_CONNECT
+        self.lookup = 0
+        self.ips = List[Int]()
+        self.v6s = List[Ipv6]()
+        self.next_addr = 0
+        self.stream = TcpStream(0, 0)
+        self.deadline = deadline
+        self.ctl = List[UInt8]()
+        self.out = List[UInt8]()
+        self.out_sent = 0
+        self.inbuf = List[UInt8]()
+        self.in_start = 0
+        self.in_end = 0
+        self.queue = List[Int]()
+        self.sent = 0
+        self.prepared = List[UInt8]()
+        self.notify = WaitToken(0, 0, 0)
+        self.task = RawTask(0, 0)
+        self.scram = None
+        self.scram_done = False
+        self.pid = 0
+        self.secret = 0
+        self.code = 0
+        self.message = String()
+        self.was_ready = False
+        self.counted_connecting = True
+
+
+comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
+
+
+def _conn(addr: Int) -> _ConnPtr:
+    return _ConnPtr(unsafe_from_address=addr)
+
+
+def _wake_driver(addr: Int):
+    var c = _conn(addr)
+    if c[].notify.rec != 0:
+        _ = exec_at(_worker(c[].worker)[].executor)[].wake(c[].notify, WAKE_NOTIFY)
+        c[].notify = WaitToken(0, 0, 0)
+
+
+def _conn_new(w_addr: Int) -> Int:
+    """A connection for the worker, its driver spawned."""
+    var w = _worker(w_addr)
+    var ex = exec_at(w[].executor)
+    var mem = unsafe_alloc[_Conn](1)
+    mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
+    var addr = Int(mem)
+    var c = _conn(addr)
+    var host = w[].config.host.copy()
+    var v6 = Ipv6(0, 0)
+    if parse_ipv6(host, v6):
+        c[].ips.append(IPV6)
+        c[].v6s.append(v6)
+    elif parse_ipv4(host) >= 0:
+        c[].ips.append(parse_ipv4(host))
+        c[].v6s.append(v6)
+    else:
+        c[].lookup = start_lookup(host)
+        c[].state = _C_LOOKUP
+    w[].conns.append(addr)
+    w[].connecting += 1
+    w[].holders += 1
+    spawn(_driver(addr)).detach()
+    return addr
+
+
+def _route(w_addr: Int, q_addr: Int, avoid: Int):
+    """Queue the query on the best connection (not `avoid`), growing the
+    pool when every one is busy."""
+    var w = _worker(w_addr)
+    var best = 0
+    var best_depth = 0
+    var waiting = 0
+    var waiting_depth = 0
+    for i in range(len(w[].conns)):
+        var a = w[].conns[i]
+        if a == avoid:
+            continue
+        var c = _conn(a)
+        var depth = len(c[].queue)
+        if c[].state == _C_READY:
+            if best == 0 or depth < best_depth:
+                best = a
+                best_depth = depth
+        elif c[].state != _C_DEAD:
+            if waiting == 0 or depth < waiting_depth:
+                waiting = a
+                waiting_depth = depth
+    var target = best
+    if best == 0 or best_depth > 0:
+        var room = len(w[].conns) < w[].max_conns and w[].connecting < _MAX_CONNECTING
+        if room and not (w[].draining and len(w[].conns) > 0):
+            var fresh = _conn_new(w_addr)
+            if best == 0 and (waiting == 0 or waiting_depth > 0):
+                target = fresh
+        if target == 0:
+            target = waiting
+        if target == 0 and len(w[].conns) > 0:
+            # Every connection is dying, `avoid` among them: a new one.
+            target = _conn_new(w_addr)
+        if target == 0:
+            target = _conn_new(w_addr)
+    var q = _query(q_addr)
+    q[].conn = target
+    _conn(target)[].queue.append(q_addr)
+    _wake_driver(target)
+
+
+def _remove_conn(c: _ConnPtr, addr: Int):
+    var w = _worker(c[].worker)
+    for i in range(len(w[].conns)):
+        if w[].conns[i] == addr:
+            w[].conns[i] = w[].conns[len(w[].conns) - 1]
+            _ = w[].conns.pop()
+            break
+    if c[].counted_connecting:
+        w[].connecting -= 1
+        c[].counted_connecting = False
+
+
+def _die(addr: Int, code: Int, var message: String):
+    """The connection is done: what was sent fails, what wasn't goes to
+    another connection (or fails, if this one never got going and no other
+    is up)."""
+    var c = _conn(addr)
+    if c[].state == _C_DEAD:
+        return
+    c[].state = _C_DEAD
+    c[].code = code
+    c[].message = message.copy()
+    if c[].stream.is_valid():
+        c[].stream.close()
+    if c[].lookup != 0:
+        release_lookup(c[].lookup)
+        c[].lookup = 0
+    _remove_conn(c, addr)
+    var w = _worker(c[].worker)
+    var queue = List[Int]()
+    swap(queue, c[].queue)
+    var sent = c[].sent
+    c[].sent = 0
+    var others = False
+    for i in range(len(w[].conns)):
+        if _conn(w[].conns[i])[].state == _C_READY:
+            others = True
+    for i in range(len(queue)):
+        var qa = queue[i]
+        var q = _query(qa)
+        if i < sent:
+            q[].fail(code if code != ERR_CLOSED else ERR_PG_LOST, message.copy())
+            _deliver(qa)
+        elif q[].state == _Q_ABANDONED:
+            _query_free(qa)
+        elif (c[].was_ready or others) and not w[].closed and code != ERR_CANCELLED:
+            _route(c[].worker, qa, addr)
+        else:
+            q[].fail(code, message.copy())
+            _deliver(qa)
+
+
+def _too_many(e: PgError) -> Bool:
+    """The server is out of connection slots (53300, or the reserved-slots
+    refusal)."""
+    return e.code == "53300"
+
+
+# ---------------------------------------------------------------- the driver
+
+comptime _STEP_DONE = 0
+comptime _STEP_LOOKUP = 1
+comptime _STEP_CONNECT = 2
+comptime _STEP_WAIT = 3
+
+
+@no_inline
+def _driver_begin(addr: Int):
+    var c = _conn(addr)
+    var ex = exec_at(_worker(c[].worker)[].executor)
+    c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+
+
+@no_inline
+def _conn_lookup(addr: Int) -> Int:
+    var lk = _conn(addr)[].lookup
+    return lookup_notice(lk) if lk != 0 else 0
+
+
+@no_inline
+def _conn_deadline(addr: Int) -> Int:
+    return _conn(addr)[].deadline
+
+
+@no_inline
+def _conn_looked(addr: Int, status: Int):
+    var c = _conn(addr)
+    var lk = c[].lookup
+    c[].lookup = 0
+    var host = _worker(c[].worker)[].config.host.copy()
+    if status == 0:
+        if lookup_failed(lk) != 0:
+            release_lookup(lk)
+            _die(addr, ERR_PG_CONNECT, String("can't resolve ", host))
+            return
+        for i in range(lookup_count(lk)):
+            c[].ips.append(lookup_ip(lk, i))
+            c[].v6s.append(lookup_v6(lk, i))
+        c[].state = _C_CONNECT
+        release_lookup(lk)
+    else:
+        release_lookup(lk)
+        if status == 1:
+            _die(addr, ERR_CANCELLED, "the worker stopped")
+        else:
+            _die(addr, ERR_TIMED_OUT, String("looking up ", host, " took too long"))
+
+
+@no_inline
+def _conn_connect(addr: Int) -> Connect:
+    var c = _conn(addr)
+    var i = c[].next_addr
+    c[].next_addr += 1
+    return connect_address(c[].ips[i], c[].v6s[i], _worker(c[].worker)[].config.port, c[].deadline)
+
+
+@no_inline
+def _conn_connected(addr: Int, result: ConnectResult):
+    var c = _conn(addr)
+    if c[].state == _C_DEAD:
+        if result.ok():
+            result.stream.close()
+        return
+    if result.ok():
+        c[].stream = result.stream
+        c[].state = _C_STARTUP
+        ref cfg = _worker(c[].worker)[].config
+        put_startup(c[].ctl, cfg.user, cfg.database, cfg.application)
+    elif result.err == ERR_CANCELLED:
+        _die(addr, ERR_CANCELLED, "the worker stopped")
+    elif result.err == ERR_TIMED_OUT:
+        _die(addr, ERR_TIMED_OUT, "connecting to the database took too long")
+    elif c[].next_addr >= len(c[].ips):
+        ref cfg = _worker(c[].worker)[].config
+        _die(addr, ERR_PG_CONNECT, String("can't connect to ", cfg.host, ":", cfg.port, " (", result.err, ")"))
+
+
+def _idle_end(c: _ConnPtr) -> Bool:
+    """Whether a ready connection should end now: nothing outstanding, and
+    the pool closed or the worker draining."""
+    var w = _worker(c[].worker)
+    return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or w[].draining)
+
+
+def _encode(c: _ConnPtr):
+    """The queued queries not yet on the wire, into `out` (a statement's
+    Parse and Describe ahead of its first use here)."""
+    var w = _worker(c[].worker)
+    var i = c[].sent
+    while i < len(c[].queue):
+        var qa = c[].queue[i]
+        var q = _query(qa)
+        if q[].state == _Q_ABANDONED:
+            # Never sent: it can just go.
+            _ = c[].queue.pop(i)
+            _query_free(qa)
+            continue
+        var k = q[].stmt
+        if k >= 0:
+            while len(c[].prepared) <= k:
+                c[].prepared.append(0)
+            if c[].prepared[k] != 1:
+                if c[].prepared[k] == 2:
+                    put_close_statement(c[].out, w[].stmt_names[k])
+                put_parse(c[].out, w[].stmt_names[k], w[].stmt_sql[k])
+                put_describe(c[].out, 83, w[].stmt_names[k])  # 'S'
+                c[].prepared[k] = 1
+                q[].parsed = True
+        c[].out.extend(Span(q[].msg))
+        q[].msg = List[UInt8]()
+        i += 1
+    c[].sent = len(c[].queue)
+
+
+def _pending(c: _ConnPtr) -> Int:
+    """Bytes waiting to be written."""
+    if c[].state == _C_READY:
+        return len(c[].out) - c[].out_sent
+    return len(c[].ctl) - c[].out_sent
+
+
+def _flush(addr: Int) -> Bool:
+    """Write what can be written now; False if the connection died."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
+    while _pending(c) > 0 and s[].writable:
+        var base = Int(c[].out.unsafe_ptr()) if c[].state == _C_READY else Int(c[].ctl.unsafe_ptr())
+        var want = _pending(c)
+        var n = sys_send(Int32(s[].fd), base + c[].out_sent, want)
+        if n >= 0:
+            if n < want and not s[].hup and not s[].err:
+                s[].writable = False
+            c[].out_sent += n
+        else:
+            var e = Int(errno())
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("writing to the database failed (errno ", e, ")"))
+                return False
+    if _pending(c) == 0:
+        if c[].state == _C_READY:
+            c[].out.clear()
+        else:
+            c[].ctl.clear()
+        c[].out_sent = 0
+    return True
+
+
+def _fill(addr: Int) -> Int:
+    """Read what's there: bytes read, 0 for nothing now, -1 if the
+    connection died (EOF or an error)."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
+    if not s[].readable:
+        return 0
+    if c[].in_start == c[].in_end:
+        c[].in_start = 0
+        c[].in_end = 0
+    var cap = len(c[].inbuf)
+    if cap - c[].in_end < _ROOM // 4:
+        var live = c[].in_end - c[].in_start
+        if c[].in_start > 0 and live > 0:
+            unsafe_memmove(
+                dest=c[].inbuf.unsafe_ptr(),
+                src=c[].inbuf.unsafe_ptr().unsafe_offset(c[].in_start),
+                count=live,
+            )
+        c[].in_start = 0
+        c[].in_end = live
+        if cap - live < _ROOM // 4:
+            c[].inbuf.resize(max(cap * 2, live + _ROOM), 0)
+    var room = len(c[].inbuf) - c[].in_end
+    var n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
+    if n > 0:
+        if n < room and not s[].hup and not s[].err:
+            s[].readable = False
+        c[].in_end += n
+        return n
+    if n == 0:
+        _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, "the database closed the connection")
+        return -1
+    var e = Int(errno())
+    if e == EAGAIN:
+        s[].readable = False
+        return 0
+    if e == EINTR:
+        return 0
+    _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("reading from the database failed (errno ", e, ")"))
+    return -1
+
+
+def _process(addr: Int) -> Bool:
+    """Handle every whole message read; False if the connection died."""
+    var c = _conn(addr)
+    while c[].in_end - c[].in_start >= HEADER:
+        var p = Int(c[].inbuf.unsafe_ptr()) + c[].in_start
+        var t = 0
+        var n = 0
+        _ = message_header(p, c[].in_end - c[].in_start, t, n)
+        if n < 0 or n > _MAX_MESSAGE:
+            _die(addr, ERR_PG_PROTOCOL, "a malformed message from the database")
+            return False
+        if c[].in_end - c[].in_start < HEADER + n:
+            if len(c[].inbuf) < HEADER + n:
+                # A big message: room for all of it.
+                var live = c[].in_end - c[].in_start
+                unsafe_memmove(
+                    dest=c[].inbuf.unsafe_ptr(),
+                    src=c[].inbuf.unsafe_ptr().unsafe_offset(c[].in_start),
+                    count=live,
+                )
+                c[].in_start = 0
+                c[].in_end = live
+                c[].inbuf.resize(HEADER + n + _ROOM, 0)
+            return True
+        c[].in_start += HEADER + n
+        var ok = _on_startup(addr, t, p + HEADER, n) if c[].state == _C_STARTUP else _on_message(addr, t, p + HEADER, n)
+        if not ok:
+            return False
+    return True
+
+
+def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
+    var c = _conn(addr)
+    ref cfg = _worker(c[].worker)[].config
+    if t == MSG_AUTH:
+        if n < 4:
+            _die(addr, ERR_PG_PROTOCOL, "a malformed authentication request")
+            return False
+        var kind = get_i32(p)
+        if kind == AUTH_OK:
+            if c[].scram and not c[].scram_done:
+                _die(addr, ERR_PG_AUTH, "the server skipped the end of the SCRAM exchange")
+                return False
+            return True
+        if kind == AUTH_CLEARTEXT or kind == AUTH_MD5 or kind == AUTH_SASL:
+            if cfg.password.byte_length() == 0:
+                _die(addr, ERR_PG_AUTH, "the server wants a password and none was given")
+                return False
+        if kind == AUTH_CLEARTEXT:
+            put_password(c[].ctl, cfg.password)
+            return True
+        if kind == AUTH_MD5:
+            if n < 8:
+                _die(addr, ERR_PG_PROTOCOL, "a malformed md5 request")
+                return False
+            put_password(c[].ctl, md5_password(cfg.user, cfg.password, p + 4))
+            return True
+        if kind == AUTH_SASL:
+            var at = 4
+            var offered = False
+            while at < n:
+                var end = cstring_end(p + at, n - at)
+                if end <= 0:
+                    break
+                if text_at(p + at, end) == SCRAM_SHA_256:
+                    offered = True
+                at += end + 1
+            if not offered:
+                _die(addr, ERR_PG_AUTH, "the server offers no SASL mechanism this driver does (SCRAM-SHA-256)")
+                return False
+            var nonce = new_nonce()
+            if nonce.byte_length() == 0:
+                _die(addr, ERR_PG_AUTH, "no randomness for the SCRAM nonce")
+                return False
+            var s = Scram(cfg.password, nonce)
+            put_sasl_initial(c[].ctl, SCRAM_SHA_256, s.first())
+            c[].scram = s^
+            return True
+        if kind == AUTH_SASL_CONTINUE:
+            if not c[].scram:
+                _die(addr, ERR_PG_PROTOCOL, "a SCRAM continuation out of turn")
+                return False
+            var answer = String()
+            if not c[].scram.value().final(text_at(p + 4, n - 4), answer):
+                _die(addr, ERR_PG_AUTH, c[].scram.value().why.copy())
+                return False
+            put_sasl_response(c[].ctl, answer)
+            return True
+        if kind == AUTH_SASL_FINAL:
+            if not c[].scram:
+                _die(addr, ERR_PG_PROTOCOL, "a SCRAM result out of turn")
+                return False
+            if not c[].scram.value().verify(text_at(p + 4, n - 4)):
+                _die(addr, ERR_PG_AUTH, c[].scram.value().why.copy())
+                return False
+            c[].scram_done = True
+            return True
+        _die(addr, ERR_PG_AUTH, String("the server asks for an authentication method this driver doesn't do (", kind, ")"))
+        return False
+    if t == MSG_KEY_DATA:
+        if n >= 8:
+            c[].pid = get_i32(p)
+            c[].secret = get_i32(p + 4)
+        return True
+    if t == MSG_PARAMETER_STATUS or t == MSG_NOTICE or t == MSG_NEGOTIATE_VERSION:
+        return True
+    if t == MSG_READY:
+        c[].state = _C_READY
+        c[].was_ready = True
+        c[].scram = None
+        c[].deadline = -1
+        c[].out_sent = 0
+        if c[].counted_connecting:
+            _worker(c[].worker)[].connecting -= 1
+            c[].counted_connecting = False
+        return True
+    if t == MSG_ERROR:
+        var e = parse_error(p, n)
+        var w = _worker(c[].worker)
+        if _too_many(e):
+            # Keep what's open; ask no more of this server.
+            w[].max_conns = max(len(w[].conns) - 1, 1)
+        _die(addr, ERR_PG, e.text())
+        return False
+    _die(addr, ERR_PG_PROTOCOL, String("an unexpected message during startup (", t, ")"))
+    return False
+
+
+def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
+    var c = _conn(addr)
+    if t == MSG_PARAMETER_STATUS or t == MSG_NOTICE or t == MSG_NOTIFICATION:
+        return True
+    if t == MSG_ERROR:
+        var e = parse_error(p, n)
+        if e.is_fatal() or c[].sent == 0:
+            _die(addr, ERR_PG, e.text())
+            return False
+    if c[].sent == 0:
+        _die(addr, ERR_PG_PROTOCOL, String("an unexpected message from the database (", t, ")"))
+        return False
+    var qa = c[].queue[0]
+    var q = _query(qa)
+    if t == MSG_DATA_ROW:
+        if q[].code == 0:
+            if q[].rows.size() + n > q[].max_result:
+                q[].fail(ERR_PG_LIMIT, "the result is larger than the client's limit")
+                q[].rows = Rows()
+            elif not q[].rows.add_row(p, n):
+                _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
+                return False
+        return True
+    if t == MSG_READY:
+        _ = c[].queue.pop(0)
+        c[].sent -= 1
+        _deliver(qa)
+        return True
+    if t == MSG_PARSE_COMPLETE:
+        q[].parse_ok = True
+        return True
+    if t == MSG_BIND_COMPLETE or t == MSG_PARAMETER_DESCRIPTION or t == MSG_CLOSE_COMPLETE or t == MSG_EMPTY_QUERY or t == MSG_PORTAL_SUSPENDED:
+        return True
+    if t == MSG_ROW_DESCRIPTION or t == MSG_NO_DATA:
+        var desc = List[UInt8]()
+        if t == MSG_ROW_DESCRIPTION and n > 0:
+            desc = List[UInt8](Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p), length=n))
+        if q[].stmt >= 0:
+            _worker(c[].worker)[].stmt_desc[q[].stmt] = desc.copy()
+        q[].rows.desc = desc^
+        return True
+    if t == MSG_COMMAND_COMPLETE:
+        var end = cstring_end(p, n)
+        q[].rows.tag = String(text_at(p, end if end >= 0 else n))
+        if q[].stmt >= 0 and len(q[].rows.desc) == 0:
+            q[].rows.desc = _worker(c[].worker)[].stmt_desc[q[].stmt].copy()
+        return True
+    if t == MSG_ERROR:
+        var e = parse_error(p, n)
+        var k = q[].stmt
+        if k >= 0 and k < len(c[].prepared):
+            if q[].parsed and not q[].parse_ok:
+                c[].prepared[k] = 0  # its Parse failed: try again next time
+            elif e.code == "26000":
+                c[].prepared[k] = 0  # gone from the session (DISCARD ALL?)
+            elif e.code == "0A000":
+                c[].prepared[k] = 2  # the plan's result changed: re-prepare
+        q[].fail(ERR_PG, e.text())
+        q[].rows = Rows()
+        return True
+    if t == MSG_COPY_IN or t == MSG_COPY_OUT or t == MSG_COPY_BOTH:
+        _die(addr, ERR_PG_PROTOCOL, "COPY isn't supported")
+        return False
+    _die(addr, ERR_PG_PROTOCOL, String("an unexpected message from the database (", t, ")"))
+    return False
+
+
+@no_inline
+def _drive(addr: Int) -> Int:
+    """Everything that can be done without waiting, then what to wait for."""
+    var c = _conn(addr)
+    if c[].state == _C_DEAD:
+        return _STEP_DONE
+    if c[].state == _C_LOOKUP:
+        return _STEP_LOOKUP
+    if c[].state == _C_CONNECT:
+        if c[].next_addr < len(c[].ips):
+            return _STEP_CONNECT
+        ref cfg = _worker(c[].worker)[].config
+        _die(addr, ERR_PG_CONNECT, String("can't connect to ", cfg.host, ":", cfg.port))
+        return _STEP_DONE
+    if not c[].stream.is_valid():
+        _die(addr, ERR_PG_LOST, "the connection closed")
+        return _STEP_DONE
+    for _ in range(4):
+        if c[].state == _C_READY:
+            if _idle_end(c):
+                put_terminate(c[].out)
+                _ = _flush(addr)
+                _die(addr, ERR_CLOSED, "the database client is closed")
+                return _STEP_DONE
+            if c[].sent < len(c[].queue):
+                _encode(c)
+        if not _flush(addr):
+            return _STEP_DONE
+        var got = _fill(addr)
+        if got < 0:
+            return _STEP_DONE
+        if not _process(addr):
+            return _STEP_DONE
+        if got == 0:
+            break
+    return _STEP_WAIT
+
+
+@no_inline
+def _wait_step(addr: Int, resumed: Bool) -> Int:
+    """0 for another turn, IO_PENDING, ERR_CANCELLED or ERR_TIMED_OUT."""
+    var c = _conn(addr)
+    var ex = exec_at(_worker(c[].worker)[].executor)
+    if resumed:
+        c[].notify = WaitToken(0, 0, 0)
+        return io_wake_check(Int(ex))
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if c[].state == _C_DEAD or not c[].stream.is_valid():
+        return 0
+    var s = src_at(c[].stream.src)
+    var more = s[].readable or (_pending(c) > 0 and s[].writable)
+    more = more or (c[].state == _C_READY and c[].sent < len(c[].queue)) or _idle_end(c)
+    if more:
+        if io_budget_yield(Int(ex)):
+            return IO_PENDING
+        return 0
+    if c[].deadline >= 0 and c[].deadline <= ex[].now():
+        return ERR_TIMED_OUT
+    var tok = ex[].begin_wait()
+    s[].set_reader(tok)
+    if _pending(c) > 0:
+        s[].set_writer(tok)
+    c[].notify = tok
+    if c[].deadline >= 0:
+        ex[].arm_timer(c[].deadline, tok)
+    return IO_PENDING
+
+
+struct _Wait:
+    var addr: Int
+
+    def __init__(out self, addr: Int):
+        self.addr = addr
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _wait_step(self.addr, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_worker(_conn(self.addr)[].worker)[].executor))
+            code = _wait_step(self.addr, True)
+        return code
+
+
+@no_inline
+def _conn_woke(addr: Int, code: Int):
+    var c = _conn(addr)
+    if code == ERR_CANCELLED:
+        _die(addr, ERR_CANCELLED, "the worker stopped")
+    elif code == ERR_TIMED_OUT and c[].state != _C_READY and c[].deadline >= 0:
+        if c[].deadline <= exec_at(_worker(c[].worker)[].executor)[].now():
+            _die(addr, ERR_TIMED_OUT, "connecting to the database took too long")
+
+
+@no_inline
+def _conn_end(addr: Int):
+    var c = _conn(addr)
+    _die(addr, ERR_CLOSED, "the connection closed")
+    var worker = c[].worker
+    c.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_Conn].single()))
+    _worker_unhold(worker)
+
+
+__async def _driver(addr: Int) -> Int:
+    _driver_begin(addr)
+    while True:
+        var step = _drive(addr)
+        if step == _STEP_DONE:
+            break
+        if step == _STEP_LOOKUP:
+            var st = __await wait_notice_until(_conn_lookup(addr), _conn_deadline(addr))
+            _conn_looked(addr, st.code)
+        elif step == _STEP_CONNECT:
+            var op = _conn_connect(addr)
+            var r = __await op
+            _conn_connected(addr, r)
+        else:
+            var code = __await _Wait(addr)
+            _conn_woke(addr, code)
+    _conn_end(addr)
+    return 0
+
+
+# --------------------------------------------------------------- the handle
+
+
+struct Postgres(ImplicitlyCopyable):
+    """A database's handle: each worker that uses it gets its own pool."""
+
+    var _shared: Int
+
+    def __init__(out self, var config: PgConfig) raises:
+        var key: pthread_key_t = 0
+        if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
+            raise Error("postgres: no thread-specific key left")
+        var p = unsafe_alloc[_Shared](1)
+        p.unsafe_write(_Shared(config^, key))
+        self._shared = Int(p)
+
+    def __init__(out self, url: StringSpan, max_conns: Int = 16) raises:
+        var config = PgConfig.parse(url)
+        if max_conns < 1 or max_conns > 1024:
+            raise Error("postgres: max_conns must be 1-1024")
+        config.max_conns = max_conns
+        self = Postgres(config^)
+
+    def __init__(out self, *, copy: Self):
+        self._shared = copy._shared
+        _hold(self._shared)
+
+    def __deinit__(deinit self):
+        _release_shared(self._shared)
+
+    def close(self):
+        """Close this worker's connections, once each has finished what it
+        has outstanding; later queries here fail with ERR_CLOSED."""
+        var ex = current_executor()
+        if Int(ex) == 0:
+            return
+        var w_addr = _slot(self._shared)
+        if w_addr == 0:
+            _set_slot(self._shared, _GONE)
+            return
+        if w_addr == _GONE or _worker(w_addr)[].executor != Int(ex):
+            return
+        var w = _worker(w_addr)
+        w[].closed = True
+        if w[].watcher.rec != 0:
+            raw_cancel(w[].watcher)
+        for i in range(len(w[].conns)):
+            _wake_driver(w[].conns[i])
+
+    def connections(self) -> Int:
+        """This worker's open (or opening) connections."""
+        var w_addr = _slot(self._shared)
+        if w_addr == 0 or w_addr == _GONE:
+            return 0
+        return len(_worker(w_addr)[].conns)
+
+    @always_inline
+    __async def query(self, sql: StringSpan, params: Params, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        """Run `sql` with `params` ($1, $2, ...), by `deadline_ns` (absolute,
+        on the executor's clock; -1 for 30 s from now)."""
+        var q = _query_new(self._shared, sql, params, True, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _query_finish(q, code)
+
+    @always_inline
+    __async def query(self, sql: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        """Run `sql`, which takes no parameters."""
+        var q = _query_new(self._shared, sql, Params(), False, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _query_finish(q, code)

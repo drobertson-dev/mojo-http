@@ -67,6 +67,11 @@ def sha512() -> Int:
     return external_call["EVP_sha512", Int]()
 
 
+def md5() -> Int:
+    """For PostgreSQL's md5 password exchange only, which is built on it."""
+    return external_call["EVP_md5", Int]()
+
+
 # --------------------------------------------------------------------------
 # AEAD
 # --------------------------------------------------------------------------
@@ -214,6 +219,24 @@ def hmac(dst: Int, digest: Int, key: Int, key_len: Int, data: Int, data_len: Int
 
 def digest_size(digest: Int) -> Int:
     return external_call["EVP_MD_size", Int](digest)
+
+
+def digest_once(dst: Int, digest: Int, data: Int, n: Int) -> Int:
+    """The hash of `n` bytes into `dst` (room for the digest size): its
+    length, or -1."""
+    var out_len = UInt32(0)
+    var ok = external_call["EVP_Digest", c_int](data, n, dst, Int(Pointer(to=out_len)), digest, 0)
+    var result = Int(out_len) if ok == 1 else -1
+    _ = out_len
+    return result
+
+
+def pbkdf2(dst: Int, out_len: Int, digest: Int, password: Int, password_len: Int, salt: Int, salt_len: Int, iterations: Int) -> Bool:
+    """PBKDF2 with HMAC over `digest` (RFC 8018): `out_len` bytes into
+    `dst` (SCRAM's salted password)."""
+    return external_call["PKCS5_PBKDF2_HMAC", c_int](
+        password, password_len, salt, salt_len, UInt32(iterations), digest, out_len, dst
+    ) == 1
 
 
 struct HashState(Movable):
