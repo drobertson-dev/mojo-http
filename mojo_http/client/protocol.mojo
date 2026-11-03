@@ -24,9 +24,13 @@ comptime ERR_WRONG_WORKER = -5
 """The client belongs to another worker."""
 
 comptime MAX_URL = 8192
-comptime MAX_HEAD = 65536
-"""A response head's most bytes."""
+comptime MAX_HEAD = 32768
+"""A response head's most bytes (mojo-native-http's)."""
+comptime MAX_LINE = 8192
+"""A status or field line's most bytes."""
 comptime MAX_FIELDS = 100
+comptime MAX_INTERIM = 16
+"""The most interim (1xx) responses before a final one."""
 
 
 def ascii_lower(text: StringSpan) -> String:
@@ -276,31 +280,19 @@ def _trim(b: Span[UInt8, _], mut start: Int, mut end: Int):
 
 
 def _length_value(b: Span[UInt8, _], start: Int, end: Int) -> Int:
-    """A Content-Length value: digits, or a list of the same digits
-    (`5, 5`); -1 if malformed or inconsistent, -2 past 2^62."""
-    var value = -1
-    var i = start
-    while i <= end:
-        var j = i
-        while j < end and b[j] != 0x2C:
-            j += 1
-        var s = i
-        var e = j
-        _trim(b, s, e)
-        if s == e:
+    """A Content-Length value: digits only (a list, even of one value
+    repeated, is refused, as mojo-native-http does: RFC 9110 8.6 lets a
+    recipient reject it); -1 if malformed, -2 past 2^62."""
+    if start == end:
+        return -1
+    var n = 0
+    for k in range(start, end):
+        if b[k] < 0x30 or b[k] > 0x39:
             return -1
-        var n = 0
-        for k in range(s, e):
-            if b[k] < 0x30 or b[k] > 0x39:
-                return -1
-            if n > (1 << 62) // 10:
-                return -2
-            n = n * 10 + Int(b[k] - 0x30)
-        if value >= 0 and n != value:
-            return -1
-        value = n
-        i = j + 1
-    return value
+        if n > (1 << 62) // 10:
+            return -2
+        n = n * 10 + Int(b[k] - 0x30)
+    return n
 
 
 def _head_end(b: Span[UInt8, _]) -> Int:
@@ -337,6 +329,12 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
     the next one."""
     var n = len(b)
     var end = _head_end(b)
+    var last_line = 0
+    for i in range(end if end >= 0 else n):
+        if b[i] == 0x0A:
+            last_line = i + 1
+        elif i - last_line >= MAX_LINE:
+            return (-ERR_HTTP_LIMIT, 0, String("a response line past the client's limit"))
     if end < 0:
         if n > MAX_HEAD:
             return (-ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
@@ -416,7 +414,7 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
             var c = _length_value(v, 0, len(v))
             if c == -2:
                 return (-ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
-            if c < 0 or (length >= 0 and c != length):
+            if c < 0 or length >= 0:
                 return (-ERR_HTTP_CLIENT, 0, String("invalid Content-Length"))
             length = c
         elif h.name == "transfer-encoding":
@@ -436,6 +434,9 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
                 if eq_ignore_case(vp + cs, ce - cs, "close"):
                     response.reusable = False
                 i = j + 1
+    if (status < 200 or status == 204) and (length >= 0 or transfer):
+        # RFC 9110 8.6 and 6.1: no framing on a 1xx or a 204.
+        return (-ERR_HTTP_CLIENT, 0, String("framing fields on a response that has no body"))
     if status < 200 or status == 204 or status == 304 or head_request:
         response.length = length
         return (end, FRAME_NONE, String())

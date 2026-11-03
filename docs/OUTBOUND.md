@@ -55,12 +55,20 @@ struct FetchUpstream(AsyncRoute):
    for having closed or sent anything unasked; or a new one, each address
    in turn.
 3. **The request is written,** and the response read:
-   - **Framing:** by its length, chunked (the server's decoder, its
-     trailers checked as field lines and dropped), or until the
-     connection closes. HEAD, 204 and 304 have no body.
-   - **Interim responses** (1xx) are skipped; a 101 is refused.
-   - **Leniency:** as RFC 9112 asks of a client, a bare LF ends a line, and
-     an obsolete line fold is unfolded into one space.
+   - **Framing:** by its length, chunked, or until the connection closes.
+     HEAD, 204 and 304 have no body.
+   - **Trailers:** chunked bodies use the server's decoder. Trailers are
+     checked as field lines and dropped, and a framing, routing, control,
+     auth or content field among them is refused (RFC 9110 6.5.1).
+   - **Interim responses** (1xx) are skipped, up to 16; a 101 is refused.
+   - **Refused, as mojo-native-http refuses them** (RFC 9110 allows
+     either):
+     - a repeated Content-Length, even of one value;
+     - a length or chunked framing on a 1xx or a 204.
+   - **Leniency:** a bare LF ends a line, and an obsolete line fold is
+     unfolded into one space. RFC 9112 2.2 allows the first, and 5.2 asks
+     the second of a client. mojo-native-http refuses both, and handoff 56
+     proposes they agree.
 4. **The connection goes back to the pool** when the response was read
    to its end, its framing allows reuse, and no bytes followed it. A
    request that fails on a reused connection isn't sent again.
@@ -77,7 +85,9 @@ for runs on in its thread, and frees itself when it returns.
 | Idle connections per origin | 2 | 0-capacity |
 | Idle lifetime | 30 s | 0-1 h |
 | Request or response body | 16 MiB | 0-64 MiB |
-| Response head | 64 KiB, 100 fields | |
+| Response head | 32 KiB, lines up to 8 KiB, 100 fields | |
+| Interim responses | 16 | |
+| Trailers | 32, 8 KiB | |
 
 ## Not yet
 
@@ -103,6 +113,25 @@ curl http://127.0.0.1:8090/upstream
 
 ## Checks
 
+- **`pixi run outbound-check`** runs mojo-native-http's wire harness
+  ([tests/client/outbound_check.py](../tests/client/outbound_check.py),
+  adapted) against
+  [tests/client/client_driver.mojo](../tests/client/client_driver.mojo).
+  The driver takes the native driver's command line and prints its output.
+  All 38 plain-HTTP cases pass:
+  - reuse, fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304
+    and interim responses;
+  - EOF-delimited and close-delimited bodies, stale connections, extra
+    bytes;
+  - each malformed response;
+  - the body bound and both deadlines;
+  - cancellation with recovery, closing an active client, pool capacity,
+    idle expiry, no pooling, origin isolation;
+  - numeric hosts and IPv6.
+
+  The fold and bare-LF cases run as pending (handoff 56). The HTTPS cases
+  wait for the TLS client.
+
 - **Unit tests:** `tests/client/` covers the messages, lookups, and calls
   against this server. Those include pooling, chunked bodies, HEAD, a
   deadline, a refused connection, a name and the refusals. One test is an
@@ -121,5 +150,7 @@ curl http://127.0.0.1:8090/upstream
 | both Transfer-Encoding and Content-Length | Transfer-Encoding wins | refused (RFC 9112 6.1: "ought to be handled as an error") |
 | a version other than HTTP/1.0 or 1.1 | takes any HTTP/x.y | refused |
 | bytes after a complete response | keeps the connection | closes it |
-| a repeated Content-Length, or Transfer-Encoding's case | rewrites the field | keeps fields as sent |
+| a repeated Content-Length ("5, 5", or the field twice) | takes it | refuses it, as mojo-native-http does |
+| Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response, as mojo-native-http does |
+| Transfer-Encoding's case | lowers it | keeps fields as sent |
 | a folded line | keeps the first line's trailing white space | joins with one space (both allowed) |

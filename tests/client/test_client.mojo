@@ -96,7 +96,7 @@ def record(dest: Int, i: Int, var o: TaskOutcome[Response]):
             if h.name == "x-method":
                 x = String(StringSlice(unsafe_from_utf8=Span(h.value)))
         text = String(r.status, "|", body, "|", r.reused, "|", r.chunked, "|", x)
-    elif o.is_cancelled():
+    elif o.kind == TaskOutcome[Response].CANCELLED:
         text = "cancelled"
     else:
         text = String("failed ", o.error.code, ": ", o.error.message)

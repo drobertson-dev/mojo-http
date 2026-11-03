@@ -16,8 +16,9 @@ outcome. A request that fails on a reused connection isn't sent again.
 
 Bounds (as mojo-native-http's): `capacity` connections active or idle (16;
 1-1024), `per_origin` idle ones per origin (2), `idle_ms` an idle one lives
-(30 s; up to an hour), `max_body` bytes of a request's or response's body
-(16 MiB; up to 64 MiB). The default deadline is 30 s from the call.
+(30 s; up to an hour; 0: no pooling), `max_body` bytes of a request's or response's body
+(16 MiB; up to 64 MiB). The deadline is absolute, on the monotonic clock;
+-1, the default, is 30 s from the call.
 
 Not yet: HTTPS (the TLS 1.3 client comes next; an `https://` URL fails),
 redirects, decompression, cookies, proxies, retries.
@@ -49,6 +50,7 @@ from .protocol import (
     FRAME_EOF,
     FRAME_LENGTH,
     FRAME_NONE,
+    MAX_INTERIM,
     Request,
     Response,
     encode_request,
@@ -183,6 +185,7 @@ struct _Call(Movable):
     var body_start: Int
     var pos: Int
     var chunk: ChunkedDecoder
+    var interim: Int
     var response: Response
 
     def __init__(out self, pool: Int):
@@ -212,6 +215,7 @@ struct _Call(Movable):
         self.body_start = 0
         self.pos = 0
         self.chunk = ChunkedDecoder()
+        self.interim = 0
         self.response = Response()
 
     def fail(mut self, code: Int, var message: String):
@@ -250,7 +254,7 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     var addr = Int(mem)
     var c = _call(addr)
     var now = current_executor()[].now()
-    c[].deadline = deadline_ns if deadline_ns >= 0 else now + DEFAULT_DEADLINE_NS
+    c[].deadline = now + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
     c[].secure = request.url.secure
     c[].host = request.url.host.copy()
     c[].port = request.url.port
@@ -261,7 +265,10 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
         c[].fail(ERR_WRONG_WORKER, "outbound client belongs to another worker")
         return addr
     if p[].closed:
-        c[].fail(ERR_HTTP_CLIENT, "the client is closed")
+        c[].fail(ERR_CLOSED, "the client is closed")
+        return addr
+    if c[].deadline <= now:
+        c[].fail(ERR_TIMED_OUT, "the request's deadline passed")
         return addr
     if request.url.secure:
         c[].fail(ERR_HTTP_CLIENT, "HTTPS isn't supported yet")
@@ -475,6 +482,10 @@ def _advance(c: _CallPtr):
             if c[].response.status == 101:
                 c[].fail(ERR_HTTP_CLIENT, "the server switched protocols, which this client doesn't ask for")
                 return
+            c[].interim += 1
+            if c[].interim > MAX_INTERIM:
+                c[].fail(ERR_HTTP_CLIENT, "too many interim responses")
+                return
             c[].pos += head[0]  # an interim response: read the next head
             continue
         c[].pos += head[0]
@@ -521,7 +532,7 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
         c[].lookup = 0
     var ok = c[].code == 0 and not c[].cancelled
     if c[].connected:
-        var keep = ok and c[].response.reusable and not p[].closed
+        var keep = ok and c[].response.reusable and not p[].closed and p[].idle_ms > 0
         if keep:
             var same = 0
             for i in range(len(p[].idle)):
@@ -633,8 +644,10 @@ struct Client(ImplicitlyCopyable):
 
     @always_inline
     __async def request(self, request: Request, deadline_ns: Int = -1) -> TaskOutcome[Response]:
-        """Send `request` and read its response, by `deadline_ns` (the
-        executor's clock; -1: 30 s from now)."""
+        """Send `request` and read its response, by `deadline_ns`: an
+        absolute time on the monotonic clock (`perf_counter_ns()`, the
+        executor's), or -1 for 30 s from now. One already past fails at
+        once with ERR_TIMED_OUT."""
         # One wait loop, its exit inside, then a single return: the shape
         # that still builds when the caller raises right after awaiting
         # this (the envelope's rule 6).

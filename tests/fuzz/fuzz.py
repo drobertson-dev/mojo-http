@@ -796,6 +796,12 @@ def fuzz_response(oracle, rng, n, seed):
             if ours["why"] == "unsupported response version" and not heads.startswith((b"HTTP/1.0", b"HTTP/1.1")):
                 f.known["a version other than HTTP/1.0 or 1.1: h11 takes any HTTP/x.y; this client refuses it"] += 1
                 continue
+            if ours["why"] == "invalid Content-Length" and re.search(rb"(?im)^content-length:.*(,|\r?\n(?:.*\r?\n)*?content-length:)", heads):
+                f.known["a repeated Content-Length (\"5, 5\", or the field twice): h11 takes it; this client refuses it, as mojo-native-http does (RFC 9110 8.6 allows either)"] += 1
+                continue
+            if ours["why"] == "framing fields on a response that has no body":
+                f.known["Content-Length or Transfer-Encoding on a 1xx or 204: h11 ignores them; this client refuses the response, as mojo-native-http does (RFC 9110 8.6 and 6.1: a server must not send them)"] += 1
+                continue
             if ours["why"] == "both Transfer-Encoding and Content-Length":
                 f.known["both Transfer-Encoding and Content-Length: h11 lets Transfer-Encoding win; this client refuses them (RFC 9112 6.1: ought to be an error, a smuggling sign)"] += 1
                 continue
@@ -811,7 +817,7 @@ def fuzz_response(oracle, rng, n, seed):
                     v = _lower_hex(v)
                 mine.append([n_, v])
             if mine != ours["headers"] and mine == ref["headers"]:
-                f.known["h11 rewrites Content-Length (\"5, 5\", or the field twice, as one value) and Transfer-Encoding (in lower case); this client keeps fields as sent"] += 1
+                f.known["h11 rewrites Transfer-Encoding (in lower case); this client keeps fields as sent"] += 1
                 ours = dict(ours, headers=mine)
             if ref["headers"] != ours["headers"] and _spaces(ref["headers"]) == _spaces(ours["headers"]) and ref["body"] == ours["body"]:
                 f.known["a folded line: h11 keeps the line's own trailing white space; this client joins with one space (RFC 9112 5.2 allows either)"] += 1

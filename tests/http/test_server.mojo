@@ -438,13 +438,19 @@ def test_post_content_length_and_chunked() raises:
     var r1 = run_exchange(server.port(), "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
     var r2 = run_exchange(
         server.port(),
-        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\nTrailer: x\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\nX-Checksum: x\r\n\r\n",
         chunk=5,
+    )
+    # A framing field as a trailer is refused (RFC 9110 6.5.1).
+    var r3 = run_exchange(
+        server.port(),
+        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n",
     )
     server.stop()
     _ = server.join()
     assert_equal(body_of(r1), "body")
     assert_equal(body_of(r2), "abcdefg")
+    assert_true(r3.startswith("HTTP/1.1 400 "), r3)
     assert_true(r2.find("Content-Length: 7\r\n") != -1, r2)
 
 

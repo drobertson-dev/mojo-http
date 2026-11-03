@@ -614,6 +614,31 @@ def _hex_value(c: UInt8) -> Int:
     return -1
 
 
+comptime _MAX_TRAILERS = 32
+
+
+comptime _FORBIDDEN_TRAILERS: List[StaticString] = [
+    "content-length", "transfer-encoding", "host", "connection", "trailer", "expect", "upgrade",
+    "authorization", "proxy-authorization", "content-encoding", "content-type", "content-range",
+]
+"""Fields that may not be trailers (RFC 9110 6.5.1: framing, routing,
+control, authentication and content fields), as mojo-native-http refuses
+them."""
+
+
+def _forbidden_trailer(name: List[UInt8]) -> Bool:
+    for f in materialize[_FORBIDDEN_TRAILERS]():
+        if len(name) == f.byte_length():
+            var same = True
+            for i in range(len(name)):
+                if name[i] != f.as_bytes()[i]:
+                    same = False
+                    break
+            if same:
+                return True
+    return False
+
+
 struct ChunkedDecoder(Movable):
     """Incremental in-place decoder: data bytes are moved down to form one
     contiguous body starting at `dst`; framing bytes are dropped."""
@@ -625,6 +650,9 @@ struct ChunkedDecoder(Movable):
     var trailer_bytes: Int
     var trailer_name: Int
     """The current trailer line's name length so far; -1 past its colon."""
+    var name: List[UInt8]
+    """That name, in lower case (checked against `_FORBIDDEN_TRAILERS`)."""
+    var trailers: Int
 
     def __init__(out self):
         self.state = _CH_SIZE
@@ -633,6 +661,8 @@ struct ChunkedDecoder(Movable):
         self.body_len = 0
         self.trailer_bytes = 0
         self.trailer_name = 0
+        self.name = List[UInt8]()
+        self.trailers = 0
 
     def reset(mut self):
         self.state = _CH_SIZE
@@ -641,6 +671,8 @@ struct ChunkedDecoder(Movable):
         self.body_len = 0
         self.trailer_bytes = 0
         self.trailer_name = 0
+        self.name.clear()
+        self.trailers = 0
 
     @always_inline
     def done(self) -> Bool:
@@ -723,8 +755,12 @@ struct ChunkedDecoder(Movable):
                     self.state = _CH_FINAL_LF
                     i += 1
                 else:
+                    self.trailers += 1
+                    if self.trailers > _MAX_TRAILERS:
+                        return -431
                     self.state = _CH_TRAILER_LINE
                     self.trailer_name = 0
+                    self.name.clear()
             elif self.state == _CH_TRAILER_LINE:
                 self.trailer_bytes += 1
                 if self.trailer_bytes > 8192:
@@ -735,9 +771,12 @@ struct ChunkedDecoder(Movable):
                     self.state = _CH_TRAILER_LF
                 elif self.trailer_name >= 0:
                     if c == COLON and self.trailer_name > 0:
+                        if _forbidden_trailer(self.name):
+                            return -400
                         self.trailer_name = -1
                     elif _is_tchar(c):
                         self.trailer_name += 1
+                        self.name.append(_lower(c))
                     else:
                         return -400
                 elif (c < SP and c != HTAB) or c == UInt8(127):

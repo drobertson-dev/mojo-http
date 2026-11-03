@@ -18,7 +18,7 @@ struct RuntimeError(ImplicitlyCopyable):
 
 struct TaskOutcome[T: Movable & Deinitable](Movable):
     """`is_success()`, then `take_value()`; otherwise `kind` is FAILED (see
-    `error`) or CANCELLED.
+    `error`) or CANCELLED (compare with the named constants).
 
     The value lives on the heap, behind an `Int`, not in an `Optional`: a
     raising coroutine that awaits one, checks it and raises (`if not
@@ -38,11 +38,6 @@ struct TaskOutcome[T: Movable & Deinitable](Movable):
         self.kind = kind
         self.error = error^
         self._value = 0
-
-    def __init__(out self, *, deinit take: Self):
-        self.kind = take.kind
-        self.error = take.error^
-        self._value = take._value
 
     def __deinit__(deinit self):
         if self._value != 0:
@@ -68,9 +63,6 @@ struct TaskOutcome[T: Movable & Deinitable](Movable):
 
     def is_success(self) -> Bool:
         return self.kind == Self.SUCCESS
-
-    def is_cancelled(self) -> Bool:
-        return self.kind == Self.CANCELLED
 
     def take_value(mut self) -> Self.T:
         """The value of a successful outcome, once (aborts otherwise)."""

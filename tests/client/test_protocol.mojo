@@ -118,13 +118,11 @@ def test_response_framing() raises:
     assert_true(close[1] == FRAME_LENGTH and not close[3].reusable)
     var old = head("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n")
     assert_false(old[3].reusable)
-    for none in ["HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n", "HTTP/1.1 304 Not Modified\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n"]:
+    for none in ["HTTP/1.1 204 No Content\r\n\r\n", "HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n"]:
         assert_equal(head(none)[1], FRAME_NONE, none)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", head_request=True)[1], FRAME_NONE)
     var bare = head("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n")
     assert_true(bare[0] > 0 and bare[3].status == 200)
-    var same = head("HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\nContent-Length: 3\r\n\r\n")
-    assert_equal(same[3].length, 3)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Le")[0], 0)  # more bytes needed
     # A bare LF ends a line (RFC 9112 2.2), and a fold is one space (5.2).
     var lf = head("HTTP/1.1 200 OK\nContent-Length: 2\nX-A: a\r\n\tb\r\n  c\n\nhi")
@@ -143,6 +141,8 @@ def test_response_errors() raises:
         "HTTP/1.1 200 OK\r\nContent-Length: 3, 4\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
     ]:
         assert_equal(head(bad)[0], -ERR_HTTP_CLIENT, bad)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n", max_body=10)[0], -ERR_HTTP_LIMIT)
@@ -151,7 +151,11 @@ def test_response_errors() raises:
     for i in range(101):
         many += String("x-", i, ": v\r\n")
     assert_equal(head(many + "\r\n")[0], -ERR_HTTP_LIMIT)
-    assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 70000))[0], -ERR_HTTP_LIMIT)
+    assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 9000, "\r\n\r\n"))[0], -ERR_HTTP_LIMIT)  # a long line
+    var long_head = String("HTTP/1.1 200 OK\r\n")
+    for _ in range(40):
+        long_head += String("x-long: ", "a" * 1000, "\r\n")
+    assert_equal(head(long_head + "\r\n")[0], -ERR_HTTP_LIMIT)
 
 
 def test_outcome() raises:
@@ -160,7 +164,7 @@ def test_outcome() raises:
     assert_equal(ok.take_value(), 7)
     var failed = TaskOutcome[Int].failed(ERR_HTTP_CLIENT, "no")
     assert_true(not failed.is_success() and failed.kind == TaskOutcome[Int].FAILED and failed.error.code == ERR_HTTP_CLIENT)
-    assert_true(TaskOutcome[Int].cancelled().is_cancelled())
+    assert_equal(TaskOutcome[Int].cancelled().kind, TaskOutcome[Int].CANCELLED)
 
 
 def main() raises:
