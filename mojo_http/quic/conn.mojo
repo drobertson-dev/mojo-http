@@ -1,0 +1,1038 @@
+"""A QUIC connection, server side (RFC 9000, 9001, 9002).
+
+`QuicConn` is a state machine with no I/O of its own: the server hands it
+each datagram from its peer (`on_datagram`), asks it for datagrams to send
+(`next_datagram`) and when to call back (`deadline`, `on_timer`). Between
+those, the application (HTTP/3) reads the client's streams and writes
+answers (`stream_*`).
+
+What it does:
+- the handshake: Initial keys from the client's first Destination
+  Connection ID, the TLS session (mojo_http.tls, over QUIC) fed from CRYPTO
+  frames at each level, Handshake and 1-RTT keys installed as it makes
+  them, HANDSHAKE_DONE once the client's Finished checks out, Initial keys
+  dropped at the first Handshake packet and Handshake keys once confirmed;
+- packets: opened and their frames handled per level (RFC 9000 Table 3),
+  duplicates dropped, ACKs sent (at once during the handshake, then for
+  every second ack-eliciting packet or after 25 ms);
+- recovery (recovery.mojo): what a lost packet carried is sent again;
+  probes on a timeout; the congestion window bounds what's in flight;
+- streams: the client's, in order (ranges.mojo), within the flow control
+  limits this end set and moves on as the application reads; ours, kept
+  until acknowledged (sendbuf.mojo), within the client's limits;
+- datagrams: Initial, Handshake and 1-RTT packets coalesced, one with an
+  ack-eliciting Initial padded to 1200 bytes, and before the client's
+  address is validated (its first Handshake packet) at most three times
+  what it sent (8.1);
+- closing: CONNECTION_CLOSE on an error, then silence; a peer's
+  CONNECTION_CLOSE or the idle timeout ends it too.
+
+Not yet: connection migration (refused: disable_active_migration), more
+connection IDs than the one, Retry and tokens, 0-RTT, key updates, ECN,
+path MTU discovery (every datagram is at most 1200 bytes), stateless
+reset.
+"""
+
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.tls.keys import MAX_HASH
+from mojo_http.tls.session import (
+    QUIC_APP,
+    QUIC_HANDSHAKE,
+    QUIC_INITIAL,
+    quic_cipher,
+    quic_crypto,
+    quic_free,
+    quic_handshake_done,
+    quic_output,
+    quic_peer_params,
+    quic_secrets,
+    quic_session,
+)
+from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256
+
+from .frames import (
+    ACK,
+    ACK_ECN,
+    CONNECTION_CLOSE,
+    CONNECTION_CLOSE_APP,
+    CRYPTO,
+    CRYPTO_ERROR,
+    DATA_BLOCKED,
+    FLOW_CONTROL_ERROR,
+    FINAL_SIZE_ERROR,
+    Frame,
+    HANDSHAKE_DONE,
+    MAX_DATA,
+    MAX_STREAM_DATA,
+    MAX_STREAMS_BIDI,
+    MAX_STREAMS_UNI,
+    NEW_CONNECTION_ID,
+    NEW_TOKEN,
+    NO_ERROR,
+    PADDING,
+    PATH_CHALLENGE,
+    PATH_RESPONSE,
+    PING,
+    PROTOCOL_VIOLATION,
+    RESET_STREAM,
+    RETIRE_CONNECTION_ID,
+    STOP_SENDING,
+    STREAM,
+    STREAM_DATA_BLOCKED,
+    STREAM_LIMIT_ERROR,
+    STREAM_STATE_ERROR,
+    STREAMS_BLOCKED_BIDI,
+    STREAMS_BLOCKED_UNI,
+    TRANSPORT_PARAMETER_ERROR,
+    frame_allowed,
+    next_ack_range,
+    read_frame,
+)
+from .packet import (
+    HANDSHAKE,
+    HEADER_OK,
+    INITIAL,
+    ONE_RTT,
+    ZERO_RTT,
+    Header,
+    parse_header,
+    put_varint,
+    varint_size,
+)
+from .params import TransportParams, read_params, write_params
+from .protection import INITIAL_SECRET_LEN, QUIC_V1, TAG_LEN, PacketKeys, initial_secrets
+from .ranges import REASSEMBLY_FINAL_SIZE, REASSEMBLY_OK, REASSEMBLY_OVER, RangeSet, Reassembly
+from .recovery import (
+    APP_SPACE,
+    HANDSHAKE_SPACE,
+    INITIAL_SPACE,
+    MAX_DATAGRAM,
+    TIMEOUT_PROBE,
+    Recovery,
+    SentPacket,
+)
+from .sendbuf import SendBuffer
+
+comptime CID_LEN = 8
+"""The length of this server's connection IDs."""
+comptime MAX_STREAMS = 100
+"""Bidirectional streams the client may have open at once."""
+comptime MAX_UNI_STREAMS = 16
+comptime STREAM_WINDOW = 1 << 20
+comptime CONN_WINDOW = 16 << 20
+comptime IDLE_TIMEOUT_MS = 30_000
+comptime ACK_DELAY_NS = 25_000_000
+comptime MIN_INITIAL_DATAGRAM = 1200
+
+comptime STATE_HANDSHAKE = 0
+comptime STATE_OPEN = 1
+comptime STATE_CLOSING = 2
+"""We sent CONNECTION_CLOSE; nothing more but that."""
+comptime STATE_DRAINING = 3
+"""The peer closed, or we did and said so: wait out the drain, quietly."""
+comptime STATE_CLOSED = 4
+
+# What a sent packet carried that matters if it's lost (four Ints each).
+comptime _ITEM_CRYPTO = 1
+"""level, offset, length"""
+comptime _ITEM_STREAM = 2
+"""stream ID, offset, length (fin in the kind: _ITEM_STREAM_FIN)"""
+comptime _ITEM_STREAM_FIN = 3
+comptime _ITEM_HANDSHAKE_DONE = 4
+comptime _ITEM_MAX_DATA = 5
+comptime _ITEM_MAX_STREAM_DATA = 6
+"""stream ID"""
+comptime _ITEM_MAX_STREAMS = 7
+"""1 for bidirectional, 0 for unidirectional"""
+
+
+@always_inline
+def _byte(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+def _space(level: Int) -> Int:
+    return level  # QUIC_INITIAL, QUIC_HANDSHAKE, QUIC_APP line up with the spaces
+
+
+def _level_of(packet_type: Int) -> Int:
+    if packet_type == INITIAL:
+        return QUIC_INITIAL
+    if packet_type == HANDSHAKE:
+        return QUIC_HANDSHAKE
+    if packet_type == ONE_RTT:
+        return QUIC_APP
+    return -1
+
+
+def _put_var(mut b: ByteBuf, v: Int):
+    b.reserve(8)
+    b.commit(put_varint(b.write_ptr(), v))
+
+
+struct QStream(Movable):
+    """One stream: the client's bytes in order, ours until acknowledged."""
+
+    var id: Int
+    var recv: Reassembly
+    var recv_limit: Int
+    """How far we let the client send (MAX_STREAM_DATA)."""
+    var recv_limit_sent: Bool
+    var send: SendBuffer
+    var send_limit: Int
+    """How far the client lets us send."""
+    var reset: Bool
+    """The client reset its side (RESET_STREAM)."""
+    var stopped: Bool
+    """The client asked us to stop sending (STOP_SENDING)."""
+    var app: Int
+    """The application's own state for the stream (HTTP/3)."""
+
+    def __init__(out self, id: Int, recv_limit: Int, send_limit: Int):
+        self.id = id
+        self.recv = Reassembly()
+        self.recv_limit = recv_limit
+        self.recv_limit_sent = True
+        self.send = SendBuffer()
+        self.send_limit = send_limit
+        self.reset = False
+        self.stopped = False
+        self.app = 0
+
+    def is_done(self) -> Bool:
+        """Both ways over: the client's side read to its end (or reset),
+        ours acknowledged (or the stream is the client's only)."""
+        var ours_uni = (self.id & 3) == 3
+        var theirs_uni = (self.id & 3) == 2
+        var recv_done = self.recv.finished() or self.reset or ours_uni
+        var send_done = self.send.all_acked() or self.stopped or theirs_uni
+        return recv_done and send_done
+
+
+struct QuicConn(Movable):
+    var state: Int
+    var tls: Int
+    var scid: List[UInt8]
+    """Ours (the client's Destination Connection ID once it has it)."""
+    var dcid: List[UInt8]
+    """The client's (its Source Connection ID)."""
+    var odcid: List[UInt8]
+    """The Destination Connection ID of the client's first Initial."""
+    var peer: List[UInt8]
+    """The client's address (a SockAddrIn6)."""
+    var rx: List[PacketKeys]
+    var tx: List[PacketKeys]
+    var recovery: Recovery
+    var crypto_rx: List[Reassembly]
+    var crypto_tx: List[SendBuffer]
+    var streams: List[QStream]
+    var events: List[Int]
+    """Stream indexes with something new for the application."""
+    var peer_params: TransportParams
+    var have_peer_params: Bool
+    var max_data_local: Int
+    var recv_data: Int
+    """Bytes received on all streams (by highest offset)."""
+    var consumed_data: Int
+    var max_data_pending: Bool
+    var max_data_peer: Int
+    var sent_data: Int
+    var opened_bidi: Int
+    """How many of the client's bidirectional streams have been opened (by
+    stream number)."""
+    var opened_uni: Int
+    var closed_bidi: Int
+    var closed_uni: Int
+    var max_bidi_local: Int
+    var max_uni_local: Int
+    var max_streams_pending: Bool
+    var next_uni: Int
+    """The next server-initiated unidirectional stream ID."""
+    var handshake_done: Bool
+    var handshake_done_pending: Bool
+    var validated: Bool
+    var bytes_received: Int
+    var bytes_sent: Int
+    var idle_deadline: Int
+    var ack_deadline: Int
+    var drain_deadline: Int
+    var close_code: Int
+    var close_app: Bool
+    var close_frame: Int
+    var close_pending: Bool
+    var path_response: List[UInt8]
+    var secret_c: List[UInt8]
+    var secret_s: List[UInt8]
+    var payload: ByteBuf
+    var probe_ping: Bool
+
+    def __init__(
+        out self, config: Int, scid: List[UInt8], odcid: List[UInt8], client_scid: List[UInt8], peer: List[UInt8], now: Int
+    ) raises:
+        self.state = STATE_HANDSHAKE
+        self.scid = scid.copy()
+        self.dcid = client_scid.copy()
+        self.odcid = odcid.copy()
+        self.peer = peer.copy()
+        self.rx = List[PacketKeys]()
+        self.tx = List[PacketKeys]()
+        for _ in range(3):
+            self.rx.append(PacketKeys())
+            self.tx.append(PacketKeys())
+        self.recovery = Recovery()
+        self.crypto_rx = List[Reassembly]()
+        self.crypto_tx = List[SendBuffer]()
+        for _ in range(3):
+            self.crypto_rx.append(Reassembly())
+            self.crypto_tx.append(SendBuffer())
+        self.streams = List[QStream]()
+        self.events = List[Int]()
+        self.peer_params = TransportParams()
+        self.have_peer_params = False
+        self.max_data_local = CONN_WINDOW
+        self.recv_data = 0
+        self.consumed_data = 0
+        self.max_data_pending = False
+        self.max_data_peer = 0
+        self.sent_data = 0
+        self.opened_bidi = 0
+        self.opened_uni = 0
+        self.closed_bidi = 0
+        self.closed_uni = 0
+        self.max_bidi_local = MAX_STREAMS
+        self.max_uni_local = MAX_UNI_STREAMS
+        self.max_streams_pending = False
+        self.next_uni = 3
+        self.handshake_done = False
+        self.handshake_done_pending = False
+        self.validated = False
+        self.bytes_received = 0
+        self.bytes_sent = 0
+        self.idle_deadline = now + IDLE_TIMEOUT_MS * 1_000_000
+        self.ack_deadline = 0
+        self.drain_deadline = 0
+        self.close_code = 0
+        self.close_app = False
+        self.close_frame = 0
+        self.close_pending = False
+        self.path_response = List[UInt8]()
+        self.secret_c = List[UInt8](length=MAX_HASH, fill=0)
+        self.secret_s = List[UInt8](length=MAX_HASH, fill=0)
+        self.payload = ByteBuf(MAX_DATAGRAM)
+        self.probe_ping = False
+        # Initial keys, and the TLS session with our transport parameters.
+        var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
+        if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
+            raise Error("QUIC: Initial secrets")
+        self.rx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
+        self.tx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()) + 32)
+        _ = secrets^
+        var ours = TransportParams()
+        ours.original_dcid = self.odcid.copy()
+        ours.has_original_dcid = True
+        ours.initial_scid = self.scid.copy()
+        ours.has_initial_scid = True
+        ours.max_idle_timeout_ms = IDLE_TIMEOUT_MS
+        ours.max_udp_payload_size = MAX_DATAGRAM
+        ours.initial_max_data = CONN_WINDOW
+        ours.initial_max_stream_data_bidi_remote = STREAM_WINDOW
+        ours.initial_max_stream_data_uni = STREAM_WINDOW
+        ours.initial_max_streams_bidi = MAX_STREAMS
+        ours.initial_max_streams_uni = MAX_UNI_STREAMS
+        ours.disable_active_migration = True
+        var wire = List[UInt8]()
+        write_params(ours, wire)
+        self.tls = quic_session(config, Int(wire.unsafe_ptr()), len(wire))
+        _ = wire^
+        if self.tls == 0:
+            raise Error("QUIC: no TLS configuration")
+
+    def __deinit__(deinit self):
+        quic_free(self.tls)
+
+    # ------------------------------------------------------------ errors
+
+    def close(mut self, code: Int, frame_type: Int = 0, app: Bool = False):
+        """End the connection with CONNECTION_CLOSE (sent next)."""
+        if self.state >= STATE_CLOSING:
+            return
+        self.close_code = code
+        self.close_app = app
+        self.close_frame = frame_type
+        self.close_pending = True
+        self.state = STATE_CLOSING
+
+    def is_closed(self) -> Bool:
+        return self.state == STATE_CLOSED
+
+    # ------------------------------------------------------------ receiving
+
+    def on_datagram(mut self, data: Int, n: Int, now: Int):
+        """A datagram from the client: each coalesced packet in it."""
+        if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
+            return
+        if self.state == STATE_CLOSING:
+            self.close_pending = True  # answer with the close again
+            return
+        self.bytes_received += n
+        var at = 0
+        while at < n:
+            var h = Header.empty()
+            if parse_header(data + at, n - at, CID_LEN, h) != HEADER_OK:
+                return  # the rest is unreadable
+            var packet = data + at
+            at += h.end
+            var level = _level_of(h.type)
+            if level < 0:
+                continue  # 0-RTT (not accepted), Retry, Version Negotiation
+            if h.version != 0 and h.version != QUIC_V1 and h.type != ONE_RTT:
+                continue
+            if not self.rx[level].ready():
+                continue  # keys not there yet, or already dropped
+            var pn = 0
+            var header_len = 0
+            var largest = self.recovery.spaces[_space(level)].received.highest()
+            var plen = self.rx[level].open(packet, h.end, h.pn_offset, largest, pn, header_len)
+            if plen < 0:
+                continue  # not authentic: dropped (RFC 9001 5.5)
+            if level == QUIC_HANDSHAKE and not self.validated:
+                self.validated = True  # its address is proven (RFC 9000 8.1)
+                self._drop_keys(QUIC_INITIAL)
+            self.idle_deadline = now + IDLE_TIMEOUT_MS * 1_000_000
+            var eliciting = False
+            var code = self._frames(packet + header_len, plen, h.type, level, now, eliciting)
+            if code != 0:
+                self.close(code)
+                return
+            if not self.recovery.on_packet_received(_space(level), pn, eliciting, now):
+                continue
+            if eliciting and level == QUIC_APP and self.ack_deadline == 0:
+                self.ack_deadline = now + ACK_DELAY_NS
+            if self.state >= STATE_CLOSING:
+                return
+
+    def _frames(mut self, payload: Int, n: Int, packet_type: Int, level: Int, now: Int, mut eliciting: Bool) -> Int:
+        """Handle a packet's frames: 0, or the transport error to close
+        with."""
+        var at = 0
+        while at < n:
+            var f = Frame.empty()
+            var next = read_frame(payload, n, at, f)
+            if next < 0:
+                return -next
+            if not frame_allowed(f.type, packet_type):
+                return PROTOCOL_VIOLATION
+            at = next
+            var t = f.type
+            if t != PADDING and t != ACK and t != ACK_ECN and t != CONNECTION_CLOSE and t != CONNECTION_CLOSE_APP:
+                eliciting = True
+            var code = 0
+            if t == ACK or t == ACK_ECN:
+                code = self._on_ack(payload, n, f, level, now)
+            elif t == CRYPTO:
+                code = self._on_crypto(payload, f, level, now)
+            elif t == STREAM:
+                code = self._on_stream(payload, f)
+            elif t == MAX_DATA:
+                self.max_data_peer = max(self.max_data_peer, f.a)
+            elif t == MAX_STREAM_DATA:
+                var i = self.find_stream(f.a)
+                if i >= 0:
+                    self.streams[i].send_limit = max(self.streams[i].send_limit, f.b)
+            elif t == RESET_STREAM:
+                code = self._on_reset(f)
+            elif t == STOP_SENDING:
+                var i = self.find_stream(f.a)
+                if i >= 0:
+                    self.streams[i].stopped = True
+                    self.events.append(i)
+            elif t == PATH_CHALLENGE:
+                self.path_response.clear()
+                for k in range(8):
+                    self.path_response.append(UInt8(_byte(payload + f.data + k)))
+            elif t == CONNECTION_CLOSE or t == CONNECTION_CLOSE_APP:
+                self.state = STATE_DRAINING
+                self.drain_deadline = now + 3 * self._pto()
+                return 0
+            # PING, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_RESPONSE,
+            # the BLOCKED frames and MAX_STREAMS need nothing more here.
+            if code != 0:
+                return code
+        return 0
+
+    def _pto(self) -> Int:
+        return self.recovery.smoothed_rtt + max(4 * self.recovery.rttvar, 1_000_000) + self.recovery.max_ack_delay
+
+    def _on_ack(mut self, payload: Int, n: Int, f: Frame, level: Int, now: Int) -> Int:
+        var ranges = RangeSet()
+        var largest = f.a
+        var smallest = f.a - f.first_range
+        ranges.add(smallest, largest + 1)
+        var at = f.data
+        for _ in range(f.c):
+            if not next_ack_range(payload, n, at, largest, smallest):
+                return PROTOCOL_VIOLATION
+            ranges.add(smallest, largest + 1)
+        var exponent = self.peer_params.ack_delay_exponent if self.have_peer_params else 3
+        var delay = (f.b << exponent) * 1000
+        var acked = List[SentPacket]()
+        var lost = List[SentPacket]()
+        if not self.recovery.on_ack(_space(level), ranges, delay, now, acked, lost):
+            return PROTOCOL_VIOLATION
+        for i in range(len(acked)):
+            self._items(acked[i].items, True)
+        for i in range(len(lost)):
+            self._items(lost[i].items, False)
+        return 0
+
+    def _items(mut self, items: List[Int], acked: Bool):
+        """Retire (acknowledged) or resend (lost) what a packet carried."""
+        var k = 0
+        while k + 3 < len(items):
+            var kind = items[k]
+            var a = items[k + 1]
+            var b = items[k + 2]
+            var c = items[k + 3]
+            k += 4
+            if kind == _ITEM_CRYPTO:
+                if acked:
+                    self.crypto_tx[a].on_acked(b, c, False)
+                else:
+                    self.crypto_tx[a].on_lost(b, c, False)
+            elif kind == _ITEM_STREAM or kind == _ITEM_STREAM_FIN:
+                var i = self.find_stream(a)
+                if i >= 0:
+                    if acked:
+                        self.streams[i].send.on_acked(b, c, kind == _ITEM_STREAM_FIN)
+                        self.events.append(i)
+                    else:
+                        self.streams[i].send.on_lost(b, c, kind == _ITEM_STREAM_FIN)
+            elif kind == _ITEM_HANDSHAKE_DONE and not acked:
+                self.handshake_done_pending = True
+            elif kind == _ITEM_MAX_DATA and not acked:
+                self.max_data_pending = True
+            elif kind == _ITEM_MAX_STREAM_DATA and not acked:
+                var i = self.find_stream(a)
+                if i >= 0:
+                    self.streams[i].recv_limit_sent = False
+            elif kind == _ITEM_MAX_STREAMS and not acked:
+                self.max_streams_pending = True
+
+    def _on_crypto(mut self, payload: Int, f: Frame, level: Int, now: Int) -> Int:
+        var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, f.a + f.data_len + 65536)
+        if code != REASSEMBLY_OK:
+            return CRYPTO_ERROR + 80  # CRYPTO_BUFFER_EXCEEDED is the closest
+        while self.crypto_rx[level].readable() > 0:
+            var r = self.crypto_rx[level].readable()
+            var alert = quic_crypto(self.tls, level, self.crypto_rx[level].read_ptr(), r)
+            self.crypto_rx[level].consume(r)
+            if alert != 0:
+                return CRYPTO_ERROR + alert
+        return self._after_tls(now)
+
+    def _after_tls(mut self, now: Int) -> Int:
+        """Take what the TLS session made: keys, our handshake bytes, the
+        client's transport parameters, the handshake's end."""
+        var cipher = quic_cipher(self.tls)
+        if not self.tx[QUIC_HANDSHAKE].ready() and not self.handshake_done:
+            if quic_secrets(self.tls, QUIC_HANDSHAKE, Int(self.secret_c.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())) > 0:
+                try:
+                    self.rx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()))
+                    self.tx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()))
+                except:
+                    return CRYPTO_ERROR + 80
+        if not self.tx[QUIC_APP].ready():
+            if quic_secrets(self.tls, QUIC_APP, Int(self.secret_c.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())) > 0:
+                try:
+                    self.rx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()))
+                    self.tx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()))
+                except:
+                    return CRYPTO_ERROR + 80
+        for level in range(3):
+            var made = quic_output(self.tls, level)
+            if made[].readable() > 0:
+                self.crypto_tx[level].write(made[].read_ptr(), made[].readable())
+                made[].consume(made[].readable())
+        if not self.have_peer_params and self.tx[QUIC_HANDSHAKE].ready():
+            var wire = quic_peer_params(self.tls)
+            var code = read_params(Int(wire.unsafe_ptr()), len(wire), True, self.peer_params)
+            _ = wire^
+            if code != 0:
+                return code
+            # The client's Source Connection ID must be what it said (7.3).
+            if len(self.peer_params.initial_scid) != len(self.dcid):
+                return TRANSPORT_PARAMETER_ERROR
+            for i in range(len(self.dcid)):
+                if self.peer_params.initial_scid[i] != self.dcid[i]:
+                    return TRANSPORT_PARAMETER_ERROR
+            self.have_peer_params = True
+            self.max_data_peer = self.peer_params.initial_max_data
+            self.recovery.max_ack_delay = self.peer_params.max_ack_delay_ms * 1_000_000
+            if self.peer_params.max_idle_timeout_ms > 0:
+                self.idle_deadline = now + min(self.peer_params.max_idle_timeout_ms, IDLE_TIMEOUT_MS) * 1_000_000
+        if quic_handshake_done(self.tls) and not self.handshake_done:
+            self.handshake_done = True
+            self.handshake_done_pending = True
+            self.state = STATE_OPEN
+            self.recovery.handshake_confirmed = True  # a server's is (RFC 9001 4.1.2)
+            self._drop_keys(QUIC_HANDSHAKE)
+        return 0
+
+    def _drop_keys(mut self, level: Int):
+        self.rx[level] = PacketKeys()
+        self.tx[level] = PacketKeys()
+        self.recovery.discard_space(_space(level))
+
+    def find_stream(self, id: Int) -> Int:
+        for i in range(len(self.streams)):
+            if self.streams[i].id == id:
+                return i
+        return -1
+
+    def _open_client_stream(mut self, id: Int, mut index: Int) -> Int:
+        """The client's stream `id`, opened by its first frame: 0, or the
+        error to close with."""
+        index = self.find_stream(id)
+        if index >= 0:
+            return 0
+        if (id & 1) != 0:
+            return STREAM_STATE_ERROR  # ours, and never opened
+        var uni = (id & 2) != 0
+        var number = id >> 2
+        if uni:
+            if number >= self.max_uni_local:
+                return STREAM_LIMIT_ERROR
+            if number < self.opened_uni:
+                return 0  # opened and finished already: ignore
+            self.opened_uni = number + 1
+        else:
+            if number >= self.max_bidi_local:
+                return STREAM_LIMIT_ERROR
+            if number < self.opened_bidi:
+                return 0
+            self.opened_bidi = number + 1
+        var send_limit = 0 if uni else (self.peer_params.initial_max_stream_data_bidi_local if self.have_peer_params else 0)
+        self.streams.append(QStream(id, STREAM_WINDOW, send_limit))
+        index = len(self.streams) - 1
+        return 0
+
+    def _on_stream(mut self, payload: Int, f: Frame) -> Int:
+        var i = -1
+        var code = self._open_client_stream(f.a, i)
+        if code != 0 or i < 0:
+            return code
+        var before = self.streams[i].recv.highest
+        var r = self.streams[i].recv.insert(f.b, payload + f.data, f.data_len, f.fin, self.streams[i].recv_limit)
+        if r == REASSEMBLY_OVER:
+            return FLOW_CONTROL_ERROR
+        if r == REASSEMBLY_FINAL_SIZE:
+            return FINAL_SIZE_ERROR
+        self.recv_data += max(self.streams[i].recv.highest - before, 0)
+        if self.recv_data > self.max_data_local:
+            return FLOW_CONTROL_ERROR
+        self.events.append(i)
+        return 0
+
+    def _on_reset(mut self, f: Frame) -> Int:
+        var i = -1
+        var code = self._open_client_stream(f.a, i)
+        if code != 0 or i < 0:
+            return code
+        if self.streams[i].recv.final_size >= 0 and self.streams[i].recv.final_size != f.c:
+            return FINAL_SIZE_ERROR
+        if f.c < self.streams[i].recv.highest:
+            return FINAL_SIZE_ERROR
+        self.recv_data += f.c - self.streams[i].recv.highest
+        self.streams[i].recv.highest = f.c
+        self.streams[i].recv.final_size = f.c
+        self.streams[i].reset = True
+        self.events.append(i)
+        return 0
+
+    # ------------------------------------------------------------ the application
+
+    def stream_readable(self, i: Int) -> Int:
+        return self.streams[i].recv.readable()
+
+    def stream_read_ptr(self, i: Int) -> Int:
+        return self.streams[i].recv.read_ptr()
+
+    def stream_consume(mut self, i: Int, n: Int):
+        """The application took `n` bytes: the windows move on."""
+        self.streams[i].recv.consume(n)
+        self.consumed_data += n
+        var s = Pointer(to=self.streams[i])
+        if s[].recv.final_size < 0 and s[].recv_limit - s[].recv.read_offset < STREAM_WINDOW // 2:
+            s[].recv_limit = s[].recv.read_offset + STREAM_WINDOW
+            s[].recv_limit_sent = False
+        if self.max_data_local - self.consumed_data < CONN_WINDOW // 2:
+            self.max_data_local = self.consumed_data + CONN_WINDOW
+            self.max_data_pending = True
+
+    def stream_finished(self, i: Int) -> Bool:
+        """The client's side ended (all read) or was reset."""
+        return self.streams[i].recv.finished() or self.streams[i].reset
+
+    def stream_write(mut self, i: Int, data: Int, n: Int):
+        self.streams[i].send.write(data, n)
+
+    def stream_finish(mut self, i: Int):
+        self.streams[i].send.finish()
+
+    def stream_unsent(self, i: Int) -> Int:
+        return self.streams[i].send.unsent()
+
+    def open_uni_stream(mut self) -> Int:
+        """A server-initiated unidirectional stream (HTTP/3's control
+        stream): its index, or -1 if the client allows none."""
+        var allowed = self.peer_params.initial_max_streams_uni if self.have_peer_params else 0
+        if (self.next_uni >> 2) >= allowed:
+            return -1
+        var limit = self.peer_params.initial_max_stream_data_uni if self.have_peer_params else 0
+        self.streams.append(QStream(self.next_uni, 0, limit))
+        self.next_uni += 4
+        return len(self.streams) - 1
+
+    def retire_done_streams(mut self):
+        """Free the streams that are over both ways and that the
+        application let go of (`app` 0), opening room for more
+        (MAX_STREAMS). Stream indexes move: the application looks streams
+        up by ID afterwards."""
+        var removed = False
+        var j = 0
+        while j < len(self.streams):
+            if self.streams[j].is_done() and self.streams[j].app == 0:
+                if (self.streams[j].id & 1) == 0:  # the client's
+                    if (self.streams[j].id & 2) == 0:
+                        self.closed_bidi += 1
+                    else:
+                        self.closed_uni += 1
+                    self.max_streams_pending = True
+                _ = self.streams.pop(j)
+                removed = True
+                continue
+            j += 1
+        if removed:
+            self.max_bidi_local = self.closed_bidi + MAX_STREAMS
+            self.max_uni_local = self.closed_uni + MAX_UNI_STREAMS
+            self.events.clear()
+
+    # ------------------------------------------------------------ timers
+
+    def deadline(self) -> Int:
+        """When to call `on_timer` next (0: nothing scheduled)."""
+        if self.state == STATE_CLOSED:
+            return 0
+        if self.state == STATE_DRAINING:
+            return self.drain_deadline
+        var t = self.idle_deadline
+        var loss = self.recovery.timer_deadline()
+        if loss != 0:
+            t = min(t, loss)
+        if self.ack_deadline != 0:
+            t = min(t, self.ack_deadline)
+        return t
+
+    def on_timer(mut self, now: Int):
+        if self.state == STATE_DRAINING:
+            if now >= self.drain_deadline:
+                self.state = STATE_CLOSED
+            return
+        if now >= self.idle_deadline:
+            self.state = STATE_CLOSED  # silently (RFC 9000 10.1)
+            return
+        var loss = self.recovery.timer_deadline()
+        if loss != 0 and now >= loss:
+            var lost = List[SentPacket]()
+            var what = self.recovery.on_timeout(now, lost)
+            for i in range(len(lost)):
+                self._items(lost[i].items, False)
+            if what == TIMEOUT_PROBE:
+                self.probe_ping = True
+
+    # ------------------------------------------------------------ sending
+
+    def _wants(self, level: Int, now: Int) -> Bool:
+        """Whether a packet at `level` has something to carry."""
+        if not self.tx[level].ready():
+            return False
+        if self.close_pending:
+            return True
+        var space = _space(level)
+        if self.recovery.spaces[space].ack_pending:
+            if level != QUIC_APP or self.recovery.spaces[space].eliciting_unacked >= 2:
+                return True
+            if self.ack_deadline != 0 and now >= self.ack_deadline:
+                return True
+        if self.crypto_tx[level].has_data():
+            return True
+        if self.probe_ping and self.recovery.probe_space == space:
+            return True
+        if level == QUIC_APP:
+            if self.handshake_done_pending or self.max_data_pending or self.max_streams_pending:
+                return True
+            if len(self.path_response) > 0:
+                return True
+            for i in range(len(self.streams)):
+                if not self.streams[i].recv_limit_sent:
+                    return True
+                if self._stream_can_send(i):
+                    return True
+        return False
+
+    def _stream_can_send(self, i: Int) -> Bool:
+        var s = Pointer(to=self.streams[i])
+        if s[].stopped or not s[].send.has_data():
+            return False
+        if not s[].send.lost.is_empty():
+            return True
+        if s[].send.next_new < s[].send.end:
+            return s[].send.next_new < s[].send_limit and self.sent_data < self.max_data_peer
+        return True  # a FIN alone
+
+    def next_datagram(mut self, buf: Int, room: Int, now: Int) -> Int:
+        """The next datagram to send into `buf` (at most `room` bytes): its
+        length, or 0 when there's nothing to send now."""
+        if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
+            return 0
+        var limit = min(room, MAX_DATAGRAM)
+        if not self.validated:
+            limit = min(limit, 3 * self.bytes_received - self.bytes_sent)
+        if limit < 64:
+            return 0
+        var levels = List[Int]()
+        for level in range(3):
+            if self._wants(level, now):
+                levels.append(level)
+        if len(levels) == 0:
+            return 0
+        var pad = False
+        if levels[0] == QUIC_INITIAL and (self.crypto_tx[QUIC_INITIAL].has_data() or self.probe_ping):
+            pad = True  # an ack-eliciting Initial: 1200 bytes (14.1)
+            if limit < MIN_INITIAL_DATAGRAM:
+                return 0
+        var total = 0
+        for k in range(len(levels)):
+            var last = k == len(levels) - 1
+            var pad_to = MIN_INITIAL_DATAGRAM - total if pad and last else 0
+            var n = self._packet(levels[k], buf + total, limit - total, pad_to, now)
+            total += n
+            if limit - total < 64:
+                break
+        if self.close_pending and total > 0:
+            self.close_pending = False
+            self.state = STATE_DRAINING  # one close, then quiet
+            self.drain_deadline = now + 3 * self._pto()
+        self.bytes_sent += total
+        return total
+
+    def _ack_frame(mut self, space: Int, now: Int):
+        var r = Pointer(to=self.recovery.spaces[space].received)
+        var count = len(r[])
+        if count == 0:
+            return
+        var largest = r[].highest()
+        var delay = (now - self.recovery.spaces[space].largest_received_time) // 1000 >> 3
+        _put_var(self.payload, ACK)
+        _put_var(self.payload, largest)
+        _put_var(self.payload, max(delay, 0))
+        _put_var(self.payload, count - 1)
+        _put_var(self.payload, largest - r[].start(count - 1))
+        var prev_smallest = r[].start(count - 1)
+        var i = count - 2
+        while i >= 0:
+            var hi = r[].end(i) - 1
+            var lo = r[].start(i)
+            _put_var(self.payload, prev_smallest - hi - 2)
+            _put_var(self.payload, hi - lo)
+            prev_smallest = lo
+            i -= 1
+        self.recovery.spaces[space].ack_pending = False
+        self.recovery.spaces[space].eliciting_unacked = 0
+        if space == APP_SPACE:
+            self.ack_deadline = 0
+
+    def _packet(mut self, level: Int, dst: Int, room: Int, pad_to: Int, now: Int) -> Int:
+        """Build and protect one packet at `level` into `dst`: its length,
+        or 0."""
+        var space = _space(level)
+        var long = level != QUIC_APP
+        # The header: long (type, version, both IDs, a token length for an
+        # Initial, a two-byte Length) or short (our peer's ID).
+        var header = ByteBuf(64)
+        var pn = self.recovery.spaces[space].next_pn
+        var pn_len = 2 if pn - self.recovery.spaces[space].largest_acked < 16000 else 4
+        if long:
+            var kind = 0 if level == QUIC_INITIAL else 2
+            header.append_byte(UInt8(0xC0 | (kind << 4) | (pn_len - 1)))
+            header.append_byte(0)
+            header.append_byte(0)
+            header.append_byte(0)
+            header.append_byte(1)
+            header.append_byte(UInt8(len(self.dcid)))
+            header.append(Int(self.dcid.unsafe_ptr()), len(self.dcid))
+            header.append_byte(UInt8(len(self.scid)))
+            header.append(Int(self.scid.unsafe_ptr()), len(self.scid))
+            if level == QUIC_INITIAL:
+                header.append_byte(0)  # no token
+        else:
+            header.append_byte(UInt8(0x40 | (pn_len - 1)))
+            header.append(Int(self.dcid.unsafe_ptr()), len(self.dcid))
+        var fixed = header.readable() + (2 if long else 0) + pn_len + TAG_LEN
+        var budget = room - fixed
+        if budget < 16:
+            return 0
+        self.payload.clear()
+        var items = List[Int]()
+        var eliciting = False
+        if self.close_pending:
+            self._close_frame(level)
+        else:
+            if self.recovery.spaces[space].ack_pending or (level != QUIC_APP and not self.recovery.spaces[space].received.is_empty() and self.crypto_tx[level].has_data()):
+                self._ack_frame(space, now)
+            var cc = self.recovery.window() >= MAX_DATAGRAM or self.probe_ping
+            # CRYPTO: the handshake's bytes at this level.
+            while cc and self.crypto_tx[level].has_data() and budget - self.payload.readable() > 24:
+                var off = 0
+                var n = 0
+                if not self.crypto_tx[level].next_chunk(budget - self.payload.readable() - 16, off, n):
+                    break
+                _put_var(self.payload, CRYPTO)
+                _put_var(self.payload, off)
+                _put_var(self.payload, n)
+                self.payload.append(self.crypto_tx[level].at(off), n)
+                self.crypto_tx[level].sent(off, n)
+                items.append(_ITEM_CRYPTO)
+                items.append(level)
+                items.append(off)
+                items.append(n)
+                eliciting = True
+            if level == QUIC_APP and cc:
+                self._app_frames(budget, items, eliciting)
+            if self.probe_ping and self.recovery.probe_space == space and not eliciting:
+                _put_var(self.payload, PING)
+                eliciting = True
+        if self.payload.readable() == 0:
+            return 0
+        if eliciting and self.recovery.probe_space == space:
+            self.probe_ping = False
+        # Padding: room for the header protection sample, and the 1200
+        # bytes an ack-eliciting Initial's datagram needs.
+        var plen = self.payload.readable()
+        var want = max(plen, 4 - pn_len)
+        if pad_to > 0:
+            want = max(want, pad_to - fixed)
+        want = min(want, budget)
+        while self.payload.readable() < want:
+            self.payload.append_byte(0)
+        plen = self.payload.readable()
+        # Header, Length, packet number; then the payload; then seal.
+        var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+        var at = 0
+        for i in range(header.readable()):
+            p[unsafe_offset=at] = UInt8(_byte(header.read_ptr() + i))
+            at += 1
+        if long:
+            at += put_varint(dst + at, pn_len + plen + TAG_LEN, 2)
+        for i in range(pn_len):
+            p[unsafe_offset=at] = UInt8((pn >> (8 * (pn_len - 1 - i))) & 0xFF)
+            at += 1
+        var header_len = at
+        for i in range(plen):
+            p[unsafe_offset=at + i] = UInt8(_byte(self.payload.read_ptr() + i))
+        var size = self.tx[level].seal(dst, header_len, pn_len, pn, plen)
+        _ = header^
+        if size < 0:
+            return 0
+        _ = self.recovery.take_pn(space)
+        self.recovery.on_packet_sent(space, pn, now, size, eliciting, items^)
+        return size
+
+    def _close_frame(mut self, level: Int):
+        """CONNECTION_CLOSE: an application close only in 1-RTT; in the
+        handshake's packets it becomes APPLICATION_ERROR (RFC 9000 10.2.3)."""
+        if self.close_app and level == QUIC_APP:
+            _put_var(self.payload, CONNECTION_CLOSE_APP)
+            _put_var(self.payload, self.close_code)
+        else:
+            _put_var(self.payload, CONNECTION_CLOSE)
+            _put_var(self.payload, 0x0C if self.close_app else self.close_code)
+            _put_var(self.payload, self.close_frame)
+        _put_var(self.payload, 0)  # no reason phrase
+
+    def _app_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool):
+        if self.handshake_done_pending:
+            _put_var(self.payload, HANDSHAKE_DONE)
+            self.handshake_done_pending = False
+            items.append(_ITEM_HANDSHAKE_DONE)
+            items.append(0)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        if len(self.path_response) > 0:
+            _put_var(self.payload, PATH_RESPONSE)
+            self.payload.append(Int(self.path_response.unsafe_ptr()), 8)
+            self.path_response.clear()
+            eliciting = True
+        if self.max_data_pending:
+            _put_var(self.payload, MAX_DATA)
+            _put_var(self.payload, self.max_data_local)
+            self.max_data_pending = False
+            items.append(_ITEM_MAX_DATA)
+            items.append(0)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        if self.max_streams_pending:
+            _put_var(self.payload, MAX_STREAMS_BIDI)
+            _put_var(self.payload, self.max_bidi_local)
+            _put_var(self.payload, MAX_STREAMS_UNI)
+            _put_var(self.payload, self.max_uni_local)
+            self.max_streams_pending = False
+            items.append(_ITEM_MAX_STREAMS)
+            items.append(0)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        for i in range(len(self.streams)):
+            if not self.streams[i].recv_limit_sent and budget - self.payload.readable() > 24:
+                _put_var(self.payload, MAX_STREAM_DATA)
+                _put_var(self.payload, self.streams[i].id)
+                _put_var(self.payload, self.streams[i].recv_limit)
+                self.streams[i].recv_limit_sent = True
+                items.append(_ITEM_MAX_STREAM_DATA)
+                items.append(self.streams[i].id)
+                items.append(0)
+                items.append(0)
+                eliciting = True
+        # STREAM frames: each stream's lost bytes, then new ones, within
+        # the client's limits for it and for the connection.
+        for i in range(len(self.streams)):
+            while self._stream_can_send(i) and budget - self.payload.readable() > 32:
+                var s = Pointer(to=self.streams[i])
+                var room = budget - self.payload.readable() - 24
+                var off = 0
+                var n = 0
+                if not s[].send.next_chunk(room, off, n):
+                    break
+                var is_new = off + n > s[].send.next_new
+                if is_new:
+                    var allowed = min(s[].send_limit, off + (self.max_data_peer - self.sent_data))
+                    if off + n > allowed:
+                        n = max(allowed - off, 0)
+                        if n == 0 and not (s[].send.fin and off == s[].send.end):
+                            break
+                var fin = s[].send.fin_with(off, n)
+                _put_var(self.payload, STREAM | 0x04 | 0x02 | (1 if fin else 0))
+                _put_var(self.payload, s[].id)
+                _put_var(self.payload, off)
+                _put_var(self.payload, n)
+                self.payload.append(s[].send.at(off), n)
+                if is_new:
+                    self.sent_data += off + n - max(off, s[].send.next_new)
+                s[].send.sent(off, n)
+                items.append(_ITEM_STREAM_FIN if fin else _ITEM_STREAM)
+                items.append(s[].id)
+                items.append(off)
+                items.append(n)
+                eliciting = True
