@@ -373,3 +373,28 @@ parameter in both the trait and the conformance (`ref value: Self.Out`,
 `c13 42 0`). With `ref` in the trait only, it fails as before. So
 mojo_http.api's `AsyncCleanup.cleanup` takes `ref value: Self.Out`, and
 its documentation asks conformances to write `ref` too.
+
+## C20. An intrinsic the target lacks crashes the build, with no diagnostic
+
+Found 2026-11-03 on the Mojo 1.2.0 release, in Linux under OrbStack on
+Apple silicon. `llvm_intrinsic["llvm.aarch64.crc32x", UInt32](...)` in a
+build whose target doesn't have the `crc` feature stops with "LLVM ERROR:
+Cannot select: intrinsic %llvm.aarch64.crc32x" and a segmentation fault,
+naming only the function it was selecting. The VM's CPU has the
+instructions (`crc32` in `/proc/cpuinfo`), but the compiler doesn't
+recognise the host there and builds for a generic ARMv8 target, where the
+feature is optional and off; `--target-cpu neoverse-n1` turns it on, as
+the macOS default does. To reproduce:
+
+```mojo
+from std.sys import argv, llvm_intrinsic
+
+def main():
+    var x = UInt32(len(argv()))  # not a constant, which would be folded
+    print(llvm_intrinsic["llvm.aarch64.crc32b", UInt32](x, x))
+```
+
+built with `mojo build --target-cpu generic` on ARM64 (macOS too). The architecture
+alone (`CompilationTarget.is_arm()`) isn't enough to guard such a call:
+`mojo_http/compress/crc32.mojo` checks
+`CompilationTarget._has_feature["crc"]()` and otherwise uses tables.
