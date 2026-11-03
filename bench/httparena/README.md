@@ -59,6 +59,16 @@ Covered:
 The `async` profile's endpoint is implemented, but `benchmark-lite.sh`
 doesn't run that profile.
 
+Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
+- **`benchmark-lite.sh` replaces the profile table with its lite subset,
+  then refuses any entry whose `meta.json` names a profile outside it**
+  (`async`, `latency-1m`, `json-tls`...). Most upstream entries do, so to
+  compare against them, trim their `tests` to the lite profiles in the local
+  copy, and `git checkout` them afterwards.
+- **`8gbit` needs zrk.** Its pinned release ships only an x86-64 binary, and
+  the lite script doesn't build its image. On an ARM64 machine the profile
+  validates but can't be measured.
+
 Skipped, for features mojo-http doesn't have:
 - `json-comp` and the static profiles' compression (no response
   compression);
