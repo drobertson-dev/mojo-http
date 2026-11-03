@@ -985,8 +985,8 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   - WebSockets: 1.2 times actix's.
 
   These match the AWS runs, so the shared cores didn't change the order.
-- **static-h2 is the one loss:** hyper serves about 20% more with a fifth
-  of the memory. `-m 32` holds 16,384 streams open, and each costs about
+- **static-h2 was the one loss** (now fixed, below): hyper served about
+  20% more with a fifth of the memory. `-m 32` holds 16,384 streams open, and each costs about
   81 KB (16,384 streams: 1,468 MiB RSS; 4,096: 731 MiB; 512: 220 MiB).
   - `Static` keeps a 64 KB read buffer per response, whatever the file's
     size (`http/static.mojo`, `_new_chunk`).
@@ -1001,8 +1001,28 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
     of the peak is still resident 10 s after the load ends. Pass 2
     reused it rather than growing.
 
-  The fixes to make: wait for room before appending, size the chunk to the
-  file, budget the queue per connection, and keep small files in memory.
+  Fixed in two steps, measured the same way, at 16,384 streams:
+
+  | Build | server peak RSS | req/s (lite: best of three) | container peak |
+  |---|---|---|---|
+  | before (`b7e36d9`) | 1,468 MiB | 39.8-40.2k | 1.55-1.9 GiB |
+  | `Response.send_file` (`fb1edf1`): read into the send buffer, no chunk | 1,149 MiB | 42.0k | 1.2-1.5 GiB |
+  | a file body read by the connection (`7d5c0ce`) | **285 MiB** | **48.4-49.1k** | 597-646 MiB |
+  | hyper, for reference | | 48.5-49.5k | 372-397 MiB |
+
+  - **After the first step,** a stream held one 64 KB buffer instead of a
+    chunk plus a copy. The buffers doubled their way to 64 KB and pooled
+    contexts kept them.
+  - **The second** made the file the stream's body source. The stream
+    takes its own descriptor, and `_schedule` reads each DATA frame
+    straight from it into the connection's output when the stream's turn
+    comes, so a stream sending a file holds no buffer.
+  - **The result:** hyper's throughput, at under a fifth of the memory
+    before. The HTTP/2 baseline (1.80M) and HTTP/1.1 baseline (458k)
+    didn't move.
+  - **CPU** is 229% against hyper's 188%: a `pread` per 16 KB frame,
+    where hyper's entry serves bytes it keeps in memory. A per-worker
+    cache of small files would close that.
 - **Not measured:**
   - `8gbit` validates, but its load generator ships x86-64 only;
   - `async` isn't in the lite driver.
