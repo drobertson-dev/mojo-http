@@ -650,6 +650,187 @@ def fuzz_base64(oracle, rng, n, seed):
     return f
 
 
+# --------------------------------------------------------------- responses
+
+
+def _h11_read(data, head_request):
+    """A response as h11 reads it as a client, the connection closing after
+    `data`: status, fields, body and whether the connection could serve
+    another request; or an error."""
+    import h11
+    c = h11.Connection(h11.CLIENT, max_incomplete_event_size=65536)
+    c.send(h11.Request(method="HEAD" if head_request else "GET", target="/", headers=[("Host", "x")]))
+    c.send(h11.EndOfMessage())
+    status, fields, body = None, [], b""
+    try:
+        c.receive_data(data)
+        c.receive_data(b"")
+        while True:
+            ev = c.next_event()
+            if ev is h11.NEED_DATA or isinstance(ev, h11.ConnectionClosed):
+                return {"error": "closed before the response was complete"}
+            if isinstance(ev, h11.InformationalResponse):
+                if ev.status_code == 101:
+                    return {"error": "switched protocols"}
+                continue
+            if isinstance(ev, h11.Response):
+                status = ev.status_code
+                fields = [[n.decode("latin-1"), v.hex()] for n, v in ev.headers]
+            elif isinstance(ev, h11.Data):
+                body += ev.data
+            elif isinstance(ev, h11.EndOfMessage):
+                return {"status": status, "headers": fields, "body": body.hex(), "reusable": c.their_state is h11.DONE}
+    except h11.RemoteProtocolError as e:
+        return {"error": str(e)}
+
+
+def _response_case(rng):
+    """A response, mostly well-formed, its framing and fields varied; and
+    whether it was sent to a HEAD request. The third value is True when
+    bytes follow the response (a pipelined server's next one)."""
+    status = rng.choice(["200 OK", "201 Created", "204 No Content", "304 Not Modified", "404 Not Found",
+                         "500 Internal Server Error", "200", "299 Odd", "200 OK with words"])
+    version = "HTTP/1.0" if rng.random() < 0.1 else "HTTP/1.1"
+    body = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 40)))
+    fields = []
+    for _ in range(rng.randint(0, 3)):
+        fields.append(rng.choice(["X-A: 1", "Server: test", "Set-Cookie: a=b", "X-Empty:", "X-Spaces:  v  ",
+                                  "Content-Type: text/plain; charset=utf-8", "X-Obs: caf\xe9"]))
+    framing = rng.random()
+    tail = b""
+    if framing < 0.4:
+        n = len(body) if rng.random() < 0.85 else len(body) + rng.choice([-1, 1, 5])
+        fields.append(rng.choice([f"Content-Length: {n}", f"content-length:{n}", f"Content-Length: {n}, {n}"]))
+        payload = body
+    elif framing < 0.75:
+        fields.append(rng.choice(["Transfer-Encoding: chunked", "transfer-encoding: Chunked"]))
+        payload = b""
+        rest = body
+        while rest:
+            k = rng.randint(1, len(rest))
+            ext = rng.choice(["", ";a=b", ";q=\"x\""]) if rng.random() < 0.2 else ""
+            payload += f"{k:x}{ext}\r\n".encode() + rest[:k] + b"\r\n"
+            rest = rest[k:]
+        payload += b"0\r\n" + (b"X-Trailer: t\r\n" if rng.random() < 0.2 else b"") + b"\r\n"
+    else:
+        payload = body
+    if rng.random() < 0.15:
+        fields.append(rng.choice(["Connection: close", "Connection: keep-alive", "Connection: Upgrade, close"]))
+    if rng.random() < 0.06:
+        fields.append(rng.choice(["Transfer-Encoding: gzip, chunked", "Content-Length: 3", "Content-Length: x",
+                                  "Content-Length: 3\r\nContent-Length: 4", "Transfer-Encoding: identity"]))
+    interim = "HTTP/1.1 100 Continue\r\n\r\n" if rng.random() < 0.08 else ""
+    head = interim + f"{version} {status}\r\n" + "".join(f + "\r\n" for f in fields) + "\r\n"
+    data = head.encode("latin-1") + payload
+    if rng.random() < 0.15:
+        # Mutate the head: a byte inserted, removed or replaced.
+        b = bytearray(data)
+        for _ in range(rng.randint(1, 3)):
+            i = rng.randrange(min(len(head), len(b)))
+            op = rng.random()
+            c = rng.choice(b"\r\n :\t\x00\x7fAz9-\x80")
+            if op < 0.33:
+                b.insert(i, c)
+            elif op < 0.66 and len(b) > 1:
+                del b[i]
+            else:
+                b[i] = c
+        data = bytes(b)
+    if rng.random() < 0.1:
+        data = data[: rng.randint(0, len(data))]  # the connection closes early
+    if rng.random() < 0.08:
+        tail = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    return data + tail, rng.random() < 0.08, bool(tail)
+
+
+def _spaces(fields):
+    """Fields with each run of white space in their values as one space."""
+    import re
+    return [[n, re.sub(rb"[ \t]+", b" ", bytes.fromhex(v)).hex()] for n, v in fields]
+
+
+def _lower_hex(hexvalue):
+    return bytes.fromhex(hexvalue).lower().hex()
+
+
+def _heads(data):
+    """The response's heads, interim ones included: up to the empty line
+    that ends a final (not 1xx) one."""
+    lines = data.replace(b"\r\n", b"\n").split(b"\n")
+    out, in_head, status = [], True, b""
+    for line in lines:
+        out.append(line)
+        if in_head and status == b"" and line:
+            status = line[9:10]
+        if line == b"":
+            if status != b"1":
+                break
+            status = b""
+    return b"\n".join(out)
+
+
+def _one_length(hexvalue):
+    """A Content-Length value listed again ("5, 5"), as one."""
+    parts = [p.strip() for p in bytes.fromhex(hexvalue).decode("latin-1").split(",")]
+    return parts[0].encode().hex() if len(set(parts)) == 1 else hexvalue
+
+
+def fuzz_response(oracle, rng, n, seed):
+    """Responses as the outbound client reads them, whole and in pieces,
+    against h11 (the client side of a connection that closes after them)."""
+    f = Findings()
+    for it in range(n):
+        data, head_request, tail = _response_case(rng)
+        ref = _h11_read(data, head_request)
+        piece = rng.choice([1, 2, 7, 1 << 20])
+        ours = oracle.ask("response", "1" if head_request else "0", str(piece), data.hex())
+        f.cases += 1
+        if "error" in ref and "error" in ours:
+            f.agree["both refuse"] += 1
+            continue
+        heads = _heads(data)
+        if "error" not in ref and "error" in ours:
+            if b"\x7f" in heads and "malformed" in ours["why"]:
+                f.known["DEL in a reason phrase or field value: h11 takes it; RFC 9110 excludes it, and this client refuses it"] += 1
+                continue
+            if ours["why"] == "unsupported response version" and not heads.startswith((b"HTTP/1.0", b"HTTP/1.1")):
+                f.known["a version other than HTTP/1.0 or 1.1: h11 takes any HTTP/x.y; this client refuses it"] += 1
+                continue
+            if ours["why"] == "both Transfer-Encoding and Content-Length":
+                f.known["both Transfer-Encoding and Content-Length: h11 lets Transfer-Encoding win; this client refuses them (RFC 9112 6.1: ought to be an error, a smuggling sign)"] += 1
+                continue
+        if "error" not in ref and "error" not in ours:
+            mine, seen_length = [], False
+            for n_, v in ours["headers"]:
+                if n_ == "content-length":
+                    if seen_length:
+                        continue  # h11 keeps one of several
+                    seen_length = True
+                    v = _one_length(v)
+                elif n_ == "transfer-encoding":
+                    v = _lower_hex(v)
+                mine.append([n_, v])
+            if mine != ours["headers"] and mine == ref["headers"]:
+                f.known["h11 rewrites Content-Length (\"5, 5\", or the field twice, as one value) and Transfer-Encoding (in lower case); this client keeps fields as sent"] += 1
+                ours = dict(ours, headers=mine)
+            if ref["headers"] != ours["headers"] and _spaces(ref["headers"]) == _spaces(ours["headers"]) and ref["body"] == ours["body"]:
+                f.known["a folded line: h11 keeps the line's own trailing white space; this client joins with one space (RFC 9112 5.2 allows either)"] += 1
+                continue
+            same = ref["status"] == ours["status"] and ref["headers"] == ours["headers"] and ref["body"] == ours["body"]
+            if same and (tail or ref["reusable"] == ours["reusable"]):
+                f.agree[f"{ref['status'] // 100}xx"] += 1
+                continue
+            if same and ref["reusable"] and not ours["reusable"]:
+                f.known["bytes after a complete response: h11 keeps the connection (they'd be the next response); this client closes it"] += 1
+                continue
+            if same:
+                f.add("reusable differs", {"seed": seed, "it": it, "data": data.hex(), "h11": ref, "ours": ours})
+                continue
+        f.add(f"{'error' if 'error' in ref else 'response'} vs {'error' if 'error' in ours else 'response'}",
+              {"seed": seed, "it": it, "data": data.decode("latin-1")[:300], "head": head_request, "h11": ref, "ours": ours})
+    return f
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -659,7 +840,7 @@ def main():
     oracle = Oracle(arg("--oracle", os.path.join(ROOT, "build", "fuzz", "oracle")))
     ok = True
     print(f"seed {seed}", flush=True)
-    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json), ("base64", fuzz_base64)):
+    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json), ("base64", fuzz_base64), ("response", fuzz_response)):
         if target in (name, "all"):
             ok = fn(oracle, random.Random(f"{seed}-{name}"), n, seed).report(name) and ok
     oracle.close()

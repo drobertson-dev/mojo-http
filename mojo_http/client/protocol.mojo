@@ -11,13 +11,7 @@ a framing field (Content-Length, Transfer-Encoding), a connection-control
 field (Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) or
 Expect; CONNECT and TRACE."""
 
-from mojo_http.http.parser import (
-    eq_ignore_case,
-    field_value_ok,
-    find_head_end,
-    is_token,
-    path_query_valid,
-)
+from mojo_http.http.parser import eq_ignore_case, field_value_ok, is_token, path_query_valid
 from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
 
 comptime ERR_HTTP_CLIENT = 7300
@@ -309,28 +303,51 @@ def _length_value(b: Span[UInt8, _], start: Int, end: Int) -> Int:
     return value
 
 
+def _head_end(b: Span[UInt8, _]) -> Int:
+    """Where a head ends: just past its empty line, each line ending in LF
+    with an optional CR before it (RFC 9112 2.2 lets a recipient take a
+    bare LF); -1 if it hasn't ended yet."""
+    var line_start = 0
+    for i in range(len(b)):
+        if b[i] == 0x0A:
+            var content = i - line_start
+            if content == 0 or (content == 1 and b[line_start] == 0x0D):
+                return i + 1
+            line_start = i + 1
+    return -1
+
+
+def _line(b: Span[UInt8, _], start: Int, end: Int) -> Tuple[Int, Int]:
+    """The line at `start`: where its content ends (before CR LF or LF), and
+    where the next line starts."""
+    var i = start
+    while i < end and b[i] != 0x0A:
+        i += 1
+    var stop = i - 1 if i > start and b[i - 1] == 0x0D else i
+    return (stop, i + 1)
+
+
 def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mut response: Response) -> Tuple[Int, Int, String]:
     """A response head at the start of `b`: (its length, its framing, "")
     once complete; (0, 0, "") if more bytes are needed; (minus an error
-    code, 0, why) if it is malformed or past the limits. `response` gets the status,
-    the fields, `length`, `chunked` and `reusable`. A 1xx head comes back
-    as such (FRAME_NONE); the caller reads the next one."""
+    code, 0, why) if it is malformed or past the limits. `response` gets the
+    status, the fields (an obsolete line fold unfolded into one space, as
+    RFC 9112 5.2 asks of a user agent), `length`, `chunked` and
+    `reusable`. A 1xx head comes back as such (FRAME_NONE); the caller reads
+    the next one."""
     var n = len(b)
-    var end = find_head_end(Int(b.unsafe_ptr()), n, 0)
+    var end = _head_end(b)
     if end < 0:
         if n > MAX_HEAD:
             return (-ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
-        for i in range(n):
-            if b[i] == 0x0A and (i == 0 or b[i - 1] != 0x0D):
-                return (-ERR_HTTP_CLIENT, 0, String("a line without CRLF"))  # (it would never end)
         return (0, 0, String())
     if end > MAX_HEAD:
         return (-ERR_HTTP_LIMIT, 0, String("response head past the client's limit"))
-    # The status line: HTTP/1.x SP 3DIGIT [SP reason] CRLF.
-    var line_end = 0
-    while b[line_end] != 0x0A:
-        line_end += 1
-    if line_end < 13 or b[line_end - 1] != 0x0D:
+    var p = Int(b.unsafe_ptr())
+    # The status line: HTTP/1.x SP 3DIGIT [SP reason].
+    var first = _line(b, 0, end)
+    var stop = first[0]
+    if stop < 12:
         return (-ERR_HTTP_CLIENT, 0, String("malformed status line"))
     var version = String(StringSlice(unsafe_from_utf8=b[0:8]))
     if version != "HTTP/1.1" and version != "HTTP/1.0":
@@ -344,70 +361,81 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
         status = status * 10 + Int(b[k] - 0x30)
     if status < 100:
         return (-ERR_HTTP_CLIENT, 0, String("malformed status code"))
-    if line_end - 1 > 12:
-        if b[12] != 0x20 or not field_value_ok(Int(b.unsafe_ptr()) + 13, line_end - 1 - 13):
+    if stop > 12:
+        if b[12] != 0x20 or not field_value_ok(p + 13, stop - 13):
             return (-ERR_HTTP_CLIENT, 0, String("malformed reason phrase"))
     response.status = status
     response.headers = List[Header]()
     response.length = -1
     response.chunked = False
     response.reusable = version == "HTTP/1.1"
+    # The fields, folds unfolded.
+    var at = first[1]
+    while at < end:
+        var ln = _line(b, at, end)
+        var ls = at
+        var le = ln[0]
+        at = ln[1]
+        if le == ls:
+            break  # the empty line
+        if b[ls] == 0x20 or b[ls] == 0x09:
+            if len(response.headers) == 0:
+                return (-ERR_HTTP_CLIENT, 0, String("a folded line before any field"))
+            var vs = ls
+            var ve = le
+            _trim(b, vs, ve)
+            if not field_value_ok(p + vs, ve - vs):
+                return (-ERR_HTTP_CLIENT, 0, String("malformed field value"))
+            ref last = response.headers[len(response.headers) - 1].value
+            if ve > vs:
+                if len(last) > 0:
+                    last.append(0x20)
+                last.extend(b[vs:ve])
+            continue
+        var colon = ls
+        while colon < le and b[colon] != 0x3A:
+            colon += 1
+        if colon == le or not is_token(p + ls, colon - ls):
+            return (-ERR_HTTP_CLIENT, 0, String("malformed field"))
+        var vs = colon + 1
+        var ve = le
+        _trim(b, vs, ve)
+        if not field_value_ok(p + vs, ve - vs):
+            return (-ERR_HTTP_CLIENT, 0, String("malformed field value"))
+        if len(response.headers) >= MAX_FIELDS:
+            return (-ERR_HTTP_LIMIT, 0, String("too many response fields"))
+        response.headers.append(Header(ascii_lower(StringSlice(unsafe_from_utf8=b[ls:colon])), List[UInt8](b[vs:ve])))
+    # The framing, from the fields as unfolded.
     var chunked = False
     var transfer = False
     var length = -1
-    var at = line_end + 1
-    var count = 0
-    while at < end - 2:
-        var le = at
-        while b[le] != 0x0A:
-            le += 1
-        if b[le - 1] != 0x0D:
-            return (-ERR_HTTP_CLIENT, 0, String("a field line without CRLF"))
-        if b[at] == 0x20 or b[at] == 0x09:
-            return (-ERR_HTTP_CLIENT, 0, String("obsolete line folding"))
-        var colon = at
-        while colon < le - 1 and b[colon] != 0x3A:
-            colon += 1
-        if colon == le - 1 or not is_token(Int(b.unsafe_ptr()) + at, colon - at):
-            return (-ERR_HTTP_CLIENT, 0, String("malformed field"))
-        var vs = colon + 1
-        var ve = le - 1
-        _trim(b, vs, ve)
-        if not field_value_ok(Int(b.unsafe_ptr()) + vs, ve - vs):
-            return (-ERR_HTTP_CLIENT, 0, String("malformed field value"))
-        count += 1
-        if count > MAX_FIELDS:
-            return (-ERR_HTTP_LIMIT, 0, String("too many response fields"))
-        var name = ascii_lower(StringSlice(unsafe_from_utf8=b[at:colon]))
-        if name == "content-length":
-            var v = _length_value(b, vs, ve)
-            if v == -2:
+    for h in response.headers:
+        var v = Span(h.value)
+        var vp = Int(h.value.unsafe_ptr())
+        if h.name == "content-length":
+            var c = _length_value(v, 0, len(v))
+            if c == -2:
                 return (-ERR_HTTP_LIMIT, 0, String("response body past the client's limit"))
-            if v < 0 or (length >= 0 and v != length):
+            if c < 0 or (length >= 0 and c != length):
                 return (-ERR_HTTP_CLIENT, 0, String("invalid Content-Length"))
-            length = v
-        elif name == "transfer-encoding":
-            transfer = True
-            chunked = eq_ignore_case(Int(b.unsafe_ptr()) + vs, ve - vs, "chunked") and not chunked
-            if not chunked:
+            length = c
+        elif h.name == "transfer-encoding":
+            if transfer or not eq_ignore_case(vp, len(v), "chunked"):
                 return (-ERR_HTTP_CLIENT, 0, String("unsupported Transfer-Encoding"))
-        elif name == "connection":
-            var close = False
-            var i = vs
-            while i < ve:
+            transfer = True
+            chunked = True
+        elif h.name == "connection":
+            var i = 0
+            while i < len(v):
                 var j = i
-                while j < ve and b[j] != 0x2C:
+                while j < len(v) and v[j] != 0x2C:
                     j += 1
-                var s = i
-                var e = j
-                _trim(b, s, e)
-                if eq_ignore_case(Int(b.unsafe_ptr()) + s, e - s, "close"):
-                    close = True
+                var cs = i
+                var ce = j
+                _trim(v, cs, ce)
+                if eq_ignore_case(vp + cs, ce - cs, "close"):
+                    response.reusable = False
                 i = j + 1
-            if close:
-                response.reusable = False
-        response.headers.append(Header(name^, List[UInt8](b[vs:ve])))
-        at = le + 1
     if status < 200 or status == 204 or status == 304 or head_request:
         response.length = length
         return (end, FRAME_NONE, String())

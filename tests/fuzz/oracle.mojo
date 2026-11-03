@@ -14,6 +14,9 @@
 #   ftext NUMBER                    the number written as JSON
 #   b64 TEXT                        HTTPBasic's base64 decoding: the bytes, or
 #                                   an error
+#   response HEAD PIECE BYTES       a response as the outbound client reads it
+#                                   (HEAD 1: to a HEAD request), PIECE bytes
+#                                   at a time, then the connection closing
 
 from std.collections import Optional
 from std.ffi import external_call
@@ -22,6 +25,7 @@ from mojo_http.api import Date, DateTime, Field, IntEnum, Map, OneOf, UUID, from
 from mojo_http.api.api import _Spool, _body_bytes, _close_spool, _feed, _from_text, _spool_at, _spool_end, _text
 from mojo_http.api.json import detail_json, quote
 from mojo_http.api.security import b64decode
+from mojo_http.client.client import read_response
 from mojo_http.api.types import Invalid, date_from_text, datetime_from_text, uuid_from_text
 
 
@@ -321,6 +325,17 @@ def main() raises:
         elif cmd == "b64":
             var decoded = b64decode(text_of(unhex(words[1])))
             out = String('{"bytes":"', tohex(decoded.value()), '"}') if decoded else String('{"error":true}')
+        elif cmd == "response":
+            var data = unhex(words[3])
+            var o = read_response(Span(data), String(words[1]) == "1", 1 << 20, Int(String(words[2])))
+            if o.is_success():
+                var r = o.take_value()
+                var fields = String()
+                for h in r.headers:
+                    fields += String("," if fields.byte_length() > 0 else "", '["', h.name, '","', tohex(Span(h.value)), '"]')
+                out = String('{"status":', r.status, ',"headers":[', fields, '],"body":"', tohex(Span(r.body)), '","reusable":', "true" if r.reusable else "false", "}")
+            else:
+                out = String('{"error":', o.error.code, ',"why":', quote(o.error.message), "}")
         elif cmd == "ftext":
             out = String('{"text":', quote(to_json(atof(text_of(unhex(words[1]))))), "}")
         elif cmd == "text":

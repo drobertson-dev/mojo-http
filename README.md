@@ -131,6 +131,7 @@ live metrics and an access log through `App.on_response` and
 - A FastAPI-shaped layer: endpoint structs, JSON and validation by
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
 - An ASGI bridge for Python applications (FastAPI, Starlette).
+- An outbound HTTP/1.1 client with a worker-local pool (HTTPS next).
 
 Application dependencies are Mojo/stdlib and platform system libraries, plus
 pinned AWS-LC cryptographic primitives. There is no Python (outside the optional ASGI bridge), external scheduler,
@@ -184,6 +185,7 @@ docs/       design, contracts and findings
 - [Building and testing](docs/BUILDING.md)
 - [The FastAPI-shaped layer](docs/API.md)
 - [The ASGI bridge](docs/ASGI.md)
+- [Outbound HTTP](docs/OUTBOUND.md)
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [The async envelope](docs/ASYNC-ENVELOPE.md)

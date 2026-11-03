@@ -2,11 +2,15 @@
 # a response read, its connection pooled and reused; a chunked response; a
 # body sent; HTTP errors as ordinary responses; HEAD; a deadline that
 # passes; a refused connection; a name looked up (localhost); and the
-# requests it refuses (HTTPS for now, a field it writes itself).
+# requests it refuses (HTTPS for now, a field it writes itself). Then an API
+# route calling an upstream through http_app.outbound, its handler raising
+# right after the await, as examples/outbound_app.mojo's does.
 
 from std.os import abort
 from std.testing import assert_equal, assert_true, TestSuite
 
+from http_app.outbound import Client as OutboundClient
+from mojo_http.api import Api, AsyncRoute, HTTPException, State
 from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import ERR_HTTP_CLIENT, Request, Response
@@ -155,6 +159,78 @@ def closed_port() raises -> Int:
     s.stop()
     _ = s.join()
     return p
+
+
+struct Upstream(Copyable):
+    var url: String
+    var client: Optional[OutboundClient]
+
+    def __init__(out self, var url: String):
+        self.url = url^
+        self.client = None
+
+    def __init__(out self, *, copy: Self):
+        self.url = copy.url.copy()
+        self.client = None  # each worker makes its own
+
+
+@fieldwise_init
+struct Fetched(Copyable):
+    var status: Int
+    var body: String
+    var reused: Bool
+
+
+struct Fetch(AsyncRoute):
+    comptime Out = Fetched
+    var req: ServerRequest
+    var state: State[Upstream]
+
+    __async def handle(self) raises -> Fetched:
+        if not self.state[].client:
+            self.state[].client = OutboundClient(self.req.context(), ClientTlsConfig())
+        var client = self.state[].client.value()
+        var request = Request(self.state[].url)
+        var result = __await client.request(self.req.context(), request)
+        if not result.is_success():
+            raise HTTPException(502, String("upstream: ", result.error.message))
+        var response = result.take_value()
+        return Fetched(response.status, String(StringSlice(unsafe_from_utf8=Span(response.body))), response.reused)
+
+
+__async def through(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var r = make(url(port, "/fetch"))
+    var o1 = __await client.request(r)
+    record(dest, 0, o1^)
+    var o2 = __await client.request(r)
+    record(dest, 1, o2^)
+    return 0
+
+
+def test_api_route_calling_upstream() raises:
+    var upstream = start()
+    var gone = closed_port()
+    var api = Api[Upstream](Upstream(url(upstream.port(), "/hello")), title="Through")
+    api.get[Fetch]("/fetch")
+    var front = HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    var broken = Api[Upstream](Upstream(url(gone, "/hello")), title="Through")
+    broken.get[Fetch]("/fetch")
+    var front2 = HttpServer.start(broken^, "127.0.0.1", 0, workers=1)
+    var out = List[String](length=12, fill=String())
+    var rt = Runtime()
+    _ = rt.block_on(through(front.port(), Int(Pointer(to=out))))
+    var bad = List[String](length=12, fill=String())
+    _ = rt.block_on(through(front2.port(), Int(Pointer(to=bad))))
+    front.stop()
+    _ = front.join()
+    front2.stop()
+    _ = front2.join()
+    upstream.stop()
+    _ = upstream.join()
+    assert_equal(out[0], '200|{"status":200,"body":"hello","reused":false}|False|False|')
+    assert_equal(out[1], '200|{"status":200,"body":"hello","reused":true}|True|False|')
+    assert_true(bad[0].startswith('502|{"detail":"upstream: can'), bad[0])
 
 
 def test_requests() raises:

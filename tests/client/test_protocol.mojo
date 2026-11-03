@@ -126,13 +126,18 @@ def test_response_framing() raises:
     var same = head("HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\nContent-Length: 3\r\n\r\n")
     assert_equal(same[3].length, 3)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Le")[0], 0)  # more bytes needed
+    # A bare LF ends a line (RFC 9112 2.2), and a fold is one space (5.2).
+    var lf = head("HTTP/1.1 200 OK\nContent-Length: 2\nX-A: a\r\n\tb\r\n  c\n\nhi")
+    assert_equal(lf[1], FRAME_LENGTH)
+    assert_equal(lf[3].length, 2)
+    assert_equal(lf[3].headers[1].text(), "a b c")
 
 
 def test_response_errors() raises:
     for bad in [
         "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 099 Low\r\n\r\n",
-        "HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n",
         "HTTP/1.1 200 OK\r\n folded: x\r\n\r\n", "HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: a\rb\r\n\r\n",
         "HTTP/1.1 200 OK\r\nX-A : x\r\n\r\n", "HTTP/1.1 200 OK\r\nX-A: a\x01b\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 3, 4\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",

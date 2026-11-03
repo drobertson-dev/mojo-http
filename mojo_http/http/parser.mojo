@@ -623,6 +623,8 @@ struct ChunkedDecoder(Movable):
     var size_digits: Int
     var body_len: Int
     var trailer_bytes: Int
+    var trailer_name: Int
+    """The current trailer line's name length so far; -1 past its colon."""
 
     def __init__(out self):
         self.state = _CH_SIZE
@@ -630,6 +632,7 @@ struct ChunkedDecoder(Movable):
         self.size_digits = 0
         self.body_len = 0
         self.trailer_bytes = 0
+        self.trailer_name = 0
 
     def reset(mut self):
         self.state = _CH_SIZE
@@ -637,6 +640,7 @@ struct ChunkedDecoder(Movable):
         self.size_digits = 0
         self.body_len = 0
         self.trailer_bytes = 0
+        self.trailer_name = 0
 
     @always_inline
     def done(self) -> Bool:
@@ -713,19 +717,30 @@ struct ChunkedDecoder(Movable):
                 self.size_digits = 0
                 i += 1
             elif self.state == _CH_TRAILER_START:
-                # Either the final CRLF or a trailer field line (ignored).
+                # Either the final CRLF or a trailer field line: checked as
+                # a field line (a token, a colon, a value), then ignored.
                 if c == CR:
                     self.state = _CH_FINAL_LF
+                    i += 1
                 else:
                     self.state = _CH_TRAILER_LINE
-                i += 1
+                    self.trailer_name = 0
             elif self.state == _CH_TRAILER_LINE:
                 self.trailer_bytes += 1
                 if self.trailer_bytes > 8192:
                     return -431
                 if c == CR:
+                    if self.trailer_name >= 0:
+                        return -400  # no colon
                     self.state = _CH_TRAILER_LF
-                elif c == LF:
+                elif self.trailer_name >= 0:
+                    if c == COLON and self.trailer_name > 0:
+                        self.trailer_name = -1
+                    elif _is_tchar(c):
+                        self.trailer_name += 1
+                    else:
+                        return -400
+                elif (c < SP and c != HTAB) or c == UInt8(127):
                     return -400
                 i += 1
             elif self.state == _CH_TRAILER_LF:

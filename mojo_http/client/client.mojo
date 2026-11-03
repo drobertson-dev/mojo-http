@@ -299,6 +299,33 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     return addr
 
 
+comptime _STEP_DONE = 0
+comptime _STEP_LOOKUP = 1
+comptime _STEP_CONNECT = 2
+comptime _STEP_WRITE = 3
+comptime _STEP_READ = 4
+
+
+@no_inline
+def _call_step(addr: Int) -> Int:
+    """What the call waits for next."""
+    var c = _call(addr)
+    if c[].code != 0 or c[].cancelled:
+        return _STEP_DONE
+    if c[].lookup != 0:
+        return _STEP_LOOKUP
+    if not c[].connected:
+        if c[].next_addr < len(c[].ips):
+            return _STEP_CONNECT
+        c[].fail(ERR_HTTP_CLIENT, String("can't connect to ", c[].host))
+        return _STEP_DONE
+    if len(c[].out) > 0:
+        return _STEP_WRITE
+    if c[].phase != _DONE:
+        return _STEP_READ
+    return _STEP_DONE
+
+
 @no_inline
 def _call_lookup(addr: Int) -> Int:
     """The lookup's notice to wait for, or 0."""
@@ -525,6 +552,40 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
     return outcome^
 
 
+def read_response(data: Span[UInt8, _], head_request: Bool, max_body: Int, piece: Int) -> TaskOutcome[Response]:
+    """A whole response as a call reads it: `data` arriving `piece` bytes at
+    a time, then the connection closing. For checks against other parsers
+    (tests/fuzz)."""
+    var mem = unsafe_alloc[_Call](1)
+    mem.unsafe_write(_Call(0))
+    var addr = Int(mem)
+    var c = _call(addr)
+    c[].head_request = head_request
+    c[].max_body = max_body
+    c[].connected = True
+    c[].phase = _HEAD
+    var at = 0
+    while _call_reading(addr) and at < len(data):
+        var n = min(max(piece, 1), len(data) - at)
+        var room = _call_room(addr)
+        for k in range(n):
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=room + k)[] = data[at + k]
+        _call_read(addr, IoResult(n, 0))
+        at += n
+    if _call_reading(addr):
+        _call_read(addr, IoResult(0, 0))  # the connection closes
+    var outcome: TaskOutcome[Response]
+    if c[].code != 0:
+        outcome = TaskOutcome[Response].failed(c[].code, c[].message.copy())
+    else:
+        var response = Response()
+        swap(response, c[].response)
+        outcome = TaskOutcome[Response].success(response^)
+    c.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_Call].single()))
+    return outcome^
+
+
 struct Client(ImplicitlyCopyable):
     """A worker-local HTTP/1.1 client and its pool. Construct it in a task
     on the worker that uses it; copies share the pool (not across
@@ -574,19 +635,25 @@ struct Client(ImplicitlyCopyable):
     __async def request(self, request: Request, deadline_ns: Int = -1) -> TaskOutcome[Response]:
         """Send `request` and read its response, by `deadline_ns` (the
         executor's clock; -1: 30 s from now)."""
+        # One wait loop, its exit inside, then a single return: the shape
+        # that still builds when the caller raises right after awaiting
+        # this (the envelope's rule 6).
         var call = _call_new(self._state, request, deadline_ns)
-        var lookup = _call_lookup(call)
-        if lookup != 0:
-            var st = __await wait_notice_until(lookup, _call_deadline(call))
-            _call_looked(call, st.code)
-        while _call_next(call):
-            var op = _call_connect(call)
-            var c = __await op
-            _call_connected(call, c)
-        if _call_writing(call):
-            var w = __await _call_stream(call).write_all_until(_call_out(call), _call_out_len(call), _call_deadline(call))
-            _call_wrote(call, w)
-        while _call_reading(call):
-            var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
-            _call_read(call, r)
+        while True:
+            var step = _call_step(call)
+            if step == _STEP_DONE:
+                break
+            if step == _STEP_LOOKUP:
+                var st = __await wait_notice_until(_call_lookup(call), _call_deadline(call))
+                _call_looked(call, st.code)
+            elif step == _STEP_CONNECT:
+                var op = _call_connect(call)
+                var c = __await op
+                _call_connected(call, c)
+            elif step == _STEP_WRITE:
+                var w = __await _call_stream(call).write_all_until(_call_out(call), _call_out_len(call), _call_deadline(call))
+                _call_wrote(call, w)
+            else:
+                var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
+                _call_read(call, r)
         return _call_finish(call)

@@ -145,6 +145,24 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   or a FastAPI application. For the test application, the generated
   server publishes FastAPI's document exactly.
 
+**Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
+- **The surface:** mojo-native-http's, with handoff 55's borrowed request
+  and `Int` deadline. It is `Client`, `ClientTlsConfig`, `Request`,
+  `Response` and `TaskOutcome`.
+- **HTTP/1.1** to absolute URLs, with name lookups on a thread of their
+  own.
+- **A worker-local pool:** 16 connections, 2 idle per origin, 30 s idle;
+  dead ones are dropped before reuse.
+- **Responses:** length, chunked and until-close framing, interim
+  responses skipped, a bare LF and obsolete folds taken as RFC 9112
+  allows.
+- **Deadlines and cancellation;** nothing that failed on a reused
+  connection is sent again.
+- **Checked** against h11 by a fuzz target.
+- **Not yet:** HTTPS.
+- **The runtime gains `wait_notice_until`,** a cross-thread wait with a
+  deadline.
+
 **The ASGI bridge** (`mojo_http.asgi`, [guide](docs/ASGI.md))
 - Serves a Python ASGI application (HTTP and lifespan protocols) from
   mojo-http's workers: the application runs in CPython on the main thread,
