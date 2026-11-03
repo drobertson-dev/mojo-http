@@ -44,15 +44,36 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
 
 ### Depending on it without the source
 
-`pixi run package` builds the three packages, `mojo_http`, `http_client`
-and `http_app`, as precompiled `.mojoc` files in `build/package/lib/mojo/`,
-with a `MANIFEST` of the version, commit, compiler, platform and digests.
-It then copies two examples (`api_server`, `outbound_app`) out of the
-repository, builds them against those files alone, and has the first serve
-a request.
+The conda package `mojo-http` holds the three packages, `mojo_http`,
+`http_client` and `http_app`, as precompiled `.mojoc` files in the
+environment's `lib/mojo/`, beside the standard library, so they import with
+no `-I`. A `.mojoc` works only with the compiler that built it, so the
+package depends on exactly `mojo-compiler ==1.2.0`, and on `aws-lc`. It
+can't be installed beside mojo-native-http's package: both provide
+`http_app`.
 
-A `.mojoc` works only with the compiler that built it, Mojo 1.2.0 here. A
-consumer passes the directory as an import path and links AWS-LC, as above:
+`pixi run package-conda` builds it for this platform into `build/conda/`
+with rattler-build ([recipe/recipe.yaml](../recipe/recipe.yaml)), then tests
+it: two examples, `api_server` and `outbound_app`, built in a fresh
+environment against the installed package alone, the first serving a
+request. Nothing is uploaded. Until it's published, a project uses that
+directory as a channel:
+
+```toml
+[workspace]
+channels = ["file:///path/to/mojo-http/build/conda", "https://conda.modular.com/max", "conda-forge"]
+
+[dependencies]
+mojo-http = "*"
+```
+
+`pixi run mojo build main.mojo` then builds it. A program that serves TLS
+links AWS-LC, as above.
+
+`pixi run package` is the quicker loop: the same `.mojoc` files in
+`build/package/lib/mojo/`, a `MANIFEST` of the version, commit, compiler,
+platform and digests in `build/package/share/mojo-http/`, and the same two
+examples built against them with `-I`:
 
 ```sh
 mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
@@ -82,6 +103,7 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run build-tools` | Go load generators and reference servers, and a C syscall benchmark |
 | `pixi run build-examples` | The example servers, into `build/` |
 | `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
+| `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |
 | `pixi run test-candidate` | Tests and probes with a patched compiler from mojo-native-http, if one is validated there |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN

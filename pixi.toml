@@ -46,6 +46,7 @@ build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go l
 rattler-build = "==0.77.0"
 
 [feature.package.tasks]
+package-conda = { cmd = "sh scripts/package-conda.sh", description = "The conda package (recipe/recipe.yaml) for this platform, built by rattler-build into build/conda and tested there; no upload" }
 package = { cmd = "sh scripts/package.sh", description = "The library as precompiled Mojo packages (mojo_http, http_client, http_app .mojoc) in build/package/lib/mojo, then a consumer built outside the repository against them alone" }
 
 [environments]

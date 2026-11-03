@@ -356,7 +356,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - IR scans that guard against two known compiler bugs.
 - Compiler-behaviour probes, and an async-hazard lint.
 - `package`: the packages as precompiled `.mojoc` files with a manifest,
-  checked by building two examples against them alone.
+  checked by building two examples against them alone; `package-conda`: the
+  conda package `mojo-http` (rattler-build, `recipe/`), tested the same way
+  in a fresh environment.
 
 **Known limits**
 - No response compression, WebSockets over HTTP/2, or HTTP/3.

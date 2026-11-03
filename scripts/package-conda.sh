@@ -1,0 +1,17 @@
+#!/bin/sh
+# The conda package (recipe/recipe.yaml), built by rattler-build into
+# build/conda for this platform, then tested there: the recipe's test builds
+# two examples against the installed package and serves a request. Nothing
+# is uploaded.
+#
+#   pixi run package-conda
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+MOJO_HTTP_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet HEAD -- mojo_http http_client http_app; then
+    MOJO_HTTP_COMMIT="$MOJO_HTTP_COMMIT-dirty"
+fi
+export MOJO_HTTP_COMMIT
+rattler-build build --recipe recipe/recipe.yaml --output-dir build/conda \
+    -c https://conda.modular.com/max -c conda-forge "$@"

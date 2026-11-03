@@ -1,30 +1,43 @@
 #!/bin/sh
 # The library as precompiled Mojo packages, for depending on it without its
 # source: mojo_http, http_client and http_app as `.mojoc` files, built by the
-# pinned compiler (a `.mojoc` works only with the compiler that built it),
-# into build/package/lib/mojo/, with a MANIFEST of versions and digests.
-# Then a consumer check: examples/api_server.mojo and outbound_app.mojo,
-# copied out of the repository and built against those files alone; the
-# first serves a request.
+# pinned compiler (a `.mojoc` works only with the compiler that built it).
+# They go into a prefix laid out as a conda environment is: PREFIX/lib/mojo/,
+# beside the standard library, and PREFIX/share/mojo-http/MANIFEST, with the
+# version, commit, compiler, platform and digests. Then, unless --no-check,
+# scripts/package-check.sh builds two examples against them alone.
 #
-#   pixi run package
+#   pixi run package                 # into build/package, then the check
+#   sh scripts/package.sh --prefix "$PREFIX" --no-check   # the conda recipe
 #
-# A consumer builds with `-I <dir with the .mojoc files>` and links AWS-LC's
-# libcrypto, as the tests do:
-#   mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib \
-#       -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib app.mojo
+# Installed into an environment's lib/mojo, the packages import with no -I.
+# A consumer that serves TLS links AWS-LC's libcrypto, as the tests do:
+#   mojo build -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
+#       -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib app.mojo
 set -eu
-: "${CONDA_PREFIX:?run through pixi}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$ROOT/build/package
-LIB=$OUT/lib/mojo
-rm -rf "$OUT"
-mkdir -p "$LIB"
+PREFIX_DIR=$ROOT/build/package
+CHECK=1
+while [ $# -gt 0 ]; do
+    case $1 in
+        --prefix) PREFIX_DIR=$2; shift 2 ;;
+        --no-check) CHECK=0; shift ;;
+        *) echo "usage: package.sh [--prefix DIR] [--no-check]" >&2; exit 2 ;;
+    esac
+done
+LIB=$PREFIX_DIR/lib/mojo
+SHARE=$PREFIX_DIR/share/mojo-http
+for p in mojo_http http_client http_app; do
+    rm -f "$LIB/$p.mojoc"
+done
+mkdir -p "$LIB" "$SHARE"
 cd "$ROOT"
 # Package the tracked sources (with any edits), not whatever else sits in the
 # tree: `mojo package` compiles every .mojo file it finds, a scratch file or
-# the ._ files macOS's tar adds to a copy.
-SRC=$OUT/src
+# the ._ files macOS's tar adds to a copy. Outside git (a recipe's copy of
+# the source), the .mojo files minus ._ files.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/mojo-http-package.XXXXXX")
+SRC=$WORK/src
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git ls-files -- mojo_http http_client http_app
 else
@@ -35,55 +48,30 @@ fi | while IFS= read -r f; do
     cp "$f" "$SRC/$f"
 done
 for p in mojo_http http_client http_app; do
-    mojo package "$SRC/$p" -I "$SRC" -o "$LIB/$p.mojoc" >"$OUT/$p.log" 2>&1 || {
-        echo "FAIL packaging $p (see $OUT/$p.log)"
+    mojo package "$SRC/$p" -I "$SRC" -o "$LIB/$p.mojoc" >"$WORK/$p.log" 2>&1 || {
+        echo "FAIL packaging $p (see $WORK/$p.log)"
         exit 1
     }
 done
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
 {
     echo "mojo-http $(sed -n 's/^version = "\(.*\)"/\1/p' pixi.toml | head -1)"
-    COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-    git diff --quiet HEAD -- mojo_http http_client http_app 2>/dev/null || [ "$COMMIT" = unknown ] || COMMIT="$COMMIT-dirty"
+    COMMIT=${MOJO_HTTP_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet HEAD -- mojo_http http_client http_app; then
+        COMMIT="$COMMIT-dirty"
+    fi
     echo "commit $COMMIT"
     echo "compiler $(mojo --version 2>&1 | head -1)"
     echo "platform $(uname -s)-$(uname -m)"
-    for f in "$LIB"/*.mojoc; do
-        echo "sha256 $(shasum -a 256 "$f" | cut -d' ' -f1) $(basename "$f")"
+    for p in http_app http_client mojo_http; do
+        echo "sha256 $(sha256 "$LIB/$p.mojoc") $p.mojoc"
     done
-} >"$OUT/MANIFEST"
-cat "$OUT/MANIFEST"
+} >"$SHARE/MANIFEST"
+cat "$SHARE/MANIFEST"
+rm -rf "$WORK"
 
-# The consumer: outside the repository, the packages only.
-CHECK=$(mktemp -d "${TMPDIR:-/tmp}/mojo-http-consumer.XXXXXX")
-cp examples/api_server.mojo examples/outbound_app.mojo "$CHECK/"
-cd "$CHECK"
-for e in api_server outbound_app; do
-    mojo build -I "$LIB" -Xlinker "-L$CONDA_PREFIX/lib" -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib" \
-        "$CHECK/$e.mojo" -o "$CHECK/$e" >"$CHECK/$e.log" 2>&1 || {
-        echo "FAIL building $e against the packages (see $CHECK/$e.log)"
-        exit 1
-    }
-done
-PORT=${PACKAGE_PORT:-18697}
-"$CHECK/api_server" "$PORT" 1 >"$CHECK/server.log" 2>&1 &
-SERVER=$!
-i=0
-until python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)" "$PORT" 2>/dev/null; do
-    i=$((i + 1))
-    [ $i -gt 60 ] && break
-    sleep 0.25
-done
-STATUS=$(python3 -c "
-import http.client, sys
-c = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=5)
-c.request('GET', '/items')
-print(c.getresponse().status)" "$PORT" 2>/dev/null || echo none)
-kill "$SERVER" 2>/dev/null
-wait "$SERVER" 2>/dev/null || true
-if [ "$STATUS" = 200 ]; then
-    echo "ok   consumer: api_server and outbound_app built from the packages alone; GET /items -> 200"
-    rm -rf "$CHECK"
-else
-    echo "FAIL consumer: GET /items -> $STATUS (see $CHECK)"
-    exit 1
+if [ "$CHECK" = 1 ]; then
+    sh "$ROOT/scripts/package-check.sh" "$LIB"
 fi
