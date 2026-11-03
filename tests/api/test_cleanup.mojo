@@ -55,6 +55,7 @@ from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
 from mojo_http.platform.socket import (
     SO_RCVBUF,
+    SO_SNDBUF,
     SOL_SOCKET,
     SockAddrIn,
     SockAddrIn6,
@@ -991,14 +992,18 @@ def test_pipelined() raises:
 
 
 def test_h2_unflushed_then_close() raises:
-    """HTTP/2: a response 128 KB longer than a loopback socket takes before
-    blocking (measured: about 570 KB on macOS, autotuned), to a client that
-    never reads and then closes. The connection queues up to 256 KiB, so
+    """HTTP/2: a response 32 KB longer than a loopback socket takes before
+    blocking (give or take a segment), to a client that never reads and
+    then closes. The connection queues DATA up to 64 KiB (`_COALESCE`), so
     END_STREAM is queued while the socket is full. The request ends once
-    its last frame is written: here, never, so B sees the write fail."""
-    var n = socket_capacity() + 128 * 1024
+    its last frame is written: here, never, so B sees the write fail. The
+    server's listener gets the measurement's SNDBUF, which its accepted
+    sockets inherit: autotuned, the send buffer grew during the connection,
+    under load past the margin, and the whole response was written."""
+    var n = socket_capacity() + 32 * 1024
     _ = take_log()
     var server = start(h2=True)
+    _ = sys_setsockopt_int(Int32(server.listener.fd), SOL_SOCKET, SO_SNDBUF, SNDBUF)
     var t = HpackTables()
     var req = alloc_buf()
     var b = BufPtr(unsafe_from_address=req)
@@ -1018,14 +1023,25 @@ def test_h2_unflushed_then_close() raises:
     assert_equal(take_log(), "b:setup|handler|b:exit B failed0c/committed")
 
 
+comptime SNDBUF = 64 * 1024
+"""The send buffer of test_h2_unflushed_then_close's sockets. Explicit, it
+isn't autotuned (macOS, Linux)."""
+
+
 def socket_capacity() raises -> Int:
     """How many bytes a loopback TCP socket accepts, nonblocking, before it
-    blocks, with a peer whose receive buffer is 4 KB and never read."""
+    blocks, with a peer whose receive buffer is 4 KB and never read: on
+    macOS about 390 KB, give or take a segment (SNDBUF rounded up to 80 KB,
+    the peer's receive buffer raised to 320 KB on connect), on Linux about
+    90 KB. SNDBUF is set on the listening socket after listen(), as on the
+    server's: macOS rounds it differently before. Sends until 200 ms pass
+    without progress."""
     from std.time import sleep
 
     var l = sys_socket()
     if sys_bind(l, SockAddrIn.ipv4(0x7F000001, 0)) != 0 or sys_listen(l, 1) != 0:
         raise Error("listen failed")
+    _ = sys_setsockopt_int(l, SOL_SOCKET, SO_SNDBUF, SNDBUF)
     var c = sys_socket()
     _ = sys_setsockopt_int(c, SOL_SOCKET, SO_RCVBUF, 4096)
     if sys_connect(c, SockAddrIn.ipv4(0x7F000001, sys_getsockname(l).port())) != 0:
@@ -1035,13 +1051,15 @@ def socket_capacity() raises -> Int:
     _ = set_nonblocking(s)
     var chunk = List[UInt8](length=65536, fill=120)
     var total = 0
-    for _ in range(3):
-        while True:
-            var k = sys_send(s, Int(chunk.unsafe_ptr()), len(chunk))
-            if k <= 0:
-                break
+    var idle = 0
+    while idle < 20:
+        var k = sys_send(s, Int(chunk.unsafe_ptr()), len(chunk))
+        if k > 0:
             total += k
-        sleep(0.2)
+            idle = 0
+        else:
+            idle += 1
+            sleep(0.01)
     _ = chunk^
     _ = sys_close(s)
     _ = sys_close(c)
