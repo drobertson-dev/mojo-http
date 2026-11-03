@@ -124,11 +124,11 @@ def test_response_framing() raises:
     var bare = head("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n")
     assert_true(bare[0] > 0 and bare[3].status == 200)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Le")[0], 0)  # more bytes needed
-    # A bare LF ends a line (RFC 9112 2.2), and a fold is one space (5.2).
-    var lf = head("HTTP/1.1 200 OK\nContent-Length: 2\nX-A: a\r\n\tb\r\n  c\n\nhi")
-    assert_equal(lf[1], FRAME_LENGTH)
-    assert_equal(lf[3].length, 2)
-    assert_equal(lf[3].headers[1].text(), "a b c")
+    # A fold is one space (RFC 9112 5.2).
+    var fold = head("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: a\r\n\tb\r\n  c\r\n\r\nhi")
+    assert_equal(fold[1], FRAME_LENGTH)
+    assert_equal(fold[3].length, 2)
+    assert_equal(fold[3].headers[1].text(), "a b c")
 
 
 def test_response_errors() raises:
@@ -143,6 +143,8 @@ def test_response_errors() raises:
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\n\r\n",
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+        # A bare LF (both cores take CRLF only), refused before the head ends.
+        "HTTP/1.1 200 OK\nContent-Length: 0\n\n", "HTTP/1.1 200 OK\r\nX-A: a\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\nX",
     ]:
         assert_equal(head(bad)[0], -ERR_HTTP_CLIENT, bad)
     assert_equal(head("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n", max_body=10)[0], -ERR_HTTP_LIMIT)

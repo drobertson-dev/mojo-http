@@ -23,7 +23,7 @@ each milestone's notes, measurements and decisions, in order.
 | 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
 | 14: ASGI bridge | Done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython, with streaming both ways and WebSocket scopes ([ASGI.md](ASGI.md)) |
-| 15: outbound HTTP | In progress: HTTP/1.1 with lookups, a worker-local pool, deadlines and cancellation, checked against h11 ([OUTBOUND.md](OUTBOUND.md)); the TLS 1.3 client (HTTPS) next |
+| 15: outbound HTTP | Done: HTTP/1.1 and HTTPS (a TLS 1.3 client to mojo-native-http's profile) with lookups, a worker-local pool, deadlines and cancellation, checked against h11 and mojo-native-http's wire harness ([OUTBOUND.md](OUTBOUND.md)); streaming bodies later |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 

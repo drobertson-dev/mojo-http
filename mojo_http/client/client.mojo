@@ -9,8 +9,9 @@ with handoff 55's arguments: the request borrowed, the deadline an `Int`).
         var response = result.take_value()            # .status, .headers, .body
 
 Each call: a lookup (on a thread of its own) unless the host is an IP
-literal; a connection, pooled or new; the request written; the response
-read, its framing decoded. HTTP error statuses are ordinary responses. A
+literal; a connection, pooled or new (for `https://`, its TLS 1.3
+handshake, the server's certificate verified: mojo_http/tls/client.mojo);
+the request written; the response read, its framing decoded. HTTP error statuses are ordinary responses. A
 failure is `TaskOutcome.failed(code, message)`, cancellation its own
 outcome. A request that fails on a reused connection isn't sent again.
 
@@ -20,8 +21,8 @@ Bounds (as mojo-native-http's): `capacity` connections active or idle (16;
 (16 MiB; up to 64 MiB). The deadline is absolute, on the monotonic clock;
 -1, the default, is 30 s from the call.
 
-Not yet: HTTPS (the TLS 1.3 client comes next; an `https://` URL fails),
-redirects, decompression, cookies, proxies, retries.
+Not done, on purpose (as in mojo-native-http): redirects, decompression,
+cookies, proxies, retries.
 
 Its frame holds Ints only, and each wait is the last thing in its
 statement: the work is in `@no_inline` helpers on the heap's `_Call` (the
@@ -38,6 +39,26 @@ from mojo_http.platform.socket import Ipv6, PEEK_NONE, parse_ipv4, parse_ipv6, s
 from mojo_http.runtime.executor import current_executor
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.runtime.notice import wait_notice_until
+
+from mojo_http.tls.client import (
+    ERR_TLS_CLIENT,
+    ERR_TLS_TRUNCATED,
+    tls_client_free,
+    tls_client_new,
+    tls_closed,
+    tls_code,
+    tls_open,
+    tls_out,
+    tls_out_len,
+    tls_received,
+    tls_reusable,
+    tls_room,
+    tls_room_len,
+    tls_seal,
+    tls_sent,
+    tls_why,
+)
+from mojo_http.tls.x509 import TrustStore
 
 from .dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from .outcome import TaskOutcome
@@ -61,13 +82,17 @@ comptime DEFAULT_DEADLINE_NS = 30_000_000_000
 
 
 struct ClientTlsConfig(ImplicitlyCopyable):
-    """The trust the client's HTTPS connections verify against: a PEM CA
-    file (it replaces the defaults), or "" for the system's roots."""
+    """The roots the client's HTTPS connections are verified against: a
+    PEM CA file, which replaces the defaults, or "" for the system's
+    (mojo_http/tls/x509.mojo). They are loaded here, so a file that can't
+    be read fails at once; copies share them."""
 
     var ca_file: String
+    var trust: TrustStore
 
-    def __init__(out self, ca_file: String = ""):
+    def __init__(out self, ca_file: String = "") raises:
         self.ca_file = ca_file
+        self.trust = TrustStore(ca_file)
 
 
 # --------------------------------------------------------------- the pool
@@ -80,6 +105,13 @@ struct _Idle(Copyable):
     var host: String
     var port: Int
     var since: Int
+    var tls: Int
+    """Its TLS session, or 0."""
+
+
+def _retire(entry: _Idle):
+    entry.stream.close()
+    tls_client_free(entry.tls)
 
 
 struct _Pool(Movable):
@@ -113,7 +145,7 @@ comptime _PoolPtr = Pointer[_Pool, MutUntrackedOrigin]
 
 def _close_idle(p: _PoolPtr):
     for i in range(len(p[].idle)):
-        p[].idle[i].stream.close()
+        _retire(p[].idle[i])
     p[].idle.clear()
 
 
@@ -140,7 +172,7 @@ def _take_idle(p: _PoolPtr, secure: Bool, host: String, port: Int, now: Int) -> 
         ref c = p[].idle[i]
         var expired = now - c.since > p[].idle_ms * 1_000_000
         if expired or not _alive(c.stream):
-            c.stream.close()
+            _retire(c)
             _ = p[].idle.pop(i)
         elif c.secure == secure and c.port == port and c.host == host:
             return i
@@ -175,6 +207,8 @@ struct _Call(Movable):
     var next_addr: Int
     var stream: TcpStream
     var connected: Bool
+    var tls: Int
+    """The connection's TLS session (HTTPS), or 0."""
     var reused: Bool
     var counted: Bool
     """It holds one of the pool's active places."""
@@ -206,6 +240,7 @@ struct _Call(Movable):
         self.next_addr = 0
         self.stream = TcpStream(0, 0)
         self.connected = False
+        self.tls = 0
         self.reused = False
         self.counted = False
         self.buf = List[UInt8]()
@@ -270,9 +305,6 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     if c[].deadline <= now:
         c[].fail(ERR_TIMED_OUT, "the request's deadline passed")
         return addr
-    if request.url.secure:
-        c[].fail(ERR_HTTP_CLIENT, "HTTPS isn't supported yet")
-        return addr
     var e = encode_request(request, p[].max_body, c[].out)
     if e[0] != 0:
         c[].fail(e[0], e[1].copy())
@@ -280,13 +312,14 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     var i = _take_idle(p, c[].secure, c[].host, c[].port, now)
     if i >= 0:
         c[].stream = p[].idle[i].stream
+        c[].tls = p[].idle[i].tls
         _ = p[].idle.pop(i)
         c[].connected = True
         c[].reused = True
     else:
         if p[].active + len(p[].idle) >= p[].capacity and len(p[].idle) > 0:
             # Make room: the oldest idle connection, to whatever origin.
-            p[].idle[0].stream.close()
+            _retire(p[].idle[0])
             _ = p[].idle.pop(0)
         if p[].active + len(p[].idle) >= p[].capacity:
             c[].fail(ERR_POOL_BUSY, "every connection the client may hold is in use")
@@ -326,7 +359,19 @@ def _call_step(addr: Int) -> Int:
             return _STEP_CONNECT
         c[].fail(ERR_HTTP_CLIENT, String("can't connect to ", c[].host))
         return _STEP_DONE
-    if len(c[].out) > 0:
+    if c[].tls != 0:
+        # The handshake's flights, then the request, as records.
+        if tls_out_len(c[].tls) > 0:
+            return _STEP_WRITE
+        if not tls_open(c[].tls):
+            return _STEP_READ
+        if len(c[].out) > 0:
+            if not tls_seal(c[].tls, Int(c[].out.unsafe_ptr()), len(c[].out)):
+                c[].fail(tls_code(c[].tls), tls_why(c[].tls))
+                return _STEP_DONE
+            c[].out = List[UInt8]()
+            return _STEP_WRITE
+    elif len(c[].out) > 0:
         return _STEP_WRITE
     if c[].phase != _DONE:
         return _STEP_READ
@@ -385,10 +430,32 @@ def _call_connected(addr: Int, result: ConnectResult):
     if result.ok():
         c[].stream = result.stream
         c[].connected = True
+        if c[].secure:
+            var p = _PoolPtr(unsafe_from_address=c[].pool)
+            c[].tls = tls_client_new(p[].trust.trust.store, c[].host, _ip_bytes(c[].host))
+            if tls_code(c[].tls) != 0:
+                c[].fail(tls_code(c[].tls), tls_why(c[].tls))
     elif result.err == ERR_CANCELLED or result.err == ERR_TIMED_OUT:
         c[].fail(result.err, _io_failure(result.err))
     elif c[].next_addr >= len(c[].ips):
         c[].fail(ERR_HTTP_CLIENT, String("can't connect to ", c[].host, ":", c[].port, " (", result.err, ")"))
+
+
+def _ip_bytes(host: String) -> List[UInt8]:
+    """An IP literal's bytes, for checking a certificate's IP SANs; empty
+    for a name (`localhost` included, which is checked as a name)."""
+    var out = List[UInt8]()
+    var v6 = Ipv6(0, 0)
+    if parse_ipv6(host, v6):
+        for i in range(8):
+            out.append(UInt8((v6.hi >> UInt64(56 - 8 * i)) & 0xFF))
+        for i in range(8):
+            out.append(UInt8((v6.lo >> UInt64(56 - 8 * i)) & 0xFF))
+    elif host != "localhost" and parse_ipv4(host) >= 0:
+        var v4 = parse_ipv4(host)
+        for i in range(4):
+            out.append(UInt8((v4 >> (24 - 8 * i)) & 0xFF))
+    return out^
 
 
 @no_inline
@@ -406,12 +473,14 @@ def _call_stream(addr: Int) -> TcpStream:
 
 @no_inline
 def _call_out(addr: Int) -> Int:
-    return Int(_call(addr)[].out.unsafe_ptr())
+    var c = _call(addr)
+    return tls_out(c[].tls) if c[].tls != 0 else Int(c[].out.unsafe_ptr())
 
 
 @no_inline
 def _call_out_len(addr: Int) -> Int:
-    return len(_call(addr)[].out)
+    var c = _call(addr)
+    return tls_out_len(c[].tls) if c[].tls != 0 else len(c[].out)
 
 
 @no_inline
@@ -422,6 +491,8 @@ def _call_wrote(addr: Int, result: IoResult):
             c[].fail(ERR_HTTP_CLIENT, "the pooled connection closed before the request was sent (not retried)")
         else:
             c[].fail(result.err, _io_failure(result.err))
+    elif c[].tls != 0:
+        tls_sent(c[].tls)
     else:
         c[].out = List[UInt8]()
 
@@ -437,8 +508,11 @@ comptime _ROOM = 16384
 
 @no_inline
 def _call_room(addr: Int) -> Int:
-    """Where the next read goes: at least `_ROOM` free bytes."""
+    """Where the next read goes: at least `_ROOM` free bytes (or a TLS
+    record's room)."""
     var c = _call(addr)
+    if c[].tls != 0:
+        return tls_room(c[].tls)
     if len(c[].buf) - c[].filled < _ROOM:
         c[].buf.resize(c[].filled + 2 * _ROOM, 0)
     return Int(c[].buf.unsafe_ptr()) + c[].filled
@@ -447,7 +521,7 @@ def _call_room(addr: Int) -> Int:
 @no_inline
 def _call_room_len(addr: Int) -> Int:
     var c = _call(addr)
-    return len(c[].buf) - c[].filled
+    return tls_room_len(c[].tls) if c[].tls != 0 else len(c[].buf) - c[].filled
 
 
 @no_inline
@@ -456,17 +530,41 @@ def _call_read(addr: Int, result: IoResult):
     if not result.ok():
         c[].fail(result.err, _io_failure(result.err))
         return
+    if c[].tls != 0:
+        if result.n == 0:
+            # A TCP EOF: over TLS, only close_notify ends the data.
+            if not tls_open(c[].tls):
+                c[].fail(ERR_TLS_CLIENT, "the server closed the connection during the TLS handshake")
+            elif c[].filled == 0 and c[].reused:
+                c[].fail(ERR_HTTP_CLIENT, "the pooled connection closed before a response (not retried)")
+            else:
+                c[].fail(ERR_TLS_TRUNCATED, "the connection closed without TLS close_notify (truncated)")
+            return
+        var code = tls_received(c[].tls, result.n, c[].buf, c[].filled)
+        if code != 0:
+            c[].fail(code, tls_why(c[].tls))
+            return
+        _advance(c)
+        if c[].phase != _DONE and c[].code == 0 and tls_closed(c[].tls):
+            _call_eof(c)
+        return
     if result.n == 0:
-        if c[].phase == _BODY and c[].framing == FRAME_EOF:
-            c[].response.body = List[UInt8](Span(c[].buf)[c[].body_start : c[].filled])
-            c[].phase = _DONE
-        elif c[].filled == 0 and c[].reused:
-            c[].fail(ERR_HTTP_CLIENT, "the pooled connection closed before a response (not retried)")
-        else:
-            c[].fail(ERR_HTTP_CLIENT, "the connection closed before the response was complete")
+        _call_eof(c)
         return
     c[].filled += result.n
     _advance(c)
+
+
+def _call_eof(c: _CallPtr):
+    """The connection's data ended: a body read until then is complete;
+    anything else was cut short."""
+    if c[].phase == _BODY and c[].framing == FRAME_EOF:
+        c[].response.body = List[UInt8](Span(c[].buf)[c[].body_start : c[].filled])
+        c[].phase = _DONE
+    elif c[].filled == 0 and c[].reused:
+        c[].fail(ERR_HTTP_CLIENT, "the pooled connection closed before a response (not retried)")
+    else:
+        c[].fail(ERR_HTTP_CLIENT, "the connection closed before the response was complete")
 
 
 def _advance(c: _CallPtr):
@@ -533,6 +631,7 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
     var ok = c[].code == 0 and not c[].cancelled
     if c[].connected:
         var keep = ok and c[].response.reusable and not p[].closed and p[].idle_ms > 0
+        keep = keep and (c[].tls == 0 or tls_reusable(c[].tls))
         if keep:
             var same = 0
             for i in range(len(p[].idle)):
@@ -541,9 +640,11 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
                     same += 1
             keep = same < p[].per_origin
         if keep:
-            p[].idle.append(_Idle(c[].stream, c[].secure, c[].host.copy(), c[].port, current_executor()[].now()))
+            p[].idle.append(_Idle(c[].stream, c[].secure, c[].host.copy(), c[].port, current_executor()[].now(), c[].tls))
         else:
             c[].stream.close()
+            tls_client_free(c[].tls)
+        c[].tls = 0
     if c[].counted:
         p[].active -= 1
     var outcome: TaskOutcome[Response]
@@ -606,7 +707,7 @@ struct Client(ImplicitlyCopyable):
 
     def __init__(
         out self,
-        trust: ClientTlsConfig = ClientTlsConfig(),
+        trust: ClientTlsConfig,
         capacity: Int = 16,
         per_origin: Int = 2,
         idle_ms: Int = 30000,

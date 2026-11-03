@@ -296,9 +296,9 @@ def _length_value(b: Span[UInt8, _], start: Int, end: Int) -> Int:
 
 
 def _head_end(b: Span[UInt8, _]) -> Int:
-    """Where a head ends: just past its empty line, each line ending in LF
-    with an optional CR before it (RFC 9112 2.2 lets a recipient take a
-    bare LF); -1 if it hasn't ended yet."""
+    """Where a head ends: just past its empty line; -1 if it hasn't ended
+    yet. A bare LF counts here, so a head that uses them ends, and is
+    refused, at once."""
     var line_start = 0
     for i in range(len(b)):
         if b[i] == 0x0A:
@@ -310,7 +310,7 @@ def _head_end(b: Span[UInt8, _]) -> Int:
 
 
 def _line(b: Span[UInt8, _], start: Int, end: Int) -> Tuple[Int, Int]:
-    """The line at `start`: where its content ends (before CR LF or LF), and
+    """The line at `start`: where its content ends (before its CR LF), and
     where the next line starts."""
     var i = start
     while i < end and b[i] != 0x0A:
@@ -332,6 +332,9 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
     var last_line = 0
     for i in range(end if end >= 0 else n):
         if b[i] == 0x0A:
+            if i == 0 or b[i - 1] != 0x0D:
+                # RFC 9112 2.2 lets a recipient take one; neither core does.
+                return (-ERR_HTTP_CLIENT, 0, String("a bare LF in the response head (lines end in CRLF)"))
             last_line = i + 1
         elif i - last_line >= MAX_LINE:
             return (-ERR_HTTP_LIMIT, 0, String("a response line past the client's limit"))

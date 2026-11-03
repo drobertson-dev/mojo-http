@@ -2,11 +2,15 @@
 # a response read, its connection pooled and reused; a chunked response; a
 # body sent; HTTP errors as ordinary responses; HEAD; a deadline that
 # passes; a refused connection; a name looked up (localhost); and the
-# requests it refuses (HTTPS for now, a field it writes itself). Then an API
-# route calling an upstream through http_app.outbound, its handler raising
-# right after the await, as examples/outbound_app.mojo's does.
+# requests it refuses (TLS to a plain server, a field it writes itself).
+# Then HTTPS against this server's TLS (tests/client/data's certificate):
+# by name and by address, pooled, chunked, bodies of several records, and
+# an untrusted certificate refused. Then an API route calling an upstream
+# through http_app.outbound, its handler raising right after the await, as
+# examples/outbound_app.mojo's does.
 
 from std.os import abort
+from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
 
 from http_app.outbound import Client as OutboundClient
@@ -17,6 +21,7 @@ from mojo_http.client.protocol import ERR_HTTP_CLIENT, Request, Response
 from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 from mojo_http.runtime.io import ERR_TIMED_OUT
+from mojo_http.tls.client import ERR_TLS_CERTIFICATE, ERR_TLS_CLIENT
 
 
 def hello(req: ServerRequest, res: ServerResponse):
@@ -49,22 +54,35 @@ __async def sleepy(req: ServerRequest, res: ServerResponse) -> Int:
     return 0
 
 
-def start() raises -> HttpServer:
+def routes() -> Router:
     var r = Router()
     r.get("/hello", hello)
     r.get[parts]("/parts")
     r.post[echo]("/echo")
     r.get[sleepy]("/sleepy")
-    return HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    return r^
+
+
+def start() raises -> HttpServer:
+    return HttpServer.start(routes(), "127.0.0.1", 0, workers=1)
+
+
+comptime DATA = "tests/client/data/"
+
+
+def start_tls() raises -> HttpServer:
+    var cert = Path(String(DATA, "server_cert.pem")).read_text()
+    var key = Path(String(DATA, "server_key.pem")).read_text()
+    return HttpServer.start_tls(routes(), "127.0.0.1", 0, cert, key, workers=1)
 
 
 # ------------------------------------------------------------ client side
 
 
 @no_inline
-def make_client() -> Client:
+def make_client(ca_file: StaticString = "") -> Client:
     try:
-        return Client(ClientTlsConfig(), capacity=4, per_origin=2)
+        return Client(ClientTlsConfig(ca_file), capacity=4, per_origin=2)
     except e:
         abort(String(e))
 
@@ -143,13 +161,77 @@ __async def scenario(port: Int, closed_port: Int, dest: Int) -> Int:
     var o9 = __await client.request(named)
     record(dest, 8, o9^)
     var https = make(String("https://127.0.0.1:", port, "/"))
-    var o10 = __await client.request(https)
+    var o10 = __await client.request(https, now_ns() + 300_000_000)
     record(dest, 9, o10^)
     var bad = with_field(make(url(port, "/hello")), "Content-Length")
     var o11 = __await client.request(bad)
     record(dest, 10, o11^)
     Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)[][11] = String(idle(client))
     return 0
+
+
+@no_inline
+def make_big(url: String) -> Request:
+    """A POST of 64 KiB: a request and a response of several records."""
+    try:
+        return Request(url, "POST", String("0123456789abcdef") * 4096)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def url_s(port: Int, path: StaticString, host: StaticString) -> String:
+    return String("https://", host, ":", port, path)
+
+
+@no_inline
+def record_len(dest: Int, i: Int, var o: TaskOutcome[Response]):
+    """status|body length|reused, or the failure."""
+    var s = Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)
+    if o.is_success():
+        var r = o.take_value()
+        s[][i] = String(r.status, "|", len(r.body), "|", r.reused)
+    else:
+        s[][i] = String("failed ", o.error.code, ": ", o.error.message)
+
+
+__async def secure(port: Int, dest: Int) -> Int:
+    var client = make_client(DATA + "ca.pem")
+    var named = make(url_s(port, "/hello", "localhost"))
+    var o1 = __await client.request(named)
+    record(dest, 0, o1^)
+    var o2 = __await client.request(named)
+    record(dest, 1, o2^)
+    var parts_req = make(url_s(port, "/parts", "localhost"))
+    var o3 = __await client.request(parts_req)
+    record(dest, 2, o3^)
+    var post = make(url_s(port, "/echo", "127.0.0.1"), "POST", "a body")
+    var o4 = __await client.request(post)
+    record(dest, 3, o4^)
+    var big = make_big(url_s(port, "/echo", "127.0.0.1"))
+    var o5 = __await client.request(big)
+    record_len(dest, 4, o5^)
+    var stranger = make_client("tests/tls/data/test_ecdsa_cert.pem")
+    var o6 = __await stranger.request(named)
+    record(dest, 5, o6^)
+    Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)[][6] = String(idle(client))
+    return 0
+
+
+def test_https() raises:
+    var server = start_tls()
+    var out = List[String](length=12, fill=String())
+    var rt = Runtime()
+    _ = rt.block_on(secure(server.port(), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    assert_equal(out[0], "200|hello|False|False|")
+    assert_equal(out[1], "200|hello|True|False|")  # the pooled TLS connection
+    assert_equal(out[2], "200|p0;p1;p2;p3;|True|True|")
+    assert_equal(out[3], "200|a body|False|False|POST")  # by address: an origin of its own
+    assert_equal(out[4], String("200|", 65536, "|True"))
+    assert_true(out[5].startswith(String("failed ", ERR_TLS_CERTIFICATE, ": certificate rejected")), out[5])
+    assert_equal(out[6], "2")
 
 
 def closed_port() raises -> Int:
@@ -251,7 +333,7 @@ def test_requests() raises:
     assert_equal(out[6], String("failed ", ERR_TIMED_OUT, ": the request's deadline passed"))
     assert_true(out[7].startswith(String("failed ", ERR_HTTP_CLIENT, ": can't connect")), out[7])
     assert_true(out[8].startswith("200|hello|"), out[8])  # looked up
-    assert_equal(out[9], String("failed ", ERR_HTTP_CLIENT, ": HTTPS isn't supported yet"))
+    assert_true(out[9].startswith(String("failed ", ERR_TLS_CLIENT, ": ")) or out[9].startswith(String("failed ", ERR_TIMED_OUT)), out[9])  # TLS to plain HTTP
     assert_true(out[10].startswith(String("failed ", ERR_HTTP_CLIENT, ": the client writes")), out[10])
     assert_true(Int(out[11]) >= 1, out[11])
 

@@ -1,0 +1,753 @@
+"""TLS 1.3 client sessions, for the outbound client (mojo_http/client):
+one connection's handshake and records, with no I/O of their own. The
+caller writes `tx` to the socket, reads into the room `tls_room` gives,
+and hands what arrived to `tls_received`, which appends the application
+data to the caller's buffer:
+
+    ClientHello                       ->
+                                      <-  ServerHello, [ChangeCipherSpec],
+                                          {EncryptedExtensions, Certificate,
+                                           CertificateVerify, Finished}
+    [ChangeCipherSpec], {Finished}    ->
+    application data both ways (NewSessionTicket dropped, KeyUpdate handled)
+
+The profile is mojo-native-http's (its docs/OUTBOUND.md):
+- **Versions and algorithms:** TLS 1.3 only, X25519, AES-128-GCM-SHA256
+  or ChaCha20-Poly1305-SHA256.
+- **The server's signature:** ECDSA P-256 or P-384, or RSA-PSS with
+  SHA-256 or SHA-384 (RSA keys of 2048 bits or more).
+- **Its certificate:** checked (x509.mojo) before the client sends
+  anything of its own. SNI only for DNS names.
+- **ALPN:** offers http/1.1. A server may leave it out, but not choose
+  another.
+- **Not supported** (the handshake fails): HelloRetryRequest, TLS 1.2,
+  client certificates, PSK and 0-RTT.
+- **Tickets:** checked for form and dropped, 32 at most.
+- **The end:** a TCP EOF without close_notify is truncation
+  (ERR_TLS_TRUNCATED), which the caller reports.
+
+No alert is sent on a failure: the connection is closed. Temporaries live
+in the session, on the heap, not on the stack (C16)."""
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+
+from mojo_http.http.buffer import ByteBuf
+
+from .crypto import KEY_EC, KEY_RSA, NID_P256, NID_P384, HashState, PublicKey, ct_equal, random_bytes, sha256, sha384, wipe, x25519, x25519_public
+from .keys import MAX_HASH, KeySchedule, Suite, finished_key, finished_mac, next_traffic_secret, suite
+from .messages import (
+    ALERT_CLOSE_NOTIFY,
+    EXT_ALPN,
+    EXT_EARLY_DATA,
+    EXT_KEY_SHARE,
+    EXT_SERVER_NAME,
+    EXT_SUPPORTED_GROUPS,
+    EXT_SUPPORTED_VERSIONS,
+    GROUP_X25519,
+    HS_CERTIFICATE,
+    HS_CERTIFICATE_VERIFY,
+    HS_CLIENT_HELLO,
+    HS_ENCRYPTED_EXTENSIONS,
+    HS_FINISHED,
+    HS_KEY_UPDATE,
+    HS_NEW_SESSION_TICKET,
+    HS_SERVER_HELLO,
+    SIG_ECDSA_SECP256R1_SHA256,
+    SIG_RSA_PSS_RSAE_SHA256,
+    SIG_RSA_PSS_RSAE_SHA384,
+    TLS13,
+    _Reader,
+    _append_u16,
+    _append_u24,
+    build_finished,
+    certificate_verify_input,
+)
+from .record import (
+    CT_ALERT,
+    CT_APPLICATION_DATA,
+    CT_CHANGE_CIPHER_SPEC,
+    CT_HANDSHAKE,
+    HEADER_LEN,
+    MAX_CIPHERTEXT,
+    MAX_PLAINTEXT,
+    RecordKeys,
+    append_plaintext,
+)
+from .x509 import verify_chain
+
+comptime ERR_TLS_CLIENT = 7200
+"""The handshake or a record failed (as mojo-native-http's)."""
+comptime ERR_TLS_CERTIFICATE = 7201
+"""The server's certificate isn't trusted for the name asked for."""
+comptime ERR_TLS_TRUNCATED = 7202
+"""The connection closed without close_notify."""
+
+comptime _SIG_ECDSA_SECP384R1_SHA384 = 0x0503
+comptime _HS_CERTIFICATE_REQUEST = 13
+
+comptime _WAIT_SERVER_HELLO = 0
+comptime _WAIT_EXTENSIONS = 1
+comptime _WAIT_CERTIFICATE = 2
+comptime _WAIT_VERIFY = 3
+comptime _WAIT_FINISHED = 4
+comptime _OPEN = 5
+comptime _CLOSED = 6
+"""The server's close_notify arrived."""
+comptime _FAILED = 7
+
+comptime _MAX_MESSAGE = 1 << 16
+"""The largest handshake message taken (a Certificate, in practice)."""
+comptime _MAX_CHAIN = 16
+comptime _MAX_TICKETS = 32
+comptime _REKEY_AFTER = 1 << 24
+"""Records sent under one key before a KeyUpdate replaces it (the server's
+bound, session.mojo)."""
+
+comptime _HRR_RANDOM = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+"""SHA-256("HelloRetryRequest"), the random of a HelloRetryRequest (RFC
+8446 4.1.3)."""
+comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
+"""The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
+comptime _KEY_UPDATE_NOT_REQUESTED = "\x18\x00\x00\x01\x00"
+comptime _HTTP11 = "http/1.1"
+
+
+struct TlsClient(Movable):
+    var state: Int
+    var code: Int
+    """0, or the failure's code (`why` says what)."""
+    var why: String
+    var host: String
+    var ip: List[UInt8]
+    """The address's bytes when the host is an IP literal; else empty."""
+    var store: Int
+    """The TrustStore's X509_STORE (the client's TLS config keeps it)."""
+    var rx: ByteBuf
+    var tx: ByteBuf
+    var hs: ByteBuf
+    var s: Suite
+    var ks: KeySchedule
+    var transcript: HashState
+    var read: RecordKeys
+    var write: RecordKeys
+    var private_key: Array[UInt8, 32]
+    var session_id: Array[UInt8, 32]
+    var shared: Array[UInt8, 32]
+    var server_secret: Array[UInt8, MAX_HASH]
+    var client_secret: Array[UInt8, MAX_HASH]
+    var h: Array[UInt8, MAX_HASH]
+    var fkey: Array[UInt8, MAX_HASH]
+    var mac: Array[UInt8, MAX_HASH]
+    var content: Array[UInt8, 160]
+    var peer_key: Int
+    """The certificate's `EVP_PKEY`, until its CertificateVerify."""
+    var ccs: Bool
+    var tickets: Int
+
+    def __init__(out self, store: Int, host: String, var ip: List[UInt8]):
+        self.state = _WAIT_SERVER_HELLO
+        self.code = 0
+        self.why = String()
+        self.host = host.copy()
+        self.ip = ip^
+        self.store = store
+        self.rx = ByteBuf(HEADER_LEN + MAX_CIPHERTEXT)
+        self.tx = ByteBuf(1024)
+        self.hs = ByteBuf(4096)
+        self.s = Suite(0, 0, 0, 0, 0)
+        self.ks = KeySchedule()
+        self.transcript = HashState()
+        self.read = RecordKeys()
+        self.write = RecordKeys()
+        self.private_key = Array[UInt8, 32](fill=0)
+        self.session_id = Array[UInt8, 32](fill=0)
+        self.shared = Array[UInt8, 32](fill=0)
+        self.server_secret = Array[UInt8, MAX_HASH](fill=0)
+        self.client_secret = Array[UInt8, MAX_HASH](fill=0)
+        self.h = Array[UInt8, MAX_HASH](fill=0)
+        self.fkey = Array[UInt8, MAX_HASH](fill=0)
+        self.mac = Array[UInt8, MAX_HASH](fill=0)
+        self.content = Array[UInt8, 160](fill=0)
+        self.peer_key = 0
+        self.ccs = False
+        self.tickets = 0
+
+    def __deinit__(deinit self):
+        if self.peer_key != 0:
+            _ = PublicKey(owned_pkey=self.peer_key)  # frees it
+        wipe(Int(self.private_key.unsafe_ptr()), 32)
+        wipe(Int(self.shared.unsafe_ptr()), 32)
+        wipe(Int(self.server_secret.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.client_secret.unsafe_ptr()), MAX_HASH)
+        wipe(Int(self.fkey.unsafe_ptr()), MAX_HASH)
+        self.ks.wipe()
+
+
+comptime _Ptr = Pointer[TlsClient, MutUntrackedOrigin]
+
+
+@always_inline
+def _tls(addr: Int) -> _Ptr:
+    return _Ptr(unsafe_from_address=addr)
+
+
+@always_inline
+def _byte(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+@always_inline
+def _at(a: Array[UInt8, MAX_HASH]) -> Int:
+    return Int(a.unsafe_ptr())
+
+
+def _fail(t: _Ptr, code: Int, var why: String) -> Bool:
+    """Stop with `code`, the first failure's; False, for the caller to
+    return."""
+    if t[].code == 0:
+        t[].code = code
+        t[].why = why^
+    t[].state = _FAILED
+    return False
+
+
+def _bad(t: _Ptr, what: StaticString) -> Bool:
+    return _fail(t, ERR_TLS_CLIENT, String(what))
+
+
+# --------------------------------------------------------------------------
+# The session's life
+# --------------------------------------------------------------------------
+
+
+def tls_client_new(store: Int, host: String, var ip: List[UInt8]) -> Int:
+    """A session to `host` (a DNS name, or an IP literal whose bytes are
+    `ip`) verified against `store`, its ClientHello queued: its address,
+    to free with `tls_client_free`. Check `tls_code` (entropy can fail)."""
+    var mem = alloc(Layout[TlsClient].single())
+    mem.unsafe_ptr().unsafe_write(TlsClient(store, host, ip^))
+    var addr = Int(mem^.unsafe_leak())
+    _ = _hello(_tls(addr))
+    return addr
+
+
+def tls_client_free(addr: Int):
+    if addr == 0:
+        return
+    var t = _tls(addr)
+    t.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsClient].single()))
+
+
+def tls_code(addr: Int) -> Int:
+    return _tls(addr)[].code
+
+
+def tls_why(addr: Int) -> String:
+    return _tls(addr)[].why.copy()
+
+
+def tls_open(addr: Int) -> Bool:
+    """Whether the handshake is done (and the session not failed)."""
+    var st = _tls(addr)[].state
+    return st == _OPEN or st == _CLOSED
+
+
+def tls_closed(addr: Int) -> Bool:
+    """Whether the server's close_notify has arrived."""
+    return _tls(addr)[].state == _CLOSED
+
+
+def tls_reusable(addr: Int) -> Bool:
+    """Whether the connection can carry another request: open, with
+    nothing received or queued past the last response."""
+    var t = _tls(addr)
+    return t[].state == _OPEN and t[].rx.readable() == 0 and t[].tx.readable() == 0 and t[].hs.readable() == 0
+
+
+def tls_out(addr: Int) -> Int:
+    """The records waiting for the socket, and their length."""
+    return _tls(addr)[].tx.read_ptr()
+
+
+def tls_out_len(addr: Int) -> Int:
+    return _tls(addr)[].tx.readable()
+
+
+def tls_sent(addr: Int):
+    """`tls_out` was written whole."""
+    _tls(addr)[].tx.clear()
+
+
+def tls_room(addr: Int) -> Int:
+    """Where the socket's next bytes go (at least one record's room)."""
+    var t = _tls(addr)
+    t[].rx.reserve(HEADER_LEN + MAX_CIPHERTEXT)
+    return t[].rx.write_ptr()
+
+
+def tls_room_len(addr: Int) -> Int:
+    return _tls(addr)[].rx.writable()
+
+
+def tls_received(addr: Int, n: Int, mut dest: List[UInt8], mut filled: Int) -> Int:
+    """`n` bytes arrived at `tls_room`: each complete record handled, its
+    application data appended to `dest` at `filled` (which moves on). 0,
+    or the failure's code (`tls_why`)."""
+    var t = _tls(addr)
+    t[].rx.commit(n)
+    while t[].state != _FAILED and t[].state != _CLOSED:
+        if not _record(t, dest, filled):
+            break
+    return t[].code
+
+
+def tls_seal(addr: Int, data: Int, n: Int) -> Bool:
+    """Queue `n` bytes of application data, as records of at most 2^14
+    bytes (a KeyUpdate first, once a key has sealed enough)."""
+    var t = _tls(addr)
+    if t[].state != _OPEN and t[].state != _CLOSED:
+        return False
+    var done = 0
+    while done < n:
+        if t[].write.seq >= UInt64(_REKEY_AFTER) and not _update_write(t):
+            return _bad(t, "the TLS key update failed")
+        var k = min(n - done, MAX_PLAINTEXT)
+        if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data + done, k):
+            return _bad(t, "sealing a TLS record failed")
+        done += k
+    return True
+
+
+# --------------------------------------------------------------------------
+# The handshake
+# --------------------------------------------------------------------------
+
+
+def _hello(t: _Ptr) -> Bool:
+    """Queue the ClientHello (RFC 8446 4.1.2), with a fresh X25519 key and
+    a legacy session id (compatibility mode, D.4)."""
+    var ok = random_bytes(Int(t[].private_key.unsafe_ptr()), 32)
+    ok = ok and random_bytes(Int(t[].session_id.unsafe_ptr()), 32)
+    ok = ok and random_bytes(Int(t[].content.unsafe_ptr()), 32)  # the client random
+    ok = ok and t[].transcript.start(sha256())  # each suite offered hashes with SHA-256
+    if not ok:
+        return _bad(t, "TLS setup failed (randomness or hashing)")
+    x25519_public(Int(t[].shared.unsafe_ptr()), Int(t[].private_key.unsafe_ptr()))
+    var exts = ByteBuf(256)
+    if len(t[].ip) == 0:
+        var n = t[].host.byte_length()
+        _append_u16(exts, EXT_SERVER_NAME)  # one host_name (RFC 6066 3)
+        _append_u16(exts, n + 5)
+        _append_u16(exts, n + 3)
+        exts.append_byte(0)
+        _append_u16(exts, n)
+        exts.append_str(t[].host)
+    exts.append_str("\x00\x0a\x00\x04\x00\x02\x00\x1d")  # supported_groups: x25519
+    exts.append_str("\x00\x0d\x00\x0a\x00\x08\x04\x03\x05\x03\x08\x04\x08\x05")  # signature_algorithms
+    exts.append_str("\x00\x2b\x00\x03\x02\x03\x04")  # supported_versions: TLS 1.3
+    exts.append_str("\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")  # key_share: x25519
+    exts.append(Int(t[].shared.unsafe_ptr()), 32)
+    exts.append_str("\x00\x10\x00\x0b\x00\x09\x08http/1.1")  # ALPN
+    var msg = ByteBuf(128 + exts.readable())
+    msg.append_byte(UInt8(HS_CLIENT_HELLO))
+    _append_u24(msg, 2 + 32 + 1 + 32 + 2 + 4 + 2 + 2 + exts.readable())
+    _append_u16(msg, 0x0303)
+    msg.append(Int(t[].content.unsafe_ptr()), 32)
+    msg.append_byte(32)
+    msg.append(Int(t[].session_id.unsafe_ptr()), 32)
+    msg.append_str("\x00\x04\x13\x01\x13\x03")  # AES-128-GCM-SHA256, ChaCha20-Poly1305-SHA256
+    msg.append_str("\x01\x00")  # compression: null
+    _append_u16(msg, exts.readable())
+    msg.append(exts.read_ptr(), exts.readable())
+    wipe(Int(t[].shared.unsafe_ptr()), 32)
+    if not t[].transcript.update(msg.read_ptr(), msg.readable()):
+        return _bad(t, "TLS setup failed (hashing)")
+    append_plaintext(t[].tx, CT_HANDSHAKE, msg.read_ptr(), msg.readable())
+    _ = exts^
+    _ = msg^
+    return True
+
+
+def _server_hello(t: _Ptr, m: Int, n: Int) -> Bool:
+    """ServerHello (RFC 8446 4.1.3): TLS 1.3, one of our suites, an X25519
+    share; then the handshake keys."""
+    var r = _Reader(m, 4, n)
+    var legacy = r.u16()
+    var random = r.take(32)
+    var sid = r.sub(1)
+    var cipher = r.u16()
+    var compression = r.u8()
+    var exts = r.sub(2)
+    if not r.done():
+        return _bad(t, "a malformed ServerHello")
+    var version = 0
+    var share = -1
+    var share_group = 0
+    var other = False
+    while exts.ok and exts.pos < exts.end:
+        var kind = exts.u16()
+        var e = exts.sub(2)
+        if kind == EXT_SUPPORTED_VERSIONS and version == 0:
+            version = e.u16()
+        elif kind == EXT_KEY_SHARE and share_group == 0:
+            share_group = e.u16()
+            var key = e.sub(2)
+            if key.end - key.pos == 32:
+                share = key.pos
+        else:
+            other = True
+            _ = e.take(e.end - e.pos)
+        if not e.done():
+            return _bad(t, "a malformed ServerHello")
+    if not exts.ok:
+        return _bad(t, "a malformed ServerHello")
+    if ct_equal(m + random, Int(_HRR_RANDOM.ptr()), 32):
+        return _bad(t, "the server asks for a HelloRetryRequest, which this client doesn't support")
+    if legacy != 0x0303 or version != TLS13:
+        return _bad(t, "the server doesn't speak TLS 1.3")
+    if sid.end - sid.pos != 32 or not ct_equal(m + sid.pos, Int(t[].session_id.unsafe_ptr()), 32):
+        return _bad(t, "the ServerHello doesn't echo the session id")
+    if (cipher != 0x1301 and cipher != 0x1303) or compression != 0:
+        return _bad(t, "the server chose a cipher suite this client didn't offer")
+    if other:
+        return _bad(t, "the ServerHello has an extension this client didn't offer")
+    if share_group != GROUP_X25519 or share < 0:
+        return _bad(t, "the server chose a key exchange this client didn't offer")
+    t[].s = suite(cipher)
+    var ok = t[].transcript.update(m, n)
+    ok = ok and x25519(Int(t[].shared.unsafe_ptr()), Int(t[].private_key.unsafe_ptr()), m + share)
+    wipe(Int(t[].private_key.unsafe_ptr()), 32)
+    if not ok:
+        return _bad(t, "the server's key share is unusable")
+    try:
+        t[].ks.start(t[].s)
+    except:
+        return _bad(t, "the TLS key schedule failed")
+    ok = t[].ks.to_handshake(Int(t[].shared.unsafe_ptr()), 32)
+    wipe(Int(t[].shared.unsafe_ptr()), 32)
+    ok = ok and t[].transcript.current(_at(t[].h)) == t[].s.hash_len
+    ok = ok and t[].ks.derive(_at(t[].server_secret), "s hs traffic", _at(t[].h))
+    ok = ok and t[].ks.derive(_at(t[].client_secret), "c hs traffic", _at(t[].h))
+    ok = ok and t[].read.set(t[].s, _at(t[].server_secret)) and t[].write.set(t[].s, _at(t[].client_secret))
+    if not ok:
+        return _bad(t, "the TLS key schedule failed")
+    t[].state = _WAIT_EXTENSIONS
+    return True
+
+
+def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
+    """EncryptedExtensions (RFC 8446 4.3.1): only answers to what was
+    offered. ALPN is http/1.1 or absent; supported_groups is the server's
+    preference, which we ignore."""
+    var r = _Reader(m, 4, n)
+    var exts = r.sub(2)
+    if not r.done():
+        return _bad(t, "malformed EncryptedExtensions")
+    var seen = List[Int]()
+    while exts.ok and exts.pos < exts.end:
+        var kind = exts.u16()
+        var e = exts.sub(2)
+        for k in seen:
+            if k == kind:
+                return _bad(t, "a repeated extension in EncryptedExtensions")
+        seen.append(kind)
+        if kind == EXT_SERVER_NAME:
+            if len(t[].ip) > 0:
+                return _bad(t, "EncryptedExtensions has an extension this client didn't offer")
+        elif kind == EXT_ALPN:
+            var names = e.sub(2)
+            var len_name = names.u8()
+            var at = names.take(len_name)
+            if not names.done():
+                return _bad(t, "malformed EncryptedExtensions")
+            if len_name != 8 or not ct_equal(m + at, Int(_HTTP11.ptr()), 8):
+                return _bad(t, "the server chose an application protocol other than HTTP/1.1")
+        elif kind == EXT_SUPPORTED_GROUPS:
+            var groups = e.sub(2)
+            var k = groups.end - groups.pos
+            if not groups.ok or k == 0 or k % 2 != 0:
+                return _bad(t, "malformed EncryptedExtensions")
+            _ = groups.take(k)
+        else:
+            return _bad(t, "EncryptedExtensions has an extension this client didn't offer")
+        if not e.done():
+            return _bad(t, "malformed EncryptedExtensions")
+    if not exts.ok or not t[].transcript.update(m, n):
+        return _bad(t, "malformed EncryptedExtensions")
+    t[].state = _WAIT_CERTIFICATE
+    return True
+
+
+def _certificate(t: _Ptr, m: Int, n: Int) -> Bool:
+    """Certificate (RFC 8446 4.4.2): the chain, verified for the host."""
+    var r = _Reader(m, 4, n)
+    var context = r.sub(1)
+    var list_len = r.u24()
+    var at = r.take(list_len)
+    if not r.done() or context.end != context.pos:
+        return _bad(t, "a malformed Certificate")
+    var entries = _Reader(m, at, at + list_len)
+    var chain = List[List[UInt8]]()
+    while entries.ok and entries.pos < entries.end:
+        var k = entries.u24()
+        var der = entries.take(k)
+        var ext = entries.sub(2)
+        if not entries.ok or k == 0:
+            return _bad(t, "a malformed Certificate")
+        if ext.end != ext.pos:
+            return _bad(t, "certificate extensions this client didn't ask for")
+        if len(chain) == _MAX_CHAIN:
+            return _bad(t, "a chain of more than 16 certificates")
+        var cert = List[UInt8](length=k, fill=0)
+        unsafe_memcpy(
+            dest=cert.unsafe_ptr(),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=m + der),
+            count=k,
+        )
+        chain.append(cert^)
+    if not entries.ok:
+        return _bad(t, "a malformed Certificate")
+    var v = verify_chain(t[].store, chain, t[].host, t[].ip)
+    if v[0] == 0:
+        return _fail(t, ERR_TLS_CERTIFICATE, v[1].copy())
+    t[].peer_key = v[0]
+    if not t[].transcript.update(m, n):
+        return _bad(t, "TLS hashing failed")
+    t[].state = _WAIT_VERIFY
+    return True
+
+
+def _verify(t: _Ptr, m: Int, n: Int) -> Bool:
+    """CertificateVerify (RFC 8446 4.4.3): the certificate's key signed the
+    transcript so far, with a scheme offered and fit for the key."""
+    var r = _Reader(m, 4, n)
+    var scheme = r.u16()
+    var sig = r.sub(2)
+    if not r.done() or sig.end == sig.pos:
+        return _bad(t, "a malformed CertificateVerify")
+    var key = PublicKey(owned_pkey=t[].peer_key)
+    t[].peer_key = 0
+    var rsa = scheme == SIG_RSA_PSS_RSAE_SHA256 or scheme == SIG_RSA_PSS_RSAE_SHA384
+    var fits: Bool
+    if scheme == SIG_ECDSA_SECP256R1_SHA256:
+        fits = key.kind() == KEY_EC and key.curve() == NID_P256
+    elif scheme == _SIG_ECDSA_SECP384R1_SHA384:
+        fits = key.kind() == KEY_EC and key.curve() == NID_P384
+    elif rsa:
+        if key.kind() == KEY_RSA and key.bits() < 2048:
+            return _fail(t, ERR_TLS_CERTIFICATE, "the certificate's RSA key is under 2048 bits")
+        fits = key.kind() == KEY_RSA
+    else:
+        return _bad(t, "the server signed with a scheme this client didn't offer")
+    if not fits:
+        return _bad(t, "the server's signature scheme doesn't fit its certificate's key")
+    if t[].transcript.current(_at(t[].h)) != t[].s.hash_len:
+        return _bad(t, "TLS hashing failed")
+    var k = certificate_verify_input(Int(t[].content.unsafe_ptr()), _at(t[].h), t[].s.hash_len)
+    var digest = sha384() if scheme == _SIG_ECDSA_SECP384R1_SHA384 or scheme == SIG_RSA_PSS_RSAE_SHA384 else sha256()
+    if not key.verify(digest, rsa, Int(t[].content.unsafe_ptr()), k, m + sig.pos, sig.end - sig.pos):
+        return _bad(t, "the server's CertificateVerify signature is wrong")
+    if not t[].transcript.update(m, n):
+        return _bad(t, "TLS hashing failed")
+    t[].state = _WAIT_FINISHED
+    return True
+
+
+def _finished(t: _Ptr, m: Int, n: Int) -> Bool:
+    """The server's Finished (RFC 8446 4.4.4); then ours, and the
+    application keys."""
+    var s = t[].s
+    if n != 4 + s.hash_len:
+        return _bad(t, "a malformed Finished")
+    var ok = t[].transcript.current(_at(t[].h)) == s.hash_len
+    ok = ok and finished_key(s, _at(t[].server_secret), _at(t[].fkey))
+    ok = ok and finished_mac(s, _at(t[].fkey), _at(t[].h), _at(t[].mac))
+    if not ok:
+        return _bad(t, "TLS hashing failed")
+    if not ct_equal(_at(t[].mac), m + 4, s.hash_len):
+        return _bad(t, "the server's Finished doesn't verify")
+    ok = t[].transcript.update(m, n) and t[].transcript.current(_at(t[].h)) == s.hash_len
+    ok = ok and finished_key(s, _at(t[].client_secret), _at(t[].fkey))
+    ok = ok and finished_mac(s, _at(t[].fkey), _at(t[].h), _at(t[].mac))
+    var fin = ByteBuf(64)
+    build_finished(fin, _at(t[].mac), s.hash_len)
+    t[].tx.append_str(_CCS_RECORD)
+    ok = ok and t[].write.seal(t[].tx, CT_HANDSHAKE, fin.read_ptr(), fin.readable())
+    _ = fin^
+    ok = ok and t[].ks.to_master()
+    ok = ok and t[].ks.derive(_at(t[].server_secret), "s ap traffic", _at(t[].h))
+    ok = ok and t[].ks.derive(_at(t[].client_secret), "c ap traffic", _at(t[].h))
+    t[].ks.wipe()
+    wipe(_at(t[].fkey), MAX_HASH)
+    ok = ok and t[].read.set(s, _at(t[].server_secret)) and t[].write.set(s, _at(t[].client_secret))
+    if not ok:
+        return _bad(t, "the TLS key schedule failed")
+    t[].state = _OPEN
+    return True
+
+
+def _ticket(t: _Ptr, m: Int, n: Int) -> Bool:
+    """NewSessionTicket (RFC 8446 4.6.1): checked for form, then dropped
+    (this client doesn't resume)."""
+    if t[].tickets == _MAX_TICKETS:
+        return _bad(t, "more than 32 session tickets")
+    t[].tickets += 1
+    var r = _Reader(m, 4, n)
+    _ = r.take(8)  # ticket_lifetime, ticket_age_add
+    var nonce = r.sub(1)
+    var ticket = r.sub(2)
+    var exts = r.sub(2)
+    if not r.done() or not nonce.ok or ticket.end == ticket.pos:
+        return _bad(t, "a malformed NewSessionTicket")
+    var seen = List[Int]()
+    while exts.ok and exts.pos < exts.end:
+        var kind = exts.u16()
+        var e = exts.sub(2)
+        for k in seen:
+            if k == kind:
+                return _bad(t, "a malformed NewSessionTicket")
+        seen.append(kind)
+        if not e.ok or (kind == EXT_EARLY_DATA and e.end - e.pos != 4):
+            return _bad(t, "a malformed NewSessionTicket")
+    if not exts.ok:
+        return _bad(t, "a malformed NewSessionTicket")
+    return True
+
+
+def _update_write(t: _Ptr) -> Bool:
+    """Our KeyUpdate (update_not_requested), then our next keys."""
+    var ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
+    ok = ok and next_traffic_secret(t[].s, _at(t[].client_secret), _at(t[].h))
+    for i in range(MAX_HASH):
+        t[].client_secret[i] = t[].h[i]
+    wipe(_at(t[].h), MAX_HASH)
+    return ok and t[].write.set(t[].s, _at(t[].client_secret))
+
+
+def _key_update(t: _Ptr, m: Int, n: Int) -> Bool:
+    """The server's KeyUpdate (RFC 8446 4.6.3): its next keys; ours too
+    if it asks."""
+    if n != 5 or _byte(m + 4) > 1:
+        return _bad(t, "a malformed KeyUpdate")
+    var ok = next_traffic_secret(t[].s, _at(t[].server_secret), _at(t[].h))
+    for i in range(MAX_HASH):
+        t[].server_secret[i] = t[].h[i]
+    wipe(_at(t[].h), MAX_HASH)
+    ok = ok and t[].read.set(t[].s, _at(t[].server_secret))
+    if ok and _byte(m + 4) == 1:
+        ok = _update_write(t)
+    return ok or _bad(t, "the TLS key update failed")
+
+
+def _message(t: _Ptr, m: Int, n: Int) -> Bool:
+    var kind = _byte(m)
+    var st = t[].state
+    if st == _WAIT_SERVER_HELLO and kind == HS_SERVER_HELLO:
+        return _server_hello(t, m, n)
+    if st == _WAIT_EXTENSIONS and kind == HS_ENCRYPTED_EXTENSIONS:
+        return _extensions(t, m, n)
+    if st == _WAIT_CERTIFICATE and kind == HS_CERTIFICATE:
+        return _certificate(t, m, n)
+    if st == _WAIT_CERTIFICATE and kind == _HS_CERTIFICATE_REQUEST:
+        return _bad(t, "the server asks for a client certificate, which this client doesn't send")
+    if st == _WAIT_VERIFY and kind == HS_CERTIFICATE_VERIFY:
+        return _verify(t, m, n)
+    if st == _WAIT_FINISHED and kind == HS_FINISHED:
+        return _finished(t, m, n)
+    if st == _OPEN and kind == HS_NEW_SESSION_TICKET:
+        return _ticket(t, m, n)
+    if st == _OPEN and kind == HS_KEY_UPDATE:
+        return _key_update(t, m, n)
+    return _fail(t, ERR_TLS_CLIENT, String("an unexpected TLS handshake message (type ", kind, ")"))
+
+
+def _handshake(t: _Ptr, data: Int, n: Int) -> Bool:
+    """Reassemble handshake messages and handle each complete one."""
+    t[].hs.append(data, n)
+    while t[].hs.readable() >= 4:
+        var m = t[].hs.read_ptr()
+        var k = 4 + (_byte(m + 1) << 16 | _byte(m + 2) << 8 | _byte(m + 3))
+        if k > _MAX_MESSAGE:
+            return _bad(t, "a TLS handshake message over 64 KiB")
+        if t[].hs.readable() < k:
+            break
+        var kind = _byte(m)
+        if not _message(t, m, k):
+            return False
+        t[].hs.consume(k)
+        var key_change = kind == HS_SERVER_HELLO or kind == HS_FINISHED or kind == HS_KEY_UPDATE
+        if key_change and t[].hs.readable() > 0:
+            return _bad(t, "a key change in the middle of a TLS record")  # RFC 8446 5.1
+    return True
+
+
+def _record(t: _Ptr, mut dest: List[UInt8], mut filled: Int) -> Bool:
+    """Handle the next record in `rx`, if it is complete: True if one was
+    (and the session goes on)."""
+    var avail = t[].rx.readable()
+    if avail < HEADER_LEN:
+        return False
+    var p = t[].rx.read_ptr()
+    var outer = _byte(p)
+    var length = _byte(p + 3) << 8 | _byte(p + 4)
+    if outer < CT_CHANGE_CIPHER_SPEC or outer > CT_APPLICATION_DATA:
+        return _bad(t, "the server's reply isn't TLS")
+    if length > MAX_CIPHERTEXT or (outer != CT_APPLICATION_DATA and length > MAX_PLAINTEXT):
+        return _bad(t, "a TLS record over the size limit")
+    if avail < HEADER_LEN + length:
+        return False
+    var content = p + HEADER_LEN
+    var kind = outer
+    var count = length
+    if outer == CT_CHANGE_CIPHER_SPEC:
+        # Once, between the ServerHello and the server's Finished.
+        var expected = t[].state > _WAIT_SERVER_HELLO and t[].state < _OPEN and not t[].ccs
+        if not expected or t[].hs.readable() > 0 or length != 1 or _byte(content) != 1:
+            return _bad(t, "an unexpected ChangeCipherSpec")
+        t[].ccs = True
+        t[].rx.consume(HEADER_LEN + length)
+        return True
+    if t[].read.active():
+        if outer != CT_APPLICATION_DATA:
+            return _bad(t, "an unprotected TLS record after the ServerHello")
+        count = t[].read.open(p, length, kind)
+        if count == -2:
+            return _bad(t, "a TLS record over the size limit")
+        if count == -3:
+            return _bad(t, "a TLS record with no content type")
+        if count < 0:
+            return _bad(t, "a TLS record failed authentication")
+    elif outer == CT_ALERT and length == 2:
+        return _fail(t, ERR_TLS_CLIENT, String("the server refused the TLS handshake (alert ", _byte(content + 1), ")"))
+    elif outer != CT_HANDSHAKE or length == 0:
+        return _bad(t, "an unexpected TLS record before the ServerHello")
+    if t[].hs.readable() > 0 and kind != CT_HANDSHAKE:
+        return _bad(t, "a TLS record inside a fragmented handshake message")
+    if kind == CT_HANDSHAKE:
+        if count == 0:
+            return _bad(t, "an empty TLS handshake record")
+        if not _handshake(t, content, count):
+            return False
+    elif kind == CT_APPLICATION_DATA:
+        if t[].state != _OPEN:
+            return _bad(t, "application data before the TLS handshake finished")
+        if len(dest) - filled < count:
+            dest.resize(filled + count + MAX_PLAINTEXT, 0)
+        unsafe_memcpy(
+            dest=dest.unsafe_ptr().unsafe_offset(filled),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=content),
+            count=count,
+        )
+        filled += count
+    elif kind == CT_ALERT:
+        if count != 2:
+            return _bad(t, "a malformed TLS alert")
+        if _byte(content + 1) == ALERT_CLOSE_NOTIFY and t[].state == _OPEN:
+            t[].state = _CLOSED
+        else:
+            return _fail(t, ERR_TLS_CLIENT, String("the server sent TLS alert ", _byte(content + 1)))
+    else:
+        return _bad(t, "a TLS record of an unknown type")
+    t[].rx.consume(HEADER_LEN + length)
+    return True

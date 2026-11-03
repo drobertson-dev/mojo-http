@@ -802,6 +802,9 @@ def fuzz_response(oracle, rng, n, seed):
             if ours["why"] == "framing fields on a response that has no body":
                 f.known["Content-Length or Transfer-Encoding on a 1xx or 204: h11 ignores them; this client refuses the response, as mojo-native-http does (RFC 9110 8.6 and 6.1: a server must not send them)"] += 1
                 continue
+            if ours["why"].startswith("a bare LF") and re.search(rb"(?<!\r)\n", heads):
+                f.known["a bare LF ending a head line: h11 takes it; this client refuses it, as mojo-native-http does (RFC 9112 2.2 allows either)"] += 1
+                continue
             if ours["why"] == "both Transfer-Encoding and Content-Length":
                 f.known["both Transfer-Encoding and Content-Length: h11 lets Transfer-Encoding win; this client refuses them (RFC 9112 6.1: ought to be an error, a smuggling sign)"] += 1
                 continue

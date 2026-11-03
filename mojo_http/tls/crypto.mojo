@@ -256,6 +256,8 @@ comptime KEY_RSA = 6
 """`EVP_PKEY_id` of RSA keys (NID_rsaEncryption)."""
 comptime KEY_EC = 408
 """`EVP_PKEY_id` of elliptic-curve keys (NID_X9_62_id_ecPublicKey)."""
+comptime NID_P256 = 415
+comptime NID_P384 = 715
 comptime MAX_SIGNATURE = 1024
 """Room for any signature we make (RSA-8192 is 1024 bytes)."""
 
@@ -321,8 +323,28 @@ struct PublicKey(Movable):
         if self._pkey == 0:
             raise Error("X509_get_pubkey failed")
 
+    def __init__(out self, *, owned_pkey: Int):
+        """Take over an `EVP_PKEY` (a verified certificate's,
+        `x509.verify_chain`)."""
+        self._pkey = owned_pkey
+
     def __deinit__(deinit self):
         external_call["EVP_PKEY_free", NoneType](self._pkey)
+
+    def kind(self) -> Int:
+        """KEY_EC, KEY_RSA, or another `EVP_PKEY_id`."""
+        return Int(external_call["EVP_PKEY_id", c_int](self._pkey))
+
+    def bits(self) -> Int:
+        return Int(external_call["EVP_PKEY_bits", c_int](self._pkey))
+
+    def curve(self) -> Int:
+        """An EC key's curve (NID_P256, NID_P384, ...), else 0."""
+        var ec = external_call["EVP_PKEY_get0_EC_KEY", Int](self._pkey)
+        if ec == 0:
+            return 0
+        var group = external_call["EC_KEY_get0_group", Int](ec)
+        return Int(external_call["EC_GROUP_get_curve_name", c_int](group)) if group != 0 else 0
 
     def verify(self, digest: Int, rsa_pss: Bool, data: Int, n: Int, sig: Int, sig_len: Int) -> Bool:
         return _digest_sign_verify(False, self._pkey, digest, rsa_pss, data, n, sig, sig_len) == 1

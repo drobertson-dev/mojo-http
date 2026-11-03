@@ -7,14 +7,13 @@ License 2.0), the shared wire harness of handoff 55's outbound contract
 which takes the native driver's command line and prints its output.
 
 Changes here:
-- `--plain`: the plain-HTTP cases only, until this core's TLS client lands
-  (the HTTPS ones, certificates, OpenSSL and the tampering relay need it);
-- the `fold` and `lf` cases are reported, not asserted, while handoff 56
-  settles them (RFC 9112 5.2 asks a client to unfold);
+- `--plain`: the plain-HTTP cases only (none of the HTTPS ones,
+  certificates, OpenSSL or the tampering relay);
+- `fold` expects the response, unfolded (RFC 9112 5.2 asks a client to
+  unfold; agreed after handoff 56, native to follow), not an error;
 - the source digests name this repository's files.
 
-    uv run --no-project --with cryptography python3 tests/client/outbound_check.py \
-        build/client_driver --out build/outbound --plain"""
+    pixi run outbound-check     (scripts/outbound-check.sh builds and runs it)"""
 
 from __future__ import annotations
 import argparse, contextlib, datetime, errno, hashlib, ipaddress, json, os, pathlib, signal, socket, ssl, subprocess, http.client, threading, time
@@ -385,9 +384,8 @@ def main():
     parser.add_argument("--app-binary", type=pathlib.Path)
     parser.add_argument("--fetch-binary", type=pathlib.Path)
     parser.add_argument("--openssl-server", type=pathlib.Path)
-    parser.add_argument("--plain", action="store_true", help="plain HTTP only (no TLS client yet)")
+    parser.add_argument("--plain", action="store_true", help="plain HTTP only")
     args = parser.parse_args()
-    pending = {"fold", "lf"}  # handoff 56
     args.out.mkdir(parents=True, exist_ok=True)
     certificates(args.out)
     binary = args.binary.resolve()
@@ -495,6 +493,7 @@ def main():
             run(prefix + "-204", [s.url("/204")], body=b"", repeats=2)
             run(prefix + "-304", [s.url("/304")], body=b"", repeats=2)
             run(prefix + "-informational", [s.url("/info")])
+            run(prefix + "-fold", [s.url("/fold")], body=b"")
             for path in ("eof", "close", "stale", "extra"):
                 rows, _ = run(
                     prefix + "-" + path, [s.url("/" + path)], repeats=2, pause=80
@@ -507,7 +506,6 @@ def main():
                 "bad-chunk",
                 "bad-trailer",
                 "bad-transfer",
-                "fold",
                 "lf",
                 "204-length",
                 "too-large",
@@ -517,10 +515,6 @@ def main():
                 "many-info",
                 "upgrade",
             ):
-                if path in pending:
-                    rows, _ = run(prefix + "-" + path, [s.url("/" + path)], expected=None, body=None)
-                    print("PENDING", prefix + "-" + path, rows[0][3:], "(native expects ERROR; handoff 56)", flush=True)
-                    continue
                 run(
                     prefix + "-" + path,
                     [s.url("/" + path)],

@@ -168,6 +168,13 @@ with it.
   curl.
 - RFC 8448's traces, as test vectors in `tests/tls/`.
 
+## TLS 1.3, client side
+
+The outbound client's HTTPS: the same key schedule and record layer, a
+client handshake of its own, and AWS-LC's X.509 checks. Its profile (TLS
+1.3, X25519, ECDSA and RSA-PSS servers, KeyUpdate, close_notify) and
+checks are in [OUTBOUND.md](OUTBOUND.md#https).
+
 ## WebSockets (RFC 6455)
 
 - **Over HTTP/1.1, in cleartext and over TLS.** Any async handler accepts

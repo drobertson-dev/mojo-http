@@ -1,7 +1,7 @@
 # Outbound HTTP
 
-An application can call other services over HTTP/1.1. The surface is
-mojo-native-http's (`http_client`, `http_app.outbound`), with the two
+An application can call other services over HTTP/1.1, in the clear or
+over TLS 1.3. The surface is mojo-native-http's (`http_client`, `http_app.outbound`), with the two
 argument changes of handoff 55, so the same application source builds on
 either core: the request is borrowed, and the deadline is an `Int`.
 
@@ -30,7 +30,7 @@ struct FetchUpstream(AsyncRoute):
   state's per-worker copy, and keep it. A call from another worker fails
   with `ERR_WRONG_WORKER`.
 - **`Request(url, method="GET", body="")`** takes an absolute `http://`
-  URL; `request.header(name, value)` adds a field. The URL rules:
+  or `https://` URL; `request.header(name, value)` adds a field. The URL rules:
   - **Accepted hosts:** ASCII DNS names (IDNA A-labels for others), IPv4,
     and bracketed IPv6.
   - **The rest:** a port, and a percent-encoded path and query.
@@ -41,10 +41,16 @@ struct FetchUpstream(AsyncRoute):
   and TRACE.
 - **The result is a `TaskOutcome[Response]`:** `is_success()`, then
   `take_value()`. Otherwise `error.code` and `error.message` say why, or
-  `is_cancelled()`. HTTP error statuses are ordinary responses.
+  `kind` is `CANCELLED`. HTTP error statuses are ordinary responses.
 - **A `Response`** has `status`, `headers` (names in lower case, values as
-  bytes, duplicates kept in order), `body`, `reused`, `reusable`, `length`
-  and `chunked`; `text()` decodes the body as UTF-8.
+  bytes, duplicates kept in order), `body` and `reused`, the portable
+  fields; and `reusable`, `length` and `chunked`, this core's. `text()`
+  decodes the body as UTF-8.
+- **`ClientTlsConfig(ca_file="")`** loads the roots HTTPS is verified
+  against when it is made, and raises if it can't (see HTTPS below).
+- **A program using the client links AWS-LC's libcrypto,** as one serving
+  TLS does: `-Xlinker -lcrypto-awslc` with its directory and an rpath
+  (tests/run.sh and the pixi tasks pass them).
 
 ## How a call goes
 
@@ -53,7 +59,8 @@ struct FetchUpstream(AsyncRoute):
    resolver blocks no worker.
 2. **A connection:** an idle pooled one to the same origin, checked first
    for having closed or sent anything unasked; or a new one, each address
-   in turn.
+   in turn. Over HTTPS, a new one does the TLS 1.3 handshake first, and
+   nothing of the request is sent until the server has been verified.
 3. **The request is written,** and the response read:
    - **Framing:** by its length, chunked, or until the connection closes.
      HEAD, 204 and 304 have no body.
@@ -65,17 +72,60 @@ struct FetchUpstream(AsyncRoute):
      either):
      - a repeated Content-Length, even of one value;
      - a length or chunked framing on a 1xx or a 204.
-   - **Leniency:** a bare LF ends a line, and an obsolete line fold is
-     unfolded into one space. RFC 9112 2.2 allows the first, and 5.2 asks
-     the second of a client. mojo-native-http refuses both, and handoff 56
-     proposes they agree.
+   - **Line endings:** CRLF only; a bare LF in a head is refused (RFC
+     9112 2.2 allows taking one; both cores refuse it, as agreed after
+     handoff 56).
+   - **An obsolete line fold** is unfolded into one space, as RFC 9112
+     5.2 asks of a user agent.
 4. **The connection goes back to the pool** when the response was read
    to its end, its framing allows reuse, and no bytes followed it. A
    request that fails on a reused connection isn't sent again.
 
 The deadline (`deadline_ns`, the executor's clock; 30 s by default)
-bounds the whole call, lookup included. A lookup the call stops waiting
+bounds the whole call, lookup and handshake included. A lookup the call stops waiting
 for runs on in its thread, and frees itself when it returns.
+
+## HTTPS
+
+The TLS 1.3 client ([mojo_http/tls/client.mojo](../mojo_http/tls/client.mojo))
+is Mojo: the handshake, key schedule and records, the server's code shares
+those last two. AWS-LC supplies the primitives and the X.509 checks. The
+profile is mojo-native-http's:
+
+- **Versions and algorithms:** TLS 1.3 only, X25519, and AES-128-GCM or
+  ChaCha20-Poly1305 (SHA-256).
+- **The server's signature:** ECDSA P-256 or P-384, or RSA-PSS with
+  SHA-256 or SHA-384 (RSA keys of 2048 bits or more), fit for its
+  certificate's key.
+- **Its certificate,** always checked ([mojo_http/tls/x509.mojo](../mojo_http/tls/x509.mojo)):
+  - the chain to a trusted root, the validity dates, the
+    server-authentication purpose;
+  - a DNS SAN for a name (`localhost` included), an IP SAN for an address;
+  - SNI is sent for names only;
+  - there is no way to turn the check off.
+- **The roots:** `ClientTlsConfig(ca_file)` replaces the defaults with a
+  PEM file. Without one: `/etc/ssl/cert.pem` on macOS (not the Keychain);
+  on Linux the first readable of `/etc/ssl/certs/ca-certificates.crt`,
+  `/etc/pki/tls/certs/ca-bundle.crt` and `/etc/ssl/cert.pem`, else AWS-LC's
+  default paths. No AIA fetching, no revocation checks.
+- **ALPN** offers `http/1.1`. A server may leave it out, but not choose
+  another protocol.
+- **After the handshake:** KeyUpdate both ways (ours before 2^24
+  records). Session tickets are checked for form and dropped, 32 at most.
+- **Refused, so the call fails:** TLS 1.2 and older, a HelloRetryRequest,
+  another group or suite, a request for a client certificate, PSK and
+  0-RTT, any alert but close_notify.
+- **The end of the data is close_notify.** A body read until the
+  connection closes needs it; a TCP close without it is truncation.
+- **Pooling:** a connection goes back to the pool with its session, open
+  and with nothing left unread. Retiring one closes the socket without a
+  close_notify, as mojo-native-http's pool does.
+
+Failures are `ERR_TLS_CLIENT` (7200: the handshake or a record),
+`ERR_TLS_CERTIFICATE` (7201: the certificate) and `ERR_TLS_TRUNCATED`
+(7202), with the reason in the message. These are mojo-native-http's
+names and values; like theirs, they are kept inside the core, outside the
+portable error list.
 
 ## Bounds
 
@@ -88,15 +138,17 @@ for runs on in its thread, and frees itself when it returns.
 | Response head | 32 KiB, lines up to 8 KiB, 100 fields | |
 | Interim responses | 16 | |
 | Trailers | 32, 8 KiB | |
+| TLS handshake message | 64 KiB | |
+| Certificates in a chain | 16 | |
+| Session tickets per connection | 32 | |
 
 ## Not yet
 
-- **HTTPS:** the TLS 1.3 client is next. An `https://` URL fails as not
-  supported.
 - **Streaming bodies,** either way: a body is held whole.
 - **Happy Eyeballs** and a DNS cache.
 - **On purpose, as in mojo-native-http:** no redirects, decompression,
-  cookie jar, proxies or retries.
+  cookie jar, proxies or retries; over HTTPS, no session resumption,
+  client certificates or HTTP/2.
 
 ## The portable example
 
@@ -109,6 +161,8 @@ its status, body size and whether the connection was reused:
 pixi run build-examples
 ./build/outbound_app http://127.0.0.1:8080/ 8090
 curl http://127.0.0.1:8090/upstream
+./build/outbound_app https://example.com/ 8091          # the system's roots
+./build/outbound_app https://localhost:8443/ 8092 ca.pem
 ```
 
 ## Checks
@@ -116,33 +170,46 @@ curl http://127.0.0.1:8090/upstream
 - **`pixi run outbound-check`** runs mojo-native-http's wire harness
   ([tests/client/outbound_check.py](../tests/client/outbound_check.py),
   adapted) against
-  [tests/client/client_driver.mojo](../tests/client/client_driver.mojo).
-  The driver takes the native driver's command line and prints its output.
-  All 38 plain-HTTP cases pass:
-  - reuse, fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304
-    and interim responses;
-  - EOF-delimited and close-delimited bodies, stale connections, extra
-    bytes;
-  - each malformed response;
-  - the body bound and both deadlines;
-  - cancellation with recovery, closing an active client, pool capacity,
-    idle expiry, no pooling, origin isolation;
-  - numeric hosts and IPv6.
+  [tests/client/client_driver.mojo](../tests/client/client_driver.mojo),
+  which takes the native driver's command line and prints its output. Its
+  fixtures are independent: Python's `ssl` (OpenSSL) servers with
+  certificates generated per run, and an OpenSSL server in C
+  ([tests/client/openssl_server.c](../tests/client/openssl_server.c)).
+  All 90 local cases pass, and with `--external` two public sites:
+  - **each of the HTTP cases twice,** in the clear and over TLS: reuse,
+    fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304,
+    interim responses, folds, EOF- and close-delimited bodies, stale
+    connections, extra bytes, every malformed response, the body bound,
+    both deadlines, cancellation with recovery, closing an active client,
+    pool capacity, idle expiry, no pooling, origin isolation, numeric
+    hosts;
+  - **certificates:** wrong host, expired, untrusted, client-only, a
+    missing intermediate (refused); RSA and P-384 (taken);
+  - **TLS itself:** a TLS 1.2 server, a tampered record and a bare TCP
+    EOF (refused); OpenSSL asking for a KeyUpdate, and ChaCha20 only;
+  - **addresses:** IPv6 both ways, and `localhost` reaching the IPv4
+    server when another listens on the IPv6 port;
+  - **the portable example** over HTTPS, its connection pooled;
+  - **`--external`:** www.google.com and aws.amazon.com, with the system's
+    roots.
 
-  The fold and bare-LF cases run as pending (handoff 56). The HTTPS cases
-  wait for the TLS client.
+  It passes with the driver built under ASAN too.
 
 - **Unit tests:** `tests/client/` covers the messages, lookups, and calls
   against this server. Those include pooling, chunked bodies, HEAD, a
-  deadline, a refused connection, a name and the refusals. One test is an
-  API route calling an upstream through `http_app.outbound`, its handler
-  raising right after the await, as the example's does. All pass under
-  ASAN.
+  deadline, a refused connection, a name and the refusals, and HTTPS
+  against this server's TLS (by name and address, pooled, bodies of
+  several records, an untrusted root). One test is an API route calling
+  an upstream through `http_app.outbound`, its handler raising right after
+  the await, as the example's does. `tests/tls/test_client.mojo` reads the
+  ClientHello back with the server's parser, and feeds the session
+  ServerHellos varied one way at a time, corrupted byte by byte, and cut
+  short. All pass under ASAN.
 - **`pixi run fuzz --target response`** reads generated responses as this
   client does, whole and in pieces, and compares with h11. The responses
   span each framing, interim responses, folds, bare LFs, early EOF,
-  trailing data and mutated heads. On 40,000 they agree, apart from these
-  differences:
+  trailing data and mutated heads. On 20,000 (seed 11) they agree, apart
+  from these differences:
 
 | Response | h11 | This client |
 |---|---|---|
@@ -153,4 +220,5 @@ curl http://127.0.0.1:8090/upstream
 | a repeated Content-Length ("5, 5", or the field twice) | takes it | refuses it, as mojo-native-http does |
 | Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response, as mojo-native-http does |
 | Transfer-Encoding's case | lowers it | keeps fields as sent |
+| a bare LF ending a head line | takes it | refuses it, as mojo-native-http does (RFC 9112 2.2 allows either) |
 | a folded line | keeps the first line's trailing white space | joins with one space (both allowed) |
