@@ -707,7 +707,7 @@ def _serve[R: Route](req: Request, res: Response):
     """What a route's requests run: its dependencies, then R built from the
     request, then the error or the 422, or `handle` and its result as
     JSON."""
-    var deps = _Deps(0)
+    var deps = _Deps(0, _overrides_of(req))
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
@@ -806,8 +806,15 @@ struct _Deps(Movable):
     var retained: List[Bool]
     """With `values`: kept for a cleanup (which frees it), not freed with the
     rest."""
+    var overrides: Int
+    """The Api's overrides (a `List[_Override]`'s address), or 0."""
+    var t_names: List[StaticString]
+    var t_keys: List[String]
+    var t_function: List[Bool]
+    """The dependencies being resolved by name, key and lifetime: a stack.
+    A replacement's value is stored under its original's."""
 
-    def __init__(out self, spool: Int):
+    def __init__(out self, spool: Int, overrides: Int):
         self.names = List[StaticString]()
         self.scope_keys = List[String]()
         self.values = List[Int]()
@@ -820,6 +827,10 @@ struct _Deps(Movable):
         self.spool = spool
         self.failed = False
         self.message = String()
+        self.overrides = overrides
+        self.t_names = List[StaticString]()
+        self.t_keys = List[String]()
+        self.t_function = List[Bool]()
 
     def find(self, name: StaticString, scope_key: StringSpan) -> Int:
         for k in range(len(self.names)):
@@ -901,9 +912,23 @@ def _child_scopes[FT: _Depending](ctx: Int) -> String:
     return above.copy()
 
 
-def _scope_key[FT: _Depending](scopes: StringSpan) -> String:
+def _scope_key[FT: _Depending](ctx: Int, scopes: StringSpan) -> String:
     """The scopes' part of the dependency's key: sorted, if it uses them;
-    and a function-scope cleanup's lifetime (a separate resolution)."""
+    and a function-scope cleanup's lifetime (a separate resolution). With
+    overrides, the effective graph's: a replacement's, under its original's
+    name (handoff 60)."""
+    var reg = _deps(ctx)[].overrides
+    if reg != 0:
+        var function_cleanup = FT.lifetime == "function" and _eff_cleans_node[FT](reg)
+        var out = _sorted_scopes(scopes) if _eff_uses_scopes_node[FT](reg) else String()
+        if function_cleanup:
+            out += "\x00function"
+        return out^
+    return _scope_key_static[FT](scopes)
+
+
+def _scope_key_static[FT: _Depending](scopes: StringSpan) -> String:
+    """`_scope_key` of the declared graph (the document's)."""
     comptime if _has_cleanup[FT.Dep]() and FT.lifetime == "function":
         return String(_scope_key_of[FT](scopes), "\x00function")
     return _scope_key_of[FT](scopes)
@@ -911,23 +936,27 @@ def _scope_key[FT: _Depending](scopes: StringSpan) -> String:
 
 def _scope_key_of[FT: _Depending](scopes: StringSpan) -> String:
     comptime if _uses_scopes[FT]():
-        if scopes.byte_length() == 0:
-            return String()
-        var parts = _split_scopes(scopes)
-        sort(parts)
-        var out = String()
-        for p in parts:
-            if out.byte_length() > 0:
-                out += " "
-            out += p
-        return out^
+        return _sorted_scopes(scopes)
     return String()
+
+
+def _sorted_scopes(scopes: StringSpan) -> String:
+    if scopes.byte_length() == 0:
+        return String()
+    var parts = _split_scopes(scopes)
+    sort(parts)
+    var out = String()
+    for p in parts:
+        if out.byte_length() > 0:
+            out += " "
+        out += p
+    return out^
 
 
 def _find[FT: _Depending](ctx: Int) -> Int:
     """The cache entry of field FT's dependency, seen from the current walk,
     or -1."""
-    return _deps(ctx)[].find(reflect[FT.Dep].name(), _scope_key[FT](_child_scopes[FT](ctx)))
+    return _deps(ctx)[].find(reflect[FT.Dep].name(), _scope_key[FT](ctx, _child_scopes[FT](ctx)))
 
 
 def _async_node[D: AnyType]() -> Bool:
@@ -956,7 +985,7 @@ def _enter[FT: _Depending](req: Request, ctx: Int) -> Bool:
     there, and it hasn't run in this request (with these scopes)."""
     var c = _deps(ctx)
     var scopes = _child_scopes[FT](ctx)
-    var key = _scope_key[FT](scopes)
+    var key = _scope_key[FT](ctx, scopes)
     c[].scopes.append(scopes^)
     if c[].failed:
         return False
@@ -974,11 +1003,40 @@ def _store[FT: _Depending](ctx: Int, var value: FT.Value):
     """The value of the dependency being walked (its scopes on top)."""
     var p = unsafe_alloc[FT.Value](1)
     p.unsafe_write(value^)
-    _deps(ctx)[].add(reflect[FT.Dep].name(), _scope_key[FT](_deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]), Int(p))
+    _deps(ctx)[].add(reflect[FT.Dep].name(), _scope_key[FT](ctx, _deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]), Int(p))
 
 
-def _store_failed[FT: _Depending](ctx: Int):
-    _deps(ctx)[].add(reflect[FT.Dep].name(), _scope_key[FT](_deps(ctx)[].scopes[len(_deps(ctx)[].scopes) - 1]), 0)
+def _push_target[FT: _Depending](ctx: Int) -> Int:
+    """The dependency being walked (its scopes on top) as a target: where
+    the value resolved for it goes. Its index on the stack."""
+    var c = _deps(ctx)
+    c[].t_names.append(reflect[FT.Dep].name())
+    c[].t_keys.append(_scope_key[FT](ctx, c[].scopes[len(c[].scopes) - 1]))
+    c[].t_function.append(FT.lifetime == "function")
+    return len(c[].t_names) - 1
+
+
+def _pop_target(ctx: Int):
+    var c = _deps(ctx)
+    _ = c[].t_names.pop()
+    _ = c[].t_keys.pop()
+    _ = c[].t_function.pop()
+
+
+def _store_at[V: Copyable & Deinitable](ctx: Int, t: Int, var value: V):
+    var p = unsafe_alloc[V](1)
+    p.unsafe_write(value^)
+    var c = _deps(ctx)
+    c[].add(c[].t_names[t], c[].t_keys[t].copy(), Int(p))
+
+
+def _store_failed_at(ctx: Int, t: Int):
+    var c = _deps(ctx)
+    c[].add(c[].t_names[t], c[].t_keys[t].copy(), 0)
+
+
+def _function_at(ctx: Int, t: Int) -> Bool:
+    return _deps(ctx)[].t_function[t]
 
 
 def _fail(ctx: Int, message: String):
@@ -1011,35 +1069,51 @@ def _node[FT: _Depending](req: Request, res: Response, ctx: Int):
     they're all valid) its value."""
     comptime D = FT.Dep
     if _enter[FT](req, ctx):
-        comptime if conforms_to(D, Dependency):
-            try:
-                _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
-                _register[FT](req, ctx, 0)
-            except e:
-                _fail(ctx, String(e))
-        elif conforms_to(D, SecurityScheme):
-            try:
-                _store[FT](ctx, rebind_var[FT.Value](D.authenticate(req)))
-            except e:
-                _fail(ctx, String(e))
-        elif conforms_to(D, Inputs) or conforms_to(D, Resolver):
-            _walk[D](req, res, ctx)
-            _ = _fill_node[FT](req, res, ctx)
+        var o = _override_of[FT](ctx)
+        if o >= 0:
+            # Its replacement, resolved without waiting (`_mode` sends one
+            # that waits to `_walk_async`).
+            var t = _push_target[FT](ctx)
+            _ov(_deps(ctx)[].overrides, o).resolve(req, res, ctx, t)
+            _pop_target(ctx)
         else:
-            comptime assert False, "mojo_http.api: an async dependency, walked synchronously"
+            comptime if conforms_to(D, Dependency):
+                try:
+                    _store[FT](ctx, rebind_var[FT.Value](D.resolve(req)))
+                    _register[FT](req, ctx, 0)
+                except e:
+                    _fail(ctx, String(e))
+            elif conforms_to(D, SecurityScheme):
+                try:
+                    _store[FT](ctx, rebind_var[FT.Value](D.authenticate(req)))
+                except e:
+                    _fail(ctx, String(e))
+            elif conforms_to(D, Inputs) or conforms_to(D, Resolver):
+                _walk[D](req, res, ctx)
+                _ = _fill_node[FT](req, res, ctx)
+            else:
+                comptime assert False, "mojo_http.api: an async dependency, walked synchronously"
     _leave(ctx)
 
 
 @no_inline
 def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
+    var t = _push_target[FT](ctx)
+    var slot = _fill_node_d[FT.Dep](req, res, ctx, t)
+    _pop_target(ctx)
+    return slot
+
+
+@no_inline
+def _fill_node_d[D: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int) -> Int:
     """A dependency with inputs, its own dependencies done: its fields, then
     its value (an `Inputs`' the struct, a `Resolver`'s `resolve()`). For an
     `AsyncResolver`, the filled struct's address, for `_walk_async` to
     resolve; else 0. If an input (or a dependency of its) failed, it
     doesn't resolve, and every later use of it fails too. Its own inputs
     are checked once per request: if they failed under other scopes, it
-    fails again here without repeating their errors."""
-    comptime D = FT.Dep
+    fails again here without repeating their errors. Its value goes to
+    target `t` (a replacement's, its original's place)."""
     var c = _deps(ctx)
     if c[].failed:
         return 0
@@ -1048,7 +1122,7 @@ def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
         if c[].checked[k] == reflect[D].name():
             seen = k
     if seen >= 0 and not c[].checked_ok[seen]:
-        _store_failed[FT](ctx)
+        _store_failed_at(ctx, t)
         return 0
     var before = len(c[].errors)
     var slot = unsafe_alloc[D](1)
@@ -1065,22 +1139,22 @@ def _fill_node[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
     if not complete or len(c[].errors) > before:
         _drop_filled[D](Int(slot), reflect[D].field_count(), ctx)
         slot.unsafe_free()
-        _store_failed[FT](ctx)
+        _store_failed_at(ctx, t)
         return 0
     comptime if conforms_to(D, Inputs):
-        _store[FT](ctx, rebind_var[FT.Value](slot.unsafe_take_pointee()))
+        _store_at[D.Out](ctx, t, rebind_var[D.Out](slot.unsafe_take_pointee()))
         slot.unsafe_free()
-        _register[FT](req, ctx, 0)
+        _register_d[D](req, ctx, 0, _function_at(ctx, t))
     elif conforms_to(D, Resolver):
         var resolved = False
         try:
-            _store[FT](ctx, rebind_var[FT.Value](Pointer[D, ImmUntrackedOrigin](unsafe_from_address=Int(slot))[].resolve()))
+            _store_at[D.Out](ctx, t, rebind_var[D.Out](Pointer[D, ImmUntrackedOrigin](unsafe_from_address=Int(slot))[].resolve()))
             resolved = True
         except e:
             _fail(ctx, String(e))
         comptime if _has_cleanup[D]():
             if resolved:
-                _register[FT](req, ctx, Int(slot))  # the filled struct: the cleanup's `self`
+                _register_d[D](req, ctx, Int(slot), _function_at(ctx, t))  # the filled struct: the cleanup's `self`
                 return 0
         _destroy[D](Int(slot))
     else:
@@ -1101,33 +1175,60 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
         comptime FT = types[i]
         comptime if conforms_to(FT, _Depending):
             comptime D = FT.Dep
-            comptime if conforms_to(D, AsyncDependency):
+            var mode = _mode[FT](ctx)
+            if mode == 1:
+                # Overridden: its replacement, in a task of its own (Mojo
+                # 1.2 can't call an async function through a pointer).
                 if _enter[FT](req, ctx):
-                    var d = spawn_raising(D.resolve(req))
-                    try:
-                        var value = __await d^.join_linked()
-                        _store[FT](ctx, rebind_var[FT.Value](value^))
-                        _register[FT](req, ctx, 0)
-                    except e:
-                        _fail(ctx, String(e))
-                _leave(ctx)
-            elif _async_node[D]():
-                if _enter[FT](req, ctx):
-                    _ = __await _walk_async[D](req, res, ctx)
-                    var slot = _fill_node[FT](req, res, ctx)
-                    comptime if conforms_to(D, AsyncResolver):
-                        if slot != 0:
-                            var d = spawn_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
-                            try:
-                                var value = __await d^.join_linked()
-                                _store[FT](ctx, rebind_var[FT.Value](value^))
-                                _keep_node[FT](req, ctx, slot)
-                            except e:
-                                _fail(ctx, String(e))
-                                _destroy[D](slot)
+                    var t = _push_target[FT](ctx)
+                    var h = _ov(_deps(ctx)[].overrides, _override_of[FT](ctx)).spawn(req, res, ctx, t)
+                    _ = __await h^.join_linked()
+                    _pop_target(ctx)
                 _leave(ctx)
             else:
-                _node[FT](req, res, ctx)
+                comptime if conforms_to(D, AsyncDependency):
+                    if _enter[FT](req, ctx):
+                        var d = spawn_raising(D.resolve(req))
+                        try:
+                            var value = __await d^.join_linked()
+                            _store[FT](ctx, rebind_var[FT.Value](value^))
+                            _register[FT](req, ctx, 0)
+                        except e:
+                            _fail(ctx, String(e))
+                    _leave(ctx)
+                elif _with_inputs[D]():
+                    comptime if _async_node[D]():
+                        _ = __await _walk_node_async[FT](req, res, ctx)
+                    else:
+                        if mode == 2:
+                            _ = __await _walk_node_async[FT](req, res, ctx)  # an override in its tree waits
+                        else:
+                            _node[FT](req, res, ctx)
+                else:
+                    _node[FT](req, res, ctx)
+    return 0
+
+
+@always_inline
+__async def _walk_node_async[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
+    """A dependency with inputs whose tree waits: its own dependencies
+    awaited (`_walk_async`), then its fields, then its value (an
+    `AsyncResolver`'s `resolve` in a task of its own, joined)."""
+    comptime D = FT.Dep
+    if _enter[FT](req, ctx):
+        _ = __await _walk_async[D](req, res, ctx)
+        var slot = _fill_node[FT](req, res, ctx)
+        comptime if conforms_to(D, AsyncResolver):
+            if slot != 0:
+                var d = spawn_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
+                try:
+                    var value = __await d^.join_linked()
+                    _store[FT](ctx, rebind_var[FT.Value](value^))
+                    _keep_node[FT](req, ctx, slot)
+                except e:
+                    _fail(ctx, String(e))
+                    _destroy[D](slot)
+    _leave(ctx)
     return 0
 
 
@@ -1163,10 +1264,16 @@ def _free_deps[T: AnyType](ctx: Int):
                 if not c[].retained[k]:
                     _destroy[FT.Value](c[].values[k])
                 c[].values[k] = 0
-            comptime if _with_inputs[FT.Dep]():
+            var o = _override_of[FT](ctx)
+            if o >= 0:
                 c[].scopes.append(_child_scopes[FT](ctx))
-                _free_deps[FT.Dep](ctx)
+                _ov(c[].overrides, o).free_tree(ctx)  # its replacement's tree
                 _leave(ctx)
+            else:
+                comptime if _with_inputs[FT.Dep]():
+                    c[].scopes.append(_child_scopes[FT](ctx))
+                    _free_deps[FT.Dep](ctx)
+                    _leave(ctx)
 
 
 # ----------------------------------------------------------------- cleanup
@@ -1285,8 +1392,7 @@ def _no_free(addr: Int):
     pass
 
 
-def _run_cleanup[FT: _Depending](node: Int, value: Int, ending: Int) -> String:
-    comptime D = FT.Dep
+def _run_cleanup[D: _DependencyValue](node: Int, value: Int, ending: Int) -> String:
     comptime if conforms_to(D, Cleanup):
         try:
             Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
@@ -1298,15 +1404,14 @@ def _run_cleanup[FT: _Depending](node: Int, value: Int, ending: Int) -> String:
     return String()
 
 
-def _spawn_cleanup[FT: _Depending](node: Int, value: Int, ending: Int, context: Context, error: Int) -> JoinHandle[Int]:
-    return spawn(_cleanup_task[FT](node, value, ending, context, error))
+def _spawn_cleanup[D: _DependencyValue](node: Int, value: Int, ending: Int, context: Context, error: Int) -> JoinHandle[Int]:
+    return spawn(_cleanup_task[D](node, value, ending, context, error))
 
 
-__async def _cleanup_task[FT: _Depending](node: Int, value: Int, ending: Int, context: Context, error: Int) -> Int:
+__async def _cleanup_task[D: _DependencyValue](node: Int, value: Int, ending: Int, context: Context, error: Int) -> Int:
     """An async cleanup: its `cleanup` as a task of its own (Mojo 1.2 can't
     await a raising function), joined linked (a cancellation of this task
     reaches it); its error, if any, to `error`."""
-    comptime D = FT.Dep
     comptime if conforms_to(D, AsyncCleanup):
         var t = spawn_raising(
             Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
@@ -1329,9 +1434,12 @@ def _put_error(addr: Int, var message: String):
 
 @no_inline
 def _register[FT: _Depending](req: Request, ctx: Int, node: Int):
+    _register_d[FT.Dep](req, ctx, node, FT.lifetime == "function")
+
+
+def _register_d[D: _DependencyValue](req: Request, ctx: Int, node: Int, function_scope: Bool):
     """The dependency just stored resolved: if it has a cleanup, keep its
     value (and `node`, a resolver's filled struct, when not 0) for it."""
-    comptime D = FT.Dep
     comptime if _has_cleanup[D]():
         comptime assert not (conforms_to(D, Cleanup) and conforms_to(D, AsyncCleanup)), "mojo_http.api: a dependency has one kind of cleanup, Cleanup or AsyncCleanup"
         var c = _deps(ctx)
@@ -1344,14 +1452,14 @@ def _register[FT: _Depending](req: Request, ctx: Int, node: Int):
             free_node = _destroy[D]
         _record(rec)[].hooks.append(
             _Hook(
-                FT.lifetime == "function",
+                function_scope,
                 conforms_to(D, AsyncCleanup),
                 node if node != 0 else value,
                 value,
-                _run_cleanup[FT],
-                _spawn_cleanup[FT],
+                _run_cleanup[D],
+                _spawn_cleanup[D],
                 free_node,
-                _destroy[FT.Value],
+                _destroy[D.Out],
                 False,
             )
         )
@@ -1359,12 +1467,17 @@ def _register[FT: _Depending](req: Request, ctx: Int, node: Int):
 
 @no_inline
 def _keep_node[FT: _Depending](req: Request, ctx: Int, slot: Int):
+    _keep_node_d[FT.Dep](req, ctx, slot, FT.lifetime == "function")
+
+
+@no_inline
+def _keep_node_d[D: _DependencyValue](req: Request, ctx: Int, slot: Int, function_scope: Bool):
     """An async resolver resolved: its filled struct is its cleanup's `self`
     if it has one, else freed."""
-    comptime if _has_cleanup[FT.Dep]():
-        _register[FT](req, ctx, slot)
+    comptime if _has_cleanup[D]():
+        _register_d[D](req, ctx, slot, function_scope)
     else:
-        _destroy[FT.Dep](slot)
+        _destroy[D](slot)
 
 
 def _exception_parts(message: String, mut status: Int, mut detail: String, mut fields: List[String]) -> Bool:
@@ -1751,6 +1864,349 @@ def _lifetimes_ok[T: AnyType, under_request: Bool]() -> Bool:
     return True
 
 
+
+# --------------------------------------------------------------- overrides
+#
+# `Api.override[T, U]()`, FastAPI's `app.dependency_overrides[t] = u` (the
+# rules of handoffs 59-60): every use of T resolves U instead, looked up
+# once per use (U's own dependencies are looked up in turn, but U isn't
+# replaced again), and cached under T's name with the effective graph's
+# key. U's functions are made when it is registered, as `_Override`s on the
+# Api; a request reaches them through its `_Deps` (`overrides`). When the
+# Api starts serving, the effective graph is checked (cycles, lifetimes,
+# path inputs) and a route that now waits is served async. The document
+# describes the declared graph.
+
+comptime _OvResolve = def(Request, Response, Int, Int) thin -> None
+"""The replacement, resolved without waiting: (req, res, the `_Deps`, the
+target its value goes to)."""
+comptime _OvSpawn = def(Request, Response, Int, Int) thin -> JoinHandle[Int]
+"""The replacement, resolved in a task of its own."""
+comptime _OvQuery = def(Int) thin -> Bool
+"""Something of the replacement's effective tree: (the overrides) -> it."""
+comptime _OvFree = def(Int) thin -> None
+"""The values of the replacement's own dependencies: (the `_Deps`)."""
+comptime _OvCheck = def(Int, Int, Bool, StringSpan) thin -> String
+"""The replacement's effective tree checked: (the overrides, the stack of
+replacements being expanded, under a request-scope cleanup, the route's
+path) -> a problem, or ""."""
+
+
+struct _Override(Copyable):
+    var original: StaticString
+    var replacement: StaticString
+    var resolve: _OvResolve
+    var spawn: _OvSpawn
+    var waits: _OvQuery
+    var async_cleanup: _OvQuery
+    var uses_scopes: _OvQuery
+    var has_cleanup: Bool
+    var free_tree: _OvFree
+    var check: _OvCheck
+
+    def __init__(
+        out self,
+        original: StaticString,
+        replacement: StaticString,
+        resolve: _OvResolve,
+        spawn: _OvSpawn,
+        waits: _OvQuery,
+        async_cleanup: _OvQuery,
+        uses_scopes: _OvQuery,
+        has_cleanup: Bool,
+        free_tree: _OvFree,
+        check: _OvCheck,
+    ):
+        self.original = original
+        self.replacement = replacement
+        self.resolve = resolve
+        self.spawn = spawn
+        self.waits = waits
+        self.async_cleanup = async_cleanup
+        self.uses_scopes = uses_scopes
+        self.has_cleanup = has_cleanup
+        self.free_tree = free_tree
+        self.check = check
+
+
+comptime _OverridesPtr = Pointer[List[_Override], MutUntrackedOrigin]
+
+
+def _overrides_of(req: Request) -> Int:
+    """The Api's overrides, from the request (`Api.endpoint`), or 0."""
+    var p = req.param("*overrides")
+    if p.byte_length() == 1:
+        return Int(p.unsafe_ptr())
+    return 0
+
+
+def _override_index(reg: Int, name: StaticString) -> Int:
+    var l = _OverridesPtr(unsafe_from_address=reg)
+    for k in range(len(l[])):
+        if l[][k].original == name:
+            return k
+    return -1
+
+
+def _ov(reg: Int, k: Int) -> _Override:
+    return _OverridesPtr(unsafe_from_address=reg)[][k].copy()
+
+
+def _override_of[FT: _Depending](ctx: Int) -> Int:
+    """The override of field FT's dependency, or -1."""
+    var reg = _deps(ctx)[].overrides
+    if reg == 0:
+        return -1
+    return _override_index(reg, reflect[FT.Dep].name())
+
+
+def _mode[FT: _Depending](ctx: Int) -> Int:
+    """How `_walk_async` takes field FT: 1, overridden; 2, as declared, but
+    an override in its tree waits; 0, as declared."""
+    var reg = _deps(ctx)[].overrides
+    if reg == 0:
+        return 0
+    if _override_index(reg, reflect[FT.Dep].name()) >= 0:
+        return 1
+    comptime if _with_inputs[FT.Dep]():
+        if _eff_waits_tree[FT.Dep](reg):
+            return 2
+    return 0
+
+
+# The effective graph's properties: the declared graph's, but where an
+# override applies, its replacement's.
+
+
+def _eff_waits_node[FT: _Depending](reg: Int) -> Bool:
+    var o = _override_index(reg, reflect[FT.Dep].name())
+    if o >= 0:
+        return _ov(reg, o).waits(reg)
+    return _eff_waits_d[FT.Dep](reg)
+
+
+def _eff_waits_d[D: AnyType](reg: Int) -> Bool:
+    """Whether resolving D waits."""
+    comptime if conforms_to(D, AsyncDependency) or conforms_to(D, AsyncResolver):
+        return True
+    comptime if _with_inputs[D]():
+        return _eff_waits_tree[D](reg)
+    return False
+
+
+def _eff_waits_tree[T: AnyType](reg: Int) -> Bool:
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            if _eff_waits_node[types[i]](reg):
+                return True
+    return False
+
+
+def _eff_async_cleanup_node[FT: _Depending](reg: Int) -> Bool:
+    var o = _override_index(reg, reflect[FT.Dep].name())
+    if o >= 0:
+        return _ov(reg, o).async_cleanup(reg)
+    return _eff_async_cleanup_d[FT.Dep](reg)
+
+
+def _eff_async_cleanup_d[D: AnyType](reg: Int) -> Bool:
+    """Whether an async cleanup is in D's tree, D's own included."""
+    comptime if conforms_to(D, AsyncCleanup):
+        return True
+    comptime if _with_inputs[D]():
+        return _eff_async_cleanup_tree[D](reg)
+    return False
+
+
+def _eff_async_cleanup_tree[T: AnyType](reg: Int) -> Bool:
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            if _eff_async_cleanup_node[types[i]](reg):
+                return True
+    return False
+
+
+def _eff_uses_scopes_node[FT: _Depending](reg: Int) -> Bool:
+    """`_uses_scopes`, of the effective graph."""
+    comptime if FT.scoped:
+        return True
+    var o = _override_index(reg, reflect[FT.Dep].name())
+    if o >= 0:
+        return _ov(reg, o).uses_scopes(reg)
+    return _eff_uses_scopes_d[FT.Dep](reg)
+
+
+def _eff_uses_scopes_d[D: AnyType](reg: Int) -> Bool:
+    comptime if conforms_to(D, SecurityScheme):
+        return True
+    comptime if _with_inputs[D]():
+        comptime if _has_scopes_field[D]():
+            return True
+        comptime types = reflect[D].field_types()
+        comptime for i in range(reflect[D].field_count()):
+            comptime if conforms_to(types[i], _Depending):
+                if _eff_uses_scopes_node[types[i]](reg):
+                    return True
+    return False
+
+
+def _eff_cleans_node[FT: _Depending](reg: Int) -> Bool:
+    var o = _override_index(reg, reflect[FT.Dep].name())
+    if o >= 0:
+        return _ov(reg, o).has_cleanup
+    return _has_cleanup[FT.Dep]()
+
+
+def _eff_needs_async[R: AnyType](reg: Int) -> Bool:
+    """Whether route R, with the overrides, must be served async: its
+    dependencies wait, or one has an async cleanup."""
+    return _eff_waits_tree[R](reg) or _eff_async_cleanup_tree[R](reg)
+
+
+def _eff_check_tree[T: AnyType](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+    """T's effective tree: no override cycle (a replacement whose tree
+    leads back to it), no request-scope cleanup over a function-scope one,
+    no path input missing from the route's path."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime FT = types[i]
+        comptime if conforms_to(FT, _Depending):
+            var err = String()
+            var o = _override_index(reg, reflect[FT.Dep].name())
+            if o >= 0:
+                var ov = _ov(reg, o)
+                if under_request and ov.has_cleanup and FT.lifetime == "function":
+                    return String(ov.replacement, " (overriding ", ov.original, ") has a function-scope cleanup under a request-scope one (cleaned up first)")
+                var st = Pointer[List[StaticString], MutUntrackedOrigin](unsafe_from_address=stack)
+                for k in range(len(st[])):
+                    if st[][k] == ov.replacement:
+                        return String("the override of ", ov.original, " leads back to its replacement ", ov.replacement, ": a cycle")
+                st[].append(ov.replacement)
+                err = ov.check(reg, stack, under_request or (ov.has_cleanup and FT.lifetime == "request"), path)
+                _ = st[].pop()
+            else:
+                comptime cleans = _has_cleanup[FT.Dep]()
+                if under_request and cleans and FT.lifetime == "function":
+                    return String(reflect[FT.Dep].base_name(), " has a function-scope cleanup under a request-scope one (cleaned up first)")
+                comptime if _with_inputs[FT.Dep]():
+                    err = _path_inputs_in[FT.Dep](path)
+                    if err.byte_length() == 0:
+                        err = _eff_check_tree[FT.Dep](reg, stack, under_request or (cleans and FT.lifetime == "request"), path)
+            if err.byte_length() > 0:
+                return err^
+    return String()
+
+
+def _effective_problem(check: _RouteCheck, reg: Int, path: StringSpan) -> String:
+    """A route's effective graph checked (`_eff_check_tree`), with the stack
+    of replacements on the heap (the checks append to it through its
+    address: a local's could be dropped, envelope rule 8)."""
+    var stack = unsafe_alloc[List[StaticString]](1)
+    stack.unsafe_write(List[StaticString]())
+    var err = check(reg, Int(stack), False, path)
+    _destroy[List[StaticString]](Int(stack))
+    return err^
+
+
+def _path_inputs_in[D: AnyType](path: StringSpan) -> String:
+    """D's own path inputs that `path` lacks, as a problem, or ""."""
+    comptime names = reflect[D].field_names()
+    comptime types = reflect[D].field_types()
+    comptime for i in range(reflect[D].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _PATH:
+                var name = materialize[names[i]]()
+                if String("{", name, "}") not in path and String("{", name, ":") not in path:
+                    return String(reflect[D].base_name(), ".", name, " is a path input, but ", path, " has no {", name, "}")
+    return String()
+
+
+# A replacement's functions (`_Override`), made by `Api.override[T, U]`.
+
+
+def _ov_resolve[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int):
+    """`_node`, for U, into target `t`."""
+    comptime if conforms_to(U, Dependency):
+        try:
+            _store_at[U.Out](ctx, t, rebind_var[U.Out](U.resolve(req)))
+            _register_d[U](req, ctx, 0, _function_at(ctx, t))
+        except e:
+            _fail(ctx, String(e))
+    elif conforms_to(U, SecurityScheme):
+        try:
+            _store_at[U.Out](ctx, t, rebind_var[U.Out](U.authenticate(req)))
+        except e:
+            _fail(ctx, String(e))
+    elif conforms_to(U, Inputs) or conforms_to(U, Resolver):
+        _walk[U](req, res, ctx)
+        _ = _fill_node_d[U](req, res, ctx, t)
+    else:
+        _fail(ctx, String("mojo_http.api: ", reflect[U].base_name(), " waits, but was resolved without waiting"))
+
+
+def _ov_spawn[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int) -> JoinHandle[Int]:
+    return spawn(_ov_task[U](req, res, ctx, t))
+
+
+__async def _ov_task[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int) -> Int:
+    """`_walk_async`'s field, for U, into target `t`: a task the walk joins.
+    Ints only across waits."""
+    comptime if conforms_to(U, AsyncDependency):
+        var d = spawn_raising(U.resolve(req))
+        try:
+            var value = __await d^.join_linked()
+            _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
+            _register_d[U](req, ctx, 0, _function_at(ctx, t))
+        except e:
+            _fail(ctx, String(e))
+    elif _with_inputs[U]():
+        _ = __await _walk_async[U](req, res, ctx)
+        var slot = _fill_node_d[U](req, res, ctx, t)
+        comptime if conforms_to(U, AsyncResolver):
+            if slot != 0:
+                var d = spawn_raising(Pointer[U, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
+                try:
+                    var value = __await d^.join_linked()
+                    _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
+                    _keep_node_d[U](req, ctx, slot, _function_at(ctx, t))
+                except e:
+                    _fail(ctx, String(e))
+                    _destroy[U](slot)
+    else:
+        _ov_resolve[U](req, res, ctx, t)
+    return 0
+
+
+def _ov_waits[U: _DependencyValue](reg: Int) -> Bool:
+    return _eff_waits_d[U](reg)
+
+
+def _ov_async_cleanup[U: _DependencyValue](reg: Int) -> Bool:
+    return _eff_async_cleanup_d[U](reg)
+
+
+def _ov_uses_scopes[U: _DependencyValue](reg: Int) -> Bool:
+    return _eff_uses_scopes_d[U](reg)
+
+
+def _ov_free[U: _DependencyValue](ctx: Int):
+    comptime if _with_inputs[U]():
+        _free_deps[U](ctx)
+
+
+def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+    comptime if _has_form[U]():
+        return String(reflect[U].base_name(), " has Form or File inputs: an override with them isn't supported yet")
+    comptime if _with_inputs[U]():
+        var err = _path_inputs_in[U](path)
+        if err.byte_length() > 0:
+            return err^
+        return _eff_check_tree[U](reg, stack, under_request, path)
+    return String()
+
+
 @no_inline
 def _prepare_async(req: Request, res: Response, code: Int, spool: Int) -> Int:
     """Before the dependencies: the body's outcome (`code`; 413, 408 or 400
@@ -1765,7 +2221,7 @@ def _prepare_async(req: Request, res: Response, code: Int, spool: Int) -> Int:
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
     var ctx = unsafe_alloc[_Deps](1)
-    ctx.unsafe_write(_Deps(spool))
+    ctx.unsafe_write(_Deps(spool, _overrides_of(req)))
     return Int(ctx)
 
 
@@ -3429,7 +3885,7 @@ def _security[T: AnyType](mut doc: _SecurityDoc, scopes: String):
         comptime if conforms_to(FT, _Depending):
             comptime D = FT.Dep
             var child = _merge_scopes(scopes, FT.own_scopes()) if FT.scoped else scopes.copy()
-            var key = String(reflect[D].name(), "|", _scope_key[FT](child))
+            var key = String(reflect[D].name(), "|", _scope_key_static[FT](child))
             if key not in doc.visited:
                 doc.visited.append(key^)
                 comptime if conforms_to(D, SecurityScheme):
@@ -3495,6 +3951,32 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
     return out^
 
 
+comptime _RouteCheck = def(Int, Int, Bool, StringSpan) thin -> String
+
+
+struct _ApiRoute(Copyable):
+    """A route, as `Api.start` sees it for the overrides: its router index,
+    whether it's served async, what serves it async (a synchronous one's
+    alternative), and its effective graph's check and need to wait."""
+
+    var index: Int
+    var name: StaticString
+    var path: String
+    var served_async: Bool
+    var alt: Endpoint
+    var check: _RouteCheck
+    var needs_async: _OvQuery
+
+    def __init__(out self, index: Int, name: StaticString, var path: String, served_async: Bool, alt: Endpoint, check: _RouteCheck, needs_async: _OvQuery):
+        self.index = index
+        self.name = name
+        self.path = path^
+        self.served_async = served_async
+        self.alt = alt
+        self.check = check
+        self.needs_async = needs_async
+
+
 struct Api[S: Copyable & Deinitable = NoState](App):
     """A FastAPI-shaped application (see the module docs). `S` is the
     application state that `State[S]` inputs see; each worker has its own
@@ -3520,6 +4002,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     shutdown's grace period still ends them)."""
     var _ops: List[String]
     """Three strings per route: document path, method, operation."""
+    var _overrides: List[_Override]
+    var _routes: List[_ApiRoute]
+    """What `start` needs of each route, for the overrides."""
     var _scheme_names: List[String]
     var _scheme_entries: List[String]
     """The routes' security schemes: `securitySchemes`."""
@@ -3543,6 +4028,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.max_upload = 1 << 30
         self.cleanup_timeout_ms = 10000
         self._ops = List[String]()
+        self._overrides = List[_Override]()
+        self._routes = List[_ApiRoute]()
         self._scheme_names = List[String]()
         self._scheme_entries = List[String]()
         self._schemas = Schemas()
@@ -3565,11 +4052,15 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
         comptime if not _lifetimes_ok[R, False]():
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has a request-scope cleanup that depends on a function-scope one (cleaned up first)"))
+        var index = self.router.route_count()
         comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), True, Endpoint.task[_serve_async[R]](), _eff_check_tree[R], _eff_needs_async[R]))
         else:
             comptime assert conforms_to(R, Route), "mojo_http.api: a route implements Route or AsyncRoute"
             self.router.route(method, router_pattern(path), _serve[R])
+            # Served async instead if an override in it waits (`start`).
+            self._routes.append(_ApiRoute(index, reflect[R].base_name(), String(path), False, Endpoint.task[_serve_async[R]](), _eff_check_tree[R], _eff_needs_async[R]))
         var doc = _SecurityDoc()
         _security[R](doc, String())
         comptime if R.anonymous:
@@ -3587,7 +4078,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         if _has_inputs[R]():
             self._validation = True
 
-    def _check[T: AnyType, route: Bool](self, path: StringSpan, mut bodies: Int, mut forms: Int):
+    def _check[T: AnyType, route: Bool](self, path: StringSpan, mut bodies: Int, mut forms: Int, paths: Bool = True):
         """T's inputs, then its dependencies': each default a valid value,
         a State of the Api's type, each path input in `path`; counts the
         Body and the form inputs. A dependency has no Body (not yet)."""
@@ -3620,11 +4111,11 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                     bodies += 1
                 comptime if FT.source == _PATH:
                     var name = materialize[names[i]]()
-                    if String("{", name, "}") not in path and String("{", name, ":") not in path:
+                    if paths and String("{", name, "}") not in path and String("{", name, ":") not in path:
                         abort(String("mojo_http.api: ", reflect[T].base_name(), ".", name, " is a path input, but ", path, " has no {", name, "}"))
             comptime if conforms_to(FT, _Depending):
                 comptime if _with_inputs[FT.Dep]():
-                    self._check[FT.Dep, False](path, bodies, forms)
+                    self._check[FT.Dep, False](path, bodies, forms, paths)
 
     def get[R: _RouteMetadata](mut self, path: StringSpan, *, summary: StringSpan = "", tags: StringSpan = ""):
         self.add[R]("GET", path, summary=summary, tags=tags)
@@ -3687,6 +4178,65 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     def start(mut self, worker: Int):
         self._document = self.openapi()
         self._page = swagger_page(self.title, self.openapi_url)
+        if len(self._overrides) > 0:
+            var err = self._override_problem()
+            if err.byte_length() > 0:
+                abort(String("mojo_http.api: ", err))
+            var reg = Int(Pointer(to=self._overrides))
+            for k in range(len(self._routes)):
+                ref r = self._routes[k]
+                if not r.served_async and r.needs_async(reg):
+                    self.router.set_endpoint(r.index, r.alt)
+
+    def _override_problem(self) -> String:
+        """The first problem of a route's graph with the overrides (`start`
+        stops on it), or ""."""
+        var reg = Int(Pointer(to=self._overrides))
+        for k in range(len(self._routes)):
+            ref r = self._routes[k]
+            var err = _effective_problem(r.check, reg, r.path)
+            if err.byte_length() > 0:
+                return String(r.name, " (", r.path, "), with its overrides: ", err)
+        return String()
+
+    # ------------------------------------------------------ overrides
+
+    def override[T: _DependencyValue, U: _DependencyValue](mut self):
+        """FastAPI's `app.dependency_overrides[t] = u`: every use of T (a
+        `Depends`, a `Security`, inside another dependency or another
+        replacement) resolves U instead, once per request, cached as T is.
+        U is any dependency kind with T's value type (`Out`); its inputs are
+        read and checked as usual, and its cleanup, if it has one, runs.
+        The document still describes T. Set before serving: when the Api
+        starts, the graph with the overrides is checked (no override leads
+        back to itself, no request-scope cleanup over a function-scope one),
+        and a route whose dependencies now wait is served async."""
+        comptime assert reflect[T.Out].name() == reflect[U.Out].name(), "mojo_http.api: an override's value type (Out) must be its original's"
+        var bodies = 0
+        var forms = 0
+        self._check[U, False]("", bodies, forms, paths=False)
+        var entry = _Override(
+            reflect[T].name(),
+            reflect[U].name(),
+            _ov_resolve[U],
+            _ov_spawn[U],
+            _ov_waits[U],
+            _ov_async_cleanup[U],
+            _ov_uses_scopes[U],
+            _has_cleanup[U](),
+            _ov_free[U],
+            _ov_check[U],
+        )
+        for k in range(len(self._overrides)):
+            if self._overrides[k].original == reflect[T].name():
+                self._overrides[k] = entry^
+                return
+        self._overrides.append(entry^)
+
+    def clear_overrides(mut self):
+        """FastAPI's `app.dependency_overrides.clear()`: every dependency is
+        its own again (before serving)."""
+        self._overrides.clear()
 
     def on_response(mut self, req: Request, info: ResponseInfo):
         """The server is done with a request: its request-scope cleanups
@@ -3700,6 +4250,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             req.add_param("*state", span(Int(Pointer(to=self.state)), 0))
         req.add_param("*upload", span(Int(Pointer(to=self.max_upload)), 0))
         req.add_param("*cleanup_ms", span(Int(Pointer(to=self.cleanup_timeout_ms)), 1))
+        if len(self._overrides) > 0:
+            req.add_param("*overrides", span(Int(Pointer(to=self._overrides)), 1))
         if self.openapi_url.byte_length() > 0:
             var p = req.path()
             if p == self.openapi_url:

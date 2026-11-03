@@ -188,6 +188,15 @@ struct Router(App):
         self._routes.append(_Route(m, method.byte_length(), p, n, first, count, 0, 0, ep))
         self._update_allow(p, n)
 
+    def route_count(self) -> Int:
+        """How many routes there are: the next one's index."""
+        return len(self._routes)
+
+    def set_endpoint(mut self, k: Int, ep: Endpoint):
+        """What route `k` runs (mojo_http.api's overrides: a route served
+        async once an override in it waits)."""
+        self._routes[k].endpoint = ep
+
     def _update_allow(mut self, p: Int, n: Int):
         """Recompute the `Allow` value of every route with this pattern:
         its methods, each once, with HEAD after GET, since a GET route

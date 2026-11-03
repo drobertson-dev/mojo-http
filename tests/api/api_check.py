@@ -29,6 +29,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         tests/api/fastapi_cleanup_app.py (fastapi_cleanup_expected.json):
         dependencies with yield, each request followed by the log of what
         its cleanups saw
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite overrides
+        the overrides suite: tests/api/overrides_server.mojo against
+        tests/api/fastapi_overrides_app.py (fastapi_overrides_expected.json):
+        dependency overrides, each request followed by the log
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -435,12 +439,45 @@ DIFFERENT_CLEANUP = {
     ),
 }
 
+# The overrides suite (--suite overrides): tests/api/overrides_server.mojo
+# against tests/api/fastapi_overrides_app.py (fastapi_overrides_expected.json):
+# app.dependency_overrides, each request followed by GET /log.
+OVERRIDE_REQUESTS = [
+    ("every use replaced, once", "/who?user=ana", {}),
+    ("the replacement's input missing, the original's given", "/me", {"X-Token": "t"}),
+    ("an async original replaced", "/slow", {}),
+    ("a replacement with a cleanup, at both spellings of request scope", "/faked", {}),
+    ("scopes through a replaced scope-blind dependency", "/scoped", {}),
+]
+OVERRIDE_CASES = [("start", "GET", "/log", {}, None)]
+for _name, _path, _headers in OVERRIDE_REQUESTS:
+    OVERRIDE_CASES += [(_name, "GET", _path, _headers, None), (_name + ", log", "GET", "/log", {}, None)]
+
+# The overrides suite's deliberate differences (handoff 59's response).
+DIFFERENT_OVERRIDES = {
+    "a replacement with a cleanup, at both spellings of request scope, log": (
+        {"json": {"log": ["fake:setup", "handler", "fake:exit ok"]}},
+        "Depends(plain) and Depends(plain, scope=\"request\") are one request-scope resolution, shared; FastAPI"
+        " resolves the replacement twice",
+    ),
+    "scopes through a replaced scope-blind dependency": (
+        {"json": {"text": "read,write"}},
+        "scope sensitivity comes from the effective graph: the replacement reads SecurityScopes, so each scopes asked"
+        " for gets its own resolution; FastAPI keeps the original's scope-blind key and answers read,read",
+    ),
+    "scopes through a replaced scope-blind dependency, log": (
+        {"json": {"log": ["reads:read", "reads:write"]}},
+        "the two resolutions above, one per scopes asked for",
+    ),
+}
+
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
     "deps": (DEP_CASES, "fastapi_deps_expected.json"),
     "auth": (AUTH_CASES, "fastapi_auth_expected.json"),
     "cleanup": (CLEANUP_CASES, "fastapi_cleanup_expected.json"),
+    "overrides": (OVERRIDE_CASES, "fastapi_overrides_expected.json"),
 }
 
 
@@ -568,6 +605,7 @@ def main():
             id(DEP_CASES): DIFFERENT_DEPS,
             id(AUTH_CASES): DIFFERENT_AUTH,
             id(CLEANUP_CASES): DIFFERENT_CLEANUP,
+            id(OVERRIDE_CASES): DIFFERENT_OVERRIDES,
         }.get(id(cases), DIFFERENT)
         if name in different and "--exact" not in args:
             change = different[name][0]

@@ -517,6 +517,35 @@ struct Transfer(Route):
 - **A graceful shutdown waits** for the cleanups still running, within its
   grace period.
 
+**Overrides** are FastAPI's `app.dependency_overrides`, for tests:
+
+```mojo
+var api = make_api()
+api.override[CurrentUser, FakeUser]()   # FakeUser.Out must be CurrentUser.Out
+api.clear_overrides()                   # every dependency its own again
+```
+
+- **Where:** every use of the original resolves the replacement: a
+  `Depends`, a `Security`, inside other dependencies and inside
+  replacements. It resolves once per request, cached as the original is.
+- **One lookup per use:** a replacement isn't replaced again, but its own
+  dependencies are looked up in turn.
+- **The replacement:** any dependency kind with the original's `Out`,
+  checked when it compiles. Its inputs are read and checked under their
+  own locations (the original's are no longer needed), and its cleanup, if
+  it has one, runs.
+- **Scopes:** whether a dependency's value depends on the scopes asked for
+  is taken from the graph with the overrides. A scope-blind dependency
+  replaced by one reading `SecurityScopes` resolves once per scopes.
+- **When:** set them before serving. When the Api starts, the graph with
+  the overrides is checked: no override may lead back to itself, no
+  request-scope cleanup may sit over a function-scope one, and every path
+  input must be in the route's path. A problem stops the program. A route
+  whose dependencies now wait, or have an async cleanup, is served async.
+- **The document** describes the originals, as FastAPI's does.
+- **Not yet:** a replacement with `Form` or `File` inputs, refused when the
+  Api starts.
+
 **`HTTPException(status, detail, headers=[...])`** sends those fields with
 its response, as FastAPI's `headers=` does.
 
@@ -783,6 +812,18 @@ once every cleanup has run. The cases:
 - an error raised after the response;
 - an error a cleanup would swallow.
 
+A sixth, **overrides** (`--suite overrides`, 11 requests), checks
+[tests/api/overrides_server.mojo](../tests/api/overrides_server.mojo)
+against [tests/api/fastapi_overrides_app.py](../tests/api/fastapi_overrides_app.py),
+each request again followed by `GET /log`. The cases:
+- every use replaced, once;
+- the replacement's own input missing, while the original's is given;
+- an async original replaced;
+- one lookup per use;
+- a replacement with a cleanup;
+- scopes through a replaced scope-blind dependency;
+- the document, which describes the originals.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -809,6 +850,8 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | `Authorization: Bearer` with no token, for `OAuth2PasswordBearer` | the token "" (200) | 401, as FastAPI's `HTTPBearer` answers it (None with `auto_error=False`) |
 | `security` of a route with two required schemes, or a required and an optional one | each scheme an alternative (either one would do) | the required ones ANDed, each optional one beside them: what the route enforces |
 | a dependency with `yield` that catches the error and doesn't raise again | 500 (`FastAPIError`: "Response not awaited") | the error's own response: returning from a cleanup keeps the ending |
+| an override with `yield` used as `Depends(x)` and `Depends(x, scope="request")` | resolved twice | resolved once: both are request scope |
+| a scope-blind dependency overridden by one reading `SecurityScopes`, under two `Security` uses asking for "read" and "write" | the original's scope-blind key: "read" twice | one resolution per scopes asked for: "read" and "write" |
 
 ## The same API on mojo-native-http
 
@@ -830,7 +873,8 @@ it too. What the two share, as of 2026-11-02:
 | `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
 | The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
 | `pattern` as Pydantic's regular expressions, on inputs and `Field` | yes (2026-11-03) | agreed (handoffs 59-60): the shared corpus, an engine of its own |
-| Dependency cleanup: `Cleanup`, `AsyncCleanup`, `Ending`, `CleanupContext`, `scope="function"` | yes (2026-11-03) | agreed (handoffs 59-61); its CleanupContext foundation is in |
+| Dependency cleanup: `Cleanup`, `AsyncCleanup`, `Ending`, `CleanupContext`, `scope="function"` | yes (2026-11-03) | agreed (handoffs 59-62); in |
+| Dependency overrides: `override[T, U]`, `clear_overrides` | yes (2026-11-03) | agreed (handoffs 59-60) |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -909,8 +953,8 @@ CPU per request.
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
 - **A dependency has no JSON `Body` input,** a route's body being its own.
-  And there are no dependency overrides, and no app- or router-wide
-  dependencies.
+  And there are no app- or router-wide dependencies, and an override can't
+  have `Form` or `File` inputs.
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.

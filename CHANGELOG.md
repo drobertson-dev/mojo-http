@@ -189,6 +189,19 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (finding C19, crasher c13) breaks a plain borrowed value of a
   register-passable type.
 
+**Dependency overrides** (FastAPI's `app.dependency_overrides`, [guide](docs/API.md))
+- **`Api.override[T, U]()` and `clear_overrides()`:** every use of T
+  resolves U, which may be any dependency kind with T's `Out`. That covers
+  `Depends`, `Security`, nested uses and uses inside other replacements.
+  U resolves once per request, cached under T's key; its inputs are read
+  under their own locations, and its cleanup runs. One lookup per use: a
+  replacement isn't replaced again.
+- **The effective graph** decides scope sensitivity. It is checked when
+  the Api starts (cycles, lifetimes, path inputs), and a route that now
+  waits is served async. The document describes the originals.
+- **Checked** against FastAPI by a sixth `api-check` suite (11 requests,
+  with two recorded differences), and by tests/api/test_overrides.mojo.
+
 **Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
 - **The surface:** mojo-native-http's, with handoff 55's borrowed request
   and `Int` deadline. It is `Client`, `ClientTlsConfig`, `Request`,

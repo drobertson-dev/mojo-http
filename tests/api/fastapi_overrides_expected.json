@@ -1,0 +1,375 @@
+{
+ "start": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": []
+  }
+ },
+ "every use replaced, once": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "q:ana|w2(q:ana)"
+  }
+ },
+ "every use replaced, once, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "query:setup",
+    "handler"
+   ]
+  }
+ },
+ "the replacement's input missing, the original's given": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "the replacement's input missing, the original's given, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": []
+  }
+ },
+ "an async original replaced": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "constant"
+  }
+ },
+ "an async original replaced, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "constant:setup"
+   ]
+  }
+ },
+ "a replacement with a cleanup, at both spellings of request scope": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "fake,fake"
+  }
+ },
+ "a replacement with a cleanup, at both spellings of request scope, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "fake:setup",
+    "fake:setup",
+    "handler",
+    "fake:exit ok",
+    "fake:exit ok"
+   ]
+  }
+ },
+ "scopes through a replaced scope-blind dependency": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "read,read"
+  }
+ },
+ "scopes through a replaced scope-blind dependency, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "reads:read"
+   ]
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Overrides",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/who": {
+     "get": {
+      "summary": "Read Who",
+      "operationId": "read_who_who_get",
+      "parameters": [
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/me": {
+     "get": {
+      "summary": "Read Me",
+      "operationId": "read_me_me_get",
+      "parameters": [
+       {
+        "name": "x-token",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-Token"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/slow": {
+     "get": {
+      "summary": "Read Slow",
+      "operationId": "read_slow_slow_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/faked": {
+     "get": {
+      "summary": "Read Faked",
+      "operationId": "read_faked_faked_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/scoped": {
+     "get": {
+      "summary": "Read Scoped",
+      "operationId": "read_scoped_scoped_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/log": {
+     "get": {
+      "summary": "Read Log",
+      "operationId": "read_log_log_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Log"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Log": {
+      "properties": {
+       "log": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Log"
+       }
+      },
+      "type": "object",
+      "required": [
+       "log"
+      ],
+      "title": "Log"
+     },
+     "Out": {
+      "properties": {
+       "text": {
+        "type": "string",
+        "title": "Text"
+       }
+      },
+      "type": "object",
+      "required": [
+       "text"
+      ],
+      "title": "Out"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}
