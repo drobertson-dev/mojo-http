@@ -16,3 +16,8 @@ mojo-http = "mojo_http_asgi.launcher:main"
 
 [tool.setuptools]
 packages = ["mojo_http_asgi"]
+
+[tool.setuptools.package-data]
+# The wheel's server and the license files of what it bundles
+# (scripts/package-wheel.sh); absent in a checkout.
+mojo_http_asgi = ["_server/*", "_server/licenses/**/*"]

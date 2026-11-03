@@ -41,11 +41,22 @@ build-examples = { cmd = "mkdir -p build && mojo build -I . -Xlinker -L$CONDA_PR
 build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go load generators/reference servers and the C syscall benchmark (needs go, clang)" }
 
 [feature.package.dependencies]
-# Builds the conda packages (scripts/package.sh); kept out of the default
-# environment.
+# Builds the conda package (rattler-build) and the launcher's wheel (build,
+# wheel, setuptools; delocate or auditwheel bundles the server's libraries);
+# kept out of the default environment.
 rattler-build = "==0.77.0"
+python-build = "==1.6.1"
+wheel = "==0.48.0"
+setuptools = "==84.2.0"
+
+[feature.package.target.osx-arm64.dependencies]
+delocate = "==0.13.0"
+
+[feature.package.target.linux.dependencies]
+auditwheel = "==6.8.2"
 
 [feature.package.tasks]
+package-wheel = { cmd = "sh scripts/package-wheel.sh", description = "The launcher's wheel, mojo-http-asgi, with the server and its libraries inside, for this platform, in build/wheel; then installed into a fresh uv venv and run (CPython 3.14 and 3.14t); no upload" }
 package-conda = { cmd = "sh scripts/package-conda.sh", description = "The conda package (recipe/recipe.yaml) for this platform, built by rattler-build into build/conda and tested there; no upload" }
 package = { cmd = "sh scripts/package.sh", description = "The library as precompiled Mojo packages (mojo_http, http_client, http_app .mojoc) in build/package/lib/mojo, then a consumer built outside the repository against them alone" }
 

@@ -1,11 +1,13 @@
 """Serve an ASGI application with mojo-http, from the Python environment the
 application is installed in, the way uvicorn is run:
 
-    pip install -e /path/to/mojo-http/python      # once, into that environment
+    pip install mojo-http-asgi                    # once, into that environment
     mojo-http main:app --port 8000 --workers 4
 
-The server is mojo-http's `asgi_server` program (examples/asgi_server.mojo,
-built by `pixi run build-examples`). It loads CPython as a library, so this
+The server is mojo-http's `asgi_server` program (examples/asgi_server.mojo).
+The wheel carries it, with the libraries it needs (`pixi run package-wheel`);
+an editable install from a checkout (`pip install -e python/`) uses the one
+`pixi run build-examples` builds. It loads CPython as a library, so this
 finds the running interpreter's shared libpython and replaces itself with
 the server, handing over what the bridge needs to become this interpreter
 before it imports the application: its executable, prefixes and `sys.path`
@@ -127,6 +129,8 @@ def server_program(given):
         candidates = [given]
     else:
         candidates = [os.environ.get(SERVER_ENV, "")]
+        # The wheel's own, beside its libraries.
+        candidates.append(Path(__file__).resolve().parent / "_server" / "asgi_server")
         # An editable install, from a mojo-http checkout: python/mojo_http_asgi/launcher.py.
         candidates.append(Path(__file__).resolve().parents[2] / "build" / "asgi_server")
     for candidate in candidates:
