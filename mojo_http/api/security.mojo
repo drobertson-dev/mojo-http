@@ -355,21 +355,40 @@ def _scheme_param(value: String) -> Tuple[String, String]:
     return (String(value[byte=:sp]), _py_strip(value[byte = sp + 1 :]))
 
 
-def _py_space(b: Span[UInt8, _], i: Int, back: Bool) -> Int:
-    """The length of the white space (as Python's `str.isspace`, for the
-    Latin-1 range a field holds) that ends at `i` (`back`) or starts there;
-    0 if none."""
+def _space_at(b: Span[UInt8, _], i: Int) -> Int:
+    """The length of the UTF-8 character at `i` if Python's `str.isspace`
+    takes it (3.14: the ASCII and Latin-1 ones, U+1680, U+2000-U+200A,
+    U+2028, U+2029, U+202F, U+205F, U+3000), else 0."""
     var n = len(b)
-    if back:
-        if i >= 1 and (b[i - 1] == 0x20 or (b[i - 1] >= 0x09 and b[i - 1] <= 0x0D) or (b[i - 1] >= 0x1C and b[i - 1] <= 0x1F)):
-            return 1
-        if i >= 2 and b[i - 2] == 0xC2 and (b[i - 1] == 0x85 or b[i - 1] == 0xA0):
-            return 2
+    if i >= n:
         return 0
-    if i < n and (b[i] == 0x20 or (b[i] >= 0x09 and b[i] <= 0x0D) or (b[i] >= 0x1C and b[i] <= 0x1F)):
+    var c = b[i]
+    if c == 0x20 or (c >= 0x09 and c <= 0x0D) or (c >= 0x1C and c <= 0x1F):
         return 1
-    if i + 1 < n and b[i] == 0xC2 and (b[i + 1] == 0x85 or b[i + 1] == 0xA0):
+    if c == 0xC2 and i + 1 < n and (b[i + 1] == 0x85 or b[i + 1] == 0xA0):
         return 2
+    if i + 2 < n:
+        var c1 = b[i + 1]
+        var c2 = b[i + 2]
+        if c == 0xE1 and c1 == 0x9A and c2 == 0x80:
+            return 3
+        if c == 0xE2 and c1 == 0x80 and ((c2 >= 0x80 and c2 <= 0x8A) or c2 == 0xA8 or c2 == 0xA9 or c2 == 0xAF):
+            return 3
+        if c == 0xE2 and c1 == 0x81 and c2 == 0x9F:
+            return 3
+        if c == 0xE3 and c1 == 0x80 and c2 == 0x80:
+            return 3
+    return 0
+
+
+def _py_space(b: Span[UInt8, _], i: Int, back: Bool) -> Int:
+    """The length of the white space (as Python's `str.isspace`) that starts
+    at `i`, or with `back`, ends there; 0 if none."""
+    if not back:
+        return _space_at(b, i)
+    for w in range(1, 4):
+        if i - w >= 0 and _space_at(b, i - w) == w:
+            return w
     return 0
 
 

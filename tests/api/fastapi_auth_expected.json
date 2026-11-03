@@ -67,6 +67,25 @@
    ]
   }
  },
+ "token, Unicode spaces between scopes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "access_token": "ana",
+   "token_type": "bearer",
+   "scopes": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e​f",
+    "g"
+   ],
+   "grant_type": null
+  }
+ },
  "token, strict without grant": {
   "status": 422,
   "content-type": "application/json",

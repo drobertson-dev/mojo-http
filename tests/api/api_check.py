@@ -302,6 +302,8 @@ AUTH_CASES = [
     ("token, another grant", "POST", "/token", FORM, "username=ana&password=pw&grant_type=client"),
     ("token, password grant", "POST", "/token", FORM, "username=ana&password=pw&grant_type=password"),
     ("token, missing", "POST", "/token", FORM, "password=pw"),
+    ("token, Unicode spaces between scopes", "POST", "/token", FORM,
+     "username=ana&password=pw&scope=a%E2%80%83b%E2%80%AFc%E3%80%80d%C2%A0e%E2%80%8Bf%0Ag"),
     ("token, strict without grant", "POST", "/token/strict", FORM, "username=ana&password=pw"),
     ("token, strict", "POST", "/token/strict", FORM, "grant_type=password&username=ana&password=pw"),
     ("oauth, none", "GET", "/oauth", {}, None),

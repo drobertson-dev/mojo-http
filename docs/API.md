@@ -639,7 +639,7 @@ A third suite, **deps** (`--suite deps`, 22 requests), checks
 
 It compares `WWW-Authenticate` and `X-` fields too.
 
-A fourth, **auth** (`--suite auth`, 43 requests), checks
+A fourth, **auth** (`--suite auth`, 44 requests), checks
 [tests/api/auth_server.mojo](../tests/api/auth_server.mojo) against
 [tests/api/fastapi_auth_app.py](../tests/api/fastapi_auth_app.py):
 - every scheme: missing, malformed, another scheme, case and spaces;
