@@ -446,11 +446,17 @@ def test_post_content_length_and_chunked() raises:
         server.port(),
         "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nContent-Length: 3\r\n\r\n",
     )
+    # So is a folded trailer line: a server refuses folds (RFC 9112 5.2).
+    var r4 = run_exchange(
+        server.port(),
+        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nX-A: 1\r\n folded\r\n\r\n",
+    )
     server.stop()
     _ = server.join()
     assert_equal(body_of(r1), "body")
     assert_equal(body_of(r2), "abcdefg")
     assert_true(r3.startswith("HTTP/1.1 400 "), r3)
+    assert_true(r4.startswith("HTTP/1.1 400 "), r4)
     assert_true(r2.find("Content-Length: 7\r\n") != -1, r2)
 
 

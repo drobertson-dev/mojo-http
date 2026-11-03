@@ -695,15 +695,17 @@ def _response_case(rng):
     fields = []
     for _ in range(rng.randint(0, 3)):
         fields.append(rng.choice(["X-A: 1", "Server: test", "Set-Cookie: a=b", "X-Empty:", "X-Spaces:  v  ",
-                                  "Content-Type: text/plain; charset=utf-8", "X-Obs: caf\xe9"]))
+                                  "Content-Type: text/plain; charset=utf-8", "X-Obs: caf\xe9", "X-Fold: a\r\n b",
+                                  "X-Fold-Empty:\r\n\tv"]))
     framing = rng.random()
     tail = b""
     if framing < 0.4:
         n = len(body) if rng.random() < 0.85 else len(body) + rng.choice([-1, 1, 5])
-        fields.append(rng.choice([f"Content-Length: {n}", f"content-length:{n}", f"Content-Length: {n}, {n}"]))
+        fields.append(rng.choice([f"Content-Length: {n}", f"content-length:{n}", f"Content-Length: {n}, {n}",
+                                  f"Content-Length:\r\n {n}"]))
         payload = body
     elif framing < 0.75:
-        fields.append(rng.choice(["Transfer-Encoding: chunked", "transfer-encoding: Chunked"]))
+        fields.append(rng.choice(["Transfer-Encoding: chunked", "transfer-encoding: Chunked", "Transfer-Encoding:\r\n chunked"]))
         payload = b""
         rest = body
         while rest:
@@ -711,7 +713,7 @@ def _response_case(rng):
             ext = rng.choice(["", ";a=b", ";q=\"x\""]) if rng.random() < 0.2 else ""
             payload += f"{k:x}{ext}\r\n".encode() + rest[:k] + b"\r\n"
             rest = rest[k:]
-        payload += b"0\r\n" + (b"X-Trailer: t\r\n" if rng.random() < 0.2 else b"") + b"\r\n"
+        payload += b"0\r\n" + rng.choice([b"", b"", b"", b"X-Trailer: t\r\n", b"X-Trailer: t\r\n folded\r\n Content-Length: 9\r\n"]) + b"\r\n"
     else:
         payload = body
     if rng.random() < 0.15:
@@ -775,6 +777,24 @@ def _one_length(hexvalue):
     return parts[0].encode().hex() if len(set(parts)) == 1 else hexvalue
 
 
+_FORBIDDEN_TRAILERS = (b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer", b"expect",
+                       b"upgrade", b"authorization", b"proxy-authorization", b"content-encoding", b"content-type",
+                       b"content-range")
+
+
+def _forbidden_trailer(data):
+    """Whether a trailer section (after the last-chunk) starts a line with
+    a field the client refuses there (mojo_http/http/parser.mojo)."""
+    at = data.find(b"\r\n0\r\n")
+    if at < 0:
+        return False
+    for line in data[at + 5:].split(b"\r\n"):
+        name = line.split(b":", 1)[0].lower()
+        if b":" in line and not line[:1].isspace() and name in _FORBIDDEN_TRAILERS:
+            return True
+    return False
+
+
 def fuzz_response(oracle, rng, n, seed):
     """Responses as the outbound client reads them, whole and in pieces,
     against h11 (the client side of a connection that closes after them)."""
@@ -804,6 +824,9 @@ def fuzz_response(oracle, rng, n, seed):
                 continue
             if ours["why"].startswith("a bare LF") and re.search(rb"(?<!\r)\n", heads):
                 f.known["a bare LF ending a head line: h11 takes it; this client refuses it, as mojo-native-http does (RFC 9112 2.2 allows either)"] += 1
+                continue
+            if ours["why"] == "malformed chunked body" and _forbidden_trailer(data):
+                f.known["a framing, routing, control, auth or content field as a trailer: h11 takes it; this client refuses it, as mojo-native-http does (RFC 9110 6.5.1)"] += 1
                 continue
             if ours["why"] == "both Transfer-Encoding and Content-Length":
                 f.known["both Transfer-Encoding and Content-Length: h11 lets Transfer-Encoding win; this client refuses them (RFC 9112 6.1: ought to be an error, a smuggling sign)"] += 1

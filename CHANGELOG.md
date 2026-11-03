@@ -154,8 +154,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - **A worker-local pool:** 16 connections, 2 idle per origin, 30 s idle;
   dead ones are dropped before reuse.
 - **Responses:** length, chunked and until-close framing, interim
-  responses skipped, obsolete folds unfolded (RFC 9112 5.2), CRLF line
-  endings only.
+  responses skipped, obsolete folds unfolded (RFC 9112 5.2) in fields and
+  trailers, CRLF line endings only.
 - **HTTPS:** a TLS 1.3 client written in Mojo, to mojo-native-http's
   profile. The certificate is always verified (chain, dates, purpose, DNS
   or IP name). It has X25519, AES-128-GCM or ChaCha20-Poly1305, ECDSA or
@@ -164,7 +164,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - **Deadlines and cancellation;** nothing that failed on a reused
   connection is sent again.
 - **Checked** against h11 by a fuzz target, and by mojo-native-http's
-  wire harness against Python ssl and OpenSSL servers (90 cases, and two
+  wire harness against Python ssl and OpenSSL servers (118 cases, and two
   public sites).
 - **The runtime gains `wait_notice_until`,** a cross-thread wait with a
   deadline.

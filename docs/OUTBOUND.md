@@ -66,7 +66,10 @@ struct FetchUpstream(AsyncRoute):
      HEAD, 204 and 304 have no body.
    - **Trailers:** chunked bodies use the server's decoder. Trailers are
      checked as field lines and dropped, and a framing, routing, control,
-     auth or content field among them is refused (RFC 9110 6.5.1).
+     auth or content field among them is refused (RFC 9110 6.5.1). A
+     folded trailer line continues the field before it, so
+     `X-Test: yes` folded onto ` Content-Length: 500` is one field, not a
+     length (the server refuses folds in a request's trailers).
    - **Interim responses** (1xx) are skipped, up to 16; a 101 is refused.
    - **Refused, as mojo-native-http refuses them** (RFC 9110 allows
      either):
@@ -76,7 +79,10 @@ struct FetchUpstream(AsyncRoute):
      9112 2.2 allows taking one; both cores refuse it, as agreed after
      handoff 56).
    - **An obsolete line fold** is unfolded into one space, as RFC 9112
-     5.2 asks of a user agent.
+     5.2 asks of a user agent, before framing is worked out
+     (`Content-Length:` folded onto ` 5` is a length of 5). The 8 KiB
+     line limit is the unfolded field's. A fold with no field before it
+     is refused.
 4. **The connection goes back to the pool** when the response was read
    to its end, its framing allows reuse, and no bytes followed it. A
    request that fails on a reused connection isn't sent again.
@@ -110,6 +116,11 @@ profile is mojo-native-http's:
   default paths. No AIA fetching, no revocation checks.
 - **ALPN** offers `http/1.1`. A server may leave it out, but not choose
   another protocol.
+- **Records:** a record's legacy version is ignored, as RFC 8446 5.1 asks
+  (its header is still authenticated). Dummy ChangeCipherSpec records
+  (one byte, 01) are dropped, however many, from the ClientHello to the
+  server's Finished, even inside a fragmented handshake message (RFC 8446
+  5). One goes out before our Finished (compatibility mode, D.4).
 - **After the handshake:** KeyUpdate both ways (ours before 2^24
   records). Session tickets are checked for form and dropped, 32 at most.
 - **Refused, so the call fails:** TLS 1.2 and older, a HelloRetryRequest,
@@ -169,31 +180,41 @@ curl http://127.0.0.1:8090/upstream
 
 - **`pixi run outbound-check`** runs mojo-native-http's wire harness
   ([tests/client/outbound_check.py](../tests/client/outbound_check.py),
-  adapted) against
+  theirs at `b0ceb8c`, only its source digests changed) against
   [tests/client/client_driver.mojo](../tests/client/client_driver.mojo),
-  which takes the native driver's command line and prints its output. Its
-  fixtures are independent: Python's `ssl` (OpenSSL) servers with
+  which takes the native driver's command line and prints its output, and
+  [tests/client/borrow_driver.mojo](../tests/client/borrow_driver.mojo).
+  Its fixtures are independent: Python's `ssl` (OpenSSL) servers with
   certificates generated per run, and an OpenSSL server in C
   ([tests/client/openssl_server.c](../tests/client/openssl_server.c)).
-  All 90 local cases pass, and with `--external` two public sites:
+  All 118 local cases pass, and with `--external` two public sites:
   - **each of the HTTP cases twice,** in the clear and over TLS: reuse,
     fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304,
-    interim responses, folds, EOF- and close-delimited bodies, stale
+    interim responses, EOF- and close-delimited bodies, stale
     connections, extra bytes, every malformed response, the body bound,
     both deadlines, cancellation with recovery, closing an active client,
     pool capacity, idle expiry, no pooling, origin isolation, numeric
     hosts;
+  - **folds:** in ordinary fields, in Content-Length, Transfer-Encoding
+    and Connection, in an interim response and in a trailer, sent a byte
+    at a time; refused when orphaned, malformed or past the line limit;
   - **certificates:** wrong host, expired, untrusted, client-only, a
     missing intermediate (refused); RSA and P-384 (taken);
-  - **TLS itself:** a TLS 1.2 server, a tampered record and a bare TCP
-    EOF (refused); OpenSSL asking for a KeyUpdate, and ChaCha20 only;
+  - **TLS itself:** a TLS 1.2 server, a tampered record, a changed record
+    header and a bare TCP EOF (refused); another legacy record version,
+    a ChangeCipherSpec before the ServerHello, three after it; OpenSSL
+    asking for a KeyUpdate, and ChaCha20 only;
   - **addresses:** IPv6 both ways, and `localhost` reaching the IPv4
     server when another listens on the IPv6 port;
   - **the portable example** over HTTPS, its connection pooled;
+  - **a borrowed request** (the borrow driver, both ways): sent twice on
+    one connection, its body grown between, and still the caller's; a
+    temporary request; deadlines 0, -2 and the least Int failing at once;
+    another worker's call and a closed client refused;
   - **`--external`:** www.google.com and aws.amazon.com, with the system's
     roots.
 
-  It passes with the driver built under ASAN too.
+  It passes with the drivers built under ASAN too.
 
 - **Unit tests:** `tests/client/` covers the messages, lookups, and calls
   against this server. Those include pooling, chunked bodies, HEAD, a
@@ -208,7 +229,8 @@ curl http://127.0.0.1:8090/upstream
 - **`pixi run fuzz --target response`** reads generated responses as this
   client does, whole and in pieces, and compares with h11. The responses
   span each framing, interim responses, folds, bare LFs, early EOF,
-  trailing data and mutated heads. On 20,000 (seed 11) they agree, apart
+  trailing data and mutated heads, with folds in ordinary and framing
+  fields and in trailers. On 40,000 (seeds 12 and 13) they agree, apart
   from these differences:
 
 | Response | h11 | This client |
@@ -221,4 +243,5 @@ curl http://127.0.0.1:8090/upstream
 | Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response, as mojo-native-http does |
 | Transfer-Encoding's case | lowers it | keeps fields as sent |
 | a bare LF ending a head line | takes it | refuses it, as mojo-native-http does (RFC 9112 2.2 allows either) |
+| a framing, routing, control, auth or content field as a trailer | takes it | refuses it, as mojo-native-http does (RFC 9110 6.5.1) |
 | a folded line | keeps the first line's trailing white space | joins with one space (both allowed) |

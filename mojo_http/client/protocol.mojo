@@ -335,6 +335,8 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
             if i == 0 or b[i - 1] != 0x0D:
                 # RFC 9112 2.2 lets a recipient take one; neither core does.
                 return (-ERR_HTTP_CLIENT, 0, String("a bare LF in the response head (lines end in CRLF)"))
+            if i + 1 < n and (b[i + 1] == 0x20 or b[i + 1] == 0x09) and last_line > 0:
+                continue  # a fold: the field's line goes on, and so does its limit
             last_line = i + 1
         elif i - last_line >= MAX_LINE:
             return (-ERR_HTTP_LIMIT, 0, String("a response line past the client's limit"))

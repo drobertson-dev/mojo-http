@@ -5,6 +5,7 @@
 
 from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 
+from mojo_http.client.client import read_response
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import (
     ERR_HTTP_CLIENT,
@@ -154,10 +155,42 @@ def test_response_errors() raises:
         many += String("x-", i, ": v\r\n")
     assert_equal(head(many + "\r\n")[0], -ERR_HTTP_LIMIT)
     assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 9000, "\r\n\r\n"))[0], -ERR_HTTP_LIMIT)  # a long line
+    # The limit is the field's, unfolded.
+    assert_equal(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 8100, "\r\n ", "b" * 100, "\r\n\r\n"))[0], -ERR_HTTP_LIMIT)
+    assert_true(head(String("HTTP/1.1 200 OK\r\nx: ", "a" * 4000, "\r\n ", "b" * 4000, "\r\n\r\n"))[0] > 0)
     var long_head = String("HTTP/1.1 200 OK\r\n")
     for _ in range(40):
         long_head += String("x-long: ", "a" * 1000, "\r\n")
     assert_equal(head(long_head + "\r\n")[0], -ERR_HTTP_LIMIT)
+
+
+def _read(text: String) -> String:
+    """status|body, or "failed: why", read whole and byte by byte (the same
+    either way)."""
+    var out = List[String]()
+    for piece in [1 << 20, 1]:
+        var o = read_response(text.as_bytes(), False, 1 << 20, piece)
+        if o.is_success():
+            var r = o.take_value()
+            out.append(String(r.status, "|", String(StringSlice(unsafe_from_utf8=Span(r.body)))))
+        else:
+            out.append(String("failed: ", o.error.message))
+    if out[0] != out[1]:
+        return String(out[0], " / ", out[1])
+    return out[0]
+
+
+def test_folded_trailers() raises:
+    """A response's trailer section with obsolete folds: unfolded into the
+    field before (RFC 9112 5.2), so a continuation that looks like a
+    framing field isn't one. Forbidden names, orphan continuations and
+    control bytes stay refused."""
+    var start = String("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n")
+    assert_equal(_read(start + "X-Test: yes\r\n folded\r\n Content-Length: 500\r\n\r\n"), "200|hello")
+    assert_equal(_read(start + "X-A: 1\r\n\tb\r\nX-B: 2\r\n\r\n"), "200|hello")
+    assert_true(_read(start + " orphan\r\n\r\n").startswith("failed: malformed chunked"))
+    assert_true(_read(start + "Content-Length: 5\r\n folded\r\n\r\n").startswith("failed: malformed chunked"))
+    assert_true(_read(start + "X-A: 1\r\n b\x01c\r\n\r\n").startswith("failed: malformed chunked"))
 
 
 def test_outcome() raises:

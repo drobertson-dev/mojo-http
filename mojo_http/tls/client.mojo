@@ -141,7 +141,6 @@ struct TlsClient(Movable):
     var content: Array[UInt8, 160]
     var peer_key: Int
     """The certificate's `EVP_PKEY`, until its CertificateVerify."""
-    var ccs: Bool
     var tickets: Int
 
     def __init__(out self, store: Int, host: String, var ip: List[UInt8]):
@@ -169,7 +168,6 @@ struct TlsClient(Movable):
         self.mac = Array[UInt8, MAX_HASH](fill=0)
         self.content = Array[UInt8, 160](fill=0)
         self.peer_key = 0
-        self.ccs = False
         self.tickets = 0
 
     def __deinit__(deinit self):
@@ -701,11 +699,10 @@ def _record(t: _Ptr, mut dest: List[UInt8], mut filled: Int) -> Bool:
     var kind = outer
     var count = length
     if outer == CT_CHANGE_CIPHER_SPEC:
-        # Once, between the ServerHello and the server's Finished.
-        var expected = t[].state > _WAIT_SERVER_HELLO and t[].state < _OPEN and not t[].ccs
-        if not expected or t[].hs.readable() > 0 or length != 1 or _byte(content) != 1:
+        # Dropped, however many, from our ClientHello to the server's
+        # Finished (RFC 8446 5), even inside a fragmented handshake message.
+        if t[].state >= _OPEN or length != 1 or _byte(content) != 1:
             return _bad(t, "an unexpected ChangeCipherSpec")
-        t[].ccs = True
         t[].rx.consume(HEADER_LEN + length)
         return True
     if t[].read.active():

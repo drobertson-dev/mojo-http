@@ -203,12 +203,34 @@ def test_server_hello_taken() raises:
     assert_equal(_feed(t, plain), ERR_TLS_CLIENT)
     assert_equal(tls_why(t), "an unprotected TLS record after the ServerHello")
     tls_client_free(t)
-    # The compatibility ChangeCipherSpec is taken after it, once.
+    # Dummy ChangeCipherSpecs are dropped, however many, before the
+    # ServerHello, after it, and inside a fragmented handshake message
+    # (RFC 8446 5). A record's legacy version is ignored (5.1).
     var u = _new()
-    assert_equal(_feed(u, _server_hello(u)), 0)
     var ccs: List[UInt8] = [20, 3, 3, 0, 1, 1]
     assert_equal(_feed(u, ccs), 0)
-    assert_equal(_feed(u, ccs), ERR_TLS_CLIENT)
+    var sh2 = _server_hello(u)
+    sh2[1] = 3
+    sh2[2] = 1
+    var head = List[UInt8](Span(sh2)[:5])
+    var first = head.copy()
+    first[4] = 20
+    first.extend(Span(sh2)[5:25])
+    var rest = head.copy()
+    var k = len(sh2) - 25
+    rest[3] = UInt8(k >> 8)
+    rest[4] = UInt8(k & 0xFF)
+    rest.extend(Span(sh2)[25:])
+    first[3] = 0
+    assert_equal(_feed(u, first), 0)
+    assert_equal(_feed(u, ccs), 0)  # between the two pieces
+    assert_equal(_feed(u, ccs), 0)
+    assert_equal(_feed(u, rest), 0)
+    assert_equal(_feed(u, ccs), 0)
+    assert_equal(_feed(u, ccs), 0)
+    assert_equal(_feed(u, ccs), 0)
+    var bad_ccs: List[UInt8] = [20, 3, 3, 0, 1, 2]
+    assert_equal(_feed(u, bad_ccs), ERR_TLS_CLIENT)
     tls_client_free(u)
 
 
@@ -238,8 +260,8 @@ def test_server_hello_refused() raises:
     t = _new()
     cases.append((_refusal(t, List[UInt8]("HTTP/1.1 400 Bad Request\r\n\r\n".as_bytes())), "isn't TLS"))
     t = _new()
-    var ccs: List[UInt8] = [20, 3, 3, 0, 1, 1]
-    cases.append((_refusal(t, ccs), "unexpected ChangeCipherSpec"))
+    var ccs2: List[UInt8] = [20, 3, 3, 0, 2, 1, 1]
+    cases.append((_refusal(t, ccs2), "unexpected ChangeCipherSpec"))
     t = _new()
     var big: List[UInt8] = [22, 3, 3, 0x40, 0x01]
     cases.append((_refusal(t, big), "over the size limit"))

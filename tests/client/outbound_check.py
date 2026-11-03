@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Independent raw HTTP/OpenSSL-backed TLS fixtures for the outbound client.
 
-Adapted from mojo-native-http 820e37f (scripts/test-outbound.py, Apache
+Copied from mojo-native-http b0ceb8c (scripts/test-outbound.py, Apache
 License 2.0), the shared wire harness of handoff 55's outbound contract
 (its docs/OUTBOUND-CONTRACT.md). It drives tests/client/client_driver.mojo,
-which takes the native driver's command line and prints its output.
-
-Changes here:
-- `--plain`: the plain-HTTP cases only (none of the HTTPS ones,
-  certificates, OpenSSL or the tampering relay);
-- `fold` expects the response, unfolded (RFC 9112 5.2 asks a client to
-  unfold; agreed after handoff 56, native to follow), not an error;
-- the source digests name this repository's files.
+which takes the native driver's command line and prints its output; and
+optionally tests/client/borrow_driver.mojo (`--borrow-binary`), this core's
+equivalent of theirs. The one change: the source digests name this
+repository's files.
 
     pixi run outbound-check     (scripts/outbound-check.sh builds and runs it)"""
 
@@ -238,7 +234,7 @@ class Server:
                 )
                 path = target.split(b"?", 1)[0].decode()
                 close = False
-                fragment = False
+                fragment = 0
                 if path in ("/stall", "/slow-body") and b"recovery=1" not in target:
                     if path == "/slow-body":
                         c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nh")
@@ -249,7 +245,7 @@ class Server:
                 wire = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
                 if path == "/chunk":
                     wire = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x="a\\"b"\r\nhe\r\n3\r\nllo\r\n0\r\nX-Final: yes\r\n\r\n'
-                    fragment = True
+                    fragment = 3
                 elif path == "/binary":
                     wire = (
                         b"HTTP/1.1 200 OK\r\nContent-Length: 256\r\nX-Bytes: \xff\xfe\r\n\r\n"
@@ -305,8 +301,38 @@ class Server:
                 elif path == "/bad-transfer":
                     wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
                     close = True
-                elif path == "/fold":
-                    wire = b"HTTP/1.1 200 OK\r\nX-Test: yes\r\n folded\r\nContent-Length: 0\r\n\r\n"
+                elif path in ("/fold", "/fold-fragmented"):
+                    wire = b"HTTP/1.1 200 OK\r\nX-Test: yes \t\r\n \tfolded\r\nX-Bytes:\r\n \xff\r\nContent-Length: 0\r\n\r\n"
+                    fragment = 1 if path.endswith("fragmented") else 0
+                elif path == "/fold-length":
+                    wire = b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 5\r\n\r\nhello"
+                    fragment = 1
+                elif path == "/fold-transfer":
+                    wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Test: yes\r\n folded\r\n Content-Length: 500\r\n\r\n"
+                    fragment = 1
+                elif path == "/fold-connection":
+                    wire = b"HTTP/1.1 200 OK\r\nConnection:\r\n close\r\nContent-Length: 5\r\n\r\nhello"
+                    close = True
+                elif path == "/fold-interim":
+                    wire = b"HTTP/1.1 100 Continue\r\nX-Test: yes\r\n folded\r\n\r\n" + wire
+                    fragment = 1
+                elif path == "/fold-orphan":
+                    wire = b"HTTP/1.1 200 OK\r\n orphan\r\nContent-Length: 0\r\n\r\n"
+                    close = True
+                elif path == "/fold-bad-length":
+                    wire = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n 2\r\n\r\nhello"
+                    close = True
+                elif path == "/fold-limit":
+                    wire = b"HTTP/1.1 200 OK\r\nX-Long: " + b"a" * 8100 + b"\r\n " + b"b" * 100 + b"\r\nContent-Length: 0\r\n\r\n"
+                    close = True
+                elif path == "/fold-orphan-trailer":
+                    wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n orphan\r\n\r\n"
+                    close = True
+                elif path == "/fold-bad-trailer":
+                    wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Test: yes\r\n bad\x01\r\n\r\n"
+                    close = True
+                elif path == "/bare-cr":
+                    wire = b"HTTP/1.1 200 OK\r\nX-Test: bad\rcr\r\nContent-Length: 0\r\n\r\n"
                     close = True
                 elif path == "/lf":
                     wire = b"HTTP/1.1 200 OK\nContent-Length: 0\n\n"
@@ -337,8 +363,8 @@ class Server:
                     wire = b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
                     close = True
                 if fragment:
-                    for i in range(0, len(wire), 3):
-                        c.sendall(wire[i : i + 3])
+                    for i in range(0, len(wire), fragment):
+                        c.sendall(wire[i : i + fragment])
                         time.sleep(0.0002)
                 else:
                     c.sendall(wire)
@@ -383,8 +409,8 @@ def main():
     parser.add_argument("--external", action="store_true")
     parser.add_argument("--app-binary", type=pathlib.Path)
     parser.add_argument("--fetch-binary", type=pathlib.Path)
+    parser.add_argument("--borrow-binary", type=pathlib.Path)
     parser.add_argument("--openssl-server", type=pathlib.Path)
-    parser.add_argument("--plain", action="store_true", help="plain HTTP only")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     certificates(args.out)
@@ -458,13 +484,12 @@ def main():
     try:
         # Force the first candidate to collide with another IPv6 listener.
         # localhost must still reach the authenticated IPv4 TLS fixture.
-        if not args.plain:
-            occupied = server(ipv6=True)
-            guarded = server(tls=True, _port_hint=occupied.port)
-            assert guarded.port != occupied.port
-            run("localhost-family-port-collision", [guarded.url("/fixed")], repeats=2)
-            assert occupied.accepted == 0 and guarded.accepted == 1
-        for tls in (False,) if args.plain else (False, True):
+        occupied = server(ipv6=True)
+        guarded = server(tls=True, _port_hint=occupied.port)
+        assert guarded.port != occupied.port
+        run("localhost-family-port-collision", [guarded.url("/fixed")], repeats=2)
+        assert occupied.accepted == 0 and guarded.accepted == 1
+        for tls in (False, True):
             s = server(tls=tls)
             prefix = "tls" if tls else "plain"
             rows, _ = run(prefix + "-reuse", [s.url("/fixed")], repeats=3)
@@ -493,7 +518,15 @@ def main():
             run(prefix + "-204", [s.url("/204")], body=b"", repeats=2)
             run(prefix + "-304", [s.url("/304")], body=b"", repeats=2)
             run(prefix + "-informational", [s.url("/info")])
-            run(prefix + "-fold", [s.url("/fold")], body=b"")
+            for path in ("fold", "fold-fragmented", "fold-length", "fold-transfer", "fold-interim"):
+                body = b"" if path in ("fold", "fold-fragmented") else b"hello"
+                rows, _ = run(prefix + "-" + path, [s.url("/" + path)], repeats=2, body=body)
+                assert [r[6] for r in rows] == ["0", "1"]
+                if not body:
+                    assert all(r[8] == "255" for r in rows), rows
+            rows, _ = run(prefix + "-fold-connection", [s.url("/fold-connection")], repeats=2, pause=80)
+            assert all(r[6] == "0" for r in rows)
+
             for path in ("eof", "close", "stale", "extra"):
                 rows, _ = run(
                     prefix + "-" + path, [s.url("/" + path)], repeats=2, pause=80
@@ -506,6 +539,12 @@ def main():
                 "bad-chunk",
                 "bad-trailer",
                 "bad-transfer",
+                "fold-orphan",
+                "fold-bad-length",
+                "fold-limit",
+                "fold-orphan-trailer",
+                "fold-bad-trailer",
+                "bare-cr",
                 "lf",
                 "204-length",
                 "too-large",
@@ -587,56 +626,55 @@ def main():
                     expected="ERROR",
                     body=None,
                 )
-        if not args.plain:
-            v6 = server(ipv6=True, tls=True)
-            run("IPv6-HTTPS", [v6.url("/fixed", host="[::1]")], repeats=2)
+        v6 = server(ipv6=True, tls=True)
+        run("IPv6-HTTPS", [v6.url("/fixed", host="[::1]")], repeats=2)
         v6plain = server(ipv6=True)
         run("IPv6-HTTP", [v6plain.url("/fixed", host="[::1]")], repeats=2)
-        if not args.plain:
-            for cert in (
-                "wrong-host",
-                "expired",
-                "untrusted",
-                "client-only",
-                "missing-intermediate",
-            ):
-                s = server(tls=True, cert=cert)
-                run("reject-cert-" + cert, [s.url("/fixed")], expected="ERROR", body=None)
-                assert not s.requests
-            for cert in ("rsa", "p384"):
-                s = server(tls=True, cert=cert)
-                run("accept-cert-" + cert, [s.url("/fixed")], repeats=2)
-            s = server(tls=True, tls12=True)
-            run("reject-TLS12", [s.url("/fixed")], expected="ERROR", body=None)
+        for cert in (
+            "wrong-host",
+            "expired",
+            "untrusted",
+            "client-only",
+            "missing-intermediate",
+        ):
+            s = server(tls=True, cert=cert)
+            run("reject-cert-" + cert, [s.url("/fixed")], expected="ERROR", body=None)
             assert not s.requests
-            if args.openssl_server:
-                for mode in ("update", "chacha"):
-                    with (args.out / ("openssl-" + mode + ".log")).open("w") as log:
-                        proc = subprocess.Popen(
-                            [
-                                str(args.openssl_server.resolve()),
-                                str(args.out / "valid.pem"),
-                                str(args.out / "valid.key"),
-                                mode,
-                            ],
-                            stdout=subprocess.PIPE,
-                            stderr=log,
-                            text=True,
+        for cert in ("rsa", "p384"):
+            s = server(tls=True, cert=cert)
+            run("accept-cert-" + cert, [s.url("/fixed")], repeats=2)
+        s = server(tls=True, tls12=True)
+        run("reject-TLS12", [s.url("/fixed")], expected="ERROR", body=None)
+        assert not s.requests
+        if args.openssl_server:
+            for mode in ("update", "chacha"):
+                with (args.out / ("openssl-" + mode + ".log")).open("w") as log:
+                    proc = subprocess.Popen(
+                        [
+                            str(args.openssl_server.resolve()),
+                            str(args.out / "valid.pem"),
+                            str(args.out / "valid.key"),
+                            mode,
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=log,
+                        text=True,
+                    )
+                    try:
+                        port = int(proc.stdout.readline())
+                        rows, _ = run(
+                            "openssl-" + mode,
+                            [f"https://localhost:{port}/fixed"],
+                            repeats=2,
                         )
-                        try:
-                            port = int(proc.stdout.readline())
-                            rows, _ = run(
-                                "openssl-" + mode,
-                                [f"https://localhost:{port}/fixed"],
-                                repeats=2,
-                            )
-                            assert rows[1][6] == "1"
-                            assert proc.wait(timeout=4) == 0
-                        finally:
-                            if proc.poll() is None:
-                                proc.terminate()
-                                proc.wait(timeout=3)
-            # A raw relay corrupts authenticated TLS bytes from an independent server.
+                        assert rows[1][6] == "1"
+                        assert proc.wait(timeout=4) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+        # A raw relay corrupts authenticated TLS bytes from an independent server.
+        for variant in ("tampered-record", "legacy-version", "early-ccs", "repeated-ccs", "authenticated-header"):
             upstream = server(tls=True)
             relay = socket.socket()
             relay.bind(("127.0.0.1", 0))
@@ -676,12 +714,25 @@ def main():
 
                         changed = False
                         while True:
-                            head = exact(5)
+                            head = bytearray(exact(5))
                             body = bytearray(exact(int.from_bytes(head[3:5], "big")))
-                            if head[0] == 23 and not changed:
-                                body[-1] ^= 1
-                                changed = True
+                            if not changed:
+                                if head[0] == 22 and variant == "legacy-version":
+                                    head[1:3] = b"\x7f\x17"
+                                    changed = True
+                                elif head[0] == 22 and variant == "early-ccs":
+                                    downstream.sendall(b"\x14\x03\x03\x00\x01\x01")
+                                    changed = True
+                                elif head[0] == 23 and variant in ("tampered-record", "authenticated-header"):
+                                    if variant == "tampered-record":
+                                        body[-1] ^= 1
+                                    else:
+                                        head[2] ^= 1
+                                    changed = True
                             downstream.sendall(head + body)
+                            if head[0] == 22 and variant == "repeated-ccs" and not changed:
+                                downstream.sendall(b"\x14\x03\x03\x00\x01\x01" * 3)
+                                changed = True
                 except (OSError, EOFError) as e:
                     relay_errors.append(type(e).__name__)
 
@@ -689,15 +740,32 @@ def main():
             relay_thread.start()
             try:
                 run(
-                    "reject-tampered-TLS-record",
+                    "TLS-relay-" + variant,
                     [f"https://localhost:{relay.getsockname()[1]}/fixed"],
-                    expected="ERROR",
-                    body=None,
+                    expected="ERROR" if variant in ("tampered-record", "authenticated-header") else "OK",
+                    body=None if variant in ("tampered-record", "authenticated-header") else b"hello",
                 )
-                assert not upstream.requests
+                if variant in ("tampered-record", "authenticated-header"):
+                    assert not upstream.requests
+                else:
+                    assert len(upstream.requests) == 1
             finally:
                 relay.close()
                 relay_thread.join(4)
+        if args.borrow_binary:
+            record["borrow_binary_sha256"] = hashlib.sha256(args.borrow_binary.read_bytes()).hexdigest()
+            for tls in (False, True):
+                upstream = server(tls=tls)
+                result = subprocess.run([str(args.borrow_binary.resolve()), str((args.out / "ca.pem").resolve()), upstream.url("/post")],
+                                        capture_output=True, text=True, timeout=15)
+                assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+                assert upstream.accepted == 1 and len(upstream.requests) == 3, upstream.requests
+                assert [request["body_hex"] for request in upstream.requests] == [
+                    "owned-雪".encode().hex() + "ff", "owned-雪".encode().hex() + "fffe", ""], upstream.requests
+                name = "borrowed-request-deadlines-" + ("HTTPS" if tls else "HTTP")
+                record["cases"].append({"name": name, "stdout": result.stdout, "stderr": result.stderr,
+                                        "requests": upstream.requests, "upstream_connections": upstream.accepted})
+                print("PASS", name, flush=True)
         if args.fetch_binary:
             record["fetch_binary_sha256"] = hashlib.sha256(
                 args.fetch_binary.read_bytes()
@@ -825,7 +893,7 @@ def main():
         ]
         record["source_sha256"] = {
             str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for folder in ("http_client", "mojo_http/client", "tests/client")
+            for folder in ("http_client", "mojo_http/client", "mojo_http/tls", "tests/client")
             for p in (ROOT / folder).rglob("*")
             if p.is_file()
         }

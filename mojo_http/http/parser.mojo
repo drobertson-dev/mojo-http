@@ -641,7 +641,13 @@ def _forbidden_trailer(name: List[UInt8]) -> Bool:
 
 struct ChunkedDecoder(Movable):
     """Incremental in-place decoder: data bytes are moved down to form one
-    contiguous body starting at `dst`; framing bytes are dropped."""
+    contiguous body starting at `dst`; framing bytes are dropped.
+
+    Trailer lines are checked as field lines, then dropped. A line
+    beginning with white space, an obsolete fold, is refused, unless
+    `unfold` (the outbound client's responses: RFC 9112 5.2 asks a user
+    agent to unfold). Then it continues the field before it, checked as
+    part of its value."""
 
     var state: Int
     var remaining: Int
@@ -653,8 +659,9 @@ struct ChunkedDecoder(Movable):
     var name: List[UInt8]
     """That name, in lower case (checked against `_FORBIDDEN_TRAILERS`)."""
     var trailers: Int
+    var unfold: Bool
 
-    def __init__(out self):
+    def __init__(out self, unfold: Bool = False):
         self.state = _CH_SIZE
         self.remaining = 0
         self.size_digits = 0
@@ -663,6 +670,7 @@ struct ChunkedDecoder(Movable):
         self.trailer_name = 0
         self.name = List[UInt8]()
         self.trailers = 0
+        self.unfold = unfold
 
     def reset(mut self):
         self.state = _CH_SIZE
@@ -754,6 +762,11 @@ struct ChunkedDecoder(Movable):
                 if c == CR:
                     self.state = _CH_FINAL_LF
                     i += 1
+                elif self.unfold and (c == SP or c == HTAB):
+                    if self.trailers == 0:
+                        return -400  # a continuation of nothing
+                    self.state = _CH_TRAILER_LINE
+                    self.trailer_name = -1  # more of the last field's value
                 else:
                     self.trailers += 1
                     if self.trailers > _MAX_TRAILERS:

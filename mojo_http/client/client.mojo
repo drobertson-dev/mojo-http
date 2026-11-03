@@ -249,7 +249,7 @@ struct _Call(Movable):
         self.framing = FRAME_NONE
         self.body_start = 0
         self.pos = 0
-        self.chunk = ChunkedDecoder()
+        self.chunk = ChunkedDecoder(unfold=True)
         self.interim = 0
         self.response = Response()
 
