@@ -473,6 +473,25 @@
    ]
   }
  },
+ "embed=True in a dependency, the member null": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_type",
+     "loc": [
+      "body",
+      "n"
+     ],
+     "msg": "Input should be a valid integer",
+     "input": null
+    }
+   ]
+  }
+ },
  "a body dependency used twice: one body": {
   "status": 200,
   "content-type": "application/json",
@@ -517,6 +536,37 @@
      }
     }
    ]
+  }
+ },
+ "malformed JSON first: before dependencies and other inputs": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      9
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Expecting value"
+     }
+    }
+   ]
+  }
+ },
+ "a well-formed body: the dependency refuses": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "refused"
   }
  },
  "openapi": {
@@ -940,6 +990,55 @@
          "application/json": {
           "schema": {
            "$ref": "#/components/schemas/XY"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/guarded": {
+     "post": {
+      "summary": "Guarded",
+      "operationId": "guarded_guarded_post",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Q"
+        }
+       }
+      ],
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Named"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/N"
           }
          }
         }

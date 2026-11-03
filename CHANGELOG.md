@@ -205,7 +205,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   - an optional model's field is untitled;
   - a body alone is titled after its input;
   - a request body says `required` only when it is (forms too).
-- **Checked** against FastAPI by a seventh `api-check` suite (28
+- **Malformed JSON is checked first,** before any dependency, as FastAPI
+  parses the body first: its error is the 422's only one.
+- **Checked** against FastAPI by a seventh `api-check` suite (31
   requests, one recorded difference).
 
 **Dependency overrides** (FastAPI's `app.dependency_overrides`, [guide](docs/API.md))

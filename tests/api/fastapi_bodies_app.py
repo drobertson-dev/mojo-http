@@ -12,7 +12,7 @@ fastapi_bodies_expected.json is this one's answers.
 
 from typing import Annotated
 
-from fastapi import Body, Depends, FastAPI
+from fastapi import Body, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI(title="Bodies")
@@ -152,6 +152,15 @@ def twice_outer(i: Annotated[str, Depends(twice_inner)]) -> str:
 @app.post("/twice")
 def twice(i: Annotated[str, Depends(twice_inner)], o: Annotated[str, Depends(twice_outer)]) -> XY:
     return XY(x=i, y=o)
+
+
+def refuse() -> str:
+    raise HTTPException(401, "refused")
+
+
+@app.post("/guarded")
+def guarded(r: Annotated[str, Depends(refuse)], q: int, item: Named) -> N:
+    return N(n=q)
 
 
 @app.post("/counted")

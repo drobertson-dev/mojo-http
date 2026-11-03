@@ -416,6 +416,9 @@ struct ListItems(Route):
 - **Order:** a route's dependencies resolve depth-first, in field order,
   before the route's own inputs are read.
 - **Errors:**
+  - A malformed JSON body is checked first, as FastAPI parses the body
+    before anything else: its error is the only one, and no dependency
+    runs.
   - A dependency whose inputs (or whose own dependencies) fail doesn't
     resolve. Its errors join the 422 ahead of the route's own, which come
     by source: path, query, header, cookie, then the body's. This is
@@ -852,7 +855,7 @@ each request again followed by `GET /log`. The cases:
 - scopes through a replaced scope-blind dependency;
 - the document, which describes the originals.
 
-A seventh, **bodies** (`--suite bodies`, 28 requests), checks
+A seventh, **bodies** (`--suite bodies`, 31 requests), checks
 [tests/api/bodies_server.mojo](../tests/api/bodies_server.mojo) against
 [tests/api/fastapi_bodies_app.py](../tests/api/fastapi_bodies_app.py). The
 cases:
@@ -863,7 +866,8 @@ cases:
 - a scalar body, alone and embedded;
 - an optional member, and an optional body alone;
 - one body name in two dependencies, of one type or two;
-- `embed=True` on a scalar in a dependency;
+- `embed=True` on a scalar in a dependency, its member null too;
+- malformed JSON before a dependency that would refuse;
 - a body dependency used twice;
 - `embed=True` alone;
 - the document's `Body_` schemas.

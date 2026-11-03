@@ -8,7 +8,7 @@
 
 from std.sys import argv
 
-from mojo_http.api import Api, Body, Depends, Resolver, Route, serve
+from mojo_http.api import Api, Body, Depends, HTTPException, Query, Resolver, Route, serve
 
 
 @fieldwise_init
@@ -240,6 +240,25 @@ struct Twice(Route):
         return XY(self.i.value.copy(), self.o.value.copy())
 
 
+struct Refuser(Resolver):
+    comptime Out = String
+
+    def resolve(self) raises -> String:
+        raise HTTPException(401, "refused")
+
+
+struct Guarded(Route):
+    """Malformed JSON is the only error, before its dependency runs."""
+
+    comptime Out = N
+    var r: Depends[Refuser]
+    var q: Query[Int]
+    var item: Body[Named]
+
+    def handle(self) raises -> N:
+        return N(self.q.value)
+
+
 struct ReadCounted(Route):
     comptime Out = Counted
     var c: Depends[CountDep]
@@ -272,5 +291,6 @@ def main() raises:
     api.post[DupTypes]("/dup-types")
     api.post[ScalarEmbed]("/scalar-embed")
     api.post[Twice]("/twice")
+    api.post[Guarded]("/guarded")
     api.post[ReadCounted]("/counted")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

@@ -523,8 +523,11 @@ BODY_CASES = [
     ("one name in two dependencies of two types", "POST", "/dup-types", JSON, '{"item": {"name": "n"}}'),
     ("embed=True in a dependency, a scalar", "POST", "/scalar-embed", JSON, '{"n": 3}'),
     ("embed=True in a dependency, sent bare", "POST", "/scalar-embed", JSON, "3"),
+    ("embed=True in a dependency, the member null", "POST", "/scalar-embed", JSON, '{"n": null}'),
     ("a body dependency used twice: one body", "POST", "/twice", JSON, '{"name": "n"}'),
     ("a body dependency used twice, invalid", "POST", "/twice", JSON, '{"item": {"name": "n"}}'),
+    ("malformed JSON first: before dependencies and other inputs", "POST", "/guarded?q=x", JSON, '{"name": '),
+    ("a well-formed body: the dependency refuses", "POST", "/guarded?q=x", JSON, '{"name": "n"}'),
 ]
 
 # The bodies suite's deliberate differences.

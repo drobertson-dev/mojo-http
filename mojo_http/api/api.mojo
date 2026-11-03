@@ -730,6 +730,8 @@ def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) ->
     through its address (a local's stores could be dropped: the envelope's
     rule 8)."""
     var ctx = Int(Pointer(to=deps))
+    if _json_bodied[R](deps.overrides):
+        _check_json_body(req, ctx)
     _walk[R](req, res, ctx)
     return _conclude[R](req, res, ctx)
 
@@ -744,7 +746,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
-    var ctx = _prepare_async(req, res, code, spool, _embedded_for[R](_overrides_of(req)))
+    var ctx = _prepare_async(req, res, code, spool, _embedded_for[R](_overrides_of(req)), _json_bodied[R](_overrides_of(req)))
     if ctx != 0:
         _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
@@ -821,6 +823,9 @@ struct _Deps(Movable):
     """The Api's overrides (a `List[_Override]`'s address), or 0."""
     var embed: Bool
     """The route's body is embedded: each body input reads its member."""
+    var halted: Bool
+    """The JSON body is malformed (checked before any dependency, as FastAPI
+    parses it first): nothing more resolves, and its error is the 422's."""
     var body_bad: Bool
     """The embedded body was malformed, and has been reported."""
     var t_names: List[StaticString]
@@ -845,6 +850,7 @@ struct _Deps(Movable):
         self.overrides = overrides
         self.embed = embed
         self.body_bad = False
+        self.halted = False
         self.t_names = List[StaticString]()
         self.t_keys = List[String]()
         self.t_function = List[Bool]()
@@ -1004,7 +1010,7 @@ def _enter[FT: _Depending](req: Request, ctx: Int) -> Bool:
     var scopes = _child_scopes[FT](ctx)
     var key = _scope_key[FT](ctx, scopes)
     c[].scopes.append(scopes^)
-    if c[].failed:
+    if c[].failed or c[].halted:
         return False
     if req.context().cancelled():
         c[].failed = True
@@ -1132,7 +1138,7 @@ def _fill_node_d[D: _DependencyValue](req: Request, res: Response, ctx: Int, t: 
     fails again here without repeating their errors. Its value goes to
     target `t` (a replacement's, its original's place)."""
     var c = _deps(ctx)
-    if c[].failed:
+    if c[].failed or c[].halted:
         return 0
     var seen = -1
     for k in range(len(c[].checked)):
@@ -2347,7 +2353,7 @@ def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, pa
 
 
 @no_inline
-def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bool) -> Int:
+def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bool, bodied: Bool) -> Int:
     """Before the dependencies: the body's outcome (`code`; 413, 408 or 400
     for one that failed, FastAPI's 400 for a form past its limits). The
     address of a `_Deps`, or 0 when the request is answered already, or the
@@ -2361,6 +2367,8 @@ def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bo
         return 0
     var ctx = unsafe_alloc[_Deps](1)
     ctx.unsafe_write(_Deps(spool, _overrides_of(req), embed))
+    if bodied:
+        _check_json_body(req, Int(ctx))
     return Int(ctx)
 
 
@@ -2370,6 +2378,13 @@ def _conclude[R: _RouteMetadata](req: Request, res: Response, ctx: Int) -> Int:
     `handle`; or once the request is answered (a dependency's error, or the
     422), 0; or ERR_CANCELLED when the client left."""
     var c = _deps(ctx)
+    if c[].halted and not req.context().cancelled():
+        _free_deps[R](ctx)
+        res.status(422)
+        var detail = detail_json(c[].errors)
+        _note(req, Ending(True, False, 422, detail.copy(), False))
+        _send_json(res, detail)
+        return 0
     if c[].failed or req.context().cancelled():
         _free_deps[R](ctx)
         if req.context().cancelled():
@@ -3694,6 +3709,44 @@ def _embedded[R: AnyType]() -> Bool:
         return G.get_or_create_ptr()[].embed
     except:
         return False
+
+
+def _json_bodied[R: AnyType](reg: Int) -> Bool:
+    """Whether route R's tree, with the overrides, has a JSON body input."""
+    comptime if _has_body[R]():
+        return True
+    return reg != 0 and _eff_has_body_tree[R](reg)
+
+
+@no_inline
+def _check_json_body(req: Request, ctx: Int):
+    """A JSON body's syntax, before any dependency resolves, as FastAPI
+    parses the body first: malformed (or not UTF-8), its one error is the
+    422's, and nothing else is read (`halted`). An empty body is left to
+    its inputs (missing, or None)."""
+    var whole = req.body_bytes()
+    var b = whole
+    if len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF:
+        b = whole[3:]
+    if len(whole) == 0:
+        return
+    var c = _deps(ctx)
+    try:
+        _ = StringSlice(from_utf8=b)
+    except:
+        var r = JsonReader("", "body")
+        r.fail("Invalid UTF-8")
+        c[].errors.append(r.invalid())
+        c[].halted = True
+        c[].body_bad = True
+        return
+    var r = JsonReader(span(Int(b.unsafe_ptr()), len(b)), "body")
+    r.skip()
+    r.finish()
+    if r.fatal:
+        c[].errors.append(r.invalid())
+        c[].halted = True
+        c[].body_bad = True
 
 
 def _from_member[T: AnyType](req: Request, name: StringSpan, ctx: Int, mut errors: List[String], addr: Int):
