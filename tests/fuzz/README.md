@@ -21,6 +21,7 @@ pixi run fuzz --target json --iterations 20000 --seed 7
 | `json` | a JSON request body, as the server reads it (`_body_bytes`) | FastAPI itself (`TestClient`), with tests/fuzz/fuzz_app.py's model |
 | `base64` | HTTPBasic's credentials, decoded (`b64decode`) | Python's `base64.b64decode`, not strict, as FastAPI calls it |
 | `response` | a response as the outbound client reads it, whole and in pieces (`read_response`) | h11, as a client whose connection closes after it |
+| `regex` | `pattern=`'s engine (mojo_http/api/regex.mojo): random patterns (some with syntax noise) compiled, then random inputs matched, by both its matchers | Pydantic (pydantic-core's Rust regex) |
 
 [oracle.mojo](oracle.mojo) answers for mojo_http (one command per line on
 stdin); [fuzz.py](fuzz.py) generates the inputs, asks both sides, and

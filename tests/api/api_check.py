@@ -137,6 +137,17 @@ INPUT_CASES = [
     ("login, multipart", "POST", "/login", MULTIPART, multipart(username="bo", password="y")),
     ("login, percent and plus", "POST", "/login", FORM, "username=a%20b+c&password=x&remember=maybe"),
     ("login, too long", "POST", "/login", FORM, "username=" + "u" * 21 + "&password=x"),
+    ("codes, valid", "GET", "/codes?code=AB123&slug=a-1&word=%CE%B1%CE%B2&anything=x", {"X-Tag": "t_1"}, None),
+    ("codes, missing", "GET", "/codes", {}, None),
+    ("codes, too short: length before pattern", "GET", "/codes?code=AB12", {}, None),
+    ("codes, patterns broken", "GET", "/codes?code=ab123&slug=A_B&word=abc", {"X-Tag": "a-b"}, None),
+    ("codes, (?i) and a script", "GET", "/codes?code=ZZ999&word=%CE%91%CE%92%CE%93", {}, None),
+    ("codes, $ is the end of the text", "GET", "/codes?code=AB123%0A", {}, None),
+    ("codes, the empty pattern", "GET", "/codes?code=AB123&anything=%F0%9F%98%80", {}, None),
+    ("tagged", "POST", "/tagged", JSON, '{"code":"AB","inner":{"slug":"abc"},"items":[{"slug":"x"},{}]}'),
+    ("tagged, nested patterns broken", "POST", "/tagged", JSON, '{"code":"ab","inner":{"slug":"ABC"},"items":[{"slug":"ok"},{"slug":"NO"}]}'),
+    ("tagged, null skips the pattern", "POST", "/tagged", JSON, '{"code":"AB","inner":{"slug":null}}'),
+    ("tagged, too short: length before pattern", "POST", "/tagged", JSON, '{"code":"a","inner":{}}'),
     ("agent, defaults", "GET", "/agent", {"User-Agent": None}, None),
     ("agent, over the limit", "GET", "/agent", {"X-Count": "11", "User-Agent": "t"}, None),
     ("agent, Latin-1 header", "GET", "/agent", {"User-Agent": "caf\xe9"}, None),
@@ -221,7 +232,21 @@ INPUT_CASES = [
 ]
 
 # The inputs suite's deliberate differences.
+def _inputs_document(want):
+    """An empty pattern is a pattern: `pattern=""` is documented, as
+    Pydantic documents `Field(pattern="")` (handoff 60)."""
+    for p in want["json"]["paths"]["/codes"]["get"]["parameters"]:
+        if p["name"] == "anything":
+            p["schema"]["pattern"] = ""
+    return want
+
+
 DIFFERENT_INPUTS = {
+    "openapi": (
+        _inputs_document,
+        "a parameter's pattern=\"\" is documented (\"pattern\": \"\"), as Pydantic documents Field(pattern=\"\"); "
+        "FastAPI's Query drops a falsy pattern (`pattern or regex`), validation and document alike",
+    ),
     "upload, text instead of a file": (
         {"json": {"detail": [{"type": "value_error", "loc": ["body", "file"],
                               "msg": "Value error, Expected UploadFile, received text", "input": "just text"}]}},

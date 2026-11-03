@@ -125,7 +125,8 @@ from .rules import (
     is_choice,
     is_int_choice,
     matches,
-    supported_pattern,
+    pattern_refusal,
+    NO_PATTERN,
 )
 from .types import (
     Date,
@@ -180,7 +181,7 @@ trait Input:
 @fieldwise_init
 struct Path[
     T: Copyable & Deinitable, *, ge: Int = _LOW, gt: Int = _LOW, le: Int = _HIGH, lt: Int = _HIGH,
-    min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
 ](Checked, Copyable, Input):
     """The path parameter named like the field: `/items/{item_id}`."""
 
@@ -200,7 +201,7 @@ struct Path[
 @fieldwise_init
 struct Query[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
 ](Checked, Copyable, Input):
     """The query parameter named like the field (its last value, or all of
     them for a `List`)."""
@@ -221,7 +222,7 @@ struct Query[
 @fieldwise_init
 struct Header[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
 ](Checked, Copyable, Input):
     """The request field named like the field, with `-` for `_`
     (`user_agent` reads User-Agent). Its bytes are read as Latin-1, as
@@ -243,7 +244,7 @@ struct Header[
 @fieldwise_init
 struct Cookie[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
 ](Checked, Copyable, Input):
     """The cookie named like the field, from the Cookie field as Starlette
     reads it (the last of a repeated name; a quoted value unquoted)."""
@@ -264,7 +265,7 @@ struct Cookie[
 @fieldwise_init
 struct Form[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = _LOW, gt: Int = _LOW,
-    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = "",
+    le: Int = _HIGH, lt: Int = _HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
     format: StaticString = "",
 ](Checked, Copyable, Input):
     """The form field named like the field, from an
@@ -2134,8 +2135,8 @@ def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, n
             if n > FT.longest:
                 errors.append(length_error(False, FT.longest, _loc(where, name, -1), quote(text)))
                 return
-        comptime if FT.matching.byte_length() > 0:
-            if not matches(FT.matching, text):
+        comptime if FT.matching != NO_PATTERN:
+            if not matches[FT.matching](text):
                 errors.append(pattern_error(FT.matching, _loc(where, name, -1), quote(text)))
 
 
@@ -2538,7 +2539,7 @@ def _parameters[R: AnyType](source: Int, mut s: Schemas, mut out: String, mut se
             comptime if FT.source == _PATH or FT.source == _QUERY or FT.source == _HEADER or FT.source == _COOKIE:
                 if FT.source == source:
                     var name = materialize[names[i]]()
-                    var shown = header_name(name) if source == _HEADER else name
+                    var shown = header_name(name) if source == _HEADER else String(name)
                     var where = "path" if source == _PATH else (
                         "query" if source == _QUERY else ("header" if source == _HEADER else "cookie")
                     )
@@ -2869,9 +2870,10 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             comptime if conforms_to(FT, Input) and conforms_to(FT, Checked):
                 comptime if FT.source == _FORM or FT.source == _FILE:
                     forms += 1
-                comptime if FT.matching.byte_length() > 0:
-                    if not supported_pattern(FT.matching):
-                        abort(String("mojo_http.api: ", reflect[T].base_name(), ".", materialize[names[i]](), "'s pattern \"", FT.matching, "\" isn't a literal (with ^ and $): not supported yet"))
+                comptime if FT.matching != NO_PATTERN:
+                    var why = pattern_refusal[FT.matching]()
+                    if why.byte_length() > 0:
+                        abort(String("mojo_http.api: ", reflect[T].base_name(), ".", materialize[names[i]](), "'s pattern \"", FT.matching, "\" is refused, as Pydantic refuses it: ", why))
                 comptime if FT.fallback != NO_DEFAULT:
                     # The default is read when the input is absent: it must
                     # be a valid value of the input's type.

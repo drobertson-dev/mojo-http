@@ -274,3 +274,37 @@ def pick(priority: Priority, level: Annotated[Literal[1, 2], Query()] = 1):
 @app.post("/tasks", response_model=Task, summary="Create Task")
 def create_task(task: Task):
     return task
+
+
+class Codes(BaseModel):
+    code: str
+    slug: Optional[str] = None
+    word: str
+    anything: str
+    tag: str
+
+
+@app.get("/codes", response_model=Codes, summary="Read Codes")
+def read_codes(
+    code: Annotated[str, Query(min_length=5, pattern=r"^[A-Z]{2}\d{3}$")],
+    slug: Annotated[Optional[str], Query(pattern=r"^[a-z0-9-]+$")] = None,
+    word: Annotated[str, Query(pattern=r"(?i)^\p{Greek}+$|^ok$")] = "ok",
+    anything: Annotated[str, Query(pattern="")] = "",
+    x_tag: Annotated[str, Header(pattern=r"^\w+$")] = "none",
+):
+    return Codes(code=code, slug=slug, word=word, anything=anything, tag=x_tag)
+
+
+class Inner(BaseModel):
+    slug: Optional[str] = Field(default=None, pattern=r"^[a-z]+$")
+
+
+class Tagged(BaseModel):
+    code: str = Field(min_length=2, pattern=r"^[A-Z]+$")
+    inner: Inner
+    items: list[Inner] = Field(default=[])
+
+
+@app.post("/tagged", response_model=Tagged, summary="Create Tagged")
+def create_tagged(tagged: Tagged):
+    return tagged

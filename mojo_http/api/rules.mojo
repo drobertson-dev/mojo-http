@@ -3,7 +3,12 @@ constraints (FastAPI's and Pydantic's, for inputs and `Field`), enums
 (`Enum`, `OneOf`, `IntEnum`, `IntOneOf`) and string-keyed objects (`Map`)."""
 
 from std.collections import Dict
+from std.ffi import _Global
 
+from .regex import Regex, compile_regex
+
+comptime NO_PATTERN = "\x00no pattern"
+"""A `pattern` that isn't one (`pattern=""` is one: it matches everything)."""
 comptime NO_DEFAULT = "\x00no default"
 """A `default` that isn't one: then the value is required, unless it is an
 `Optional` (None)."""
@@ -28,44 +33,39 @@ trait Checked:
     comptime below: Int
     comptime shortest: Int
     comptime longest: Int
-    comptime matching: StaticString = ""
-    """A string's `pattern`: for now a literal, `^` and `$` anchoring it
-    (`supported_pattern`)."""
+    comptime matching: StaticString = NO_PATTERN
+    """A string's `pattern`: Pydantic's regular expressions, searched for
+    (`matches`). `pattern=""` is a pattern too, matching everything."""
     comptime schema_format: StaticString = ""
     """A form field's `format` in the document (`"password"`)."""
 
 
-def supported_pattern(pattern: StringSpan) -> Bool:
-    """Whether `matches` handles `pattern`: a literal, with no regex
-    syntax, optionally anchored by a leading `^` and a trailing `$`."""
-    var b = pattern.as_bytes()
-    var start = 1 if len(b) > 0 and b[0] == 0x5E else 0
-    var end = len(b) - 1 if len(b) > start and b[len(b) - 1] == 0x24 else len(b)
-    for i in range(start, end):
-        var c = b[i]
-        if c == 0x2E or c == 0x5E or c == 0x24 or c == 0x2A or c == 0x2B or c == 0x3F or c == 0x28 or c == 0x29:
-            return False
-        if c == 0x5B or c == 0x5D or c == 0x7B or c == 0x7D or c == 0x7C or c == 0x5C:
-            return False
-    return True
+def _compile[p: StaticString]() -> Regex:
+    return compile_regex(p)
 
 
-def matches(pattern: StringSpan, text: StringSpan) -> Bool:
-    """Whether `text` matches a `supported_pattern` as a regex search does:
-    anywhere, at its start (`^`), its end (`$`), or exactly (both)."""
-    var b = pattern.as_bytes()
-    var start = len(b) > 0 and b[0] == 0x5E
-    var s = 1 if start else 0
-    var end = len(b) > s and b[len(b) - 1] == 0x24
-    var literal = String(pattern[byte = s : len(b) - (1 if end else 0)])
-    var t = String(text)
-    if start and end:
-        return t == literal
-    if start:
-        return t.startswith(literal)
-    if end:
-        return t.endswith(literal)
-    return literal in t
+def matches[pattern: StaticString](text: StringSpan) -> Bool:
+    """Whether `text` matches `pattern` as Pydantic's engine does: a
+    search (mojo_http/api/regex.mojo). The pattern is compiled once per
+    process, then shared (each pattern its own global)."""
+    comptime G = _Global["mojo_http.regex:" + pattern, _compile[pattern]]
+    try:
+        return G.get_or_create_ptr()[].search(text)
+    except:
+        return False
+
+
+def pattern_refusal[pattern: StaticString]() -> String:
+    """Why Pydantic would refuse `pattern` at schema build (and so does
+    this layer, when the route is added), or ""."""
+    comptime G = _Global["mojo_http.regex:" + pattern, _compile[pattern]]
+    try:
+        ref r = G.get_or_create_ptr()[]
+        if r.ok:
+            return String()
+        return String("too large for this engine: " if r.size else "", r.message)
+    except:
+        return String("can't compile it")
 
 
 trait ModelField(Checked):
@@ -76,7 +76,7 @@ trait ModelField(Checked):
 
 struct Field[
     T: Copyable & Deinitable, *, default: StaticString = NO_DEFAULT, ge: Int = LOW, gt: Int = LOW,
-    le: Int = HIGH, lt: Int = HIGH, min_length: Int = -1, max_length: Int = -1,
+    le: Int = HIGH, lt: Int = HIGH, min_length: Int = -1, max_length: Int = -1, pattern: StaticString = NO_PATTERN,
 ](Copyable, ModelField):
     """A model's field with Pydantic's `Field(...)`: a default, constraints,
     or both. Mojo's struct fields can't have defaults, so the field's type
@@ -100,6 +100,7 @@ struct Field[
     comptime below = Self.lt
     comptime shortest = Self.min_length
     comptime longest = Self.max_length
+    comptime matching = Self.pattern
     var value: Self.T
 
     @implicit

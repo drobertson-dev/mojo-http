@@ -145,6 +145,20 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   or a FastAPI application. For the test application, the generated
   server publishes FastAPI's document exactly.
 
+**Patterns** (`pattern=` on inputs and on a model's `Field`, [guide](docs/API.md))
+- **Pydantic's regular expressions:** Rust's `regex` crate as
+  pydantic-core bundles it. That means search semantics, Unicode classes,
+  properties and scripts, class set operations, flags, and the special
+  word boundaries; the patterns Pydantic refuses are refused when the
+  route is added.
+- **The engine** is Mojo (mojo_http/api/regex.mojo): regex-syntax's
+  grammar, a lazy DFA, and an NFA simulation it falls back on. Linear
+  time; each pattern compiled once per process.
+- **Checked** against Pydantic by a shared corpus generated from it, with
+  Unicode tables taken from the crate it bundles (tests/regex, 8,831
+  rows), by a fuzz target (45,000 random patterns), and by the inputs
+  suite against FastAPI.
+
 **Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
 - **The surface:** mojo-native-http's, with handoff 55's borrowed request
   and `Int` deadline. It is `Client`, `ClientTlsConfig`, `Request`,

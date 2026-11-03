@@ -128,7 +128,11 @@ def input_params(schema, where, model=False):
             if not isinstance(v, int) or isinstance(v, bool):
                 raise Unsupported(f"{where}: {key} {v!r} (bounds are integers)")
             params.append(f"{name}={v}")
-    for key in ("pattern", "multipleOf", "format"):
+    if "pattern" in inner:
+        # Pydantic's regular expressions, as the API layer takes them
+        # (mojo_http/api/regex.mojo); a pattern it refuses stops the server.
+        params.append(f"pattern={json.dumps(inner['pattern'], ensure_ascii=False)}")
+    for key in ("multipleOf", "format"):
         if key in inner and not (key == "format" and inner[key] in FORMATS):
             raise Unsupported(f"{where}: {key} {inner[key]!r}")
     return params

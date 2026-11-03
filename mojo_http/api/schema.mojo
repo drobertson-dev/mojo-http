@@ -3,6 +3,8 @@ reflection, named components for models, and the Swagger UI page. The
 output follows FastAPI's (Pydantic v2's schemas), so tools that read a
 FastAPI document read this one."""
 
+from std.os import abort
+
 from .json import (
     K_BOOL,
     K_CHOICE,
@@ -25,7 +27,7 @@ from .json import (
     parse_int,
     quote,
 )
-from .rules import HIGH, LOW, NO_DEFAULT, Checked, Choice, IntChoice, ModelField, StrMap
+from .rules import HIGH, LOW, NO_DEFAULT, NO_PATTERN, Checked, Choice, IntChoice, ModelField, StrMap, pattern_refusal
 
 
 struct Schemas(Copyable):
@@ -138,7 +140,10 @@ def constraint_keys[FT: Checked, V: AnyType]() -> String:
             out += String(',"minLength":', FT.shortest)
         comptime if FT.longest >= 0:
             out += String(',"maxLength":', FT.longest)
-        comptime if FT.matching.byte_length() > 0:
+        comptime if FT.matching != NO_PATTERN:
+            var why = pattern_refusal[FT.matching]()
+            if why.byte_length() > 0:
+                abort(String("mojo_http.api: the pattern \"", FT.matching, "\" is refused, as Pydantic refuses it: ", why))
             out += String(',"pattern":', quote(FT.matching))
     elif K == K_INT or K == K_FLOAT:
         comptime if FT.at_least != LOW:

@@ -54,6 +54,8 @@ from .rules import (
     expected_ints,
     is_choice,
     is_int_choice,
+    NO_PATTERN,
+    matches,
 )
 from .types import (
     Date,
@@ -622,6 +624,10 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
         comptime if FT.longest >= 0:
             if n > FT.longest:
                 r.errors.append(length_error(False, FT.longest, r.loc(), r.raw(start)))
+                return
+        comptime if FT.matching != NO_PATTERN:
+            if not matches[FT.matching](Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]):
+                r.errors.append(pattern_error(FT.matching, r.loc(), r.raw(start)))
 
 
 def _field_default[FT: ModelField](addr: Int):

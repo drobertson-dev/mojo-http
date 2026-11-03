@@ -413,6 +413,270 @@
    ]
   }
  },
+ "codes, valid": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB123",
+   "slug": "a-1",
+   "word": "αβ",
+   "anything": "x",
+   "tag": "t_1"
+  }
+ },
+ "codes, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "codes, too short: length before pattern": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should have at least 5 characters",
+     "input": "AB12",
+     "ctx": {
+      "min_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "codes, patterns broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]{2}\\d{3}$'",
+     "input": "ab123",
+     "ctx": {
+      "pattern": "^[A-Z]{2}\\d{3}$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z0-9-]+$'",
+     "input": "A_B",
+     "ctx": {
+      "pattern": "^[a-z0-9-]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "word"
+     ],
+     "msg": "String should match pattern '(?i)^\\p{Greek}+$|^ok$'",
+     "input": "abc",
+     "ctx": {
+      "pattern": "(?i)^\\p{Greek}+$|^ok$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "header",
+      "x-tag"
+     ],
+     "msg": "String should match pattern '^\\w+$'",
+     "input": "a-b",
+     "ctx": {
+      "pattern": "^\\w+$"
+     }
+    }
+   ]
+  }
+ },
+ "codes, (?i) and a script": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "ZZ999",
+   "slug": null,
+   "word": "ΑΒΓ",
+   "anything": "",
+   "tag": "none"
+  }
+ },
+ "codes, $ is the end of the text": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]{2}\\d{3}$'",
+     "input": "AB123\n",
+     "ctx": {
+      "pattern": "^[A-Z]{2}\\d{3}$"
+     }
+    }
+   ]
+  }
+ },
+ "codes, the empty pattern": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB123",
+   "slug": null,
+   "word": "ok",
+   "anything": "😀",
+   "tag": "none"
+  }
+ },
+ "tagged": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB",
+   "inner": {
+    "slug": "abc"
+   },
+   "items": [
+    {
+     "slug": "x"
+    },
+    {
+     "slug": null
+    }
+   ]
+  }
+ },
+ "tagged, nested patterns broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]+$'",
+     "input": "ab",
+     "ctx": {
+      "pattern": "^[A-Z]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "inner",
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z]+$'",
+     "input": "ABC",
+     "ctx": {
+      "pattern": "^[a-z]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "items",
+      1,
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z]+$'",
+     "input": "NO",
+     "ctx": {
+      "pattern": "^[a-z]+$"
+     }
+    }
+   ]
+  }
+ },
+ "tagged, null skips the pattern": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB",
+   "inner": {
+    "slug": null
+   },
+   "items": []
+  }
+ },
+ "tagged, too short: length before pattern": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "body",
+      "code"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "a",
+     "ctx": {
+      "min_length": 2
+     }
+    }
+   ]
+  }
+ },
  "agent, defaults": {
   "status": 200,
   "content-type": "application/json",
@@ -2727,6 +2991,134 @@
        }
       }
      }
+    },
+    "/codes": {
+     "get": {
+      "summary": "Read Codes",
+      "operationId": "read_codes_codes_get",
+      "parameters": [
+       {
+        "name": "code",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "minLength": 5,
+         "pattern": "^[A-Z]{2}\\d{3}$",
+         "title": "Code"
+        }
+       },
+       {
+        "name": "slug",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string",
+           "pattern": "^[a-z0-9-]+$"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Slug"
+        }
+       },
+       {
+        "name": "word",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "pattern": "(?i)^\\p{Greek}+$|^ok$",
+         "default": "ok",
+         "title": "Word"
+        }
+       },
+       {
+        "name": "anything",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "",
+         "title": "Anything"
+        }
+       },
+       {
+        "name": "x-tag",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "pattern": "^\\w+$",
+         "default": "none",
+         "title": "X-Tag"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Codes"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/tagged": {
+     "post": {
+      "summary": "Create Tagged",
+      "operationId": "create_tagged_tagged_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Tagged"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Tagged"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
     }
    },
    "components": {
@@ -2854,6 +3246,45 @@
        "name"
       ],
       "title": "CallerOut"
+     },
+     "Codes": {
+      "properties": {
+       "code": {
+        "type": "string",
+        "title": "Code"
+       },
+       "slug": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Slug"
+       },
+       "word": {
+        "type": "string",
+        "title": "Word"
+       },
+       "anything": {
+        "type": "string",
+        "title": "Anything"
+       },
+       "tag": {
+        "type": "string",
+        "title": "Tag"
+       }
+      },
+      "type": "object",
+      "required": [
+       "code",
+       "word",
+       "anything",
+       "tag"
+      ],
+      "title": "Codes"
      },
      "Color": {
       "type": "string",
@@ -3048,6 +3479,24 @@
       },
       "type": "object",
       "title": "HTTPValidationError"
+     },
+     "Inner": {
+      "properties": {
+       "slug": {
+        "anyOf": [
+         {
+          "type": "string",
+          "pattern": "^[a-z]+$"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Slug"
+       }
+      },
+      "type": "object",
+      "title": "Inner"
      },
      "Login": {
       "properties": {
@@ -3304,6 +3753,33 @@
        "tags"
       ],
       "title": "StoredProduct"
+     },
+     "Tagged": {
+      "properties": {
+       "code": {
+        "type": "string",
+        "minLength": 2,
+        "pattern": "^[A-Z]+$",
+        "title": "Code"
+       },
+       "inner": {
+        "$ref": "#/components/schemas/Inner"
+       },
+       "items": {
+        "items": {
+         "$ref": "#/components/schemas/Inner"
+        },
+        "type": "array",
+        "title": "Items",
+        "default": []
+       }
+      },
+      "type": "object",
+      "required": [
+       "code",
+       "inner"
+      ],
+      "title": "Tagged"
      },
      "Task": {
       "properties": {

@@ -307,6 +307,51 @@ struct ReadRaw(Route):
         return RawInfo(len(self.data.value), note^)
 
 
+@fieldwise_init
+struct Codes(Copyable):
+    var code: String
+    var slug: Optional[String]
+    var word: String
+    var anything: String
+    var tag: String
+
+
+struct ReadCodes(Route):
+    """`pattern=` on inputs: Pydantic's regular expressions (Rust's)."""
+
+    comptime Out = Codes
+    var code: Query[String, min_length=5, pattern="^[A-Z]{2}\\d{3}$"]
+    var slug: Query[Optional[String], pattern="^[a-z0-9-]+$"]
+    var word: Query[String, default="ok", pattern="(?i)^\\p{Greek}+$|^ok$"]
+    var anything: Query[String, default="", pattern=""]
+    var x_tag: Header[String, default="none", pattern="^\\w+$"]
+
+    def handle(self) raises -> Codes:
+        return Codes(self.code.value.copy(), self.slug.value.copy(), self.word.value.copy(), self.anything.value.copy(), self.x_tag.value.copy())
+
+
+@fieldwise_init
+struct Inner(Copyable):
+    var slug: Field[Optional[String], pattern="^[a-z]+$"]
+
+
+@fieldwise_init
+struct Tagged(Copyable):
+    var code: Field[String, min_length=2, pattern="^[A-Z]+$"]
+    var inner: Inner
+    var items: Field[List[Inner], default="[]"]
+
+
+struct CreateTagged(Route):
+    """`pattern=` on a model's fields, nested ones and in a list."""
+
+    comptime Out = Tagged
+    var tagged: Body[Tagged]
+
+    def handle(self) raises -> Tagged:
+        return self.tagged.value.copy()
+
+
 struct Search(Route):
     comptime Out = Found
     var q: Query[String, default="pen", min_length=2, max_length=10]
@@ -376,4 +421,6 @@ def main() raises:
     api.post[CreateEvent]("/events", summary="Create Event")
     api.get[Pick]("/pick/{priority}", summary="Pick")
     api.post[CreateTask]("/tasks", summary="Create Task")
+    api.get[ReadCodes]("/codes", summary="Read Codes")
+    api.post[CreateTagged]("/tagged", summary="Create Tagged")
     serve(api^, "0.0.0.0", arg_int(1, 8000), workers=arg_int(2, 1))

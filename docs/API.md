@@ -181,8 +181,10 @@ struct Product(Copyable):
 - **A default** is used when the field is absent: a string field's is the
   text itself, any other's is JSON (`"0"`, `"[]"`). One that doesn't
   decode stops the program the first time it's needed.
-- **Constraints** are the inputs' (below): `ge`, `gt`, `le`, `lt` and
-  `min_length`, `max_length`, with Pydantic's errors at `["body", "price"]`.
+- **Constraints** are the inputs' (below): `ge`, `gt`, `le`, `lt`,
+  `min_length`, `max_length` and `pattern`, with Pydantic's errors at
+  `["body", "price"]` (nested fields at their full location,
+  `["body", "items", 1, "slug"]`).
 
 **Decoding** follows Pydantic's lax mode, which is what FastAPI validates
 request bodies with:
@@ -313,8 +315,41 @@ struct Search(Route):
   a string, in characters. A value that breaks one gets Pydantic's error
   (`greater_than_equal`, `string_too_short`, ...), with its `ctx`. The
   bounds are integers.
+- **`pattern`** is a regular expression a string must match, with
+  Pydantic's semantics; see "Patterns" below. The first constraint broken
+  is the error: a string too short reports that, not the pattern.
 - **`Path`, `Query`, `Header`, `Cookie` and `Form`** take them (`Path` no
-  default). The document shows them, as FastAPI's does.
+  default), and so does a model's `Field`. The document shows them, as
+  FastAPI's does.
+
+**Patterns.** `pattern="^[a-z0-9_-]{3,16}$"` is Pydantic's: Rust's `regex`
+crate, as pydantic-core 2.50.2 bundles it (regex-syntax 0.8.11). The
+engine is [mojo_http/api/regex.mojo](../mojo_http/api/regex.mojo), checked
+against Pydantic by a shared corpus ([tests/regex](../tests/regex)) and a
+fuzz target (handoffs 59-60).
+- **A search, not a full match.** `abc` matches `xabcx`. `$` is the end of
+  the text, so `^abc$` doesn't match `"abc\n"` (unlike Python's `re`).
+- **Unicode by default.** `\d` is any decimal digit (`٣` too), `\w` and
+  `\s` are Unicode's, `.` is any character but `\n`.
+- **The syntax:**
+  - properties and scripts: `\p{Greek}`, `\p{gc=Lu}`, `\p{scx=Grek}`,
+    `\p{Alphabetic}`, `\p{age=3.0}`;
+  - class set operations: `[a-z&&[^aeiou]]`, `--`, `~~`;
+  - POSIX classes: `[[:alpha:]]`;
+  - flags `i m s U u x R`, as `(?i)` or `(?i:...)`;
+  - the word boundaries: `\b`, `\b{start}`, `\<`;
+  - counted repetition, and named groups.
+- **Refused when the route is added**, where Pydantic refuses at schema
+  build: lookaround, backreferences, `\0`, an unknown property, and with
+  Unicode off anything that could match invalid UTF-8 (`(?-u:.)`). A
+  pattern too large for this engine is refused too: over 2^20 NFA states,
+  where Pydantic's bound is 10 MiB of its own automaton. The two refuse
+  different patterns for size (`x{1000}{1000}` is taken here).
+- **Linear time.** Matching never backtracks: a lazy DFA, falling back to
+  the NFA's simulation. That is O(pattern x input) at worst, as Pydantic's
+  is (`x{100000}` against a long string is slow on both).
+- **`pattern=""`** is a pattern. It matches everything, and the document
+  shows `"pattern": ""`.
 
 **Dependencies** take the place of FastAPI's `Depends`: authentication, a
 connection from a pool, anything computed from the request:
@@ -694,7 +729,8 @@ it too. What the two share, as of 2026-11-02:
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
 | `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
 | `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
-| The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous`, `pattern` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
+| The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
+| `pattern` as Pydantic's regular expressions, on inputs and `Field` | yes (2026-11-03) | agreed (handoffs 59-60): the shared corpus, an engine of its own |
 
 The layer isn't part of the [application contract](APP-CONTRACT.md):
 the two follow the same behaviour by keeping the code alike, not by an
@@ -775,9 +811,9 @@ CPU per request.
 - **A dependency has no JSON `Body` input,** a route's body being its own.
   And there are no dependency overrides, no cleanup after the response
   (FastAPI's `yield`), and no app- or router-wide dependencies.
-- **A `pattern` is a literal,** anchored by `^` and `$` or not. Anything
-  else is refused when the route is added; regular expressions are to
-  come.
+- **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
+  Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
+  pattern (`pattern or regex`), from validation and document alike.
 - **OAuth2's password flow only:** no `OAuth2AuthorizationCodeBearer` or
   `OpenIdConnect`, so no `/docs/oauth2-redirect` page, which only those
   flows use.
