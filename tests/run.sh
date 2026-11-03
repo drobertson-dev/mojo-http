@@ -12,6 +12,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MOJO=${MOJO:-mojo}
 MOJO_FLAGS=${MOJO_FLAGS:-}
+GIVEN_FLAGS=$MOJO_FLAGS  # for the builds below, which add the rest themselves
 if [ -n "${CONDA_PREFIX:-}" ]; then
     MOJO_FLAGS="$MOJO_FLAGS -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
 fi
@@ -19,14 +20,32 @@ RUN_ENV=${RUN_ENV:-}
 OUT=${OUT:-${TMPDIR:-/tmp}/mojo-http-tests}
 mkdir -p "$OUT"
 cd "$ROOT" || exit 1
+# `run.sh --build-one FILE`: build one test (the parallel builds below).
+if [ "${1:-}" = --build-one ]; then
+    name=$(echo "$2" | tr '/' '_' | sed 's/\.mojo$//')
+    rm -f "$OUT/$name.built"
+    # shellcheck disable=SC2086
+    "$MOJO" build $MOJO_FLAGS -I "$ROOT" "$ROOT/$2" -o "$OUT/$name" >"$OUT/$name.build.log" 2>&1 \
+        && touch "$OUT/$name.built"
+    exit 0
+fi
 FILTER=${1:-}
+# Builds run in parallel (TEST_JOBS at a time, half the CPUs by default):
+# they're independent and take most of the time. The tests then run one at
+# a time, in order, since some are timing-sensitive.
+CPUS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+JOBS=${TEST_JOBS:-$((CPUS / 2))}
+[ "$JOBS" -ge 1 ] || JOBS=1
+FILES=$(find tests -name 'test_*.mojo' | sort | grep -F -- "$FILTER")
+if [ -n "$FILES" ]; then
+    printf '%s\n' $FILES | MOJO="$MOJO" MOJO_FLAGS="$GIVEN_FLAGS" OUT="$OUT" xargs -P "$JOBS" -I{} sh "$0" --build-one {}
+fi
 failed=0
 total=0
-for f in $(find tests -name 'test_*.mojo' | sort); do
-    case "$f" in *"$FILTER"*) ;; *) continue ;; esac
+for f in $FILES; do
     total=$((total + 1))
     name=$(echo "$f" | tr '/' '_' | sed 's/\.mojo$//')
-    if ! "$MOJO" build $MOJO_FLAGS -I "$ROOT" "$ROOT/$f" -o "$OUT/$name" >"$OUT/$name.build.log" 2>&1; then
+    if [ ! -f "$OUT/$name.built" ]; then
         echo "BUILD FAILED: $f"
         grep -E "error" "$OUT/$name.build.log" | head -5
         failed=$((failed + 1))

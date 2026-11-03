@@ -24,6 +24,7 @@ each milestone's notes, measurements and decisions, in order.
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
 | 14: ASGI bridge | Done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython, with streaming both ways and WebSocket scopes ([ASGI.md](ASGI.md)) |
 | 15: outbound HTTP | Done: HTTP/1.1 and HTTPS (a TLS 1.3 client to mojo-native-http's profile) with lookups, a worker-local pool, deadlines and cancellation, checked against h11 and mojo-native-http's wire harness ([OUTBOUND.md](OUTBOUND.md)); streaming bodies later |
+| 16: packaging | Done locally: the conda package `mojo-http` (the packages as `.mojoc`, beside the standard library) and the `mojo-http-asgi` wheel (the launcher, the server and its libraries; any CPython 3.12+), each tested from a fresh environment ([BUILDING.md](BUILDING.md#depending-on-it-without-the-source)). linux-64 builds need an x86 host; no channel or upload yet |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -43,32 +44,73 @@ each milestone's notes, measurements and decisions, in order.
   before/after numbers, its workload, and the host's load
   ([bench/README.md](../bench/README.md)).
 
+## The goal for 1.0
+
+The fastest fully featured HTTP server: ahead of the full frameworks and
+production servers (nginx, h2o, actix, fiber, bun...) on
+[HttpArena](https://github.com/MDA2AV/HttpArena)'s profiles, written in Mojo
+except for AWS-LC's cryptographic primitives.
+
+Where the ratios measured against hyper and actix on one 4-vCPU machine
+([bench/README.md](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03))
+would place it on HttpArena's 64-core board, as of 2026-11-03:
+
+| Profile | Best full framework or server there | The estimate |
+|---|---|---|
+| HTTP/1.1 baseline | h2o 3.64M, nginx 3.28M, actix 2.78M | 3.4-3.9M |
+| pipelined x16 | fiber 17.2M, actix 16.3M | about 27M |
+| HTTP/2 baseline | h2o 15.6M | about 15.4M |
+| WebSocket echo | actix 3.34M | about 4.1M |
+| HTTP/2 static files | nginx 797k, php-fpm 730k, bun 600k | about 390k |
+
+The board's leaders overall are bare engines (Zig, C, C#) without routing,
+validation or TLS. Nothing here is proven at 64 cores yet: the worker model
+has only been measured on 4.
+
 ## Next
 
-Roughly in order of use to someone running it:
+In order:
 
-1. **Packaging.** A way to depend on the library without cloning it.
-2. **The API layer, further:**
-   - code generation (`tools/openapi_to_mojo.py`): help porting handler
-     bodies;
-   - list lengths, and `time` and `timedelta`;
-   - nested dependencies, and security schemes in the document.
-3. **Hardening:**
-   - fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame parsers (the
-     API layer's are: `pixi run fuzz`);
-   - publish benchmarks from a separate client machine on bare metal.
-4. **Protocol additions:**
-   - response compression;
-   - WebSockets over HTTP/2 (RFC 8441), permessage-deflate and server
-     pings;
-   - RFC 9218 priorities;
-   - `sendfile` for static files, with kTLS where it helps.
-5. **Runtime:**
-   - cross-worker messages: the wake side is done (`remote_wake`, an inbox
-     read without the lock unless non-empty); channels between workers
-     still to come;
-   - the io_uring spike;
-   - the `SO_REUSEPORT` re-test on bare metal.
-6. **The shared contract:**
-   - WebSockets as v1.2: the two APIs agree, with one shared checker for
-     the behaviour cases.
+1. **Response compression, in Mojo.**
+   - gzip first: a deflate encoder (LZ77 with hash chains, Huffman
+     coding) and CRC-32.
+   - A `Compress` wrapper negotiating `Accept-Encoding`, with
+     `Vary: Accept-Encoding`, skipping small, already-encoded, ranged and
+     bodiless responses, and compressing streamed ones.
+   - Checked against Python's zlib, fuzzed, and measured with HttpArena's
+     `json-comp`. Brotli after.
+2. **Static files at nginx's level.**
+   - A per-worker cache of small files, revalidated by size and
+     modification time.
+   - Pre-compressed `.br` and `.gz` variants, negotiated.
+   - `sendfile`, with kTLS where it helps.
+3. **HTTP/3.** QUIC (RFC 9000), its use of TLS 1.3 (RFC 9001), loss
+   recovery and congestion control (RFC 9002), QPACK (RFC 9204) and
+   HTTP/3 (RFC 9114), in stages. HttpArena's `baseline-h3` and
+   `static-h3` are the measure.
+4. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
+   parsers, and the new deflate and QUIC ones (the API layer's already
+   are: `pixi run fuzz`).
+5. **Proof on many cores.**
+   - HttpArena's own 64-core runs, through a pull request once the
+     repositories are public.
+   - Before that, a 64-vCPU AWS instance (the quota needs raising).
+6. **Release.** The packages exist; linux-64 builds, a channel and the
+   uploads come with the public release.
+
+After 1.0:
+- **The API layer:**
+  - help porting handler bodies in code generation
+    (`tools/openapi_to_mojo.py`);
+  - list lengths, `time` and `timedelta`;
+  - nested dependencies, and security schemes in the document.
+- **Protocol additions:**
+  - WebSockets over HTTP/2 (RFC 8441), permessage-deflate and server
+    pings;
+  - RFC 9218 priorities.
+- **Runtime:**
+  - channels between workers (the wake side is done: `remote_wake`);
+  - the io_uring spike;
+  - the `SO_REUSEPORT` re-test on bare metal.
+- **The shared contract:** WebSockets as v1.2, with one shared checker
+  for the behaviour cases.
