@@ -315,10 +315,8 @@ struct UploadFile(Copyable):
         """Its bytes: from memory, or from its temporary file."""
         if self.in_memory():
             return self.content.copy()
-        var f = open(self.path, "r")
-        var b = f.read_bytes()
-        f.close()
-        return b^
+        with open(self.path, "r") as f:
+            return f.read_bytes()
 
 
 @fieldwise_init
@@ -1719,16 +1717,13 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
         return
     if sp.current.path.byte_length() == 0:
         # Past the spool size: to a temporary file, with what it held.
-        var t = NamedTemporaryFile(delete=False, prefix="mojo-http-upload-")
-        sp.current.path = t.name.copy()
-        t.close()
-        var f = open(sp.current.path, "a")
-        f.write_bytes(Span(sp.current.data))
-        f.close()
+        with NamedTemporaryFile(delete=False, prefix="mojo-http-upload-") as t:
+            sp.current.path = t.name.copy()
+        with open(sp.current.path, "a") as f:
+            f.write_bytes(Span(sp.current.data))
         sp.current.data = List[UInt8]()
-    var f = open(sp.current.path, "a")
-    f.write_bytes(Span(b)[start:end])
-    f.close()
+    with open(sp.current.path, "a") as f:
+        f.write_bytes(Span(b)[start:end])
 
 
 def _new_part(mut sp: _Spool):
