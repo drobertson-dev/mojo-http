@@ -4,7 +4,7 @@
 # limits, in its words; and, over HTTP, a 3 MiB upload, the upload limit's
 # 413, and a client that leaves mid-upload (its file removed too).
 
-from std.os import listdir, remove
+from std.os import remove
 from std.os.path import exists
 from std.tempfile import gettempdir
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -24,6 +24,7 @@ from mojo_http.http.buffer import ByteBuf
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
 from mojo_http.net import connect
+from mojo_http.platform.fs import list_dir
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
@@ -339,8 +340,10 @@ def upload_request(content: String) -> String:
 
 
 def spooled_files() raises -> Int:
+    # list_dir, not std.os.listdir, which reads past readdir's buffer
+    # (finding R15).
     var n = 0
-    for name in listdir(gettempdir().value()):
+    for name in list_dir(gettempdir().value()):
         if name.startswith("mojo-http-upload-"):
             n += 1
     return n

@@ -1,5 +1,5 @@
 # Project lint for Mojo async hazards (see docs/ASYNC-ENVELOPE.md).
-# Usage: mojo run tools/lint.mojo [paths...]
+# Usage: mojo run -I . tools/lint.mojo [paths...]
 #
 #   E1  `__await` inside a `for` loop body (silently miscompiled; use `while`)
 #   E2  `@no_inline` on an `__async def` (non-inlined awaited children are broken)
@@ -9,11 +9,13 @@
 #
 # Line-based and indentation-driven: it does not parse Mojo, so it can be
 # fooled by multi-line strings, but it has no false negatives on normal code.
-# Silence a line with a trailing `# lint: ok`.
+# Silence a line with a trailing `# lint: ok`. Run from the repository root
+# with `-I .` (pixi run lint), for mojo_http.platform.fs.
 
-from std.os import listdir
 from std.os.path import isdir
 from std.sys import argv, exit
+
+from mojo_http.platform.fs import list_dir
 
 
 def indent_of(line: StringSpan) -> Int:
@@ -91,7 +93,7 @@ def lint_file(path: String, mut problems: Int) raises:
 
 def walk(path: String, mut files: List[String]) raises:
     if isdir(path):
-        for name in listdir(path):
+        for name in list_dir(path):  # not std.os.listdir (finding R15)
             if name.startswith(".") or name == "crashers":
                 continue
             walk(path + "/" + name, files)

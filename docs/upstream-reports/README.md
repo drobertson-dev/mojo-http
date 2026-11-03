@@ -1,6 +1,6 @@
 # Bug reports for upstream Mojo
 
-Draft reports of Mojo compiler (and one standard library) bugs this project found, kept here for anyone
+Draft reports of Mojo compiler (and two standard library) bugs this project found, kept here for anyone
 exploring the compiler's async lowering. **They have not been filed
 upstream.** Each has a small reproducer that uses only the standard library;
 the [async envelope](../ASYNC-ENVELOPE.md) has the workarounds this code base
@@ -25,6 +25,7 @@ pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 | [04](04-optional-before-first-await-crashes.md) | an `Optional` (or bounds-checked `List` indexing) before the first `__await` crashes the compiler | [optional_before_await.mojo](repros/optional_before_await.mojo) | build fails (message varies) | builds, prints 3 |
 | [05](05-stack-temporary-read-after-resume.md) | a resumed coroutine reads a stack temporary of an earlier resume (List bounds checks) | [list_index_stale_stack.mojo](repros/list_index_stale_stack.mojo) | correct output; ASAN stack-use-after-return | ASAN clean (patch 0017) |
 | [06](06-float-written-reads-back-as-another-double.md) | (standard library) some doubles from 1e15 to 1e39 are written with a neighbour's digits, and read back as it; some ties take the odd last digit | [float_repr.mojo](repros/float_repr.mojo) | 4 lines `round-trips: False`, 2 with another last digit | every line unchanged (patch 0026) |
+| [07](07-listdir-reads-past-readdir-buffer.md) | (standard library) `os.listdir` copies a whole `struct dirent` out of each record, past the end of readdir's buffer | [listdir_overread.mojo](repros/listdir_overread.mojo) | ASAN heap-buffer-overflow on macOS; "300 entries" without ASAN | not checked |
 
 [Comments for existing issues](comments-on-existing-issues.md): #7368 (same
 bug as probe p08, with patch 0002), #7257 (smaller variant), #7361 (the

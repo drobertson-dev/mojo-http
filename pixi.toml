@@ -17,7 +17,7 @@ aws-lc = "==5.12.0"
 [tasks]
 check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
-lint = { cmd = "mojo run tools/lint.mojo", description = "Check Mojo async hazards (__await in for, @no_inline __async def)" }
+lint = { cmd = "mojo run -I . tools/lint.mojo", description = "Check Mojo async hazards (__await in for, @no_inline __async def)" }
 probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
 hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", description = "Check mojo_http/h2/tables.mojo and the HPACK test vectors against RFC 7541's text" }
 check = { depends-on = ["lint", "hpack-tables", "test"], description = "Lint, generated tables, tests" }

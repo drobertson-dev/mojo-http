@@ -198,3 +198,26 @@ SDK's `sys/socket.h` and honoured by the kernel), and `SO_NOSIGPIPE` stays as
 a best effort. `test_send_to_closed_peer_fails_without_a_signal` dies of
 SIGPIPE (exit 141) without the flag. On Linux, after the same sequence,
 socket options can still be set, and sends always passed `MSG_NOSIGNAL`.
+
+## R15. `std.os.listdir` reads past readdir's buffer
+
+Found 2026-11-03: the macOS AddressSanitizer lane failed
+`test_a_large_upload_over_http`. The test counts the spool files in the
+temporary directory, and a heap-buffer-overflow came from the standard
+library's `_list_macos`. It copies a whole `struct dirent` (a 1024-byte
+name array, 1048 bytes in all) out of each record readdir returns. Records
+are only `d_reclen` bytes, packed into readdir's 8 KiB buffer, so the copy
+reads past the buffer once a directory has enough entries to fill it.
+`_list_linux` has the same shape with a 256-byte name. Without ASAN nothing
+shows. [Upstream report 07](../upstream-reports/07-listdir-reads-past-readdir-buffer.md)
+has a standalone repro.
+
+`mojo_http.platform.fs.list_dir` lists a directory with `opendir`/`readdir`/
+`closedir` itself. It reads each name within its record (`d_namlen` bytes on
+macOS; up to the NUL within `d_reclen` on glibc), with the layouts checked
+by a C program. It declares those calls with the standard library's
+signatures (pointers in and out): with mismatched declarations, a program
+that also used `std.os` failed to build ("existing function with
+conflicting signature"). The upload test and `tools/lint.mojo` use it; it
+lists the same names as `listdir` for the directories compared, and is
+clean under ASAN.
