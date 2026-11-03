@@ -1049,6 +1049,22 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   - **CPU** is 229% against hyper's 188%: a `pread` per 16 KB frame,
     where hyper's entry serves bytes it keeps in memory. The per-worker
     cache below closes that.
+- **HTTP/3** (2026-11-03, `729a84a` and the GSO change after it): the
+  entry serves baseline-h3 and static-h3 on UDP 8443, driven by
+  HttpArena's ngtcp2 h2load (64 connections). Validation passes 96 of 96
+  checks, its two HTTP/3 ones included. No entry in this checkout serves
+  HTTP/3, so there is no same-box comparison yet.
+
+  | Build | baseline-h3 | static-h3 |
+  |---|---|---|
+  | 1200-byte datagrams, a `sendto` each | 495k / 509k, 177-181% CPU, 28 MiB | 34.9k / 34.9k, 256%, 181-187 MiB |
+  | 1350 bytes, GSO bursts, `recvmmsg` | 507k / 521k, 175-179%, 28-29 MiB | **61.6k / 62.8k**, 242-269%, 170-184 MiB |
+
+  - The board's leaders (64 cores): baseline-h3 zix 9.09M, nginx 4.85M,
+    ioxide 3.71M; static-h3 zix 596k, ioxide 546k, nginx 361k.
+  - baseline-h2 is unchanged by the QUIC endpoint idling beside it: in one
+    session, 1.69-1.70M with HTTP/3 on, 1.69-1.70M off, and 1.70-1.71M at
+    `e78dac3`, before QUIC.
 - **json-comp** (`/json/{count}` through the API layer's JSON writer, behind
   `Compress` at level 1): 1.16 times actix, 1.8 times axum, 2.6 times
   go-stdlib, every response a 2xx. On the 64-core board, actix's 541k at

@@ -187,15 +187,18 @@ QPACK (RFC 9204 B.1) and the framing.
 - **Streams:** reassembled in order within the flow control limits we set,
   which move on as the application reads; ours kept until acknowledged;
   RESET_STREAM both ways.
-- **Datagrams:** at most 1200 bytes (no path MTU discovery yet); before the
-  client's address is validated, at most three times what it sent.
+- **Datagrams:** at most 1350 bytes, or the client's max_udp_payload_size
+  if lower (no path MTU discovery yet; Initials padded to 1200); before the
+  client's address is validated, at most three times what it sent. On
+  Linux, bursts of same-size datagrams go out in one `sendmsg` (UDP GSO)
+  and arrive by `recvmmsg`, 32 at a time.
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
 
 **Not implemented:** Retry and address validation tokens, 0-RTT, key
 updates, connection migration (refused: `disable_active_migration`), more
 than one connection ID, ECN, path MTU discovery, Version Negotiation,
-stateless reset.
+stateless reset, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
 stream, 50 streams at once), and unit tests in `tests/quic/` (RFC 9000's

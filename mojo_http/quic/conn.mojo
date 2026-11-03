@@ -123,6 +123,8 @@ comptime CONN_WINDOW = 16 << 20
 comptime IDLE_TIMEOUT_MS = 30_000
 comptime ACK_DELAY_NS = 25_000_000
 comptime MIN_INITIAL_DATAGRAM = 1200
+comptime RECEIVE_MAX = 1500
+"""The largest datagram we take (our max_udp_payload_size)."""
 
 comptime STATE_HANDSHAKE = 0
 comptime STATE_OPEN = 1
@@ -275,6 +277,8 @@ struct QuicConn(Movable):
     var app_state: Int
     """The application's state for the connection (HTTP/3's), or 0; the
     server's `app_free` lets go of it."""
+    var fill: Bool
+    """`next_datagram`'s fill, for `_packet`."""
 
     def __init__(
         out self, config: Int, scid: List[UInt8], odcid: List[UInt8], client_scid: List[UInt8], peer: List[UInt8], now: Int
@@ -331,6 +335,7 @@ struct QuicConn(Movable):
         self.payload = ByteBuf(MAX_DATAGRAM)
         self.probe_ping = False
         self.app_state = 0
+        self.fill = False
         # Initial keys, and the TLS session with our transport parameters.
         var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
         if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
@@ -344,7 +349,7 @@ struct QuicConn(Movable):
         ours.initial_scid = self.scid.copy()
         ours.has_initial_scid = True
         ours.max_idle_timeout_ms = IDLE_TIMEOUT_MS
-        ours.max_udp_payload_size = MAX_DATAGRAM
+        ours.max_udp_payload_size = RECEIVE_MAX
         ours.initial_max_data = CONN_WINDOW
         ours.initial_max_stream_data_bidi_remote = STREAM_WINDOW
         ours.initial_max_stream_data_uni = STREAM_WINDOW
@@ -813,12 +818,21 @@ struct QuicConn(Movable):
             return s[].send.next_new < s[].send_limit and self.sent_data < self.max_data_peer
         return True  # a FIN alone
 
-    def next_datagram(mut self, buf: Int, room: Int, now: Int) -> Int:
+    def datagram_size(self) -> Int:
+        """The size of a full datagram to this client."""
+        if self.have_peer_params:
+            return min(MAX_DATAGRAM, max(self.peer_params.max_udp_payload_size, MIN_INITIAL_DATAGRAM))
+        return MIN_INITIAL_DATAGRAM
+
+    def next_datagram(mut self, buf: Int, room: Int, now: Int, fill: Bool = False) -> Int:
         """The next datagram to send into `buf` (at most `room` bytes): its
-        length, or 0 when there's nothing to send now."""
+        length, or 0 when there's nothing to send now. With `fill`, a 1-RTT
+        packet that is nearly full is padded to exactly full, so that a
+        burst's datagrams share one size (for GSO)."""
         if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
             return 0
-        var limit = min(room, MAX_DATAGRAM)
+        self.fill = fill
+        var limit = min(room, self.datagram_size())
         if not self.validated:
             limit = min(limit, 3 * self.bytes_received - self.bytes_sent)
         if limit < 64:
@@ -945,6 +959,8 @@ struct QuicConn(Movable):
         var want = max(plen, 4 - pn_len)
         if pad_to > 0:
             want = max(want, pad_to - fixed)
+        if self.fill and not long and plen >= budget - 48:
+            want = budget  # exactly full: the burst keeps one size
         want = min(want, budget)
         while self.payload.readable() < want:
             self.payload.append_byte(0)

@@ -24,9 +24,11 @@ comptime PACKET_THRESHOLD = 3
 comptime GRANULARITY_NS = 1_000_000
 comptime INITIAL_RTT_NS = 333_000_000
 comptime PERSISTENT_CONGESTION_THRESHOLD = 3
-comptime MAX_DATAGRAM = 1200
-"""The datagram size this server sends (QUIC's minimum, which every path
-must carry; no path MTU discovery yet)."""
+comptime MAX_DATAGRAM = 1350
+"""The datagram size this server sends at most: what common paths carry
+without path MTU discovery (which isn't done yet), as Cloudflare's quiche
+chooses. A client's max_udp_payload_size can lower it; Initial packets
+are padded to QUIC's 1200 minimum regardless."""
 comptime MIN_WINDOW = 2 * MAX_DATAGRAM
 comptime INITIAL_WINDOW = 10 * MAX_DATAGRAM
 

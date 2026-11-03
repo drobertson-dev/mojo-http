@@ -22,7 +22,8 @@ A send the kernel can't take now (its buffer full) is dropped and
 reported (`SEND_DROPPED`): QUIC's loss recovery resends what mattered.
 """
 
-from std.ffi import c_int
+from std.ffi import c_int, external_call
+from std.sys.info import CompilationTarget
 
 from mojo_http.platform.socket import (
     AF_INET,
@@ -63,6 +64,17 @@ comptime SEND_DROPPED = -2
 """`send_to`: the kernel's send buffer is full; the datagram was dropped."""
 comptime PEER_SIZE = 32
 """Room for a peer's address (`SockAddrIn6`, either family)."""
+comptime GSO_UNSUPPORTED = -3
+"""`send_segments`: the kernel won't segment (no UDP GSO): send one by one."""
+comptime GSO_MAX = 64
+"""Datagrams one `send_segments` may carry (Linux's UDP_MAX_SEGMENTS)."""
+comptime MMSG_SIZE = 64
+"""Bytes of a `struct mmsghdr` (Linux, 64-bit)."""
+comptime IOV_SIZE = 16
+comptime _SOL_UDP = 17
+comptime _UDP_SEGMENT = 103
+comptime _EIO = 5
+comptime _EINVAL = 22
 comptime SOCKET_BUFFER = 4 * 1024 * 1024
 """Receive and send buffer sizes asked for: a burst of datagrams waits in
 the kernel rather than being dropped (the kernel may cap it)."""
@@ -153,6 +165,97 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
+    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int) -> Int:
+        """Send the `total` bytes at `data` as datagrams of `segment` bytes
+        (the last may be shorter), to one peer, in one `sendmsg` with
+        UDP_SEGMENT (Linux's GSO): the bytes sent, SEND_DROPPED,
+        GSO_UNSUPPORTED (send them one by one), or an error code. Elsewhere
+        always GSO_UNSUPPORTED."""
+        comptime if not CompilationTarget.is_linux():
+            return GSO_UNSUPPORTED
+        var s = src_at(self.src)
+        if s[].gen != self.gen or not s[].open:
+            return ERR_CLOSED
+        # struct msghdr, struct iovec and one cmsghdr carrying a u16, on the
+        # heap (Lists): a stack buffer's address handed to a call loses its
+        # stores on this compiler (finding C16).
+        var hdr = List[Int](length=7, fill=0)
+        var iov = List[Int](length=2, fill=0)
+        var cmsg = List[Int](length=3, fill=0)
+        var family = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=peer)[].family()
+        iov[0] = data
+        iov[1] = total
+        cmsg[0] = 18  # CMSG_LEN(2)
+        cmsg[1] = _SOL_UDP | (_UDP_SEGMENT << 32)
+        cmsg[2] = segment
+        hdr[0] = peer
+        hdr[1] = 28 if family == Int(AF_INET6) else 16
+        hdr[2] = Int(iov.unsafe_ptr())
+        hdr[3] = 1
+        hdr[4] = Int(cmsg.unsafe_ptr())
+        hdr[5] = 24  # CMSG_SPACE(2)
+        var r: Int
+        while True:
+            var n = external_call["sendmsg", Int](c_int(s[].fd), Int(hdr.unsafe_ptr()), c_int(0))
+            if n >= 0:
+                r = n
+                break
+            var e = errno()
+            if e == EINTR:
+                continue
+            if e == EAGAIN:
+                r = SEND_DROPPED
+            elif e == _EIO or e == _EINVAL:
+                r = GSO_UNSUPPORTED
+            else:
+                r = errno_code(e)
+            break
+        _ = hdr^
+        _ = iov^
+        _ = cmsg^
+        return r
+
+    def recv_batch(self, hdrs: Int, iovs: Int, bufs: Int, slot: Int, peers: Int, count: Int) -> Int:
+        """Up to `count` datagrams in one `recvmmsg` (Linux): datagram i into
+        `bufs + i * slot` (cut to `slot`), its sender at `peers + i *
+        PEER_SIZE`, its length at `batch_length(hdrs, i)`; `hdrs` and `iovs`
+        are scratch for `count` mmsghdrs and iovecs. How many came,
+        NO_DATAGRAM, or an error code. Elsewhere: one, by `recv_from`."""
+        comptime if not CompilationTarget.is_linux():
+            var n = self.recv_from(bufs, slot, peers)
+            if n >= 0:
+                Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=hdrs + 56)[] = UInt32(n)
+                return 1
+            return n
+        var s = src_at(self.src)
+        if s[].gen != self.gen or not s[].open:
+            return ERR_CLOSED
+        for i in range(count):
+            var iv = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=iovs + i * IOV_SIZE)
+            iv[] = bufs + i * slot
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=iovs + i * IOV_SIZE + 8)[] = slot
+            var h = hdrs + i * MMSG_SIZE
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h)[] = peers + i * PEER_SIZE
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 8)[] = 28
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 16)[] = iovs + i * IOV_SIZE
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 24)[] = 1
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 32)[] = 0
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 40)[] = 0
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 48)[] = 0
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 56)[] = 0
+        while True:
+            var n = external_call["recvmmsg", c_int](c_int(s[].fd), hdrs, c_int(count), c_int(0), 0)
+            if n > 0:
+                return Int(n)
+            if n == 0:
+                return NO_DATAGRAM
+            var e = errno()
+            if e == EAGAIN:
+                s[].readable = False
+                return NO_DATAGRAM
+            if e != EINTR:
+                return errno_code(e)
+
     def wait(self, deadline_ns: Int) -> UdpWait:
         """Awaitable: 0 once a datagram may be waiting (or straight away if
         the last `recv_from` didn't drain the socket), ERR_TIMED_OUT at
@@ -202,3 +305,9 @@ struct UdpWait:
             suspend_into(io_slot(src_at(self.src)[].executor))
             code = _wait_step(self.src, self.gen, self.deadline, True)
         return code
+
+
+@always_inline
+def batch_length(hdrs: Int, i: Int) -> Int:
+    """The length of datagram `i` of a `recv_batch` (msg_len)."""
+    return Int(Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=hdrs + i * MMSG_SIZE + 56)[])

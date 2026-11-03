@@ -18,7 +18,18 @@ A client's first Initial must come in a datagram of at least 1200 bytes
 from std.collections import Dict
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.net.udp import NO_DATAGRAM, PEER_SIZE, UdpSocket
+from std.sys.info import CompilationTarget
+
+from mojo_http.net.udp import (
+    GSO_MAX,
+    GSO_UNSUPPORTED,
+    IOV_SIZE,
+    MMSG_SIZE,
+    NO_DATAGRAM,
+    PEER_SIZE,
+    UdpSocket,
+    batch_length,
+)
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, exec_at, raw_done, raw_set_joiner
@@ -44,6 +55,12 @@ def _no_app_free(app_ctx: Int, conn: Int):
 
 comptime _RECV_BUF = 65536
 comptime _SEND_BUF = 1500
+comptime _BATCH = 32
+"""Datagrams one `recvmmsg` takes (Linux)."""
+comptime _SLOT = 2048
+"""Room for each of them: more than any datagram we accept (RECEIVE_MAX)."""
+comptime _GSO_BYTES = 65000
+"""The most one GSO send carries (an IP datagram's limit, less headers)."""
 comptime _MAX_PER_STEP = 512
 """Datagrams read in one step before the rest wait for the next (the
 other tasks on the worker get their turn)."""
@@ -94,6 +111,14 @@ struct QuicServer(Movable):
     var joining: List[RawTask]
     """The application's tasks whose return should wake the loop."""
     var next_deadline: Int
+    var gso: Bool
+    """Linux's UDP GSO works here (until the kernel says otherwise)."""
+    var rx_bufs: List[UInt8]
+    var rx_peers: List[UInt8]
+    var rx_hdrs: List[UInt8]
+    var rx_iovs: List[UInt8]
+    var gso_buf: List[UInt8]
+    var gso_sizes: List[Int]
 
     def __init__(
         out self, sock: UdpSocket, config: Int, app: QuicApp, app_ctx: Int = 0, app_free: QuicAppFree = _no_app_free
@@ -106,6 +131,14 @@ struct QuicServer(Movable):
         self.notify = WaitToken(0, 0, 0)
         self.joining = List[RawTask]()
         self.next_deadline = 0
+        self.gso = CompilationTarget.is_linux()
+        var batch = _BATCH if CompilationTarget.is_linux() else 1
+        self.rx_bufs = List[UInt8](length=batch * _SLOT, fill=0)
+        self.rx_peers = List[UInt8](length=batch * PEER_SIZE, fill=0)
+        self.rx_hdrs = List[UInt8](length=batch * MMSG_SIZE, fill=0)
+        self.rx_iovs = List[UInt8](length=batch * IOV_SIZE, fill=0)
+        self.gso_buf = List[UInt8](length=_GSO_BYTES + _SEND_BUF if CompilationTarget.is_linux() else 0, fill=0)
+        self.gso_sizes = List[Int]()
         self.app = app
         self.conns = List[Int]()
         self.by_cid = Dict[Int, Int]()
@@ -127,8 +160,7 @@ struct QuicServer(Movable):
         var found = self.by_cid.get(key)
         return found.value() if found else 0
 
-    def _datagram(mut self, n: Int, now: Int):
-        var data = Int(self.recv_buf.unsafe_ptr())
+    def _datagram(mut self, data: Int, n: Int, peer: Int, now: Int):
         var h = Header.empty()
         if parse_header(data, n, CID_LEN, h) != HEADER_OK:
             return
@@ -140,12 +172,12 @@ struct QuicServer(Movable):
                 return
             if n < MIN_INITIAL_DATAGRAM or h.dcid_len < 8:
                 return
-            conn = self._accept(data, h, now)
+            conn = self._accept(data, h, peer, now)
             if conn == 0:
                 return
         ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, now)
 
-    def _accept(mut self, data: Int, h: Header, now: Int) -> Int:
+    def _accept(mut self, data: Int, h: Header, peer: Int, now: Int) -> Int:
         var scid = List[UInt8](length=CID_LEN, fill=0)
         if not random_bytes(Int(scid.unsafe_ptr()), CID_LEN):
             return 0
@@ -155,7 +187,10 @@ struct QuicServer(Movable):
         var client = List[UInt8](capacity=h.scid_len)
         for i in range(h.scid_len):
             client.append(UInt8(_byte(data + h.scid + i)))
-        var conn = _new_conn(self.config, scid, odcid, client, self.peer, now)
+        var from_ = List[UInt8](capacity=PEER_SIZE)
+        for i in range(PEER_SIZE):
+            from_.append(UInt8(_byte(peer + i)))
+        var conn = _new_conn(self.config, scid, odcid, client, from_, now)
         if conn == 0:
             return 0
         self.conns.append(conn)
@@ -169,11 +204,31 @@ struct QuicServer(Movable):
         var now = monotonic_ns()
         var count = 0
         while count < _MAX_PER_STEP:
-            var n = self.sock.recv_from(Int(self.recv_buf.unsafe_ptr()), _RECV_BUF, Int(self.peer.unsafe_ptr()))
-            if n < 0:
-                break  # NO_DATAGRAM, or an error the next wait reports
-            self._datagram(n, now)
-            count += 1
+            comptime if CompilationTarget.is_linux():
+                var got = self.sock.recv_batch(
+                    Int(self.rx_hdrs.unsafe_ptr()),
+                    Int(self.rx_iovs.unsafe_ptr()),
+                    Int(self.rx_bufs.unsafe_ptr()),
+                    _SLOT,
+                    Int(self.rx_peers.unsafe_ptr()),
+                    _BATCH,
+                )
+                if got <= 0:
+                    break  # NO_DATAGRAM, or an error the next wait reports
+                for k in range(got):
+                    self._datagram(
+                        Int(self.rx_bufs.unsafe_ptr()) + k * _SLOT,
+                        min(batch_length(Int(self.rx_hdrs.unsafe_ptr()), k), _SLOT),
+                        Int(self.rx_peers.unsafe_ptr()) + k * PEER_SIZE,
+                        now,
+                    )
+                count += got
+            else:
+                var n = self.sock.recv_from(Int(self.recv_buf.unsafe_ptr()), _RECV_BUF, Int(self.peer.unsafe_ptr()))
+                if n < 0:
+                    break  # NO_DATAGRAM, or an error the next wait reports
+                self._datagram(Int(self.recv_buf.unsafe_ptr()), n, Int(self.peer.unsafe_ptr()), now)
+                count += 1
         now = monotonic_ns()
         var i = 0
         while i < len(self.conns):
@@ -210,6 +265,10 @@ struct QuicServer(Movable):
             self.notify = WaitToken(0, 0, 0)
 
     def _flush(mut self, c: ConnPtr, now: Int):
+        comptime if CompilationTarget.is_linux():
+            if self.gso:
+                self._flush_gso(c, now)
+                return
         var out = Int(self.send_buf.unsafe_ptr())
         var sent = 0
         while sent < 64:
@@ -218,6 +277,53 @@ struct QuicServer(Movable):
                 break
             _ = self.sock.send_to(out, n, Int(c[].peer.unsafe_ptr()))
             sent += 1
+
+    def _flush_gso(mut self, c: ConnPtr, now: Int):
+        """Bursts of same-size datagrams (the last may be shorter), each in
+        one `sendmsg` (UDP GSO); one by one if the kernel refuses."""
+        var base = Int(self.gso_buf.unsafe_ptr())
+        var peer = Int(c[].peer.unsafe_ptr())
+        var size = c[].datagram_size()
+        var bursts = 0
+        while bursts < 4:
+            bursts += 1
+            var total = 0
+            var seg = 0
+            self.gso_sizes.clear()
+            while len(self.gso_sizes) < GSO_MAX and total + size <= _GSO_BYTES:
+                var n = c[].next_datagram(base + total, size, now, fill=True)
+                if n <= 0:
+                    break
+                if seg == 0:
+                    seg = n
+                elif n > seg:
+                    # Larger than the burst's: it starts the next one.
+                    self._send_burst(base, total, seg, peer)
+                    for k in range(n):
+                        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + k)[] = UInt8(_byte(base + total + k))
+                    total = 0
+                    seg = n
+                    self.gso_sizes.clear()
+                self.gso_sizes.append(n)
+                total += n
+                if n < seg:
+                    break  # a shorter one ends the burst
+            if total == 0:
+                return
+            self._send_burst(base, total, seg, peer)
+
+    def _send_burst(mut self, base: Int, total: Int, seg: Int, peer: Int):
+        if total == 0:
+            return
+        if len(self.gso_sizes) > 1 and self.gso:
+            var r = self.sock.send_segments(base, total, seg, peer)
+            if r != GSO_UNSUPPORTED:
+                return
+            self.gso = False  # this kernel won't: one by one from now on
+        var at = 0
+        for k in range(len(self.gso_sizes)):
+            _ = self.sock.send_to(base + at, self.gso_sizes[k], peer)
+            at += self.gso_sizes[k]
 
     def _remove(mut self, i: Int):
         var conn = self.conns[i]
