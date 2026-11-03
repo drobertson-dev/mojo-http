@@ -288,6 +288,13 @@ struct H2(Movable):
     var request_ns: Int
     var idle_ns: Int
     var write_ns: Int
+    var sent: Int
+    """Bytes of output written to the transport so far."""
+    var flushing: List[Int]
+    """Contexts of streams whose response is complete but not yet written
+    (END_STREAM is in the output buffer), and, after each, the `sent`
+    total that writes it: the request ends (`App.on_response`) once it
+    has gone out, as a written HTTP/1.1 response's does."""
 
     def __init__(out self, conn: Int, ex: Int, tables: Int, now: Int):
         var c = _conn(conn)
@@ -303,6 +310,8 @@ struct H2(Movable):
         for i in range(_SLOTS - 1, -1, -1):
             self.free_slots.append(i)
         self.pool = List[Int]()
+        self.sent = 0
+        self.flushing = List[Int]()
         self.fields = List[Int](capacity=4 * 32)
         self.scratch = ByteBuf(1024)
         self.hblock = ByteBuf(1024)
@@ -444,6 +453,7 @@ def _h2_new(ca: Int) -> Int:
 
 @no_inline
 def _h2_free(h: H2Ptr):
+    _unflushed(h)
     for i in range(_SLOTS):
         var s = _slot(h, i)
         if s[].state != _FREE:
@@ -567,14 +577,16 @@ def _open_slot(h: H2Ptr, sid: Int) -> Int:
 
 
 def _release(h: H2Ptr, i: Int):
-    """Free a slot whose producer (if any) has returned."""
+    """Free a slot whose producer (if any) has returned. Its context goes
+    back too, unless `_close_slot` keeps it until its response is written."""
     var s = _slot(h, i)
     if s[].state == _OPEN or s[].state == _RESPONDING:
         h[].open_count -= 1
     if not s[].task:
         h[].body_bytes -= s[].body
     s[].body = 0
-    _ctx_put(h, s[].ctx)
+    if s[].ctx != 0:
+        _ctx_put(h, s[].ctx)
     s[].state = _FREE
     s[].ctx = 0
     h[].free_slots.append(i)
@@ -630,14 +642,45 @@ def _abort(h: H2Ptr, i: Int, code: Int):
 
 
 def _close_slot(h: H2Ptr, i: Int):
-    """The response is complete (END_STREAM sent)."""
+    """The response is complete (END_STREAM queued). The slot is free at
+    once; the request ends once the output holding END_STREAM is written
+    (`_written`)."""
     var s = _slot(h, i)
     _conn(s[].ctx)[].resp_done = True
     if s[].state == _OPEN:
         # Answered before the request finished arriving: ask the peer to
         # stop sending it (RFC 9113 8.1).
         _reset_live(h, s[].id, NO_ERROR)
+    var queued = _c(h)[].out.readable()
+    if queued > 0:
+        h[].flushing.append(s[].ctx)
+        h[].flushing.append(h[].sent + queued)
+        s[].ctx = 0
     _release(h, i)
+
+
+def _written(h: H2Ptr):
+    """End the requests whose responses are now written."""
+    var k = 0
+    while k < len(h[].flushing) and h[].flushing[k + 1] <= h[].sent:
+        _ctx_put(h, h[].flushing[k])
+        k += 2
+    if k > 0:
+        var rest = List[Int](capacity=len(h[].flushing) - k)
+        for j in range(k, len(h[].flushing)):
+            rest.append(h[].flushing[j])
+        h[].flushing = rest^
+
+
+def _unflushed(h: H2Ptr):
+    """The output won't be written (the transport failed, or the connection
+    is closing with it): the waiting requests end incomplete."""
+    var k = 0
+    while k < len(h[].flushing):
+        _conn(h[].flushing[k])[].resp_done = False
+        _ctx_put(h, h[].flushing[k])
+        k += 2
+    h[].flushing.clear()
 
 
 # --------------------------------------------------------------------------
@@ -1589,15 +1632,19 @@ def _flush(h: H2Ptr) -> Int:
     while c[].out.readable() > 0:
         var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].out.read_ptr(), c[].out.readable())
         if n < 0:
+            _written(h)
             return n
         c[].out.consume(n)
+        h[].sent += n
         h[].write_since = -1
+    _written(h)
     return 1
 
 
 def _lost(h: H2Ptr):
     """The transport failed (or the peer stopped reading): no more I/O."""
     _c(h)[].out.clear()
+    _unflushed(h)
     h[].lost = True
     _abort_all(h)
     h[].closing = _ABORTING

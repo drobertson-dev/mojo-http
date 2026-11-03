@@ -469,8 +469,10 @@ struct Transfer(Route):
 ```
 
 - **When:**
-  - A request-scope cleanup (the default) runs once the response has gone
-    out, even when the client has left.
+  - A request-scope cleanup (the default) runs once the response has been
+    written to the connection (over HTTP/2, once the connection has
+    written its last frame), even when the client has left. A write that
+    fails reaches its `Ending` as cancelled.
   - `Depends[T, scope="function"]` runs once the handler is done, before
     the response.
   - On a failing request (an HTTPException, another error, a 422), every

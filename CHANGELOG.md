@@ -70,7 +70,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Any `If-Range` gets the whole file, since none of its validators is
   strong.
 - `AccessLog`, server statistics, a per-request response hook. The log
-  leads with the client.
+  leads with the client. The hook runs once the response is written (over
+  HTTP/2, once the connection has written its last frame), so a write that
+  fails shows as incomplete. A pipelined HTTP/1.1 response coalesced with
+  the next one's is the exception: its hook runs when it's handed over,
+  unless the request calls `request_ends_after_write` (dependency cleanup
+  does).
 - The client's address (`Request.peer_ip`, `peer_port`), from accept, and
   `ProxyHeaders`: the client and scheme a trusted proxy forwarded
   (`X-Forwarded-For`, `X-Forwarded-Proto`).

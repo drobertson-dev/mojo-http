@@ -122,8 +122,8 @@ trait App(Copyable, Deinitable, Movable):
 
     def on_response(mut self, req: Request, info: ResponseInfo):
         """On the worker, exactly once per request when the server is done
-        with it: the response was handed to the connection, or the request
-        was aborted. Synchronous and non-raising; `req`'s views stay valid
+        with it: the response was written (see `ResponseInfo`), or the
+        request was aborted. Synchronous and non-raising; `req`'s views stay valid
         until it returns. For access logs and metrics; worker-local, so
         counters need no locks (contract v1.1)."""
         pass
@@ -154,9 +154,12 @@ struct Async[h: AsyncHandler](App):
 @fieldwise_init
 struct ResponseInfo(ImplicitlyCopyable, TrivialRegisterPassable):
     """What became of a request (see `App.on_response`), as far as the server
-    knows when the hook runs: that is when the response was handed to the
-    connection, which can be before the socket write, so a later disconnect
-    can't show here."""
+    knows when the hook runs: once the response is written to the
+    transport (HTTP/2: once the connection has written its last frame), or
+    has failed. A pipelined HTTP/1.1 response coalesced with the next one
+    ends when it's handed to the connection, before their write, unless the
+    request asked otherwise (`request_ends_after_write`). Written isn't
+    received: a later disconnect can't show here."""
 
     var status: Int
     """The status of the response head produced, or 0 if none was (the

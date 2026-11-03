@@ -481,6 +481,10 @@ struct Conn(Movable):
     """Response body bytes handed to the connection so far."""
     var resp_done: Bool
     """The response was produced completely (`ResponseInfo.complete`)."""
+    var after_write: Bool
+    """The request ends only once its response is written
+    (`request_ends_after_write`): it isn't coalesced with a pipelined
+    successor's, whose request would end it first."""
     var declared_len: Int
     """`Response.content_length` (-1: not declared)."""
     var head_made: Bool
@@ -554,6 +558,7 @@ struct Conn(Movable):
         self.req_start = 0
         self.resp_bytes = 0
         self.resp_done = False
+        self.after_write = False
         self.declared_len = -1
         self.head_made = False
         self.ws = 0
@@ -680,6 +685,7 @@ def _req_begin(ca: Int):
     c[].req_start = exec_at(cx[].executor)[].now()
     c[].resp_bytes = 0
     c[].resp_done = False
+    c[].after_write = False
     c[].declared_len = -1
     c[].head_made = False
 
@@ -2330,6 +2336,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].keep_alive
                 and c[].inbuf.readable() > c[].req_end
                 and c[].out.readable() < _COALESCE_MAX
+                and not c[].after_write
             ):
                 # The next pipelined request is already buffered: answer it
                 # first and send the responses together. They go out before
@@ -2726,6 +2733,18 @@ def worker_drain_deadline(ctx: Int) -> Int:
     if not cx[].draining:
         return 0
     return _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+
+
+@no_inline
+def request_ends_after_write(req: Request):
+    """Make `req` end (`App.on_response`) only once its response is written
+    to the transport, as it does unless HTTP/1.1 pipelining coalesces it
+    with the next response (mojo_http.api's request-scope dependency
+    cleanup, which runs then). HTTP/2 requests always end so."""
+    var a = _live(req._h, req._g)
+    if a == 0 or a == _CLEANUP_CALL:
+        return
+    _conn(a)[].after_write = True
 
 
 @no_inline

@@ -11,7 +11,9 @@
 # phase deadline (a sleep, and an outbound call through http_app.outbound,
 # whose own earlier deadline still wins), after the client has left, after
 # an HTTP/2 stream reset (its neighbour unaffected), and cancelled by a
-# shutdown's grace period; a stale copy of a context; and the lifetime rule.
+# shutdown's grace period; a response whose write blocks and then fails
+# (the request phase waits for the write, HTTP/2 too); a stale copy of a
+# context; and the lifetime rule.
 
 from std.ffi import _Global
 from std.os import abort
@@ -41,6 +43,7 @@ from mojo_http.h2.frame import (
     PREFACE,
     RST_STREAM,
     SETTINGS,
+    WINDOW_UPDATE,
     append_frame_header,
     frame_length,
     frame_stream,
@@ -50,6 +53,22 @@ from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
 from mojo_http.http import Context, HttpServer, Request, ServerConfig
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
+from mojo_http.platform.socket import (
+    SO_RCVBUF,
+    SOL_SOCKET,
+    SockAddrIn,
+    SockAddrIn6,
+    set_nonblocking,
+    sys_accept,
+    sys_bind,
+    sys_close,
+    sys_connect,
+    sys_getsockname,
+    sys_listen,
+    sys_send,
+    sys_setsockopt_int,
+    sys_socket,
+)
 from mojo_http.runtime import Runtime, Status, now_ns, sleep_ms
 from mojo_http.runtime.io import ERR_TIMED_OUT
 
@@ -460,6 +479,26 @@ struct CallsUp[own_ms: Int](Route):
         return Out("called")
 
 
+struct Big(Route):
+    """`n` bytes of text, after its request-scope dependency B."""
+
+    comptime Out = Out
+    var b: Depends[B]
+    var n: Query[Int]
+
+    def handle(self) raises -> Out:
+        log("handler")
+        return Out(xs(self.n.value))
+
+
+@no_inline
+def xs(n: Int) -> String:
+    var out = String(capacity_bytes=n)
+    for _ in range(n):
+        out += "x"
+    return out^
+
+
 struct LooksBack(Route):
     comptime Out = Out
     var s: Depends[Stale]
@@ -507,6 +546,7 @@ def start(timeout_ms: Int = 10000, h2: Bool = False) raises -> HttpServer:
     api.get[Slowly]("/slowly")
     api.get[LooksBack]("/looks-back")
     api.get[Hang]("/hang")
+    api.get[Big]("/big")
     api.get[CallsUp[5000]]("/calls-up-late")
     api.get[CallsUp[30]]("/calls-up-early")
     var config = ServerConfig.default()
@@ -890,6 +930,117 @@ def bytes_text(p: Int, n: Int) -> String:
     for i in range(n):
         out += chr(Int(q[unsafe_offset=i]))
     return out^
+
+
+def test_blocked_write_then_close() raises:
+    """HTTP/1.1: a 4 MB response to a client that never reads, then closes.
+    The request phase waits for the write, so B sees it fail."""
+    _ = take_log()
+    var server = start()
+    var req = alloc_buf()
+    var b = BufPtr(unsafe_from_address=req)
+    b[].append_str("GET /big?n=4000000 HTTP/1.1\r\nHost: t\r\n\r\n")
+    blocked_reader(server.port(), req)
+    free_buf(req)
+    wait_for("b:exit")
+    finish(server)
+    assert_equal(take_log(), "b:setup|handler|b:exit B failed0c/committed")
+
+
+def test_pipelined() raises:
+    """Two pipelined requests with cleanups (their responses aren't
+    coalesced: each request ends once its response is written): both are
+    answered, and each one's cleanups run in turn."""
+    _ = take_log()
+    var server = start()
+    var req = String("GET /ok HTTP/1.1\r\nHost: t\r\n\r\nGET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var rt = Runtime()
+    var resp = rt.block_on(exchange(server.port(), Int(req.unsafe_ptr()), req.byte_length()))
+    _ = req
+    finish(server)
+    assert_equal(resp.count('{"text":"ABB"}'), 2, resp)
+    var one = "b:setup|a:setup|handler|a:exit AB ok/committed|b:exit B ok/committed"
+    assert_equal(take_log(), String(one, "|", one))
+
+
+def test_h2_unflushed_then_close() raises:
+    """HTTP/2: a response 128 KB longer than a loopback socket takes before
+    blocking (measured: about 570 KB on macOS, autotuned), to a client that
+    never reads and then closes. The connection queues up to 256 KiB, so
+    END_STREAM is queued while the socket is full. The request ends once
+    its last frame is written: here, never, so B sees the write fail."""
+    var n = socket_capacity() + 128 * 1024
+    _ = take_log()
+    var server = start(h2=True)
+    var t = HpackTables()
+    var req = alloc_buf()
+    var b = BufPtr(unsafe_from_address=req)
+    b[].append(Int(PREFACE.ptr()), 24)
+    append_frame_header(b[], 6, SETTINGS, 0, 0)
+    for x in [0, 4, 0x7F, 0xFF, 0xFF, 0xFF]:  # INITIAL_WINDOW_SIZE 2^31-1
+        b[].append_byte(UInt8(x))
+    append_frame_header(b[], 4, WINDOW_UPDATE, 0, 0)
+    var more = 0x7FFFFFFF - 65535
+    for shift in [24, 16, 8, 0]:
+        b[].append_byte(UInt8((more >> shift) & 0xFF))
+    h2_get(b[], t, 1, String("/big?n=", n))
+    blocked_reader(server.port(), req)
+    free_buf(req)
+    wait_for("b:exit")
+    finish(server)
+    assert_equal(take_log(), "b:setup|handler|b:exit B failed0c/committed")
+
+
+def socket_capacity() raises -> Int:
+    """How many bytes a loopback TCP socket accepts, nonblocking, before it
+    blocks, with a peer whose receive buffer is 4 KB and never read."""
+    from std.time import sleep
+
+    var l = sys_socket()
+    if sys_bind(l, SockAddrIn.ipv4(0x7F000001, 0)) != 0 or sys_listen(l, 1) != 0:
+        raise Error("listen failed")
+    var c = sys_socket()
+    _ = sys_setsockopt_int(c, SOL_SOCKET, SO_RCVBUF, 4096)
+    if sys_connect(c, SockAddrIn.ipv4(0x7F000001, sys_getsockname(l).port())) != 0:
+        raise Error("connect failed")
+    var peer = SockAddrIn6(0, 0, 0, 0, 0, 0)
+    var s = sys_accept(l, peer)
+    _ = set_nonblocking(s)
+    var chunk = List[UInt8](length=65536, fill=120)
+    var total = 0
+    for _ in range(3):
+        while True:
+            var k = sys_send(s, Int(chunk.unsafe_ptr()), len(chunk))
+            if k <= 0:
+                break
+            total += k
+        sleep(0.2)
+    _ = chunk^
+    _ = sys_close(s)
+    _ = sys_close(c)
+    _ = sys_close(l)
+    return total
+
+
+def blocked_reader(port: Int, req: Int) raises:
+    """Connect with a 4 KB receive buffer, send buffer `req`'s bytes, never
+    read, and close 300 ms later: the server's write of a large response
+    blocks, then fails."""
+    from std.time import sleep
+
+    var fd = sys_socket()
+    _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_RCVBUF, 4096)
+    if sys_connect(fd, SockAddrIn.ipv4(0x7F000001, port)) != 0:
+        _ = sys_close(fd)
+        raise Error("connect failed")
+    var sent = 0
+    while sent < buf_len(req):
+        var k = sys_send(fd, buf_ptr(req) + sent, buf_len(req) - sent)
+        if k <= 0:
+            break
+        sent += k
+    sleep(0.3)
+    _ = sys_close(fd)
 
 
 def test_shutdown_cancels_a_cleanup() raises:

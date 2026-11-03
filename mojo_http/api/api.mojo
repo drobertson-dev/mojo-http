@@ -72,6 +72,7 @@ from mojo_http.http.server import (
     app_work_untrack,
     cleanup_context,
     close_cleanup_context,
+    request_ends_after_write,
     worker_drain_deadline,
 )
 from mojo_http.runtime.executor import JoinHandle, current_executor, spawn, spawn_raising
@@ -1273,6 +1274,9 @@ def _cleanups(req: Request, create: Bool) -> Int:
     mem.unsafe_write(_Cleanups(timeout, req.context()))
     var addr = Int(mem)
     _record(addr)[].worker = app_work_begin(req)
+    # The request phase runs once the response is written, not as soon as
+    # a pipelined successor's is coalesced with it.
+    request_ends_after_write(req)
     req.add_param("*cleanups", span(addr, 1))
     return addr
 
