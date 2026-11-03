@@ -19,7 +19,8 @@
 #                                   at a time, then the connection closing
 #   regex PATTERN INPUT             `pattern=`'s engine: the pattern compiled
 #                                   (ok, syntax or size) and, unless INPUT is
-#                                   "-", whether it matches the input
+#                                   "-", whether it matches the input (and
+#                                   whether its NFA and DFA agree)
 
 from std.collections import Optional
 from std.ffi import external_call
@@ -349,9 +350,14 @@ def main() raises:
                 last_pattern = pattern
             var kind = "ok" if last.ok else ("size" if last.size else "syntax")
             var matched = "null"
+            var both = "null"
             if last.ok and String(words[2]) != "-":
-                matched = "true" if last.search(text_of(unhex(words[2]))) else "false"
-            out = String('{"compile":"', kind, '","match":', matched, ',"why":', quote(last.message), "}")
+                var text = text_of(unhex(words[2]))
+                var nfa = last.search_with(text, False)
+                var dfa = last.search_with(text, True)
+                matched = "true" if last.search(text) else "false"
+                both = "true" if nfa == dfa else "false"
+            out = String('{"compile":"', kind, '","match":', matched, ',"engines_agree":', both, ',"why":', quote(last.message), "}")
         elif cmd == "ftext":
             out = String('{"text":', quote(to_json(atof(text_of(unhex(words[1]))))), "}")
         elif cmd == "text":

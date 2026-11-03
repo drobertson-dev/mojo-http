@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run tests/regex/corpus.jsonl through this core's engine (the fuzz
 oracle's `regex` command, mojo_http/api/regex.mojo) and report every row
-it answers differently from Pydantic.
+it answers differently from Pydantic, and every row its two matchers (the
+NFA and the lazy DFA) answer differently from each other.
 
     pixi run regex-check          (builds the oracle, then runs this)
     python3 tests/regex/check.py build/fuzz/oracle [--show N]
@@ -31,6 +32,10 @@ def main():
         # A size refusal is per core: only syntax refusals must agree.
         want_ok = row["compile"] == "ok"
         if got["compile"] == "size" and row["compile"] == "size":
+            continue
+        if want_ok and got["compile"] == "ok" and got["engines_agree"] is False:
+            kinds["NFA and DFA disagree"] += 1
+            bad.append((row, got))
             continue
         if (got["compile"] == "ok") != want_ok or (want_ok and got["match"] != row["match"]):
             kind = f"compile {row['compile']} vs {got['compile']}" if (got["compile"] == "ok") != want_ok else f"match {row['match']} vs {got['match']}"

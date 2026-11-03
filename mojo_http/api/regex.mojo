@@ -24,6 +24,8 @@ its `hir/translate.rs`, and property lookups its `unicode.rs`; the tables
 are mojo_http/api/regex_unicode.mojo, generated from the same crate.
 tests/regex/corpus.jsonl checks the lot against Pydantic."""
 
+from std.collections import Dict
+
 from .regex_unicode import (
     AGE_DATA,
     AGE_NAMES,
@@ -2026,7 +2028,13 @@ struct Regex(Copyable, Movable):
     var sets: List[List[Int]]
     var start: Int
     var word: List[Int]
-    """Unicode word characters, for `\\b` (when the pattern uses one)."""
+    """Unicode word characters, for `\\b`."""
+    var bounds: List[Int]
+    """Where the DFA's character classes start (class 0 starts at 0): every
+    set's edges, and the looks' (LF, CR, word characters)."""
+    var reps: List[Int]
+    """Each class's first character, which stands for all of it."""
+    var class_bits: List[Int]
 
     def __init__(out self):
         self.ok = False
@@ -2038,6 +2046,9 @@ struct Regex(Copyable, Movable):
         self.sets = List[List[Int]]()
         self.start = -1
         self.word = List[Int]()
+        self.bounds = List[Int]()
+        self.reps = List[Int]()
+        self.class_bits = List[Int]()
 
     def state(mut self, kind: Int, x: Int, y: Int = 0) -> Int:
         self.kind.append(kind)
@@ -2046,37 +2057,145 @@ struct Regex(Copyable, Movable):
         return len(self.kind) - 1
 
     def search(self, text: StringSpan) -> Bool:
-        """Whether the pattern matches anywhere in `text`."""
+        """Whether the pattern matches anywhere in `text`: a lazy DFA, each
+        of its states a set of NFA states (computed once per search, then
+        reused), or the NFA itself when that cache keeps filling."""
         if not self.ok:
             return False
         var cps = _codepoints(text)
+        if len(cps) < 16:
+            return self._nfa(cps, 0, List[Int](), _B_EDGE)
+        return self._dfa(cps)
+
+    def search_with(self, text: StringSpan, dfa: Bool) -> Bool:
+        """`search` on one engine, whatever the input's length (for
+        tests/regex/check.py, which checks both)."""
+        if not self.ok:
+            return False
+        var cps = _codepoints(text)
+        return self._dfa(cps) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
+
+    def _bits(self, c: Int) -> Int:
+        """What the looks need to know of a character."""
+        var b = 0
+        if c == 0x0A:
+            b |= _B_LF
+        elif c == 0x0D:
+            b |= _B_CR
+        if (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A) or c == 0x5F:
+            b |= _B_WA | _B_WU
+        elif c >= 0x80 and _contains(self.word, c):
+            b |= _B_WU
+        return b
+
+    def _class_of(self, c: Int) -> Int:
+        """The equivalence class of `c`: how many class bounds are <= c."""
+        var lo = 0
+        var hi = len(self.bounds)
+        while lo < hi:
+            var mid = (lo + hi) // 2
+            if self.bounds[mid] <= c:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _nfa(self, cps: List[Int], first: Int, pending: List[Int], prev_bits: Int) -> Bool:
+        """The NFA simulation from position `first`, where `pending` states
+        are reached (their closure not yet taken) after a character with
+        `prev_bits`."""
         var n = len(cps)
-        var states = len(self.kind)
-        var seen = List[Int](length=states, fill=-1)
+        var seen = List[Int](length=len(self.kind), fill=-1)
         var cur = List[Int]()
-        var nxt = List[Int]()
         var stack = List[Int]()
+        var seeds = pending.copy()
+        var prev = prev_bits
         var mark = 0
-        for pos in range(n + 1):
-            var prev = cps[pos - 1] if pos > 0 else -1
-            var c = cps[pos] if pos < n else -1
+        for pos in range(first, n + 1):
+            var next = _B_EDGE if pos == n else self._bits(cps[pos])
+            cur.clear()
+            mark += 1
+            for s in seeds:
+                if self._close(s, mark, seen, cur, stack, prev, next):
+                    return True
             # The start state joins at each position: an unanchored search.
-            if self._close(self.start, mark, seen, cur, stack, prev, c):
+            if self._close(self.start, mark, seen, cur, stack, prev, next):
                 return True
             if pos == n:
                 break
-            mark += 1
-            nxt.clear()
+            seeds.clear()
             for s in cur:
-                if _contains(self.sets[self.x[s]], c):
-                    if self._close(self.y[s], mark, seen, nxt, stack, c, cps[pos + 1] if pos + 1 < n else -1):
-                        return True
-            swap(cur, nxt)
+                if _contains(self.sets[self.x[s]], cps[pos]):
+                    seeds.append(self.y[s])
+            prev = next
+        return False
+
+    def _dfa(self, cps: List[Int]) -> Bool:
+        var k = len(self.bounds) + 1
+        var keys = Dict[String, Int]()
+        var pending = List[List[Int]]()
+        var prevs = List[Int]()
+        var trans = Dict[Int, Int]()
+        var seen = List[Int](length=len(self.kind), fill=-1)
+        var step_seen = List[Int](length=len(self.kind), fill=-1)
+        var closed = List[Int]()
+        var stack = List[Int]()
+        var mark = 0
+        var clears = 0
+        var cur = _intern(keys, pending, prevs, _B_EDGE, List[Int]())
+        var n = len(cps)
+        for pos in range(n + 1):
+            var cls = self._class_of(cps[pos]) if pos < n else -1
+            var key = cur * k + cls
+            if pos < n:
+                var hit = trans.get(key)
+                if hit:
+                    cur = hit.value()
+                    continue
+            # A new transition: the closure here, then one step on the class.
+            var next = _B_EDGE if pos == n else self.class_bits[cls]
+            mark += 1
+            closed.clear()
+            var matched = False
+            for s in pending[cur]:
+                if self._close(s, mark, seen, closed, stack, prevs[cur], next):
+                    matched = True
+                    break
+            if not matched and self._close(self.start, mark, seen, closed, stack, prevs[cur], next):
+                matched = True
+            if matched:
+                return True
+            if pos == n:
+                return False
+            var rep = self.reps[cls]
+            var target = List[Int]()
+            for s in closed:
+                if _contains(self.sets[self.x[s]], rep):
+                    var t = self.y[s]
+                    if step_seen[t] != mark:
+                        step_seen[t] = mark
+                        target.append(t)
+            _sort_ints(target)
+            var cleared = False
+            if len(pending) >= _DFA_STATES:
+                clears += 1
+                if clears > _DFA_CLEARS:
+                    # The cache keeps filling: finish on the NFA from here.
+                    return self._nfa(cps, pos + 1, target, next)
+                keys = Dict[String, Int]()
+                pending = List[List[Int]]()
+                prevs = List[Int]()
+                trans = Dict[Int, Int]()
+                cleared = True
+            var nx = _intern(keys, pending, prevs, next, target^)
+            if not cleared:
+                trans[key] = nx  # the state it leaves from is gone after a clear
+            cur = nx
         return False
 
     def _close(self, s: Int, mark: Int, mut seen: List[Int], mut out: List[Int], mut stack: List[Int], prev: Int, next: Int) -> Bool:
-        """Add `s`'s epsilon closure at a position (between `prev` and
-        `next`, -1 at the ends) to `out`: True if it reaches the match."""
+        """Add `s`'s epsilon closure at a position (between characters with
+        `prev` and `next` bits) to `out`: True if it reaches the match."""
         stack.clear()
         stack.append(s)
         while len(stack) > 0:
@@ -2094,44 +2213,95 @@ struct Regex(Copyable, Movable):
             elif k == _N_SPLIT:
                 stack.append(self.y[t])
                 stack.append(self.x[t])
-            elif self._look(self.y[t], prev, next):
+            elif _look(self.y[t], prev, next):
                 stack.append(self.x[t])
         return False
 
-    def _look(self, kind: Int, prev: Int, next: Int) -> Bool:
-        if kind == _L_START:
-            return prev == -1
-        if kind == _L_END:
-            return next == -1
-        if kind == _L_START_LF:
-            return prev == -1 or prev == 0x0A
-        if kind == _L_END_LF:
-            return next == -1 or next == 0x0A
-        if kind == _L_START_CRLF:
-            return prev == -1 or prev == 0x0A or (prev == 0x0D and next != 0x0A)
-        if kind == _L_END_CRLF:
-            return next == -1 or next == 0x0D or (next == 0x0A and prev != 0x0D)
-        var unicode = kind == _L_WORD_UNICODE or kind == _L_WORD_UNICODE_NOT or kind == _L_START_UNICODE or kind == _L_END_UNICODE or kind == _L_START_HALF_UNICODE or kind == _L_END_HALF_UNICODE
-        var wp = self._word(prev, unicode)
-        var wn = self._word(next, unicode)
-        if kind == _L_WORD_ASCII or kind == _L_WORD_UNICODE:
-            return wp != wn
-        if kind == _L_WORD_ASCII_NOT or kind == _L_WORD_UNICODE_NOT:
-            return wp == wn
-        if kind == _L_START_ASCII or kind == _L_START_UNICODE:
-            return not wp and wn
-        if kind == _L_END_ASCII or kind == _L_END_UNICODE:
-            return wp and not wn
-        if kind == _L_START_HALF_ASCII or kind == _L_START_HALF_UNICODE:
-            return not wp
-        return not wn
 
-    def _word(self, c: Int, unicode: Bool) -> Bool:
-        if c < 0:
-            return False
-        if c < 0x80 or not unicode:
-            return (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A) or c == 0x5F
-        return _contains(self.word, c)
+comptime _B_EDGE = 1
+"""No character: the start or the end of the text."""
+comptime _B_LF = 2
+comptime _B_CR = 4
+comptime _B_WA = 8
+"""An ASCII word character."""
+comptime _B_WU = 16
+"""A Unicode word character."""
+comptime _DFA_STATES = 4096
+"""DFA states a search keeps before it clears its cache."""
+comptime _DFA_CLEARS = 8
+"""Clears before a search gives the DFA up for the NFA."""
+
+
+def _intern(mut keys: Dict[String, Int], mut pending: List[List[Int]], mut prevs: List[Int], prev: Int, var states: List[Int]) -> Int:
+    var key = String(prev, ":")
+    for s in states:
+        key += String(s, ",")
+    var hit = keys.get(key)
+    if hit:
+        return hit.value()
+    pending.append(states^)
+    prevs.append(prev)
+    keys[key] = len(pending) - 1
+    return len(pending) - 1
+
+
+def _sort_ints(mut a: List[Int]):
+    """Insertion sort (DFA state sets are small), falling back to a merge
+    sort for long ones."""
+    var n = len(a)
+    if n < 32:
+        for i in range(1, n):
+            var v = a[i]
+            var j = i - 1
+            while j >= 0 and a[j] > v:
+                a[j + 1] = a[j]
+                j -= 1
+            a[j + 1] = v
+        return
+    var idx = List[Int]()
+    var pairs = List[Int]()
+    for i in range(n):
+        idx.append(i)
+        pairs.append(a[i])
+        pairs.append(a[i])
+    _sort_by_start(idx, pairs)
+    var out = List[Int]()
+    for i in idx:
+        out.append(a[i])
+    a = out^
+
+
+def _look(kind: Int, p: Int, n: Int) -> Bool:
+    """A look's verdict between characters with bits `p` and `n`."""
+    var pe = (p & _B_EDGE) != 0
+    var ne = (n & _B_EDGE) != 0
+    if kind == _L_START:
+        return pe
+    if kind == _L_END:
+        return ne
+    if kind == _L_START_LF:
+        return pe or (p & _B_LF) != 0
+    if kind == _L_END_LF:
+        return ne or (n & _B_LF) != 0
+    if kind == _L_START_CRLF:
+        return pe or (p & _B_LF) != 0 or ((p & _B_CR) != 0 and (n & _B_LF) == 0)
+    if kind == _L_END_CRLF:
+        return ne or (n & _B_CR) != 0 or ((n & _B_LF) != 0 and (p & _B_CR) == 0)
+    var unicode = kind == _L_WORD_UNICODE or kind == _L_WORD_UNICODE_NOT or kind == _L_START_UNICODE or kind == _L_END_UNICODE or kind == _L_START_HALF_UNICODE or kind == _L_END_HALF_UNICODE
+    var bit = _B_WU if unicode else _B_WA
+    var wp = (p & bit) != 0
+    var wn = (n & bit) != 0
+    if kind == _L_WORD_ASCII or kind == _L_WORD_UNICODE:
+        return wp != wn
+    if kind == _L_WORD_ASCII_NOT or kind == _L_WORD_UNICODE_NOT:
+        return wp == wn
+    if kind == _L_START_ASCII or kind == _L_START_UNICODE:
+        return not wp and wn
+    if kind == _L_END_ASCII or kind == _L_END_UNICODE:
+        return wp and not wn
+    if kind == _L_START_HALF_ASCII or kind == _L_START_HALF_UNICODE:
+        return not wp
+    return not wn
 
 
 struct _Compiler(Movable):
@@ -2206,6 +2376,38 @@ struct _Compiler(Movable):
         return at
 
 
+def _classes(mut r: Regex):
+    """The DFA's equivalence classes: characters no set and no look tells
+    apart share one."""
+    var edges = List[Int]()
+    var unicode_word = False
+    for i in range(len(r.kind)):
+        if r.kind[i] == _N_SET:
+            ref set = r.sets[r.x[i]]
+            for j in range(len(set) // 2):
+                edges.append(set[2 * j])
+                edges.append(set[2 * j + 1] + 1)
+        elif r.kind[i] == _N_LOOK and r.y[i] >= _L_WORD_UNICODE and (r.y[i] == _L_WORD_UNICODE or r.y[i] == _L_WORD_UNICODE_NOT or r.y[i] == _L_START_UNICODE or r.y[i] == _L_END_UNICODE or r.y[i] == _L_START_HALF_UNICODE or r.y[i] == _L_END_HALF_UNICODE):
+            unicode_word = True
+    for e in [0x0A, 0x0B, 0x0D, 0x0E, 0x30, 0x3A, 0x41, 0x5B, 0x5F, 0x60, 0x61, 0x7B, 0x80]:
+        edges.append(e)
+    if unicode_word:
+        for j in range(len(r.word) // 2):
+            edges.append(r.word[2 * j])
+            edges.append(r.word[2 * j + 1] + 1)
+    _sort_ints(edges)
+    r.bounds.clear()
+    for e in edges:
+        if e > 0 and e <= MAX_SCALAR and (len(r.bounds) == 0 or r.bounds[len(r.bounds) - 1] != e):
+            r.bounds.append(e)
+    r.reps = [0]
+    for b in r.bounds:
+        r.reps.append(b)
+    r.class_bits = List[Int]()
+    for c in r.reps:
+        r.class_bits.append(r._bits(c))
+
+
 def compile_regex(pattern: StringSpan) -> Regex:
     """Compile `pattern` with Pydantic's semantics: `ok`, or refused
     (`size` set for a size refusal) with `message`."""
@@ -2234,6 +2436,7 @@ def compile_regex(pattern: StringSpan) -> Regex:
     c.r.start = start
     c.r.ok = True
     c.r.word = _perl_word()
+    _classes(c.r)
     var out = Regex()
     swap(out, c.r)
     return out^
