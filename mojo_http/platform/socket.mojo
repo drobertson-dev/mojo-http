@@ -18,6 +18,7 @@ comptime AF_INET6 = c_int(platform_map["AF_INET6", linux=10, macos=30]())
 comptime IPPROTO_IPV6 = c_int(41)
 comptime IPV6_V6ONLY = c_int(platform_map["IPV6_V6ONLY", linux=26, macos=27]())
 comptime SOCK_STREAM = c_int(1)
+comptime SOCK_DGRAM = c_int(2)
 comptime IPPROTO_TCP = c_int(6)
 comptime TCP_NODELAY = c_int(1)
 comptime SOL_SOCKET = c_int(platform_map["SOL_SOCKET", linux=1, macos=0xFFFF]())
@@ -102,6 +103,12 @@ struct SockAddrIn6(TrivialRegisterPassable):
         else:
             lf = UInt16(Int(AF_INET6))
         return Self(lf, byte_swap(UInt16(port)), 0, byte_swap(addr.hi), byte_swap(addr.lo), 0)
+
+    @staticmethod
+    def ipv4(addr_host_order: UInt32, port: Int) -> Self:
+        """A `sockaddr_in` in this storage (`sys_sendto` sends 16 bytes)."""
+        var v4 = SockAddrIn.ipv4(addr_host_order, port)
+        return Self(v4.len_family, v4.port_be, v4.addr_be, 0, 0, 0)
 
     def family(self) -> Int:
         comptime if CompilationTarget.is_macos():
@@ -351,6 +358,28 @@ def format_ipv4(addr: UInt32) -> String:
 @always_inline
 def sys_socket(family: c_int = AF_INET) -> c_int:
     return external_call["socket", c_int](family, SOCK_STREAM, c_int(0))
+
+
+def sys_udp_socket(family: c_int = AF_INET) -> c_int:
+    return external_call["socket", c_int](family, SOCK_DGRAM, c_int(0))
+
+
+def sys_recvfrom(fd: c_int, buf: Int, len: Int, peer: Int) -> Int:
+    """recvfrom(2): a datagram's bytes (cut to `len`), the sender's address
+    of either family into the `SockAddrIn6` at `peer`; or -1 (errno)."""
+    var l = socklen_t(28)
+    var n = external_call["recvfrom", Int](fd, buf, len, c_int(0), peer, Int(Pointer(to=l)))
+    _ = l  # must outlive the call
+    return n
+
+
+def sys_sendto(fd: c_int, buf: Int, len: Int, peer: Int) -> Int:
+    """sendto(2) one datagram to the address of either family in the
+    `SockAddrIn6` at `peer` (as `sys_recvfrom` gave it): the bytes sent, or
+    -1 (errno)."""
+    var family = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=peer)[].family()
+    var alen = 28 if family == Int(AF_INET6) else 16
+    return external_call["sendto", Int](fd, buf, len, c_int(0), peer, socklen_t(alen))
 
 
 @always_inline
