@@ -1,0 +1,1165 @@
+"""HTTP/3 (RFC 9114) on a worker's QUIC endpoint, for the same `App`s as
+HTTP/1.1 and HTTP/2.
+
+Each worker serving HTTP/3 runs a `QuicServer` (mojo_http/quic) whose
+application is `h3_turn`: on each connection it opens our control stream
+(SETTINGS: a QPACK table capacity of 0, the field section size the server
+takes), reads the client's control stream (SETTINGS first, then GOAWAY and
+the like) and its QPACK streams (dropped: a capacity of 0 leaves them
+nothing to say), and turns each request stream into a request.
+
+A request stream's HEADERS are decoded (qpack.mojo) into a request context
+(`Conn`), as an HTTP/2 stream's are, and checked by the same rules
+(`build_request_head`). Then, as over HTTP/2:
+- a synchronous handler runs once the body is in (up to max_body), and its
+  buffered response goes out as HEADERS and DATA, then FIN;
+- an async handler's task starts at once; it reads the body as it arrives
+  (`h3_body_step`) and sends as it goes (`h3_stream_send`, and
+  `h3_file_send` and `h3_shared_send` for `Static`), each send waiting
+  while more than _STREAM_HIGH bytes of the stream are unsent;
+- `App.on_response` runs once the response is complete (its FIN queued) or
+  abandoned.
+
+A context's `h3` is its stream's `H3Stream`; that holds the QUIC
+connection's and the HTTP/3 connection's addresses, so a handler's send
+reaches its stream and wakes the endpoint (`QuicServer.wake`). A
+connection that goes (closed, timed out, the server stopping) ends its
+requests: their handles go stale, so a waiting handler sees ERR_CLOSED,
+and its task is cancelled and collected later.
+
+Not yet: server push (never: clients get no MAX_PUSH_ID use), CONNECT,
+WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table, GOAWAY on
+shutdown (connections are closed with H3_NO_ERROR).
+"""
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
+from mojo_http.h2.server import build_request_head
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
+from mojo_http.http.parser import eq_ignore_case
+from mojo_http.http.response import reason_phrase
+from mojo_http.http.server import (
+    Conn,
+    ConnPtr,
+    CtxPtr,
+    ERR_FILE,
+    ERR_TOO_LARGE,
+    Stream,
+    _buf,
+    _collect_begin,
+    _conn,
+    _count_request,
+    _ctx,
+    _declared_mismatch,
+    _no_stream,
+    _req,
+    _req_begin,
+    _req_end,
+    _res,
+    _resolve_endpoint,
+    _stream_result,
+)
+from mojo_http.http.shared import shared_bytes
+from mojo_http.platform.fs import pread
+from mojo_http.platform.socket import AF_INET, Ipv6, SockAddrIn6
+from mojo_http.quic.conn import STATE_CLOSING, QuicConn
+from mojo_http.quic.packet import get_varint
+from mojo_http.net.udp import UdpSocket
+from mojo_http.quic.server import QuicServer
+from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING
+from mojo_http.runtime.io_wait import io_wake_check
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+
+from .frames import (
+    H3_CLOSED_CRITICAL_STREAM,
+    H3_DATA,
+    H3_EXCESSIVE_LOAD,
+    H3_FRAME_ERROR,
+    H3_FRAME_UNEXPECTED,
+    H3_GOAWAY,
+    H3_HEADERS,
+    H3_INTERNAL_ERROR,
+    H3_MESSAGE_ERROR,
+    H3_MISSING_SETTINGS,
+    H3_NO_ERROR,
+    H3_PUSH_PROMISE,
+    H3_REQUEST_CANCELLED,
+    H3_REQUEST_INCOMPLETE,
+    H3_SETTINGS,
+    H3_STREAM_CREATION_ERROR,
+    STREAM_CONTROL,
+    STREAM_PUSH,
+    STREAM_QPACK_DECODER,
+    STREAM_QPACK_ENCODER,
+    H3Settings,
+    frame_header,
+    is_http2_frame,
+    put_frame_header,
+    put_settings,
+    read_settings,
+)
+from .qpack import QPACK_DECOMPRESSION_FAILED, QPACK_OK, QPACK_TOO_LARGE, QpackTables, qpack_begin, qpack_decode, qpack_field, qpack_status
+
+comptime _STREAM_HIGH = 256 * 1024
+"""A handler's send waits while more of its stream than this is unsent."""
+comptime _BODY_HIGH = 256 * 1024
+"""An async handler's body bytes read from QUIC but not yet by it, at most:
+past that the stream waits in QUIC's flow control."""
+comptime _FILE_STEP = 64 * 1024
+comptime _POOL_MAX = 64
+
+# What a client stream is to us.
+comptime _KIND_UNKNOWN = 0
+"""A unidirectional stream whose type hasn't arrived."""
+comptime _KIND_CONTROL = 1
+comptime _KIND_IGNORED = 2
+"""QPACK's streams (a capacity of 0 leaves them nothing to say) and types
+we don't know: read and dropped."""
+comptime _KIND_REQUEST = 3
+
+comptime RELEASED = -1
+"""A QUIC stream's `app` once HTTP/3 is done with it: never adopted again
+while QUIC finishes its side (QuicConn.retire_done_streams frees it)."""
+
+
+@always_inline
+def _b(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+struct H3Stream(Movable):
+    """One client stream's HTTP/3 state (a request's, or a control or
+    QPACK stream's), pointed to by its QUIC stream's `app`."""
+
+    var id: Int
+    var kind: Int
+    var quic: Int
+    var h3: Int
+    var frame_type: Int
+    """The frame being read (-1: between frames)."""
+    var frame_left: Int
+    var block: ByteBuf
+    """A HEADERS (or SETTINGS) frame's payload, collected."""
+    var ctx: Int
+    """The request's context, or 0 (none yet, or the request is over)."""
+    var headers_done: Bool
+    var fin: Bool
+    """The client's side ended."""
+    var task: Bool
+    var producing: Bool
+    var head_sent: Bool
+    var finished: Bool
+    """Our side ended (FIN or reset)."""
+    var answered_early: Bool
+    """Answered before the body was all in (413, 431): the rest is dropped."""
+    var expect: Int
+    var body: Int
+    var waiter: WaitToken
+
+    def __init__(out self, id: Int, quic: Int, h3: Int):
+        self.id = id
+        self.kind = _KIND_REQUEST if (id & 2) == 0 else _KIND_UNKNOWN
+        self.quic = quic
+        self.h3 = h3
+        self.frame_type = -1
+        self.frame_left = 0
+        self.block = ByteBuf(0)
+        self.ctx = 0
+        self.headers_done = False
+        self.fin = False
+        self.task = False
+        self.producing = False
+        self.head_sent = False
+        self.finished = False
+        self.answered_early = False
+        self.expect = -1
+        self.body = 0
+        self.waiter = WaitToken(0, 0, 0)
+
+
+comptime H3StreamPtr = Pointer[H3Stream, MutUntrackedOrigin]
+comptime QuicPtr = Pointer[QuicConn, MutUntrackedOrigin]
+
+
+struct H3Conn(Movable):
+    var quic: Int
+    var env: Int
+    var control: Int
+    """Our control stream's ID (-1 until opened)."""
+    var peer_control: Bool
+    var peer_settings: H3Settings
+    var have_settings: Bool
+    var streams: List[Int]
+    """Each client stream's H3Stream."""
+    var fields: List[Int]
+    var hbuf: ByteBuf
+    var num: ByteBuf
+
+    def __init__(out self, quic: Int, env: Int):
+        self.quic = quic
+        self.env = env
+        self.control = -1
+        self.peer_control = False
+        self.peer_settings = H3Settings()
+        self.have_settings = False
+        self.streams = List[Int]()
+        self.fields = List[Int]()
+        self.hbuf = ByteBuf(512)
+        self.num = ByteBuf(32)
+
+
+comptime H3Ptr = Pointer[H3Conn, MutUntrackedOrigin]
+
+
+struct H3Env(Movable):
+    """A worker's HTTP/3 endpoint: its server context and QUIC server,
+    a pool of request contexts, and tasks of connections already gone."""
+
+    var cx: Int
+    var server: Int
+    var pool: List[Int]
+    var orphans: List[RawTask]
+
+    def __init__(out self, cx: Int):
+        self.cx = cx
+        self.server = 0
+        self.pool = List[Int]()
+        self.orphans = List[RawTask]()
+
+    def __deinit__(deinit self):
+        for i in range(len(self.pool)):
+            _ctx_free(self.pool[i])
+
+
+comptime EnvPtr = Pointer[H3Env, MutUntrackedOrigin]
+
+
+# --------------------------------------------------------------------------
+# Tables, contexts
+# --------------------------------------------------------------------------
+
+
+def h3_tables_free(addr: Int):
+    if addr == 0:
+        return
+    var p = Pointer[QpackTables, MutUntrackedOrigin](unsafe_from_address=addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[QpackTables].single()))
+
+
+def _tables(cx: CtxPtr) -> Pointer[QpackTables, MutUntrackedOrigin]:
+    if cx[].h3_tables == 0:
+        var mem = alloc(Layout[QpackTables].single())
+        mem.unsafe_ptr().unsafe_write(QpackTables())
+        cx[].h3_tables = Int(mem^.unsafe_leak())
+    return Pointer[QpackTables, MutUntrackedOrigin](unsafe_from_address=cx[].h3_tables)
+
+
+def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
+    var addr: Int
+    if len(env[].pool) > 0:
+        addr = env[].pool.pop()
+    else:
+        var cx = _ctx(env[].cx)
+        var mem = alloc(Layout[Conn].single())
+        mem.unsafe_ptr().unsafe_write(Conn(0, 0, env[].cx, cx[].tx, 0))
+        addr = Int(mem^.unsafe_leak())
+    var sc = _conn(addr)
+    sc[].h3 = hs
+    sc[].inbuf.clear()
+    sc[].head.reset()
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].body_len = 0
+    sc[].status = 200
+    sc[].keep_alive = True
+    sc[].is_head = False
+    sc[].streaming = False
+    sc[].streamer = _no_stream
+    sc[].stream_task = RawTask(0, 0)
+    sc[].head_out = False
+    sc[].stream_quiet = False
+    sc[].body_streamed = False
+    sc[].body_done = False
+    sc[].body_collected = False
+    sc[].resp_overflow = False
+    sc[].read_busy = False
+    sc[].send_busy = False
+    sc[].wait_since = -1
+    sc[].chunk_len = 0
+    sc[].params.clear()
+    # The client's address, as accept gives a TCP peer's.
+    var a = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=Int(peer.unsafe_ptr()))[]
+    if a.family() == Int(AF_INET):
+        sc[].peer = (Int(a.ipv4_host_order()) << 16) | a.port()
+        sc[].peer6 = Ipv6(0, 0)
+    else:
+        sc[].peer = a.port()
+        sc[].peer6 = a.address()
+    return addr
+
+
+def _ctx_free(addr: Int):
+    _req_end(addr)
+    var sc = _conn(addr)
+    sc.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sc).unsafe_with_layout(Layout[Conn].single()))
+
+
+def _ctx_put(env: EnvPtr, addr: Int):
+    """The request is over: it ends (`App.on_response`), the context goes
+    back to the pool."""
+    _req_end(addr)
+    var sc = _conn(addr)
+    sc[].h3 = 0
+    if len(env[].pool) < _POOL_MAX and sc[].inbuf.cap <= 64 * 1024 and sc[].resp_body.cap <= 64 * 1024:
+        env[].pool.append(addr)
+    else:
+        _ctx_free(addr)
+
+
+# --------------------------------------------------------------------------
+# Writing to a stream
+# --------------------------------------------------------------------------
+
+
+def _qstream(q: QuicPtr, id: Int) -> Int:
+    return q[].find_stream(id)
+
+
+def _write(q: QuicPtr, i: Int, b: ByteBuf):
+    q[].stream_write(i, b.read_ptr(), b.readable())
+
+
+def _frame(h: H3Ptr, q: QuicPtr, i: Int, frame_type: Int, data: Int, n: Int):
+    h[].num.clear()
+    put_frame_header(h[].num, frame_type, n)
+    _write(q, i, h[].num)
+    if n > 0:
+        q[].stream_write(i, data, n)
+
+
+def _connection_specific(p: Int, n: Int) -> Bool:
+    return (
+        eq_ignore_case(p, n, "connection")
+        or eq_ignore_case(p, n, "keep-alive")
+        or eq_ignore_case(p, n, "proxy-connection")
+        or eq_ignore_case(p, n, "transfer-encoding")
+        or eq_ignore_case(p, n, "upgrade")
+    )
+
+
+def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, length: Int):
+    """The response's HEADERS frame: :status, date, content-length (if
+    known) and the handler's fields."""
+    sc[].head_made = True
+    var cx = _ctx(sc[].ctx)
+    var t = _tables(cx)
+    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    hb[].clear()
+    qpack_begin(hb[])
+    qpack_status(hb[], t[], code)
+    cx[].date.update(exec_at(cx[].executor)[].now())
+    # The cached line is "Date: <29 characters>\r\n".
+    qpack_field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
+    if length >= 0:
+        h[].num.clear()
+        h[].num.append_int(length)
+        qpack_field(hb[], t[], Int("content-length".ptr()), 14, h[].num.read_ptr(), h[].num.readable())
+    var p = sc[].resp_headers.read_ptr()
+    var e = p + sc[].resp_headers.readable()
+    while p < e:
+        var colon = p
+        while colon < e and _b(colon) != 0x3A:
+            colon += 1
+        var v = colon + 1
+        while v < e and (_b(v) == 32 or _b(v) == 9):
+            v += 1
+        var cr = v
+        while cr < e and _b(cr) != 13:
+            cr += 1
+        var ve = cr
+        while ve > v and (_b(ve - 1) == 32 or _b(ve - 1) == 9):
+            ve -= 1
+        if colon > p and colon < e and not _connection_specific(p, colon - p):
+            qpack_field(hb[], t[], p, colon - p, v, ve - v)
+        p = cr + 2
+    var i = _qstream(q, hs[].id)
+    if i >= 0:
+        _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
+    hs[].head_sent = True
+    sc[].head_out = True
+
+
+def _finish(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    """Our side of the stream ends: FIN after what's queued. The request
+    ends now (its bytes are with QUIC, which sends them reliably)."""
+    if hs[].finished:
+        return
+    var i = _qstream(q, hs[].id)
+    if i >= 0:
+        q[].stream_finish(i)
+    hs[].finished = True
+    if hs[].ctx != 0:
+        _conn(hs[].ctx)[].resp_done = True
+        _ctx_put(EnvPtr(unsafe_from_address=h[].env), hs[].ctx)
+        hs[].ctx = 0
+
+
+def _abandon(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
+    """Reset our side of the stream: the response is abandoned, and a
+    handler still running is cancelled (and collected later)."""
+    if hs[].finished:
+        return
+    var i = _qstream(q, hs[].id)
+    if i >= 0:
+        q[].stream_reset(i, code)
+    hs[].finished = True
+    if hs[].ctx != 0:
+        var env = EnvPtr(unsafe_from_address=h[].env)
+        _orphan(h, env, hs)
+        _ctx_put(env, hs[].ctx)
+        hs[].ctx = 0
+
+
+def _orphan(h: H3Ptr, env: EnvPtr, hs: H3StreamPtr):
+    if not hs[].producing:
+        return
+    var sc = _conn(hs[].ctx)
+    raw_cancel(sc[].stream_task)
+    _unjoin(h, sc[].stream_task)
+    env[].orphans.append(sc[].stream_task)
+    sc[].stream_task = RawTask(0, 0)
+    hs[].producing = False
+
+
+def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    """A buffered response: HEADERS, the body in one DATA frame, FIN; or,
+    for a streamed one, HEADERS, then its streamer's task sends."""
+    var sc = _conn(hs[].ctx)
+    compress_buffered(sc)
+    var code = sc[].status
+    var bodyless = code == 204 or code == 304
+    var streaming = sc[].streaming and not bodyless and not sc[].is_head
+    var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
+    if sc[].is_head and not bodyless and sc[].declared_len >= 0:
+        length = sc[].declared_len
+    if not bodyless and not sc[].is_head:
+        sc[].resp_bytes = sc[].resp_body.readable()
+    _send_head(h, q, hs, sc, code, length)
+    if streaming:
+        if not hs[].task:
+            sc[].stream_task = sc[].streamer(Stream(sc[].ctl, sc[].ctl_gen))
+            hs[].producing = True
+            _join(h, sc[].stream_task)
+        return
+    if not bodyless and not sc[].is_head and sc[].resp_body.readable() > 0:
+        var i = _qstream(q, hs[].id)
+        if i >= 0:
+            _frame(h, q, i, H3_DATA, sc[].resp_body.read_ptr(), sc[].resp_body.readable())
+    sc[].resp_body.clear()
+    _finish(h, q, hs)
+
+
+def _simple(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
+    """An error response from the server itself (400, 413, 431, 500)."""
+    var sc = _conn(hs[].ctx)
+    sc[].status = code
+    sc[].streaming = False
+    sc[].resp_headers.clear()
+    sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
+    sc[].resp_body.clear()
+    sc[].resp_body.append_int(code)
+    sc[].resp_body.append_byte(32)
+    sc[].resp_body.append_str(reason_phrase(code))
+    sc[].resp_body.append_str("\n")
+    _respond(h, q, hs)
+
+
+def _join(h: H3Ptr, task: RawTask):
+    """The endpoint wakes when `task` returns."""
+    var env = EnvPtr(unsafe_from_address=h[].env)
+    if env[].server != 0:
+        Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].joining.append(task)
+
+
+def _unjoin(h: H3Ptr, task: RawTask):
+    var env = EnvPtr(unsafe_from_address=h[].env)
+    if env[].server == 0:
+        return
+    var j = Pointer(to=Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].joining)
+    for k in range(len(j[])):
+        if j[][k].rec == task.rec and j[][k].gen == task.gen:
+            j[][k] = j[][len(j[]) - 1]
+            _ = j[].pop()
+            return
+
+
+def _wake_endpoint(h: H3Ptr):
+    var env = EnvPtr(unsafe_from_address=h[].env)
+    if env[].server != 0:
+        Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].wake()
+
+
+def _wake_waiter(hs: H3StreamPtr, executor: Int):
+    if hs[].waiter.rec != 0:
+        _ = exec_at(executor)[].wake(hs[].waiter, WAKE_NOTIFY)
+        hs[].waiter = WaitToken(0, 0, 0)
+
+
+# --------------------------------------------------------------------------
+# Requests
+# --------------------------------------------------------------------------
+
+
+def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    """Run a synchronous handler (its body is in) and answer."""
+    var sc = _conn(hs[].ctx)
+    var cx = _ctx(sc[].ctx)
+    sc[].status = 200
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].streaming = False
+    sc[].streamer = _no_stream
+    sc[].keep_alive = True
+    sc[].body_len = hs[].body
+    sc[].endpoint._call(_req(hs[].ctx), _res(hs[].ctx))
+    cx[].requests += 1
+    if sc[].resp_overflow or (not sc[].streaming and _declared_mismatch(sc)):
+        _simple(h, q, hs, 500)
+        return
+    _respond(h, q, hs)
+
+
+def _start_task(h: H3Ptr, hs: H3StreamPtr):
+    var sc = _conn(hs[].ctx)
+    sc[].body_streamed = True
+    sc[].body_done = hs[].fin
+    sc[].body_len = 0
+    sc[].chunk_len = 0
+    sc[].status = 200
+    sc[].resp_headers.clear()
+    sc[].resp_body.clear()
+    sc[].keep_alive = True
+    # The body is appended behind the head while the handler may hold
+    # views of it: room enough keeps the buffer from moving.
+    sc[].inbuf.reserve(_BODY_HIGH + 1024)
+    hs[].task = True
+    hs[].producing = True
+    sc[].wait_since = -1
+    sc[].body_start = exec_at(_ctx(sc[].ctx)[].executor)[].now()
+    sc[].stream_task = sc[].endpoint._spawn(_req(hs[].ctx), _res(hs[].ctx))
+    _join(h, sc[].stream_task)
+
+
+def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
+    """The request's HEADERS are in: 0, or a connection error."""
+    var env = EnvPtr(unsafe_from_address=h[].env)
+    var cx = _ctx(env[].cx)
+    hs[].ctx = _ctx_get(env, Int(hs), q[].peer)
+    var sc = _conn(hs[].ctx)
+    h[].fields.clear()
+    var code = qpack_decode(_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), sc[].inbuf, h[].fields, cx[].config.max_head)
+    hs[].block = ByteBuf(0)
+    hs[].headers_done = True
+    if code == QPACK_DECOMPRESSION_FAILED:
+        return QPACK_DECOMPRESSION_FAILED
+    if code == QPACK_TOO_LARGE:
+        _resolve_none(hs)
+        hs[].answered_early = not hs[].fin
+        _simple(h, q, hs, 431)
+        return 0
+    var expect = -1
+    if not build_request_head(sc, h[].fields, expect):
+        _resolve_none(hs)
+        hs[].answered_early = not hs[].fin
+        _simple(h, q, hs, 400)  # malformed (RFC 9114 4.1.2): answered, not reset
+        return 0
+    hs[].expect = expect
+    if hs[].fin and expect > 0:
+        _resolve_none(hs)
+        _simple(h, q, hs, 400)  # a content-length without the body
+        return 0
+    _resolve_endpoint(hs[].ctx)
+    if sc[].endpoint.is_task():
+        _start_task(h, hs)
+    elif hs[].fin:
+        _dispatch(h, q, hs)
+    elif expect > cx[].config.max_body:
+        hs[].answered_early = True
+        _simple(h, q, hs, 413)
+    return 0
+
+
+def _resolve_none(hs: H3StreamPtr):
+    """A request answered by the server itself still gets its handle (so it
+    ends, and is counted, as any other)."""
+    _req_begin(hs[].ctx)
+
+
+def _on_body(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, data: Int, n: Int) -> Bool:
+    """DATA bytes for the request: False if they break it (answered)."""
+    if hs[].answered_early or hs[].finished or hs[].ctx == 0:
+        return True  # dropped
+    var sc = _conn(hs[].ctx)
+    var total = hs[].body + n
+    if hs[].expect >= 0 and total > hs[].expect:
+        _abandon(h, q, hs, H3_MESSAGE_ERROR)
+        return False
+    var cx = _ctx(sc[].ctx)
+    if not hs[].task and total > cx[].config.max_body:
+        hs[].answered_early = True
+        _simple(h, q, hs, 413)
+        return True
+    sc[].inbuf.append(data, n)
+    hs[].body = total
+    if hs[].task:
+        _wake_waiter(hs, cx[].executor)
+    return True
+
+
+def _on_fin(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    """The client's side ended."""
+    if hs[].ctx == 0 or hs[].finished:
+        return
+    var sc = _conn(hs[].ctx)
+    if hs[].expect >= 0 and hs[].body != hs[].expect and not hs[].answered_early:
+        _abandon(h, q, hs, H3_MESSAGE_ERROR)
+        return
+    if hs[].task:
+        sc[].body_done = True
+        _wake_waiter(hs, _ctx(sc[].ctx)[].executor)
+        return
+    if not hs[].head_sent and not hs[].answered_early:
+        _dispatch(h, q, hs)
+
+
+def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
+    """Read a request stream's frames as far as they go: 0, or a connection
+    error."""
+    while True:
+        var avail = q[].stream_readable(i)
+        if avail == 0:
+            break
+        var p = q[].stream_read_ptr(i)
+        if hs[].frame_type < 0:
+            var t = 0
+            var n = 0
+            var k = frame_header(p, avail, t, n)
+            if k == 0:
+                break  # the header isn't all here yet
+            q[].stream_consume(i, k)
+            if is_http2_frame(t) or t == H3_SETTINGS or t == H3_GOAWAY or t == H3_PUSH_PROMISE or t == 0x03 or t == 0x0D:
+                return H3_FRAME_UNEXPECTED
+            if t == H3_DATA and not hs[].headers_done:
+                return H3_FRAME_UNEXPECTED
+            if t == H3_HEADERS and not hs[].headers_done:
+                var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
+                if n > cx[].config.max_head:
+                    return H3_EXCESSIVE_LOAD  # too large to read and answer 431
+                hs[].block = ByteBuf(n)
+            hs[].frame_type = t
+            hs[].frame_left = n
+            if n > 0:
+                continue
+        if hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
+            var sc = _conn(hs[].ctx)
+            if sc[].inbuf.end - sc[].head.head_len >= _BODY_HIGH:
+                break  # the handler reads first
+        var take = min(avail, hs[].frame_left)
+        if hs[].frame_type == H3_HEADERS and not hs[].headers_done:
+            hs[].block.append(p, take)
+        elif hs[].frame_type == H3_DATA:
+            if not _on_body(h, q, hs, p, take):
+                q[].stream_consume(i, take)
+                return 0
+        q[].stream_consume(i, take)
+        hs[].frame_left -= take
+        if hs[].frame_left == 0:
+            var t = hs[].frame_type
+            hs[].frame_type = -1
+            if t == H3_HEADERS and hs[].block.cap > 0 and not hs[].headers_done:
+                var code = _on_headers(h, q, hs)
+                if code != 0:
+                    return code
+    if q[].streams[i].reset and not hs[].fin:
+        hs[].fin = True  # the client gave up on it (RESET_STREAM)
+        _abandon(h, q, hs, H3_REQUEST_CANCELLED)
+        return 0
+    if q[].stream_finished(i) and not hs[].fin:
+        hs[].fin = True
+        if hs[].frame_type >= 0:
+            return H3_FRAME_ERROR  # a frame cut off by the stream's end (7.1)
+        if not hs[].headers_done:
+            _abandon(h, q, hs, H3_REQUEST_INCOMPLETE)
+            return 0
+        _on_fin(h, q, hs)
+    return 0
+
+
+def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
+    while True:
+        var avail = q[].stream_readable(i)
+        if avail == 0:
+            break
+        var p = q[].stream_read_ptr(i)
+        if hs[].frame_type < 0:
+            var t = 0
+            var n = 0
+            var k = frame_header(p, avail, t, n)
+            if k == 0:
+                break
+            q[].stream_consume(i, k)
+            if not h[].have_settings and t != H3_SETTINGS:
+                return H3_MISSING_SETTINGS
+            if h[].have_settings and t == H3_SETTINGS:
+                return H3_FRAME_UNEXPECTED
+            if t == H3_DATA or t == H3_HEADERS or t == H3_PUSH_PROMISE or is_http2_frame(t):
+                return H3_FRAME_UNEXPECTED
+            if n > 16384:
+                return H3_FRAME_ERROR
+            hs[].frame_type = t
+            hs[].frame_left = n
+            hs[].block = ByteBuf(n)
+            if n > 0:
+                continue
+        var take = min(avail, hs[].frame_left)
+        hs[].block.append(p, take)
+        q[].stream_consume(i, take)
+        hs[].frame_left -= take
+        if hs[].frame_left == 0:
+            if hs[].frame_type == H3_SETTINGS:
+                var code = read_settings(hs[].block.read_ptr(), hs[].block.readable(), h[].peer_settings)
+                if code != 0:
+                    return code
+                h[].have_settings = True
+            hs[].frame_type = -1
+            hs[].block.clear()
+    if q[].stream_finished(i):
+        return H3_CLOSED_CRITICAL_STREAM
+    return 0
+
+
+def _read_uni(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
+    if hs[].kind == _KIND_UNKNOWN:
+        var avail = q[].stream_readable(i)
+        if avail == 0:
+            return 0
+        var t = 0
+        var k = get_varint(q[].stream_read_ptr(i), avail, t)
+        if k == 0:
+            return 0
+        q[].stream_consume(i, k)
+        if t == STREAM_CONTROL:
+            if h[].peer_control:
+                return H3_STREAM_CREATION_ERROR  # a second one
+            h[].peer_control = True
+            hs[].kind = _KIND_CONTROL
+        elif t == STREAM_PUSH:
+            return H3_STREAM_CREATION_ERROR  # only servers push
+        else:
+            hs[].kind = _KIND_IGNORED
+    if hs[].kind == _KIND_CONTROL:
+        return _read_control(h, q, i, hs)
+    var n = q[].stream_readable(i)
+    if n > 0:
+        q[].stream_consume(i, n)  # QPACK's streams, or unknown: dropped
+    return 0
+
+
+# --------------------------------------------------------------------------
+# A connection's turn
+# --------------------------------------------------------------------------
+
+
+def _open(env: EnvPtr, q: QuicPtr) -> Bool:
+    """The connection's HTTP/3 state, and our control stream with its
+    SETTINGS. False if the client allows us no unidirectional stream."""
+    var mem = alloc(Layout[H3Conn].single())
+    mem.unsafe_ptr().unsafe_write(H3Conn(Int(q), Int(env)))
+    var addr = Int(mem^.unsafe_leak())
+    q[].app_state = addr
+    var h = H3Ptr(unsafe_from_address=addr)
+    var i = q[].open_uni_stream()
+    if i < 0:
+        return False
+    h[].control = q[].streams[i].id
+    var cx = _ctx(env[].cx)
+    var b = ByteBuf(32)
+    b.append_byte(UInt8(STREAM_CONTROL))
+    put_settings(b, cx[].config.max_head)
+    q[].stream_write(i, b.read_ptr(), b.readable())
+    _ = b^
+    return True
+
+
+def _reap(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    """A handler's (or streamer's) task returned: finish its response."""
+    var sc = _conn(hs[].ctx)
+    var ok = _stream_result(sc[].stream_task)
+    _unjoin(h, sc[].stream_task)
+    raw_release[Int](sc[].stream_task)
+    sc[].stream_task = RawTask(0, 0)
+    hs[].producing = False
+    if hs[].task:
+        _count_request(sc)
+    if hs[].task and not hs[].head_sent:
+        if sc[].aborted:
+            _abandon(h, q, hs, H3_INTERNAL_ERROR)
+        elif not ok or sc[].resp_overflow or _declared_mismatch(sc):
+            _simple(h, q, hs, 500)
+        else:
+            sc[].streaming = sc[].stream_quiet
+            _respond(h, q, hs)
+        return
+    if not ok or sc[].aborted or (hs[].task and sc[].declared_len >= 0 and sc[].resp_bytes != sc[].declared_len):
+        _abandon(h, q, hs, H3_INTERNAL_ERROR)
+        return
+    if sc[].zstream:
+        var size = 0
+        var end = stream_end(sc, size)
+        var i = _qstream(q, hs[].id)
+        if i >= 0:
+            _frame(h, q, i, H3_DATA, end, size)
+        sc[].resp_bytes += size
+        sc[].zstream = False
+    _finish(h, q, hs)
+
+
+def _free_stream(addr: Int):
+    var p = H3StreamPtr(unsafe_from_address=addr)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[H3Stream].single()))
+
+
+def h3_turn(env_addr: Int, conn: Int):
+    """`QuicServer`'s application: one connection's turn (module docs)."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    var q = QuicPtr(unsafe_from_address=conn)
+    _collect_orphans(env)
+    if not q[].handshake_done:
+        return
+    if q[].app_state == 0 and not _open(env, q):
+        q[].close(H3_STREAM_CREATION_ERROR, 0, True)
+        return
+    var h = H3Ptr(unsafe_from_address=q[].app_state)
+    var executor = _ctx(env[].cx)[].executor
+    # The client's streams, as far as they go.
+    for i in range(len(q[].streams)):
+        var id = q[].streams[i].id
+        if (id & 1) != 0 or q[].streams[i].app == RELEASED:
+            continue  # ours, or done with
+        if q[].streams[i].app == 0:
+            if q[].stream_readable(i) == 0 and not q[].stream_finished(i):
+                continue
+            var mem = alloc(Layout[H3Stream].single())
+            mem.unsafe_ptr().unsafe_write(H3Stream(id, conn, Int(h)))
+            q[].streams[i].app = Int(mem^.unsafe_leak())
+            h[].streams.append(q[].streams[i].app)
+        var hs = H3StreamPtr(unsafe_from_address=q[].streams[i].app)
+        var code: Int
+        if hs[].kind == _KIND_REQUEST:
+            code = _read_request(h, q, i, hs)
+        else:
+            code = _read_uni(h, q, i, hs)
+        if code != 0:
+            q[].close(code, 0, True)
+            return
+    # Tasks that returned; senders waiting for room; streams that are over.
+    var k = 0
+    while k < len(h[].streams):
+        var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
+        if hs[].producing and hs[].ctx != 0 and raw_done(_conn(hs[].ctx)[].stream_task):
+            _reap(h, q, hs)
+        if hs[].waiter.rec != 0 and hs[].ctx != 0:
+            var i = _qstream(q, hs[].id)
+            if i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
+                _wake_waiter(hs, executor)
+        if hs[].kind == _KIND_REQUEST and hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
+            var i = _qstream(q, hs[].id)
+            if i >= 0:
+                q[].streams[i].app = RELEASED
+            _free_stream(h[].streams[k])
+            h[].streams[k] = h[].streams[len(h[].streams) - 1]
+            _ = h[].streams.pop()
+            continue
+        k += 1
+
+
+def _collect_orphans(env: EnvPtr):
+    var k = 0
+    while k < len(env[].orphans):
+        if raw_done(env[].orphans[k]):
+            raw_release[Int](env[].orphans[k])
+            env[].orphans[k] = env[].orphans[len(env[].orphans) - 1]
+            _ = env[].orphans.pop()
+            continue
+        k += 1
+
+
+def h3_free(env_addr: Int, conn: Int):
+    """`QuicServer`'s `app_free`: the connection is going. Its requests
+    end; a handler still running is cancelled and collected later."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    var q = QuicPtr(unsafe_from_address=conn)
+    var h = H3Ptr(unsafe_from_address=q[].app_state)
+    for k in range(len(h[].streams)):
+        var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
+        if hs[].ctx != 0:
+            _orphan(h, env, hs)
+            _ctx_put(env, hs[].ctx)
+            hs[].ctx = 0
+        var i = _qstream(q, hs[].id)
+        if i >= 0:
+            q[].streams[i].app = RELEASED
+        _free_stream(h[].streams[k])
+    h[].streams.clear()
+    h.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=h).unsafe_with_layout(Layout[H3Conn].single()))
+    q[].app_state = 0
+
+
+# --------------------------------------------------------------------------
+# A handler's sends and reads (through `Response.send*`, `Request.read*`)
+# --------------------------------------------------------------------------
+
+
+def _live_stream(sc: ConnPtr, mut q: Int, mut i: Int) -> Bool:
+    """The context's stream, if it still takes our bytes."""
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    if hs[].finished:
+        return False
+    var qp = QuicPtr(unsafe_from_address=hs[].quic)
+    if qp[].state >= STATE_CLOSING:
+        return False
+    i = qp[].find_stream(hs[].id)
+    q = hs[].quic
+    return i >= 0
+
+
+def _send_prelude(ca: Int, n: Int, resumed: Bool, compress: Bool, mut q: Int, mut i: Int) -> Int:
+    """What every send does first: the wake check, the stream still there,
+    the head out (with a declared length checked), room to send. 0 to go
+    on, 1 for a quiet response (HEAD, 204, 304: the bytes are dropped),
+    IO_PENDING, or an error."""
+    var sc = _conn(ca)
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var cx = _ctx(sc[].ctx)
+    var ex = exec_at(cx[].executor)
+    if resumed:
+        hs[].waiter = WaitToken(0, 0, 0)
+        var w = io_wake_check(cx[].executor)
+        if w != 0:
+            return w
+    if not _live_stream(sc, q, i):
+        return ERR_CLOSED
+    var qp = QuicPtr(unsafe_from_address=q)
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    if not hs[].head_sent:
+        var code = sc[].status
+        var quiet = sc[].is_head or code == 204 or code == 304
+        if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
+            return ERR_TOO_LARGE
+        if quiet:
+            sc[].stream_quiet = True
+        sc[].streaming = True
+        # A first send of bytes may start gzip coding (`Compress`); a file's
+        # doesn't (compress.mojo).
+        if compress:
+            compress_buffered(sc)
+        else:
+            sc[].compress_level = 0
+        _send_head(h, qp, hs, sc, code, sc[].declared_len)
+        if sc[].resp_body.readable() > 0 and not quiet:
+            _frame(h, qp, i, H3_DATA, sc[].resp_body.read_ptr(), sc[].resp_body.readable())
+            sc[].resp_bytes = sc[].resp_body.readable()
+            sc[].resp_body.clear()
+        _wake_endpoint(h)
+    if sc[].stream_quiet:
+        return 1
+    if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
+        return ERR_TOO_LARGE
+    if qp[].stream_unsent(i) >= _STREAM_HIGH:
+        if rec_at(ex[].current)[].cancel_requested:
+            return ERR_CANCELLED
+        hs[].waiter = ex[].begin_wait()
+        return IO_PENDING
+    return 0
+
+
+def h3_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send` (and `Stream.send`) on an HTTP/3 stream: 0 when the
+    bytes are queued, IO_PENDING, or an error."""
+    var q = 0
+    var i = 0
+    var r = _send_prelude(ca, n, resumed, True, q, i)
+    if r == 1:
+        return 0
+    if r != 0:
+        return r
+    if n <= 0:
+        return 0
+    var sc = _conn(ca)
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    var qp = QuicPtr(unsafe_from_address=q)
+    if sc[].zstream:
+        var size = 0
+        var coded = compress_piece(sc, data, n, size)
+        _frame(h, qp, i, H3_DATA, coded, size)
+        sc[].resp_bytes += size
+    else:
+        _frame(h, qp, i, H3_DATA, data, n)
+        sc[].resp_bytes += n
+    _wake_endpoint(h)
+    return 0
+
+
+def h3_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_shared`: up to _FILE_STEP bytes of the block copied
+    into the stream; their count, IO_PENDING, or an error."""
+    var m = min(n, _FILE_STEP)
+    var q = 0
+    var i = 0
+    var r = _send_prelude(ca, m, resumed, False, q, i)
+    if r == 1:
+        return m
+    if r != 0:
+        return r
+    if m <= 0:
+        return 0
+    var sc = _conn(ca)
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    _frame(h, QuicPtr(unsafe_from_address=q), i, H3_DATA, shared_bytes(block) + offset, m)
+    sc[].resp_bytes += m
+    _wake_endpoint(h)
+    return m
+
+
+def h3_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
+    """`Response.send_file`: up to _FILE_STEP bytes read from the file into
+    the stream; their count, IO_PENDING, or an error."""
+    var m = min(n, _FILE_STEP)
+    var q = 0
+    var i = 0
+    var r = _send_prelude(ca, m, resumed, False, q, i)
+    if r == 1:
+        return m
+    if r != 0:
+        return r
+    if m <= 0:
+        return 0
+    var sc = _conn(ca)
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    var tmp = ByteBuf(m)
+    tmp.reserve(m)
+    var got = pread(fd, tmp.write_ptr(), m, offset)
+    if got <= 0:
+        return ERR_FILE
+    tmp.commit(got)
+    _frame(h, QuicPtr(unsafe_from_address=q), i, H3_DATA, tmp.read_ptr(), tmp.readable())
+    _ = tmp^
+    sc[].resp_bytes += got
+    _wake_endpoint(h)
+    return got
+
+
+def h3_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
+    """`Request.read` (`all`: `read_body`) on an HTTP/3 stream an async
+    handler owns: as over HTTP/2, or IO_PENDING while waiting for DATA."""
+    var sc = _conn(ca)
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var cx = _ctx(sc[].ctx)
+    var ex = exec_at(cx[].executor)
+    if resumed:
+        hs[].waiter = WaitToken(0, 0, 0)
+        var w = io_wake_check(cx[].executor)
+        if w != 0:
+            return w
+    var qp = QuicPtr(unsafe_from_address=hs[].quic)
+    if qp[].is_closed():
+        return ERR_CLOSED
+    var hl = sc[].head.head_len
+    if not resumed:
+        var n = sc[].chunk_len
+        if n > 0:
+            var base = sc[].inbuf.ptr()
+            var rest = sc[].inbuf.end - hl - n
+            for k in range(rest):
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + hl + k)[] = UInt8(_b(base + hl + n + k))
+            sc[].inbuf.end -= n
+            sc[].chunk_len = 0
+            _wake_endpoint(H3Ptr(unsafe_from_address=hs[].h3))  # room to read more
+        if all:
+            _collect_begin(sc)
+    var avail = sc[].inbuf.end - hl
+    if avail > 0:
+        sc[].wait_since = -1
+        if not all:
+            sc[].chunk_len = avail
+            return avail
+        if sc[].body_len + avail > cx[].config.max_body:
+            return ERR_TOO_LARGE
+        _buf(sc[].body_buf)[].append(sc[].inbuf.ptr() + hl, avail)
+        sc[].body_len += avail
+        sc[].inbuf.end = hl
+        _wake_endpoint(H3Ptr(unsafe_from_address=hs[].h3))
+    if sc[].body_done:
+        return 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var now = ex[].now()
+    if sc[].wait_since < 0:
+        sc[].wait_since = now
+    var deadline = sc[].wait_since + cx[].config.body_idle_timeout_ms * 1_000_000
+    if cx[].config.body_deadline_ms > 0:
+        deadline = min(deadline, sc[].body_start + cx[].config.body_deadline_ms * 1_000_000)
+    if deadline <= now:
+        return ERR_TIMED_OUT
+    hs[].waiter = ex[].begin_wait()
+    ex[].arm_timer(deadline, hs[].waiter)
+    return IO_PENDING
+
+
+# --------------------------------------------------------------------------
+# A worker's endpoint
+# --------------------------------------------------------------------------
+
+
+def h3_endpoint(ctx: Int, tls: Int, host: String, port: Int) -> Int:
+    """A worker's HTTP/3 endpoint on `host:port` over UDP (its own socket,
+    SO_REUSEPORT): its H3Env's address (with the QuicServer), or 0 if the
+    socket can't be had."""
+    try:
+        var sock = UdpSocket.bind(host, port, reuse_port=True)
+        var em = alloc(Layout[H3Env].single())
+        em.unsafe_ptr().unsafe_write(H3Env(ctx))
+        var env = Int(em^.unsafe_leak())
+        var sm = alloc(Layout[QuicServer].single())
+        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free))
+        EnvPtr(unsafe_from_address=env)[].server = Int(sm^.unsafe_leak())
+        return env
+    except:
+        return 0
+
+
+def h3_server_of(env: Int) -> Int:
+    return EnvPtr(unsafe_from_address=env)[].server
+
+
+def h3_endpoint_free(env: Int):
+    """After its loop has stopped: the QuicServer (its connections end), the
+    socket, the endpoint."""
+    var e = EnvPtr(unsafe_from_address=env)
+    var srv = Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=e[].server)
+    var sock = srv[].sock
+    srv.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=srv).unsafe_with_layout(Layout[QuicServer].single()))
+    sock.close()
+    e[].server = 0
+    e.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=e).unsafe_with_layout(Layout[H3Env].single()))

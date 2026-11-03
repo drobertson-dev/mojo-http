@@ -136,6 +136,71 @@ with it.
 - About 50 raw-frame behaviour checks (`tests/h2/h2_check.py`), in both
   modes and under ASAN.
 
+## HTTP/3 (RFC 9114) and QPACK (RFC 9204)
+
+- **Getting there:** `ServerConfig.h3` with `start_tls`: QUIC on the TCP
+  port's number over UDP, ALPN `h3`. Each worker binds its own UDP socket
+  (SO_REUSEPORT) and runs its own endpoint (`mojo_http/quic/server.mojo`).
+  Off by default for now. No Alt-Svc is sent yet, so clients must know to
+  try it.
+- **The same applications:** a request stream becomes a request context as
+  an HTTP/2 stream does, checked by the same rules (pseudo-headers,
+  connection-specific fields, `te`, one content-length), for the same
+  `App`. Synchronous handlers run once the body is in; async handlers start
+  at once, read the body as it arrives and stream their responses, files
+  and `Static`'s cached copies included. A handler's send waits while 256
+  KiB of its stream is unsent. `Compress` codes HTTP/3 responses too.
+- **QPACK:** a dynamic table capacity of 0 (the default, unsaid in our
+  SETTINGS), so field sections are static references and literals, Huffman
+  coded when shorter; the encoder and decoder streams are read and
+  dropped. The static table is generated from RFC 9204's text (`pixi run
+  qpack-table`).
+- **Streams and frames:** the control streams with SETTINGS first; HTTP/2's
+  frame types and settings refused; a request's DATA before HEADERS, or a
+  frame cut off by the stream's end, closes the connection; a malformed
+  request gets a 400, one with fields over `max_head` a 431 (larger than a
+  HEADERS frame may be: H3_EXCESSIVE_LOAD).
+- **Shutdown:** a stopping server (or a graceful shutdown, for now) closes
+  its HTTP/3 connections with CONNECTION_CLOSE at once.
+
+**Not implemented:** GOAWAY and a graceful drain, server push, CONNECT and
+WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table, Alt-Svc.
+
+**Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
+against `tests/h3/h3_server.mojo`, plain and under ASAN; unit tests for
+QPACK (RFC 9204 B.1) and the framing.
+
+## QUIC (RFC 9000, 9001, 9002), server side
+
+- **Packets:** protection and header protection on AWS-LC (checked byte for
+  byte against RFC 9001's Appendix A), coalesced packets, packet numbers in
+  their spaces, duplicates dropped, a client's first Initial only in a
+  datagram of 1200 bytes or more, QUIC v1 only.
+- **The handshake:** this server's TLS 1.3 over QUIC (no records, no
+  ChangeCipherSpec or KeyUpdate; ALPN and the client's transport parameters
+  required), its keys installed level by level, HANDSHAKE_DONE; Initial
+  keys dropped at the first Handshake packet, Handshake keys once
+  confirmed.
+- **Recovery (RFC 9002):** RTT estimation, loss by packet and time
+  threshold, probe timeouts with backoff, NewReno congestion control with
+  persistent congestion; lost frames are resent, not packets.
+- **Streams:** reassembled in order within the flow control limits we set,
+  which move on as the application reads; ours kept until acknowledged;
+  RESET_STREAM both ways.
+- **Datagrams:** at most 1200 bytes (no path MTU discovery yet); before the
+  client's address is validated, at most three times what it sent.
+- **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
+  timeout (30 s, or the client's if lower).
+
+**Not implemented:** Retry and address validation tokens, 0-RTT, key
+updates, connection migration (refused: `disable_active_migration`), more
+than one connection ID, ECN, path MTU discovery, Version Negotiation,
+stateless reset.
+
+**Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
+stream, 50 streams at once), and unit tests in `tests/quic/` (RFC 9000's
+and 9001's vectors).
+
 ## TLS 1.3 (RFC 8446), server side
 
 - **The protocol is written in Mojo:** the handshake state machine, key

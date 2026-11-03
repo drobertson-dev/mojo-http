@@ -1,0 +1,87 @@
+# An HTTP/3 server for tests/h3/h3_check.py: start_tls with config.h3 on
+# 127.0.0.1, HTTP/3 on the same port over UDP. Routes: a synchronous
+# handler, an async one that streams, one that echoes the body, a
+# declared-length response, Static under /s/, all behind Compress. Prints
+# "ready <port>".
+#
+#   h3_server <cert.pem> <key.pem> [workers]
+
+from std.sys import argv
+
+from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static
+
+
+def hello(req: Request, res: Response):
+    res.header("Content-Type", "text/plain")
+    res.text(String("hello over ", "http/3" if req.is_http3() else "something else", "\n"))
+
+
+def sum_query(req: Request, res: Response):
+    var total = 0
+    for part in String(req.query()).split("&"):
+        var eq = part.find("=")
+        if eq > 0:
+            try:
+                total += Int(String(part[byte = eq + 1 :]))
+            except:
+                pass
+    res.header("Content-Type", "text/plain")
+    res.text(String(total))
+
+
+__async def stream_parts(req: Request, res: Response) -> Int:
+    res.header("Content-Type", "text/plain")
+    var i = 0  # no `for` around an await (docs/ASYNC-ENVELOPE.md)
+    while i < 5:
+        if __await res.send(String("part ", i, " of a streamed response, over and over\n")) != 0:
+            return 1
+        i += 1
+    return 0
+
+
+__async def echo_body(req: Request, res: Response) -> Int:
+    var r = __await req.read_body()
+    if r < 0:
+        res.status(400)
+        res.text("no body\n")
+        return 0
+    res.header("Content-Type", "application/octet-stream")
+    res.write_bytes(req.body_bytes())
+    return 0
+
+
+def big(req: Request, res: Response):
+    var s = String(capacity_bytes=300_000)
+    for i in range(300_000):
+        s += chr(65 + (i * 7 + i // 256) % 26)
+    res.header("Content-Type", "text/plain")
+    res.text(s)
+
+
+def app() -> Router:
+    var r = Router()
+    r.get("/hello", hello)
+    r.get("/baseline2", sum_query)
+    r.get("/big", big)
+    r.get[stream_parts]("/parts")
+    r.post[echo_body]("/echo")
+    return r^
+
+
+def read_file(path: StringSpan) raises -> String:
+    with open(path, "r") as f:
+        return f.read()
+
+
+def main() raises:
+    var args = argv()
+    var cert = String(args[1]) if len(args) > 1 else String("tests/tls/data/test_ecdsa_cert.pem")
+    var key = String(args[2]) if len(args) > 2 else String("tests/tls/data/test_ecdsa_key.pem")
+    var workers = Int(String(args[3])) if len(args) > 3 else 1
+    var config = ServerConfig.default()
+    config.h3 = True
+    var server = HttpServer.start_tls(
+        Compress(Static(app(), "tests/h3/data", prefix="/s/")), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
+    )
+    print("ready", server.port(), flush=True)
+    _ = server.join()

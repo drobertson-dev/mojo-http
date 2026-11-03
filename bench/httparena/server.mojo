@@ -273,4 +273,5 @@ def main() raises:
         serve(app^, "0.0.0.0", port, workers=workers, config=config)
         return
     config.h2 = mode == "h2"
+    config.h3 = mode == "h2"  # 8443: HTTP/3 too, on UDP 8443 (the h3 profiles)
     serve_tls(app^, "0.0.0.0", port, _read_file(args[4]), _read_file(args[5]), workers=workers, config=config)

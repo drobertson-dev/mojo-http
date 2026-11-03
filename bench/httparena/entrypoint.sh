@@ -2,7 +2,7 @@
 # HttpArena's listeners, one mojo-http server each, with a worker per CPU:
 # 8080 plaintext (HTTP/1.1, h2c by prior knowledge, /ws), 8082 the same
 # (the h2c profiles' port), and when the certificates are mounted, 8081
-# (TLS, HTTP/1.1 only) and 8443 (TLS, h2).
+# (TLS, HTTP/1.1 only) and 8443 (TLS, h2; HTTP/3 on UDP 8443).
 W=${WORKERS:-$(nproc)}
 CERT=${TLS_CERT:-/certs/server.crt}
 KEY=${TLS_KEY:-/certs/server.key}

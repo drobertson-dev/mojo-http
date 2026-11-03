@@ -39,6 +39,17 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Abuse limits and a GOAWAY drain.
 - h2spec: 146 of 146 cases over TLS.
 
+**HTTP/3 and QUIC**
+- QUIC (RFC 9000, 9001, 9002) in Mojo on AWS-LC's primitives: packet
+  protection, the TLS 1.3 handshake without records, loss recovery and
+  NewReno, flow control, a UDP socket and endpoint per worker.
+- HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
+  `App`s: synchronous and async handlers, streamed bodies both ways,
+  `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by
+  default).
+- Checked against aioquic (`pixi run quic-check`, plain and under ASAN);
+  the packet protection against RFC 9001's sample packets byte for byte.
+
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from
   AWS-LC's `libcrypto`.

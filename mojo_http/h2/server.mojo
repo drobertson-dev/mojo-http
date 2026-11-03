@@ -867,12 +867,24 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     """Turn the decoded fields (h.fields, bytes in the context's inbuf) into
     the context's RequestHead. False if the request is malformed."""
     var s = _slot(h, i)
-    var sc = _conn(s[].ctx)
+    var expect = -1
+    var ok = build_request_head(_conn(s[].ctx), h[].fields, expect)
+    s[].expect = expect
+    s[].is_head = _conn(s[].ctx)[].is_head
+    return ok
+
+
+def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> Bool:
+    """A request's decoded fields (bytes in the context's inbuf, four Ints
+    each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
+    shares (RFC 9113 8.2-8.3, RFC 9114 4.2-4.3): pseudo-headers first and
+    once each, no connection-specific fields, `te` only as "trailers", one
+    content-length (into `expect_out`, -1 if none). False if malformed."""
     var base = sc[].inbuf.ptr()
     var hd = Pointer(to=sc[].head).unsafe_origin_cast[MutUntrackedOrigin]()
     hd[].reset()
-    var f = h[].fields.unsafe_ptr()
-    var nf = len(h[].fields) // 4
+    var f = fields.unsafe_ptr()
+    var nf = len(fields) // 4
     var method = -1
     var path = -1
     var scheme = -1
@@ -964,9 +976,8 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     if cookies > 1:
         _join_cookies(sc)
     hd[].head_len = sc[].inbuf.end
-    s[].expect = expect
-    s[].is_head = eq_ignore_case(base + hd[].method_off, hd[].method_len, "HEAD")
-    sc[].is_head = s[].is_head
+    expect_out = expect
+    sc[].is_head = eq_ignore_case(base + hd[].method_off, hd[].method_len, "HEAD")
     return True
 
 

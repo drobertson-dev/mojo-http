@@ -5,9 +5,10 @@ The loop's work is synchronous (`QuicServer.step`): read every datagram
 waiting, hand each to its connection (by Destination Connection ID; a new
 one for a client's first Initial), run due timers, let the application
 (HTTP/3, or a test's) act on each connection's streams, and send what the
-connections have. The coroutine around it (`serve_quic`) only waits on the
-socket until the next deadline, as the async envelope needs (rules 3, 6,
-7: one loop, left by returning).
+connections have. The coroutine around it (`serve_quic`) only waits, as
+the async envelope needs (rules 3, 6, 7: one loop, left by returning):
+for a datagram, the next deadline, the application's tasks returning
+(`joining`), or a `wake` (a handler wrote to a stream).
 
 A client's first Initial must come in a datagram of at least 1200 bytes
 (RFC 9000 14.1), and only QUIC v1 is spoken: other versions are dropped
@@ -18,17 +19,28 @@ from std.collections import Dict
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.net.udp import NO_DATAGRAM, PEER_SIZE, UdpSocket
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED
 from mojo_http.platform.clock import monotonic_ns
+from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.executor import RawTask, exec_at, raw_done, raw_set_joiner
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, IO_PENDING, src_at
+from mojo_http.runtime.io_wait import io_slot, io_wake_check
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.tls.crypto import random_bytes
 
-from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, QuicConn
+from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, STATE_CLOSED, QuicConn
 from .packet import FORM_LONG, HEADER_OK, INITIAL, Header, parse_header
 from .protection import QUIC_V1
 
-comptime QuicApp = def(Int) thin -> None
-"""The application's turn on one connection (the address of its
-`QuicConn`): read the streams with news (`events`), write answers."""
+comptime QuicApp = def(Int, Int) thin -> None
+"""The application's turn on one connection: its context (`app_ctx`) and
+the connection's address. It reads the streams with news and writes
+answers."""
+comptime QuicAppFree = def(Int, Int) thin -> None
+"""The connection is going: let go of its `app_state`."""
+
+
+def _no_app_free(app_ctx: Int, conn: Int):
+    pass
 
 comptime _RECV_BUF = 65536
 comptime _SEND_BUF = 1500
@@ -74,10 +86,26 @@ struct QuicServer(Movable):
     var send_buf: List[UInt8]
     var peer: List[UInt8]
     var stopping: Bool
+    var app_ctx: Int
+    var app_free: QuicAppFree
+    var executor: Int
+    var notify: WaitToken
+    """The loop's wait while it waits (rec 0 otherwise): `wake` ends it."""
+    var joining: List[RawTask]
+    """The application's tasks whose return should wake the loop."""
+    var next_deadline: Int
 
-    def __init__(out self, sock: UdpSocket, config: Int, app: QuicApp):
+    def __init__(
+        out self, sock: UdpSocket, config: Int, app: QuicApp, app_ctx: Int = 0, app_free: QuicAppFree = _no_app_free
+    ):
         self.sock = sock
         self.config = config
+        self.app_ctx = app_ctx
+        self.app_free = app_free
+        self.executor = src_at(sock.src)[].executor
+        self.notify = WaitToken(0, 0, 0)
+        self.joining = List[RawTask]()
+        self.next_deadline = 0
         self.app = app
         self.conns = List[Int]()
         self.by_cid = Dict[Int, Int]()
@@ -88,6 +116,8 @@ struct QuicServer(Movable):
 
     def __deinit__(deinit self):
         for i in range(len(self.conns)):
+            if ConnPtr(unsafe_from_address=self.conns[i])[].app_state != 0:
+                self.app_free(self.app_ctx, self.conns[i])
             _free_conn(self.conns[i])
 
     def connection_count(self) -> Int:
@@ -154,9 +184,11 @@ struct QuicServer(Movable):
             if due != 0 and due <= now:
                 c[].on_timer(now)
             if not c[].is_closed():
-                self.app(self.conns[i])
+                self.app(self.app_ctx, self.conns[i])
                 c[].retire_done_streams()
                 self._flush(c, now)
+            if self.stopping:
+                c[].state = STATE_CLOSED  # its close is sent: no drain when stopping
             if c[].is_closed():
                 self._remove(i)
                 continue
@@ -168,7 +200,14 @@ struct QuicServer(Movable):
             var d = ConnPtr(unsafe_from_address=self.conns[k])[].deadline()
             if d != 0 and (next == 0 or d < next):
                 next = d
+        self.next_deadline = next
         return next
+
+    def wake(mut self):
+        """Have the loop take its turn soon (from a handler's task)."""
+        if self.notify.rec != 0:
+            _ = exec_at(self.executor)[].wake(self.notify, WAKE_NOTIFY)
+            self.notify = WaitToken(0, 0, 0)
 
     def _flush(mut self, c: ConnPtr, now: Int):
         var out = Int(self.send_buf.unsafe_ptr())
@@ -189,6 +228,8 @@ struct QuicServer(Movable):
         except:
             pass
         _ = self.conns.pop(i)
+        if c[].app_state != 0:
+            self.app_free(self.app_ctx, conn)
         _free_conn(conn)
 
 
@@ -218,23 +259,62 @@ def _step(server: Int) -> Int:
 
 
 @no_inline
-def _src(server: Int) -> Int:
-    return ServerPtr(unsafe_from_address=server)[].sock.src
+def _wait_step(server: Int, resumed: Bool) -> Int:
+    """Wait for whatever moves the endpoint on (see the module docs): 0 to
+    take a turn, IO_PENDING, or ERR_CANCELLED (stop)."""
+    var q = ServerPtr(unsafe_from_address=server)
+    var ex = exec_at(q[].executor)
+    if resumed:
+        q[].notify = WaitToken(0, 0, 0)
+        var w = io_wake_check(q[].executor)
+        return ERR_CANCELLED if w == ERR_CANCELLED else 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var s = src_at(q[].sock.src)
+    if s[].gen != q[].sock.gen or not s[].open:
+        return ERR_CLOSED
+    if s[].readable:
+        return 0  # the last read didn't drain the socket
+    for k in range(len(q[].joining)):
+        if raw_done(q[].joining[k]):
+            return 0  # a task returned already: its turn now
+    var tok = ex[].begin_wait()
+    s[].set_reader(tok)
+    q[].notify = tok
+    for k in range(len(q[].joining)):
+        raw_set_joiner(q[].joining[k], tok)
+    if q[].next_deadline > 0:
+        ex[].arm_timer(q[].next_deadline, tok)
+    return IO_PENDING
+
+
+struct _Wait:
+    var server: Int
+
+    def __init__(out self, server: Int):
+        self.server = server
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _wait_step(self.server, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(ServerPtr(unsafe_from_address=self.server)[].executor))
+            code = _wait_step(self.server, True)
+        return code
 
 
 @no_inline
-def _gen(server: Int) -> Int:
-    return ServerPtr(unsafe_from_address=server)[].sock.gen
+def _stop(server: Int):
+    ServerPtr(unsafe_from_address=server)[].stopping = True
 
 
 @always_inline
 __async def serve_quic(server: Int) -> Int:
-    """Drive the QuicServer at `server` until it stops (0), or its socket
-    fails (the error)."""
+    """Drive the QuicServer at `server` until it stops (0): cancelling the
+    task (a server's `stop`, or the end of a shutdown's grace period) closes
+    every connection first."""
     while True:
-        var next = _step(server)
-        if next == STEP_STOPPED:
+        if _step(server) == STEP_STOPPED:
             return 0
-        var w = __await UdpSocket(_src(server), _gen(server)).wait(next if next != 0 else -1)
-        if w == ERR_CANCELLED or w == ERR_CLOSED:
-            return w
+        if __await _Wait(server) != 0:
+            _stop(server)

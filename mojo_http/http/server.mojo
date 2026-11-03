@@ -51,6 +51,17 @@ from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
 from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_shared_send, h2_step, h2_stream_send, h2_tables_free
+from mojo_http.h3.server import (
+    h3_body_step,
+    h3_endpoint,
+    h3_endpoint_free,
+    h3_file_send,
+    h3_server_of,
+    h3_shared_send,
+    h3_stream_send,
+    h3_tables_free,
+)
+from mojo_http.quic.server import serve_quic
 from .shared import shared_bytes
 from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
@@ -70,7 +81,7 @@ from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
-from mojo_http.tls.session import H2_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
+from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -179,10 +190,13 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     """Bind the listening socket with SO_REUSEPORT, so that several
     processes can listen on the same port; on Linux the kernel spreads the
     connections between them (one process per core, say)."""
+    var h3: Bool
+    """Over TLS (`start_tls`), serve HTTP/3 too: QUIC on the same port
+    number over UDP, a socket per worker (mojo_http/h3). Off by default."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False)
+        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False, False)
 
 
 # --------------------------------------------------------------------------
@@ -275,6 +289,8 @@ struct ServerCtx(Movable):
     """The transport's listener-wide configuration (0 for plain TCP)."""
     var h2_tables: Int
     """HPACK tables (built by the first HTTP/2 connection), or 0."""
+    var h3_tables: Int
+    """QPACK tables (built by the first HTTP/3 connection), or 0."""
     var gzip: Int
     """The response compressor (made by the first response `Compress`
     codes), or 0."""
@@ -289,6 +305,9 @@ struct ServerCtx(Movable):
     """`HttpServer.shutdown` was called: finish what's in progress, then
     close."""
     var accept_task: RawTask
+    var h3_task: RawTask
+    """The worker's HTTP/3 endpoint (`start_tls` with `config.h3`), for a
+    shutdown to stop; rec 0 if none."""
     var watch: WaitToken
     """The supervisor's wait for the last connection to close (rec 0 if
     none)."""
@@ -324,12 +343,14 @@ struct ServerCtx(Movable):
         self.tx = tx
         self.tx_config = tx_config
         self.h2_tables = 0
+        self.h3_tables = 0
         self.gzip = 0
         self.args = args
         self.conns = List[Int]()
         self.holders = 1
         self.draining = False
         self.accept_task = RawTask(0, 0)
+        self.h3_task = RawTask(0, 0)
         self.watch = WaitToken(0, 0, 0)
         self.ctl_pool = 0
         self.app_drop = _no_app_drop
@@ -416,6 +437,9 @@ struct Conn(Movable):
     connection's."""
     var h2_slot: Int
     """For an HTTP/2 stream's context, its slot; -1 otherwise."""
+    var h3: Int
+    """For an HTTP/3 request's context, its stream's state (mojo_http/h3);
+    0 otherwise."""
     var peer_eof: Bool
     """The peer ended its sending side."""
     var watch_off: Bool
@@ -547,6 +571,7 @@ struct Conn(Movable):
         self.h2_probe = False
         self.h2 = 0
         self.h2_slot = -1
+        self.h3 = 0
         self.peer_eof = False
         self.watch_off = False
         self.peer = src_at(src)[].peer if src != 0 else 0
@@ -883,6 +908,10 @@ struct Request(TrivialRegisterPassable):
     def is_http2(self) -> Bool:
         var a = self._c()
         return a != 0 and _conn(a)[].h2_slot >= 0
+
+    def is_http3(self) -> Bool:
+        var a = self._c()
+        return a != 0 and _conn(a)[].h3 != 0
 
     def body_complete(self) -> Bool:
         """Whether the whole body is already here (or there is none), so
@@ -1619,6 +1648,8 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     var c = _conn(ca)
     if c[].h2_slot >= 0:
         return h2_stream_send(ca, data, n, resumed)
+    if c[].h3 != 0:
+        return h3_stream_send(ca, data, n, resumed)
     return _h1_send_step(ca, data, n, -1, 0, resumed)
 
 
@@ -1741,6 +1772,8 @@ def _shared_send_step(h: Int, g: Int, block: Int, offset: Int, n: Int, resumed: 
     var r: Int
     if c[].h2_slot >= 0:
         r = h2_shared_send(ca, block, offset, n, resumed)
+    elif c[].h3 != 0:
+        r = h3_shared_send(ca, block, offset, n, resumed)
     elif not resumed:
         if not c[].head_out:
             c[].compress_level = 0  # a file's bytes: not compressed
@@ -1772,6 +1805,8 @@ def _file_send_step(h: Int, g: Int, fd: Int, offset: Int, n: Int, resumed: Bool)
     var r: Int
     if c[].h2_slot >= 0:
         r = h2_file_send(ca, fd, offset, n, resumed)
+    elif c[].h3 != 0:
+        r = h3_file_send(ca, fd, offset, n, resumed)
     else:
         r = _h1_send_step(ca, 0, n, fd, offset, resumed)
     c[].send_busy = r == IO_PENDING
@@ -1800,6 +1835,8 @@ def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
             r = c[].body_len
     elif c[].h2_slot >= 0:
         r = h2_body_step(ca, all, resumed)
+    elif c[].h3 != 0:
+        r = h3_body_step(ca, all, resumed)
     else:
         var before = c[].body_done
         r = _h1_body_step(c, all, resumed)
@@ -1826,6 +1863,7 @@ def _watching(c: ConnPtr) -> Bool:
     answered in turn, then a FIN still closes)."""
     return (
         c[].h2_slot < 0
+        and c[].h3 == 0
         and c[].body_done
         and not c[].read_busy
         and not c[].watch_off
@@ -2772,6 +2810,13 @@ struct _ServeArgs(Movable):
     var unix_path: String
     """The socket file this server bound (a `unix:` host, not inherited),
     removed when it stops listening; else empty."""
+    var h3_tls: Int
+    """HTTP/3's TlsConfig (ALPN h3), or 0."""
+    var h3_host: String
+    var h3_port: Int
+    var h3_start: def(Int, Int) thin -> None
+    """Starts a worker's HTTP/3 endpoint (only `start_tls` sets a real one,
+    so a plain server doesn't link QUIC's TLS)."""
 
     def __init__(
         out self,
@@ -2810,6 +2855,10 @@ struct _ServeArgs(Movable):
         self.own_fds = List[Int]()
         self.drain_deadline = Atomic[Int](_NO_LIMIT)
         self.unix_path = String()
+        self.h3_tls = 0
+        self.h3_host = String()
+        self.h3_port = 0
+        self.h3_start = _no_h3_start
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -2864,6 +2913,7 @@ def _ctx_free(addr: Int):
     var p = _ctx(addr)
     if p[].h2_tables != 0:
         h2_tables_free(p[].h2_tables)
+    h3_tables_free(p[].h3_tables)
     compressor_free(p[].gzip)
     p[].app_drop(p[].app)
     p.unsafe_deinit_pointee()
@@ -3068,6 +3118,8 @@ def _begin_drain(ctx: Int):
     var cx = _ctx(ctx)
     cx[].draining = True
     raw_cancel(cx[].accept_task)
+    if cx[].h3_task.rec != 0:
+        raw_cancel(cx[].h3_task)  # HTTP/3's connections close now (H3_NO_ERROR)
     var k = 0
     while k < len(cx[].conns):
         _drain_conn(cx[].conns[k])
@@ -3171,6 +3223,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
         _ctx_release(ctx)
         return 1
     _ctx_start(ctx)
+    _h3_begin(ctx, args)
     spawn(_http_supervisor(ctx)).detach()
     while True:
         if __await _ConnSlot(ctx) != 0:
@@ -3224,6 +3277,48 @@ def _no_app_drop(addr: Int):
     pass
 
 
+def _no_h3_start(ctx: Int, args: Int):
+    pass
+
+
+@no_inline
+def _h3_begin(ctx: Int, args: Int):
+    var a = _ArgsPtr(unsafe_from_address=args)
+    a[].h3_start(ctx, args)
+
+
+def _h3_start(ctx: Int, args: Int):
+    """A worker's HTTP/3 endpoint: its UDP socket and task (`start_tls`
+    sets this with `config.h3`)."""
+    var a = _ArgsPtr(unsafe_from_address=args)
+    var env = h3_endpoint(ctx, a[].h3_tls, a[].h3_host, a[].h3_port)
+    if env == 0:
+        return  # no UDP socket: HTTP/1.1 and HTTP/2 go on
+    _ctx(ctx)[].holders += 1
+    spawn(_h3_task(env, ctx)).detach()
+
+
+@no_inline
+def _h3_task_begin(ctx: Int):
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    cx[].h3_task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+
+
+@no_inline
+def _h3_task_end(env: Int, ctx: Int):
+    h3_endpoint_free(env)
+    _ctx(ctx)[].h3_task = RawTask(0, 0)
+    _ctx_release(ctx)
+
+
+__async def _h3_task(env: Int, ctx: Int) -> Int:
+    _h3_task_begin(ctx)
+    var code = __await serve_quic(h3_server_of(env))
+    _h3_task_end(env, ctx)
+    return code
+
+
 def _no_hook(app: Int, req: Request, info: ResponseInfo):
     pass
 
@@ -3243,6 +3338,8 @@ struct HttpServer(Movable):
     var _tls_free: def(Int) thin -> None
     """Frees `_tls`. Only `start_tls` sets a real one, so programs that
     never use TLS don't link the TLS code or AWS-LC."""
+    var _h3_tls: Int
+    """HTTP/3's TlsConfig (`config.h3`), or 0; freed as `_tls` is."""
 
     def __init__(
         out self,
@@ -3262,6 +3359,7 @@ struct HttpServer(Movable):
         self._app_free = app_free
         self._tls = tls
         self._tls_free = tls_free
+        self._h3_tls = 0
 
     @staticmethod
     def start(
@@ -3344,8 +3442,22 @@ struct HttpServer(Movable):
             dealloc(mem^)
             raise e^
         var tls = Int(mem^.unsafe_leak())
-        var server = HttpServer._start(app^, host, port, workers, config, transport_ops[TlsTransport](), tls)
+        var h3_tls = 0
+        if config.h3:
+            # QUIC's own: ALPN h3 only (its TLS runs without records).
+            var m3 = alloc(Layout[TlsConfig].single())
+            try:
+                m3.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H3_ALPN))
+            except e:
+                dealloc(m3^)
+                _free_tls_config(tls)
+                raise e^
+            h3_tls = Int(m3^.unsafe_leak())
+        var server = HttpServer._start(
+            app^, host, port, workers, config, transport_ops[TlsTransport](), tls, h3_tls=h3_tls, h3_start=_h3_start
+        )
         server._tls_free = _free_tls_config
+        server._h3_tls = h3_tls
         return server^
 
     @staticmethod
@@ -3380,6 +3492,8 @@ struct HttpServer(Movable):
         tx: TransportOps,
         tls: Int,
         driven: Bool = False,
+        h3_tls: Int = 0,
+        h3_start: def(Int, Int) thin -> None = _no_h3_start,
     ) raises -> HttpServer:
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
@@ -3406,6 +3520,11 @@ struct HttpServer(Movable):
         a.unsafe_ptr()[].own_fds = own_fds^
         if unix.byte_length() > 0 and getenv(LISTEN_FD_ENV).byte_length() == 0:
             a.unsafe_ptr()[].unix_path = String(unix)
+        if h3_tls != 0:
+            a.unsafe_ptr()[].h3_tls = h3_tls
+            a.unsafe_ptr()[].h3_host = String(host)
+            a.unsafe_ptr()[].h3_port = listener.local_port()
+            a.unsafe_ptr()[].h3_start = h3_start
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -3494,6 +3613,8 @@ struct HttpServer(Movable):
         self._app_free(self._app)
         if self._tls != 0:
             self._tls_free(self._tls)
+        if self._h3_tls != 0:
+            self._tls_free(self._h3_tls)
 
 
 def _no_tls_free(addr: Int):

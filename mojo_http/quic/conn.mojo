@@ -144,6 +144,8 @@ comptime _ITEM_MAX_STREAM_DATA = 6
 """stream ID"""
 comptime _ITEM_MAX_STREAMS = 7
 """1 for bidirectional, 0 for unidirectional"""
+comptime _ITEM_RESET = 8
+"""stream ID"""
 
 
 @always_inline
@@ -187,6 +189,9 @@ struct QStream(Movable):
     """The client asked us to stop sending (STOP_SENDING)."""
     var app: Int
     """The application's own state for the stream (HTTP/3)."""
+    var reset_code: Int
+    """We reset our side with this code (-1: not reset)."""
+    var reset_pending: Bool
 
     def __init__(out self, id: Int, recv_limit: Int, send_limit: Int):
         self.id = id
@@ -198,6 +203,8 @@ struct QStream(Movable):
         self.reset = False
         self.stopped = False
         self.app = 0
+        self.reset_code = -1
+        self.reset_pending = False
 
     def is_done(self) -> Bool:
         """Both ways over: the client's side read to its end (or reset),
@@ -205,7 +212,7 @@ struct QStream(Movable):
         var ours_uni = (self.id & 3) == 3
         var theirs_uni = (self.id & 3) == 2
         var recv_done = self.recv.finished() or self.reset or ours_uni
-        var send_done = self.send.all_acked() or self.stopped or theirs_uni
+        var send_done = self.send.all_acked() or self.stopped or theirs_uni or (self.reset_code >= 0 and not self.reset_pending)
         return recv_done and send_done
 
 
@@ -265,6 +272,9 @@ struct QuicConn(Movable):
     var secret_s: List[UInt8]
     var payload: ByteBuf
     var probe_ping: Bool
+    var app_state: Int
+    """The application's state for the connection (HTTP/3's), or 0; the
+    server's `app_free` lets go of it."""
 
     def __init__(
         out self, config: Int, scid: List[UInt8], odcid: List[UInt8], client_scid: List[UInt8], peer: List[UInt8], now: Int
@@ -320,6 +330,7 @@ struct QuicConn(Movable):
         self.secret_s = List[UInt8](length=MAX_HASH, fill=0)
         self.payload = ByteBuf(MAX_DATAGRAM)
         self.probe_ping = False
+        self.app_state = 0
         # Initial keys, and the TLS session with our transport parameters.
         var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
         if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
@@ -517,6 +528,10 @@ struct QuicConn(Movable):
                     self.streams[i].recv_limit_sent = False
             elif kind == _ITEM_MAX_STREAMS and not acked:
                 self.max_streams_pending = True
+            elif kind == _ITEM_RESET and not acked:
+                var i = self.find_stream(a)
+                if i >= 0:
+                    self.streams[i].reset_pending = True
 
     def _on_crypto(mut self, payload: Int, f: Frame, level: Int, now: Int) -> Int:
         var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, f.a + f.data_len + 65536)
@@ -682,6 +697,14 @@ struct QuicConn(Movable):
     def stream_unsent(self, i: Int) -> Int:
         return self.streams[i].send.unsent()
 
+    def stream_reset(mut self, i: Int, code: Int):
+        """Abandon our side of stream `i` (RESET_STREAM with `code`): what
+        wasn't sent never will be."""
+        if self.streams[i].reset_code >= 0:
+            return
+        self.streams[i].reset_code = code
+        self.streams[i].reset_pending = True
+
     def open_uni_stream(mut self) -> Int:
         """A server-initiated unidirectional stream (HTTP/3's control
         stream): its index, or -1 if the client allows none."""
@@ -695,13 +718,13 @@ struct QuicConn(Movable):
 
     def retire_done_streams(mut self):
         """Free the streams that are over both ways and that the
-        application let go of (`app` 0), opening room for more
+        application let go of (`app` 0, or -1: released), opening room for more
         (MAX_STREAMS). Stream indexes move: the application looks streams
         up by ID afterwards."""
         var removed = False
         var j = 0
         while j < len(self.streams):
-            if self.streams[j].is_done() and self.streams[j].app == 0:
+            if self.streams[j].is_done() and self.streams[j].app <= 0:
                 if (self.streams[j].id & 1) == 0:  # the client's
                     if (self.streams[j].id & 2) == 0:
                         self.closed_bidi += 1
@@ -774,7 +797,7 @@ struct QuicConn(Movable):
             if len(self.path_response) > 0:
                 return True
             for i in range(len(self.streams)):
-                if not self.streams[i].recv_limit_sent:
+                if not self.streams[i].recv_limit_sent or self.streams[i].reset_pending:
                     return True
                 if self._stream_can_send(i):
                     return True
@@ -782,7 +805,7 @@ struct QuicConn(Movable):
 
     def _stream_can_send(self, i: Int) -> Bool:
         var s = Pointer(to=self.streams[i])
-        if s[].stopped or not s[].send.has_data():
+        if s[].stopped or s[].reset_code >= 0 or not s[].send.has_data():
             return False
         if not s[].send.lost.is_empty():
             return True
@@ -1001,6 +1024,18 @@ struct QuicConn(Movable):
                 _put_var(self.payload, self.streams[i].recv_limit)
                 self.streams[i].recv_limit_sent = True
                 items.append(_ITEM_MAX_STREAM_DATA)
+                items.append(self.streams[i].id)
+                items.append(0)
+                items.append(0)
+                eliciting = True
+        for i in range(len(self.streams)):
+            if self.streams[i].reset_pending and budget - self.payload.readable() > 32:
+                _put_var(self.payload, RESET_STREAM)
+                _put_var(self.payload, self.streams[i].id)
+                _put_var(self.payload, self.streams[i].reset_code)
+                _put_var(self.payload, self.streams[i].send.next_new)
+                self.streams[i].reset_pending = False
+                items.append(_ITEM_RESET)
                 items.append(self.streams[i].id)
                 items.append(0)
                 items.append(0)

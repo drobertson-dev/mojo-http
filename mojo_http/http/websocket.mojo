@@ -782,7 +782,7 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             return 0  # already accepted
         if c[].head_out or c[].send_busy:
             return ERR_BUSY  # the response was already committed
-        var bad = 400 if c[].h2_slot >= 0 else _check(c, Request(h, g))
+        var bad = 400 if c[].h2_slot >= 0 or c[].h3 != 0 else _check(c, Request(h, g))
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED
@@ -1042,7 +1042,7 @@ struct WebSocket(TrivialRegisterPassable):
         if a == 0:
             return ERR_CLOSED
         var c = _conn(a)
-        var bad = 400 if c[].h2_slot >= 0 else _check(c, Request(self._h, self._g))
+        var bad = 400 if c[].h2_slot >= 0 or c[].h3 != 0 else _check(c, Request(self._h, self._g))
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED

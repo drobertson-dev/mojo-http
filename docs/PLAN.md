@@ -25,6 +25,7 @@ each milestone's notes, measurements and decisions, in order.
 | 14: ASGI bridge | Done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython, with streaming both ways and WebSocket scopes ([ASGI.md](ASGI.md)) |
 | 15: outbound HTTP | Done: HTTP/1.1 and HTTPS (a TLS 1.3 client to mojo-native-http's profile) with lookups, a worker-local pool, deadlines and cancellation, checked against h11 and mojo-native-http's wire harness ([OUTBOUND.md](OUTBOUND.md)); streaming bodies later |
 | 16: packaging | Done locally: the conda package `mojo-http` (the packages as `.mojoc`, beside the standard library) and the `mojo-http-asgi` wheel (the launcher, the server and its libraries; any CPython 3.12+), each tested from a fresh environment ([BUILDING.md](BUILDING.md#depending-on-it-without-the-source)). linux-64 builds need an x86 host; no channel or upload yet |
+| 17: HTTP/3 | Working: QUIC and HTTP/3 with QPACK for the same applications, checked against aioquic; off by default (`ServerConfig.h3`); see Next |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -87,10 +88,13 @@ In order:
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
    `sendfile` (with kTLS) is left for later: no HttpArena profile serves
    files over plain HTTP/1.1.
-3. **HTTP/3.** QUIC (RFC 9000), its use of TLS 1.3 (RFC 9001), loss
-   recovery and congestion control (RFC 9002), QPACK (RFC 9204) and
-   HTTP/3 (RFC 9114), in stages. HttpArena's `baseline-h3` and
-   `static-h3` are the measure.
+3. **HTTP/3: working, to measure and harden.** QUIC (RFC 9000, 9001,
+   9002) and HTTP/3 with QPACK (RFC 9114, 9204) serve the same `App`s
+   (`ServerConfig.h3`), checked against aioquic
+   ([protocols](PROTOCOLS.md)). Next: HttpArena's `baseline-h3` and
+   `static-h3` on the dev box (its ngtcp2 h2load), then what they show;
+   GOAWAY and a graceful drain, Alt-Svc, larger datagrams (path MTU
+   discovery), GSO and `recvmmsg` on Linux, Retry.
 4. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
    parsers, and the new deflate and QUIC ones (the API layer's already
    are: `pixi run fuzz`).

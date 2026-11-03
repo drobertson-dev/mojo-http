@@ -24,7 +24,7 @@ upstream.
   - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
   - 8082: the same, for the h2c profiles;
   - 8081: TLS 1.3, ALPN `http/1.1` only;
-  - 8443: TLS 1.3 with h2.
+  - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
 - `meta.json` subscribes to the profiles that pass validation.
@@ -61,7 +61,9 @@ Covered:
 - `8gbit` (a 10 KB echo over TLS) and `static-tls` (HTTP/1.1 over TLS);
 - `baseline-h2` and `static-h2` (HTTP/2 over TLS);
 - `baseline-h2c` and `json-h2c` (HTTP/2 cleartext, prior knowledge);
-- `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets).
+- `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets);
+- `baseline-h3` and `static-h3` (HTTP/3; validation needs HttpArena's
+  `h2load-h3` image, built from its `docker/h2load-h3.Dockerfile`).
 
 The `async` profile's endpoint is implemented, but `benchmark-lite.sh`
 doesn't run that profile.
@@ -78,5 +80,5 @@ Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
 
 Skipped, for features mojo-http doesn't have:
 - `async-db`, `fortunes` and `production-stack` (no database driver);
-- the HTTP/3 and gRPC profiles;
+- the gRPC profiles;
 - the gateway profiles (no reverse proxy).

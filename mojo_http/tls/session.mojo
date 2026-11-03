@@ -137,6 +137,8 @@ from .record import (
 comptime HTTP11_ALPN = "\x08http/1.1"
 comptime H2_ALPN = "\x02h2\x08http/1.1"
 """HTTP/2 preferred, HTTP/1.1 offered too (the server's order decides)."""
+comptime H3_ALPN = "\x02h3"
+"""HTTP/3's, for a QUIC listener's configuration (RFC 9114 3.1)."""
 
 
 struct TlsConfig(Movable):
