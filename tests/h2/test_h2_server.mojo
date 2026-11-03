@@ -4,6 +4,7 @@
 # (limits, timeouts, flow control, TLS) is checked by scripts/h2-check.sh.
 
 from std.os import makedirs, remove, rmdir
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, TestSuite
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -30,6 +31,7 @@ from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
 from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
+from mojo_http.platform.fs import list_dir
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
@@ -578,11 +580,21 @@ def append_u32(mut b: ByteBuf, v: Int):
     b.append_byte(UInt8(v & 0xFF))
 
 
+def open_fds() raises -> Int:
+    """The descriptors this process has open."""
+    comptime if CompilationTarget.is_macos():
+        return len(list_dir("/dev/fd"))
+    return len(list_dir("/proc/self/fd"))
+
+
 def test_h2c_static_files() raises:
-    """`Static` over HTTP/2, which sends with `Response.send_file`: three
-    streams of a file several times a stream's queue (_STREAM_BUF), beside
-    a small file and a HEAD, each byte for byte."""
+    """`Static` over HTTP/2, a file body read from the file by the
+    connection (`Response.send_file`): three streams of a file several
+    frames long, beside a small file and a HEAD, each byte for byte, and
+    one reset while its file is going out. Every descriptor the streams
+    took is closed by the end."""
     static_setup()
+    var fds = open_fds()
     var config = ServerConfig.default()
     config.h2 = True
     var server = HttpServer.start(Static(Router(), STATIC_ROOT), "127.0.0.1", 0, workers=1, config=config)
@@ -601,10 +613,14 @@ def test_h2c_static_files() raises:
     c.request(5, "GET", "/small.txt")
     c.request(7, "GET", "/big.bin")
     c.request(9, "HEAD", "/big.bin")
+    c.request(11, "GET", "/big.bin")
+    append_frame_header(b[], 4, RST_STREAM, 0, 11)
+    append_u32(b[], 8)  # CANCEL
     var resp = run(server.port(), c.addr, 10000)
     server.stop()
     _ = server.join()
     static_teardown()
+    assert_equal(open_fds(), fds, "descriptors left open")
     var expected = String(capacity_bytes=BIG)
     for i in range(BIG):
         expected += chr(Int(big_byte(i)))

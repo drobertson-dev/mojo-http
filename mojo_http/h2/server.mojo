@@ -25,6 +25,13 @@ body and wakes the connection; it waits while `_STREAM_BUF` bytes are
 unsent and the connection wakes it as they drain. When it returns, the
 stream ends (or is reset if it returned nonzero).
 
+A file body (`Response.send_file`, which `Static` uses) isn't queued at
+all: the stream takes its own descriptor for the file, and each DATA frame
+is read from it straight into the connection's output when its turn comes,
+so a stream sending a file holds no buffer and its handler isn't woken
+for each piece. The descriptor closes when the file has gone, or with the
+stream.
+
 An async handler (`mojo_http/http/app.mojo`) starts as soon as its
 request's HEADERS are in. DATA is appended to its context and wakes it
 when it waits in `Request.read`; the stream's window reopens only as the
@@ -75,7 +82,7 @@ from mojo_http.http.server import (
     _stream_result,
 )
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
-from mojo_http.platform.fs import pread
+from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_budget_yield, io_wake_check
@@ -210,10 +217,18 @@ struct _Slot(ImplicitlyCopyable, Movable):
     var waiter_rec: Int
     var waiter_gen: Int
     var waiter_seq: Int
+    var file_fd: Int
+    """A file the body continues from (`Response.send_file`): the stream's
+    own descriptor, read by `_schedule` straight into the output; -1 if
+    none."""
+    var file_off: Int
+    var file_left: Int
+    """The file's bytes still to send; the response's queued bytes
+    (`resp_body`) go after them."""
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -459,6 +474,7 @@ def _h2_free(h: H2Ptr):
     for i in range(_SLOTS):
         var s = _slot(h, i)
         if s[].state != _FREE:
+            _drop_file(s)
             _ctx_free(s[].ctx)
             s[].state = _FREE
     for k in range(len(h[].pool)):
@@ -582,6 +598,7 @@ def _release(h: H2Ptr, i: Int):
     """Free a slot whose producer (if any) has returned. Its context goes
     back too, unless `_close_slot` keeps it until its response is written."""
     var s = _slot(h, i)
+    _drop_file(s)
     if s[].state == _OPEN or s[].state == _RESPONDING:
         h[].open_count -= 1
     if not s[].task:
@@ -620,6 +637,14 @@ def _wake_waiter(h: H2Ptr, s: SlotPtr):
         s[].waiter_rec = 0
 
 
+def _drop_file(s: SlotPtr):
+    """Close the stream's file, if it has one (sent, reset, or closing)."""
+    if s[].file_fd >= 0:
+        close_file(s[].file_fd)
+        s[].file_fd = -1
+    s[].file_left = 0
+
+
 def _abort(h: H2Ptr, i: Int, code: Int):
     """Close a stream now: reset it with `code` (none if negative: the peer
     reset it), drop its pending response, and stop its producer."""
@@ -628,6 +653,7 @@ def _abort(h: H2Ptr, i: Int, code: Int):
         _reset_live(h, s[].id, code)
     var sc = _conn(s[].ctx)
     sc[].resp_body.clear()
+    _drop_file(s)
     if s[].producing:
         raw_cancel(sc[].stream_task)
         _wake_waiter(h, s)
@@ -1733,7 +1759,10 @@ def _schedule(h: H2Ptr) -> Bool:
             if s[].state == _FREE or s[].state == _ZOMBIE or not s[].head_sent:
                 continue
             var sc = _conn(s[].ctx)
-            var pending = sc[].resp_body.readable()
+            # A file body (`h2_file_send`) goes before the queued bytes,
+            # which were all queued after it.
+            var from_file = s[].file_left > 0
+            var pending = s[].file_left if from_file else sc[].resp_body.readable()
             if pending == 0:
                 if s[].end_pending:
                     append_frame_header(out[], 0, DATA, FLAG_END_STREAM, s[].id)
@@ -1745,17 +1774,36 @@ def _schedule(h: H2Ptr) -> Bool:
                 if s[].deadline < 0:
                     s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
                 continue
-            var last = s[].end_pending and m == pending
-            append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
-            out[].append(sc[].resp_body.read_ptr(), m)
-            sc[].resp_body.consume(m)
+            var last: Bool
+            if from_file:
+                # Read the frame's payload straight into the output, after
+                # room for its header, then write the header for what came.
+                out[].reserve(9 + m)
+                var got = pread(s[].file_fd, out[].write_ptr() + 9, m, s[].file_off)
+                if got <= 0:
+                    _abort(h, i, INTERNAL_ERROR)  # the file ended early or failed
+                    sent = True
+                    continue
+                m = got
+                last = s[].end_pending and m == pending and sc[].resp_body.readable() == 0
+                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
+                out[].commit(m)
+                s[].file_off += m
+                s[].file_left -= m
+                if s[].file_left == 0:
+                    _drop_file(s)
+            else:
+                last = s[].end_pending and m == pending
+                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last else 0, s[].id)
+                out[].append(sc[].resp_body.read_ptr(), m)
+                sc[].resp_body.consume(m)
             s[].send_window -= m
             h[].send_window -= m
             s[].deadline = -1
             sent = True
             if last:
                 _close_slot(h, i)
-            elif s[].waiter_rec != 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
+            elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
                 _wake_waiter(h, s)
         if not sent:
             break
@@ -1818,7 +1866,8 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     (waiting while the stream has _STREAM_BUF unsent), IO_PENDING, or an
     error (the stream was reset or the connection is closing). The bytes
     are copied at once, since the caller's may be a temporary, so the queue
-    can reach _STREAM_BUF plus one send; `h2_file_send` waits first."""
+    can reach _STREAM_BUF plus one send. While a file body is going out,
+    they queue behind it."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
     var ex = exec_at(h[].ex)
@@ -1849,11 +1898,13 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
 
 @no_inline
 def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
-    """`Response.send_file` on an HTTP/2 stream: once the stream's queue is
-    below half of _STREAM_BUF (else IO_PENDING), up to `n` bytes of the file
-    from `offset`, read straight into it and never past _STREAM_BUF; the
-    count read, or an error as `h2_stream_send`'s, or ERR_FILE. A file can
-    be read again, so unlike `h2_stream_send` it waits before taking any."""
+    """`Response.send_file` on an HTTP/2 stream: the stream takes its own
+    descriptor for the file (`dup`), and `_schedule` reads its `n` bytes
+    from `offset` straight into the output, a frame at a time within the
+    flow-control windows. No buffer per stream, and the handler isn't woken
+    for each piece. Returns `n` once it has taken the file; before that it
+    waits (IO_PENDING) while anything is still queued on the stream, which
+    must go first. Errors as `h2_stream_send`'s, or ERR_FILE."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
     var ex = exec_at(h[].ex)
@@ -1868,26 +1919,25 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     if n <= 0:
         return 0
     if not resumed:
-        var head = _h2_send_head(ca, min(n, _STREAM_BUF))
+        var head = _h2_send_head(ca, n)
         if head < 0:
             return head
         if head == 1:
             return n  # quiet: the bytes are taken, none go out
-    var queued = sc[].resp_body.readable()
-    if queued >= _STREAM_BUF // 2:
-        return _h2_wait_room(ca)
-    var m = min(n, _STREAM_BUF - queued)
-    if sc[].declared_len >= 0 and sc[].resp_bytes + m > sc[].declared_len:
-        return ERR_TOO_LARGE
-    sc[].resp_body.reserve(m)
-    var got = pread(fd, sc[].resp_body.write_ptr(), m, offset)
-    if got <= 0:
+        if sc[].declared_len >= 0 and sc[].resp_bytes + n > sc[].declared_len:
+            return ERR_TOO_LARGE
+    if s[].file_left > 0 or sc[].resp_body.readable() > 0:
+        return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
+    var own = dup_fd(fd)
+    if own < 0:
         return ERR_FILE
-    sc[].resp_body.commit(got)
-    sc[].resp_bytes += got
+    s[].file_fd = own
+    s[].file_off = offset
+    s[].file_left = n
+    sc[].resp_bytes += n
     if h[].notify_rec != 0:
         _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
-    return got
+    return n
 
 
 @no_inline

@@ -68,9 +68,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Generation-checked request handles, and a per-request `Context`.
 - `Static` file serving: conditional requests, single ranges, safe paths.
   Any `If-Range` gets the whole file, since none of its validators is
-  strong. Files go out through `Response.send_file`, read straight into
-  the connection's (an HTTP/2 stream's) buffer once there's room, so a
-  response holds at most one buffer of its file and no copy of it.
+  strong. Files go out through `Response.send_file`: on HTTP/2 the
+  connection reads each DATA frame straight from the file into its output
+  (no buffer per stream); on HTTP/1.1 the file is read into the output 64
+  KB at a time, with no copy.
 - `AccessLog`, server statistics, a per-request response hook. The log
   leads with the client. The hook runs once the response is written (over
   HTTP/2, once the connection has written its last frame), so a write that

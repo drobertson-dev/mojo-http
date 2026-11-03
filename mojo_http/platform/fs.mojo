@@ -86,6 +86,12 @@ def close_file(fd: Int):
     _ = external_call["close", c_int](c_int(fd))
 
 
+def dup_fd(fd: Int) -> Int:
+    """dup(2): another descriptor for the same open file (offsets don't
+    matter to `pread`), or -1."""
+    return Int(external_call["dup", c_int](c_int(fd)))
+
+
 def real_path(path: StringSpan) -> String:
     """realpath(3): the canonical absolute path (symlinks resolved), or
     empty if it doesn't exist."""
