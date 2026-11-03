@@ -863,6 +863,141 @@ def fuzz_response(oracle, rng, n, seed):
     return f
 
 
+# ------------------------------------------------------------------ regexes
+
+_RX_LITERALS = ["a", "b", "k", "K", "é", "ß", "σ", "α", "1", "_", "-", " ", "😀", "K", "ſ"]
+_RX_ESCAPES = [r"\d", r"\w", r"\s", r"\D", r"\W", r"\S", r"\b", r"\B", r"\A", r"\z", r"\pL", r"\p{Greek}", r"\P{L}",
+               r"\p{Lu}", r"\p{gc=Nd}", r"\p{scx=Grek}", r"\p{Alphabetic}", r"\x41", r"\u{3B1}", r"\n", r"\t", r"\.",
+               r"\*", r"\-", r"\b{start}", r"\b{end}", r"\<", r"\>", r"\y", r"\e", r"\0", r"\x{110000}", r"\p{Nope}"]
+_RX_FLAGS = ["i", "m", "s", "U", "u", "x", "R", "-i", "-u", "i-s", "is", "-x"]
+
+
+def _rx_class(rng, depth):
+    parts = []
+    for _ in range(rng.randint(1, 3)):
+        r = rng.random()
+        if r < 0.3:
+            parts.append(rng.choice(["a-z", "0-9", "A-Z", "α-ω", "a-c", "x-z"]))
+        elif r < 0.5:
+            parts.append(rng.choice(_RX_LITERALS))
+        elif r < 0.65:
+            parts.append(rng.choice([r"\d", r"\w", r"\s", r"\W", r"\pL", r"\p{Greek}", r"\x41", r"\-", r"\]", r"\["]))
+        elif r < 0.75:
+            parts.append(rng.choice(["[:alpha:]", "[:digit:]", "[:^space:]", "[:word:]", "[:foo:]"]))
+        elif r < 0.85 and depth < 2:
+            parts.append(_rx_class(rng, depth + 1))
+        else:
+            parts.append(rng.choice(["&&", "--", "~~"]) + rng.choice(["a-m", "[aeiou]", r"\d", "k"]))
+    body = "".join(parts)
+    if rng.random() < 0.05:
+        body = rng.choice(["", "]", "-", "^"])
+    return "[" + ("^" if rng.random() < 0.25 else "") + body + "]"
+
+
+def _rx_pattern(rng, depth=0):
+    r = rng.random()
+    if depth > 3 or r < 0.35:
+        k = rng.random()
+        if k < 0.35:
+            node = rng.choice(_RX_LITERALS)
+        elif k < 0.6:
+            node = rng.choice(_RX_ESCAPES)
+        elif k < 0.75:
+            node = _rx_class(rng, 0)
+        else:
+            node = rng.choice([".", "^", "$", ""])
+    elif r < 0.55:
+        node = "".join(_rx_pattern(rng, depth + 1) for _ in range(rng.randint(1, 3)))
+    elif r < 0.7:
+        node = "|".join(_rx_pattern(rng, depth + 1) for _ in range(rng.randint(2, 3)))
+    else:
+        inner = _rx_pattern(rng, depth + 1)
+        g = rng.random()
+        if g < 0.3:
+            node = "(" + inner + ")"
+        elif g < 0.55:
+            node = "(?:" + inner + ")"
+        elif g < 0.75:
+            node = "(?" + rng.choice(_RX_FLAGS) + ":" + inner + ")"
+        elif g < 0.85:
+            node = "(?" + rng.choice(_RX_FLAGS) + ")" + inner
+        else:
+            node = "(?P<n" + str(rng.randint(0, 99)) + ">" + inner + ")"
+    if rng.random() < 0.25:
+        node = node + rng.choice(["*", "+", "?", "*?", "+?", "{2}", "{0,3}", "{1,}", "{3,1}", "{,2}", "{2", "**"])
+    return node
+
+
+def _rx_mutate(rng, p):
+    """Syntax noise: a character inserted, deleted or replaced."""
+    b = list(p)
+    for _ in range(rng.randint(1, 2)):
+        i = rng.randrange(len(b) + 1)
+        c = rng.choice("()[]{}|\\^$.*+?-&~:#<>=! ")
+        op = rng.random()
+        if op < 0.4 or not b:
+            b.insert(i, c)
+        elif op < 0.7:
+            del b[min(i, len(b) - 1)]
+        else:
+            b[min(i, len(b) - 1)] = c
+    return "".join(b)
+
+
+def _rx_inputs(rng, pattern, n):
+    alphabet = [c for c in pattern if c not in "()[]{}|\\^$.*+?"] + _RX_LITERALS + ["\n", "\r", "!", "0", "Z"]
+    return ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12))) for _ in range(n)]
+
+
+def fuzz_regex(oracle, rng, n, seed):
+    """`pattern=`'s engine against Pydantic's (pydantic-core's Rust regex):
+    random patterns, some with syntax noise, then random inputs; both
+    matchers (NFA and lazy DFA) checked too."""
+    from pydantic import Field, TypeAdapter, ValidationError
+    from typing import Annotated
+    f = Findings()
+    for it in range(n):
+        pattern = _rx_pattern(rng)
+        if rng.random() < 0.3:
+            pattern = _rx_mutate(rng, pattern)
+        try:
+            ta = TypeAdapter(Annotated[str, Field(pattern=pattern)])
+            ref_kind = "ok"
+        except Exception as e:
+            ta = None
+            ref_kind = "size" if "exceeds size limit" in str(e) else "syntax"
+        ours = oracle.ask("regex", pattern.encode().hex(), "-")
+        f.cases += 1
+        if ref_kind == "size" and ours["compile"] in ("ok", "size"):
+            f.known["Pydantic's size limit (10 MiB of its automaton) is its own; this engine's counts NFA states"] += 1
+            continue
+        if (ref_kind == "ok") != (ours["compile"] == "ok"):
+            f.add(f"compile: Pydantic {ref_kind}, ours {ours['compile']}", {"seed": seed, "it": it, "pattern": pattern, "why": ours["why"]})
+            continue
+        if ta is None:
+            f.agree["both refuse"] += 1
+            continue
+        same = True
+        for text in _rx_inputs(rng, pattern, 4):
+            try:
+                ta.validate_python(text)
+                want = True
+            except ValidationError:
+                want = False
+            got = oracle.ask("regex", pattern.encode().hex(), text.encode().hex())
+            if got["engines_agree"] is False:
+                f.add("NFA and DFA disagree", {"seed": seed, "it": it, "pattern": pattern, "input": text})
+                same = False
+                break
+            if got["match"] != want:
+                f.add(f"match: Pydantic {want}, ours {got['match']}", {"seed": seed, "it": it, "pattern": pattern, "input": text})
+                same = False
+                break
+        if same:
+            f.agree["compiled, inputs agree"] += 1
+    return f
+
+
 # ------------------------------------------------------------------ main
 
 def main():
@@ -872,7 +1007,7 @@ def main():
     oracle = Oracle(arg("--oracle", os.path.join(ROOT, "build", "fuzz", "oracle")))
     ok = True
     print(f"seed {seed}", flush=True)
-    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json), ("base64", fuzz_base64), ("response", fuzz_response)):
+    for name, fn in (("multipart", fuzz_multipart), ("dates", fuzz_dates), ("scalars", fuzz_scalars), ("floats", fuzz_floats), ("json", fuzz_json), ("base64", fuzz_base64), ("response", fuzz_response), ("regex", fuzz_regex)):
         if target in (name, "all"):
             ok = fn(oracle, random.Random(f"{seed}-{name}"), n, seed).report(name) and ok
     oracle.close()
