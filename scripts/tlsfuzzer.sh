@@ -178,6 +178,18 @@ case rekey in *"$FILTER"*)
     fi
     ;;
 esac
+# Not a tlsfuzzer script either: dummy CCSs, empty records and KeyUpdates in
+# a row, taken up to 32 and refused at the 33rd, against the hello server.
+case progress in *"$FILTER"*)
+    if PYTHONPATH=$CONF/tlslite-ng perl -e 'alarm 120; exec @ARGV' "$PY" tests/tls/progress_check.py \
+        $RSA_PORT $D/test_rsa_cert.pem >"$LOGS/progress.log" 2>&1; then
+        printf 'ok   %-40s %s\n' "records without progress (progress_check.py)" "$(tail -1 "$LOGS/progress.log")"
+    else
+        echo "FAIL records without progress: see $LOGS/progress.log"
+        echo x >>"$LOGS/.failed"
+    fi
+    ;;
+esac
 for log in "$LOGS"/server-*.log; do
     if grep -q AddressSanitizer "$log"; then
         echo "FAIL server: AddressSanitizer report in $log"

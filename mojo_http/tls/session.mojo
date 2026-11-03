@@ -195,6 +195,12 @@ comptime _MAX_DRAIN = (1 << 24) + (1 << 16)
 """Bytes read and dropped after a fatal alert, at most (see `_drain`):
 enough for the largest handshake message a peer may be sending (2^24),
 within the connection's deadline."""
+comptime _MAX_IDLE_RECORDS = 32
+"""Records in a row that carry no application data and don't move the
+handshake on, taken at most: dummy ChangeCipherSpecs, empty application
+data, KeyUpdates. The 33rd is refused, so a peer can't keep a worker busy
+with them (CVE-2020-25648's CCS flood). BoringSSL's bound too, and
+tlsfuzzer sends 32 KeyUpdates in a row."""
 comptime _MAX_PSK_TRIED = 4
 """Identities of a pre_shared_key looked at (clients send one)."""
 
@@ -233,7 +239,8 @@ struct TlsConn(Movable):
     """hello_retry_digest of the first ClientHello, which the second must
     match."""
     var ccs_sent: Bool
-    var ccs_received: Bool
+    var idle: Int
+    """Records in a row that made no progress (see `_no_progress`)."""
     var hello1_psk: Bool
     """The first ClientHello offered a PSK (so must the second)."""
     var group: Int
@@ -279,7 +286,7 @@ struct TlsConn(Movable):
         self.retry_group = 0
         self.hello1 = Array[UInt8, 32](fill=0)
         self.ccs_sent = False
-        self.ccs_received = False
+        self.idle = 0
         self.hello1_psk = False
         self.send_ticket = False
         self.group = 0
@@ -764,14 +771,25 @@ def _handshake_bytes(t: TlsPtr, data: Int, n: Int) -> Int:
             break
         var before = t[].state
         var kind = _byte(p)
+        if kind == HS_KEY_UPDATE and not _no_progress(t):
+            return ALERT_UNEXPECTED_MESSAGE
         var code = _handle_handshake(t, p, msg_len)
         if code != 0:
             return code
         t[].hs.consume(msg_len)
+        if t[].state != before:
+            t[].idle = 0  # the handshake moved on
         var key_change = t[].state != before or kind == HS_KEY_UPDATE
         if key_change and t[].hs.readable() > 0:
             return ALERT_UNEXPECTED_MESSAGE  # a key change ends its record (RFC 8446 5.1)
     return 0
+
+
+def _no_progress(t: TlsPtr) -> Bool:
+    """Count a record (or KeyUpdate) that made no progress: False once
+    there have been too many in a row (`_MAX_IDLE_RECORDS`)."""
+    t[].idle += 1
+    return t[].idle <= _MAX_IDLE_RECORDS
 
 
 def _skip_early(t: TlsPtr, length: Int) -> Int:
@@ -802,13 +820,13 @@ def _process_record(t: TlsPtr) -> Int:
     var content_type = outer
     var content_len = length
     if outer == CT_CHANGE_CIPHER_SPEC:
-        # Compatibility mode: one byte 0x01, once, after the first
-        # ClientHello and before the second ClientHello or the Finished.
+        # Compatibility mode's dummy, one byte 0x01: dropped from the first
+        # complete ClientHello to the client's Finished, however many and
+        # even inside a fragmented handshake message (RFC 8446 5); a long
+        # run of them is refused (`_no_progress`).
         var expected = t[].state == _WAIT_FINISHED or t[].state == _WAIT_HELLO2
-        expected = expected and not t[].ccs_received and t[].hs.readable() == 0
-        if not expected or length != 1 or _byte(content) != 1:
+        if not expected or length != 1 or _byte(content) != 1 or not _no_progress(t):
             return -ALERT_UNEXPECTED_MESSAGE
-        t[].ccs_received = True
         t[].rx.consume(HEADER_LEN + length)
         return 1
     if outer == CT_APPLICATION_DATA and t[].early_skip > 0 and t[].state == _WAIT_HELLO2:
@@ -844,6 +862,10 @@ def _process_record(t: TlsPtr) -> Int:
     elif content_type == CT_APPLICATION_DATA:
         if t[].state != _OPEN:
             return -ALERT_UNEXPECTED_MESSAGE
+        if content_len == 0 and not _no_progress(t):
+            return -ALERT_UNEXPECTED_MESSAGE
+        if content_len > 0:
+            t[].idle = 0
         t[].plain.append(content, content_len)
     elif content_type == CT_ALERT:
         if content_len == 0:

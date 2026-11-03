@@ -146,6 +146,13 @@ with it.
   connection is refused.
 - **KeyUpdate** is handled both ways. The server rekeys by itself before
   2^24 records (`TlsConfig.rekey_after`).
+- **Dummy ChangeCipherSpecs** (compatibility mode) are dropped, however
+  many, from the first ClientHello to the client's Finished, even inside a
+  fragmented handshake message (RFC 8446 5).
+- **Records that make no progress:** dummy CCSs, empty application data
+  and KeyUpdates. At most 32 in a row are taken; the 33rd is refused
+  (unexpected_message), so a peer can't keep a worker busy with them
+  (CVE-2020-25648). This is BoringSSL's bound too.
 - **The ClientHello** may be up to 128 KiB. After a fatal alert, the server
   half-closes and drains, so the peer can read the alert.
 
@@ -161,10 +168,15 @@ with it.
 **Checked by:**
 - `pixi run tlsfuzzer`: 37 TLS 1.3 scripts, about 2,100 probes. Probes for
   features left out on purpose are listed in
-  `tests/tls/tlsfuzzer-expected.txt`.
+  `tests/tls/tlsfuzzer-expected.txt`, with three of
+  `test-tls13-multiple-ccs-messages`, which expects a second dummy CCS to
+  be refused. It also runs `tests/tls/rekey_check.py` (the server's own
+  KeyUpdates) and `tests/tls/progress_check.py`, which checks the bound on
+  records that make no progress: CCS runs, KeyUpdates and empty records,
+  32 taken and the 33rd refused.
 - `pixi run bogo`: BoringSSL's runner, 236 server tests passing; disabled
   ones are listed with reasons in `tests/tls/bogo/config.json`.
-- `pixi run tls-interop`: 32 checks against OpenSSL, AWS-LC's `bssl` and
+- `pixi run tls-interop`: 38 checks against OpenSSL, AWS-LC's `bssl` and
   curl.
 - RFC 8448's traces, as test vectors in `tests/tls/`.
 
