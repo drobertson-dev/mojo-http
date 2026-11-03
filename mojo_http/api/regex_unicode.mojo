@@ -700,19 +700,19 @@ comptime PERL_WORD = (
     "40k1UHbPoMb9gMbAp5613111E1g4B6b9cB49bf631Q111020191310106040101012111020101010101110231613131019"
     "1G52141GtKP6P6Pct69ba6bjwVb0ebP6gT2fu1EhjGFtDcn2qTbp2e!A5ecVvxkGhF"
 )
-"""Perl's \w, Unicode's."""
+"""Perl's word characters class, Unicode's."""
 
 comptime PERL_SPACE = (
     "94I0d40Q0foV0clVAT150bF0d%00"
 )
-"""Perl's \s, Unicode's."""
+"""Perl's white space class, Unicode's."""
 
 comptime PERL_DECIMAL = (
     "bG9br69e69g69mS9dM9dM9dM9dM9dM9dM9dM9dM9dM9d09dM9c69iM9c69b!69b69jC9e09f6969fM9cM9e6969bco69v69b"
     "69g69M9cM9mM9uyM9bm69ce6969yS9e09bS9eG9iM9kM9dM9lM9d696JcC9n69d69uM9cM9hM9c69n69qoM9cj69cM9e69qM"
     "9x#M9cwKbHck09n69pM9hN9!L9euM9"
 )
-"""Perl's \d, Unicode's."""
+"""Perl's digits class, Unicode's."""
 
 comptime SIMPLE_FOLDS = (
     "c11c001c001c001c001c001c001c001c001c001c002c0qnU01c001c001c001c001c001c001c002c0sO01c001c001c001"

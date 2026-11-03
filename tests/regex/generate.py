@@ -269,8 +269,8 @@ def emit_mojo(path, names, values, fold, tables, perl, version, leaves):
         parts.append(f'comptime {key}_NAMES = "{",".join(order)}"\n')
         parts.append(mojo_string(f"{key}_DATA", "|".join(encode(table[k]) for k in order), doc))
         parts.append("\n")
-    for key, doc in (("word", "\\w"), ("space", "\\s"), ("decimal", "\\d")):
-        parts.append(mojo_string(f"PERL_{key.upper()}", encode(perl[key]), f"Perl's {doc}, Unicode's."))
+    for key, doc in (("word", "word characters"), ("space", "white space"), ("decimal", "digits")):
+        parts.append(mojo_string(f"PERL_{key.upper()}", encode(perl[key]), f"Perl's {doc} class, Unicode's."))
         parts.append("\n")
     parts.append(mojo_string("SIMPLE_FOLDS", encode_folds(fold), "Simple case folding, every pair (CaseFolding.txt C and S)."))
     parts.append("\n")

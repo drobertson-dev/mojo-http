@@ -17,6 +17,9 @@
 #   response HEAD PIECE BYTES       a response as the outbound client reads it
 #                                   (HEAD 1: to a HEAD request), PIECE bytes
 #                                   at a time, then the connection closing
+#   regex PATTERN INPUT             `pattern=`'s engine: the pattern compiled
+#                                   (ok, syntax or size) and, unless INPUT is
+#                                   "-", whether it matches the input
 
 from std.collections import Optional
 from std.ffi import external_call
@@ -24,6 +27,7 @@ from std.ffi import external_call
 from mojo_http.api import Date, DateTime, Field, IntEnum, Map, OneOf, UUID, from_json, to_json
 from mojo_http.api.api import _Spool, _body_bytes, _close_spool, _feed, _from_text, _spool_at, _spool_end, _text
 from mojo_http.api.json import detail_json, quote
+from mojo_http.api.regex import Regex, compile_regex
 from mojo_http.api.security import b64decode
 from mojo_http.client.client import read_response
 from mojo_http.api.types import Invalid, date_from_text, datetime_from_text, uuid_from_text
@@ -303,6 +307,8 @@ struct Lines:
 
 def main() raises:
     var lines = Lines()
+    var last_pattern = String("\x00none")
+    var last = Regex()
     while True:
         var line = String()
         if not lines.next(line):
@@ -336,6 +342,16 @@ def main() raises:
                 out = String('{"status":', r.status, ',"headers":[', fields, '],"body":"', tohex(Span(r.body)), '","reusable":', "true" if r.reusable else "false", "}")
             else:
                 out = String('{"error":', o.error.code, ',"why":', quote(o.error.message), "}")
+        elif cmd == "regex":
+            var pattern = text_of(unhex(words[1]))
+            if pattern != last_pattern:
+                last = compile_regex(pattern)
+                last_pattern = pattern
+            var kind = "ok" if last.ok else ("size" if last.size else "syntax")
+            var matched = "null"
+            if last.ok and String(words[2]) != "-":
+                matched = "true" if last.search(text_of(unhex(words[2]))) else "false"
+            out = String('{"compile":"', kind, '","match":', matched, ',"why":', quote(last.message), "}")
         elif cmd == "ftext":
             out = String('{"text":', quote(to_json(atof(text_of(unhex(words[1]))))), "}")
         elif cmd == "text":
