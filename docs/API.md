@@ -644,7 +644,7 @@ A fourth, **auth** (`--suite auth`, 44 requests), checks
 [tests/api/fastapi_auth_app.py](../tests/api/fastapi_auth_app.py):
 - every scheme: missing, malformed, another scheme, case and spaces;
 - with and without `auto_error`;
-- the token forms and their 422s;
+- the token forms and their 422s, with scopes split as Python splits them (Unicode white space);
 - scopes through `Security` and `SecurityScopes`, and a route-level
   scheme;
 - two schemes on one route;
