@@ -163,7 +163,9 @@ comptime _RESET_RING = 128
 At least MAX_STREAMS, so a burst that resets every open stream is
 remembered whole (else the peer's trailers on the oldest were a connection
 error). Allocated at a connection's first reset."""
-comptime _POOL_MAX = 16
+comptime _POOL_MAX = 256
+"""Stream contexts a worker keeps for reuse, across its connections: a
+connection with 100 streams in flight takes that many at once."""
 comptime _POOL_BUF_MAX = 64 * 1024
 """A stream context whose input buffer grew past this isn't pooled."""
 comptime _MAX_CONTINUATIONS = 64
@@ -250,7 +252,6 @@ struct H2(Movable):
     """Slot indices in use, in arrival order; freed slots are swept out."""
     var dirty: Bool
     var free_slots: List[Int]
-    var pool: List[Int]
     var fields: List[Int]
     var scratch: ByteBuf
     """Decoded fields that are discarded (trailers, refused streams)."""
@@ -332,7 +333,6 @@ struct H2(Movable):
         self.free_slots = List[Int](capacity=_SLOTS)
         for i in range(_SLOTS - 1, -1, -1):
             self.free_slots.append(i)
-        self.pool = List[Int]()
         self.sent = 0
         self.flushing = List[Int]()
         self.fields = List[Int](capacity=4 * 32)
@@ -483,9 +483,6 @@ def _h2_free(h: H2Ptr):
             _drop_file(s)
             _ctx_free(s[].ctx)
             s[].state = _FREE
-    for k in range(len(h[].pool)):
-        _ctx_free(h[].pool[k])
-    h[].pool.clear()
     h.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=h).unsafe_with_layout(Layout[H2].single()))
 
@@ -497,14 +494,25 @@ def _h2_free(h: H2Ptr):
 
 @no_inline
 def _ctx_get(h: H2Ptr, slot: Int) -> Int:
+    var c = _c(h)
+    var pool = Pointer(to=_ctx(c[].ctx)[].h2_pool)
     var addr: Int
-    if len(h[].pool) > 0:
-        addr = h[].pool.pop()
+    if len(pool[]) > 0:
+        addr = pool[].pop()
+        # Maybe another connection's: this one's identity.
+        var r = _conn(addr)
+        r[].src = c[].src
+        r[].gen = c[].gen
+        r[].tx = c[].tx
+        r[].tx_state = c[].tx_state
+        r[].peer = c[].peer
+        r[].peer6 = c[].peer6
     else:
-        var c = _c(h)
         var mem = alloc(Layout[Conn].single())
         mem.unsafe_ptr().unsafe_write(Conn(c[].src, c[].gen, c[].ctx, c[].tx, c[].tx_state))
         addr = Int(mem^.unsafe_leak())
+        _conn(addr)[].peer = c[].peer
+        _conn(addr)[].peer6 = c[].peer6
     var sc = _conn(addr)
     sc[].h2 = Int(h)
     sc[].h2_slot = slot
@@ -538,15 +546,24 @@ def _ctx_put(h: H2Ptr, addr: Int):
     var sc = _conn(addr)
     _req_end(addr)
     var collected = _buf(sc[].body_buf)[].cap if sc[].body_buf != 0 else 0
+    var pool = Pointer(to=_ctx(sc[].ctx)[].h2_pool)
     if (
-        len(h[].pool) < _POOL_MAX
+        len(pool[]) < _POOL_MAX
         and sc[].inbuf.cap <= _POOL_BUF_MAX
         and sc[].resp_body.cap <= _POOL_BUF_MAX
         and collected <= _POOL_BUF_MAX
     ):
-        h[].pool.append(addr)
+        pool[].append(addr)
     else:
         _ctx_free(addr)
+
+
+def h2_pool_free(pool: List[Int]):
+    """A stopping worker's pooled stream contexts (their requests ended)."""
+    for k in range(len(pool)):
+        var sc = _conn(pool[k])
+        sc.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=sc).unsafe_with_layout(Layout[Conn].single()))
 
 
 @no_inline

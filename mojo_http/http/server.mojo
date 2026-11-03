@@ -50,7 +50,16 @@ from std.os import getenv
 from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
-from mojo_http.h2.server import h2_body_step, h2_drain, h2_file_send, h2_shared_send, h2_step, h2_stream_send, h2_tables_free
+from mojo_http.h2.server import (
+    h2_body_step,
+    h2_drain,
+    h2_file_send,
+    h2_pool_free,
+    h2_shared_send,
+    h2_step,
+    h2_stream_send,
+    h2_tables_free,
+)
 from mojo_http.h3.server import (
     h3_body_step,
     h3_endpoint,
@@ -291,6 +300,9 @@ struct ServerCtx(Movable):
     """HPACK tables (built by the first HTTP/2 connection), or 0."""
     var h3_tables: Int
     """QPACK tables (built by the first HTTP/3 connection), or 0."""
+    var h2_pool: List[Int]
+    """HTTP/2 stream contexts kept for reuse by any of the worker's
+    connections."""
     var gzip: Int
     """The response compressor (made by the first response `Compress`
     codes), or 0."""
@@ -344,6 +356,7 @@ struct ServerCtx(Movable):
         self.tx_config = tx_config
         self.h2_tables = 0
         self.h3_tables = 0
+        self.h2_pool = List[Int]()
         self.gzip = 0
         self.args = args
         self.conns = List[Int]()
@@ -2913,6 +2926,7 @@ def _ctx_free(addr: Int):
     var p = _ctx(addr)
     if p[].h2_tables != 0:
         h2_tables_free(p[].h2_tables)
+    h2_pool_free(p[].h2_pool)
     h3_tables_free(p[].h3_tables)
     compressor_free(p[].gzip)
     p[].app_drop(p[].app)

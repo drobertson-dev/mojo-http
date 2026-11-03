@@ -1065,6 +1065,18 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   - baseline-h2 is unchanged by the QUIC endpoint idling beside it: in one
     session, 1.69-1.70M with HTTP/3 on, 1.69-1.70M off, and 1.70-1.71M at
     `e78dac3`, before QUIC.
+- **HTTP/2 stream contexts pooled per worker** (2026-11-03): each
+  connection kept 16 for reuse, so with 32-100 streams in flight most
+  requests built and freed a fresh one (about five buffers). A worker-wide
+  pool of 256 keeps them. Seen comparing our path with mojo-native-http's,
+  whose 64-per-worker facade pool reuses nearly every time. Interleaved
+  A/B, best of three:
+
+  | Build | baseline-h2 | CPU | memory | static-h2 |
+  |---|---|---|---|---|
+  | `3355968` (16 per connection) | 1.66M / 1.69M | 219-220% | 179 MiB | 142.4k / 144.8k |
+  | worker-wide pool | **1.92M / 1.89M** | 182-188% | 79-84 MiB | 145.0k / 142.5k |
+
 - **async** (2026-11-03, `901f7fc`): HttpArena's `GET /delay/10` over held
   connections, through a copy of the lite driver with a row for it (lite
   doesn't carry the profile), at 16,000 connections rather than 32,000: the
