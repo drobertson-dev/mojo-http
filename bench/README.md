@@ -974,6 +974,10 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
 | baseline-h2, 512 x 100 streams | **1.81M / 1.82M**, 175 MiB | 603k / 609k, 210 MiB | 344k / 372k | | | | |
 | static-h2, 512 x 32 streams | 40.2k / 39.8k, **1.9 GiB** | **48.5k / 49.5k**, 397 MiB | 7.7k / 7.6k | | | | |
 
+| Profile (`f762d3f`, its own runs) | mojo-http | actix | axum | uvicorn | go-stdlib | fastapi |
+|---|---|---|---|---|---|---|
+| json-comp: JSON of 25-50 items, gzip | **78.9k / 77.5k**, p99 29.7 ms, 325% CPU | 67.1k / 67.8k, 26.0 ms, 309-324% | 43.0k / 43.0k | 40.6k / 41.4k | 30.1k / 29.8k | 15.0k / 14.9k |
+
 | Profile | mojo-http | actix-websocket | go-websocket |
 |---|---|---|---|
 | echo-ws, 512 conns | **533k / 531k**, p99 3.5 ms | 431k / 433k, 3.7 ms | 238k / 237k, 9.3 ms |
@@ -1023,9 +1027,15 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   - **CPU** is 229% against hyper's 188%: a `pread` per 16 KB frame,
     where hyper's entry serves bytes it keeps in memory. A per-worker
     cache of small files would close that.
+- **json-comp** (`/json/{count}` through the API layer's JSON writer, behind
+  `Compress` at level 1): 1.16 times actix, 1.8 times axum, 2.6 times
+  go-stdlib, every response a 2xx. On the 64-core board, actix's 541k at
+  that ratio would put mojo-http near fiber-tuned (659k), the best of the
+  full frameworks there. The entry validates 74 of 74, json-comp and
+  json-tls included.
 - **Not measured:**
   - `8gbit` validates, but its load generator ships x86-64 only;
-  - `async` isn't in the lite driver.
+  - `async` and `json-tls` aren't in the lite driver.
 - These compare with each other, not with HttpArena's leaderboard:
   - its tuning was skipped, including a 1500-byte loopback MTU;
   - the hardware is a twentieth of its reference machine.
