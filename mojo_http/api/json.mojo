@@ -1285,6 +1285,57 @@ struct JsonReader(Movable):
         self.fail("Expecting ',' delimiter")
         return -1
 
+    def member_at(mut self, name: StringSpan) -> Int:
+        """At the start of a JSON text: where its top-level object's member
+        `name` starts (the last, if the key repeats, as Python's json keeps
+        it), or -1 if it has none or the text isn't an object. The whole
+        text is checked: malformed, it fails (`fatal`) and -1."""
+        self.ws()
+        if self.peek() != 0x7B:
+            self.skip()
+            self.finish()
+            return -1
+        self.i += 1
+        self.ws()
+        var at = -1
+        if self.peek() == 0x7D:
+            self.i += 1
+            self.finish()
+            return -1
+        while True:
+            self.ws()
+            if self.peek() != 0x22:
+                self.fail("Expecting property name enclosed in double quotes")
+                return -1
+            var key = self.string()
+            if self.fatal:
+                return -1
+            self.ws()
+            if self.peek() != 0x3A:
+                self.fail("Expecting ':' delimiter")
+                return -1
+            self.i += 1
+            self.ws()
+            if key == name:
+                at = self.i
+            self.skip()
+            if self.fatal:
+                return -1
+            self.ws()
+            var c = self.peek()
+            if c == 0x2C:
+                if self._trailing_comma(0x7D):
+                    return -1
+                self.i += 1
+                continue
+            if c == 0x7D:
+                self.i += 1
+                break
+            self.fail("Expecting ',' delimiter")
+            return -1
+        self.finish()
+        return -1 if self.fatal else at
+
     def _trailing_comma(mut self, close: Int) -> Bool:
         """At a comma: fail if only white space and `close` follow it (Python
         3.13's message, at the comma)."""

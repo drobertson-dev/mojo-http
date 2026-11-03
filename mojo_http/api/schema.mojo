@@ -114,10 +114,14 @@ def snake(name: StringSpan) -> String:
     return words(name).lower().replace(" ", "_")
 
 
-def with_title(schema: String, title: StringSpan) -> String:
-    """Add a title to a schema, as Pydantic does for a field (not to a bare
-    reference)."""
+def with_title(schema: String, title: StringSpan, field: Bool = True) -> String:
+    """Add a title to a schema, as Pydantic does for a model's field: not to
+    a model's reference, nor to an optional one (`anyOf` it and null), which
+    Pydantic leaves untitled (`field_title_should_be_set`). Not a field (a
+    body FastAPI documents alone): only a bare reference is left as is."""
     if schema.startswith('{"$ref"') or schema.byte_length() < 2:
+        return schema
+    if field and schema.startswith('{"anyOf":[{"$ref":') and schema.endswith(',{"type":"null"}]}') and schema.count('"$ref"') == 1:
         return schema
     var out = String(schema[byte = 0 : schema.byte_length() - 1])
     if schema.byte_length() > 2:

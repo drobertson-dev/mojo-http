@@ -33,6 +33,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the overrides suite: tests/api/overrides_server.mojo against
         tests/api/fastapi_overrides_app.py (fastapi_overrides_expected.json):
         dependency overrides, each request followed by the log
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite bodies
+        the bodies suite: tests/api/bodies_server.mojo against
+        tests/api/fastapi_bodies_app.py (fastapi_bodies_expected.json):
+        JSON Body inputs in dependencies, alone or embedded
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -481,6 +485,35 @@ DIFFERENT_OVERRIDES = {
     ),
 }
 
+# The bodies suite (--suite bodies): tests/api/bodies_server.mojo against
+# tests/api/fastapi_bodies_app.py (fastapi_bodies_expected.json): Body
+# inputs in dependencies, alone (the body) or several (embedded by name).
+ITEM = '{"name": "a", "price": 1}'
+BODY_CASES = [
+    ("a dependency's body, alone", "POST", "/one", JSON, ITEM),
+    ("a dependency's body, alone, invalid", "POST", "/one", JSON, '{"name": "a"}'),
+    ("embedded: a dependency's and the route's", "POST", "/two", JSON, '{"item": ' + ITEM + ', "user": {"username": "u"}}'),
+    ("embedded, sent flat", "POST", "/two", JSON, ITEM),
+    ("embedded, a number", "POST", "/two", JSON, "3"),
+    ("embedded, a list", "POST", "/two", JSON, "[1]"),
+    ("embedded, malformed", "POST", "/two", JSON, '{"item": '),
+    ("embedded, one member missing", "POST", "/two", JSON, '{"item": ' + ITEM + "}"),
+    ("embedded, empty", "POST", "/two", JSON, ""),
+    ("embedded, a member invalid", "POST", "/two", JSON, '{"item": {"name": "a", "price": "x"}, "user": {"username": "u"}}'),
+    ("embedded, a key repeated", "POST", "/two", JSON,
+     '{"item": ' + ITEM + ', "user": {"username": "u"}, "item": {"name": "b", "price": 2}}'),
+    ("embedded: two dependencies'", "POST", "/embed", JSON, '{"item": ' + ITEM + ', "user": {"username": "u"}}'),
+    ("a scalar body in a dependency", "POST", "/scalar", JSON, "3"),
+    ("a scalar body in a dependency, as an object", "POST", "/scalar", JSON, '{"count": 3}'),
+    ("embedded, an optional member missing", "POST", "/opt", JSON, '{"item": ' + ITEM + "}"),
+    ("embedded, an optional member null", "POST", "/opt", JSON, '{"item": ' + ITEM + ', "user": null}'),
+    ("embed=True alone", "POST", "/embed-one", JSON, '{"item": ' + ITEM + "}"),
+    ("embed=True alone, sent flat", "POST", "/embed-one", JSON, ITEM),
+    ("embedded, a scalar member", "POST", "/counted", JSON, '{"count": 2, "item": ' + ITEM + "}"),
+    ("an optional body alone", "POST", "/maybe", JSON, ITEM),
+    ("an optional body alone, absent", "POST", "/maybe", JSON, ""),
+]
+
 SUITES = {
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
@@ -488,6 +521,7 @@ SUITES = {
     "auth": (AUTH_CASES, "fastapi_auth_expected.json"),
     "cleanup": (CLEANUP_CASES, "fastapi_cleanup_expected.json"),
     "overrides": (OVERRIDE_CASES, "fastapi_overrides_expected.json"),
+    "bodies": (BODY_CASES, "fastapi_bodies_expected.json"),
 }
 
 

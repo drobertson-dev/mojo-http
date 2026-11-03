@@ -192,6 +192,19 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (finding C19, crasher c13) breaks a plain borrowed value of a
   register-passable type.
 
+**Bodies in dependencies** ([guide](docs/API.md))
+- **A dependency may have a JSON `Body` input.** With several in a route's
+  tree, or `Body[T, embed=True]`, the body is an object with a member per
+  input, as FastAPI embeds them. The members are checked at
+  `["body", name]`, and documented as `Body_<operation id>`. The "one body
+  per route" limit is gone.
+- **The document, as FastAPI writes it:**
+  - an optional model's field is untitled;
+  - a body alone is titled after its input;
+  - a request body says `required` only when it is (forms too).
+- **Checked** against FastAPI by a seventh `api-check` suite (21
+  requests).
+
 **Dependency overrides** (FastAPI's `app.dependency_overrides`, [guide](docs/API.md))
 - **`Api.override[T, U]()` and `clear_overrides()`:** every use of T
   resolves U, which may be any dependency kind with T's `Out`. That covers

@@ -246,7 +246,7 @@ return `None`).
 | `Cookie[T]` | the cookie named like the field, as Starlette parses the Cookie field: the last of a repeated name, a quoted value unquoted |
 | `Form[T]` | the form field named like the field, from an urlencoded or multipart body (its text parts); an empty value is absent, as in FastAPI. A route's form fields are its body: no `Body` with them |
 | `File[T]` | the multipart body's file part named like the field: `T` is an `UploadFile`, a `List` of them, an `Optional` one, or the bytes, `List[UInt8]` (a text part's too) |
-| `Body[T]` | the request body as JSON, at most one per route; `T` may be a model, a list or a scalar |
+| `Body[T]` | the request body as JSON, in a route or a dependency; `T` may be a model, a list or a scalar. With several in a route's tree, or one with `embed=True`, each is a member of the body (below) |
 | `Depends[T]` | a dependency's value: `T.resolve(req)` for a `Dependency`; for `Inputs`, `T` itself with its inputs filled; for a `Resolver`, `T.resolve()` (below) |
 | `State[T]` | the worker's copy of the application state; `self.store[]` |
 | `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
@@ -433,8 +433,15 @@ struct ListItems(Route):
 - **In the document:** dependencies' parameters join the route's, the
   route's own first, then each dependency's once, grouped by source.
   Their form fields join the route's form body.
-- **Not yet:** a JSON `Body` input in a dependency (a route's body is its
-  own), which doesn't compile.
+- **Bodies:** a dependency may have a JSON `Body` input, as a route may.
+  With one in the route's whole tree, it is the body. With several, or one
+  declared `Body[T, embed=True]`, the body is an object with a member per
+  input, named like its field (FastAPI's embedding):
+  - each member is required unless optional, and reported missing at
+    `["body", name]`, also when the body isn't an object or is empty;
+  - malformed JSON is one error; a repeated key's last value counts;
+  - the document's schema is `Body_<operation id>`, the route's own inputs
+    first, then its dependencies' in resolution order.
 
 **Cleanup** is FastAPI's dependency with `yield`: a dependency that also
 conforms to `Cleanup` (or `AsyncCleanup`) gets its value back after the
@@ -834,6 +841,19 @@ each request again followed by `GET /log`. The cases:
 - scopes through a replaced scope-blind dependency;
 - the document, which describes the originals.
 
+A seventh, **bodies** (`--suite bodies`, 21 requests), checks
+[tests/api/bodies_server.mojo](../tests/api/bodies_server.mojo) against
+[tests/api/fastapi_bodies_app.py](../tests/api/fastapi_bodies_app.py). The
+cases:
+- a dependency's body alone, then embedded with the route's or another
+  dependency's;
+- sent flat, a number, a list, malformed, empty, a member missing or
+  invalid, a key repeated;
+- a scalar body, alone and embedded;
+- an optional member, and an optional body alone;
+- `embed=True` alone;
+- the document's `Body_` schemas.
+
 The cases cover:
 - creating, reading, updating and deleting;
 - lax numbers, escapes and UTF-8;
@@ -958,13 +978,11 @@ CPU per request.
   No `time` or `timedelta`, and dates and times can't be bounded. A map's
   keys are strings, as JSON's are.
 - **A spooled upload is written on the worker,** a blocking write per
-  piece of the body (the page cache usually absorbs it). One body per
-  route.
+  piece of the body (the page cache usually absorbs it).
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
   this layer reports `int_parsing_size`.
-- **A dependency has no JSON `Body` input,** a route's body being its own.
-  And there are no app- or router-wide dependencies, and an override can't
-  have `Form` or `File` inputs.
+- **No app- or router-wide dependencies,** and an override can't have
+  `Form`, `File` or `Body` inputs.
 - **A parameter's `pattern=""`** is documented as `"pattern": ""`, as
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.

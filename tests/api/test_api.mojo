@@ -318,7 +318,9 @@ def test_openapi() raises:
     var doc = api.openapi()
     assert_true('{"name":"p","in":"path","required":true,"schema":{"type":"boolean","title":"P"}}' in doc)
     assert_true('{"name":"many","in":"query","required":false,"schema":{"anyOf":[{"items":{"type":"integer"},"type":"array"},{"type":"null"}],"title":"Many"}}' in doc)
-    assert_true('"requestBody":{"content":{"application/json":{"schema":{"anyOf":[{"$ref":"#/components/schemas/Tag"},{"type":"null"}]}}},"required":false}' in doc)
+    # As FastAPI documents a body alone: titled, and no "required" when
+    # it isn't.
+    assert_true('"requestBody":{"content":{"application/json":{"schema":{"anyOf":[{"$ref":"#/components/schemas/Tag"},{"type":"null"}],"title":"Body"}}}}' in doc)
     assert_true('"204":{"description":"Successful Response"}' in doc)
     assert_true(_valid_json(doc))
     assert_true(doc.startswith('{"openapi":"3.1.0","info":{"title":"The \\"Items\\" API","version":"0.1.0"}'))
@@ -327,7 +329,7 @@ def test_openapi() raises:
     assert_true('{"name":"q","in":"query","required":false,"schema":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Q"}}' in doc)
     assert_true('{"name":"tags","in":"query","required":true,"schema":{"items":{"type":"string"},"type":"array","title":"Tags"}}' in doc)
     assert_true('{"name":"agent","in":"header","required":false' in doc)
-    assert_true('"requestBody":{"content":{"application/json":{"schema":{"items":{"$ref":"#/components/schemas/Tag"},"type":"array"}}},"required":true}' in doc)
+    assert_true('"requestBody":{"content":{"application/json":{"schema":{"items":{"$ref":"#/components/schemas/Tag"},"type":"array","title":"Tags"}}},"required":true}' in doc)
     assert_true('"201":{"description":"Successful Response"' in doc)
     assert_true('"title":"Response Create Tags Tags Post"' in doc)
     # Components sorted by name; Item's Optional field not required.

@@ -58,6 +58,7 @@ body has arrived (`max_body`). Each worker serves its own copy of the
 a per-worker store isn't shared between workers.
 """
 
+from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
@@ -188,6 +189,9 @@ trait Input:
 
     comptime Value: Copyable & Deinitable
     comptime source: Int
+    comptime embedded: Bool = False
+    """A `Body` that is a member of the body even when alone
+    (`embed=True`)."""
 
 
 @fieldwise_init
@@ -354,11 +358,15 @@ struct File[T: Copyable & Deinitable](Checked, Copyable, Input):
 
 
 @fieldwise_init
-struct Body[T: Copyable & Deinitable](Copyable, Input):
-    """The request body, as JSON. A route has at most one."""
+struct Body[T: Copyable & Deinitable, *, embed: Bool = False](Copyable, Input):
+    """The request body, as JSON (FastAPI's `Body`), in a route or in a
+    dependency. When a route's tree has several (or one with `embed=True`),
+    the body is an object with one member per body input, named like its
+    field (FastAPI's embedding)."""
 
     comptime Value = Self.T
     comptime source = _BODY
+    comptime embedded = Self.embed
     var value: Self.T
 
 
@@ -708,7 +716,7 @@ def _serve[R: Route](req: Request, res: Response):
     """What a route's requests run: its dependencies, then R built from the
     request, then the error or the 422, or `handle` and its result as
     JSON."""
-    var deps = _Deps(0, _overrides_of(req))
+    var deps = _Deps(0, _overrides_of(req), _embedded[R]())
     var addr = _resolve[R](req, res, deps)
     if addr > 0:
         _ = _handle_now[R](req, res, addr)
@@ -735,7 +743,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
-    var ctx = _prepare_async(req, res, code, spool)
+    var ctx = _prepare_async(req, res, code, spool, _embedded[R]())
     if ctx != 0:
         _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
@@ -809,13 +817,17 @@ struct _Deps(Movable):
     rest."""
     var overrides: Int
     """The Api's overrides (a `List[_Override]`'s address), or 0."""
+    var embed: Bool
+    """The route's body is embedded: each body input reads its member."""
+    var body_bad: Bool
+    """The embedded body was malformed, and has been reported."""
     var t_names: List[StaticString]
     var t_keys: List[String]
     var t_function: List[Bool]
     """The dependencies being resolved by name, key and lifetime: a stack.
     A replacement's value is stored under its original's."""
 
-    def __init__(out self, spool: Int, overrides: Int):
+    def __init__(out self, spool: Int, overrides: Int, embed: Bool = False):
         self.names = List[StaticString]()
         self.scope_keys = List[String]()
         self.values = List[Int]()
@@ -829,6 +841,8 @@ struct _Deps(Movable):
         self.failed = False
         self.message = String()
         self.overrides = overrides
+        self.embed = embed
+        self.body_bad = False
         self.t_names = List[StaticString]()
         self.t_keys = List[String]()
         self.t_function = List[Bool]()
@@ -2198,8 +2212,8 @@ def _ov_free[U: _DependencyValue](ctx: Int):
 
 
 def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
-    comptime if _has_form[U]():
-        return String(reflect[U].base_name(), " has Form or File inputs: an override with them isn't supported yet")
+    comptime if _has_form[U]() or _has_body[U]():
+        return String(reflect[U].base_name(), " has Form, File or Body inputs: an override with them isn't supported yet")
     comptime if _with_inputs[U]():
         var err = _path_inputs_in[U](path)
         if err.byte_length() > 0:
@@ -2209,7 +2223,7 @@ def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, pa
 
 
 @no_inline
-def _prepare_async(req: Request, res: Response, code: Int, spool: Int) -> Int:
+def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bool) -> Int:
     """Before the dependencies: the body's outcome (`code`; 413, 408 or 400
     for one that failed, FastAPI's 400 for a form past its limits). The
     address of a `_Deps`, or 0 when the request is answered already, or the
@@ -2222,7 +2236,7 @@ def _prepare_async(req: Request, res: Response, code: Int, spool: Int) -> Int:
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
     var ctx = unsafe_alloc[_Deps](1)
-    ctx.unsafe_write(_Deps(spool, _overrides_of(req)))
+    ctx.unsafe_write(_Deps(spool, _overrides_of(req), embed))
     return Int(ctx)
 
 
@@ -3511,6 +3525,159 @@ def _body_bytes[T: AnyType](whole: Span[UInt8, _], mut errors: List[String], add
             errors.append(r.errors[k].copy())
 
 
+struct _BodyPlan(Movable):
+    var embed: Bool
+    """The body is an object with a member per body input."""
+
+    def __init__(out self, embed: Bool):
+        self.embed = embed
+
+
+def _body_plan[R: AnyType]() -> _BodyPlan:
+    var names = List[String]()
+    var embed = False
+    _body_names[R](names, embed)
+    return _BodyPlan(embed or len(names) > 1)
+
+
+def _body_names[T: AnyType](mut names: List[String], mut embed: Bool):
+    """T's body inputs, then its dependencies', depth-first, each name once
+    (FastAPI's order: the route's own first)."""
+    comptime fields = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _BODY:
+                var name = materialize[fields[i]]()
+                if name not in names:
+                    names.append(name)
+                comptime if types[i].embedded:
+                    embed = True
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            comptime if _with_inputs[types[i].Dep]():
+                _body_names[types[i].Dep](names, embed)
+
+
+def _embedded[R: AnyType]() -> Bool:
+    """Whether route R's body is embedded: worked out once per process."""
+    comptime G = _Global["mojo_http.api.body:" + reflect[R].name(), _body_plan[R]]
+    try:
+        return G.get_or_create_ptr()[].embed
+    except:
+        return False
+
+
+def _from_member[T: AnyType](req: Request, name: StringSpan, ctx: Int, mut errors: List[String], addr: Int):
+    """An embedded body's member `name`, as a T, its errors under "body" and
+    the name. A body that isn't an object, or lacks the member, has it
+    missing; malformed JSON is reported once per request, by its first body
+    input. A repeated key: the last one, as Python's json reads it."""
+    var whole = req.body_bytes()
+    var b = whole
+    if len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF:
+        b = whole[3:]
+    var c = _deps(ctx)
+    if c[].body_bad:
+        zero[T](addr)
+        return
+    try:
+        _ = StringSlice(from_utf8=b)
+    except:
+        var r = JsonReader("", "body")
+        r.fail("Invalid UTF-8")
+        errors.append(r.invalid())
+        c[].body_bad = True
+        zero[T](addr)
+        return
+    var text = span(Int(b.unsafe_ptr()), len(b))
+    var at = -1
+    if len(b) > 0:
+        var r = JsonReader(text, "body")
+        at = r.member_at(name)
+        if r.fatal:
+            errors.append(r.invalid())
+            c[].body_bad = True
+            zero[T](addr)
+            return
+    if at < 0:
+        _missing[T](errors, "body", name, addr)
+        return
+    var m = JsonReader(text, "body")
+    m.push_key(Int(name.unsafe_ptr()), name.byte_length())
+    m.i = at
+    decode[T](m, addr)
+    for k in range(len(m.errors)):
+        errors.append(m.errors[k].copy())
+
+
+def _json_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
+    """The requestBody of a route with JSON body inputs, its own or its
+    dependencies' (empty if it has none): the one input's schema, or, when
+    embedded, FastAPI's `Body_<operation id>` component."""
+    var props = String()
+    var required = String()
+    var single = String()
+    var optional = False
+    var names = List[String]()
+    _body_schemas[R](s, props, required, single, optional, names)
+    if len(names) == 0:
+        return String()
+    if not _embedded[R]():
+        # Alone, titled after its input, as FastAPI does (a model's
+        # reference isn't).
+        var sch = with_title(single^, title(names[0]), field=False)
+        return String(',"requestBody":{"content":{"application/json":{"schema":', sch, "}}", "" if optional else ',"required":true', "}")
+    var name = String("Body_", op_id)
+    var body = String('{"properties":{', props, '},"type":"object"')
+    if required.byte_length() > 0:
+        body += String(',"required":[', required, "]")
+    body += String(',"title":', quote(name), "}")
+    s.add(name, name.copy(), body^)
+    # FastAPI writes `required` only when it's true.
+    return String(
+        ',"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/', name,
+        '"}}}', ',"required":true' if required.byte_length() > 0 else "", "}",
+    )
+
+
+def _body_schemas[T: AnyType](mut s: Schemas, mut props: String, mut required: String, mut single: String, mut optional: Bool, mut names: List[String]):
+    """`_body_names`' walk, with each input's schema: as a property (and in
+    `required` unless optional), and the last one's alone in `single`."""
+    comptime fields = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _BODY:
+                var name = materialize[fields[i]]()
+                if name not in names:
+                    names.append(name.copy())
+                    comptime is_optional = kind[types[i].Value]() == K_OPTIONAL
+                    single = schema[types[i].Value](s)
+                    optional = is_optional
+                    props += String("," if props.byte_length() > 0 else "", quote(name), ":", with_title(single.copy(), title(name)))
+                    comptime if not is_optional:
+                        required += String("," if required.byte_length() > 0 else "", quote(name))
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], _Depending):
+            comptime if _with_inputs[types[i].Dep]():
+                _body_schemas[types[i].Dep](s, props, required, single, optional, names)
+
+
+def _has_body[T: AnyType]() -> Bool:
+    """Whether T, or a dependency in its tree, has a JSON Body input."""
+    comptime types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        comptime if conforms_to(types[i], Input):
+            comptime if types[i].source == _BODY:
+                return True
+        comptime if conforms_to(types[i], _Depending):
+            comptime if _with_inputs[types[i].Dep]():
+                comptime if _has_body[types[i].Dep]():
+                    return True
+    return False
+
+
 def header_name(field: StringSpan) -> String:
     return String(field).replace("_", "-")
 
@@ -3578,7 +3745,10 @@ def _fill[T: AnyType](req: Request, res: Response, ctx: Int, base: Int) raises -
                     _drop_filled[T](base, i + 1, ctx)
                     raise e^
             elif FT.source == _BODY:
-                _from_body[V](req, at_body, va)
+                if _deps(ctx)[].embed:
+                    _from_member[V](req, name, ctx, at_body, va)
+                else:
+                    _from_body[V](req, at_body, va)
             elif FT.source == _DEPENDS and conforms_to(FT, _Depending):
                 var c = _deps(ctx)
                 var k = _find[FT](ctx)
@@ -3773,8 +3943,8 @@ def _form_body[R: AnyType](op_id: StringSpan, mut s: Schemas) -> String:
     s.add(name, name.copy(), body^)
     return String(
         ',"requestBody":{"content":{"', "multipart/form-data" if files else "application/x-www-form-urlencoded",
-        '":{"schema":{"$ref":"#/components/schemas/', name, '"}}},"required":',
-        "true" if required.byte_length() > 0 else "false", "}",
+        '":{"schema":{"$ref":"#/components/schemas/', name, '"}}}',
+        ',"required":true' if required.byte_length() > 0 else "", "}",
     )
 
 
@@ -3927,16 +4097,7 @@ def _operation[R: _RouteMetadata](method: StringSpan, path: StringSpan, summary:
     if params.byte_length() > 0:
         out += String(',"parameters":[', params, "]")
     out += _form_body[R](op_id, s)
-    comptime types = reflect[R].field_types()
-    comptime for i in range(reflect[R].field_count()):
-        comptime FT = types[i]
-        comptime if conforms_to(FT, Input):
-            comptime if FT.source == _BODY:
-                comptime optional = kind[FT.Value]() == K_OPTIONAL
-                out += String(
-                    ',"requestBody":{"content":{"application/json":{"schema":',
-                    schema[FT.Value](s), '}},"required":', "false" if optional else "true", "}",
-                )
+    out += _json_body[R](op_id, s)
     out += String(',"responses":{"', R.status, '":{"description":"Successful Response"')
     comptime if R.status != 204 and R.status != 304:
         comptime if kind[R.Out]() == K_NONE:
@@ -4053,8 +4214,6 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         var bodies = 0
         var forms = 0
         self._check[R, True](path, bodies, forms)
-        if bodies > 1:
-            abort(String("mojo_http.api: ", reflect[R].base_name(), " has more than one Body input"))
         if bodies > 0 and forms > 0:
             abort(String("mojo_http.api: ", reflect[R].base_name(), " has both Form or File and Body inputs: its form is its body"))
         comptime if not _lifetimes_ok[R, False]():
@@ -4114,7 +4273,6 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                 comptime if FT.source == _STATE:
                     comptime assert reflect[FT.Value].name() == reflect[Self.S].name(), "mojo_http.api: a State input must have the Api's state type"
                 comptime if FT.source == _BODY:
-                    comptime assert route, "mojo_http.api: a dependency has no Body input (a route's JSON body is its own)"
                     bodies += 1
                 comptime if FT.source == _PATH:
                     var name = materialize[names[i]]()
