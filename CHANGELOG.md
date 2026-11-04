@@ -64,6 +64,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection, queries pipelined over worker-local pools, deadlines and
   cancellation. Checked against postgres:18 (`pixi run pg-check`).
 
+**Redis**
+- A client in Mojo (`mojo_http.redis`): RESP2, AUTH and SELECT, commands
+  pipelined over worker-local pools, fire-and-forget `send`, deadlines.
+  Checked against redis:7 (`pixi run redis-check`).
+- `mojo_http.cache.MemoryCache`: a process-wide cache with a time to
+  live, shared by every worker.
+
 **Templates**
 - `mojo_http.template`: HTML rendered on the server from templates in
   Vue's syntax (`{{ }}`, `v-if`, `v-for`, `:attr`, `v-html`, `v-text`,

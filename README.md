@@ -127,8 +127,9 @@ live metrics and an access log through `App.on_response` and
 - WebSockets (RFC 6455) over HTTP/1.1 and TLS.
 - HTTP/3 over QUIC (off by default), response trailers, and unary gRPC
   with a Protocol Buffers codec.
-- A PostgreSQL client (SCRAM-SHA-256, prepared statements, pipelined
-  worker-local pools) and a reverse proxy to HTTP/1.1 upstreams.
+- PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256
+  for PostgreSQL), a process-wide cache, and a reverse proxy to HTTP/1.1
+  upstreams.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
@@ -162,6 +163,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run h2-check` | h2spec, independent H2 checks, and gRPC with grpcio |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker |
+| `pixi run redis-check` | The Redis client against redis:7 in Docker |
 | `pixi run ws-check` | WebSocket (RFC 6455) checks, cleartext and TLS |
 | `pixi run api-check` | The API layer's answers compared with FastAPI's |
 | `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |

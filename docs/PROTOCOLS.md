@@ -395,6 +395,43 @@ four connections, handlers on two workers and a graceful shutdown; also
 under ASAN); `tests/pg/test_wire.mojo` (the messages, and SCRAM against
 RFC 7677's example).
 
+## Redis (RESP2), client side
+
+`mojo_http.redis`: `Redis(url)` is a handle any worker sends commands
+through, built as the PostgreSQL client is: each worker opens its own
+connections as commands need them, up to `max_conns` (4), and pipelines
+what's queued on each.
+- **Commands:** `run(Cmd(...))` for any; `get`, `set` (with a time to
+  live), `delete`; `send` runs one without waiting for its reply.
+- **Replies:** status, integer, bulk string, nil and arrays (nested), as
+  `Reply`. An error reply is a failed outcome (`ERR_REDIS`, its text),
+  and the connection carries on.
+- **Connections:** `AUTH` (with or without a user) and `SELECT` from the
+  URL (`redis://user:password@host:port/db`) before anything else; a
+  failure there fails what was queued on it (`ERR_REDIS_AUTH`).
+- **Failures:** a connection lost fails what it had sent
+  (`ERR_REDIS_LOST`) and moves the rest; deadlines (30 s by default) and
+  cancellation as for PostgreSQL.
+
+**Not implemented:** TLS (`rediss://`), RESP3, pub/sub, `MULTI` across
+commands (the connections are shared), cluster and sentinel.
+
+**Checked by:** `pixi run redis-check` (redis:7 in Docker, open and with
+a password: every reply type, an error, a time to live, a deadline, 500
+commands at once, AUTH and SELECT, handlers on two workers; also under
+ASAN); `tests/redis/test_resp.mojo`.
+
+## A process-wide cache
+
+`mojo_http.cache.MemoryCache`: byte values with a time to live, one cache
+for the process, shared by every worker. 64 shards, each behind a spin
+lock held only to look up, copy or replace an entry. `get` copies the
+value out; a full shard drops its expired entries, then its oldest. A
+`remove` is seen by every worker's next `get`, as a cache in front of a
+database needs when a write and the next read land on different
+workers. **Checked by:** `tests/cache/test_memory.mojo` (four threads at
+once on the same keys).
+
 ## Reverse proxy (an upstream)
 
 `Upstream(url)` forwards requests from an async handler
