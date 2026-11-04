@@ -15,16 +15,20 @@
 # See bench/httparena/README.md for what it covers and skips.
 
 from std.ffi import _Global
-from std.os import getenv, setenv
+from std.memory import dealloc, Layout, ThinAllocation
+from std.memory.alloc import unsafe_alloc
+from std.os import abort, getenv, setenv
 from std.sys import argv
 
 from mojo_http.api import from_json, to_json
 from mojo_http.api.json import write_string
+from mojo_http.cache import MemoryCache
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, ProtoWriter
 from mojo_http.http import WS_TEXT, Compress, Request, Response, Router, ServerConfig, Static, serve, serve_tls
 from mojo_http.http.upstream import Upstream, UpstreamConfig
 from mojo_http.pg import Params, Postgres, Rows
+from mojo_http.redis import Cmd, Redis, Reply
 from mojo_http.runtime import sleep_ms
 from mojo_http.template import Template
 
@@ -302,7 +306,7 @@ def _items_json(res: Response, var o: TaskOutcome[Rows]):
         return
     var rows = o.take_value()
     var out = String()
-    out.reserve(256 * len(rows) + 32)
+    out.reserve_bytes(256 * len(rows) + 32)
     out += "{\"items\":["
     for r in range(len(rows)):
         out += "{\"id\":" if r == 0 else ",{\"id\":"
@@ -484,6 +488,380 @@ __async def fortunes(req: Request, res: Response) -> Int:
     return 0
 
 
+# ---------------------------------------------------------- production-stack
+#
+# /api/items/{id} and /api/me read through two caches, as the profile's
+# reference does (ASP.NET's HybridCache): a process-wide one every worker
+# shares (mojo_http.cache), then Redis ($REDIS_URL, mojo_http.redis), then
+# Postgres. A hit at either is X-Cache: HIT; a read from Postgres fills
+# both and is MISS. Items live 1 s, users 30 s. A POST updates the row and
+# removes the item from both caches before it answers. The edge (nginx)
+# has checked the JWT and says who the user is in X-User-Id.
+
+
+struct _Caches(Movable):
+    var l1: MemoryCache
+    var redis: Optional[Redis]
+
+    def __init__(out self):
+        self.l1 = MemoryCache(200_000)
+        self.redis = None
+        var url = getenv("REDIS_URL")
+        if url.byte_length() > 0:
+            try:
+                self.redis = Redis(url, max_conns=_env_int("MOJO_REDIS_POOL", 4))
+            except e:
+                print("redis:", e)
+
+
+def _make_caches() -> _Caches:
+    return _Caches()
+
+
+comptime _CACHES = _Global["httparena.caches", _make_caches]
+
+
+@no_inline
+def _caches() -> Pointer[_Caches, MutUntrackedOrigin]:
+    try:
+        return _CACHES.get_or_create_ptr()
+    except:
+        abort("no caches")
+
+
+@no_inline
+def _redis_addr() -> Int:
+    var c = _caches()
+    if not c[].redis:
+        return 0
+    return Int(Pointer(to=c[].redis.value()))
+
+
+comptime _ITEM_SQL = "SELECT id, name, category, price, quantity, active, rating_score, rating_count FROM items WHERE id = $1 LIMIT 1"
+comptime _USER_SQL = "SELECT id, name, email, plan FROM users WHERE id = $1 LIMIT 1"
+comptime _UPDATE_SQL = "UPDATE items SET name = $1, price = $2, quantity = $3 WHERE id = $4"
+
+comptime _NEXT_DONE = 0
+comptime _NEXT_REDIS = 1
+comptime _NEXT_DB = 2
+
+
+struct _Lookup(Movable):
+    """A read through the caches: what's known, and what to ask next."""
+
+    var key: String
+    var user: Bool
+    var ttl_ms: Int
+    var params: Params
+    var value: List[UInt8]
+    var hit: Bool
+    var status: Int
+    var next: Int
+
+    def __init__(out self):
+        self.key = String()
+        self.user = False
+        self.ttl_ms = 1000
+        self.params = Params()
+        self.value = List[UInt8]()
+        self.hit = False
+        self.status = 500
+        self.next = _NEXT_DONE
+
+
+comptime _LookupPtr = Pointer[_Lookup, MutUntrackedOrigin]
+
+
+def _int_text(t: StringSpan, mut ok: Bool) -> Int:
+    return _int_at(t.as_bytes(), 0, t.byte_length(), ok)
+
+
+@no_inline
+def _lookup_new(req: Request, user: Bool) -> Int:
+    var mem = unsafe_alloc[_Lookup](1)
+    mem.unsafe_write(_Lookup())
+    var lk = _LookupPtr(unsafe_from_address=Int(mem))
+    lk[].user = user
+    lk[].ttl_ms = 30000 if user else 1000
+    var ok = False
+    var id = _int_text(req.header("x-user-id") if user else req.param("id"), ok)
+    if not ok:
+        lk[].status = 401 if user else 404
+        return Int(mem)
+    lk[].key = String("user:" if user else "item:", id)
+    lk[].params.add_int(id)
+    if _caches()[].l1.get(lk[].key, lk[].value):
+        lk[].hit = True
+        lk[].status = 200
+        return Int(mem)
+    if _db_addr() == 0:
+        return Int(mem)  # 500: nothing to read from
+    lk[].next = _NEXT_REDIS if _redis_addr() != 0 else _NEXT_DB
+    return Int(mem)
+
+
+@no_inline
+def _lookup_next(lk: Int) -> Int:
+    return _LookupPtr(unsafe_from_address=lk)[].next
+
+
+@no_inline
+def _lookup_key(lk: Int) -> StringSpan[ImmUntrackedOrigin]:
+    ref k = _LookupPtr(unsafe_from_address=lk)[].key
+    return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(k.unsafe_ptr())), length=k.byte_length()))
+
+
+@no_inline
+def _lookup_sql(lk: Int) -> StaticString:
+    return _USER_SQL if _LookupPtr(unsafe_from_address=lk)[].user else _ITEM_SQL
+
+
+@no_inline
+def _lookup_params(lk: Int) -> Int:
+    return Int(Pointer(to=_LookupPtr(unsafe_from_address=lk)[].params))
+
+
+@no_inline
+def _lookup_redis(lk_addr: Int, var o: TaskOutcome[Reply]):
+    """Redis answered: a value is a hit (and goes into L1); nil, or an
+    error, sends the read on to Postgres."""
+    var lk = _LookupPtr(unsafe_from_address=lk_addr)
+    lk[].next = _NEXT_DB
+    if not o.is_success():
+        return
+    var reply = o.take_value()
+    if reply.is_nil() or reply.kind() != 4:
+        return
+    lk[].value = List[UInt8](reply.bytes())
+    lk[].hit = True
+    lk[].status = 200
+    lk[].next = _NEXT_DONE
+    _caches()[].l1.set(lk[].key, Span(lk[].value), lk[].ttl_ms)
+
+
+def _item_json(rows: Rows, mut out: String):
+    out += "{\"id\":"
+    out += rows.text(0, 0)
+    out += ",\"name\":"
+    write_string(rows.text(0, 1), out)
+    out += ",\"category\":"
+    write_string(rows.text(0, 2), out)
+    out += ",\"price\":"
+    out += rows.text(0, 3)
+    out += ",\"quantity\":"
+    out += rows.text(0, 4)
+    out += ",\"active\":true" if rows.bool(0, 5) else ",\"active\":false"
+    out += ",\"rating\":{\"score\":"
+    out += rows.text(0, 6)
+    out += ",\"count\":"
+    out += rows.text(0, 7)
+    out += "}}"
+
+
+def _user_json(rows: Rows, mut out: String):
+    out += "{\"id\":"
+    out += rows.text(0, 0)
+    out += ",\"name\":"
+    write_string(rows.text(0, 1), out)
+    out += ",\"email\":"
+    write_string(rows.text(0, 2), out)
+    out += ",\"plan\":"
+    write_string(rows.text(0, 3), out)
+    out += "}"
+
+
+@no_inline
+def _lookup_db(lk_addr: Int, var o: TaskOutcome[Rows]):
+    """Postgres answered: the row's JSON fills both caches (Redis without
+    waiting), or there is no such row."""
+    var lk = _LookupPtr(unsafe_from_address=lk_addr)
+    lk[].next = _NEXT_DONE
+    if not o.is_success():
+        lk[].status = 500
+        return
+    var rows = o.take_value()
+    if len(rows) == 0:
+        lk[].status = 404
+        return
+    var json = String()
+    if lk[].user:
+        _user_json(rows, json)
+    else:
+        _item_json(rows, json)
+    lk[].value = List[UInt8](json.as_bytes())
+    lk[].status = 200
+    _caches()[].l1.set(lk[].key, Span(lk[].value), lk[].ttl_ms)
+    var r = _redis_addr()
+    if r != 0:
+        var cmd = Cmd("SET").arg(lk[].key).arg_bytes(Span(lk[].value)).arg("PX").arg_int(lk[].ttl_ms)
+        Pointer[Redis, MutUntrackedOrigin](unsafe_from_address=r)[].send(cmd)
+
+
+@no_inline
+def _lookup_finish(lk_addr: Int, res: Response):
+    var lk = _LookupPtr(unsafe_from_address=lk_addr)
+    res.status(lk[].status)
+    if lk[].status == 200:
+        res.header("X-Cache", "HIT" if lk[].hit else "MISS")
+        res.header("Content-Type", "application/json")
+        res.write_bytes(Span(lk[].value))
+    lk.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=lk).unsafe_with_layout(Layout[_Lookup].single()))
+
+
+@always_inline
+__async def _read_through(req: Request, res: Response, user: Bool) -> Int:
+    """L1, then Redis, then Postgres. Inlined into each handler: an awaited
+    child coroutine must be (docs/ASYNC-ENVELOPE.md, rule 3)."""
+    var lk = _lookup_new(req, user)
+    while True:
+        var next = _lookup_next(lk)
+        if next == _NEXT_DONE:
+            break
+        if next == _NEXT_REDIS:
+            var o = __await Pointer[Redis, MutUntrackedOrigin](unsafe_from_address=_redis_addr())[].get(_lookup_key(lk))
+            _lookup_redis(lk, o^)
+        else:
+            var o = __await Pointer[Postgres, MutUntrackedOrigin](unsafe_from_address=_db_addr())[].query(
+                _lookup_sql(lk), Pointer[Params, MutUntrackedOrigin](unsafe_from_address=_lookup_params(lk))[]
+            )
+            _lookup_db(lk, o^)
+    _lookup_finish(lk, res)
+    return 0
+
+
+__async def api_item(req: Request, res: Response) -> Int:
+    """GET /api/items/{id}: the item, through the caches."""
+    return __await _read_through(req, res, False)
+
+
+__async def api_me(req: Request, res: Response) -> Int:
+    """GET /api/me: the user the edge named (X-User-Id), through the caches."""
+    return __await _read_through(req, res, True)
+
+
+@fieldwise_init
+struct ItemUpdate(Copyable, Movable):
+    var name: String
+    var price: Int
+    var quantity: Int
+
+
+struct _Update(Movable):
+    var key: String
+    var params: Params
+    var status: Int
+    var next: Int
+
+    def __init__(out self):
+        self.key = String()
+        self.params = Params()
+        self.status = 500
+        self.next = _NEXT_DONE
+
+
+comptime _UpdatePtr = Pointer[_Update, MutUntrackedOrigin]
+
+
+@no_inline
+def _update_new(req: Request, got: Int) -> Int:
+    var mem = unsafe_alloc[_Update](1)
+    mem.unsafe_write(_Update())
+    var up = _UpdatePtr(unsafe_from_address=Int(mem))
+    var ok = False
+    var id = _int_text(req.param("id"), ok)
+    if not ok:
+        up[].status = 404
+        return Int(mem)
+    if got != 0:
+        up[].status = 400
+        return Int(mem)
+    try:
+        var body = from_json[ItemUpdate](String(req.body()))
+        up[].params.add_text(body.name)
+        up[].params.add_int(body.price)
+        up[].params.add_int(body.quantity)
+        up[].params.add_int(id)
+    except:
+        up[].status = 400
+        return Int(mem)
+    if _db_addr() == 0:
+        return Int(mem)
+    up[].key = String("item:", id)
+    up[].next = _NEXT_DB
+    return Int(mem)
+
+
+@no_inline
+def _update_next(up: Int) -> Int:
+    return _UpdatePtr(unsafe_from_address=up)[].next
+
+
+@no_inline
+def _update_params(up: Int) -> Int:
+    return Int(Pointer(to=_UpdatePtr(unsafe_from_address=up)[].params))
+
+
+@no_inline
+def _update_key(up: Int) -> StringSpan[ImmUntrackedOrigin]:
+    ref k = _UpdatePtr(unsafe_from_address=up)[].key
+    return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(k.unsafe_ptr())), length=k.byte_length()))
+
+
+@no_inline
+def _update_db(up_addr: Int, var o: TaskOutcome[Rows]):
+    """The UPDATE ran: no row is 404; else the item leaves L1 now and Redis
+    next."""
+    var up = _UpdatePtr(unsafe_from_address=up_addr)
+    up[].next = _NEXT_DONE
+    if not o.is_success():
+        up[].status = 500
+        return
+    if o.take_value().affected() == 0:
+        up[].status = 404
+        return
+    _caches()[].l1.remove(up[].key)
+    up[].status = 204
+    if _redis_addr() != 0:
+        up[].next = _NEXT_REDIS
+
+
+@no_inline
+def _update_deleted(up_addr: Int, var o: TaskOutcome[Reply]):
+    var up = _UpdatePtr(unsafe_from_address=up_addr)
+    up[].next = _NEXT_DONE
+    up[].status = 204 if o.is_success() else 500
+
+
+@no_inline
+def _update_finish(up_addr: Int, res: Response):
+    var up = _UpdatePtr(unsafe_from_address=up_addr)
+    res.status(up[].status)
+    up.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=up).unsafe_with_layout(Layout[_Update].single()))
+
+
+__async def api_update(req: Request, res: Response) -> Int:
+    """POST /api/items/{id}: {name, price, quantity} into the row, the item
+    out of both caches, then 204."""
+    var got = __await req.read_body()
+    var up = _update_new(req, got)
+    while True:
+        var next = _update_next(up)
+        if next == _NEXT_DONE:
+            break
+        if next == _NEXT_DB:
+            var o = __await Pointer[Postgres, MutUntrackedOrigin](unsafe_from_address=_db_addr())[].query(
+                _UPDATE_SQL, Pointer[Params, MutUntrackedOrigin](unsafe_from_address=_update_params(up))[]
+            )
+            _update_db(up, o^)
+        else:
+            var o = __await Pointer[Redis, MutUntrackedOrigin](unsafe_from_address=_redis_addr())[].delete(_update_key(up))
+            _update_deleted(up, o^)
+    _update_finish(up, res)
+    return 0
+
+
 # ---------------------------------------------------------------- the edge
 
 
@@ -582,6 +960,11 @@ def main() raises:
     router.get[delay]("/delay/:ms")
     router.get[async_db]("/async-db")
     router.get[fortunes]("/fortunes")
+    router.get("/public/baseline", baseline)
+    router.get("/public/json/:count", json_items)
+    router.get[api_item]("/api/items/:id")
+    router.post[api_update]("/api/items/:id")
+    router.get[api_me]("/api/me")
     router.post("/benchmark.BenchmarkService/GetSum", get_sum)
     router.get[ws_echo]("/ws")
     # /static/{file}: mojo_http's static handler, from the mounted directory

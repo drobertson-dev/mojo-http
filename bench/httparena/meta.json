@@ -21,7 +21,7 @@
     "baseline-h2c", "json-h2c",
     "baseline-h3", "static-h3",
     "unary-grpc", "unary-grpc-tls",
-    "gateway-64", "gateway-h3",
+    "gateway-64", "gateway-h3", "production-stack",
     "echo-ws", "echo-ws-pipeline", "echo-ws-limited"
   ],
   "maintainers": []

@@ -106,6 +106,24 @@ lite driver nor the gateway profiles' cpusets fit a 4-vCPU box, so the
 gateway numbers in [bench/README.md](../README.md) come from h2load run by
 hand with the driver's arguments.
 
-Skipped:
-- `production-stack` (it needs Redis and an auth sidecar);
-- the streaming gRPC profiles.
+`production-stack` is covered too (`compose.production-stack.yml`):
+- nginx at the edge (`proxy-production/`), checking the JWT through
+  HttpArena's shared authsvc;
+- Redis;
+- mojo-http serving `/api/items/{id}` (GET and POST), `/api/me` and
+  `/public/*`. Reads go through `mojo_http.cache` (shared by the
+  workers), then Redis, then Postgres.
+
+Skipped: the streaming gRPC profiles.
+
+**Validating everything at once.** `validate.sh` runs the entry's own
+container, with the certificates, while it brings each compose stack up.
+On the host network both want 8443, so the stack's edge can't bind it and
+the checks reach the entry's own container instead (which has no auth
+wall: production-stack's 401 checks fail). Validate the compose profiles
+on their own (a `meta.json` with just them): `gateway-64` and
+`gateway-h3` pass 24 of 24 that way, and `production-stack` 15 of 15. The
+benchmark itself runs one profile at a time, so it isn't affected. An
+entry that needs both at once can bind its edge to the loopback
+addresses with `reuseport` and its backend to another port, as anole's
+does (not done here).

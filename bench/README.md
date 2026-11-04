@@ -1151,3 +1151,59 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
 - These compare with each other, not with HttpArena's leaderboard:
   - its tuning was skipped, including a 1500-byte loopback MTU;
   - the hardware is a twentieth of its reference machine.
+
+## HttpArena again, with every profile it has (2026-11-03, evening)
+
+After the last features (`2a85631` and the entry's production-stack), on
+the same dev box. Validation, with all 24 profiles subscribed at once:
+156 of 161. The five that fail are production-stack's auth checks, because
+validate.sh keeps the entry's own container on 8443 while the stack's
+edge wants it ([httparena/README.md](httparena/README.md)); production-stack
+validated on its own passes 15 of 15, as the gateway profiles do (24 of 24).
+
+One lite pass each (best of three 5-second runs):
+
+| Profile | req/s | CPU | memory |
+|---|---|---|---|
+| baseline | 445k | 212% | 34 MiB |
+| pipelined x16 | 3.90M | 235% | 33 MiB |
+| limited-conn | 332k | 187% | 44 MiB |
+| json-comp | 74.5k | 316% | 48 MiB |
+| async-db | 29.7k | 109% | 63 MiB |
+| fortunes | 18.3k | 231% | 106 MiB |
+| baseline-h2 | 1.87M | 183% | 79 MiB |
+| static-h2 | 142k | 256% | 502 MiB |
+| baseline-h3 | 514k | 181% | 29 MiB |
+| static-h3 | 62.0k | 242% | 172 MiB |
+| unary-grpc | 1.09M | 188% | 73 MiB |
+| unary-grpc-tls | 993k | 181% | 102 MiB |
+| echo-ws | 522k | 201% | 35 MiB |
+
+The HTTP/1.1 numbers are below the morning's (pipelined 4.53M then).
+An interleaved A/B in the same session, the entry at `d469195` (before
+the day's features) against now, puts both builds level, so it's the
+box's state, not the code:
+
+| | `d469195` | now |
+|---|---|---|
+| pipelined | 3.90M / 3.98M | 3.97M / 3.93M |
+| limited-conn | 357k / 356k | 353k / 353k |
+| baseline | 445k / 445k | 441k / 449k |
+
+The stacks (cpusets cut to the box: edge 0-1, cache and authsvc 1,
+server 2-3; h2load by hand with the driver's arguments, every response a
+2xx):
+
+| Stack | req/s |
+|---|---|
+| gateway-64, Caddy at the edge | 12.7k |
+| gateway-64, mojo-http at the edge | 58.6k |
+| gateway-h3, Caddy | 13.6k |
+| gateway-h3, mojo-http | 45.3k |
+| production-stack (nginx, authsvc, Redis, mojo-http): reads, 256 x 16 | 14.2k / 14.1k |
+| production-stack: writes at the same time, 32 x 8 | 6.8k / 5.7k |
+
+HttpArena's aspnet-minimal_nginx was meant as production-stack's
+reference, but it doesn't build at this checkout (its Dockerfile copies
+`aspnet-minimal/Models.cs`, which isn't there).
+
