@@ -65,9 +65,12 @@ def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
     while pos < n:
         var c = _b(p + pos)
         pos += 1
-        value += (c & 127) << shift
-        if value > 0x7FFFFFFF:
+        # Checked before adding: past 2^31 - 1 (or nine continuation bytes)
+        # it's a decoding error, never a wrapped or shifted-out value.
+        var add = c & 127
+        if shift > 56 or (add << shift) > 0x7FFFFFFF - value:
             return False
+        value += add << shift
         if c < 128:
             return True
         shift += 7

@@ -188,6 +188,12 @@ def test_malformed_blocks() raises:
         "823f00",  # size update after a field
         "ff",  # truncated integer
         "ffffffffff0f",  # integer past 2^31
+        # Continuation bytes that add nothing, until the shift reaches 63:
+        # the next one used to wrap into the sign bit and come back
+        # negative (found by tests/fuzz/proto.mojo).
+        "407f8080808080808080800161",  # a string length
+        "ff80808080808080808001",  # an index
+        "3f80808080808080808001",  # a size update
         "4005ab",  # string length past the block
         "0085ffffffffff",  # Huffman string containing EOS
     ]:

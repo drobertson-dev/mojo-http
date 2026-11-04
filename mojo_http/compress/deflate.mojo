@@ -164,14 +164,17 @@ def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int
         k -= 1
     for b in range(max_bits + 1):
         count[unsafe_offset=b] = 0
-    var overflow = 0
     for i in range(m):
         var d = depth[unsafe_offset=i]
-        if d > max_bits:
+        count[unsafe_offset=min(d, max_bits)] += 1
+    # Every node past max_bits, the internal ones too, as zlib's gen_bitlen
+    # counts them. Counting only the leaves under-corrects a tree that runs
+    # two or more levels past max_bits, and the code comes out
+    # over-subscribed: a stream no decoder takes.
+    var overflow = 0
+    for k in range(made - 1):
+        if depth[unsafe_offset=k] > max_bits:
             overflow += 1
-            count[unsafe_offset=max_bits] += 1
-        else:
-            count[unsafe_offset=d] += 1
     while overflow > 0:
         var bits = max_bits - 1
         while count[unsafe_offset=bits] == 0:

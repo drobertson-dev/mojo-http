@@ -36,6 +36,10 @@ def _lower(c: Int) -> Int:
     return c | 32 if c >= 65 and c <= 90 else c
 
 
+comptime _INT_LIMIT = (1 << 62) - 1
+"""The largest prefix integer read: RFC 9204 4.1.1 asks for 62 bits."""
+
+
 def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
     """An N-bit prefix integer (RFC 9204 4.1.1, as HPACK's) at `pos`."""
     if pos >= n:
@@ -52,7 +56,11 @@ def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
             return False
         var c = _b(p + pos)
         pos += 1
-        v += (c & 127) << shift
+        # Checked before adding, so a long run can't wrap into the sign bit.
+        var add = c & 127
+        if (add << shift) > _INT_LIMIT - v:
+            return False
+        v += add << shift
         shift += 7
         if (c & 128) == 0:
             break

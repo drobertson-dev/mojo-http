@@ -98,6 +98,12 @@ def test_refused() raises:
     assert_equal(decoded(t, unhex("000010")), failed)  # post-base indexed
     assert_equal(decoded(t, unhex("0000410161")), failed)  # a dynamic name reference
     assert_equal(decoded(t, unhex("0000ff3f")), failed)  # static index 127: past the table
+    # A static index whose continuation bytes sum past 2^63: it used to wrap
+    # negative, pass the table's bound and index before it (found by
+    # tests/fuzz/proto.mojo).
+    assert_equal(decoded(t, unhex("0000ff80808080808080807f")), failed)
+    assert_equal(decoded(t, unhex("0000ffffffffffffffffff7f")), failed)
+    assert_equal(decoded(t, unhex("00005f80808080808080807f")), failed)  # a name reference
     assert_equal(decoded(t, unhex("0000510b2f696e")), failed)  # cut short
     assert_equal(decoded(t, unhex("00")), failed)  # no Base
     assert_equal(decoded(t, unhex("0000510b2f696e6465782e68746d6c"), 40), String("ERR ", QPACK_TOO_LARGE))

@@ -104,12 +104,22 @@ In order:
    async-db, unary-grpc(-tls) and gateway-64/h3
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
    fortunes through `mojo_http.template`, and production-stack through
-   `mojo_http.redis` and `mojo_http.cache`: every HttpArena profile now
-   but the streaming gRPC ones. Left: streaming gRPC, TLS to PostgreSQL,
-   Redis and upstreams.
-5. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
-   parsers, and the new deflate and QUIC ones (the API layer's already
-   are: `pixi run fuzz`).
+   `mojo_http.redis` and `mojo_http.cache`, and the fixed-rate latency
+   profiles: every HttpArena profile (it has dropped its streaming gRPC
+   ones), across three entries (bench/httparena/README.md). Left:
+   streaming gRPC, TLS to PostgreSQL, Redis and upstreams.
+5. **Hardening: under way.** The protocol parsers are fuzzed under
+   AddressSanitizer with their guarantees checked (`pixi run proto-fuzz`:
+   HTTP/1.1 heads and chunked bodies, HPACK, QPACK, QUIC frames, headers
+   and parameters, HTTP/3 settings, the TLS ClientHello, inflate and
+   deflate, protobuf, RESP), and whole HTTP/1.1, HTTP/2 and WebSocket
+   conversations against sanitized servers (`pixi run net-fuzz`). The
+   first runs found three bugs, fixed (tests/fuzz/README.md): HPACK and
+   QPACK integers that wrapped negative, and deflate code lengths no
+   decoder takes. Next: the TLS record layer and handshake after the
+   ClientHello, QUIC packets through a connection, and the outbound
+   client's response parsing (the API layer's differential fuzzing covers
+   part of it: `pixi run fuzz`).
 6. **Proof on many cores.**
    - HttpArena's own 64-core runs, through a pull request once the
      repositories are public.

@@ -114,6 +114,9 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run asgi-check` | The ASGI bridge: `examples/asgi_server.mojo` serving a raw ASGI application and FastAPI itself (from a venv, `build/asgi-venv-<version>`), directly and through the launcher, with its server options (HTTPS, HTTP/2, root path, proxy headers, access log); `ASGI_PYTHON` picks another CPython, a free-threaded one for instance |
 | `pixi run api-check` | The API layer: `examples/api_server.mojo` compared with answers recorded from FastAPI (`REFERENCE=1`: a live FastAPI, through uv), and a server generated from FastAPI's document (`tools/openapi_to_mojo.py`) |
 | `pixi run compress-check` | `mojo_http.compress` against Python's zlib: a corpus round-tripped both ways at levels 1-9, with size and speed beside zlib's |
+| `pixi run proto-fuzz [ITERATIONS] [SEED] [TARGET...]` | Protocol fuzzing under AddressSanitizer: mutated seeds through the HTTP/1.1, chunked, HPACK, QPACK, QUIC, HTTP/3 settings, TLS ClientHello, inflate, protobuf and RESP parsers, with each parser's guarantees checked (`tests/fuzz/README.md`); `ASAN=0` without the sanitizer |
+| `pixi run net-fuzz [CASES] [SEED]` | Network fuzzing: generated and mutated HTTP/1.1, HTTP/2 (cleartext and TLS) and WebSocket conversations against AddressSanitizer builds of the h2 and ws test servers, which must keep answering and log no sanitizer report |
+| `pixi run fuzz` | Differential fuzzing of the API layer's parsers against FastAPI, Starlette and Pydantic (needs uv) |
 | `pixi run tls-interop` | TLS 1.3 against OpenSSL's `s_client`, AWS-LC's `bssl` and curl |
 | `pixi run tlsfuzzer` | TLS 1.3 conformance with tlsfuzzer's scripts |
 | `pixi run bogo` | TLS 1.3 conformance with BoringSSL's test runner |

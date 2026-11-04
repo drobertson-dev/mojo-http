@@ -1,4 +1,17 @@
-# Differential fuzzing
+# Fuzzing
+
+Two harnesses:
+- **Differential** (`pixi run fuzz`, below): the API layer's parsers
+  against the references they follow.
+- **Protocol** (`pixi run proto-fuzz`, [after it](#protocol-fuzzing)):
+  the parsers that read network bytes, under AddressSanitizer, each one's
+  guarantees checked on every input.
+- **Network** (`pixi run net-fuzz`, [last](#network-fuzzing)): whole
+  HTTP/1.1, HTTP/2 and WebSocket conversations against servers built with
+  AddressSanitizer, for the parts that only run inside a connection (HTTP/2's
+  frame handling, WebSocket framing, the handlers' streams).
+
+## Differential fuzzing
 
 `pixi run fuzz` sends random inputs to mojo_http.api's parsers and to the
 reference each one follows, and groups the answers that differ. It needs
@@ -10,7 +23,7 @@ pixi run fuzz                                         # every target, 2000 cases
 pixi run fuzz --target json --iterations 20000 --seed 7
 ```
 
-## Targets
+### Targets
 
 | Target | Ours | Reference |
 |---|---|---|
@@ -28,7 +41,7 @@ stdin); [fuzz.py](fuzz.py) generates the inputs, asks both sides, and
 reports. Each difference prints its seed and iteration: the same `--seed`
 with at least that many `--iterations` replays it.
 
-## What it found (2026-11-02)
+### What it found (2026-11-02)
 
 - **Multipart:** quoted parameters with a `;` inside (`name="a;b"`) cut
   short; bodies python-multipart refuses (a preamble, a bad header, a part
@@ -54,7 +67,7 @@ with at least that many `--iterations` replays it.
   range; a UUID longer than 45 bytes, or a failed 36-byte one, is explained
   as the uuid crate does.
 
-## Known differences
+### Known differences
 
 They are counted apart, as `known`. Each is deliberate, and docs/API.md
 lists it:
@@ -68,3 +81,92 @@ lists it:
   body with a NUL in its first two bytes for UTF-16 or UTF-32.
 - FastAPI fails with a 500 to write a response holding infinity, NaN or a
   lone surrogate; this layer answers.
+
+## Protocol fuzzing
+
+`pixi run proto-fuzz` builds [proto.mojo](proto.mojo) under
+AddressSanitizer and runs each target over mutated seeds: valid messages
+of each protocol, flipped, cut, spliced, reordered and salted with the
+protocol's own tokens (lengths, varints, CRLFs, field names). A
+negative control runs first: a read one byte past an allocation, which the
+build must report, or the lane isn't instrumented.
+
+```sh
+pixi run proto-fuzz                        # every target, 100000 inputs, seed 1
+pixi run proto-fuzz 1000000 7 hpack qpack  # ITERATIONS SEED [TARGET...]
+ASAN=0 pixi run proto-fuzz                 # without the sanitizer, faster
+```
+
+Every input is copied into an allocation of exactly its length, so a read
+past its end is a heap-buffer-overflow rather than a read of spare
+capacity. A broken guarantee prints the target, seed, iteration and the
+input in hex: the same seed with at least that many iterations replays it.
+
+| Target | Parser | Checked on every input |
+|---|---|---|
+| `h1` | `parse_head` | a head it takes: the method a token, the target visible ASCII, every field inside the head with a token name and a trimmed value free of controls, one Host on HTTP/1.1, never Transfer-Encoding with Content-Length or on HTTP/1.0; the terminator found the same fed in pieces (from three bytes before the last end, as the server scans); a chunked body after it, as below |
+| `chunked` | `ChunkedDecoder` | fed whole and in pieces (one piece, bytes, random sizes), the same outcome and body; an unfinished body consumes everything; the body never past the read position or `max_body` |
+| `hpack` | `HpackDecoder` | one connection's blocks decoded in turn: every field inside the decoded bytes, the table within its size, a status the server knows |
+| `hpack-roundtrip` | `HpackEncoder` then `HpackDecoder` | random field lists, block after block, with size updates: the same fields back, the tables in step |
+| `qpack` | `qpack_decode` | every field inside the decoded bytes |
+| `quic-frames` | `read_frame`, `next_ack_range` | each frame inside the payload and moving forward; ACK ranges descending and never below zero |
+| `quic-header` | `parse_header` | the connection IDs, token, packet number and end inside the datagram; connection IDs at most 20 bytes but in Version Negotiation |
+| `quic-params` | `read_params` | no crash, from either side |
+| `h3-settings` | `frame_header`, `read_settings` | the header inside the input |
+| `hello` | `parse_client_hello` | every field and key share inside the message; a session ID of at most 32 bytes |
+| `inflate` | `Inflater` | the input consumed at most, the output within its limit |
+| `deflate-roundtrip` | `Deflater` then `Inflater` | random text, bytes and runs at levels 0 to 9: the same bytes back, the whole stream consumed |
+| `proto` | `ProtoReader` | each length-delimited field inside the message |
+| `resp` | `reply_length`, `Reply` | a whole reply's length within the input, and every prefix of it incomplete (never malformed) |
+
+### What it found (2026-11-03)
+
+- **HPACK and QPACK integers wrapped negative.** A prefix integer's
+  continuation bytes were added without a bound on the shift (HPACK) or
+  on the sum (QPACK). HPACK's nine `0x80` bytes took the shift to 63, so
+  the next byte landed in the sign bit: a negative string length passed
+  the length check and moved the read position back before the block. A
+  QPACK static index past 2^63 wrapped negative, passed the table's bound,
+  and indexed before the static table. Either was one HEADERS frame (or
+  HTTP/3 field section) from any client. Both now check before adding:
+  2^31 - 1 for HPACK, 2^62 - 1 for QPACK (RFC 9204 4.1.1).
+- **Deflate wrote codes no decoder takes.** Limiting Huffman code lengths
+  counted only the leaves pushed past the limit; zlib counts every node.
+  A tree two or more levels too deep came out over-subscribed, and zlib
+  refused the stream ("invalid code lengths set"): a gzip response some
+  inputs made undecodable. Skewed frequencies trigger it, as long runs do
+  in the 7-bit code-length code.
+
+## Network fuzzing
+
+`pixi run net-fuzz` builds tests/h2/h2_server.mojo and
+tests/ws/ws_server.mojo with AddressSanitizer, starts them (HTTP/2 in
+cleartext and over TLS, WebSockets), and has [net_fuzz.py](net_fuzz.py)
+send each lane's cases, one connection each:
+
+- **h1**: one to four pipelined requests, with bodies by length, chunked
+  (extensions, trailers) and none, `Expect`, upgrades, and fields good and
+  bad;
+- **h2**: the preface, SETTINGS, then requests on the test server's routes
+  (synchronous and asynchronous handlers, streamed bodies, trailers, gRPC),
+  their DATA, and SETTINGS, WINDOW_UPDATE, PING, PRIORITY, RST_STREAM,
+  GOAWAY, CONTINUATION and unknown frames in between;
+- **ws**: an upgrade, then text, binary, fragmented, control and close
+  frames, unmasked, reserved bits, oversized lengths and broken UTF-8.
+
+Each case picks how often its parts go wrong (never, rarely, or often), so
+most get past the first check into the handlers and stream states, and a
+quarter are mutated after they're built. The bytes go out in random
+pieces; the answer is read briefly and dropped, and some connections end
+with a reset. Every 25 cases a well-formed request on a new connection must
+be answered, or the lane fails, keeping the last cases' bytes in
+`build/fuzz/net/cases` (`net_fuzz.py --replay FILE`). After the lanes, the
+servers' logs must hold no sanitizer report. `--stats` (on in the script)
+counts what came back: status codes, frame types with their error codes,
+WebSocket close codes.
+
+```sh
+pixi run net-fuzz                # 2000 cases per lane, seed 1
+pixi run net-fuzz 20000 7        # CASES SEED
+ASAN=0 pixi run net-fuzz         # without the sanitizer
+```

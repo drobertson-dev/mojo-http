@@ -17,6 +17,7 @@ from mojo_http.compress import (
     Gzip,
     Inflater,
 )
+from mojo_http.compress.deflate import _build_lengths, _Scratch
 from mojo_http.http.buffer import ByteBuf
 
 
@@ -202,6 +203,58 @@ def test_deflate_round_trips() raises:
                 assert_true(packed.readable() < 1000, String("a run: ", packed.readable(), " bytes"))
             if k == 5:
                 assert_true(packed.readable() <= len(data) + 32, "incompressible: stored")
+
+
+def test_length_limits_keep_codes_complete() raises:
+    # Fibonacci frequencies make the deepest Huffman trees. Held to max_bits,
+    # the code must still be complete (its Kraft sum exactly 1): counting
+    # only the leaves pushed past the limit left it over-subscribed, a
+    # stream zlib refuses ("invalid code lengths set"; found by
+    # tests/fuzz/proto.mojo's deflate-roundtrip).
+    var sc = _Scratch()
+    for shape in [(19, 7), (30, 15), (286, 15)]:
+        var nsym = shape[0]
+        var max_bits = shape[1]
+        var freq = List[Int](length=nsym, fill=0)
+        var a = 1
+        var b = 1
+        for s in range(min(nsym, 40)):
+            freq[s] = a
+            var c = a + b
+            a = b
+            b = c
+        var lens = List[Int](length=nsym, fill=0)
+        _build_lengths(freq, nsym, max_bits, lens, sc)
+        var kraft = 0
+        for s in range(nsym):
+            if freq[s] > 0:
+                assert_true(lens[s] >= 1 and lens[s] <= max_bits, String(nsym, " symbols: length ", lens[s]))
+                kraft += 1 << (max_bits - lens[s])
+            else:
+                assert_equal(lens[s], 0)
+        assert_equal(kraft, 1 << max_bits, String(nsym, " symbols, ", max_bits, " bits"))
+
+
+def test_runs_round_trip_at_every_level() raises:
+    # Long runs of single bytes, whose code-length frequencies are skewed,
+    # through every level.
+    var data = List[UInt8]()
+    var x = 12345
+    while len(data) < 40_000:
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        var b = UInt8((x >> 8) & 0xFF)
+        for _ in range(1 + (x >> 16) % 300):
+            data.append(b)
+    var inf = Inflater()
+    for level in range(10):
+        var d = Deflater(level)
+        var packed = ByteBuf(64)
+        d.compress(Int(data.unsafe_ptr()), len(data), packed)
+        var out = ByteBuf(64)
+        var used = 0
+        assert_equal(inf.inflate(packed.read_ptr(), packed.readable(), out, 1 << 30, used), INFLATE_OK, String("level ", level))
+        assert_equal(used, packed.readable(), String("level ", level))  # and keeps `packed` alive through inflate
+        assert_true(same(contents(out), data), String("level ", level))
 
 
 def test_compression_ratio() raises:
