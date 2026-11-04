@@ -17,6 +17,9 @@ upstream.
     ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
     connection, queries pipelined over each worker's pool, its share of
     $DATABASE_MAX_CONN less the three superuser slots;
+  - `GET /fortunes` renders the fortune table through `mojo_http.template`
+    (`fortunes.html`): the rows, plus one added per request, sorted by
+    bytes, escaped;
   - `POST /benchmark.BenchmarkService/GetSum` is gRPC's unary call
     (`mojo_http.grpc`), over h2c on 8080 and h2 on 8443;
   - `/static/{file}` serves `/data/static` through `Static`, with
@@ -95,7 +98,8 @@ Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
   the lite script doesn't build its image. On an ARM64 machine the profile
   validates but can't be measured.
 
-Also covered: `async-db` (PostgreSQL), `unary-grpc` and `unary-grpc-tls`,
+Also covered: `async-db` and `fortunes` (PostgreSQL; fortunes isn't in the
+lite driver's table, so add a row for it), `unary-grpc` and `unary-grpc-tls`,
 and `gateway-64` and `gateway-h3` (validation needs Docker Compose; on the
 4-vCPU dev box, cut the compose files' cpusets to its CPUs). Neither the
 lite driver nor the gateway profiles' cpusets fit a 4-vCPU box, so the
@@ -103,7 +107,5 @@ gateway numbers in [bench/README.md](../README.md) come from h2load run by
 hand with the driver's arguments.
 
 Skipped:
-- `fortunes`: the standard tier wants a real template engine, which
-  mojo-http doesn't have yet;
 - `production-stack` (it needs Redis and an auth sidecar);
 - the streaming gRPC profiles.

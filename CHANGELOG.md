@@ -64,6 +64,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection, queries pipelined over worker-local pools, deadlines and
   cancellation. Checked against postgres:18 (`pixi run pg-check`).
 
+**Templates**
+- `mojo_http.template`: HTML rendered on the server from templates in
+  Vue's syntax (`{{ }}`, `v-if`, `v-for`, `:attr`, `v-html`, `v-text`,
+  `v-pre`), over a Mojo struct read by reflection. Every name is checked
+  when the template loads, with its line and column; rendering runs over
+  the data in place, escaping by default ([guide](docs/TEMPLATES.md)).
+
 **Reverse proxy**
 - `Upstream`: requests forwarded from a handler to an HTTP/1.1 server over
   worker-local pools of pipelined connections, hop-by-hop fields dropped,

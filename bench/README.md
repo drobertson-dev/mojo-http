@@ -1116,6 +1116,13 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   profiled yet): a write carries every query queued on a connection and
   Postgres reads them as a batch, where a client per request pays a
   round trip and a backend wakeup per query.
+- **fortunes** (2026-11-03): `GET /fortunes`, the fortune table (200 rows
+  from Postgres plus one added per request, sorted by bytes) rendered per
+  request by `mojo_http.template` from `fortunes.html`, about 24 KB of
+  escaped HTML. A copy of the lite driver with a row for it (lite doesn't
+  carry the profile), 512 connections, two passes: **18.4k / 18.4k** req/s
+  at 232-233% CPU, 104 MiB; async-db in the same session 30.2k. No entry
+  in this checkout serves fortunes; validation passes its six checks.
 - **unary-grpc and unary-grpc-tls** (2026-11-03): `GetSum` through
   `mojo_http.grpc`, h2load at 512 connections x 100 streams, two passes:
   **1.10M / 1.11M** req/s over h2c (179-181% CPU, 73-74 MiB) and **1.00M /

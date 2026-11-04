@@ -26,6 +26,7 @@ from mojo_http.http import WS_TEXT, Compress, Request, Response, Router, ServerC
 from mojo_http.http.upstream import Upstream, UpstreamConfig
 from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.runtime import sleep_ms
+from mojo_http.template import Template
 
 comptime _AMP = UInt8(38)  # &
 comptime _EQ = UInt8(61)  # =
@@ -364,6 +365,125 @@ def get_sum(req: Request, res: Response):
     call.reply(w)
 
 
+# ---------------------------------------------------------------- fortunes
+
+
+@fieldwise_init
+struct Fortune(Copyable, Movable):
+    var id: Int
+    var message: String
+
+
+@fieldwise_init
+struct FortunesPage(Copyable, Movable):
+    var fortunes: List[Fortune]
+
+
+struct _Fortunes(Movable):
+    """fortunes.html, checked once ($FORTUNES_TEMPLATE, else beside the
+    program's source in the image)."""
+
+    var page: Optional[Template[FortunesPage]]
+
+    def __init__(out self):
+        self.page = None
+        try:
+            self.page = Template[FortunesPage].load(getenv("FORTUNES_TEMPLATE", "/src/arena/fortunes.html"))
+        except e:
+            print("fortunes:", e)
+            self.page = None
+
+
+def _make_fortunes() -> _Fortunes:
+    return _Fortunes()
+
+
+comptime _FORTUNES = _Global["httparena.fortunes", _make_fortunes]
+
+
+@no_inline
+def _fortunes_addr() -> Int:
+    try:
+        var f = _FORTUNES.get_or_create_ptr()
+        if not f[].page:
+            return 0
+        return Int(Pointer(to=f[].page.value()))
+    except:
+        return 0
+
+
+def _sorted(var fs: List[Fortune]) -> List[Fortune]:
+    """By message, byte for byte (a merge sort: 201 rows a request)."""
+    var n = len(fs)
+    var idx = List[Int](capacity=n)
+    for i in range(n):
+        idx.append(i)
+    var tmp = List[Int](length=n, fill=0)
+    var width = 1
+    while width < n:
+        var lo = 0
+        while lo < n:
+            var mid = min(lo + width, n)
+            var hi = min(lo + 2 * width, n)
+            var a = lo
+            var b = mid
+            var k = lo
+            while a < mid and b < hi:
+                if fs[idx[b]].message < fs[idx[a]].message:
+                    tmp[k] = idx[b]
+                    b += 1
+                else:
+                    tmp[k] = idx[a]
+                    a += 1
+                k += 1
+            while a < mid:
+                tmp[k] = idx[a]
+                a += 1
+                k += 1
+            while b < hi:
+                tmp[k] = idx[b]
+                b += 1
+                k += 1
+            lo = hi
+        swap(idx, tmp)
+        width *= 2
+    var out = List[Fortune](capacity=n)
+    for i in range(n):
+        out.append(fs[idx[i]].copy())
+    return out^
+
+
+@no_inline
+def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
+    """The rows, the request's own fortune, sorted, through the template."""
+    var page = _fortunes_addr()
+    if page == 0 or not o.is_success():
+        res.status(500)
+        res.text("no fortunes\n")
+        return
+    var rows = o.take_value()
+    var fs = List[Fortune](capacity=len(rows) + 1)
+    for r in range(len(rows)):
+        fs.append(Fortune(rows.int(r, 0), String(rows.text(r, 1))))
+    fs.append(Fortune(0, "Additional fortune added at request time."))
+    var data = FortunesPage(_sorted(fs^))
+    res.header("Content-Type", "text/html; charset=utf-8")
+    res.text(Pointer[Template[FortunesPage], MutUntrackedOrigin](unsafe_from_address=page)[].render(data))
+
+
+__async def fortunes(req: Request, res: Response) -> Int:
+    """GET /fortunes: the fortune table, rendered per request by
+    mojo_http.template (fortunes.html)."""
+    var db = _db_addr()
+    if db == 0:
+        res.status(500)
+        res.text("no database\n")
+        return 0
+    var o = __await Pointer[Postgres, MutUntrackedOrigin](unsafe_from_address=db)[].query("SELECT id, message FROM fortune")
+    _fortunes_page(res, o^)
+    return 0
+
+
 # ---------------------------------------------------------------- the edge
 
 
@@ -461,6 +581,7 @@ def main() raises:
     router.post("/echo", echo_body)
     router.get[delay]("/delay/:ms")
     router.get[async_db]("/async-db")
+    router.get[fortunes]("/fortunes")
     router.post("/benchmark.BenchmarkService/GetSum", get_sum)
     router.get[ws_echo]("/ws")
     # /static/{file}: mojo_http's static handler, from the mounted directory

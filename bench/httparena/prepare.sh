@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 DEST=$ARENA/frameworks/mojo-http
 mkdir -p "$DEST"
-cp "$HERE/Dockerfile" "$HERE/entrypoint.sh" "$HERE/server.mojo" "$HERE/meta.json" \
+cp "$HERE/Dockerfile" "$HERE/entrypoint.sh" "$HERE/server.mojo" "$HERE/meta.json" "$HERE/fortunes.html" \
     "$HERE/compose.gateway.yml" "$HERE/compose.gateway-h3.yml" "$HERE/compose.gateway-mojo.yml" "$DEST/"
 mkdir -p "$DEST/proxy"
 cp "$HERE/proxy/Dockerfile" "$HERE/proxy/Caddyfile" "$DEST/proxy/"

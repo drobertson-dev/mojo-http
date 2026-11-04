@@ -129,6 +129,8 @@ live metrics and an access log through `App.on_response` and
   with a Protocol Buffers codec.
 - A PostgreSQL client (SCRAM-SHA-256, prepared statements, pipelined
   worker-local pools) and a reverse proxy to HTTP/1.1 upstreams.
+- Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
+  typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
   X25519MLKEM768 exchange and ticket resumption.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.

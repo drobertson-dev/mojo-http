@@ -29,6 +29,7 @@ each milestone's notes, measurements and decisions, in order.
 | 18: PostgreSQL | Done: a client in Mojo (`mojo_http.pg`), protocol 3.0 with SCRAM-SHA-256, prepared statements, pipelined worker-local pools; checked against postgres:18 (`pixi run pg-check`); TLS to the server later |
 | 19: gRPC | Done for unary calls: `mojo_http.grpc` and response trailers on HTTP/1.1, HTTP/2 and HTTP/3; checked with grpcio; streaming calls later |
 | 20: reverse proxy | Done for HTTP/1.1 upstreams: `Upstream`, pipelined worker-local pools, retries of idempotent requests, 502 and 504; TLS upstreams, upgrades and streaming later |
+| 21: templates | Done: `mojo_http.template`, Vue's template syntax rendered on the server over typed data, checked at load ([TEMPLATES.md](TEMPLATES.md)); the reactive and generative uses of the same syntax come later |
 
 [Protocols](PROTOCOLS.md) lists what each protocol implements and leaves out.
 
@@ -101,9 +102,9 @@ In order:
 4. **The database, gRPC and proxy profiles: done** for HttpArena's
    async-db, unary-grpc(-tls) and gateway-64/h3
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
-   Left: fortunes (a template engine, which the standard tier requires),
-   production-stack (Redis and an auth sidecar), streaming gRPC, TLS to
-   PostgreSQL and to upstreams.
+   fortunes too, through `mojo_http.template`. Left: production-stack
+   (Redis and an auth sidecar), streaming gRPC, TLS to PostgreSQL and to
+   upstreams.
 5. **Hardening.** Fuzz the HTTP/1.1, HPACK, TLS record and WebSocket frame
    parsers, and the new deflate and QUIC ones (the API layer's already
    are: `pixi run fuzz`).

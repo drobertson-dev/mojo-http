@@ -13,7 +13,7 @@ RUN curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VER
 WORKDIR /src
 COPY mojo-http.tar /tmp/mojo-http.tar
 RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install --locked
-COPY server.mojo entrypoint.sh /src/arena/
+COPY server.mojo entrypoint.sh fortunes.html /src/arena/
 RUN pixi run mojo build -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
