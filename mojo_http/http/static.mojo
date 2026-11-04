@@ -167,7 +167,7 @@ struct Static[A: App](App):
 
 # --------------------------------------------------------------- the cache
 
-comptime _META = 80
+comptime _META = 160
 """A served file's block: these bytes about it, then its bytes (cached) or
 its canonical path (read from the disk for each response)."""
 comptime _M_OWNER = 0
@@ -183,6 +183,13 @@ comptime _M_MTIME_NS = 56
 comptime _M_INO = 64
 comptime _M_DATA = 72
 """How many bytes follow the metadata."""
+comptime _M_ETAG_LEN = 80
+comptime _M_ETAG = 88
+"""The ETag's text (`_etag`, at most 37 bytes), made once when the block
+is, as the Last-Modified date's is: not for each response."""
+comptime _M_DATE = 128
+comptime _DATE_LEN = 29
+"""An IMF-fixdate's length."""
 comptime _F_BYTES = 1
 """The file's bytes follow (else its canonical path)."""
 comptime _F_VARY = 2
@@ -370,6 +377,22 @@ struct _Cache(Movable):
         _put(b, _M_MTIME_NS, info.mtime_ns)
         _put(b, _M_INO, info.ino)
         _put(b, _M_DATA, info.size if keep else canonical.byte_length())
+        var tag = _etag(info)
+        _put(b, _M_ETAG_LEN, tag.byte_length())
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_ETAG),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(tag.unsafe_ptr())),
+            count=tag.byte_length(),
+        )
+        var date = ByteBuf(32)
+        append_http_date(date, info.mtime)
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_DATE),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=date.read_ptr()),
+            count=_DATE_LEN,
+        )
+        _ = tag^
+        _ = date^
         if keep:
             self.used += info.size
         self.reps[r].info = info
@@ -692,24 +715,9 @@ def _parse_range(spec: StringSpan, size: Int, mut start: Int, mut end: Int) -> I
 
 
 @no_inline
-def _prepare(req: Request, res: Response, block: Int) -> _Plan:
-    """Everything before the body: answer conditional and range requests,
-    set the fields. The body (if any) is the plan's: the block's bytes, or
-    the file opened again."""
-    var info = _meta_info(block)
-    var fd = -1
-    if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
-        fd = open_read(_bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA)))
-        if fd < 0 or not file_info(fd, info):
-            if fd >= 0:
-                close_file(fd)
-            res.status(404)
-            res.text("404 Not Found\n")
-            return _Plan(-1, 0, 0)
-    var etag = _etag(info)
-    var modified = ByteBuf(32)
-    append_http_date(modified, info.mtime)
-    var last_modified = modified.to_string()
+def _validators(req: Request, res: Response, block: Int, etag: StringSpan, last_modified: StringSpan) -> Bool:
+    """The fields every file response has, its validators among them;
+    whether the request's conditions make it a 304."""
     res.header("ETag", etag)
     res.header("Last-Modified", last_modified)
     res.header("Accept-Ranges", "bytes")
@@ -720,7 +728,42 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
     if cache.byte_length() > 0:
         res.header("Cache-Control", cache)
     var inm = req.header("if-none-match")
-    var not_modified = _etag_matches(inm, etag) if inm.byte_length() > 0 else req.header("if-modified-since") == last_modified
+    if inm.byte_length() > 0:
+        return _etag_matches(inm, String(etag))
+    return req.header("if-modified-since") == last_modified
+
+
+def _prepare(req: Request, res: Response, block: Int) -> _Plan:
+    """Everything before the body: answer conditional and range requests,
+    set the fields. The body (if any) is the plan's: the block's bytes, or
+    the file opened again."""
+    var info = _meta_info(block)
+    var fd = -1
+    var same = True  # the block's validators describe the file being sent
+    if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
+        fd = open_read(_bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA)))
+        if fd < 0 or not file_info(fd, info):
+            if fd >= 0:
+                close_file(fd)
+            res.status(404)
+            res.text("404 Not Found\n")
+            return _Plan(-1, 0, 0)
+        same = info.mtime == _get(block, _M_MTIME) and info.size == _get(block, _M_SIZE)
+    var not_modified: Bool
+    if same:
+        # Made with the block: nothing to format, nothing allocated.
+        not_modified = _validators(
+            req,
+            res,
+            block,
+            _bytes_view(shared_bytes(block) + _M_ETAG, _get(block, _M_ETAG_LEN)),
+            _bytes_view(shared_bytes(block) + _M_DATE, _DATE_LEN),
+        )
+    else:
+        # Changed since it was found (a file served from the disk).
+        var modified = ByteBuf(32)
+        append_http_date(modified, info.mtime)
+        not_modified = _validators(req, res, block, _etag(info), modified.to_string())
     if not_modified:
         if fd >= 0:
             close_file(fd)

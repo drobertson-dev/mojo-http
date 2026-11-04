@@ -575,6 +575,11 @@ struct HpackEncoder(Movable):
     the smallest limit since the last block, and the current one; -1 if
     none is owed."""
     var update_to: Int
+    var version: Int
+    """Counts changes to the table (insertions, size updates): a block
+    encoded without changing it encodes the same fields to the same bytes
+    while it stays unchanged, so it can be reused (the server's response
+    block cache)."""
 
     def __init__(out self, cap: Int = DEFAULT_TABLE_SIZE):
         self.cap = cap
@@ -589,6 +594,7 @@ struct HpackEncoder(Movable):
         self.count = 0
         self.update_low = -1
         self.update_to = -1
+        self.version = 0
 
     def set_peer_limit(mut self, peer: Int):
         """The peer's SETTINGS_HEADER_TABLE_SIZE changed."""
@@ -596,6 +602,7 @@ struct HpackEncoder(Movable):
         if n == self.limit:
             return
         self.limit = n
+        self.version += 1
         self._evict_to(n)
         self.update_low = n if self.update_low < 0 else min(self.update_low, n)
         self.update_to = n
@@ -604,6 +611,7 @@ struct HpackEncoder(Movable):
         """Start a header block: any size updates owed come first."""
         if self.update_to < 0:
             return
+        self.version += 1
         if self.update_low < self.update_to:
             _append_int(out, self.update_low, 5, 0x20)
         _append_int(out, self.update_to, 5, 0x20)
@@ -680,6 +688,7 @@ struct HpackEncoder(Movable):
             self.end = 0
 
     def _insert(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        self.version += 1
         var n = name_len + value_len
         self._evict_to(self.limit - n - ENTRY_OVERHEAD)
         var r = self.ring.unsafe_ptr()

@@ -326,6 +326,40 @@ def test_h2c_get() raises:
     free_buf(resp)
 
 
+def test_h2c_repeated_responses() raises:
+    """The response block cache (`_send_headers`): a repeat of the last
+    response reuses its block; one that changes the table (a new field)
+    invalidates it, and the repeats after that are encoded afresh, then
+    reused again. One decoder reads every block in order, as a client's
+    does, so a stale index would decode to the wrong fields."""
+    var server = start_server()
+    var c = Client()
+    var paths = List[String]()
+    for p in ["/info?x=1", "/info?x=1", "/info?x=1", "/", "/info?x=1", "/info?x=1", "/nothing", "/"]:
+        paths.append(String(p))
+    for k in range(len(paths)):
+        c.request(1 + 2 * k, "GET", paths[k])
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    for k in range(len(paths)):
+        var r = parse(resp, 1 + 2 * k, goaway)
+        assert_true(r.ended, paths[k])
+        assert_true(r.fields.find("date: ") != -1, r.fields)
+        if paths[k] == "/info?x=1":
+            assert_equal(r.status, "200")
+            assert_equal(r.body, "GET /info?x=1 example.test h2=True")
+            assert_true(r.fields.find("content-length: 34\n") != -1, r.fields)
+        elif paths[k] == "/":
+            assert_equal(r.status, "200")
+            assert_true(r.fields.find("content-type: text/plain\n") != -1, r.fields)
+        else:
+            assert_equal(r.status, "404")
+    free_buf(c.addr)
+    free_buf(resp)
+
+
 def test_h2c_streams_side_by_side() raises:
     var server = start_server()
     var c = Client()

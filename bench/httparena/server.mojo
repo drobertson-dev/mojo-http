@@ -971,13 +971,17 @@ def main() raises:
     # (each worker caches the files, checking the disk on every request),
     # its .br/.gz twins for clients that take them; buffered responses
     # gzip-coded for clients that accept it (json-comp).
-    var app = Compress(Static(router^, "/data/static", prefix="/static/", precompressed=True))
+    # ARENA_STATIC: another directory (bench/alloc_census.py's), outside the image.
+    var static_dir = getenv("ARENA_STATIC")
+    if static_dir.byte_length() == 0:
+        static_dir = "/data/static"
+    var app = Compress(Static(router^, static_dir, prefix="/static/", precompressed=True))
     var config = ServerConfig.default()
     if mode == "gateway":
         _ = setenv("MOJO_UPSTREAM", String(args[6]) if len(args) > 6 else String("http://127.0.0.1:8080"))
         var edge = Router()
         edge.fallback[edge_forward]()
-        var front = Static(edge^, "/data/static", prefix="/static/", precompressed=True)
+        var front = Static(edge^, static_dir, prefix="/static/", precompressed=True)
         config.h2 = True
         config.h3 = True
         serve_tls(front^, "0.0.0.0", port, _read_file(args[4]), _read_file(args[5]), workers=workers, config=config)

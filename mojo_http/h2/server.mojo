@@ -54,6 +54,7 @@ to arrive (408), `write_timeout_ms` for a stalled stream (reset) or
 socket (close), `idle_timeout_ms` with no streams (GOAWAY).
 """
 
+from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.sys import size_of
 
@@ -265,6 +266,16 @@ struct H2(Movable):
     """Response header block being encoded."""
     var enc: HpackEncoder
     """Response fields already sent on this connection (RFC 7541 2.3.2)."""
+    var rc_version: Int
+    """The response block cache (`_send_headers`): the last header block
+    whose encoding left `enc`'s table unchanged, reused while the table
+    stays at that version (`HpackEncoder.version`) for the same status,
+    length, Date second and fields. -1: none."""
+    var rc_code: Int
+    var rc_length: Int
+    var rc_second: Int
+    var rc_fields: ByteBuf
+    var rc_block: ByteBuf
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
@@ -344,6 +355,12 @@ struct H2(Movable):
         self.hb_bad_dep = False
         self.hbuf = ByteBuf(512)
         self.enc = HpackEncoder()
+        self.rc_version = -1
+        self.rc_code = 0
+        self.rc_length = 0
+        self.rc_second = 0
+        self.rc_fields = ByteBuf(256)
+        self.rc_block = ByteBuf(64)
         self.num = ByteBuf(32)
         self.resets = List[Int]()
         self.reset_pos = 0
@@ -576,6 +593,10 @@ def _ctx_free(addr: Int):
 
 
 def _find(h: H2Ptr, sid: Int) -> Int:
+    # A client's stream IDs only go up, so one past the last opened is new:
+    # no scan (the common case, every request's HEADERS).
+    if sid > h[].last_id:
+        return -1
     for k in range(len(h[].active)):
         var i = h[].active[k]
         var s = _slot(h, i)
@@ -722,10 +743,14 @@ def _written(h: H2Ptr):
         _ctx_put(h, h[].flushing[k])
         k += 2
     if k > 0:
-        var rest = List[Int](capacity=len(h[].flushing) - k)
-        for j in range(k, len(h[].flushing)):
-            rest.append(h[].flushing[j])
-        h[].flushing = rest^
+        # In place, so the list keeps its capacity: a fresh list here cost
+        # every write an allocation, and its regrowth more (2 a request one
+        # stream at a time, 7 for 32 streams; bench/alloc_census.py).
+        var rest = len(h[].flushing) - k
+        for j in range(rest):
+            h[].flushing[j] = h[].flushing[k + j]
+        while len(h[].flushing) > rest:
+            _ = h[].flushing.pop()
 
 
 def _unflushed(h: H2Ptr):
@@ -1133,8 +1158,12 @@ def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
     sc[].resp_body.clear()
     sc[].keep_alive = True
     # DATA is appended behind the head while the handler may hold views of
-    # it: room for a whole window keeps the buffer from moving.
-    sc[].inbuf.reserve(DEFAULT_WINDOW + 1024)
+    # it: room for a whole window keeps the buffer from moving. Not for a
+    # request without a body (a GET): the room (128 KiB once doubled) put
+    # the context past _POOL_BUF_MAX, so it was freed, not pooled, and
+    # every such request built a new one (bench/alloc_census.py).
+    if not end_stream:
+        sc[].inbuf.reserve(DEFAULT_WINDOW + 1024)
     s[].task = True
     s[].deadline = -1
     s[].producing = True
@@ -1283,6 +1312,23 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     hb[].clear()
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
+    var cx = _ctx(sc[].ctx)
+    cx[].date.update(exec_at(h[].ex)[].now())
+    # A response like the last one, the table unchanged since: its block
+    # again (indices into an unchanged table mean the same fields).
+    var nf = sc[].resp_headers.readable()
+    if (
+        h[].rc_version == enc[].version
+        and h[].rc_code == code
+        and h[].rc_length == length
+        and h[].rc_second == cx[].date.second
+        and h[].rc_fields.readable() == nf
+        and (nf == 0 or external_call["memcmp", c_int](h[].rc_fields.read_ptr(), sc[].resp_headers.read_ptr(), nf) == 0)
+    ):
+        hb[].append(h[].rc_block.read_ptr(), h[].rc_block.readable())
+        _emit_block(h, sid, end)
+        return
+    var version = enc[].version
     enc[].begin_block(hb[])
     var num = Pointer(to=h[].num).unsafe_origin_cast[MutUntrackedOrigin]()
     if code == 200 or code == 204 or code == 206 or code == 304 or code == 400 or code == 404 or code == 500:
@@ -1291,15 +1337,22 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         num[].clear()
         num[].append_int(code)
         enc[].field(hb[], t[], Int(":status".ptr()), 7, num[].read_ptr(), num[].readable(), 8)
-    var cx = _ctx(sc[].ctx)
-    cx[].date.update(exec_at(h[].ex)[].now())
     # The cached line is "Date: <29 characters>\r\n".
     enc[].field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, 33)
     if length >= 0:
         num[].clear()
         num[].append_int(length)
         enc[].field(hb[], t[], Int("content-length".ptr()), 14, num[].read_ptr(), num[].readable(), 28)
-    _encode_fields(h, sc[].resp_headers.read_ptr(), sc[].resp_headers.readable())
+    _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
+    if enc[].version == version:
+        h[].rc_version = version
+        h[].rc_code = code
+        h[].rc_length = length
+        h[].rc_second = cx[].date.second
+        h[].rc_fields.clear()
+        h[].rc_fields.append(sc[].resp_headers.read_ptr(), nf)
+        h[].rc_block.clear()
+        h[].rc_block.append(hb[].read_ptr(), hb[].readable())
     _emit_block(h, sid, end)
 
 

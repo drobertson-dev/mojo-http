@@ -11,6 +11,7 @@ dirent` was checked the same way on macOS arm64 and Linux arm64 (glibc
 """
 
 from std.ffi import external_call, c_int, c_ssize_t
+from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget, platform_map
 
 comptime _O_RDONLY = c_int(0)
@@ -26,6 +27,8 @@ comptime _INO_AT = 8
 """st_ino: after a 64-bit st_dev on Linux, after st_dev, st_mode and
 st_nlink (4 + 2 + 2) on macOS."""
 comptime _PATH_MAX = platform_map["PATH_MAX", linux=4096, macos=1024]()
+comptime _STAT_WORDS = (_STAT_SIZE + 16) // 8
+"""A `struct stat` on the stack, as Ints for its alignment."""
 comptime _DIRENT_RECLEN_AT = 16
 comptime _DIRENT_NAME_AT = platform_map["DIRENT_NAME_AT", linux=19, macos=21]()
 comptime _S_IFMT = 0o170000
@@ -74,10 +77,36 @@ def _cstr(path: StringSpan) -> List[UInt8]:
     return z^
 
 
+@always_inline
+def _bytes_at(addr: Int) -> Pointer[UInt8, MutUntrackedOrigin]:
+    """A byte pointer, the type the other calls of these functions pass (one
+    symbol, one signature)."""
+    return Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+@always_inline
+def _put_cstr(path: StringSpan, dst: Int) -> Bool:
+    """`path` and a NUL at `dst` (a _PATH_MAX buffer); False if it's too
+    long to be a path at all."""
+    var n = path.byte_length()
+    if n >= _PATH_MAX:
+        return False
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(path.unsafe_ptr())),
+        count=n,
+    )
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst + n)[] = 0
+    return True
+
+
 def open_read(path: StringSpan) -> Int:
-    """Open a file for reading: its fd, or -1."""
-    var z = _cstr(path)
-    var fd = external_call["open", c_int, num_fixed_args=2](z.unsafe_ptr(), _O_RDONLY | _O_CLOEXEC, c_int(0))
+    """Open a file for reading: its fd, or -1. The NUL-terminated path is
+    on the stack, as in `path_info`."""
+    var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+    if not _put_cstr(path, Int(z.unsafe_ptr())):
+        return -1
+    var fd = external_call["open", c_int, num_fixed_args=2](_bytes_at(Int(z.unsafe_ptr())), _O_RDONLY | _O_CLOEXEC, c_int(0))
     _ = z^
     return Int(fd)
 
@@ -100,30 +129,31 @@ def _info_at(p: Int) -> FileInfo:
     )
 
 
-def _stat_info(buf: List[UInt8]) -> FileInfo:
-    """By reference, so the buffer lives while it's read (runtime finding R3)."""
-    return _info_at(Int(buf.unsafe_ptr()))
-
-
 def file_info(fd: Int, mut info: FileInfo) -> Bool:
     """fstat(2) on an open file; False if it fails."""
-    var buf = List[UInt8](length=_STAT_SIZE + 16, fill=0)
-    var rc = external_call["fstat", c_int](c_int(fd), buf.unsafe_ptr())
+    var buf = Array[Int, _STAT_WORDS](fill=0)
+    var rc = external_call["fstat", c_int](c_int(fd), _bytes_at(Int(buf.unsafe_ptr())))
     if rc != 0:
         return False
-    info = _stat_info(buf)
+    info = _info_at(Int(buf.unsafe_ptr()))
+    _ = buf^  # alive while read (runtime finding R3)
     return True
 
 
 def path_info(path: StringSpan, mut info: FileInfo) -> Bool:
-    """stat(2) by path (symlinks followed); False if it fails."""
-    var z = _cstr(path)
-    var buf = List[UInt8](length=_STAT_SIZE + 16, fill=0)
-    var rc = external_call["stat", c_int](z.unsafe_ptr(), buf.unsafe_ptr())
+    """stat(2) by path (symlinks followed); False if it fails. Nothing on
+    the heap: the NUL-terminated path and the struct are on the stack
+    (`Static` stats every file it serves, and its twins, per request)."""
+    var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+    if not _put_cstr(path, Int(z.unsafe_ptr())):
+        return False
+    var buf = Array[Int, _STAT_WORDS](fill=0)
+    var rc = external_call["stat", c_int](_bytes_at(Int(z.unsafe_ptr())), _bytes_at(Int(buf.unsafe_ptr())))
     _ = z^
     if rc != 0:
         return False
-    info = _stat_info(buf)
+    info = _info_at(Int(buf.unsafe_ptr()))
+    _ = buf^  # alive while read (runtime finding R3)
     return True
 
 

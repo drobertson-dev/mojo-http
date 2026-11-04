@@ -557,7 +557,7 @@ def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     _respond(h, q, hs)
 
 
-def _start_task(h: H3Ptr, hs: H3StreamPtr):
+def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     var sc = _conn(hs[].ctx)
     sc[].body_streamed = True
     sc[].body_done = hs[].fin
@@ -569,8 +569,14 @@ def _start_task(h: H3Ptr, hs: H3StreamPtr):
     sc[].resp_body.clear()
     sc[].keep_alive = True
     # The body is appended behind the head while the handler may hold
-    # views of it: room enough keeps the buffer from moving.
-    sc[].inbuf.reserve(_BODY_HIGH + 1024)
+    # views of it: room enough keeps the buffer from moving. Not when the
+    # stream has ended with its HEADERS (a GET; `fin` is set after the
+    # read loop that calls this): the room (512 KiB once doubled) kept the
+    # context out of the pool (`_ctx_put`), so every such request built a
+    # new one (bench/alloc_census.py).
+    var i = _qstream(q, hs[].id)
+    if not (hs[].fin or (i >= 0 and q[].stream_finished(i))):
+        sc[].inbuf.reserve(_BODY_HIGH + 1024)
     hs[].task = True
     hs[].producing = True
     sc[].wait_since = -1
@@ -609,7 +615,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         return 0
     _resolve_endpoint(hs[].ctx)
     if sc[].endpoint.is_task():
-        _start_task(h, hs)
+        _start_task(h, q, hs)
     elif hs[].fin:
         _dispatch(h, q, hs)
     elif expect > cx[].config.max_body:
