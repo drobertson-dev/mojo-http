@@ -33,6 +33,8 @@ path MTU discovery (every datagram is at most 1200 bytes), stateless
 reset.
 """
 
+from std.memory import unsafe_memcpy
+
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.tls.keys import MAX_HASH
 from mojo_http.tls.session import (
@@ -151,6 +153,15 @@ comptime _ITEM_RESET = 8
 
 
 @always_inline
+@always_inline
+def _copy(dst: Int, src: Int, n: Int):
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
+        count=n,
+    )
+
+
 def _byte(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
 
@@ -237,6 +248,12 @@ struct QuicConn(Movable):
     var streams: List[QStream]
     var events: List[Int]
     """Stream indexes with something new for the application."""
+    var pkt_items: List[Int]
+    var ack_ranges: RangeSet
+    var acked: List[SentPacket]
+    var lost: List[SentPacket]
+    """Reused for every packet and ACK (`_packet`, `_on_ack`): kept, with
+    their capacity, rather than made each time."""
     var peer_params: TransportParams
     var have_peer_params: Bool
     var max_data_local: Int
@@ -250,6 +267,10 @@ struct QuicConn(Movable):
     """How many of the client's bidirectional streams have been opened (by
     stream number)."""
     var opened_uni: Int
+    var retired_bidi: RangeSet
+    var retired_uni: RangeSet
+    """The client's stream numbers that were here and are over: a frame
+    for one is ignored (`_open_client_stream`)."""
     var closed_bidi: Int
     var closed_uni: Int
     var max_bidi_local: Int
@@ -301,6 +322,10 @@ struct QuicConn(Movable):
             self.crypto_tx.append(SendBuffer())
         self.streams = List[QStream]()
         self.events = List[Int]()
+        self.pkt_items = List[Int]()
+        self.ack_ranges = RangeSet()
+        self.acked = List[SentPacket]()
+        self.lost = List[SentPacket]()
         self.peer_params = TransportParams()
         self.have_peer_params = False
         self.max_data_local = CONN_WINDOW
@@ -311,6 +336,8 @@ struct QuicConn(Movable):
         self.sent_data = 0
         self.opened_bidi = 0
         self.opened_uni = 0
+        self.retired_bidi = RangeSet()
+        self.retired_uni = RangeSet()
         self.closed_bidi = 0
         self.closed_uni = 0
         self.max_bidi_local = MAX_STREAMS
@@ -481,6 +508,13 @@ struct QuicConn(Movable):
 
     def _on_ack(mut self, payload: Int, n: Int, f: Frame, level: Int, now: Int) -> Int:
         var ranges = RangeSet()
+        swap(ranges, self.ack_ranges)
+        ranges.clear()
+        var code = self._on_ack_ranges(payload, n, f, level, now, ranges)
+        swap(ranges, self.ack_ranges)
+        return code
+
+    def _on_ack_ranges(mut self, payload: Int, n: Int, f: Frame, level: Int, now: Int, mut ranges: RangeSet) -> Int:
         var largest = f.a
         var smallest = f.a - f.first_range
         ranges.add(smallest, largest + 1)
@@ -493,22 +527,30 @@ struct QuicConn(Movable):
         var delay = (f.b << exponent) * 1000
         var acked = List[SentPacket]()
         var lost = List[SentPacket]()
-        if not self.recovery.on_ack(_space(level), ranges, delay, now, acked, lost):
-            return PROTOCOL_VIOLATION
-        for i in range(len(acked)):
-            self._items(acked[i].items, True)
-        for i in range(len(lost)):
-            self._items(lost[i].items, False)
-        return 0
+        swap(acked, self.acked)
+        swap(lost, self.lost)
+        acked.clear()
+        lost.clear()
+        var ok = self.recovery.on_ack(_space(level), ranges, delay, now, acked, lost)
+        if ok:
+            # Their records stay in the recovery's lists until the next
+            # packet is sent: read them now.
+            for i in range(len(acked)):
+                self._items(acked[i], True)
+            for i in range(len(lost)):
+                self._items(lost[i], False)
+        swap(acked, self.acked)
+        swap(lost, self.lost)
+        return 0 if ok else PROTOCOL_VIOLATION
 
-    def _items(mut self, items: List[Int], acked: Bool):
+    def _items(mut self, p: SentPacket, acked: Bool):
         """Retire (acknowledged) or resend (lost) what a packet carried."""
         var k = 0
-        while k + 3 < len(items):
-            var kind = items[k]
-            var a = items[k + 1]
-            var b = items[k + 2]
-            var c = items[k + 3]
+        while k + 3 < p.item_n:
+            var kind = self.recovery.item(p.space, p.item_at + k)
+            var a = self.recovery.item(p.space, p.item_at + k + 1)
+            var b = self.recovery.item(p.space, p.item_at + k + 2)
+            var c = self.recovery.item(p.space, p.item_at + k + 3)
             k += 4
             if kind == _ITEM_CRYPTO:
                 if acked:
@@ -619,18 +661,23 @@ struct QuicConn(Movable):
             return STREAM_STATE_ERROR  # ours, and never opened
         var uni = (id & 2) != 0
         var number = id >> 2
+        # Ignored only if it was here and is over (`retired_*`). A stream
+        # below the highest seen may simply be late: reordered, or its
+        # first packet lost and sent again (RFC 9000 3.2 opens it along
+        # with the higher one). Taking every lower number for finished
+        # dropped such a request for good (tests/h3/h3_check.py, `Lossy`).
         if uni:
             if number >= self.max_uni_local:
                 return STREAM_LIMIT_ERROR
-            if number < self.opened_uni:
-                return 0  # opened and finished already: ignore
-            self.opened_uni = number + 1
+            if self.retired_uni.contains(number):
+                return 0
+            self.opened_uni = max(self.opened_uni, number + 1)
         else:
             if number >= self.max_bidi_local:
                 return STREAM_LIMIT_ERROR
-            if number < self.opened_bidi:
+            if self.retired_bidi.contains(number):
                 return 0
-            self.opened_bidi = number + 1
+            self.opened_bidi = max(self.opened_bidi, number + 1)
         var send_limit = 0 if uni else (self.peer_params.initial_max_stream_data_bidi_local if self.have_peer_params else 0)
         self.streams.append(QStream(id, STREAM_WINDOW, send_limit))
         index = len(self.streams) - 1
@@ -731,10 +778,13 @@ struct QuicConn(Movable):
         while j < len(self.streams):
             if self.streams[j].is_done() and self.streams[j].app <= 0:
                 if (self.streams[j].id & 1) == 0:  # the client's
+                    var number = self.streams[j].id >> 2
                     if (self.streams[j].id & 2) == 0:
                         self.closed_bidi += 1
+                        self.retired_bidi.add(number, number + 1)
                     else:
                         self.closed_uni += 1
+                        self.retired_uni.add(number, number + 1)
                     self.max_streams_pending = True
                 _ = self.streams.pop(j)
                 removed = True
@@ -772,9 +822,12 @@ struct QuicConn(Movable):
         var loss = self.recovery.timer_deadline()
         if loss != 0 and now >= loss:
             var lost = List[SentPacket]()
+            swap(lost, self.lost)
+            lost.clear()
             var what = self.recovery.on_timeout(now, lost)
             for i in range(len(lost)):
-                self._items(lost[i].items, False)
+                self._items(lost[i], False)
+            swap(lost, self.lost)
             if what == TIMEOUT_PROBE:
                 self.probe_ping = True
 
@@ -837,11 +890,15 @@ struct QuicConn(Movable):
             limit = min(limit, 3 * self.bytes_received - self.bytes_sent)
         if limit < 64:
             return 0
-        var levels = List[Int]()
+        # The levels with something to send, in order (on the stack: this
+        # runs for every datagram).
+        var levels = Array[Int, 3](fill=0)
+        var count = 0
         for level in range(3):
             if self._wants(level, now):
-                levels.append(level)
-        if len(levels) == 0:
+                levels[count] = level
+                count += 1
+        if count == 0:
             return 0
         var pad = False
         if levels[0] == QUIC_INITIAL and (self.crypto_tx[QUIC_INITIAL].has_data() or self.probe_ping):
@@ -849,8 +906,8 @@ struct QuicConn(Movable):
             if limit < MIN_INITIAL_DATAGRAM:
                 return 0
         var total = 0
-        for k in range(len(levels)):
-            var last = k == len(levels) - 1
+        for k in range(count):
+            var last = k == count - 1
             var pad_to = MIN_INITIAL_DATAGRAM - total if pad and last else 0
             var n = self._packet(levels[k], buf + total, limit - total, pad_to, now)
             total += n
@@ -894,33 +951,62 @@ struct QuicConn(Movable):
         or 0."""
         var space = _space(level)
         var long = level != QUIC_APP
-        # The header: long (type, version, both IDs, a token length for an
-        # Initial, a two-byte Length) or short (our peer's ID).
-        var header = ByteBuf(64)
         var pn = self.recovery.spaces[space].next_pn
         var pn_len = 2 if pn - self.recovery.spaces[space].largest_acked < 16000 else 4
-        if long:
-            var kind = 0 if level == QUIC_INITIAL else 2
-            header.append_byte(UInt8(0xC0 | (kind << 4) | (pn_len - 1)))
-            header.append_byte(0)
-            header.append_byte(0)
-            header.append_byte(0)
-            header.append_byte(1)
-            header.append_byte(UInt8(len(self.dcid)))
-            header.append(Int(self.dcid.unsafe_ptr()), len(self.dcid))
-            header.append_byte(UInt8(len(self.scid)))
-            header.append(Int(self.scid.unsafe_ptr()), len(self.scid))
-            if level == QUIC_INITIAL:
-                header.append_byte(0)  # no token
-        else:
-            header.append_byte(UInt8(0x40 | (pn_len - 1)))
-            header.append(Int(self.dcid.unsafe_ptr()), len(self.dcid))
-        var fixed = header.readable() + (2 if long else 0) + pn_len + TAG_LEN
+        # The header: long (type, version, both IDs, a token length for an
+        # Initial, a two-byte Length) or short (our peer's ID), written in
+        # place (the payload goes after it, once built).
+        var hlen = (7 + len(self.dcid) + len(self.scid) + (1 if level == QUIC_INITIAL else 0)) if long else 1 + len(self.dcid)
+        var fixed = hlen + (2 if long else 0) + pn_len + TAG_LEN
         var budget = room - fixed
         if budget < 16:
             return 0
+        var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+        if long:
+            var kind = 0 if level == QUIC_INITIAL else 2
+            p[unsafe_offset=0] = UInt8(0xC0 | (kind << 4) | (pn_len - 1))
+            p[unsafe_offset=1] = 0
+            p[unsafe_offset=2] = 0
+            p[unsafe_offset=3] = 0
+            p[unsafe_offset=4] = 1
+            p[unsafe_offset=5] = UInt8(len(self.dcid))
+            _copy(dst + 6, Int(self.dcid.unsafe_ptr()), len(self.dcid))
+            var at = 6 + len(self.dcid)
+            p[unsafe_offset=at] = UInt8(len(self.scid))
+            _copy(dst + at + 1, Int(self.scid.unsafe_ptr()), len(self.scid))
+            if level == QUIC_INITIAL:
+                p[unsafe_offset=at + 1 + len(self.scid)] = 0  # no token
+        else:
+            p[unsafe_offset=0] = UInt8(0x40 | (pn_len - 1))
+            _copy(dst + 1, Int(self.dcid.unsafe_ptr()), len(self.dcid))
         self.payload.clear()
+        # What the packet carries (records, four Ints each): the
+        # connection's list, kept with its capacity (`on_packet_sent`
+        # copies it).
         var items = List[Int]()
+        swap(items, self.pkt_items)
+        items.clear()
+        var size = self._fill(level, space, dst, budget, fixed, hlen, pn, pn_len, pad_to, now, long, items)
+        swap(items, self.pkt_items)
+        return size
+
+    def _fill(
+        mut self,
+        level: Int,
+        space: Int,
+        dst: Int,
+        budget: Int,
+        fixed: Int,
+        hlen: Int,
+        pn: Int,
+        pn_len: Int,
+        pad_to: Int,
+        now: Int,
+        long: Bool,
+        mut items: List[Int],
+    ) -> Int:
+        """`_packet`'s frames, then the packet protected after the header
+        at `dst`: its length, or 0."""
         var eliciting = False
         if self.close_pending:
             self._close_frame(level)
@@ -965,26 +1051,22 @@ struct QuicConn(Movable):
         while self.payload.readable() < want:
             self.payload.append_byte(0)
         plen = self.payload.readable()
-        # Header, Length, packet number; then the payload; then seal.
+        # After the header: Length, packet number; then the payload; then
+        # seal.
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-        var at = 0
-        for i in range(header.readable()):
-            p[unsafe_offset=at] = UInt8(_byte(header.read_ptr() + i))
-            at += 1
+        var at = hlen
         if long:
             at += put_varint(dst + at, pn_len + plen + TAG_LEN, 2)
         for i in range(pn_len):
             p[unsafe_offset=at] = UInt8((pn >> (8 * (pn_len - 1 - i))) & 0xFF)
             at += 1
         var header_len = at
-        for i in range(plen):
-            p[unsafe_offset=at + i] = UInt8(_byte(self.payload.read_ptr() + i))
+        _copy(dst + at, self.payload.read_ptr(), plen)
         var size = self.tx[level].seal(dst, header_len, pn_len, pn, plen)
-        _ = header^
         if size < 0:
             return 0
         _ = self.recovery.take_pn(space)
-        self.recovery.on_packet_sent(space, pn, now, size, eliciting, items^)
+        self.recovery.on_packet_sent(space, pn, now, size, eliciting, items)
         return size
 
     def _close_frame(mut self, level: Int):

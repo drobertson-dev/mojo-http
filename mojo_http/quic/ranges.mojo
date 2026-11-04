@@ -98,26 +98,44 @@ struct RangeSet(Copyable, Movable, Sized):
             self.ends.resize(n - gone, 0)
 
     def remove(mut self, start: Int, end: Int):
-        """Take [start, end) out of the set."""
+        """Take [start, end) out of the set, in place (no list is made: this
+        runs for every ACK and every read of a stream)."""
         if start >= end:
             return
-        var keep_s = List[Int](capacity=len(self.starts) + 1)
-        var keep_e = List[Int](capacity=len(self.starts) + 1)
-        for i in range(len(self.starts)):
-            var s = self.starts[i]
-            var e = self.ends[i]
-            if e <= start or s >= end:
-                keep_s.append(s)
-                keep_e.append(e)
-                continue
-            if s < start:
-                keep_s.append(s)
-                keep_e.append(start)
-            if e > end:
-                keep_s.append(end)
-                keep_e.append(e)
-        self.starts = keep_s^
-        self.ends = keep_e^
+        var i = self._first_ending_at_or_after(start + 1)  # first ending after start
+        var j = i
+        while j < len(self.starts) and self.starts[j] < end:
+            j += 1
+        if j == i:
+            return  # nothing overlaps
+        var first = self.starts[i]
+        var last = self.ends[j - 1]
+        var left = first < start
+        var right = last > end
+        if left and right and j - i == 1:
+            # One range split in two around the hole.
+            self.ends[i] = start
+            self.starts.insert(i + 1, end)
+            self.ends.insert(i + 1, last)
+            return
+        # Ranges i..j-1 become the pieces left of and right of the hole.
+        var w = i
+        if left:
+            self.starts[w] = first
+            self.ends[w] = start
+            w += 1
+        if right:
+            self.starts[w] = end
+            self.ends[w] = last
+            w += 1
+        var gone = j - w
+        if gone > 0:
+            var n = len(self.starts)
+            for m in range(j, n):
+                self.starts[m - gone] = self.starts[m]
+                self.ends[m - gone] = self.ends[m]
+            self.starts.resize(n - gone, 0)
+            self.ends.resize(n - gone, 0)
 
     def drop_below(mut self, v: Int):
         """Forget everything below `v` (packet numbers no longer reported)."""

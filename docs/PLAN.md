@@ -92,14 +92,18 @@ In order:
    bytes and 2.9 times with the twins
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
    `sendfile` (with kTLS) is left for later: no HttpArena profile serves
-   files over plain HTTP/1.1.
+   files over plain HTTP/1.1. Against HttpArena's nginx entry on the same
+   box (2026-11-04, bench/README.md): static-h2 1.27 times its rate at
+   less CPU, static-h3 0.8 times (from 0.6 that morning).
 3. **HTTP/3: working, to measure and harden.** QUIC (RFC 9000, 9001,
    9002) and HTTP/3 with QPACK (RFC 9114, 9204) serve the same `App`s
    (`ServerConfig.h3`), checked against aioquic
-   ([protocols](PROTOCOLS.md)). Next: HttpArena's `baseline-h3` and
-   `static-h3` on the dev box (its ngtcp2 h2load), then what they show;
-   GOAWAY and a graceful drain, Alt-Svc, larger datagrams (path MTU
-   discovery), GSO and `recvmmsg` on Linux, Retry.
+   ([protocols](PROTOCOLS.md)), and through a lossy proxy since
+   2026-11-04 (which found requests dropped when their first packet was
+   lost). Next: pooling each request's QUIC and HTTP/3 stream state (10
+   allocations a request, bench/alloc_census.py), GOAWAY and a graceful
+   drain, peer key updates (mojo-native-http has both), Alt-Svc, path MTU
+   discovery, Retry.
 4. **The database, gRPC and proxy profiles: done** for HttpArena's
    async-db, unary-grpc(-tls) and gateway-64/h3
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).
@@ -108,7 +112,12 @@ In order:
    profiles: every HttpArena profile (it has dropped its streaming gRPC
    ones), across three entries (bench/httparena/README.md). Left:
    streaming gRPC, TLS to PostgreSQL, Redis and upstreams.
-5. **Hardening: under way.** The protocol parsers are fuzzed under
+5. **Hardening: under way.** `pixi run alloc-census` counts the heap
+   allocations a request costs in steady state, by protocol
+   (bench/README.md, "Allocations per request"): none on HTTP/1.1 and
+   HTTP/2, one for a static file (its async handler's frame), 10 on
+   HTTP/3 and 13 for an HTTP/3 static file (each request's QUIC and
+   HTTP/3 stream state, next to pool). The protocol parsers are fuzzed under
    AddressSanitizer with their guarantees checked (`pixi run proto-fuzz`:
    HTTP/1.1 heads and chunked bodies, HPACK, QPACK, QUIC frames, headers
    and parameters, HTTP/3 settings, the TLS ClientHello, inflate and

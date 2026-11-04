@@ -7,9 +7,17 @@ acknowledged or declared lost, the loss detection timer, and NewReno's
 congestion window. The connection tells it what it sends
 (`on_packet_sent`) and what the peer acknowledges (`on_ack`); it answers
 with the packets newly acknowledged and those lost, whose frames the
-connection then retires or sends again (each `SentPacket` carries the
-records of what it held), and says when the timer fires next
-(`timer_deadline`) and what to do then (`on_timeout`).
+connection then retires or sends again (each `SentPacket` points at the
+records of what it held, kept in its space's `items`: `item`), and says
+when the timer fires next (`timer_deadline`) and what to do then
+(`on_timeout`).
+
+Nothing here allocates for a packet: the records go into one list per
+space, which keeps its capacity (the start no packet still needs is
+dropped as packets are sent: `_trim_items`), and acknowledged and lost
+packets leave `sent` in place, into lists the connection reuses. Before,
+each packet carried its own list, copied on every ACK: some 60 allocations
+a 30 KB HTTP/3 response (bench/alloc_census.py).
 
 Times are in nanoseconds of the worker's monotonic clock.
 """
@@ -39,23 +47,19 @@ comptime TIMEOUT_PROBE = 2
 """A probe timeout: send one or two ack-eliciting packets in `probe_space`."""
 
 
-struct SentPacket(Copyable, Movable):
+@fieldwise_init
+struct SentPacket(ImplicitlyCopyable, TrivialRegisterPassable):
     var pn: Int
+    var space: Int
     var time_sent: Int
     var size: Int
     var ack_eliciting: Bool
     var in_flight: Bool
-    var items: List[Int]
-    """What it carried that may need sending again: the connection's
-    records, four Ints each."""
-
-    def __init__(out self, pn: Int, time_sent: Int, size: Int, ack_eliciting: Bool, in_flight: Bool, var items: List[Int]):
-        self.pn = pn
-        self.time_sent = time_sent
-        self.size = size
-        self.ack_eliciting = ack_eliciting
-        self.in_flight = in_flight
-        self.items = items^
+    var item_at: Int
+    """What it carried that may need sending again (the connection's
+    records, four Ints each): `item_n` Ints from `item_at` in its space's
+    records (`Recovery.item`), valid until the next packet is sent there."""
+    var item_n: Int
 
 
 struct Space(Movable):
@@ -65,6 +69,10 @@ struct Space(Movable):
     var largest_acked: Int
     var sent: List[SentPacket]
     """In packet number order."""
+    var items: List[Int]
+    """The records the packets in `sent` carry, in sending order."""
+    var items_base: Int
+    """The index (`SentPacket.item_at`) of `items[0]`."""
     var loss_time: Int
     var last_ack_eliciting_time: Int
     var eliciting_in_flight: Int
@@ -80,6 +88,8 @@ struct Space(Movable):
         self.next_pn = 0
         self.largest_acked = -1
         self.sent = List[SentPacket]()
+        self.items = List[Int]()
+        self.items_base = 0
         self.loss_time = 0
         self.last_ack_eliciting_time = 0
         self.eliciting_in_flight = 0
@@ -136,16 +146,53 @@ struct Recovery(Movable):
         self.spaces[space].next_pn += 1
         return pn
 
-    def on_packet_sent(mut self, space: Int, pn: Int, now: Int, size: Int, ack_eliciting: Bool, var items: List[Int]):
-        """Ack-eliciting packets count in flight; ACK-only ones don't."""
+    def on_packet_sent(mut self, space: Int, pn: Int, now: Int, size: Int, ack_eliciting: Bool, items: List[Int]):
+        """Ack-eliciting packets count in flight; ACK-only ones don't.
+        `items` (what it carried) is copied: the caller may reuse it."""
         var in_flight = ack_eliciting
         if in_flight:
             self.spaces[space].last_ack_eliciting_time = now
             self.spaces[space].eliciting_in_flight += 1
             self.bytes_in_flight += size
-        self.spaces[space].sent.append(SentPacket(pn, now, size, ack_eliciting, in_flight, items^))
+        self._trim_items(space)
+        var at = self.spaces[space].items_base + len(self.spaces[space].items)
+        for k in range(len(items)):
+            self.spaces[space].items.append(items[k])
+        self.spaces[space].sent.append(SentPacket(pn, space, now, size, ack_eliciting, in_flight, at, len(items)))
         if self.probes > 0 and ack_eliciting:
             self.probes -= 1
+
+    @always_inline
+    def item(self, space: Int, at: Int) -> Int:
+        """The record Int at `at` (from a `SentPacket`'s `item_at`)."""
+        return self.spaces[space].items[at - self.spaces[space].items_base]
+
+    def _trim_items(mut self, space: Int):
+        """Forget the records before the oldest packet still in `sent`
+        (packets leave in any order, but their records went in by packet
+        number, as `sent` is kept): all of them once none is left, else
+        when that's at least half the list (and 1024 Ints), moving the rest
+        to the front. Only here, when a packet is sent, so the records of
+        packets just acknowledged or lost stay readable until then."""
+        var n = len(self.spaces[space].items)
+        if n == 0:
+            return
+        if len(self.spaces[space].sent) == 0:
+            self.spaces[space].items_base += n
+            self.spaces[space].items.clear()
+            return
+        var drop = self.spaces[space].sent[0].item_at - self.spaces[space].items_base
+        if drop < 1024 or 2 * drop < n:
+            return
+        for k in range(n - drop):
+            self.spaces[space].items[k] = self.spaces[space].items[k + drop]
+        self.spaces[space].items.resize(n - drop, 0)
+        self.spaces[space].items_base += drop
+
+    def _keep_first(mut self, space: Int, n: Int):
+        """`sent` cut to its first `n` (those kept, moved to the front)."""
+        while len(self.spaces[space].sent) > n:
+            _ = self.spaces[space].sent.pop()
 
     def window(self) -> Int:
         """Bytes the congestion window lets go out now."""
@@ -176,8 +223,8 @@ struct Recovery(Movable):
         mut self, space: Int, acked_ranges: RangeSet, ack_delay: Int, now: Int, mut acked: List[SentPacket], mut lost: List[SentPacket]
     ) -> Bool:
         """An ACK frame in `space` (its ranges as a set, its delay in ns):
-        move the packets it acknowledges into `acked` and any it shows
-        lost into `lost`. False if it acknowledges a packet never sent
+        append the packets it acknowledges to `acked` and any it shows lost
+        to `lost`. False if it acknowledges a packet never sent
         (PROTOCOL_VIOLATION)."""
         if acked_ranges.is_empty():
             return True
@@ -187,26 +234,27 @@ struct Recovery(Movable):
         var newly_largest = largest > self.spaces[space].largest_acked
         if newly_largest:
             self.spaces[space].largest_acked = largest
-        var keep = List[SentPacket]()
         var any_eliciting = False
         var largest_newly_time = -1
-        var sent = List[SentPacket]()
-        swap(sent, self.spaces[space].sent)
-        for i in range(len(sent)):
-            if acked_ranges.contains(sent[i].pn):
-                if sent[i].pn == largest:
-                    largest_newly_time = sent[i].time_sent
-                if sent[i].ack_eliciting:
+        var first = len(acked)
+        var kept = 0
+        for i in range(len(self.spaces[space].sent)):
+            var p = self.spaces[space].sent[i]
+            if acked_ranges.contains(p.pn):
+                if p.pn == largest:
+                    largest_newly_time = p.time_sent
+                if p.ack_eliciting:
                     any_eliciting = True
-                acked.append(sent[i].copy())
+                acked.append(p)
             else:
-                keep.append(sent[i].copy())
-        self.spaces[space].sent = keep^
-        if len(acked) == 0:
+                self.spaces[space].sent[kept] = p
+                kept += 1
+        self._keep_first(space, kept)
+        if len(acked) == first:
             return True
         if largest_newly_time >= 0 and any_eliciting:
             self._update_rtt(now - largest_newly_time, ack_delay, space)
-        for i in range(len(acked)):
+        for i in range(first, len(acked)):
             if acked[i].in_flight:
                 self.bytes_in_flight -= acked[i].size
                 self.spaces[space].eliciting_in_flight -= 1
@@ -237,26 +285,23 @@ struct Recovery(Movable):
             return
         var delay = self._loss_delay()
         var lost_before = now - delay
-        var keep = List[SentPacket]()
         var first_lost = len(lost)
-        var sent = List[SentPacket]()
-        swap(sent, self.spaces[space].sent)
-        for i in range(len(sent)):
-            var p = sent[i].copy()
-            if p.pn > largest:
-                keep.append(p^)
-                continue
-            if p.time_sent <= lost_before or largest >= p.pn + PACKET_THRESHOLD:
+        var kept = 0
+        for i in range(len(self.spaces[space].sent)):
+            var p = self.spaces[space].sent[i]
+            if p.pn <= largest and (p.time_sent <= lost_before or largest >= p.pn + PACKET_THRESHOLD):
                 if p.in_flight:
                     self.bytes_in_flight -= p.size
                     self.spaces[space].eliciting_in_flight -= 1
-                lost.append(p^)
-            else:
+                lost.append(p)
+                continue
+            if p.pn <= largest:
                 var when = p.time_sent + delay
                 if self.spaces[space].loss_time == 0 or when < self.spaces[space].loss_time:
                     self.spaces[space].loss_time = when
-                keep.append(p^)
-        self.spaces[space].sent = keep^
+            self.spaces[space].sent[kept] = p
+            kept += 1
+        self._keep_first(space, kept)
         if len(lost) > first_lost:
             self._on_lost_cc(lost, first_lost, now)
 

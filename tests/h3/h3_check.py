@@ -1,5 +1,7 @@
 """HTTP/3 against an independent client: aioquic's HTTP/3 implementation
-drives tests/h3/h3_server.mojo (start_tls with config.h3).
+drives tests/h3/h3_server.mojo (start_tls with config.h3), directly, then
+through a UDP proxy that drops and delays datagrams both ways (`Lossy`), so
+loss detection and the frames sent again are checked too.
 
     python h3_check.py <port>
 
@@ -8,6 +10,7 @@ Needs aioquic (pip install aioquic). Exits non-zero on a failure.
 
 import asyncio
 import gzip
+import random
 import ssl
 import sys
 
@@ -57,6 +60,74 @@ class Client(QuicConnectionProtocol):
         return await asyncio.wait_for(waiter, 10)
 
 
+class Lossy:
+    """A UDP proxy on 127.0.0.1 for one client: each datagram, either way,
+    dropped with probability `drop` or held back `delay_ms` (so it arrives
+    after later ones) with probability `late`. Seeded, so a failure
+    repeats."""
+
+    def __init__(self, server_port, drop=0.05, late=0.05, delay_ms=4, seed=1):
+        self.server = ("127.0.0.1", server_port)
+        self.drop, self.late, self.delay = drop, late, delay_ms / 1000
+        self.rng = random.Random(seed)
+        self.client = None
+        self.dropped = 0
+        self.passed = 0
+
+    async def start(self):
+        loop = asyncio.get_running_loop()
+        proxy = self
+
+        class Front(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                proxy.client = addr
+                proxy._pass(proxy.back, data, proxy.server)
+
+        class Back(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                if proxy.client is not None:
+                    proxy._pass(proxy.front, data, proxy.client)
+
+        self.front, _ = await loop.create_datagram_endpoint(Front, local_addr=("127.0.0.1", 0))
+        self.back, _ = await loop.create_datagram_endpoint(Back, local_addr=("127.0.0.1", 0))
+        return self.front.get_extra_info("sockname")[1]
+
+    def _pass(self, transport, data, addr):
+        r = self.rng.random()
+        if r < self.drop:
+            self.dropped += 1
+            return
+        self.passed += 1
+        if r < self.drop + self.late:
+            asyncio.get_running_loop().call_later(self.delay, transport.sendto, data, addr)
+        else:
+            transport.sendto(data, addr)
+
+    def close(self):
+        self.front.close()
+        self.back.close()
+
+
+async def lossy(port):
+    """Through `Lossy`: the handshake, a 100 KB upload and 300 KB downloads,
+    some at once, each byte checked."""
+    proxy = Lossy(port)
+    via = await proxy.start()
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", via, configuration=config, create_protocol=Client) as c:
+        body = bytes(range(256)) * 400
+        r = await c.request(b"POST", b"/echo", body)
+        check(bytes(r["body"]) == body, "lossy: POST /echo with 100 KB")
+        want = bytes(65 + (i * 7 + i // 256) % 26 for i in range(300_000))
+        results = await asyncio.gather(*[c.request(b"GET", b"/big") for _ in range(4)])
+        check(all(bytes(x["body"]) == want for x in results), "lossy: four 300 KB responses at once")
+        results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(50)])
+        check([x["body"] for x in results] == [str(i + 1).encode() for i in range(50)], "lossy: 50 requests at once")
+    proxy.close()
+    check(proxy.dropped > 50, f"lossy: {proxy.dropped} of {proxy.dropped + proxy.passed} datagrams dropped")
+
+
 def check(cond, what):
     if not cond:
         print("FAIL", what)
@@ -101,6 +172,7 @@ async def main(port):
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
+    await asyncio.wait_for(lossy(port), 60)
     print("== all passed")
 
 

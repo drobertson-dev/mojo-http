@@ -186,7 +186,10 @@ QPACK (RFC 9204 B.1) and the framing.
   persistent congestion; lost frames are resent, not packets.
 - **Streams:** reassembled in order within the flow control limits we set,
   which move on as the application reads; ours kept until acknowledged;
-  RESET_STREAM both ways.
+  RESET_STREAM both ways. A client's stream numbered below the highest it
+  has opened is taken when it comes late (reordered, or its first packet
+  lost and sent again: RFC 9000 3.2); only the streams that were here and
+  are over are ignored.
 - **Datagrams:** at most 1350 bytes, or the client's max_udp_payload_size
   if lower (no path MTU discovery yet; Initials padded to 1200); before the
   client's address is validated, at most three times what it sent. On
@@ -201,8 +204,10 @@ than one connection ID, ECN, path MTU discovery, Version Negotiation,
 stateless reset, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
-stream, 50 streams at once), and unit tests in `tests/quic/` (RFC 9000's
-and 9001's vectors).
+stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
+of the datagrams both ways and delays another 5%: a 100 KB upload, four
+300 KB downloads at once and 50 requests at once, every byte checked), and
+unit tests in `tests/quic/` (RFC 9000's and 9001's vectors).
 
 ## TLS 1.3 (RFC 8446), server side
 

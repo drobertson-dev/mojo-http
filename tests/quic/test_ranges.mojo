@@ -50,6 +50,37 @@ def test_range_set() raises:
     assert_equal(len(r), 1)
 
 
+def test_range_set_against_a_model() raises:
+    """Random adds and removes (remove works in place: splits, trims at
+    either end, whole ranges dropped, holes between ranges) against a
+    bitmap of the same 200 values."""
+    var r = RangeSet()
+    var model = List[Bool](length=200, fill=False)
+    var x: UInt64 = 12345
+    for step in range(20000):
+        x = x * 6364136223846793005 + 1442695040888963407
+        var a = Int((x >> 33) % 200)
+        var b = a + Int((x >> 20) % 40)
+        if b > 200:
+            b = 200
+        if (x >> 60) % 3 == 0:
+            r.add(a, b)
+            for v in range(a, b):
+                model[v] = True
+        else:
+            r.remove(a, b)
+            for v in range(a, b):
+                model[v] = False
+        # Same members, and the ranges disjoint, sorted, non-touching.
+        for i in range(len(r)):
+            assert_true(r.start(i) < r.end(i), show(r))
+            if i > 0:
+                assert_true(r.end(i - 1) < r.start(i), show(r))
+        for v in range(200):
+            if r.contains(v) != model[v]:
+                assert_true(False, String("step ", step, " value ", v, ": ", show(r)))
+
+
 def feed(mut s: Reassembly, offset: Int, text: StringSpan, fin: Bool = False, limit: Int = 1000) -> Int:
     return s.insert(offset, Int(text.unsafe_ptr()), text.byte_length(), fin, limit)
 

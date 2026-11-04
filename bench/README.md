@@ -1269,3 +1269,109 @@ The same session moved the stack profiles into entries of their own
 split them: validated together, a stack's edge couldn't bind beside the
 entry's container, so the gateway checks passed against the entry instead.
 Each validates clean on its own now: 122, 24 and 15 checks.
+
+## Allocations per request, and static files against nginx (2026-11-04)
+
+`pixi run alloc-census` (bench/alloc_census.py) preloads a counting shim
+(bench/tools/alloc_census.c) into the arena server with one worker, opens
+one connection per workload, warms it up (300 requests, so pools fill),
+snapshots the counters, sends 2,000 checked requests, and snapshots again:
+the difference is what a request costs in steady state, the connection's
+setup excluded. It counts the Mojo runtime's allocation calls
+(`KGEN_CompilerRT_AlignedAlloc`) and, on macOS, libc's (AWS-LC's
+included); `ALLOC_CENSUS_TRACE=N` prints a stack for each one of N bytes
+or more. The idea is mojo-native-http's (its H2 storage pass,
+docs/H2-STORAGE-OPTIMIZATION.md there). Counts per request, macOS ARM64:
+
+| Workload | before | now |
+|---|---|---|
+| HTTP/1.1, alone and 16 pipelined | 0 | 0 |
+| HTTP/2 (h2c and TLS), one stream at a time | 2.0 | 0 |
+| HTTP/2, 32 streams at a time | 0.22 | 0 |
+| HTTP/3, one at a time / 32 at a time | 28.5 / 21.0 | 10 / 10 |
+| a static file (`Static`, `.br` twins), HTTP/1.1 | 7.7 | 1 |
+| the same over HTTP/2 | 20.7 (143 KB requested) | 1 (0.36 KB) |
+| the same over HTTP/3 | 103 (565 KB) | 13 (20 KB) |
+
+"Before" is `e3148e1`, but the static rows were counted after the HTTP/2
+`_written` fix below (the first one made), and `e3148e1` can't serve the
+census's directory. libc's count is 0 everywhere; the 0.01 left on the
+baselines is the timer heap regrowing after each compaction, time-based
+rather than per request.
+
+What they were, found by the traces:
+- **HTTP/2's written-response list** (`_written`) was rebuilt as a fresh
+  list on every write, and regrew from empty: 2 a request one stream at
+  a time, 7 for 32 streams.
+- **Async handlers' contexts never went back to the pool.** HTTP/2 and
+  HTTP/3 reserved a flow-control window of room in the request buffer for
+  body DATA (64 KiB and 256 KiB, doubled to 128 and 512 KiB) even for a
+  GET, which put the context past the pool's 64 KiB limit: it was freed,
+  and every such request built a new one (seven buffers, plus the
+  reservation). `Static` serves through an async handler, so every static
+  file paid it.
+- **`stat` allocated twice a call** (the NUL-terminated path, the struct)
+  and `Static` stats each file and its twins per request; both are on the
+  stack now. Its ETag and Last-Modified are formatted once, when the file
+  is cached, not per response.
+- **QUIC**: `RangeSet.remove` built two new lists per call (every ACK,
+  every read); each sent packet carried its own list of frame records,
+  which every ACK and loss check copied; each packet built a 64-byte
+  header buffer; each datagram a list of levels. Records now live in one
+  list per packet number space, acknowledged and lost packets leave the
+  sent list in place, and the rest is on the stack or reused. What's left
+  is per stream (QUIC's and HTTP/3's stream state, and their buffers).
+
+The same traces found an HTTP/3 bug, through a new lane of `pixi run
+quic-check`: HTTP/3 through a UDP proxy that drops 5% of the datagrams
+both ways and delays 5%. A request whose stream number was below the
+highest the client had opened was taken for a finished stream and its
+frames dropped, so a request whose first packet was lost, while a later
+one's arrived, never got an answer (a few in every 50 at once). The
+client's streams that are over are now kept in a set, and only those are
+ignored, as mojo-native-http already did.
+
+The HTTP/2 changes, on the dev box: two builds of the arena server
+(`e3148e1` and the stream-lookup, response-block-cache and `_written`
+changes), four workers over TLS, HttpArena's h2load with baseline-h2's
+arguments (512 connections, two threads), the best of three 5 s runs,
+two passes in reversed order, server CPU from /proc:
+
+| Build | -m 100 req/s | CPU per request | -m 32 req/s | CPU per request |
+|---|---|---|---|---|
+| `e3148e1` | 1.928M / 1.935M | 0.94 us | 1.470M / 1.447M | 1.09-1.10 us |
+| the changes | 1.903M / 1.889M | **0.74 us** | 1.505M / 1.546M | **0.88-0.89 us** |
+
+- **The stream lookup**: every request's HEADERS searched every active
+  stream before checking whether its ID was new (client IDs only grow).
+- **The response block cache**: a response like the last one, with the
+  encoder's table unchanged since (no insertion, no size change), reuses
+  that block instead of searching the table for each field.
+
+A fifth less CPU per request at both loads. Throughput doesn't follow on
+this box because h2load shares its four cores and is the limit.
+
+**Static files against nginx**, on the same box: HttpArena's nginx entry
+(nginx 1.31.4 with its module, `brotli_static` and `gzip_static`, so it
+sends the same `.br` twins; its Dockerfile's `-m64` removed to build on
+ARM64) and this entry, through the lite driver, two interleaved passes,
+best of three each, CPU from `docker stats`. The morning's runs were the
+entry at `e3148e1` with the HTTP/2 changes above; the evening's with
+everything in this section.
+
+| Profile | mojo-http, morning | mojo-http, evening | nginx (both sessions) |
+|---|---|---|---|
+| static-h2 | 142.5k / 143.3k, 249-251% CPU | **154.5k / 153.7k**, 231% | 122.5k / 120.9k / 121.0k / 121.9k, 239-251% |
+| static-h3 | 65.1k / 65.2k, 240-261% | **85.2k / 84.1k**, 200% | 108.2k / 107.3k / 105.7k / 106.4k, 224-238% |
+| baseline-h3 | | **521k / 516k**, 167-168% | 413k / 402k, 109-125% |
+
+- **static-h2**: 1.27 times nginx's rate, at less CPU than it.
+- **static-h3**: from nginx at 1.65 times this entry's rate to 1.25,
+  and per core of the server's from 1.8 to 1.08 (42k req/s a core,
+  nginx 46k). What's left is QUIC's per-stream state (above) and the
+  datagram path.
+- **baseline-h3**: 1.27 times nginx's rate, but nginx spends less on
+  each: 3.2-3.8k requests per percent of CPU against this entry's 3.1k.
+  The night before, at `e3148e1`, the entry did 507-521k at 175-181%.
+- HttpArena's 64-core board has nginx at 797k on static-h2 and 361k on
+  static-h3; these 4-vCPU numbers compare with each other, not with it.

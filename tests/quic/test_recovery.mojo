@@ -106,5 +106,59 @@ def test_window_grows_and_refuses() raises:
     assert_true(r.spaces[APP_SPACE].ack_pending)
 
 
+def check_records(r: Recovery, packets: List[SentPacket]) raises:
+    for i in range(len(packets)):
+        var p = packets[i]
+        assert_equal(p.item_n, 4 * (1 + p.pn % 3))
+        for j in range(p.item_n):
+            assert_equal(r.item(p.space, p.item_at + j), p.pn * 100 + j)
+
+
+def test_records_read_back() raises:
+    """What each packet carried, read back (`item`) for the packets ACKs
+    return acknowledged or lost, out of order, over 300 rounds: the
+    records live in one list per space whose start goes as packets leave
+    (when the next is sent), so it holds no more than the packets in
+    flight need."""
+    var r = Recovery()
+    r.handshake_confirmed = True
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    var now = 0
+    for _ in range(300):
+        var first = r.spaces[APP_SPACE].next_pn
+        for _ in range(8):
+            var pn = r.take_pn(APP_SPACE)
+            var items = List[Int]()
+            for j in range(4 * (1 + pn % 3)):
+                items.append(pn * 100 + j)
+            r.on_packet_sent(APP_SPACE, pn, now, 100, True, items)
+        now += MS
+        # The odd ones first: most of the even ones are then lost (three
+        # or more below the largest acknowledged).
+        var odd = RangeSet()
+        for k in range(1, 8, 2):
+            odd.add(first + k, first + k + 1)
+        acked.clear()
+        lost.clear()
+        assert_true(ack(r, APP_SPACE, odd, now, acked, lost))
+        assert_equal(len(acked), 4)
+        check_records(r, acked)
+        check_records(r, lost)
+        var rest = RangeSet()
+        rest.add(first, first + 8)
+        acked.clear()
+        lost.clear()
+        assert_true(ack(r, APP_SPACE, rest, now, acked, lost))
+        check_records(r, acked)
+        assert_equal(len(r.spaces[APP_SPACE].sent), 0)
+    # The last round's records go when the next packet is sent: then
+    # only its own are left.
+    var pn = r.take_pn(APP_SPACE)
+    r.on_packet_sent(APP_SPACE, pn, now, 100, True, [7, 7, 7, 7])
+    assert_equal(len(r.spaces[APP_SPACE].items), 4)
+    assert_equal(r.item(APP_SPACE, r.spaces[APP_SPACE].sent[0].item_at + 3), 7)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
