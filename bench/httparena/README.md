@@ -2,9 +2,10 @@
 
 [HttpArena](https://github.com/MDA2AV/HttpArena) is an HTTP benchmark with
 standard workloads ("profiles"), a validation suite, and entries for a few
-hundred servers and frameworks. This directory is a mojo-http entry for
-running it on our own machines, beside its other entries. It isn't submitted
-upstream.
+hundred servers and frameworks. This directory holds mojo-http's entries
+for running it on our own machines, beside its other entries: `mojo-http`
+here, and two that put this one behind a proxy for the profiles that want
+one (`caddy/` and `nginx/`). They aren't submitted upstream.
 
 - `server.mojo`: the endpoints the profiles call, on mojo_http's `Router`:
   - `GET`/`POST /baseline11` and `GET /baseline2`: sum the query's
@@ -36,16 +37,32 @@ upstream.
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
-- `compose.gateway.yml` and `compose.gateway-h3.yml`: the gateway profiles'
-  stacks, Caddy at the edge (`proxy/`: TLS with h2 and h3 on 8443, the
-  static files with their `.br`/`.gz` twins) and mojo-http behind it on
-  8080 over pooled HTTP/1.1. The standard tier wants a production proxy at
+- `meta.json` subscribes to the profiles that pass validation.
+- `caddy/` is a second entry, `mojo-http_caddy`, for the gateway profiles:
+  Caddy at the edge (`proxy/`: TLS with h2 and h3 on 8443, the static
+  files with their `.br`/`.gz` twins) and this entry's image, unchanged,
+  behind it on 8080 over pooled HTTP/1.1 (`compose.gateway.yml`,
+  `compose.gateway-h3.yml`). The standard tier wants a production proxy at
   the edge. `compose.gateway-mojo.yml` (not a profile's file) puts
   mojo-http there instead (`arena-server gateway`, through
   `mojo_http.http.upstream`), to compare.
-- `meta.json` subscribes to the profiles that pass validation.
-- `prepare.sh` stages the entry into an HttpArena checkout as
-  `frameworks/mojo-http`, with a `git archive` of the commit to measure.
+- `nginx/` is a third, `mojo-http_nginx`, for production-stack (below).
+- `prepare.sh` stages the three into an HttpArena checkout as
+  `frameworks/mojo-http`, `frameworks/mojo-http_caddy` and
+  `frameworks/mojo-http_nginx`, with a `git archive` of the commit to
+  measure. The two stacks build their server from `../mojo-http`.
+- `tools/zrk.Dockerfile` builds the `zrk:local` image the fixed-rate
+  profiles need, on x86-64 or ARM64 (below).
+
+**Why three entries.** `validate.sh` runs everything an entry subscribes
+to in one process, and for an entry with both kinds it keeps the entry's
+own container on the host's 8080 and 8443 while each stack comes up. The
+stack's edge and server then can't bind, and the checks reach the entry's
+container instead: the gateway checks pass against the wrong server, and
+production-stack's 401 checks fail. HttpArena's reference entries split
+the same way (`aspnet-minimal`, `aspnet-minimal_caddy`,
+`aspnet-minimal_nginx`), and its CI already sends an entry with a
+`compose.*.yml` to the self-hosted machine, isolated profiles and all.
 
 ## Running it
 
@@ -54,6 +71,8 @@ git clone --depth 1 https://github.com/MDA2AV/HttpArena.git ~/httparena
 sh bench/httparena/prepare.sh ~/httparena                # or: ... ~/httparena <commit>
 cd ~/httparena
 ./scripts/validate.sh mojo-http
+./scripts/validate.sh mojo-http_caddy                    # needs Docker Compose
+./scripts/validate.sh mojo-http_nginx
 ./scripts/benchmark-lite.sh mojo-http baseline,pipelined
 ```
 
@@ -71,42 +90,30 @@ compare with each other, not with HttpArena's leaderboard.
 
 ## Profiles
 
-Covered:
-- `baseline`, `pipelined` and `limited-conn` (HTTP/1.1);
+Every profile HttpArena runs, across the three entries (it dropped its
+streaming gRPC profiles).
+
+`mojo-http`:
+- `baseline`, `pipelined` and `limited-conn` (HTTP/1.1), and `async`
+  (`GET /delay/{ms}` over held connections);
+- `latency-1m`, `latency-10k` and `latency-500k-8cpu`: baseline's GET at a
+  fixed offered rate, ranked on the CPU it cost the server (zrk, below);
 - `json-comp` (gzip from `Compress`) and `json-tls`;
-- `8gbit` (a 10 KB echo over TLS) and `static-tls` (HTTP/1.1 over TLS);
+- `8gbit` (a 10 KB echo over TLS, also at a fixed rate) and `static-tls`
+  (HTTP/1.1 over TLS);
+- `async-db` and `fortunes` (PostgreSQL; fortunes rendered by
+  `mojo_http.template`);
 - `baseline-h2` and `static-h2` (HTTP/2 over TLS);
 - `baseline-h2c` and `json-h2c` (HTTP/2 cleartext, prior knowledge);
-- `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets);
 - `baseline-h3` and `static-h3` (HTTP/3; validation needs HttpArena's
   `h2load-h3` image, built from its `docker/h2load-h3.Dockerfile`);
-- `async-db`, `unary-grpc`, `unary-grpc-tls`, `gateway-64` and `gateway-h3`
-  (below).
+- `unary-grpc` and `unary-grpc-tls`;
+- `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets).
 
-`async` (`GET /delay/{ms}` over held connections) isn't in
-`benchmark-lite.sh`'s table; to run it locally, add a row for it (fewer
-connections than the full 32,000 if the machine's ephemeral port range is
-the default).
+`mojo-http_caddy`: `gateway-64` and `gateway-h3` (validation needs Docker
+Compose).
 
-Two things in HttpArena's harness, as of its commit `19e9409` (2026-11-03):
-- **`benchmark-lite.sh` replaces the profile table with its lite subset,
-  then refuses any entry whose `meta.json` names a profile outside it**
-  (`async`, `latency-1m`, `json-tls`...). Most upstream entries do, so to
-  compare against them, trim their `tests` to the lite profiles in the local
-  copy, and `git checkout` them afterwards.
-- **`8gbit` needs zrk.** Its pinned release ships only an x86-64 binary, and
-  the lite script doesn't build its image. On an ARM64 machine the profile
-  validates but can't be measured.
-
-Also covered: `async-db` and `fortunes` (PostgreSQL; fortunes isn't in the
-lite driver's table, so add a row for it), `unary-grpc` and `unary-grpc-tls`,
-and `gateway-64` and `gateway-h3` (validation needs Docker Compose; on the
-4-vCPU dev box, cut the compose files' cpusets to its CPUs). Neither the
-lite driver nor the gateway profiles' cpusets fit a 4-vCPU box, so the
-gateway numbers in [bench/README.md](../README.md) come from h2load run by
-hand with the driver's arguments.
-
-`production-stack` is covered too (`compose.production-stack.yml`):
+`mojo-http_nginx`: `production-stack`:
 - nginx at the edge (`proxy-production/`), checking the JWT through
   HttpArena's shared authsvc;
 - Redis;
@@ -114,16 +121,22 @@ hand with the driver's arguments.
   `/public/*`. Reads go through `mojo_http.cache` (shared by the
   workers), then Redis, then Postgres.
 
-Skipped: the streaming gRPC profiles.
-
-**Validating everything at once.** `validate.sh` runs the entry's own
-container, with the certificates, while it brings each compose stack up.
-On the host network both want 8443, so the stack's edge can't bind it and
-the checks reach the entry's own container instead (which has no auth
-wall: production-stack's 401 checks fail). Validate the compose profiles
-on their own (a `meta.json` with just them): `gateway-64` and
-`gateway-h3` pass 24 of 24 that way, and `production-stack` 15 of 15. The
-benchmark itself runs one profile at a time, so it isn't affected. An
-entry that needs both at once can bind its edge to the loopback
-addresses with `reuseport` and its backend to another port, as anole's
-does (not done here).
+Things to know in HttpArena's harness, as of its commit `19e9409`
+(2026-11-03):
+- **`benchmark-lite.sh` replaces the profile table with its lite subset,
+  then refuses any entry whose `meta.json` names a profile outside it**
+  (`async`, `latency-1m`, `json-tls`...). Most upstream entries do, so to
+  compare against them, trim their `tests` to the lite profiles in the local
+  copy, and `git checkout` them afterwards. For a profile the subset lacks
+  (`async`, `fortunes`, the latency profiles...), run a copy of the script
+  with a row added for it.
+- **The fixed-rate profiles need zrk.** HttpArena's
+  `docker/zrk.Dockerfile` fetches only zrk 2.3.0's x86-64 release, though
+  the same release publishes an ARM64 Linux binary. `tools/zrk.Dockerfile`
+  here builds `zrk:local` from either, each checked against the release's
+  SHA-256. The lite script doesn't build that image, so build it first.
+- **On a small machine**, cut the compose files' cpusets (sized for its
+  64-CPU box) to the machine's CPUs. Neither the lite driver nor those
+  cpusets fit the 4-vCPU dev box, so the gateway and production-stack
+  numbers in [bench/README.md](../README.md) come from h2load run by hand
+  with the driver's arguments.

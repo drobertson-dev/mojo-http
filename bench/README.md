@@ -1146,7 +1146,9 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
   tier would allow, 4.7 times Caddy's rate over h2 and 3.2 times over h3
   on the same cores.
 - **Not measured:**
-  - `8gbit` validates, but its load generator ships x86-64 only;
+  - `8gbit` validates, but HttpArena's image of its load generator (zrk)
+    fetches only the x86-64 binary. zrk publishes ARM64 too; measured
+    later, under "HttpArena's fixed-rate profiles";
   - `async` and `json-tls` aren't in the lite driver.
 - These compare with each other, not with HttpArena's leaderboard:
   - its tuning was skipped, including a 1500-byte loopback MTU;
@@ -1207,3 +1209,63 @@ HttpArena's aspnet-minimal_nginx was meant as production-stack's
 reference, but it doesn't build at this checkout (its Dockerfile copies
 `aspnet-minimal/Models.cs`, which isn't there).
 
+
+## HttpArena's fixed-rate profiles (2026-11-03, night)
+
+HttpArena's latency profiles hold an offered rate fixed (its zrk load
+generator, which paces) and rank entries on the CPU it cost them: the
+server container's own cgroup usage across the run, divided by the
+requests served, the cheapest of three runs kept. They ask what a server
+spends on the load most servers actually carry. The entry subscribes to
+them now (validation is baseline's), and `bench/httparena/tools/zrk.Dockerfile`
+builds zrk's ARM64 release, which HttpArena's own image doesn't fetch.
+
+On the 4-vCPU dev box, through a copy of the lite driver with rows for
+these profiles and cgroup accounting added: the server on CPUs 2-3, zrk on
+0-1 with two threads, 1,024 connections, 20 s runs. latency-10k is the
+profile as defined; the box can't offer latency-1m's million, so its shape
+ran at 100k (`ZRK_RATE_LATENCY_1M=100000`). Two interleaved rounds over
+every entry here, server CPU per request (p99 latency):
+
+| Server | latency-10k | latency-1m's shape at 100k |
+|---|---|---|
+| mojo-http | **12.4 / 9.7 us** (47 / 47 us) | **8.3 / 8.1 us** (69 / 89 us) |
+| hyper | 12.1 / 12.4 us (66 / 51 us) | 8.2 / 8.7 us (115 / 105 us) |
+| actix | 13.9 / 13.5 us (54 / 52 us) | 9.7 / 10.0 us (303 / 152 us) |
+| axum | 15.7 / 15.2 us (60 / 73 us) | 11.9 / 12.0 us (146 / 213 us) |
+| go-stdlib | 32.8 / 32.9 us (71 / 67 us) | 15.6 / 15.6 us (6.5 / 7.0 ms) |
+| uvicorn | 60.0 / 61.6 us (161 / 189 us) | didn't hold it (65% / 63% of the rate) |
+| aspnet-minimal | 105.9 / 109.6 us (83 / 375 us) | 19.5 / 19.5 us (12.8 / 63.6 ms) |
+| fastapi | 105.3 / 105.7 us (1.1 / 3.1 ms) | didn't hold it (29% / 26%) |
+
+Every other run held at least 98% of its rate (aspnet's second 10k run,
+98.4%), the bar HttpArena sets for a comparable CPU figure. mojo-http and
+hyper are level within the rounds' spread, both below the full frameworks:
+actix spends 1.1-1.4 times as much per request, axum 1.25-1.6, go-stdlib
+1.9-3.4. mojo-http's tail is the lowest at 100k. At 10k requests a second,
+mojo-http's two workers cost a tenth of a core.
+
+`8gbit` (a 10 KB POST echoed back over TLS, at 50k req/s over 512
+connections; 5 s runs) is past what this box can offer: zrk's TLS for both
+directions shares the box, and no entry received the whole rate, so by
+HttpArena's bar none of these CPU figures is strictly comparable. Server
+CPU per request, and the share of the rate delivered:
+
+| Server | per request | of the rate |
+|---|---|---|
+| mojo-http | **19.3 / 19.4 us** | 97.0% / 97.7% |
+| actix | 25.1 / 24.9 us | 97.1% / 97.3% |
+| axum | 29.5 / 29.7 us | 85.4% / 85.3% |
+| go-stdlib | 48.6 / 50.1 us | 79.0% / 76.1% |
+| aspnet-minimal | 61.0 / 55.6 us | 65.2% / 71.6% |
+| uvicorn | 68.2 / 68.8 us | 58.7% / 58.2% |
+| fastapi | 118.6 / 120.7 us | 33.8% / 33.2% |
+
+mojo-http and actix took nearly the same share of the rate, and mojo-http
+spent 0.78 times actix's CPU on it, under one of its two cores.
+
+The same session moved the stack profiles into entries of their own
+(`mojo-http_caddy`, `mojo-http_nginx`), as HttpArena's reference entries
+split them: validated together, a stack's edge couldn't bind beside the
+entry's container, so the gateway checks passed against the entry instead.
+Each validates clean on its own now: 122, 24 and 15 checks.

@@ -1,7 +1,7 @@
-# HttpArena's gateway profile: Caddy at the edge (proxy/: TLS, HTTP/2 and
-# HTTP/3 on 8443, the static files), mojo-http behind it on 8080 (no
-# certificates mounted, so it starts only its plaintext listeners). Half
-# the box's 64 logical CPUs each, siblings together.
+# HttpArena's gateway-h3 profile: the same stack as compose.gateway.yml
+# (Caddy answers h3 on UDP 8443 as well), behind it the mojo-http entry's
+# image, unchanged, on 8080. Half the box's 64 logical CPUs each, siblings
+# together.
 services:
   proxy:
     build: ./proxy
@@ -21,7 +21,7 @@ services:
       - server
 
   server:
-    build: .
+    build: ../mojo-http
     network_mode: host
     cpuset: "16-31,80-95"
     ulimits:

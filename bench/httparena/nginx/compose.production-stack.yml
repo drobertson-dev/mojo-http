@@ -3,8 +3,8 @@
 #   edge     nginx (proxy-production/): TLS, static files, the JWT check  30 CPUs
 #   cache    Redis, seeded by HttpArena's entrypoint                       2
 #   authsvc  HttpArena's shared JWT verifier, unmodified                   8
-#   server   mojo-http on 8080: cache-aside through a process-wide cache
-#            and Redis to Postgres                                         24
+#   server   the mojo-http entry's image on 8080: cache-aside through a
+#            process-wide cache and Redis to Postgres                     24
 services:
   edge:
     build: ./proxy-production
@@ -65,7 +65,7 @@ services:
       - AUTHSVC_LISTEN=0.0.0.0:9090
 
   server:
-    build: .
+    build: ../mojo-http
     network_mode: host
     cpuset: "20-31,84-95"
     ulimits:

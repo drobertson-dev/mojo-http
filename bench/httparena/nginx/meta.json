@@ -1,0 +1,20 @@
+{
+  "display_name": "mojo-http + nginx",
+  "language": "Mojo",
+  "type": "experimental",
+  "mode": "standard",
+  "completeness": {
+    "routing": true,
+    "middleware": true,
+    "request": true,
+    "response": true
+  },
+  "engine": "mojo-http",
+  "description": "The mojo-http entry's image, unchanged, behind nginx for production-stack: nginx terminates TLS and HTTP/2 on 8443, serves /static, checks each /api request's JWT through HttpArena's shared authsvc (auth_request) and proxies /public and /api to mojo-http on 127.0.0.1:8080. Reads go through a process-wide in-memory cache (mojo_http.cache), then Redis (its own RESP client, mojo_http.redis), then PostgreSQL; a POST updates the row and drops both cached copies.",
+  "repo": "https://github.com/daver987/mojo-http",
+  "enabled": true,
+  "tests": [
+    "production-stack"
+  ],
+  "maintainers": []
+}
