@@ -571,13 +571,21 @@ worker's pool of pipelined connections, as the PostgreSQL client pools.
   late one 504. `Connection: close` from the upstream sends what was
   queued behind it elsewhere.
 
-**Not implemented:** TLS to the upstream, upgrades (WebSockets),
+An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
+the outbound client's sessions, verified against the system's roots or
+`UpstreamConfig.ca_file`'s, for its host (`verify`: VERIFY_CA the chain
+only, VERIFY_NONE nothing); a failed handshake is a 502.
+
+**Not implemented:** client certificates to the upstream, upgrades
+(WebSockets),
 streaming either way (bodies are whole, up to `max_body`), load
 balancing over several upstreams, health checks.
 
 **Checked by:** `tests/http/test_upstream.mojo` (both servers in the
 test: fields, bodies, chunked, HEAD, an upstream closing after each
-response, 300 requests at once over four connections, 502 and 504).
+response, 300 requests at once over four connections, 502 and 504; and an
+`https://` upstream: forwarded, 300 at once, 502 for a certificate of
+another name), plain and under ASAN.
 
 ## Static files
 

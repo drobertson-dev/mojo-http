@@ -28,8 +28,14 @@ keeps the upstream's Content-Length.
 A connection lost with requests on it: the idempotent ones that weren't
 retried yet go again on another connection; the rest are 502. One that
 can't be reached is 502, one that answers too late (the deadline, 30 s by
-default) 504. No TLS to the upstream yet, no WebSocket or other upgrade,
-no streaming either way: bodies are whole, up to `max_body`.
+default) 504. No WebSocket or other upgrade, no streaming either way:
+bodies are whole, up to `max_body`.
+
+An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
+the outbound client's sessions (mojo_http/tls/client.mojo), verified
+against the system's roots or `ca_file`'s, for its host (`verify`:
+VERIFY_CA the chain only, VERIFY_NONE nothing). A connection whose
+handshake fails counts as one never reached (502).
 
 The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers over heap records.
@@ -40,11 +46,28 @@ from std.ffi import c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 
+from mojo_http.client.client import _ip_bytes
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.protocol import FRAME_CHUNKED, FRAME_EOF, FRAME_LENGTH, FRAME_NONE, MAX_INTERIM, Response as UpResponse, URL, parse_response_head
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
 from mojo_http.platform.tls import pthread_key_t
+from mojo_http.tls.client import (
+    VERIFY_FULL,
+    tls_client_free,
+    tls_client_new,
+    tls_code,
+    tls_open,
+    tls_out,
+    tls_out_len,
+    tls_received,
+    tls_room,
+    tls_room_len,
+    tls_seal,
+    tls_sent_part,
+    tls_why,
+)
+from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
@@ -76,11 +99,15 @@ struct UpstreamConfig(Copyable, Movable):
     var preserve_host: Bool
     var forwarded_proto: String
     """`X-Forwarded-Proto`'s value ("https" at a TLS edge), or "" for none."""
+    var tls: Bool
+    """`https://`."""
+    var ca_file: String
+    """The roots to verify the upstream against ("": the system's)."""
+    var verify: Int
+    """VERIFY_FULL (the default), VERIFY_CA or VERIFY_NONE."""
 
     def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:
         var u = URL(url)
-        if u.secure:
-            raise Error("upstream: TLS to the upstream isn't supported yet (http:// only)")
         if u.target != "/":
             raise Error("upstream: the URL is an origin, with no path")
         if max_conns < 1 or max_conns > 1024:
@@ -93,6 +120,9 @@ struct UpstreamConfig(Copyable, Movable):
         self.connect_timeout_ms = 5000
         self.preserve_host = True
         self.forwarded_proto = String()
+        self.tls = u.secure
+        self.ca_file = String()
+        self.verify = VERIFY_FULL
 
 
 # --------------------------------------------------------------- shared handle
@@ -102,11 +132,14 @@ struct _Shared(Movable):
     var refs: Atomic[Int]
     var key: pthread_key_t
     var config: UpstreamConfig
+    var trust: TrustStore
+    """The roots TLS connections are verified against (loaded once)."""
 
-    def __init__(out self, var config: UpstreamConfig, key: pthread_key_t):
+    def __init__(out self, var config: UpstreamConfig, key: pthread_key_t, trust: TrustStore):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
+        self.trust = trust
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -539,6 +572,8 @@ struct _Conn(Movable):
     var closing: Bool
     """The upstream said Connection: close: nothing more is sent."""
     var counted_connecting: Bool
+    var tls: Int
+    """The connection's TLS session (`https://`), or 0."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -566,6 +601,7 @@ struct _Conn(Movable):
         self.chunk = ChunkedDecoder(unfold=True)
         self.closing = False
         self.counted_connecting = True
+        self.tls = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -661,10 +697,17 @@ def _die(addr: Int, code: Int, var message: String):
     var c = _conn(addr)
     if c[].state == _C_DEAD:
         return
-    var was_ready = c[].state == _C_READY
+    # Over TLS, ready once the handshake is done: one that failed was never
+    # reached, and what it held wasn't sent.
+    var was_ready = c[].state == _C_READY and (c[].tls == 0 or tls_open(c[].tls))
+    if not was_ready:
+        c[].sent = 0
     c[].state = _C_DEAD
     if c[].stream.is_valid():
         c[].stream.close()
+    if c[].tls != 0:
+        tls_client_free(c[].tls)
+        c[].tls = 0
     if c[].lookup != 0:
         release_lookup(c[].lookup)
         c[].lookup = 0
@@ -767,6 +810,12 @@ def _conn_connected(addr: Int, result: ConnectResult):
         if c[].counted_connecting:
             _worker(c[].worker)[].connecting -= 1
             c[].counted_connecting = False
+        ref cfg = _worker(c[].worker)[].config
+        if cfg.tls:
+            var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
+            c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), verify=cfg.verify)
+            if tls_code(c[].tls) != 0:
+                _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
     elif result.err == ERR_CANCELLED:
         _die(addr, ERR_CANCELLED, "the worker stopped")
     elif result.err == ERR_TIMED_OUT:
@@ -804,6 +853,8 @@ def _encode(c: _ConnPtr):
 def _flush(addr: Int) -> Bool:
     var c = _conn(addr)
     var s = src_at(c[].stream.src)
+    if c[].tls != 0:
+        return _flush_tls(addr)
     while len(c[].out) - c[].out_sent > 0 and s[].writable:
         var want = len(c[].out) - c[].out_sent
         var n = sys_send(Int32(s[].fd), Int(c[].out.unsafe_ptr()) + c[].out_sent, want)
@@ -821,6 +872,34 @@ def _flush(addr: Int) -> Bool:
     if len(c[].out) == c[].out_sent:
         c[].out.clear()
         c[].out_sent = 0
+    return True
+
+
+def _flush_tls(addr: Int) -> Bool:
+    """Over TLS: the queued requests sealed (once the handshake is done),
+    then the session's records written."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
+    if len(c[].out) > 0 and tls_open(c[].tls):
+        if not tls_seal(c[].tls, Int(c[].out.unsafe_ptr()), len(c[].out)):
+            _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
+            return False
+        c[].out.clear()
+        c[].out_sent = 0
+    while tls_out_len(c[].tls) > 0 and s[].writable:
+        var want = tls_out_len(c[].tls)
+        var n = sys_send(Int32(s[].fd), tls_out(c[].tls), want)
+        if n >= 0:
+            if n < want and not s[].hup and not s[].err:
+                s[].writable = False
+            tls_sent_part(c[].tls, n)
+        else:
+            var e = Int(errno())
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                _die(addr, ERR_UPSTREAM, String("writing to the upstream failed (errno ", e, ")"))
+                return False
     return True
 
 
@@ -855,6 +934,25 @@ def _fill(addr: Int) -> Int:
         c[].in_end = 0
     if len(c[].inbuf) - c[].in_end < _ROOM // 4:
         _compact(c)
+    if c[].tls != 0:
+        # Records into the session; what they carry, into `inbuf`.
+        var troom = tls_room_len(c[].tls)
+        var tn = sys_recv(Int32(s[].fd), tls_room(c[].tls), troom)
+        if tn > 0:
+            if tn < troom and not s[].hup and not s[].err:
+                s[].readable = False
+            var before = c[].in_end
+            if tls_received(c[].tls, tn, c[].inbuf, c[].in_end) != 0:
+                _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
+                return -1
+            return max(c[].in_end - before, 1)  # a handshake record counts as progress
+        if tn == 0:
+            return -1
+        var te = Int(errno())
+        if te == EAGAIN:
+            s[].readable = False
+            return 0
+        return 0 if te == EINTR else -1
     var room = len(c[].inbuf) - c[].in_end
     var n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
     if n > 0:
@@ -1017,7 +1115,8 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
     if c[].state == _C_DEAD or not c[].stream.is_valid():
         return 0
     var s = src_at(c[].stream.src)
-    var pending = len(c[].out) - c[].out_sent > 0
+    # Over TLS, what waits for the socket is the session's records.
+    var pending = tls_out_len(c[].tls) > 0 if c[].tls != 0 else len(c[].out) - c[].out_sent > 0
     var more = s[].readable or (pending and s[].writable) or (c[].sent < len(c[].queue) and not c[].closing) or _idle_end(c)
     if more:
         if io_budget_yield(Int(ex)):
@@ -1095,8 +1194,9 @@ struct Upstream(ImplicitlyCopyable):
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("upstream: no thread-specific key left")
+        var trust = TrustStore(config.ca_file) if config.tls else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key))
+        p.unsafe_write(_Shared(config^, key, trust))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:

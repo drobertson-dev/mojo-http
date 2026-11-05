@@ -15,6 +15,7 @@ from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
 from mojo_http.http.upstream import Upstream, UpstreamConfig, _hop_by_hop
+from mojo_http.tls.client import VERIFY_CA
 from mojo_http.runtime import Runtime, sleep_ms, spawn
 
 
@@ -291,6 +292,95 @@ def test_forwarding() raises:
     assert_true(out[7].startswith("502|502 Bad Gateway"), out[7])
     assert_true(out[8].startswith("404|"), out[8])
     assert_equal(String(counts[0], " ok, ", counts[1], " bad"), "300 ok, 0 bad")
+
+
+# ------------------------------------------------- an upstream over TLS
+
+
+struct _TlsUps(Movable):
+    var up: Upstream
+    """`https://`, the chain checked against the test certificate."""
+    var strict: Upstream
+    """The same, for its name too: it's for example.test, not 127.0.0.1."""
+
+    def __init__(out self, port: Int) raises:
+        var cfg = UpstreamConfig(String("https://127.0.0.1:", port), max_conns=4)
+        cfg.ca_file = "tests/tls/data/test_ecdsa_cert.pem"
+        cfg.verify = VERIFY_CA
+        self.up = Upstream(cfg^)
+        var strict = UpstreamConfig(String("https://127.0.0.1:", port))
+        strict.ca_file = "tests/tls/data/test_ecdsa_cert.pem"
+        self.strict = Upstream(strict^)
+
+
+def _make_tls_ups() -> _TlsUps:
+    try:
+        return _TlsUps(_ports()[].back)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def _tls_ups() -> Pointer[_TlsUps, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream.tls_ups", _make_tls_ups].get_or_create_ptr()
+    except:
+        abort("no upstream")
+
+
+__async def forward_tls(req: Request, res: Response) -> Int:
+    var u = _tls_ups()
+    if req.path() == "/strict":
+        return __await u[].strict.forward(req, res)
+    return __await u[].up.forward(req, res)
+
+
+def read_text(name: StringSpan) raises -> String:
+    with open(String("tests/tls/data/", name), "r") as f:
+        return f.read()
+
+
+def test_forwarding_over_tls() raises:
+    """An `https://` upstream (the back end on start_tls): forwarded, 300
+    at once over its pool, and refused (502) when its certificate's name
+    doesn't match."""
+    var back = HttpServer.start_tls(
+        back_routes(), "127.0.0.1", 0, read_text("test_ecdsa_cert.pem"), read_text("test_ecdsa_key.pem"), workers=1
+    )
+    _ports()[].back = back.port()
+    var r = Router()
+    r.fallback[forward_tls]()
+    var front = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(tls_scenario(front.port(), Int(Pointer(to=out))))
+    var counts = List[Int](length=2, fill=0)
+    _ = rt.block_on(many(front.port(), 300, Int(Pointer(to=counts))))
+    _ = rt^
+    front.shutdown(2000)
+    _ = front.join()
+    back.stop()
+    _ = back.join()
+    while len(out) < 3:
+        out.append("missing")
+    assert_true(out[0].startswith("200|hello /hello?x=1|"), out[0])
+    assert_equal(out[1], "200|a posted body|content-length=13;x-method=POST;")
+    assert_true(out[2].startswith("502|502 Bad Gateway"), out[2])
+    assert_equal(String(counts[0], " ok, ", counts[1], " bad"), "300 ok, 0 bad")
+
+
+__async def tls_scenario(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var r0 = make(port, "/hello?x=1")
+    var o0 = __await client.request(r0)
+    record(dest, o0^)
+    var r1 = make(port, "/echo", "POST", "a posted body")
+    var o1 = __await client.request(r1)
+    record(dest, o1^)
+    var r2 = make(port, "/strict")
+    var o2 = __await client.request(r2)
+    record(dest, o2^)
+    return 0
 
 
 def _hop(name: StaticString, connection: StaticString) -> Bool:
