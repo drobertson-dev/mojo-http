@@ -184,7 +184,12 @@ def alt_svc(port):
 
 async def key_updates(port):
     """Five key updates of aioquic's, a 300 KB download after each (with the
-    server's own updates on top), and requests in between."""
+    server's own updates on top), and requests in between. Each waits a
+    moment first: aioquic's `request_key_update` updates on its next packet
+    without checking that a packet of the current phase was acknowledged
+    (RFC 9001 6.1's precondition), so right after taking one of the
+    server's updates it would skip a phase, and its packets would carry a
+    key phase bit that names keys two updates on."""
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
     want = bytes(65 + (i * 7 + i // 256) % 26 for i in range(300_000))
@@ -194,6 +199,7 @@ async def key_updates(port):
         changes = 0
         phase = crypto.key_phase
         for k in range(5):
+            await asyncio.sleep(0.05)  # our ACKs in this phase go out first
             c._quic.request_key_update()
             r = await c.request(b"GET", b"/baseline2?a=%d&b=1" % k)
             ok = ok and r.get("body") == str(k + 1).encode()

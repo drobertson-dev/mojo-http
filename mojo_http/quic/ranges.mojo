@@ -181,6 +181,14 @@ struct Reassembly(Movable):
         self.final_size = -1
         self.highest = 0
 
+    def reset(mut self):
+        """Empty, for another stream, its buffers' capacity kept."""
+        self.buf.clear()
+        self.read_offset = 0
+        self.have.clear()
+        self.final_size = -1
+        self.highest = 0
+
     def insert(mut self, offset: Int, data: Int, n: Int, fin: Bool, limit: Int) -> Int:
         """Take a frame's bytes [offset, offset + n) (FIN: the stream ends
         there); `limit` is how far the receiver allows. REASSEMBLY_OK, or

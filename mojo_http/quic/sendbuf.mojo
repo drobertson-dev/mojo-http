@@ -45,6 +45,18 @@ struct SendBuffer(Movable):
         self.fin_sent = False
         self.fin_acked = False
 
+    def reset(mut self):
+        """Empty, for another stream, its buffers' capacity kept."""
+        self.buf.clear()
+        self.base = 0
+        self.end = 0
+        self.next_new = 0
+        self.lost.clear()
+        self.acked.clear()
+        self.fin = False
+        self.fin_sent = False
+        self.fin_acked = False
+
     def write(mut self, data: Int, n: Int):
         self.buf.append(data, n)
         self.end += n

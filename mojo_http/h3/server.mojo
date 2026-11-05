@@ -115,7 +115,7 @@ comptime _BODY_HIGH = 256 * 1024
 """An async handler's body bytes read from QUIC but not yet by it, at most:
 past that the stream waits in QUIC's flow control."""
 comptime _FILE_STEP = 64 * 1024
-comptime _POOL_MAX = 64
+comptime _POOL_MAX = 256
 
 # What a client stream is to us.
 comptime _KIND_UNKNOWN = 0
@@ -166,13 +166,36 @@ struct H3Stream(Movable):
     var waiter: WaitToken
 
     def __init__(out self, id: Int, quic: Int, h3: Int):
+        self.block = ByteBuf(0)
+        self.id = 0
+        self.kind = 0
+        self.quic = 0
+        self.h3 = 0
+        self.frame_type = -1
+        self.frame_left = 0
+        self.ctx = 0
+        self.headers_done = False
+        self.fin = False
+        self.task = False
+        self.producing = False
+        self.head_sent = False
+        self.finished = False
+        self.answered_early = False
+        self.expect = -1
+        self.body = 0
+        self.waiter = WaitToken(0, 0, 0)
+        self.reuse(id, quic, h3)
+
+    def reuse(mut self, id: Int, quic: Int, h3: Int):
+        """New for stream `id` (a pooled one: H3Env's `spare`), `block`'s
+        capacity kept."""
         self.id = id
         self.kind = _KIND_REQUEST if (id & 2) == 0 else _KIND_UNKNOWN
         self.quic = quic
         self.h3 = h3
         self.frame_type = -1
         self.frame_left = 0
-        self.block = ByteBuf(0)
+        self.block.clear()
         self.ctx = 0
         self.headers_done = False
         self.fin = False
@@ -230,17 +253,23 @@ struct H3Env(Movable):
     var cx: Int
     var server: Int
     var pool: List[Int]
+    var spare: List[Int]
+    """H3Streams of streams that are over, for new ones (each request is a
+    new stream): at most _SPARE_STREAMS."""
     var orphans: List[RawTask]
 
     def __init__(out self, cx: Int):
         self.cx = cx
         self.server = 0
         self.pool = List[Int]()
+        self.spare = List[Int]()
         self.orphans = List[RawTask]()
 
     def __deinit__(deinit self):
         for i in range(len(self.pool)):
             _ctx_free(self.pool[i])
+        for i in range(len(self.spare)):
+            _dealloc_stream(self.spare[i])
 
 
 comptime EnvPtr = Pointer[H3Env, MutUntrackedOrigin]
@@ -603,7 +632,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     var sc = _conn(hs[].ctx)
     h[].fields.clear()
     var code = qpack_decode(_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), sc[].inbuf, h[].fields, cx[].config.max_head)
-    hs[].block = ByteBuf(0)
+    hs[].block.clear()
     hs[].headers_done = True
     if code == QPACK_DECOMPRESSION_FAILED:
         return QPACK_DECOMPRESSION_FAILED
@@ -700,7 +729,8 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                 var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
                 if n > cx[].config.max_head:
                     return H3_EXCESSIVE_LOAD  # too large to read and answer 431
-                hs[].block = ByteBuf(n)
+                hs[].block.clear()
+                hs[].block.reserve(n)
             hs[].frame_type = t
             hs[].frame_left = n
             if n > 0:
@@ -763,7 +793,8 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                 return H3_FRAME_ERROR
             hs[].frame_type = t
             hs[].frame_left = n
-            hs[].block = ByteBuf(n)
+            hs[].block.clear()
+            hs[].block.reserve(n)
             if n > 0:
                 continue
         var take = min(avail, hs[].frame_left)
@@ -869,7 +900,31 @@ def _reap(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     _finish(h, q, hs)
 
 
-def _free_stream(addr: Int):
+comptime _SPARE_STREAMS = 1024
+"""H3Streams a worker keeps for reuse, across its connections."""
+
+
+def _new_stream(env: EnvPtr, id: Int, quic: Int, h3: Int) -> Int:
+    """Stream `id`'s H3Stream: a spare one if there is."""
+    if len(env[].spare) > 0:
+        var addr = env[].spare.pop()
+        H3StreamPtr(unsafe_from_address=addr)[].reuse(id, quic, h3)
+        return addr
+    var mem = alloc(Layout[H3Stream].single())
+    mem.unsafe_ptr().unsafe_write(H3Stream(id, quic, h3))
+    return Int(mem^.unsafe_leak())
+
+
+def _free_stream(env: EnvPtr, addr: Int):
+    """A stream that's over: kept for the next (`_new_stream`) unless there
+    are enough, or its HEADERS buffer grew large."""
+    if len(env[].spare) < _SPARE_STREAMS and H3StreamPtr(unsafe_from_address=addr)[].block.cap <= 16 * 1024:
+        env[].spare.append(addr)
+        return
+    _dealloc_stream(addr)
+
+
+def _dealloc_stream(addr: Int):
     var p = H3StreamPtr(unsafe_from_address=addr)
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[H3Stream].single()))
@@ -907,9 +962,7 @@ def h3_turn(env_addr: Int, conn: Int):
         if q[].streams[i].app == 0:
             if q[].stream_readable(i) == 0 and not q[].stream_finished(i):
                 continue
-            var mem = alloc(Layout[H3Stream].single())
-            mem.unsafe_ptr().unsafe_write(H3Stream(id, conn, Int(h)))
-            q[].streams[i].app = Int(mem^.unsafe_leak())
+            q[].streams[i].app = _new_stream(env, id, conn, Int(h))
             h[].streams.append(q[].streams[i].app)
         var hs = H3StreamPtr(unsafe_from_address=q[].streams[i].app)
         var code: Int
@@ -934,7 +987,7 @@ def h3_turn(env_addr: Int, conn: Int):
             var i = _qstream(q, hs[].id)
             if i >= 0:
                 q[].streams[i].app = RELEASED
-            _free_stream(h[].streams[k])
+            _free_stream(env, h[].streams[k])
             h[].streams[k] = h[].streams[len(h[].streams) - 1]
             _ = h[].streams.pop()
             continue
@@ -997,7 +1050,7 @@ def h3_free(env_addr: Int, conn: Int):
         var i = _qstream(q, hs[].id)
         if i >= 0:
             q[].streams[i].app = RELEASED
-        _free_stream(h[].streams[k])
+        _free_stream(env, h[].streams[k])
     h[].streams.clear()
     h.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=h).unsafe_with_layout(Layout[H3Conn].single()))

@@ -156,6 +156,12 @@ comptime _ITEM_RESET = 8
 """stream ID"""
 
 
+comptime _SPARE_STREAMS = MAX_STREAMS
+comptime _SPARE_BUF = 64 * 1024
+"""Retired streams are kept for reuse (QuicConn's `spare`), as many as can
+be open at once, with buffers up to this capacity (a large response's
+don't stay): what a connection's busiest moment used, not more."""
+
 comptime _KEY_UPDATE_PACKETS = get_defined_int["QUIC_KEY_UPDATE_PACKETS", 1 << 22]()
 """Packets our 1-RTT send keys protect before we update them: 4M, half
 AES-GCM's limit. A build can lower it (`-D QUIC_KEY_UPDATE_PACKETS=200`, as
@@ -232,6 +238,22 @@ struct QStream(Movable):
         self.reset_pending = False
         self.reset_acked = False
 
+    def reuse(mut self, id: Int, recv_limit: Int, send_limit: Int):
+        """A retired stream's state made new for stream `id`, its buffers'
+        capacity kept (QuicConn's `spare`)."""
+        self.id = id
+        self.recv.reset()
+        self.recv_limit = recv_limit
+        self.recv_limit_sent = True
+        self.send.reset()
+        self.send_limit = send_limit
+        self.reset = False
+        self.stopped = False
+        self.app = 0
+        self.reset_code = -1
+        self.reset_pending = False
+        self.reset_acked = False
+
     def is_done(self) -> Bool:
         """Both ways over: the client's side read to its end (or reset),
         ours acknowledged (or the stream is the client's only)."""
@@ -266,6 +288,10 @@ struct QuicConn(Movable):
     var crypto_rx: List[Reassembly]
     var crypto_tx: List[SendBuffer]
     var streams: List[QStream]
+    var spare: List[QStream]
+    """Streams over and retired, kept (at most _SPARE_STREAMS, their
+    buffers small enough) for the next ones to reuse: each request is a
+    new stream, and building one cost several allocations."""
     var events: List[Int]
     """Stream indexes with something new for the application."""
     var pkt_items: List[Int]
@@ -363,6 +389,7 @@ struct QuicConn(Movable):
             self.crypto_tx.append(SendBuffer())
         self.streams = List[QStream]()
         self.events = List[Int]()
+        self.spare = List[QStream]()
         self.pkt_items = List[Int]()
         self.ack_ranges = RangeSet()
         self.acked = List[SentPacket]()
@@ -826,9 +853,18 @@ struct QuicConn(Movable):
                 return 0
             self.opened_bidi = max(self.opened_bidi, number + 1)
         var send_limit = 0 if uni else (self.peer_params.initial_max_stream_data_bidi_local if self.have_peer_params else 0)
-        self.streams.append(QStream(id, STREAM_WINDOW, send_limit))
+        self._new_stream(id, STREAM_WINDOW, send_limit)
         index = len(self.streams) - 1
         return 0
+
+    def _new_stream(mut self, id: Int, recv_limit: Int, send_limit: Int):
+        """Stream `id`, appended to `streams`: a spare one if there is."""
+        if len(self.spare) > 0:
+            var s = self.spare.pop()
+            s.reuse(id, recv_limit, send_limit)
+            self.streams.append(s^)
+        else:
+            self.streams.append(QStream(id, recv_limit, send_limit))
 
     def _on_stream(mut self, payload: Int, f: Frame) -> Int:
         var i = -1
@@ -923,7 +959,7 @@ struct QuicConn(Movable):
         if (self.next_uni >> 2) >= allowed:
             return -1
         var limit = self.peer_params.initial_max_stream_data_uni if self.have_peer_params else 0
-        self.streams.append(QStream(self.next_uni, 0, limit))
+        self._new_stream(self.next_uni, 0, limit)
         self.next_uni += 4
         return len(self.streams) - 1
 
@@ -945,7 +981,9 @@ struct QuicConn(Movable):
                         self.closed_uni += 1
                         self.retired_uni.add(number, number + 1)
                     self.max_streams_pending = True
-                _ = self.streams.pop(j)
+                var s = self.streams.pop(j)
+                if len(self.spare) < _SPARE_STREAMS and s.recv.buf.cap <= _SPARE_BUF and s.send.buf.cap <= _SPARE_BUF:
+                    self.spare.append(s^)
                 removed = True
                 continue
             j += 1
