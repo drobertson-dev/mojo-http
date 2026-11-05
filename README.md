@@ -126,11 +126,12 @@ live metrics and an access log through `App.on_response` and
   control, and graceful service shutdown.
 - WebSockets (RFC 6455) over HTTP/1.1 and TLS, with permessage-deflate
   (RFC 7692) when enabled.
-- HTTP/3 over QUIC (off by default), response trailers, and unary gRPC
-  with a Protocol Buffers codec.
+- HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc),
+  response trailers, and gRPC (unary and streaming calls, compressed
+  requests, deadlines) with a Protocol Buffers codec.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256
-  for PostgreSQL), a process-wide cache, and a reverse proxy to HTTP/1.1
-  upstreams.
+  for PostgreSQL; TLS to both), a process-wide cache, and a reverse proxy
+  to HTTP/1.1 upstreams, plain or HTTPS.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
@@ -140,7 +141,9 @@ live metrics and an access log through `App.on_response` and
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
 - An ASGI bridge for Python applications (FastAPI, Starlette).
 - An outbound HTTP/1.1 client, plain and HTTPS (TLS 1.3, certificates
-  always verified), with a worker-local pool.
+  always verified), with a worker-local pool. The database clients and
+  the proxy use its TLS sessions, verified unless their configuration says
+  otherwise (PostgreSQL's sslmode, `rediss://?verify=`).
 
 Application dependencies are Mojo/stdlib and platform system libraries, plus
 pinned AWS-LC cryptographic primitives. There is no Python (outside the optional ASGI bridge), external scheduler,
