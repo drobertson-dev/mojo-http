@@ -15,7 +15,8 @@
 # --loops, --inline 0|1 (as ASGI_INLINE), --require-free-threaded,
 # --ssl-certfile and --ssl-keyfile (HTTPS), --no-http2, --root-path,
 # --no-proxy-headers, --forwarded-allow-ips LIST, --access-log,
-# --loop auto|asyncio|uvloop, --max-body BYTES (1 MiB by default).
+# --loop auto|asyncio|uvloop, --max-body BYTES (1 MiB by default),
+# --ws-per-message-deflate (ServerConfig.ws_deflate).
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -27,7 +28,7 @@ from std.sys import argv, exit, stderr
 from mojo_http.asgi import serve_asgi
 from mojo_http.http import ServerConfig
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES] [--ws-per-message-deflate]"
 
 
 def serve() raises:
@@ -68,6 +69,9 @@ def serve() raises:
             continue
         if arg == "--access-log":
             access_log = True
+            continue
+        if arg == "--ws-per-message-deflate":
+            config.ws_deflate = True
             continue
         if i >= len(args):
             raise Error(arg + " needs a value")

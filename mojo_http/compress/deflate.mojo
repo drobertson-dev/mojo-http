@@ -219,12 +219,15 @@ struct Deflater(Movable):
     """A deflate encoder whose tables are reused from one body to the next
     (one per worker)."""
 
+    var level: Int
     var max_chain: Int
     var nice: Int
     var lazy: Bool
     var max_insert: Int
     """Below the lazy levels, the positions inside a match are chained only
     when it is at most this long (zlib's max_insert_length)."""
+    var reach: Int
+    """Matches are closer than this: the window `compress` was given."""
     var sc: _Scratch
     var all_lens: List[Int]
     var runs: List[Int]
@@ -255,10 +258,12 @@ struct Deflater(Movable):
     var fixed_dist_code: List[Int]
 
     def __init__(out self, level: Int = 6):
+        self.level = 0
         self.max_chain = 0
         self.nice = 0
         self.lazy = False
         self.max_insert = 0
+        self.reach = WINDOW
         self.sc = _Scratch()
         self.all_lens = List[Int](capacity=LITLEN_CODES + DIST_CODES)
         self.runs = List[Int](capacity=LITLEN_CODES + DIST_CODES)
@@ -307,6 +312,9 @@ struct Deflater(Movable):
         """1 (fastest) to 9 (smallest), as zlib's: the probes per position,
         the length that's good enough, and whether matching is lazy."""
         var l = max(1, min(level, 9))
+        if l == self.level:
+            return
+        self.level = l
         var chains = [4, 8, 16, 16, 32, 64, 128, 512, 2048]
         var nices = [16, 32, 32, 64, 128, 128, 258, 258, 258]
         self.max_chain = chains[l - 1]
@@ -354,7 +362,7 @@ struct Deflater(Movable):
         var best = 0
         var cand = first
         var chain = self.max_chain
-        while cand >= g0 and g - cand < WINDOW and chain > 0:
+        while cand >= g0 and g - cand < self.reach and chain > 0:
             var cp = src + (cand - g0)
             if byte_at(cp + best) == byte_at(src + pos + best):
                 var l = _match_len(cp, src + pos, limit)
@@ -367,7 +375,7 @@ struct Deflater(Movable):
             chain -= 1
         return best
 
-    def compress(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True):
+    def compress(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True, window_bits: Int = 15):
         """Append the raw deflate stream of the `n` bytes at `src` to `out`.
         A body of _MAX_BASE / 2 bytes or more goes out in stored blocks
         (positions are Int32).
@@ -375,7 +383,12 @@ struct Deflater(Movable):
         Not `final`: a piece of a longer stream, its blocks not the last,
         then a sync flush (an empty stored block, 00 00 FF FF), so that what
         came so far decodes whole on arrival. Each piece is coded on its own,
-        with no matches into earlier ones; `finish_stream` ends the stream."""
+        with no matches into earlier ones; `finish_stream` ends the stream.
+
+        `window_bits` (8 to 15) keeps every match closer than 2^window_bits
+        bytes, for a decoder with that window (permessage-deflate's
+        server_max_window_bits)."""
+        self.reach = 1 << max(8, min(window_bits, 15))
         if n >= _MAX_BASE // 2:
             self._stored_only(src, n, out, final)
             return

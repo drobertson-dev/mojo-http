@@ -2,7 +2,11 @@
 # one route per behaviour, and a 64 KiB message limit so 1009 is quick to
 # reach. It drains (the 1001 check) once DRAIN_FILE appears; "-" for never.
 #
-#   ws_server PORT DRAIN_FILE [CERT.pem KEY.pem]
+#   ws_server [--deflate] [--max-message N] PORT DRAIN_FILE [CERT.pem KEY.pem]
+#
+# --deflate sets ServerConfig.ws_deflate (permessage-deflate);
+# --max-message sets ws_max_message (Autobahn's cases need 16 MiB and more)
+# and a message timeout of a minute.
 
 from std.memory import alloc, Layout
 from std.os.path import exists
@@ -186,14 +190,27 @@ def read_file(path: StringSpan) raises -> String:
 
 def main() raises:
     var args = argv()
-    var port = Int(String(args[1]))
-    var drain_file = String(args[2])
     var config = ServerConfig.default()
     config.ws_max_message = 64 * 1024
     config.ws_message_timeout_ms = 1000
+    var pos = List[String]()
+    var i = 1
+    while i < len(args):
+        var a = String(args[i])
+        if a == "--deflate":
+            config.ws_deflate = True
+        elif a == "--max-message":
+            i += 1
+            config.ws_max_message = Int(String(args[i]))
+            config.ws_message_timeout_ms = 60_000
+        else:
+            pos.append(a)
+        i += 1
+    var port = Int(pos[0])
+    var drain_file = pos[1]
     var server: HttpServer
-    if len(args) > 4:
-        server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(args[3]), read_file(args[4]), 2, config)
+    if len(pos) > 3:
+        server = HttpServer.start_tls(app(), "127.0.0.1", port, read_file(pos[2]), read_file(pos[3]), 2, config)
     else:
         server = HttpServer.start(app(), "127.0.0.1", port, 2, config)
     print("READY", server.port(), flush=True)

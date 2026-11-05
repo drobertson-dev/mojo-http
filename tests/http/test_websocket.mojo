@@ -7,9 +7,18 @@
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import monotonic
 
-from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router
+from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router, ServerConfig
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.websocket import _unmask, accept_value, base64, close_code_ok, has_token, sha1
+from mojo_http.http.websocket import (
+    DeflateOffer,
+    _unmask,
+    accept_value,
+    base64,
+    close_code_ok,
+    deflate_offer,
+    has_token,
+    sha1,
+)
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns
 
@@ -85,6 +94,64 @@ def test_unmask_matches_bytewise() raises:
                 _unmask(Int(data.unsafe_ptr()) + off, n, mask, phase)
                 for i in range(n + off):
                     assert_equal(Int(data[i]), Int(want[i]), String("n=", n, " phase=", phase, " off=", off, " i=", i))
+
+
+def offer_of(value: StringSpan, mut o: DeflateOffer) -> Bool:
+    o = DeflateOffer.none()
+    return deflate_offer(Int(value.unsafe_ptr()), value.byte_length(), o)
+
+
+def test_deflate_offers() raises:
+    """permessage-deflate offers (RFC 7692, 7.1): the first the server can
+    take, and the ones it must decline."""
+    var o = DeflateOffer.none()
+    assert_true(offer_of("permessage-deflate", o))
+    assert_false(o.server_no_context_takeover or o.client_no_context_takeover)
+    assert_equal(o.server_max_window_bits, 0)
+    assert_equal(o.client_max_window_bits, -1)
+    assert_true(offer_of("permessage-deflate; client_max_window_bits", o))
+    assert_equal(o.client_max_window_bits, 0)
+    assert_true(offer_of("permessage-deflate ; server_max_window_bits=10 ;client_no_context_takeover", o))
+    assert_equal(o.server_max_window_bits, 10)
+    assert_true(o.client_no_context_takeover and not o.server_no_context_takeover)
+    assert_true(offer_of("permessage-deflate;server_no_context_takeover", o))
+    assert_true(o.server_no_context_takeover)
+    assert_true(offer_of('permessage-deflate; client_max_window_bits="12"', o))  # a quoted-string value
+    assert_equal(o.client_max_window_bits, 12)
+    assert_true(offer_of('permessage-deflate; server_max_window_bits="1\\5"', o))  # with an escape
+    assert_equal(o.server_max_window_bits, 15)
+    # Other extensions are passed over, and a declined offer falls back to
+    # the next (7.1.3's pattern).
+    assert_true(offer_of("x-webkit-deflate-frame, permessage-deflate; server_max_window_bits=9", o))
+    assert_equal(o.server_max_window_bits, 9)
+    assert_true(offer_of("permessage-deflate; server_max_window_bits=16, permessage-deflate; client_no_context_takeover", o))
+    assert_equal(o.server_max_window_bits, 0)
+    assert_true(o.client_no_context_takeover)
+    # A comma inside a quoted-string doesn't separate elements.
+    assert_true(offer_of('foo; bar="a, b", permessage-deflate', o))
+    assert_false(offer_of('foo; bar="a, permessage-deflate"', o))
+    # Declined: a missing or invalid value, a value where none belongs, a
+    # repeat, an unknown parameter, a malformed element, another case.
+    var declined = [
+        "permessage-deflate; server_max_window_bits",
+        "permessage-deflate; server_max_window_bits=7",
+        "permessage-deflate; server_max_window_bits=08",
+        "permessage-deflate; server_max_window_bits=015",
+        "permessage-deflate; client_max_window_bits=16",
+        "permessage-deflate; client_max_window_bits=",
+        'permessage-deflate; client_max_window_bits="12',
+        "permessage-deflate; server_no_context_takeover=1",
+        "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+        "permessage-deflate; server_max_window_bits=10; server_max_window_bits=11",
+        "permessage-deflate; foo",
+        "permessage-deflate;",
+        "permessage-deflate x",
+        "Permessage-Deflate",
+        "deflate-frame",
+        "",
+    ]
+    for v in declined:
+        assert_false(offer_of(v, o), v)
 
 
 # ------------------------------------------------------------ the server
@@ -365,6 +432,80 @@ def test_check_offered_and_end_code() raises:
     assert_equal(codes[2], 1006)
     assert_true(bad.startswith("HTTP/1.1 400 "), bad)  # check() refused it, nothing sent before
     assert_true(old.startswith("HTTP/1.1 426 ") and old.find("Sec-WebSocket-Version: 13\r\n") != -1, old)
+
+
+def start_deflate(enabled: Bool) raises -> HttpServer:
+    var r = Router()
+    r.get[echo]("/ws")
+    var config = ServerConfig.default()
+    config.ws_deflate = enabled
+    return HttpServer.start(r^, "127.0.0.1", 0, workers=1, config=config)
+
+
+comptime OFFER = "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
+
+
+def end_of_head(raw: List[UInt8]) -> Int:
+    """Just past the head's blank line, or -1."""
+    for i in range(len(raw) - 3):
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10:
+            return i + 4
+    return -1
+
+
+@no_inline
+def deflate_session(port: Int, frames: List[UInt8]) -> List[UInt8]:
+    var head = String(HANDSHAKE)
+    head = String(head[byte = : head.byte_length() - 2]) + OFFER
+    var req = List[UInt8]()
+    for b in head.as_bytes():
+        req.append(b)
+    for i in range(len(frames)):
+        req.append(frames[i])
+    var rt = Runtime()
+    var raw = rt.block_on(exchange(port, Int(req.unsafe_ptr()), len(req)))
+    _ = req^
+    return raw^
+
+
+def test_permessage_deflate_session() raises:
+    """With `ws_deflate`, the offer is answered and RFC 7692's compressed
+    "Hello" (7.2.3.1, masked with a zero key) is echoed; five bytes don't
+    get smaller compressed, so the echo goes as it is. Without it there's
+    no answer, and RSV1 closes with 1002."""
+    var hello = bytes_of([0xC1, 0x87, 0, 0, 0, 0, 0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00])
+    var close = bytes_of([0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
+    var frames = hello.copy()
+    frames.extend(close.copy())
+    var on = start_deflate(True)
+    var raw = deflate_session(on.port(), frames)
+    on.stop()
+    _ = on.join()
+    var off = start_deflate(False)
+    var raw_off = deflate_session(off.port(), frames)
+    off.stop()
+    _ = off.join()
+    var head_end = end_of_head(raw)
+    assert_true(head_end > 0)
+    var head = String(unsafe_from_utf8=Span(raw)[0:head_end])
+    assert_true(head.find("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n") != -1, head)
+    var want = bytes_of([0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x88, 0x02, 0x03, 0xE8])
+    var got = List[UInt8]()
+    for i in range(head_end, len(raw)):
+        got.append(raw[i])
+    assert_equal(len(got), len(want))
+    for i in range(len(want)):
+        assert_equal(Int(got[i]), Int(want[i]), String("byte ", i))
+    var off_end = end_of_head(raw_off)
+    assert_true(off_end > 0)
+    var head_off = String(unsafe_from_utf8=Span(raw_off)[0:off_end])
+    assert_true(head_off.startswith("HTTP/1.1 101 ") and head_off.find("Sec-WebSocket-Extensions") == -1, head_off)
+    var tail = List[UInt8]()
+    for i in range(off_end, len(raw_off)):
+        tail.append(raw_off[i])
+    assert_equal(len(tail), 4)
+    assert_equal(Int(tail[0]), 0x88)
+    assert_equal((Int(tail[2]) << 8) | Int(tail[3]), 1002)
 
 
 def main() raises:

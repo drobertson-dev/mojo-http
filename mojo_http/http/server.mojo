@@ -203,10 +203,17 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var h3: Bool
     """Over TLS (`start_tls`), serve HTTP/3 too: QUIC on the same port
     number over UDP, a socket per worker (mojo_http/h3). Off by default."""
+    var ws_deflate: Bool
+    """Accept a WebSocket client's permessage-deflate offer (RFC 7692):
+    messages are then compressed both ways. Off by default: it costs CPU
+    per message, and a WebSocket whose client keeps its window holds 64 KiB
+    more for it. See `websocket.mojo`."""
 
     @staticmethod
     def default() -> Self:
-        return Self(16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False, False)
+        return Self(
+            16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False, False, False
+        )
 
 
 # --------------------------------------------------------------------------

@@ -116,6 +116,8 @@ input in hex: the same seed with at least that many iterations replays it.
 | `hello` | `parse_client_hello` | every field and key share inside the message; a session ID of at most 32 bytes |
 | `inflate` | `Inflater` | the input consumed at most, the output within its limit |
 | `deflate-roundtrip` | `Deflater` then `Inflater` | random text, bytes and runs at levels 0 to 9: the same bytes back, the whole stream consumed |
+| `inflate-message` | `Inflater.inflate_message` | a WebSocket message's payload (permessage-deflate) against a random dictionary of up to 32 KiB, each in an exact allocation: the output within its limit |
+| `message-roundtrip` | `Deflater` (a sync flush, 8- to 15-bit windows) then `inflate_message` | random text at levels 0 to 9: the flush's 00 00 FF FF at the end, the same bytes back |
 | `proto` | `ProtoReader` | each length-delimited field inside the message |
 | `resp` | `reply_length`, `Reply` | a whole reply's length within the input, and every prefix of it incomplete (never malformed) |
 

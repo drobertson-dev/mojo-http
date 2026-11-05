@@ -321,15 +321,80 @@ checks are in [OUTBOUND.md](OUTBOUND.md#https).
   sends a close (1000, or 1011 after a failure), waits up to 2 s for the
   peer's, and closes first. A graceful shutdown sends 1001.
 
+### Compression: permessage-deflate (RFC 7692)
+
+Off by default; `ServerConfig.ws_deflate` turns it on. Handlers see
+nothing different: messages arrive decoded and are coded as they're sent.
+- **Negotiation.** `accept` takes the first permessage-deflate offer it
+  can, across the Sec-WebSocket-Extensions fields, and answers it.
+  - An offer with an unknown parameter, a repeated one, or an invalid
+    value is declined, and the next one considered. Invalid values include
+    a window outside 8-15, a leading zero, and a value on a
+    no_context_takeover. Quoted values count as their contents.
+  - The answer always carries server_no_context_takeover, which 7.1.1.1
+    lets a server add unasked. Each message is coded on its own by the
+    worker's coder, so a WebSocket holds no compressor state.
+  - server_max_window_bits (8-15) is answered with the value offered, and
+    the server's matches stay closer than 2^bits bytes.
+  - client_no_context_takeover is agreed to when offered; the decoder then
+    keeps no window.
+  - client_max_window_bits isn't answered: the decoder keeps the full
+    32 KiB window, which suits any client (7.2.2).
+- **Receiving.** RSV1 on a data message's first frame marks it compressed.
+  - RSV1 anywhere else closes with 1002: on a later fragment, on a control
+    frame, or without the extension.
+  - The payload is joined up to `ws_max_message`, and decoded once whole,
+    up to `ws_max_message` again. Past that the decoder stops and the core
+    closes with 1009, so a small payload can't make a large allocation.
+  - A payload that isn't valid deflate closes with 1002, invalid UTF-8
+    text with 1007.
+  - A final block (BFINAL, 7.2.3.4) ends the message where it is, as
+    zlib's decoders end it. An empty payload is an empty message.
+  - Unless the client agreed to client_no_context_takeover, the decoder
+    keeps the last 32 KiB of what its compressed messages decoded to. They
+    are kept in a buffer of up to 64 KiB, so they move down once per 32 KiB
+    or so.
+- **Sending.** Text and binary messages are coded at level 1, ending in a
+  sync flush whose 00 00 FF FF is dropped (7.2.1). A message that coding
+  doesn't make smaller goes as it is, with RSV1 clear. Control frames are
+  never compressed.
+- **Cost.** A WebSocket whose client keeps its window holds 64 KiB for it,
+  and a buffer as large as the largest compressed payload it received.
+  Each worker has one coder and decoder, made with its first compressed
+  response or message.
+
 **Not implemented:**
 - WebSockets over HTTP/2;
-- permessage-deflate and other extensions;
+- context takeover in the server's own coder (it always answers
+  server_no_context_takeover), and extensions other than
+  permessage-deflate;
 - automatic heartbeats (handlers can send pings).
 
 **Checked by:**
-- `pixi run ws-check`: 47 raw-frame checks, in cleartext and over TLS, and
-  under ASAN.
-- `tests/http/test_websocket.mojo`, and the soak.
+- `pixi run ws-check`: 60 raw-frame checks, in cleartext and over TLS, and
+  under ASAN. 13 of them cover permessage-deflate, with Python's zlib as
+  the client's coder: negotiation, windows kept and dropped, fragments,
+  the RFC's examples, server_max_window_bits read back by a decoder that
+  checks every distance, the 1009 limit, and protocol errors.
+- `tests/ws/ws_interop.py` (`WS_INTEROP_PYTHON=... pixi run ws-check`):
+  the `websockets` library's client, at its defaults and at every window
+  size it can ask for.
+- `pixi run ws-autobahn`: the Autobahn testsuite's 517 cases (2026-11-04).
+  - 12 and 13 (permessage-deflate, 216 cases): all OK.
+  - 1 to 10 (301 cases), the same as before compression: 288 OK, 4
+    NON-STRICT and 3 INFORMATIONAL, 6 FAILED. NON-STRICT is 6.4.1-4:
+    invalid UTF-8 is found once the message is whole, not fragment by
+    fragment. INFORMATIONAL is 7.1.6 and 7.13.1-2, close codes the server
+    may choose. FAILED is 9.3.1-3 and 9.4.1-3: 4 MiB in fragments of 64 to
+    1024 bytes, past the 4096-fragment limit (1008).
+  - In the 117 cases where the server fails the connection (1002, 1007),
+    Autobahn marks the close FAILED BY CLIENT. The server then waits for
+    the client to close TCP, and Autobahn would rather it closed first.
+- `pixi run proto-fuzz`'s `inflate-message` and `message-roundtrip`
+  targets, under ASAN.
+- `tests/http/test_websocket.mojo` (with the offer parser and a compressed
+  session), `tests/compress/test_permessage_deflate.mojo` (the codec), and
+  the soak.
 
 ## Response trailers
 

@@ -73,6 +73,11 @@ def parser():
         "uvicorn has no such limit: raise it for large uploads",
     )
     p.add_argument(
+        "--ws-per-message-deflate", action=argparse.BooleanOptionalAction, default=False,
+        help="accept a WebSocket client's permessage-deflate offer, as uvicorn's option of that name "
+        "(default: off; uvicorn's is on)",
+    )
+    p.add_argument(
         "--proxy-headers", action=argparse.BooleanOptionalAction, default=True,
         help="take the client and scheme from X-Forwarded-For and X-Forwarded-Proto, from the peers in "
         "--forwarded-allow-ips (default: on, as in uvicorn)",
@@ -208,6 +213,8 @@ def main(argv=None):
         if args.max_body <= 0:
             sys.exit("mojo-http: --max-body takes a positive number of bytes")
         command += ["--max-body", str(args.max_body)]
+    if args.ws_per_message_deflate:
+        command.append("--ws-per-message-deflate")
     if not args.proxy_headers:
         command.append("--no-proxy-headers")
     if args.forwarded_allow_ips is not None:

@@ -61,11 +61,34 @@ An async handler turns its request into a WebSocket. Any async route can
   end, `end_code()` says how it ended: the peer's code, 1006, or the
   core's own close (1001 draining; 1002, 1007, 1008, 1009).
 
-The response hook sees status 101, the payload bytes sent, and `complete`
-if the handler returned 0 and the connection didn't fail. HTTP/2 has no
-WebSockets here (RFC 8441 isn't offered), so browsers use HTTP/1.1 for
-them; `accept` on an HTTP/2 stream sets a 400. No extensions
-(permessage-deflate) are negotiated.
+**Compression (permessage-deflate, RFC 7692)**, when
+`ServerConfig.ws_deflate` is set: `accept` takes the first
+permessage-deflate offer it can and answers it in
+Sec-WebSocket-Extensions; nothing changes for the handler.
+- **Negotiation.** An offer with an unknown parameter, a repeated one or
+  an invalid value is declined, and the next one considered. The answer
+  always says server_no_context_takeover: each message is coded on its
+  own, by the worker's coder, so a WebSocket holds no compressor state.
+  server_max_window_bits is honoured as offered (8 to 15: matches stay
+  within it), client_no_context_takeover agreed to. client_max_window_bits
+  isn't answered, so the decoder keeps the full 32 KiB window, which fits
+  any client.
+- **Receiving.** A message whose first frame sets RSV1 is compressed (RSV1
+  on a later fragment or a control frame closes with 1002). Its payload is
+  joined, up to `ws_max_message`, and decoded once whole, up to
+  `ws_max_message` again: past that the decoder stops and the core closes
+  with 1009, so a small payload can't make a large allocation. A payload
+  that isn't valid deflate closes with 1002. Unless the client agreed to
+  client_no_context_takeover, the decoder keeps the last 32 KiB of what the
+  client's compressed messages decoded to, in a 64 KiB buffer.
+- **Sending.** Text and binary messages are compressed (at level 1), and
+  sent as they are when that doesn't make them smaller; control frames
+  never are.
+
+The response hook sees status 101, the payload bytes sent (compressed, if
+they were), and `complete` if the handler returned 0 and the connection
+didn't fail. HTTP/2 has no WebSockets here (RFC 8441 isn't offered), so
+browsers use HTTP/1.1 for them; `accept` on an HTTP/2 stream sets a 400.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
@@ -76,7 +99,9 @@ from mojo_http.runtime.executor import exec_at
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+from mojo_http.compress import INFLATE_OK, INFLATE_TOO_LARGE
 from .buffer import ByteBuf
+from .compress import ws_deflate, ws_inflate
 from .parser import byte, eq_ignore_case, utf8_valid
 from .response import reason_phrase
 from .server import (
@@ -115,6 +140,8 @@ comptime _MAX_PROTOCOLS = 128
 """Subprotocols a client may offer."""
 comptime _TIMEOUT_REASON = "message timeout"
 comptime _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+comptime _WINDOW = 32768
+"""How far back a deflate match may reach: the decoder's dictionary."""
 comptime _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 
@@ -392,6 +419,181 @@ def _check(c: ConnPtr, req: Request) -> Int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# permessage-deflate's offer (RFC 7692, 5 and 7.1)
+# --------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct DeflateOffer(ImplicitlyCopyable, TrivialRegisterPassable):
+    """A permessage-deflate offer's parameters (RFC 7692, 7.1)."""
+
+    var server_no_context_takeover: Bool
+    var client_no_context_takeover: Bool
+    var server_max_window_bits: Int
+    """8 to 15, or 0 if not offered."""
+    var client_max_window_bits: Int
+    """8 to 15; 0 offered without a value; -1 not offered."""
+
+    @staticmethod
+    def none() -> Self:
+        return Self(False, False, 0, -1)
+
+
+@always_inline
+def _ows(p: Int, n: Int, i: Int) -> Int:
+    var k = i
+    while k < n and (_byte(p, k) == ord(" ") or _byte(p, k) == ord("\t")):
+        k += 1
+    return k
+
+
+@always_inline
+def _token_end(p: Int, n: Int, i: Int) -> Int:
+    var k = i
+    while k < n and _tchar(_byte(p, k)):
+        k += 1
+    return k
+
+
+def _is(p: Int, n: Int, name: StringSpan) -> Bool:
+    """Whether the `n` bytes at `p` are `name` (exactly: extension and
+    parameter names are compared as sent)."""
+    return _same_bytes(p, n, Int(name.unsafe_ptr()), name.byte_length())
+
+
+def _window_bits(v: List[UInt8]) -> Int:
+    """A window-bits value: 8 to 15 in decimal, no leading zero; else -1."""
+    if len(v) == 1 and v[0] >= UInt8(ord("8")) and v[0] <= UInt8(ord("9")):
+        return Int(v[0]) - ord("0")
+    if len(v) == 2 and v[0] == UInt8(ord("1")) and v[1] >= UInt8(ord("0")) and v[1] <= UInt8(ord("5")):
+        return 10 + Int(v[1]) - ord("0")
+    return -1
+
+
+def _deflate_element(p: Int, n: Int, mut offer: DeflateOffer) -> Bool:
+    """Whether the extension element in [p, p + n) is a permessage-deflate
+    offer the server can take, its parameters into `offer`. Declined
+    (7.1): a parameter not defined for an offer, one given twice, an
+    invalid value (a window outside 8-15, a value where none belongs), or
+    a malformed element."""
+    var i = _ows(p, n, 0)
+    var e = _token_end(p, n, i)
+    if not _is(p + i, e - i, "permessage-deflate"):
+        return False
+    var got = DeflateOffer.none()
+    var seen = 0
+    i = _ows(p, n, e)
+    while i < n:
+        if _byte(p, i) != ord(";"):
+            return False
+        i = _ows(p, n, i + 1)
+        var na = i
+        var ne = _token_end(p, n, i)
+        if ne == na:
+            return False
+        i = _ows(p, n, ne)
+        var has_value = False
+        var value = List[UInt8]()
+        if i < n and _byte(p, i) == ord("="):
+            has_value = True
+            i = _ows(p, n, i + 1)
+            if i < n and _byte(p, i) == ord('"'):
+                i += 1  # a quoted-string: its value is what it holds, unescaped
+                var closed = False
+                while i < n:
+                    var b = _byte(p, i)
+                    if b == ord("\\") and i + 1 < n:
+                        value.append(UInt8(_byte(p, i + 1)))
+                        i += 2
+                        continue
+                    i += 1
+                    if b == ord('"'):
+                        closed = True
+                        break
+                    value.append(UInt8(b))
+                if not closed:
+                    return False
+            else:
+                var ve = _token_end(p, n, i)
+                if ve == i:
+                    return False
+                for k in range(i, ve):
+                    value.append(UInt8(_byte(p, k)))
+                i = ve
+            i = _ows(p, n, i)
+        var k = -1
+        if _is(p + na, ne - na, "server_no_context_takeover"):
+            k = 0
+        elif _is(p + na, ne - na, "client_no_context_takeover"):
+            k = 1
+        elif _is(p + na, ne - na, "server_max_window_bits"):
+            k = 2
+        elif _is(p + na, ne - na, "client_max_window_bits"):
+            k = 3
+        if k < 0 or (seen >> k) & 1 != 0:
+            return False  # unknown, or repeated
+        seen |= 1 << k
+        if k == 0 or k == 1:
+            if has_value:
+                return False
+            if k == 0:
+                got.server_no_context_takeover = True
+            else:
+                got.client_no_context_takeover = True
+        elif k == 2:
+            got.server_max_window_bits = _window_bits(value) if has_value else -1
+            if got.server_max_window_bits < 0:
+                return False
+        else:
+            got.client_max_window_bits = _window_bits(value) if has_value else 0
+            if got.client_max_window_bits < 0:
+                return False
+    offer = got
+    return True
+
+
+def deflate_offer(p: Int, n: Int, mut offer: DeflateOffer) -> Bool:
+    """The first permessage-deflate offer the server can take among the
+    extensions a Sec-WebSocket-Extensions value lists (RFC 6455, 9.1;
+    commas inside a quoted-string don't separate): True, and its
+    parameters in `offer`; False if there's none."""
+    var i = 0
+    while i <= n:
+        var a = i
+        var quoted = False
+        while i < n:
+            var b = _byte(p, i)
+            if quoted:
+                if b == ord("\\"):
+                    i += 1
+                elif b == ord('"'):
+                    quoted = False
+            elif b == ord('"'):
+                quoted = True
+            elif b == ord(","):
+                break
+            i += 1
+        var e = min(i, n)
+        if _deflate_element(p + a, e - a, offer):
+            return True
+        i = e + 1
+    return False
+
+
+def _negotiate(req: Request, mut offer: DeflateOffer) -> Bool:
+    """The first permessage-deflate offer the server can take, across the
+    Sec-WebSocket-Extensions fields in order."""
+    for i in range(req.header_count()):
+        var nm = req.header_name(i)
+        if not eq_ignore_case(Int(nm.unsafe_ptr()), nm.byte_length(), "sec-websocket-extensions"):
+            continue
+        var v = req.header_value(i)
+        if deflate_offer(Int(v.unsafe_ptr()), v.byte_length(), offer):
+            return True
+    return False
+
+
 def _refuse(c: ConnPtr, code: Int):
     """Answer the handshake with `code` (sent when the handler returns)."""
     c[].status = code
@@ -455,6 +657,23 @@ struct _Ws(Movable):
     """Frames of the message under way."""
     var proto: ByteBuf
     """The subprotocol `accept` chose."""
+    var deflate: Bool
+    """permessage-deflate was agreed: a data message's first frame may set
+    RSV1 (compressed), and sends are compressed."""
+    var keep_window: Bool
+    """The client keeps its window between messages (it didn't offer
+    client_no_context_takeover), so the decoder keeps one too, in
+    `window`."""
+    var send_bits: Int
+    """The window our messages are coded for: the client's
+    server_max_window_bits, else 15."""
+    var zmsg: Bool
+    """The message being joined is compressed: its payload goes to `zin`."""
+    var zin: ByteBuf
+    """A compressed message's payload, decoded into `msg` once whole."""
+    var window: ByteBuf
+    """The end of what the client's compressed messages decoded to: up to
+    2 * _WINDOW bytes, the last _WINDOW the dictionary for the next."""
 
     def __init__(out self, max_message: Int):
         self.msg = ByteBuf(4096)
@@ -479,6 +698,12 @@ struct _Ws(Movable):
         self.msg_deadline = 0
         self.fragments = 0
         self.proto = ByteBuf(32)
+        self.deflate = False
+        self.keep_window = False
+        self.send_bits = 15
+        self.zmsg = False
+        self.zin = ByteBuf(0)
+        self.window = ByteBuf(0)
 
 
 comptime _WsPtr = Pointer[_Ws, MutUntrackedOrigin]
@@ -504,12 +729,12 @@ def ws_free(c: ConnPtr):
 # --------------------------------------------------------------------------
 
 
-def _frame(c: ConnPtr, op: Int, data: Int, n: Int):
-    """Queue an unmasked, unfragmented frame. Frames go into `stream_out`
-    whole and in order, so one appended while another is half sent can't
-    interleave with it."""
+def _frame(c: ConnPtr, op: Int, data: Int, n: Int, compressed: Bool = False):
+    """Queue an unmasked, unfragmented frame (RSV1 set if `compressed`).
+    Frames go into `stream_out` whole and in order, so one appended while
+    another is half sent can't interleave with it."""
     var o = Pointer(to=c[].stream_out)
-    o[].append_byte(UInt8(0x80 | op))
+    o[].append_byte(UInt8(0xC0 | op) if compressed else UInt8(0x80 | op))
     if n < 126:
         o[].append_byte(UInt8(n))
     elif n < 65536:
@@ -522,6 +747,19 @@ def _frame(c: ConnPtr, op: Int, data: Int, n: Int):
             o[].append_byte(UInt8((n >> (56 - 8 * i)) & 0xFF))
     if n > 0:
         o[].append(data, n)
+
+
+def _frame_deflated(c: ConnPtr, w: _WsPtr, op: Int, data: Int, n: Int) -> Int:
+    """Queue a data message compressed (RFC 7692, 7.2.1; RSV1 set), or as
+    it is (RSV1 clear, which a message may always be) when coding doesn't
+    make it smaller. The payload's length, as sent."""
+    var size = 0
+    var coded = ws_deflate(c, data, n, w[].send_bits, size)
+    if size < n:
+        _frame(c, op, coded, size, True)
+        return size
+    _frame(c, op, data, n)
+    return n
 
 
 def _queue_close(c: ConnPtr, w: _WsPtr, code: Int, reason: Int, n: Int):
@@ -672,8 +910,12 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
             var op = b0 & 0x0F
             var fin = (b0 & 0x80) != 0
             var n7 = b1 & 0x7F
-            if (b0 & 0x70) != 0 or (b1 & 0x80) == 0:
-                r = _fail(c, w, 1002)  # reserved bits (no extensions), or an unmasked client frame
+            var rsv = b0 & 0x70
+            # RSV1 marks a compressed message, on its first frame only
+            # (RFC 7692, 6): never on a continuation or a control frame.
+            var compressed = rsv == 0x40 and w[].deflate and (op == WS_TEXT or op == WS_BINARY)
+            if (rsv != 0 and not compressed) or (b1 & 0x80) == 0:
+                r = _fail(c, w, 1002)  # reserved bits, or an unmasked client frame
                 break
             if op >= 8:
                 if op > _OP_PONG or not fin or n7 > 125:
@@ -700,7 +942,11 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
                 for i in range(8):
                     length = (length << 8) | _byte(base, pos + 2 + i)
             if op < 8:
-                var have = w[].msg.readable() if op == 0 else 0
+                # A compressed message's payload is held to the limit too,
+                # and so is what it decodes to (`_inflate`).
+                var have = 0
+                if op == 0:
+                    have = w[].zin.readable() if w[].zmsg else w[].msg.readable()
                 if length > w[].max_message - have:
                     r = _fail(c, w, 1009)
                     break
@@ -711,6 +957,9 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
                 if op != 0:
                     w[].msg.clear()
                     w[].opcode = op
+                    w[].zmsg = compressed
+                    if compressed:
+                        w[].zin.clear()
             else:
                 w[].ctl.clear()
             var k = pos + hl
@@ -727,6 +976,10 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
                 var off = w[].ctl.end
                 w[].ctl.append(base + pos, take)
                 _unmask(w[].ctl.ptr() + off, take, w[].mask, w[].f_seen)
+            elif not discard and w[].zmsg:
+                var off = w[].zin.end
+                w[].zin.append(base + pos, take)
+                _unmask(w[].zin.ptr() + off, take, w[].mask, w[].f_seen)
             elif not discard:
                 var off = w[].msg.end
                 w[].msg.append(base + pos, take)
@@ -748,7 +1001,13 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
         w[].opcode = 0
         if discard:
             w[].msg.clear()
+            w[].zin.clear()
             continue
+        if w[].zmsg:
+            var code = _inflate(c, w)
+            if code != 0:
+                r = _fail(c, w, code)
+                break
         if kind == WS_TEXT and not utf8_valid(w[].msg.read_ptr(), w[].msg.readable()):
             r = _fail(c, w, 1007)
             break
@@ -757,6 +1016,53 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
     c[].raw_pos = pos
     _compact(c)
     return r
+
+
+def _inflate(c: ConnPtr, w: _WsPtr) -> Int:
+    """A compressed message's payload is whole in `zin`: decode it into
+    `msg` (RFC 7692, 7.2.2), at most `ws_max_message` bytes. 0, or the code
+    to close with: 1009 for a message that decodes past the limit (the
+    decoder stops there: a small payload can't make a large allocation),
+    1002 for a payload that isn't valid deflate."""
+    w[].msg.clear()
+    var n = w[].zin.readable()
+    if n == 0:
+        return 0  # no blocks at all: an empty message, as zlib's decoders take it
+    w[].zin.append_byte(0x00)
+    w[].zin.append_byte(0x00)
+    w[].zin.append_byte(0xFF)
+    w[].zin.append_byte(0xFF)
+    var dict = 0
+    var dict_len = 0
+    if w[].keep_window:
+        dict_len = min(w[].window.readable(), _WINDOW)
+        dict = w[].window.read_ptr() + w[].window.readable() - dict_len
+    var err = ws_inflate(c, w[].zin.read_ptr(), n + 4, w[].msg, w[].max_message, dict, dict_len)
+    w[].zin.clear()
+    if err == INFLATE_TOO_LARGE:
+        return 1009
+    if err != INFLATE_OK:
+        return 1002
+    if w[].keep_window:
+        _remember(w)
+    return 0
+
+
+def _remember(w: _WsPtr):
+    """Add the message just decoded to the window. It holds up to twice
+    _WINDOW, so that the bytes still in reach move down only once per
+    _WINDOW or so of messages."""
+    var m = w[].msg.readable()
+    var p = w[].msg.read_ptr()
+    if m >= _WINDOW:
+        w[].window.clear()
+        w[].window.append(p + m - _WINDOW, _WINDOW)
+        return
+    var keep = _WINDOW - m  # earlier bytes still in reach after this message
+    var have = w[].window.readable()
+    if have + m > 2 * _WINDOW and have > keep:
+        w[].window.consume(have - keep)
+    w[].window.append(p, m)
 
 
 # --------------------------------------------------------------------------
@@ -798,6 +1104,12 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         var w = _ws(c)
         if pn > 0:
             w[].proto.append(proto, pn)
+        var offer = DeflateOffer.none()
+        if cx[].config.ws_deflate and _negotiate(Request(h, g), offer):
+            w[].deflate = True
+            w[].keep_window = not offer.client_no_context_takeover
+            if offer.server_max_window_bits > 0:
+                w[].send_bits = offer.server_max_window_bits
         c[].status = 101
         c[].keep_alive = False
         c[].head_out = True
@@ -808,6 +1120,20 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         if pn > 0:
             c[].out.append_str("Sec-WebSocket-Protocol: ")
             c[].out.append(proto, pn)
+            c[].out.append_str("\r\n")
+        if w[].deflate:
+            # Our messages are each coded on their own, whatever the client
+            # asked (7.1.1.1 lets the server say so unasked). Its
+            # client_no_context_takeover is agreed to (the decoder then
+            # keeps no window), its server_max_window_bits honoured as
+            # offered. client_max_window_bits isn't answered: the decoder
+            # keeps the whole 32 KiB window, which suits any client (7.2.2).
+            c[].out.append_str("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover")
+            if offer.client_no_context_takeover:
+                c[].out.append_str("; client_no_context_takeover")
+            if offer.server_max_window_bits > 0:
+                c[].out.append_str("; server_max_window_bits=")
+                c[].out.append_int(offer.server_max_window_bits)
             c[].out.append_str("\r\n")
         c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
         c[].out.append_str("\r\n")
@@ -941,9 +1267,12 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
                 _queue_close(c, w, 1001, 0, 0)
                 _try_flush(c, w)
                 return ERR_CLOSED
-            _frame(c, op, data, n)
-            if op != _OP_PING:
-                c[].resp_bytes += n
+            if w[].deflate and op != _OP_PING:
+                c[].resp_bytes += _frame_deflated(c, w, op, data, n)
+            else:
+                _frame(c, op, data, n)
+                if op != _OP_PING:
+                    c[].resp_bytes += n
         w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
     c[].deadline = w[].send_deadline
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())

@@ -61,6 +61,10 @@ options:
   for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
 - **`--access-log`:** a line per request on standard output. Off by default;
   uvicorn's is on.
+- **`--ws-per-message-deflate`:** accept a WebSocket client's
+  permessage-deflate offer (`ServerConfig.ws_deflate`; [the
+  protocol](PROTOCOLS.md#compression-permessage-deflate-rfc-7692)). Off by
+  default; uvicorn's is on.
 - **`--loop auto|asyncio|uvloop`:** the event loop, as uvicorn's; `auto`,
   the default, is uvloop if it is installed. The server names the loop it
   runs on stderr.
@@ -371,9 +375,13 @@ ASGI 3.0, the HTTP and lifespan protocols:
     or a reason past 123 bytes raises `ValueError`). Returning closes with
     1000, an exception with 1011; the server then waits up to two seconds
     for the client's close.
-  - **Not offered:** WebSockets over HTTP/2 (RFC 8441), permessage-deflate,
-    and the denial-response extension (`websocket.http.response`), so a
-    refusal is always a bare 403.
+  - **Compression:** with `--ws-per-message-deflate`
+    (`ServerConfig.ws_deflate`), a client's permessage-deflate offer is
+    taken. The server decodes and codes the messages, so the application
+    sees the same messages either way.
+  - **Not offered:** WebSockets over HTTP/2 (RFC 8441), and the
+    denial-response extension (`websocket.http.response`), so a refusal
+    is always a bare 403.
 - **Lifespan** runs as in uvicorn's "auto" mode: an application that fails
   before completing startup is taken not to support it. Every event loop
   runs its own (with several loops, on a free-threaded CPython), and its
@@ -505,5 +513,6 @@ use a second core, and inline still matches it on one: at 64 connections,
 - **Several event loops in one process:** each runs the lifespan, so an
   application's startup runs once per loop. One that must run once per
   process (a migration, say) needs `loops=1`, or processes.
-- **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2, and no
-  compression ([above](#what-the-application-sees)).
+- **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2
+  ([above](#what-the-application-sees)). Compression is off unless
+  `--ws-per-message-deflate` is given.

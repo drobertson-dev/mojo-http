@@ -1,14 +1,19 @@
 #!/bin/sh
-# WebSocket conformance and behaviour (RFC 6455): tests/ws/ws_check.py
-# against tests/ws/ws_server.mojo, in cleartext and over TLS, each with a
-# second server for the drain check.
+# WebSocket conformance and behaviour (RFC 6455, and RFC 7692's
+# permessage-deflate): tests/ws/ws_check.py against tests/ws/ws_server.mojo
+# (with ws_deflate), in cleartext and over TLS, each with a second server
+# in the default configuration for the drain check.
 #
 #   pixi run ws-check            # everything
 #   pixi run ws-check close      # only checks containing "close"
 #   ASAN=1 pixi run ws-check     # servers built with AddressSanitizer
+#   WS_INTEROP_PYTHON=build/venv/bin/python pixi run ws-check
+#                                # and tests/ws/ws_interop.py (cleartext)
 #
-# The checker uses the Python standard library only. Logs:
-# build/conformance/logs.
+# The checker uses the Python standard library only. ws_interop.py needs
+# the `websockets` library, which isn't one of the project's dependencies:
+# WS_INTEROP_PYTHON names a Python that has it (its header says how to make
+# one). Logs: build/conformance/logs.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -61,7 +66,7 @@ for lane in plain tls; do
     drain=$CONF/ws-drain-$lane
     rm -f "$drain"
     # shellcheck disable=SC2086
-    MAIN=$(start "$LOGS/ws-server-$lane.log" $p - $tls_args)
+    MAIN=$(start "$LOGS/ws-server-$lane.log" --deflate $p - $tls_args)
     # shellcheck disable=SC2086
     DRAIN=$(start "$LOGS/ws-drain-$lane.log" $((p + 1)) "$drain" $tls_args)
     sleep 1
@@ -73,6 +78,16 @@ for lane in plain tls; do
         echo "FAIL ws_check.py ($lane):"
         grep '^FAIL' "$log" | sed 's/^/       /'
         failed=$((failed + 1))
+    fi
+    if [ $lane = plain ] && [ -n "${WS_INTEROP_PYTHON:-}" ] && [ -z "$FILTER" ]; then
+        log=$LOGS/ws-interop.log
+        if perl -e 'alarm 300; exec @ARGV' "$WS_INTEROP_PYTHON" -I tests/ws/ws_interop.py $p >"$log" 2>&1; then
+            printf 'ok   %-40s %s settings\n' "ws_interop.py (websockets)" "$(grep -c '^ok' "$log")"
+        else
+            echo "FAIL ws_interop.py:"
+            grep '^FAIL\|Error' "$log" | head -5 | sed 's/^/       /'
+            failed=$((failed + 1))
+        fi
     fi
     touch "$drain"
     kill "$MAIN" 2>/dev/null

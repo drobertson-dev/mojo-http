@@ -235,16 +235,19 @@ def contains_ignore_case(p: Int, n: Int, word: StringSpan) -> Bool:
 
 struct _Compressor(Movable):
     """A worker's gzip coder, a buffer swapped with each body it codes (so
-    no copy is made), and one a file's piece is read into."""
+    no copy is made), one a file's piece is read into, and one for a
+    WebSocket message's coded payload."""
 
     var gzip: Gzip
     var spare: ByteBuf
     var file_in: ByteBuf
+    var ws_out: ByteBuf
 
     def __init__(out self):
         self.gzip = Gzip(DEFAULT_LEVEL)
         self.spare = ByteBuf(4096)
         self.file_in = ByteBuf(0)
+        self.ws_out = ByteBuf(0)
 
 
 comptime _CompressorPtr = Pointer[_Compressor, MutUntrackedOrigin]
@@ -429,3 +432,30 @@ def compress_buffered(c: ConnPtr):
     swap(c[].resp_body, z[].spare)
     c[].resp_headers.append_str("Content-Encoding: gzip\r\n")
     _weaken_etag(c)
+
+
+# ------------------------------------- WebSockets' permessage-deflate
+
+
+comptime WS_LEVEL = DEFAULT_LEVEL
+"""The level WebSocket messages are coded at."""
+
+
+def ws_deflate(c: ConnPtr, src: Int, n: Int, window_bits: Int, mut size: Int) -> Int:
+    """The `n` bytes at `src` coded as a permessage-deflate payload (RFC
+    7692, 7.2.1): deflate blocks and a sync flush, its 00 00 FF FF
+    dropped, every match closer than 2^window_bits. Each message is coded
+    on its own, by the worker's coder (the server answers
+    server_no_context_takeover). The payload's address, in a buffer of the
+    worker's that the next coding reuses; `size` gets its length."""
+    var z = _compressor(c)
+    z[].ws_out.clear()
+    z[].gzip.deflater.set_level(WS_LEVEL)
+    z[].gzip.deflater.compress(src, n, z[].ws_out, final=False, window_bits=window_bits)
+    size = z[].ws_out.readable() - 4
+    return z[].ws_out.read_ptr()
+
+
+def ws_inflate(c: ConnPtr, src: Int, n: Int, mut out: ByteBuf, limit: Int, dict: Int, dict_len: Int) -> Int:
+    """`Inflater.inflate_message` by the worker's decoder."""
+    return _compressor(c)[].gzip.inflater.inflate_message(src, n, out, limit, dict, dict_len)

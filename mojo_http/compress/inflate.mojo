@@ -5,8 +5,15 @@ Canonical Huffman codes are decoded by counting the codes of each length,
 as zlib's puff does: compact, and every malformed stream is refused (an
 over-subscribed or incomplete code, a distance before the output's start,
 a length or distance code past the tables, a stored block whose lengths
-don't match). A bit at a time, so for checking and for small bodies, not
-for speed."""
+don't match). A bit at a time: 150 to 400 MB/s of output on an M4, from
+a 200-byte message to 64 KiB of text (zlib: 0.3 to 1.9 GB/s).
+The tables, and a dynamic block's code lengths as they're read, are the
+decoder's own, so decoding allocates nothing but output.
+
+`Inflater.inflate_message` decodes a WebSocket message's payload
+(permessage-deflate, RFC 7692): blocks up to the end of the input, with
+the last messages' output as a dictionary when the window is kept between
+messages."""
 
 from mojo_http.http.buffer import ByteBuf
 
@@ -29,10 +36,13 @@ struct _Huff(Movable):
     """Codes of each length, 0 to _MAXBITS."""
     var symbol: List[Int]
     """The symbols, in canonical order."""
+    var offs: List[Int]
+    """Where each length's symbols start in `symbol` (while building)."""
 
     def __init__(out self, n: Int):
         self.count = List[Int](length=_MAXBITS + 1, fill=0)
         self.symbol = List[Int](length=n, fill=0)
+        self.offs = List[Int](length=_MAXBITS + 1, fill=0)
 
     def build(mut self, lengths: List[Int], start: Int, n: Int) -> Int:
         """The code for the `n` lengths from `start`: 0 if complete, more if
@@ -50,14 +60,14 @@ struct _Huff(Movable):
             left -= self.count[k]
             if left < 0:
                 return left
-        var offs = List[Int](length=_MAXBITS + 1, fill=0)
+        self.offs[1] = 0
         for k in range(1, _MAXBITS):
-            offs[k + 1] = offs[k] + self.count[k]
+            self.offs[k + 1] = self.offs[k] + self.count[k]
         for s in range(n):
             var l = lengths[start + s]
             if l != 0:
-                self.symbol[offs[l]] = s
-                offs[l] += 1
+                self.symbol[self.offs[l]] = s
+                self.offs[l] += 1
         return left
 
 
@@ -127,7 +137,12 @@ def _stored(mut s: _In, mut out: ByteBuf, base: Int, limit: Int) -> Int:
     return INFLATE_OK
 
 
-def _codes(mut s: _In, mut out: ByteBuf, base: Int, limit: Int, lc: _Huff, dc: _Huff, t: DeflateCodes) -> Int:
+def _codes(
+    mut s: _In, mut out: ByteBuf, base: Int, limit: Int, lc: _Huff, dc: _Huff, t: DeflateCodes, dict: Int, dict_len: Int
+) -> Int:
+    """A Huffman-coded block's symbols. Distances may reach `dict_len`
+    bytes before the output's start, into the end of the `dict_len` bytes
+    at `dict`."""
     while True:
         var sym = _decode(s, lc)
         if sym < 0:
@@ -151,24 +166,48 @@ def _codes(mut s: _In, mut out: ByteBuf, base: Int, limit: Int, lc: _Huff, dc: _
             var dist = t.dist_base[ds] + _bits(s, t.dist_extra[ds])
             if s.err != 0:
                 return s.err
-            if dist > out.readable() - base:
-                return INFLATE_MALFORMED  # before the output's start
-            if out.readable() - base + len > limit:
+            var have = out.readable() - base
+            if dist > have + dict_len:
+                return INFLATE_MALFORMED  # before the output's start (and the dictionary's)
+            if have + len > limit:
                 return INFLATE_TOO_LARGE
             out.reserve(len)
             var dst = out.write_ptr()
             # Byte by byte, and through mutable pointers both: the copy
             # overlaps its source when len > dist.
             var q = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-            var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst - dist)
-            for k in range(len):
-                q[unsafe_offset=k] = p[unsafe_offset=k]
+            if dist <= have:
+                var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst - dist)
+                for k in range(len):
+                    q[unsafe_offset=k] = p[unsafe_offset=k]
+            else:
+                # From the dictionary's end, then on from the output's start.
+                var back = dist - have
+                var k0 = min(len, back)
+                var d = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=dict + dict_len - back)
+                for k in range(k0):
+                    q[unsafe_offset=k] = d[unsafe_offset=k]
+                var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst - have)
+                for k in range(k0, len):
+                    q[unsafe_offset=k] = p[unsafe_offset=k - k0]
             out.commit(len)
 
 
 def _dynamic(
-    mut s: _In, mut out: ByteBuf, base: Int, limit: Int, mut lc: _Huff, mut dc: _Huff, t: DeflateCodes
+    mut s: _In,
+    mut out: ByteBuf,
+    base: Int,
+    limit: Int,
+    mut lc: _Huff,
+    mut dc: _Huff,
+    t: DeflateCodes,
+    dict: Int,
+    dict_len: Int,
+    mut lengths: List[Int],
+    mut cl: _Huff,
 ) -> Int:
+    """A dynamic block: its codes (into `lc` and `dc`, read with `cl`; their
+    lengths in `lengths`, the decoder's scratch), then its symbols."""
     var nlen = _bits(s, 5) + 257
     var ndist = _bits(s, 5) + 1
     var ncode = _bits(s, 4) + 4
@@ -176,12 +215,12 @@ def _dynamic(
         return s.err
     if nlen > LITLEN_CODES or ndist > DIST_CODES:
         return INFLATE_MALFORMED
-    var lengths = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
+    for k in range(CODELEN_CODES):
+        lengths[k] = 0
     for k in range(ncode):
         lengths[t.codelen_order[k]] = _bits(s, 3)
     if s.err != 0:
         return s.err
-    var cl = _Huff(CODELEN_CODES)
     if cl.build(lengths, 0, CODELEN_CODES) != 0:
         return INFLATE_MALFORMED  # the code-length code must be complete
     for k in range(CODELEN_CODES):
@@ -221,7 +260,7 @@ def _dynamic(
     err = dc.build(lengths, nlen, ndist)
     if err < 0 or (err > 0 and ndist != dc.count[0] + dc.count[1]):
         return INFLATE_MALFORMED
-    return _codes(s, out, base, limit, lc, dc, t)
+    return _codes(s, out, base, limit, lc, dc, t, dict, dict_len)
 
 
 struct Inflater(Movable):
@@ -232,6 +271,9 @@ struct Inflater(Movable):
     var fixed_dist: _Huff
     var lit: _Huff
     var dist: _Huff
+    var codelen: _Huff
+    var lengths: List[Int]
+    """A dynamic block's code lengths, as they're read."""
 
     def __init__(out self):
         self.t = DeflateCodes()
@@ -239,6 +281,8 @@ struct Inflater(Movable):
         self.fixed_dist = _Huff(DIST_CODES)
         self.lit = _Huff(LITLEN_CODES)
         self.dist = _Huff(DIST_CODES)
+        self.codelen = _Huff(CODELEN_CODES)
+        self.lengths = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
         var lengths = List[Int](length=_FIXED_LITLEN, fill=0)
         for k in range(_FIXED_LITLEN):
             lengths[k] = 8 if k < 144 else (9 if k < 256 else (7 if k < 280 else 8))
@@ -262,9 +306,9 @@ struct Inflater(Movable):
             if kind == 0:
                 err = _stored(s, out, base, limit)
             elif kind == 1:
-                err = _codes(s, out, base, limit, self.fixed_lit, self.fixed_dist, self.t)
+                err = _codes(s, out, base, limit, self.fixed_lit, self.fixed_dist, self.t, 0, 0)
             elif kind == 2:
-                err = _dynamic(s, out, base, limit, self.lit, self.dist, self.t)
+                err = _dynamic(s, out, base, limit, self.lit, self.dist, self.t, 0, 0, self.lengths, self.codelen)
             else:
                 return INFLATE_MALFORMED
             if err != 0:
@@ -273,3 +317,36 @@ struct Inflater(Movable):
                 break
         used = s.pos
         return INFLATE_OK
+
+    def inflate_message(mut self, src: Int, n: Int, mut out: ByteBuf, limit: Int, dict: Int, dict_len: Int) -> Int:
+        """Decode a permessage-deflate payload (RFC 7692, 7.2.2) at `src`,
+        the receiver's 00 00 FF FF already appended (`n` bytes in all),
+        appending at most `limit` bytes to `out`. Blocks are decoded until
+        the input ends at the end of one; a final block (BFINAL, which
+        7.2.3.4 allows) ends the message there, as it ends zlib's stream.
+        Distances may reach into the `dict_len` bytes at `dict`: the end of
+        the earlier messages' output, when the window is kept between
+        them (at most 32 KiB matter). INFLATE_OK, or an INFLATE_ error
+        (INFLATE_TRUNCATED: the input ended inside a block)."""
+        var s = _In(src, n, 0, 0, 0, 0)
+        var base = out.readable()
+        while True:
+            var last = _bits(s, 1)
+            var kind = _bits(s, 2)
+            if s.err != 0:
+                return s.err
+            var err: Int
+            if kind == 0:
+                err = _stored(s, out, base, limit)
+            elif kind == 1:
+                err = _codes(s, out, base, limit, self.fixed_lit, self.fixed_dist, self.t, dict, dict_len)
+            elif kind == 2:
+                err = _dynamic(
+                    s, out, base, limit, self.lit, self.dist, self.t, dict, dict_len, self.lengths, self.codelen
+                )
+            else:
+                return INFLATE_MALFORMED
+            if err != 0:
+                return err
+            if last != 0 or (s.pos == s.n and s.bitcnt == 0):
+                return INFLATE_OK

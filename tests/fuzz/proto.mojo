@@ -983,6 +983,87 @@ def t_deflate_roundtrip(mut rng: Rng) raises -> Int:
     return 1
 
 
+def payload_of(data: List[UInt8], level: Int, bits: Int) -> List[UInt8]:
+    """`data` as the WebSocket server codes a message: a sync flush, its
+    00 00 FF FF left on."""
+    var d = Deflater(level)
+    var out = ByteBuf(256)
+    var p = exact_new(data)
+    d.compress(p, len(data), out, False, bits)
+    exact_free(p, len(data))
+    var b = List[UInt8]()
+    for i in range(out.start, out.end):
+        b.append(_at(out.ptr(), i))
+    return b^
+
+
+def inflate_message_seeds(mut rng: Rng) -> List[List[UInt8]]:
+    """Message payloads, their 00 00 FF FF dropped (the target appends it):
+    ours at several levels and windows, and RFC 7692's examples."""
+    var s = List[List[UInt8]]()
+    for level in [1, 6, 9]:
+        for bits in [8, 12, 15]:
+            var z = payload_of(sample_text(rng), level, bits)
+            for _ in range(4):
+                _ = z.pop()
+            s.append(z^)
+    for h in ["f248cdc9c90700", "f200110000", "000500faff48656c6c6f00", "f348cdc9c9070000", "f24805000000ffffcac9c90700", "00"]:
+        s.append(unhex(h))
+    return s^
+
+
+def t_inflate_message(data: List[UInt8], mut rng: Rng) raises -> Int:
+    """A payload with the receiver's 00 00 FF FF appended, decoded against
+    a dictionary of up to 32 KiB (the window kept between messages), the
+    input and the dictionary each in an allocation of exactly its length."""
+    var payload = data.copy()
+    for b in [0x00, 0x00, 0xFF, 0xFF]:
+        payload.append(UInt8(b))
+    var dn = 0 if rng.chance(30) else 1 + rng.below(32768)
+    var dict = List[UInt8](capacity=dn)
+    for _ in range(dn):
+        dict.append(rng.byte())
+    var p = exact_new(payload)
+    var dp = exact_new(dict)
+    var inf = Inflater()
+    var out = ByteBuf(64)
+    var limit = 1 << 20 if rng.chance(80) else rng.below(2000)
+    var r = inf.inflate_message(p, len(payload), out, limit, dp, dn)
+    exact_free(p, len(payload))
+    exact_free(dp, dn)
+    if r != INFLATE_OK and r != INFLATE_TRUNCATED and r != INFLATE_MALFORMED and r != INFLATE_TOO_LARGE:
+        fail(String("inflate_message returned ", r))
+    if out.end - out.start > limit:
+        fail(String("inflated ", out.end - out.start, " past the limit ", limit))
+    return 1 if r == INFLATE_OK else 2
+
+
+def t_message_roundtrip(mut rng: Rng) raises -> Int:
+    """Random text at a random level and window, as the server codes it:
+    the sync flush's 00 00 FF FF at the end, and the same bytes back
+    through `inflate_message`."""
+    var src = sample_text(rng)
+    var level = rng.below(10)
+    var bits = 8 + rng.below(8)
+    var z = payload_of(src, level, bits)
+    var n = len(z)
+    if n < 4 or z[n - 4] != 0 or z[n - 3] != 0 or z[n - 2] != 0xFF or z[n - 1] != 0xFF:
+        fail(String("no sync flush at the end: ", tohex(z)))
+    var p = exact_new(z)
+    var inf = Inflater()
+    var out = ByteBuf(64)
+    var r = inf.inflate_message(p, n, out, 1 << 22, 0, 0)
+    exact_free(p, n)
+    if r != INFLATE_OK:
+        fail(String("level-", level, " ", bits, "-bit payload refused: ", r, "\nsource: ", tohex(src), "\nstream: ", tohex(z)))
+    if out.end - out.start != len(src):
+        fail(String("inflated ", out.end - out.start, " bytes, sent ", len(src)))
+    for i in range(len(src)):
+        if _at(out.ptr(), out.start + i) != src[i]:
+            fail(String("byte ", i, " came back different"))
+    return 1
+
+
 # ------------------------------------------------------------ protobuf
 
 
@@ -1078,7 +1159,7 @@ def t_resp(data: List[UInt8], mut rng: Rng) raises -> Int:
 def usage():
     print("usage: proto TARGET ITERATIONS SEED")
     print("targets: h1 chunked hpack hpack-roundtrip qpack quic-frames quic-header quic-params h3-settings")
-    print("         hello inflate deflate-roundtrip proto resp")
+    print("         hello inflate deflate-roundtrip inflate-message message-roundtrip proto resp")
 
 
 def main() raises:
@@ -1122,13 +1203,15 @@ def main() raises:
         tokens = hello_tokens()
     elif target == "inflate":
         corpus = inflate_seeds(rng)
+    elif target == "inflate-message":
+        corpus = inflate_message_seeds(rng)
     elif target == "proto":
         corpus = proto_seeds()
         tokens = quic_tokens()
     elif target == "resp":
         corpus = resp_seeds()
         tokens = resp_tokens()
-    elif target == "hpack-roundtrip" or target == "deflate-roundtrip":
+    elif target == "hpack-roundtrip" or target == "deflate-roundtrip" or target == "message-roundtrip":
         generated = True
     elif target != "asan-control":
         usage()
@@ -1173,6 +1256,10 @@ def main() raises:
                 outcome = t_inflate(data, m.rng)
             elif target == "deflate-roundtrip":
                 outcome = t_deflate_roundtrip(m.rng)
+            elif target == "inflate-message":
+                outcome = t_inflate_message(data, m.rng)
+            elif target == "message-roundtrip":
+                outcome = t_message_roundtrip(m.rng)
             elif target == "proto":
                 outcome = t_proto(data, m.rng)
             elif target == "resp":

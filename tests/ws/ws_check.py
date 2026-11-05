@@ -1,22 +1,27 @@
 """WebSocket conformance and behaviour checks against tests/ws/ws_server.mojo
-(RFC 6455), through raw frames. Run by scripts/ws-check.sh.
+(RFC 6455, and RFC 7692's permessage-deflate), through raw frames. Run by
+scripts/ws-check.sh.
 
     python3 ws_check.py PORT [--tls] [--drain PORT FILE] [FILTER]
 
-Standard library only. Each check opens its own connection; frames sent are
-masked (as a client must) and frames received must be unmasked. With
+Standard library only (zlib is the client's deflate). Each check opens its
+own connection; frames sent are masked (as a client must) and frames
+received must be unmasked. The server at PORT runs with ws_deflate. With
 --drain, the drain check uses a second server, which shuts down when the
-check creates FILE.
+check creates FILE; it runs with the default configuration, which also
+shows compression off by default.
 """
 
 import base64
 import hashlib
 import os
+import random
 import socket
 import ssl
 import struct
 import sys
 import time
+import zlib
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 CHECKS = []
@@ -115,6 +120,7 @@ class Ws:
         self._need(h + n)
         p = self.buf[h : h + n]
         self.buf = self.buf[h + n :]
+        self.rsv = (b0 >> 4) & 7
         return (b0 & 0x80) != 0, b0 & 0x0F, p
 
     def read_message(self):
@@ -617,6 +623,368 @@ def fragments_over_the_cap(port):
     ws.s.sendall(b"".join(frames))  # 4097 frames
     ws.expect_close(1008)
     ws.close()
+
+
+# --------------------------------------------------- permessage-deflate (RFC 7692)
+
+TAIL = b"\x00\x00\xff\xff"
+
+
+def pmd(port, offer="permessage-deflate", path="/echo"):
+    """A WebSocket whose handshake offers `offer`."""
+    return Ws(port, path, extra="Sec-WebSocket-Extensions: %s\r\n" % offer)
+
+
+def compress_payload(comp, data):
+    """A message's payload as a client codes it (7.2.1): a sync flush, its
+    00 00 FF FF dropped. `comp` keeps its window between messages (context
+    takeover) unless the caller makes a new one."""
+    out = comp.compress(data) + comp.flush(zlib.Z_SYNC_FLUSH)
+    assert out.endswith(TAIL)
+    return out[:-4]
+
+
+def new_comp(bits=15):
+    return zlib.compressobj(6, zlib.DEFLATED, -bits)
+
+
+def send_compressed(ws, comp, data, op=2, pieces=1):
+    payload = compress_payload(comp, data)
+    if pieces <= 1:
+        ws.send_frame(op, payload, rsv=4)
+        return payload
+    step = max(1, len(payload) // pieces)
+    parts = [payload[i : i + step] for i in range(0, len(payload), step)] or [b""]
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        ws.send_frame(op if i == 0 else 0, part, fin=last, rsv=4 if i == 0 else 0)
+    return payload
+
+
+def strict_inflate(payload, bits):
+    """Decode a payload with a window of 2^bits, a byte of output per call:
+    zlib then checks every distance against what its window holds ("invalid
+    distance too far back")."""
+    d = zlib.decompressobj(wbits=-bits)
+    data = payload + TAIL
+    out = b""
+    while True:
+        chunk = d.decompress(data, 1)
+        out += chunk
+        data = d.unconsumed_tail
+        if not chunk and not data:
+            return out
+
+
+def read_echo(ws, bits=15):
+    """The next data message, decoded: (op, data, compressed). The server
+    codes each message on its own (server_no_context_takeover), so a new
+    decoder reads each."""
+    fin, op, p = ws.read_frame()
+    assert fin, "the server fragments"
+    if ws.rsv & 4:
+        return op, zlib.decompressobj(wbits=-bits).decompress(p + TAIL), True
+    assert ws.rsv == 0, ws.rsv
+    return op, p, False
+
+
+def text_stream(n, seed):
+    rnd = random.Random(seed)
+    words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho".split()
+    out = []
+    size = 0
+    while size < n:
+        w = rnd.choice(words) + ("\n" if rnd.random() < 0.1 else " ")
+        out.append(w)
+        size += len(w)
+    return "".join(out).encode()[:n]
+
+
+@check
+def deflate_negotiation(port):
+    base = "permessage-deflate; server_no_context_takeover"
+    cases = [
+        ("permessage-deflate", base),
+        ("permessage-deflate; client_max_window_bits", base),
+        ("permessage-deflate; server_no_context_takeover", base),
+        ("permessage-deflate; client_no_context_takeover", base + "; client_no_context_takeover"),
+        ("permessage-deflate; server_max_window_bits=10", base + "; server_max_window_bits=10"),
+        ('permessage-deflate; server_max_window_bits="9"', base + "; server_max_window_bits=9"),
+        (
+            "permessage-deflate; client_no_context_takeover; server_max_window_bits=15; client_max_window_bits=12",
+            base + "; client_no_context_takeover; server_max_window_bits=15",
+        ),
+        # A declined offer falls back to the next (7.1.3); others are passed over.
+        ("permessage-deflate; foo, permessage-deflate; client_no_context_takeover", base + "; client_no_context_takeover"),
+        ("x-webkit-deflate-frame, permessage-deflate", base),
+        # Declined, with nothing to fall back to: no extension.
+        ("permessage-deflate; server_max_window_bits=7", None),
+        ("permessage-deflate; server_max_window_bits", None),
+        ("permessage-deflate; client_max_window_bits=16", None),
+        ("permessage-deflate; client_no_context_takeover=1", None),
+        ("permessage-deflate; server_no_context_takeover; server_no_context_takeover", None),
+        ("x-webkit-deflate-frame", None),
+    ]
+    for offer, want in cases:
+        ws = pmd(port, offer)
+        assert ws.field("sec-websocket-extensions") == want, (offer, ws.fields)
+        ws.close()
+    # Offers in two fields, in order.
+    ws = Ws(port, extra="Sec-WebSocket-Extensions: x-foo\r\nSec-WebSocket-Extensions: permessage-deflate\r\n")
+    assert ws.field("sec-websocket-extensions") == base, ws.fields
+    ws.close()
+    # Without an offer, no answer; RSV1 is then a protocol error.
+    ws = Ws(port)
+    assert ws.field("sec-websocket-extensions") is None, ws.fields
+    ws.send_frame(1, compress_payload(new_comp(), b"hello"), rsv=4)
+    ws.expect_close(1002)
+    ws.close()
+
+
+@check
+def deflate_off_by_default(port):
+    # The drain server runs with the default configuration.
+    if not DRAIN_PORT:
+        return
+    ws = pmd(DRAIN_PORT)
+    assert ws.field("sec-websocket-extensions") is None, ws.fields
+    ws.send_frame(1, compress_payload(new_comp(), b"hello"), rsv=4)
+    ws.expect_close(1002)
+    ws.close()
+
+
+@check
+def deflate_echo_with_context_takeover(port):
+    # One client compressor for every message, so later messages refer
+    # back into earlier ones; the server decodes with the window it kept.
+    ws = pmd(port)
+    comp = new_comp()
+    stream = text_stream(600_000, 1)
+    sizes = [1, 10, 100, 1000, 5000, 20000, 40000, 63000, 3, 700]
+    at = 0
+    compressed = 0
+    for i, n in enumerate(sizes * 3):
+        data = stream[at : at + n]
+        at += n
+        op = 1 if i % 2 else 2
+        send_compressed(ws, comp, data, op)
+        got = read_echo(ws)
+        assert got[:2] == (op, data), (i, n, len(got[1]))
+        compressed += got[2]
+    assert compressed >= 20, compressed  # the larger echoes came back compressed
+    ws.close()
+
+
+@check
+def deflate_window_across_many_messages(port):
+    # Hundreds of messages, each repeating a piece from up to 32 KiB back
+    # in what the client sent before: the server's window must hold the
+    # right bytes as it slides.
+    rnd = random.Random(7)
+    ws = pmd(port)
+    comp = new_comp()
+    history = b""
+    pending = []
+    for i in range(400):
+        fresh = bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 200)))
+        piece = b""
+        if len(history) > 1000:
+            back = rnd.randint(300, min(len(history), 32700))
+            piece = history[len(history) - back : len(history) - back + rnd.randint(50, 250)]
+        data = fresh + piece + fresh[:20]
+        send_compressed(ws, comp, data, 2)
+        history += data
+        pending.append(data)
+        if len(pending) == 20:
+            for want in pending:
+                assert read_echo(ws)[:2] == (2, want), i
+            pending = []
+    for want in pending:
+        assert read_echo(ws)[:2] == (2, want)
+    ws.close()
+
+
+@check
+def deflate_client_no_context_takeover(port):
+    ws = pmd(port, "permessage-deflate; client_no_context_takeover")
+    assert "client_no_context_takeover" in ws.field("sec-websocket-extensions"), ws.fields
+    for i in range(20):
+        data = text_stream(3000 + i, 2)
+        send_compressed(ws, new_comp(), data, 1)  # a new compressor each time
+        assert read_echo(ws)[:2] == (1, data), i
+    ws.close()
+
+
+@check
+def deflate_fragmented_with_ping_between(port):
+    ws = pmd(port)
+    comp = new_comp()
+    data = text_stream(20000, 3)
+    payload = compress_payload(comp, data)
+    third = len(payload) // 3
+    ws.send_frame(1, payload[:third], fin=False, rsv=4)  # RSV1 on the first frame only
+    ws.send_frame(9, b"ping!")
+    ws.send_frame(0, payload[third : 2 * third], fin=False)
+    ws.send_frame(0, b"", fin=False)  # an empty fragment
+    ws.send_frame(0, payload[2 * third :])
+    fin, op, p = ws.read_frame()
+    assert (op, p, ws.rsv) == (10, b"ping!", 0), (op, p, ws.rsv)  # control frames: never compressed
+    assert read_echo(ws)[:2] == (1, data)
+    # Many small fragments, then a message after it on the same window.
+    send_compressed(ws, comp, data[:5000], 2, pieces=50)
+    assert read_echo(ws)[:2] == (2, data[:5000])
+    send_compressed(ws, comp, data[:5000], 2)
+    assert read_echo(ws)[:2] == (2, data[:5000])
+    ws.close()
+
+
+@check
+def deflate_uncompressed_messages_between(port):
+    # A message may always go uncompressed (RSV1 clear); it isn't part of
+    # the window, which carries on from the last compressed one.
+    ws = pmd(port)
+    comp = new_comp()
+    a = text_stream(4000, 4)
+    send_compressed(ws, comp, a, 1)
+    assert read_echo(ws)[:2] == (1, a)
+    ws.send_frame(2, b"plain bytes " * 50)
+    assert read_echo(ws)[:2] == (2, b"plain bytes " * 50)
+    send_compressed(ws, comp, a, 1)  # all matches into the first message
+    assert read_echo(ws)[:2] == (1, a)
+    ws.close()
+
+
+@check
+def deflate_small_and_empty_messages(port):
+    ws = pmd(port)
+    comp = new_comp()
+    # Too short to get smaller: the echo goes uncompressed.
+    send_compressed(ws, comp, b"hi", 1)
+    assert read_echo(ws) == (1, b"hi", False)
+    # The empty message: one byte (an empty stored block's header, 7.2.3.6),
+    # or no payload at all, as zlib-based decoders take it.
+    send_compressed(ws, comp, b"", 2)
+    assert read_echo(ws)[:2] == (2, b"")
+    ws.send_frame(2, b"", rsv=4)
+    assert read_echo(ws)[:2] == (2, b"")
+    # A text that compresses: the echo has RSV1 set.
+    big = b"0123456789" * 100
+    send_compressed(ws, comp, big, 1)
+    assert read_echo(ws) == (1, big, True)
+    ws.close()
+
+
+@check
+def deflate_bfinal_message(port):
+    # 7.2.3.4: a message coded as a whole stream (BFINAL set), then an
+    # empty block's header; and one with nothing after the final block.
+    ws = pmd(port, "permessage-deflate; client_no_context_takeover")
+    data = text_stream(2000, 5)
+    c = new_comp()
+    whole = c.compress(data) + c.flush(zlib.Z_FINISH)
+    ws.send_frame(1, whole + b"\x00", rsv=4)
+    assert read_echo(ws)[:2] == (1, data)
+    ws.send_frame(1, whole, rsv=4)
+    assert read_echo(ws)[:2] == (1, data)
+    ws.close()
+
+
+@check
+def deflate_rfc_frames(port):
+    # 7.2.3.1's payload in one frame, then in two; 7.2.3.3's stored block;
+    # 7.2.3.2's second "Hello", coded against the first.
+    ws = pmd(port)
+    ws.send_frame(1, bytes.fromhex("f248cdc9c90700"), rsv=4)
+    assert read_echo(ws)[:2] == (1, b"Hello")
+    ws.send_frame(1, bytes.fromhex("f248cd"), fin=False, rsv=4)
+    ws.send_frame(0, bytes.fromhex("c9c90700"))
+    assert read_echo(ws)[:2] == (1, b"Hello")
+    ws.send_frame(1, bytes.fromhex("000500faff48656c6c6f00"), rsv=4)
+    assert read_echo(ws)[:2] == (1, b"Hello")
+    ws.send_frame(1, bytes.fromhex("f200110000"), rsv=4)
+    assert read_echo(ws)[:2] == (1, b"Hello")
+    ws.close()
+
+
+@check
+def deflate_server_max_window_bits(port):
+    # The server's matches stay inside the window the client asked for: a
+    # decoder with that window, checking every distance, reads its echoes.
+    noise = bytes(random.Random(3).getrandbits(8) for _ in range(1500))
+    for bits in (8, 9, 12):
+        ws = pmd(port, "permessage-deflate; server_max_window_bits=%d" % bits)
+        want = "permessage-deflate; server_no_context_takeover; server_max_window_bits=%d" % bits
+        assert ws.field("sec-websocket-extensions") == want, ws.fields
+        comp = new_comp()
+        packed = 0
+        for data in [b"abcdefgh" * 300, noise + noise, text_stream(9000, bits), noise[:200] * 12]:
+            send_compressed(ws, comp, data, 2)
+            fin, op, p = ws.read_frame()
+            packed += ws.rsv == 4
+            got = strict_inflate(p, bits) if ws.rsv & 4 else p
+            assert (op, got) == (2, data), (bits, len(data))
+        assert packed >= 3, (bits, packed)
+        ws.close()
+
+
+@check
+def deflate_bomb_closes_1009(port):
+    # 4 MiB of zeros in about 4 KiB: the decoder stops at the 64 KiB limit.
+    ws = pmd(port)
+    t = time.time()
+    ws.send_frame(2, compress_payload(new_comp(), b"\x00" * (4 << 20)), rsv=4)
+    ws.expect_close(1009)
+    assert time.time() - t < 2.0, time.time() - t
+    ws.close()
+    # Just over the limit once decoded, the same; exactly at it, fine.
+    ws = pmd(port)
+    ws.send_frame(1, compress_payload(new_comp(), b"a" * (64 * 1024 + 1)), rsv=4)
+    ws.expect_close(1009)
+    ws.close()
+    ws = pmd(port)
+    ws.send_frame(1, compress_payload(new_comp(), b"a" * (64 * 1024)), rsv=4)
+    assert read_echo(ws)[:2] == (1, b"a" * (64 * 1024))
+    ws.close()
+    # A compressed payload itself over the limit, in fragments.
+    ws = pmd(port)
+    noise = os.urandom(40000)
+    ws.send_frame(2, noise, fin=False, rsv=4)
+    ws.send_frame(0, noise)
+    ws.expect_close(1009)
+    ws.close()
+
+
+@check
+def deflate_protocol_errors(port):
+    def run(code, send, offer="permessage-deflate"):
+        ws = pmd(port, offer)
+        send(ws)
+        ws.expect_close(code)
+        ws.close()
+
+    payload = compress_payload(new_comp(), text_stream(3000, 6))
+    # RSV1 on a continuation frame, on control frames; RSV2 and RSV3 still reserved.
+    run(1002, lambda ws: (ws.send_frame(1, payload[:10], fin=False, rsv=4), ws.send_frame(0, payload[10:], rsv=4)))
+    run(1002, lambda ws: ws.send_frame(9, b"x", rsv=4))
+    run(1002, lambda ws: ws.send_frame(8, struct.pack("!H", 1000), rsv=4))
+    run(1002, lambda ws: ws.send_frame(1, payload, rsv=6))
+    run(1002, lambda ws: ws.send_frame(1, payload, rsv=2))
+    # Not deflate: block type 3; cut short; a distance before the start
+    # (7.2.3.2's second "Hello" on its own).
+    run(1002, lambda ws: ws.send_frame(2, b"\xff\xff\xff", rsv=4))
+    run(1002, lambda ws: ws.send_frame(2, payload[: len(payload) // 2], rsv=4))
+    run(1002, lambda ws: ws.send_frame(2, bytes.fromhex("f200110000"), rsv=4))
+
+    # Under client_no_context_takeover the window isn't kept between messages.
+    def second_hello(ws):
+        ws.send_frame(1, bytes.fromhex("f248cdc9c90700"), rsv=4)
+        assert read_echo(ws)[:2] == (1, b"Hello")
+        ws.send_frame(1, bytes.fromhex("f200110000"), rsv=4)
+
+    run(1002, second_hello, "permessage-deflate; client_no_context_takeover")
+    # Decoded text must be UTF-8.
+    bad = b"ok \xce\xba\xe1\xbd\xb9\xed\xa0\x80"
+    run(1007, lambda ws: ws.send_frame(1, compress_payload(new_comp(), bad), rsv=4))
 
 
 # ------------------------------------------------------------------- draining

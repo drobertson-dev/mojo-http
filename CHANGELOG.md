@@ -104,6 +104,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `WebSocket.check()` (the handshake's verdict before accepting),
   `offered()` (the subprotocols offered) and `end_code()` (how it ended,
   the core's own close codes included).
+- permessage-deflate (RFC 7692), off by default (`ServerConfig.ws_deflate`;
+  the ASGI launcher's `--ws-per-message-deflate`). Offers are negotiated as
+  7.1 says, the client's window is kept between messages, and the
+  server's messages are each coded on its own, within the window the
+  client asked for. A compressed message is held to `ws_max_message` once
+  decoded, the decoder stopping there. Checked with zlib, the `websockets`
+  library and the Autobahn testsuite.
 
 **Applications**
 - An `App` interface bound at compile time, with synchronous handlers and
