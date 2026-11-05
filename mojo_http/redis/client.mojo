@@ -1056,7 +1056,9 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
     if c[].state == _C_DEAD or not c[].stream.is_valid():
         return 0
     var s = src_at(c[].stream.src)
-    var pending = len(c[].out) - c[].out_sent > 0
+    # Over TLS, what waits for the socket is the session's records (what
+    # isn't sealed yet waits for the handshake).
+    var pending = tls_out_len(c[].tls) > 0 if c[].tls != 0 else len(c[].out) - c[].out_sent > 0
     var more = s[].readable or (pending and s[].writable) or c[].sent < len(c[].queue) or _idle_end(c)
     if more:
         if io_budget_yield(Int(ex)):

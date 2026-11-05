@@ -283,6 +283,13 @@ def check_prefix(name: StringSpan, got: StringSpan, want: StringSpan) -> Int:
     return 1
 
 
+__async def tls_in_use(db_addr: Int, dest: Int) -> Int:
+    var o = __await db_at(db_addr)[].query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+    rec(dest, o^)
+    close_db(db_addr)
+    return 0
+
+
 def run_who(url: String, want: String) raises -> Int:
     var db = Postgres(url, max_conns=2)
     var out = List[String]()
@@ -472,6 +479,33 @@ def main() raises:
     bad += run_who(String("postgres://md5user:wrong@", hp, "/benchmark"), String("failed ", ERR_PG, " 28P01"))
     bad += run_who(String("postgres://bench:bench@", hp, "/no_such_db"), String("failed ", ERR_PG, " 3D000"))
     bad += run_who(String("postgres://bench:bench@127.0.0.1:1/benchmark"), String("failed ", ERR_PG_CONNECT, " "))
+
+    # TLS (PG_TLS_PORT: a second server with ssl=on, tests/tls/data's
+    # certificate for example.test): sslmode as libpq's.
+    var tls_port = getenv("PG_TLS_PORT")
+    if tls_port.byte_length() > 0:
+        var th = String("postgres://bench:bench@127.0.0.1:", tls_port, "/benchmark")
+        var ca = String("tests/tls/data/test_ecdsa_cert.pem")
+        bad += run_who(String(th, "?sslmode=require"), "1|bench|SELECT 1")
+        bad += run_who(th.copy(), "1|bench|SELECT 1")  # prefer, the default: TLS here
+        bad += run_who(String(th, "?sslmode=verify-ca&sslrootcert=", ca), "1|bench|SELECT 1")
+        bad += run_who(String(th, "?sslmode=verify-full&sslrootcert=", ca), String("failed ", ERR_PG_CONNECT, " "))
+        bad += run_who(String(th, "?sslmode=verify-ca"), String("failed ", ERR_PG_CONNECT, " "))
+        bad += run_who(String("postgres://bench:bench@", hp, "/benchmark?sslmode=require"), String("failed ", ERR_PG_CONNECT, " "))
+        var dbt = Postgres(String(th, "?sslmode=require"), max_conns=2)
+        var outt = List[String]()
+        var rtt = Runtime()
+        _ = rtt.block_on(tls_in_use(Int(Pointer(to=dbt)), Int(Pointer(to=outt))))
+        _ = rtt^
+        bad += check("TLS: the server sees it", outt[0] if len(outt) > 0 else String("nothing"), "1|t|SELECT 1")
+        _ = dbt^
+        var dbm = Postgres(String(th, "?sslmode=verify-ca&sslrootcert=", ca), max_conns=4)
+        var tc = List[Int](length=3, fill=0)
+        var rtm = Runtime()
+        _ = rtm.block_on(many(Int(Pointer(to=dbm)), 500, Int(Pointer(to=tc))))
+        _ = rtm^
+        bad += check("TLS: 500 queries at once", String(tc[0], " ok, ", tc[1], " bad"), "500 ok, 0 bad")
+        _ = dbm^
 
     # Handlers that query, on two workers; then a graceful shutdown that
     # doesn't wait out its grace period for the pools.

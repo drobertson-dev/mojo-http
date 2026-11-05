@@ -111,8 +111,8 @@ In order:
    `mojo_http.redis` and `mojo_http.cache`, and the fixed-rate latency
    profiles: every HttpArena profile (it has dropped its streaming gRPC
    ones), across three entries (bench/httparena/README.md). Left:
-   TLS to PostgreSQL, Redis and upstreams (gRPC's streaming calls,
-   compression and deadlines are in since 2026-11-04).
+   TLS to upstreams (gRPC's streaming calls, compression and deadlines,
+   and TLS to PostgreSQL and Redis, are in since 2026-11-04).
 5. **Hardening: under way.** `pixi run alloc-census` counts the heap
    allocations a request costs in steady state, by protocol
    (bench/README.md, "Allocations per request"): none on HTTP/1.1 and

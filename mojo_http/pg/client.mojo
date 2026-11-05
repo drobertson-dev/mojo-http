@@ -38,9 +38,21 @@ On a graceful stop (`HttpServer.shutdown`) each connection closes once it
 has nothing outstanding; `stop` closes them at once. `close()` closes the
 calling worker's connections, as when a test is done with the handle.
 
-Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo). Not
-done yet: TLS to the server, Unix sockets, COPY, LISTEN/NOTIFY,
-transactions over several statements, binary formats, cancel requests.
+Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo).
+
+TLS as libpq's `sslmode` says: `prefer` (the default) asks for it
+(SSLRequest) and goes on in plain text if the server says no; `require`
+insists, unverified (or the chain checked, given `sslrootcert`);
+`verify-ca` checks the chain, `verify-full` the chain and the host;
+`disable` and `allow` don't ask. TLS 1.3 with ALPN "postgresql" (as
+PostgreSQL 17's direct negotiation wants), by the outbound client's
+sessions (mojo_http/tls/client.mojo); roots from `sslrootcert`, else the
+system's. Bytes after the server's 'S' are refused (they'd be plain text
+pretending to be inside TLS).
+
+Not done yet: Unix sockets, COPY, LISTEN/NOTIFY, transactions over several
+statements, binary formats, cancel requests, client certificates, direct
+TLS (`sslnegotiation=direct`).
 
 The frames of the awaiting functions hold Ints only (the async envelope,
 docs/ASYNC-ENVELOPE.md); the work is in `@no_inline` helpers over heap
@@ -53,11 +65,30 @@ from std.ffi import c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 
+from mojo_http.client.client import _ip_bytes
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
 from mojo_http.platform.tls import pthread_key_t
+from mojo_http.tls.client import (
+    VERIFY_CA,
+    VERIFY_FULL,
+    VERIFY_NONE,
+    tls_client_free,
+    tls_client_new,
+    tls_code,
+    tls_open,
+    tls_out,
+    tls_out_len,
+    tls_received,
+    tls_room,
+    tls_room_len,
+    tls_seal,
+    tls_sent_part,
+    tls_why,
+)
+from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
@@ -175,6 +206,14 @@ def _unescape(s: StringSpan) raises -> String:
     return String(from_utf8=Span(out))
 
 
+comptime SSL_DISABLE = 0
+comptime SSL_ALLOW = 1
+comptime SSL_PREFER = 2
+comptime SSL_REQUIRE = 3
+comptime SSL_VERIFY_CA = 4
+comptime SSL_VERIFY_FULL = 5
+
+
 struct PgConfig(Copyable, Movable):
     var host: String
     var port: Int
@@ -190,6 +229,10 @@ struct PgConfig(Copyable, Movable):
     """Bytes of rows one query may return."""
     var statement_cache: Int
     """Prepared statements per worker (names kept on each connection)."""
+    var sslmode: Int
+    """SSL_PREFER by default, as libpq's."""
+    var sslrootcert: String
+    """The roots to verify the server against ("": the system's)."""
 
     def __init__(out self):
         self.host = String("localhost")
@@ -202,15 +245,16 @@ struct PgConfig(Copyable, Movable):
         self.max_conns = 16
         self.max_result = 64 * 1024 * 1024
         self.statement_cache = 256
+        self.sslmode = SSL_PREFER
+        self.sslrootcert = String()
 
     @staticmethod
     def parse(url: StringSpan) raises -> PgConfig:
         """`postgres://user:password@host:port/database?params`, or
         `postgresql://`: user, password and database percent-decoded; IPv6
         hosts in brackets; `application_name` and `connect_timeout`
-        (seconds) among the params. `sslmode` may be `disable`, `allow` or
-        `prefer` (TLS isn't done yet, so those are plain); anything
-        stricter is refused rather than quietly ignored."""
+        (seconds) among the params; `sslmode` (disable, allow, prefer,
+        require, verify-ca, verify-full) and `sslrootcert` as libpq's."""
         var c = PgConfig()
         var text = String(url)
         var start: Int
@@ -278,8 +322,22 @@ struct PgConfig(Copyable, Movable):
                 elif key == "connect_timeout":
                     c.connect_timeout_ms = max(Int(value), 1) * 1000
                 elif key == "sslmode":
-                    if value != "disable" and value != "allow" and value != "prefer":
-                        raise Error(String("postgres URL: sslmode=", value, " needs TLS, which isn't supported yet"))
+                    if value == "disable":
+                        c.sslmode = SSL_DISABLE
+                    elif value == "allow":
+                        c.sslmode = SSL_ALLOW
+                    elif value == "prefer":
+                        c.sslmode = SSL_PREFER
+                    elif value == "require":
+                        c.sslmode = SSL_REQUIRE
+                    elif value == "verify-ca":
+                        c.sslmode = SSL_VERIFY_CA
+                    elif value == "verify-full":
+                        c.sslmode = SSL_VERIFY_FULL
+                    else:
+                        raise Error(String("postgres URL: sslmode=", value, " (disable, allow, prefer, require, verify-ca or verify-full)"))
+                elif key == "sslrootcert":
+                    c.sslrootcert = value
                 elif key == "user":
                     c.user = value
                 elif key == "password":
@@ -300,11 +358,15 @@ struct _Shared(Movable):
     var refs: Atomic[Int]
     var key: pthread_key_t
     var config: PgConfig
+    var trust: TrustStore
+    """The roots TLS connections are verified against (loaded once, for
+    the modes that verify)."""
 
-    def __init__(out self, var config: PgConfig, key: pthread_key_t):
+    def __init__(out self, var config: PgConfig, key: pthread_key_t, trust: TrustStore):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
+        self.trust = trust
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -651,6 +713,8 @@ comptime _C_CONNECT = 1
 comptime _C_STARTUP = 2
 comptime _C_READY = 3
 comptime _C_DEAD = 4
+comptime _C_SSL = 5
+"""SSLRequest sent: the server's one-byte answer is due."""
 
 comptime _MAX_CONNECTING = 4
 """Connections a worker opens at once."""
@@ -691,6 +755,8 @@ struct _Conn(Movable):
     """Why it died."""
     var was_ready: Bool
     var counted_connecting: Bool
+    var tls: Int
+    """The connection's TLS session, or 0."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -720,6 +786,7 @@ struct _Conn(Movable):
         self.message = String()
         self.was_ready = False
         self.counted_connecting = True
+        self.tls = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -828,6 +895,9 @@ def _die(addr: Int, code: Int, var message: String):
     c[].message = message.copy()
     if c[].stream.is_valid():
         c[].stream.close()
+    if c[].tls != 0:
+        tls_client_free(c[].tls)
+        c[].tls = 0
     if c[].lookup != 0:
         release_lookup(c[].lookup)
         c[].lookup = 0
@@ -929,8 +999,14 @@ def _conn_connected(addr: Int, result: ConnectResult):
         return
     if result.ok():
         c[].stream = result.stream
-        c[].state = _C_STARTUP
         ref cfg = _worker(c[].worker)[].config
+        if cfg.sslmode >= SSL_PREFER:
+            # SSLRequest: length 8, code 80877103 (1234.5679).
+            for b in [0, 0, 0, 8, 4, 210, 22, 47]:
+                c[].ctl.append(UInt8(b))
+            c[].state = _C_SSL
+            return
+        c[].state = _C_STARTUP
         put_startup(c[].ctl, cfg.user, cfg.database, cfg.application)
     elif result.err == ERR_CANCELLED:
         _die(addr, ERR_CANCELLED, "the worker stopped")
@@ -979,7 +1055,10 @@ def _encode(c: _ConnPtr):
 
 
 def _pending(c: _ConnPtr) -> Int:
-    """Bytes waiting to be written."""
+    """Bytes waiting to be written (over TLS, the session's records: what
+    isn't sealed yet waits for the handshake, not for the socket)."""
+    if c[].tls != 0:
+        return tls_out_len(c[].tls)
     if c[].state == _C_READY:
         return len(c[].out) - c[].out_sent
     return len(c[].ctl) - c[].out_sent
@@ -989,6 +1068,8 @@ def _flush(addr: Int) -> Bool:
     """Write what can be written now; False if the connection died."""
     var c = _conn(addr)
     var s = src_at(c[].stream.src)
+    if c[].tls != 0:
+        return _flush_tls(addr)
     while _pending(c) > 0 and s[].writable:
         var base = Int(c[].out.unsafe_ptr()) if c[].state == _C_READY else Int(c[].ctl.unsafe_ptr())
         var want = _pending(c)
@@ -1010,6 +1091,41 @@ def _flush(addr: Int) -> Bool:
         else:
             c[].ctl.clear()
         c[].out_sent = 0
+    return True
+
+
+def _flush_tls(addr: Int) -> Bool:
+    """Over TLS: what's to send sealed (once the handshake is done), then
+    the session's records written."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
+    if tls_open(c[].tls):
+        var ready = c[].state == _C_READY
+        var n = len(c[].out) if ready else len(c[].ctl)
+        if n > 0:
+            var base = Int(c[].out.unsafe_ptr()) if ready else Int(c[].ctl.unsafe_ptr())
+            if not tls_seal(c[].tls, base, n):
+                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
+                return False
+            if ready:
+                c[].out.clear()
+            else:
+                c[].ctl.clear()
+            c[].out_sent = 0
+    while tls_out_len(c[].tls) > 0 and s[].writable:
+        var want = tls_out_len(c[].tls)
+        var n = sys_send(Int32(s[].fd), tls_out(c[].tls), want)
+        if n >= 0:
+            if n < want and not s[].hup and not s[].err:
+                s[].writable = False
+            tls_sent_part(c[].tls, n)
+        else:
+            var e = Int(errno())
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("writing to the database failed (errno ", e, ")"))
+                return False
     return True
 
 
@@ -1037,12 +1153,26 @@ def _fill(addr: Int) -> Int:
         if cap - live < _ROOM // 4:
             c[].inbuf.resize(max(cap * 2, live + _ROOM), 0)
     var room = len(c[].inbuf) - c[].in_end
-    var n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
-    if n > 0:
-        if n < room and not s[].hup and not s[].err:
-            s[].readable = False
-        c[].in_end += n
-        return n
+    var n: Int
+    if c[].tls != 0:
+        # Records into the session; what they carry, into `inbuf`.
+        room = tls_room_len(c[].tls)
+        n = sys_recv(Int32(s[].fd), tls_room(c[].tls), room)
+        if n > 0:
+            if n < room and not s[].hup and not s[].err:
+                s[].readable = False
+            var before = c[].in_end
+            if tls_received(c[].tls, n, c[].inbuf, c[].in_end) != 0:
+                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
+                return -1
+            return max(c[].in_end - before, 1)  # a handshake record counts as progress
+    else:
+        n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
+        if n > 0:
+            if n < room and not s[].hup and not s[].err:
+                s[].readable = False
+            c[].in_end += n
+            return n
     if n == 0:
         _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, "the database closed the connection")
         return -1
@@ -1056,9 +1186,48 @@ def _fill(addr: Int) -> Int:
     return -1
 
 
+def _ssl_answer(addr: Int) -> Bool:
+    """The server's answer to SSLRequest: 'S' starts TLS, 'N' goes on in
+    plain text (`prefer` only); then the StartupMessage. False if the
+    connection died."""
+    var c = _conn(addr)
+    ref cfg = _worker(c[].worker)[].config
+    var b = Int(c[].inbuf[c[].in_start])
+    c[].in_start += 1
+    if b == 83:  # 'S'
+        if c[].in_end > c[].in_start:
+            _die(addr, ERR_PG_PROTOCOL, "the database sent bytes after accepting TLS, before it")
+            return False
+        var mode = VERIFY_NONE
+        if cfg.sslmode == SSL_VERIFY_FULL:
+            mode = VERIFY_FULL
+        elif cfg.sslmode == SSL_VERIFY_CA or (cfg.sslmode == SSL_REQUIRE and cfg.sslrootcert.byte_length() > 0):
+            mode = VERIFY_CA
+        var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
+        c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="postgresql", verify=mode)
+        if tls_code(c[].tls) != 0:
+            _die(addr, ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
+            return False
+    elif b == 78:  # 'N'
+        if cfg.sslmode > SSL_PREFER:
+            _die(addr, ERR_PG_CONNECT, "the database doesn't do TLS, which sslmode requires")
+            return False
+    else:
+        _die(addr, ERR_PG_PROTOCOL, "an unexpected answer to SSLRequest")
+        return False
+    c[].state = _C_STARTUP
+    put_startup(c[].ctl, cfg.user, cfg.database, cfg.application)
+    return True
+
+
 def _process(addr: Int) -> Bool:
     """Handle every whole message read; False if the connection died."""
     var c = _conn(addr)
+    if c[].state == _C_SSL:
+        if c[].in_end == c[].in_start:
+            return True
+        if not _ssl_answer(addr):
+            return False
     while c[].in_end - c[].in_start >= HEADER:
         var p = Int(c[].inbuf.unsafe_ptr()) + c[].in_start
         var t = 0
@@ -1387,8 +1556,10 @@ struct Postgres(ImplicitlyCopyable):
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("postgres: no thread-specific key left")
+        var verifies = config.sslmode >= SSL_VERIFY_CA or (config.sslmode == SSL_REQUIRE and config.sslrootcert.byte_length() > 0)
+        var trust = TrustStore(config.sslrootcert) if verifies else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key))
+        p.unsafe_write(_Shared(config^, key, trust))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 16) raises:
