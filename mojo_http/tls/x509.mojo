@@ -53,6 +53,13 @@ struct TrustStore(ImplicitlyCopyable):
             external_call["X509_STORE_free", NoneType](self.store)
             raise Error("no trusted roots: give a CA file")
 
+    def __init__(out self, *, unloaded: Bool) raises:
+        """A store with no roots, for a client that won't use TLS (nothing
+        read)."""
+        self.store = external_call["X509_STORE_new", Int]()
+        if self.store == 0:
+            raise Error("X509_STORE_new failed")
+
     def _load(self, path: String) -> Bool:
         var cpath = List[UInt8](path.as_bytes())
         cpath.append(0)
@@ -94,11 +101,12 @@ def _parse(der: List[UInt8]) -> Int:
     return x
 
 
-def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UInt8]) -> Tuple[Int, String]:
+def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UInt8], check_name: Bool = True) -> Tuple[Int, String]:
     """Check the server's chain (its certificate first) against a
     TrustStore's `store`, for `host`, or for the IP address `ip` (4 or 16
-    bytes; empty for a DNS name). The leaf's public key (an `EVP_PKEY` to
-    give to `PublicKey(owned_pkey=)`) and "", or 0 and why not."""
+    bytes; empty for a DNS name), or for any name (`check_name` False). The
+    leaf's public key (an `EVP_PKEY` to give to `PublicKey(owned_pkey=)`)
+    and "", or 0 and why not."""
     if len(chain) == 0:
         return (0, String("the server sent no certificate"))
     var certs = List[Int]()
@@ -120,8 +128,10 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
         else:
             _ = external_call["X509_STORE_CTX_set_purpose", c_int](ctx, _X509_PURPOSE_SSL_SERVER)
             var param = external_call["X509_STORE_CTX_get0_param", Int](ctx)
-            var named: c_int
-            if len(ip) > 0:
+            var named: c_int = 1
+            if not check_name:
+                pass
+            elif len(ip) > 0:
                 named = external_call["X509_VERIFY_PARAM_set1_ip", c_int](param, ip.unsafe_ptr(), len(ip))
             else:
                 named = external_call["X509_VERIFY_PARAM_set1_host", c_int](param, host.unsafe_ptr(), host.byte_length())
@@ -143,3 +153,20 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
     _ = host
     _ = ip
     return (key, why^)
+
+
+def leaf_key(chain: List[List[UInt8]]) -> Tuple[Int, String]:
+    """The server's certificate's public key, the chain unchecked (TLS
+    without verification: the handshake's signature is still checked
+    against it). As `verify_chain` answers."""
+    if len(chain) == 0:
+        return (0, String("the server sent no certificate"))
+    var x = _parse(chain[0])
+    if x == 0:
+        return (0, String("a malformed certificate"))
+    var key = external_call["X509_get_pubkey", Int](x)
+    external_call["X509_free", NoneType](x)
+    external_call["ERR_clear_error", NoneType]()
+    if key == 0:
+        return (0, String("the certificate's key can't be read"))
+    return (key, String())

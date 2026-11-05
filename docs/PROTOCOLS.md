@@ -450,14 +450,22 @@ what's queued on each.
 - **Failures:** a connection lost fails what it had sent
   (`ERR_REDIS_LOST`) and moves the rest; deadlines (30 s by default) and
   cancellation as for PostgreSQL.
+- **TLS:** `rediss://`, TLS 1.3 by the outbound client's sessions (no
+  ALPN): the certificate verified against the system's roots or
+  `?ca_file=`'s, for the host; `?verify=ca` checks the chain only,
+  `?verify=none` nothing (encrypted, to whoever answers). A refused
+  handshake fails what was queued as a connection that never was
+  (`ERR_REDIS_CONNECT`).
 
-**Not implemented:** TLS (`rediss://`), RESP3, pub/sub, `MULTI` across
-commands (the connections are shared), cluster and sentinel.
+**Not implemented:** RESP3, pub/sub, `MULTI` across commands (the
+connections are shared), cluster and sentinel, client certificates.
 
-**Checked by:** `pixi run redis-check` (redis:7 in Docker, open and with
-a password: every reply type, an error, a time to live, a deadline, 500
-commands at once, AUTH and SELECT, handlers on two workers; also under
-ASAN); `tests/redis/test_resp.mojo`.
+**Checked by:** `pixi run redis-check` (redis:7 in Docker, open, with a
+password, and over TLS only: every reply type, an error, a time to live, a
+deadline, 500 commands at once, AUTH and SELECT, handlers on two workers;
+TLS verified for its chain, unverified, refused for its name and for an
+unknown root, 500 commands at once over it; also under ASAN);
+`tests/redis/test_resp.mojo`.
 
 ## A process-wide cache
 

@@ -4,7 +4,10 @@
 # reply that leaves the connection usable, INCR, MGET's array, `send`
 # without waiting, a deadline that passes, 500 commands at once over at
 # most 4 connections, AUTH and SELECT and a wrong password, a port with
-# nothing on it, `close()`; then handlers on two workers.
+# nothing on it, `close()`; then handlers on two workers. With
+# REDIS_TLS_PORT, a third server's TLS (`rediss://`): verified for its
+# chain, unverified, refused for its name and for an unknown root, and 500
+# commands at once over it.
 #
 # Usage: redis_check PORT AUTH_PORT [HOST]    (prints "ok NAME"; exit 1 on a
 # failure). HOST defaults to 127.0.0.1, and the first checks reach it as
@@ -351,6 +354,22 @@ def main() raises:
     bad += run_ping(String("redis://:wrong@", host, ":", auth_port), String("failed ", ERR_REDIS_AUTH), "a wrong password")
     bad += run_ping(String("redis://", host, ":", auth_port), String("failed ", ERR_REDIS), "no password where one is wanted")
     bad += run_ping(String("redis://127.0.0.1:1"), String("failed ", ERR_REDIS_CONNECT), "nothing listening")
+
+    var tls_port = getenv("REDIS_TLS_PORT")
+    if tls_port.byte_length() > 0:
+        var ca = String("tests/tls/data/test_ecdsa_cert.pem")
+        var base = String("rediss://127.0.0.1:", tls_port)
+        bad += run_ping(String(base, "?ca_file=", ca, "&verify=ca"), "1:PONG", "TLS: the chain verified")
+        bad += run_ping(String(base, "?verify=none"), "1:PONG", "TLS: unverified")
+        bad += run_ping(String(base, "?ca_file=", ca), String("failed ", ERR_REDIS_CONNECT), "TLS: refused, the certificate is for another name")
+        bad += run_ping(base.copy(), String("failed ", ERR_REDIS_CONNECT), "TLS: refused, an unknown root")
+        var db3 = Redis(String(base, "?ca_file=", ca, "&verify=ca"), max_conns=4)
+        var tc = List[Int](length=3, fill=0)
+        var rt4 = Runtime()
+        _ = rt4.block_on(many(Int(Pointer(to=db3)), 500, Int(Pointer(to=tc))))
+        _ = rt4^
+        bad += check("TLS: 500 SET+GET at once", String(tc[0], " ok, ", tc[1], " bad"), "500 ok, 0 bad")
+        _ = db3^
 
     _ = setenv("REDIS_CHECK_URL", String("redis://", host, ":", port))
     var r = Router()

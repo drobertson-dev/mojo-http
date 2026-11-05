@@ -18,8 +18,12 @@ The profile is mojo-native-http's (its docs/OUTBOUND.md):
   SHA-256 or SHA-384 (RSA keys of 2048 bits or more).
 - **Its certificate:** checked (x509.mojo) before the client sends
   anything of its own. SNI only for DNS names.
-- **ALPN:** offers http/1.1. A server may leave it out, but not choose
-  another.
+- **ALPN:** offers http/1.1 (or the session's `alpn`: "postgresql", or
+  none for Redis). A server may leave it out, but not choose another.
+- **Verification** (`verify`): the chain and the name (VERIFY_FULL, the
+  default), the chain only (VERIFY_CA), or neither (VERIFY_NONE, for
+  PostgreSQL's sslmode=require: encrypted, the server unchecked). The
+  CertificateVerify signature is checked in every case.
 - **Not supported** (the handshake fails): HelloRetryRequest, TLS 1.2,
   client certificates, PSK and 0-RTT.
 - **Tickets:** checked for form and dropped, 32 at most.
@@ -73,7 +77,7 @@ from .record import (
     RecordKeys,
     append_plaintext,
 )
-from .x509 import verify_chain
+from .x509 import leaf_key, verify_chain
 
 comptime ERR_TLS_CLIENT = 7200
 """The handshake or a record failed (as mojo-native-http's)."""
@@ -109,7 +113,14 @@ comptime _HRR_RANDOM = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65
 comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
 """The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
 comptime _KEY_UPDATE_NOT_REQUESTED = "\x18\x00\x00\x01\x00"
-comptime _HTTP11 = "http/1.1"
+
+
+comptime VERIFY_FULL = 2
+"""The server's chain, and that it's for the host (or IP)."""
+comptime VERIFY_CA = 1
+"""The chain, whatever name it's for."""
+comptime VERIFY_NONE = 0
+"""Neither: encrypted, but to whoever answered."""
 
 
 struct TlsClient(Movable):
@@ -142,8 +153,11 @@ struct TlsClient(Movable):
     var peer_key: Int
     """The certificate's `EVP_PKEY`, until its CertificateVerify."""
     var tickets: Int
+    var alpn: String
+    """The application protocol offered ("" for none)."""
+    var verify: Int
 
-    def __init__(out self, store: Int, host: String, var ip: List[UInt8]):
+    def __init__(out self, store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL):
         self.state = _WAIT_SERVER_HELLO
         self.code = 0
         self.why = String()
@@ -169,6 +183,8 @@ struct TlsClient(Movable):
         self.content = Array[UInt8, 160](fill=0)
         self.peer_key = 0
         self.tickets = 0
+        self.alpn = alpn.copy()
+        self.verify = verify
 
     def __deinit__(deinit self):
         if self.peer_key != 0:
@@ -218,12 +234,13 @@ def _bad(t: _Ptr, what: StaticString) -> Bool:
 # --------------------------------------------------------------------------
 
 
-def tls_client_new(store: Int, host: String, var ip: List[UInt8]) -> Int:
+def tls_client_new(store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL) -> Int:
     """A session to `host` (a DNS name, or an IP literal whose bytes are
-    `ip`) verified against `store`, its ClientHello queued: its address,
-    to free with `tls_client_free`. Check `tls_code` (entropy can fail)."""
+    `ip`) verified against `store` as `verify` says, offering `alpn` ("" for
+    no ALPN), its ClientHello queued: its address, to free with
+    `tls_client_free`. Check `tls_code` (entropy can fail)."""
     var mem = alloc(Layout[TlsClient].single())
-    mem.unsafe_ptr().unsafe_write(TlsClient(store, host, ip^))
+    mem.unsafe_ptr().unsafe_write(TlsClient(store, host, ip^, alpn, verify))
     var addr = Int(mem^.unsafe_leak())
     _ = _hello(_tls(addr))
     return addr
@@ -275,6 +292,12 @@ def tls_out_len(addr: Int) -> Int:
 def tls_sent(addr: Int):
     """`tls_out` was written whole."""
     _tls(addr)[].tx.clear()
+
+
+def tls_sent_part(addr: Int, n: Int):
+    """`n` bytes of `tls_out` were written (a non-blocking socket's partial
+    write); the rest stays."""
+    _tls(addr)[].tx.consume(n)
 
 
 def tls_room(addr: Int) -> Int:
@@ -346,7 +369,13 @@ def _hello(t: _Ptr) -> Bool:
     exts.append_str("\x00\x2b\x00\x03\x02\x03\x04")  # supported_versions: TLS 1.3
     exts.append_str("\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20")  # key_share: x25519
     exts.append(Int(t[].shared.unsafe_ptr()), 32)
-    exts.append_str("\x00\x10\x00\x0b\x00\x09\x08http/1.1")  # ALPN
+    var an = t[].alpn.byte_length()
+    if an > 0:
+        _append_u16(exts, EXT_ALPN)  # one protocol (RFC 7301 3.1)
+        _append_u16(exts, an + 3)
+        _append_u16(exts, an + 1)
+        exts.append_byte(UInt8(an))
+        exts.append_str(t[].alpn)
     var msg = ByteBuf(128 + exts.readable())
     msg.append_byte(UInt8(HS_CLIENT_HELLO))
     _append_u24(msg, 2 + 32 + 1 + 32 + 2 + 4 + 2 + 2 + exts.readable())
@@ -436,8 +465,8 @@ def _server_hello(t: _Ptr, m: Int, n: Int) -> Bool:
 
 def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
     """EncryptedExtensions (RFC 8446 4.3.1): only answers to what was
-    offered. ALPN is http/1.1 or absent; supported_groups is the server's
-    preference, which we ignore."""
+    offered. ALPN is the one offered, or absent; supported_groups is the
+    server's preference, which we ignore."""
     var r = _Reader(m, 4, n)
     var exts = r.sub(2)
     if not r.done():
@@ -459,8 +488,9 @@ def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
             var at = names.take(len_name)
             if not names.done():
                 return _bad(t, "malformed EncryptedExtensions")
-            if len_name != 8 or not ct_equal(m + at, Int(_HTTP11.ptr()), 8):
-                return _bad(t, "the server chose an application protocol other than HTTP/1.1")
+            var an = t[].alpn.byte_length()
+            if an == 0 or len_name != an or not ct_equal(m + at, Int(t[].alpn.unsafe_ptr()), an):
+                return _bad(t, "the server chose an application protocol other than the one offered")
         elif kind == EXT_SUPPORTED_GROUPS:
             var groups = e.sub(2)
             var k = groups.end - groups.pos
@@ -506,7 +536,7 @@ def _certificate(t: _Ptr, m: Int, n: Int) -> Bool:
         chain.append(cert^)
     if not entries.ok:
         return _bad(t, "a malformed Certificate")
-    var v = verify_chain(t[].store, chain, t[].host, t[].ip)
+    var v = leaf_key(chain) if t[].verify == VERIFY_NONE else verify_chain(t[].store, chain, t[].host, t[].ip, t[].verify == VERIFY_FULL)
     if v[0] == 0:
         return _fail(t, ERR_TLS_CERTIFICATE, v[1].copy())
     t[].peer_key = v[0]

@@ -17,6 +17,11 @@ command goes to the connection with the fewest outstanding; what's
 queued on a connection goes out in one write, and the replies come back
 in order.
 
+`rediss://` is TLS (TLS 1.3, mojo_http/tls/client.mojo, no ALPN): the
+server's certificate is verified against the system's roots, or
+`?ca_file=PATH`'s, for the host (`?verify=ca`: the chain only, any name;
+`?verify=none`: encrypted, unchecked).
+
 A connection begins with AUTH (`redis://user:password@...`) and SELECT
 (`/db`) if the URL asks; an error there fails what's queued on it. An
 error reply is a failed outcome (ERR_REDIS, its text); nil and the other
@@ -26,8 +31,8 @@ those (ERR_REDIS_LOST: they may have run) and moves the unsent ones. A
 graceful stop closes each connection once idle; `close()` closes the
 calling worker's.
 
-Not done yet: TLS (`rediss://`), RESP3, pub/sub, MULTI across commands
-(the connections are shared), cluster and sentinel.
+Not done yet: RESP3, pub/sub, MULTI across commands (the connections are
+shared), cluster and sentinel, client certificates.
 """
 
 from std.atomic import Atomic, Ordering
@@ -36,7 +41,26 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
+from mojo_http.client.client import _ip_bytes
 from mojo_http.client.outcome import TaskOutcome
+from mojo_http.tls.client import (
+    VERIFY_CA,
+    VERIFY_FULL,
+    VERIFY_NONE,
+    tls_client_free,
+    tls_client_new,
+    tls_code,
+    tls_open,
+    tls_out,
+    tls_out_len,
+    tls_received,
+    tls_room,
+    tls_room_len,
+    tls_seal,
+    tls_sent_part,
+    tls_why,
+)
+from mojo_http.tls.x509 import TrustStore
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
 from mojo_http.platform.tls import pthread_key_t
@@ -103,6 +127,12 @@ struct RedisConfig(Copyable, Movable):
     """Connections per worker."""
     var max_reply: Int
     """Bytes of one reply."""
+    var tls: Bool
+    """`rediss://`."""
+    var ca_file: String
+    """The roots to verify the server against ("": the system's)."""
+    var verify: Int
+    """VERIFY_FULL (the default), VERIFY_CA or VERIFY_NONE."""
 
     def __init__(out self):
         self.host = String("127.0.0.1")
@@ -113,21 +143,47 @@ struct RedisConfig(Copyable, Movable):
         self.connect_timeout_ms = 5000
         self.max_conns = 4
         self.max_reply = 64 * 1024 * 1024
+        self.tls = False
+        self.ca_file = String()
+        self.verify = VERIFY_FULL
 
     @staticmethod
     def parse(url: StringSpan) raises -> RedisConfig:
-        """`redis://[user:password@]host[:port][/db]`; IPv6 hosts in
-        brackets. `rediss://` (TLS) is refused: not supported yet."""
+        """`redis://[user:password@]host[:port][/db]`, or `rediss://` for
+        TLS with `?ca_file=PATH` and `?verify=full|ca|none`; IPv6 hosts in
+        brackets."""
         var c = RedisConfig()
         var text = String(url)
+        var skip = 8
         if text.startswith("rediss://"):
-            raise Error("redis URL: TLS (rediss://) isn't supported yet")
-        if not text.startswith("redis://"):
-            raise Error("redis URL: expected redis://")
-        var rest = String(text[byte=8:])
+            c.tls = True
+            skip = 9
+        elif not text.startswith("redis://"):
+            raise Error("redis URL: expected redis:// or rediss://")
+        var rest = String(text[byte=skip:])
         var q = rest.find("?")
         if q >= 0:
-            rest = String(text[byte=8 : 8 + q])
+            var query = String(rest[byte = q + 1 :])
+            rest = String(text[byte=skip : skip + q])
+            for part in query.split("&"):
+                var eq = part.find("=")
+                var key = String(part[byte=:eq]) if eq >= 0 else String(part)
+                var value = _unescape(part[byte = eq + 1 :]) if eq >= 0 else String()
+                if key == "ca_file":
+                    c.ca_file = value^
+                elif key == "verify":
+                    if value == "full":
+                        c.verify = VERIFY_FULL
+                    elif value == "ca":
+                        c.verify = VERIFY_CA
+                    elif value == "none":
+                        c.verify = VERIFY_NONE
+                    else:
+                        raise Error(String("redis URL: verify=", value, " (full, ca or none)"))
+                elif key.byte_length() > 0:
+                    raise Error(String("redis URL: an unknown parameter, ", key))
+            if not c.tls and (c.ca_file.byte_length() > 0 or c.verify != VERIFY_FULL):
+                raise Error("redis URL: ca_file and verify are for rediss://")
         var slash = rest.find("/")
         var authority = rest.copy()
         if slash >= 0:
@@ -177,11 +233,14 @@ struct _Shared(Movable):
     var refs: Atomic[Int]
     var key: pthread_key_t
     var config: RedisConfig
+    var trust: TrustStore
+    """The roots TLS connections are verified against (loaded once)."""
 
-    def __init__(out self, var config: RedisConfig, key: pthread_key_t):
+    def __init__(out self, var config: RedisConfig, key: pthread_key_t, trust: TrustStore):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
+        self.trust = trust
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -504,6 +563,8 @@ struct _Conn(Movable):
     var task: RawTask
     var was_ready: Bool
     var counted_connecting: Bool
+    var tls: Int
+    """The connection's TLS session (`rediss://`), or 0."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -525,6 +586,7 @@ struct _Conn(Movable):
         self.task = RawTask(0, 0)
         self.was_ready = False
         self.counted_connecting = True
+        self.tls = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -639,6 +701,9 @@ def _die(addr: Int, code: Int, var message: String):
     c[].state = _C_DEAD
     if c[].stream.is_valid():
         c[].stream.close()
+    if c[].tls != 0:
+        tls_client_free(c[].tls)
+        c[].tls = 0
     if c[].lookup != 0:
         release_lookup(c[].lookup)
         c[].lookup = 0
@@ -735,8 +800,15 @@ def _conn_connected(addr: Int, result: ConnectResult):
     if result.ok():
         c[].stream = result.stream
         c[].state = _C_READY
-        c[].was_ready = True
         c[].deadline = -1
+        ref cfg = _worker(c[].worker)[].config
+        c[].was_ready = not cfg.tls  # over TLS, once the handshake is done
+        if cfg.tls:
+            var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
+            c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="", verify=cfg.verify)
+            if tls_code(c[].tls) != 0:
+                _die(addr, ERR_REDIS_CONNECT, String("TLS to Redis failed: ", tls_why(c[].tls)))
+                return
         if c[].counted_connecting:
             _worker(c[].worker)[].connecting -= 1
             c[].counted_connecting = False
@@ -767,6 +839,8 @@ def _encode(c: _ConnPtr):
 def _flush(addr: Int) -> Bool:
     var c = _conn(addr)
     var s = src_at(c[].stream.src)
+    if c[].tls != 0:
+        return _flush_tls(addr)
     while len(c[].out) - c[].out_sent > 0 and s[].writable:
         var want = len(c[].out) - c[].out_sent
         var n = sys_send(Int32(s[].fd), Int(c[].out.unsafe_ptr()) + c[].out_sent, want)
@@ -784,6 +858,34 @@ def _flush(addr: Int) -> Bool:
     if len(c[].out) == c[].out_sent:
         c[].out.clear()
         c[].out_sent = 0
+    return True
+
+
+def _flush_tls(addr: Int) -> Bool:
+    """Over TLS: the queued commands sealed (once the handshake is done),
+    then the session's records written."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
+    if len(c[].out) > 0 and tls_open(c[].tls):
+        if not tls_seal(c[].tls, Int(c[].out.unsafe_ptr()), len(c[].out)):
+            _tls_failed(addr, True)
+            return False
+        c[].out.clear()
+        c[].out_sent = 0
+    while tls_out_len(c[].tls) > 0 and s[].writable:
+        var want = tls_out_len(c[].tls)
+        var n = sys_send(Int32(s[].fd), tls_out(c[].tls), want)
+        if n >= 0:
+            if n < want and not s[].hup and not s[].err:
+                s[].writable = False
+            tls_sent_part(c[].tls, n)
+        else:
+            var e = Int(errno())
+            if e == EAGAIN:
+                s[].writable = False
+            elif e != EINTR:
+                _die(addr, ERR_REDIS_LOST if c[].sent > 0 else ERR_REDIS_CONNECT, String("writing to Redis failed (errno ", e, ")"))
+                return False
     return True
 
 
@@ -808,6 +910,23 @@ def _fill(addr: Int) -> Int:
         c[].in_end = live
         if cap - live < _ROOM // 4:
             c[].inbuf.resize(max(cap * 2, live + _ROOM), 0)
+    if c[].tls != 0:
+        # Records into the session; what they carry, into `inbuf`.
+        var troom = tls_room_len(c[].tls)
+        var tn = sys_recv(Int32(s[].fd), tls_room(c[].tls), troom)
+        if tn > 0:
+            if tn < troom and not s[].hup and not s[].err:
+                s[].readable = False
+            var before = c[].in_end
+            var was_open = tls_open(c[].tls)
+            var code = tls_received(c[].tls, tn, c[].inbuf, c[].in_end)
+            if code != 0:
+                _tls_failed(addr, was_open)
+                return -1
+            if not was_open and tls_open(c[].tls):
+                c[].was_ready = True  # usable now, not at the TCP connect
+            return max(c[].in_end - before, 1)  # a handshake record counts as progress
+        return _recv_failed(addr, tn)
     var room = len(c[].inbuf) - c[].in_end
     var n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
     if n > 0:
@@ -815,6 +934,26 @@ def _fill(addr: Int) -> Int:
             s[].readable = False
         c[].in_end += n
         return n
+    return _recv_failed(addr, n)
+
+
+def _tls_failed(addr: Int, was_open: Bool):
+    """The TLS session failed: in its handshake (a refused certificate, say),
+    nothing queued went out, so it all fails as a connection that never
+    was; after, as a lost one."""
+    var c = _conn(addr)
+    var why = String("TLS to Redis failed: ", tls_why(c[].tls))
+    if was_open:
+        _die(addr, ERR_REDIS_LOST if c[].sent > 0 else ERR_REDIS_CONNECT, why^)
+        return
+    c[].sent = 0
+    _die(addr, ERR_REDIS_CONNECT, why^)
+
+
+def _recv_failed(addr: Int, n: Int) -> Int:
+    """`recv` gave `n` <= 0: the connection's end (-1), or nothing yet (0)."""
+    var c = _conn(addr)
+    var s = src_at(c[].stream.src)
     if n == 0:
         _die(addr, ERR_REDIS_LOST if c[].sent > 0 else ERR_REDIS_CONNECT, "Redis closed the connection")
         return -1
@@ -995,8 +1134,9 @@ struct Redis(ImplicitlyCopyable):
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("redis: no thread-specific key left")
+        var trust = TrustStore(config.ca_file) if config.tls else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key))
+        p.unsafe_write(_Shared(config^, key, trust))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 4) raises:
