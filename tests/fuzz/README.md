@@ -120,6 +120,10 @@ input in hex: the same seed with at least that many iterations replays it.
 | `message-roundtrip` | `Deflater` (a sync flush, 8- to 15-bit windows) then `inflate_message` | random text at levels 0 to 9: the flush's 00 00 FF FF at the end, the same bytes back |
 | `proto` | `ProtoReader` | each length-delimited field inside the message |
 | `resp` | `reply_length`, `Reply` | a whole reply's length within the input, and every prefix of it incomplete (never malformed) |
+| `tls-record` | `RecordKeys.open` (and `seal`) | records a peer seals (any content, type, padding and sequence number; damaged now and then) opened: the result RFC 8446 5.2 and 5.4 give, the content back, the sequence number moving only when a record authenticates; and the library's own `seal` opened by its twin |
+| `tls-session` | `TlsConn` (as `TlsTransport.recv` drives it) | the server session fed its own client's handshake, the records rebuilt, reordered, fragmented, padded and damaged, then post-handshake messages (Finished, alerts, KeyUpdate, CCS, junk); a model of RFC 8446's record and handshake rules says the state and the alert; no over-read, application data only from authentic records and in order, every refusal one alert, and the connection carries data both ways afterwards |
+| `client-response` | `parse_response_head`, `_Call` (`read_response`) | a response head: fields inside it with token names and trimmed control-free values, one of each framing field, the framing right for the status, HTTP/1.0 and `close` not reusable; every prefix incomplete and bytes after it ignored; the whole response the same fed whole and in pieces, the body within `max_body` and the length when given |
+| `quic-conn` | `QuicConn` (`on_datagram`, `next_datagram`, `on_timer`) | a real handshake (an in-process client built from the server's own secrets), then mutated and adversarial 1-RTT datagrams: streams within and past the limits, ACKs for packets never sent, undefined frames, out-of-order, duplicated, coalesced, truncated and garbage; no crash or over-read, never more than three times what it received before the path is proven, every datagram within the room it was given, the state always valid |
 
 ### What it found (2026-11-03)
 
@@ -138,6 +142,30 @@ input in hex: the same seed with at least that many iterations replays it.
   refused the stream ("invalid code lengths set"): a gzip response some
   inputs made undecodable. Skewed frequencies trigger it, as long runs do
   in the 7-bit code-length code.
+
+### TLS after the ClientHello, a QUIC connection, the client's responses (2026-11-04)
+
+`tls-record`, `tls-session`, `client-response` and `quic-conn`, a million
+inputs each under AddressSanitizer (seed 20261104), and half a million to
+three million more each without it: clean, no library bug found. What
+they reach:
+
+- **`tls-session`**: every alert the server sends (10, 20, 22, 47, 50, 51)
+  and the peer's own, as the model predicts, on the first flight and the
+  second; ClientHellos fragmented across records, with early_data
+  (records that fail to authenticate skipped, up to 16 KiB, before the
+  Finished), padding and psk_key_exchange_modes added; runs of up to 34
+  ChangeCipherSpecs, empty records and KeyUpdates (the 33rd refused);
+  several KeyUpdates in a session, answered and followed by the client.
+- **`quic-conn`**: the handshake completes on every input; the server's
+  client is in process and takes its Handshake and 1-RTT secrets, and the
+  Finished the server expects, from the server's own TLS session, so the
+  client side of TLS isn't independent here (aioquic covers that in
+  `pixi run quic-check`). What the server sends is checked for size and
+  the three-times limit, not decrypted.
+- **`client-response`**: complements the differential `response` target
+  (generated responses against h11) with mutated ones, any piece sizes,
+  and the call's buffer exactly what has arrived.
 
 ## Network fuzzing
 

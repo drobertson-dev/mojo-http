@@ -123,14 +123,15 @@ In order:
    AddressSanitizer with their guarantees checked (`pixi run proto-fuzz`:
    HTTP/1.1 heads and chunked bodies, HPACK, QPACK, QUIC frames, headers
    and parameters, HTTP/3 settings, the TLS ClientHello, inflate and
-   deflate, protobuf, RESP), and whole HTTP/1.1, HTTP/2 and WebSocket
-   conversations against sanitized servers (`pixi run net-fuzz`). The
-   first runs found three bugs, fixed (tests/fuzz/README.md): HPACK and
-   QPACK integers that wrapped negative, and deflate code lengths no
-   decoder takes. Next: the TLS record layer and handshake after the
-   ClientHello, QUIC packets through a connection, and the outbound
-   client's response parsing (the API layer's differential fuzzing covers
-   part of it: `pixi run fuzz`).
+   deflate, protobuf, RESP; TLS records and the server's handshake after
+   the ClientHello, checked against a model of RFC 8446's rules; a QUIC
+   connection through a real handshake and then mutated 1-RTT datagrams;
+   the outbound client's responses), and whole HTTP/1.1, HTTP/2 and
+   WebSocket conversations against sanitized servers
+   (`pixi run net-fuzz`). The first runs found three bugs, fixed
+   (tests/fuzz/README.md): HPACK and QPACK integers that wrapped negative,
+   and deflate code lengths no decoder takes; the TLS, QUIC and client
+   targets ran clean.
 6. **Proof on many cores.**
    - HttpArena's own 64-core runs, through a pull request once the
      repositories are public.

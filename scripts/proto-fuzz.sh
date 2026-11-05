@@ -16,7 +16,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ITERATIONS=${1:-100000}
 SEED=${2:-1}
 [ $# -gt 2 ] && shift 2 || set --
-TARGETS=${*:-h1 chunked hpack hpack-roundtrip qpack quic-frames quic-header quic-params h3-settings hello inflate deflate-roundtrip inflate-message message-roundtrip proto resp}
+TARGETS=${*:-h1 chunked hpack hpack-roundtrip qpack quic-frames quic-header quic-params h3-settings hello inflate deflate-roundtrip inflate-message message-roundtrip proto resp tls-record tls-session client-response quic-conn}
 OUT=$ROOT/build/fuzz
 mkdir -p "$OUT"
 FLAGS="-I $ROOT -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"

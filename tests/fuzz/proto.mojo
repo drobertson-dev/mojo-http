@@ -13,8 +13,21 @@
 # tests/fuzz/README.md.
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.memory.alloc import unsafe_alloc
 from std.sys import argv, exit
 
+from mojo_http.client.client import _Call, _advance, _call, _call_eof, _call_reading
+from mojo_http.client.protocol import (
+    ERR_HTTP_CLIENT,
+    ERR_HTTP_LIMIT,
+    FRAME_CHUNKED,
+    FRAME_EOF,
+    FRAME_LENGTH,
+    FRAME_NONE,
+    MAX_FIELDS,
+    Response,
+    parse_response_head,
+)
 from mojo_http.compress import Deflater, Inflater, INFLATE_MALFORMED, INFLATE_OK, INFLATE_TOO_LARGE, INFLATE_TRUNCATED
 from mojo_http.grpc.proto import ProtoReader
 from mojo_http.h2.hpack import (
@@ -29,12 +42,103 @@ from mojo_http.h2.hpack import (
 from mojo_http.h3.frames import H3Settings, frame_header, read_settings
 from mojo_http.h3.qpack import QPACK_DECOMPRESSION_FAILED, QPACK_OK, QPACK_TOO_LARGE, QpackTables, qpack_decode
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.parser import MAX_HEADERS, ChunkedDecoder, RequestHead, find_head_end, parse_head
-from mojo_http.quic.frames import ACK, ACK_ECN, Frame, next_ack_range, read_frame
-from mojo_http.quic.packet import HEADER_INVALID, HEADER_OK, HEADER_SHORT, VERSION_NEGOTIATION, Header, parse_header
+from mojo_http.http.parser import (
+    MAX_HEADERS,
+    ChunkedDecoder,
+    RequestHead,
+    eq_ignore_case,
+    field_value_ok,
+    find_head_end,
+    is_token,
+    parse_head,
+)
+from mojo_http.quic.conn import CID_LEN, MIN_INITIAL_DATAGRAM, STATE_CLOSED, STATE_CLOSING, STATE_HANDSHAKE, QuicConn
+from mojo_http.quic.frames import ACK, ACK_ECN, CRYPTO, MAX_STREAM_DATA, PING, STREAM, Frame, next_ack_range, read_frame
+from mojo_http.quic.packet import HEADER_INVALID, HEADER_OK, HEADER_SHORT, VERSION_NEGOTIATION, Header, parse_header, put_varint
+from mojo_http.quic.protection import INITIAL_SECRET_LEN, TAG_LEN, PacketKeys, initial_secrets
+from mojo_http.net.udp import PEER_SIZE
 from mojo_http.quic.params import TransportParams, read_params, write_params
 from mojo_http.redis.resp import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Reply, reply_length
-from mojo_http.tls.messages import ClientHello, parse_client_hello
+from mojo_http.tls.client import (
+    TlsClient,
+    _WAIT_EXTENSIONS as CLIENT_WAIT_EXTENSIONS,
+    tls_client_free,
+    tls_client_new,
+    tls_code,
+    tls_open,
+    tls_out,
+    tls_out_len,
+    tls_received,
+    tls_room,
+    tls_room_len,
+    tls_sent,
+    tls_why,
+)
+from mojo_http.tls.crypto import (
+    AEAD_TAG_LEN,
+    aead_aes_128_gcm,
+    aead_aes_256_gcm,
+    aead_chacha20_poly1305,
+    aead_free,
+    aead_new,
+    aead_seal,
+    sha256,
+)
+from mojo_http.tls.keys import (
+    IV_LEN,
+    MAX_HASH,
+    TLS_AES_128_GCM_SHA256,
+    TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256,
+    Suite,
+    next_traffic_secret,
+    suite,
+    traffic_key_iv,
+)
+from mojo_http.tls.messages import (
+    ALERT_BAD_RECORD_MAC,
+    ALERT_CLOSE_NOTIFY,
+    ALERT_DECODE_ERROR,
+    ALERT_DECRYPT_ERROR,
+    ALERT_ILLEGAL_PARAMETER,
+    ALERT_RECORD_OVERFLOW,
+    ALERT_UNEXPECTED_MESSAGE,
+    HS_CLIENT_HELLO,
+    HS_FINISHED,
+    HS_KEY_UPDATE,
+    MAX_CLIENT_HELLO,
+    ClientHello,
+    parse_client_hello,
+)
+from mojo_http.tls.record import (
+    CT_ALERT,
+    CT_APPLICATION_DATA,
+    CT_CHANGE_CIPHER_SPEC,
+    CT_HANDSHAKE,
+    HEADER_LEN,
+    MAX_CIPHERTEXT,
+    MAX_PLAINTEXT,
+    RecordKeys,
+)
+from mojo_http.tls.session import (
+    QUIC_APP,
+    QUIC_HANDSHAKE,
+    QUIC_INITIAL,
+    TlsConfig,
+    TlsTransport,
+    _FAILED,
+    _OPEN,
+    _PEER_CLOSED,
+    _WAIT_FINISHED,
+    _WAIT_HELLO,
+    _fail,
+    _process_record,
+    _tls,
+    quic_cipher,
+    quic_free,
+    quic_secrets,
+)
+from mojo_http.tls.x509 import TrustStore
 
 
 # ------------------------------------------------------------------ bytes
@@ -900,6 +1004,1655 @@ def t_hello(data: List[UInt8], mut rng: Rng) raises -> Int:
     return 1 if r == 0 else 2
 
 
+# ------------------------------------------------------------ TLS records
+
+
+def tls_aead(id: Int) -> Int:
+    """A suite's AEAD without the TLS 1.3 variants' nonce-order check, so a
+    peer here may skip or repeat sequence numbers."""
+    if id == TLS_AES_128_GCM_SHA256:
+        return aead_aes_128_gcm()
+    if id == TLS_AES_256_GCM_SHA384:
+        return aead_aes_256_gcm()
+    return aead_chacha20_poly1305()
+
+
+struct Sealer(Movable):
+    """A peer's record protection for one traffic secret, without the
+    library's limits: any inner plaintext (content, type and padding, or
+    none of those), at any sequence number."""
+
+    var ctx: Int
+    var iv: List[UInt8]
+    var seq: Int
+    """The next sequence number this peer uses."""
+
+    def __init__(out self, s: Suite, secret: List[UInt8]):
+        var key = List[UInt8](length=32, fill=0)
+        self.iv = List[UInt8](length=IV_LEN, fill=0)
+        _ = traffic_key_iv(s, Int(secret.unsafe_ptr()), Int(key.unsafe_ptr()), Int(self.iv.unsafe_ptr()))
+        self.ctx = aead_new(tls_aead(s.id), Int(key.unsafe_ptr()), s.key_len)
+        self.seq = 0
+        _ = key^
+
+    def __deinit__(deinit self):
+        aead_free(self.ctx)
+
+    def seal(self, inner: List[UInt8], seq: Int) -> List[UInt8]:
+        """A whole record: the header (application_data), then `inner`
+        sealed at `seq` with the header as additional data."""
+        var length = len(inner) + AEAD_TAG_LEN
+        var rec = List[UInt8](length=HEADER_LEN + length, fill=0)
+        rec[0] = UInt8(CT_APPLICATION_DATA)
+        rec[1] = 3
+        rec[2] = 3
+        rec[3] = UInt8((length >> 8) & 0xFF)
+        rec[4] = UInt8(length & 0xFF)
+        for i in range(len(inner)):
+            rec[HEADER_LEN + i] = inner[i]
+        var nonce = self.iv.copy()
+        for i in range(8):
+            nonce[IV_LEN - 1 - i] = nonce[IV_LEN - 1 - i] ^ UInt8((seq >> (8 * i)) & 0xFF)
+        var base = Int(rec.unsafe_ptr())
+        _ = aead_seal(self.ctx, base + HEADER_LEN, length, Int(nonce.unsafe_ptr()), IV_LEN, base + HEADER_LEN, len(inner), base, HEADER_LEN)
+        _ = nonce^
+        return rec^
+
+
+def random_bytes_of(mut rng: Rng, n: Int, zeros: Bool = False) -> List[UInt8]:
+    var out = List[UInt8](capacity=n)
+    for _ in range(n):
+        out.append(UInt8(0) if zeros and rng.chance(30) else rng.byte())
+    return out^
+
+
+def strip_padding(inner: List[UInt8], mut content_type: Int) -> Int:
+    """RFC 8446 5.4: the last non-zero byte is the type, the rest before it
+    the content. Its length, or -1 when every byte is zero."""
+    var i = len(inner) - 1
+    while i >= 0 and inner[i] == 0:
+        i -= 1
+    if i >= 0:
+        content_type = Int(inner[i])
+    return i
+
+
+def t_tls_record(mut rng: Rng) raises -> Int:
+    """Records sealed by a peer (any content, type, padding and sequence
+    number; damaged now and then) opened by `RecordKeys.open`, each in an
+    allocation of exactly its size; and the library's own `seal` opened by
+    its twin. The result is what RFC 8446 5.2 and 5.4 give, the content
+    comes back, and the sequence number moves only when a record
+    authenticates."""
+    var ids = List[Int]()
+    ids.append(TLS_AES_128_GCM_SHA256)
+    ids.append(TLS_AES_256_GCM_SHA384)
+    ids.append(TLS_CHACHA20_POLY1305_SHA256)
+    var s = suite(ids[rng.below(3)])
+    var secret = random_bytes_of(rng, MAX_HASH)
+    var peer = Sealer(s, secret)
+    var keys = RecordKeys()
+    if not keys.set(s, Int(secret.unsafe_ptr())):
+        fail("RecordKeys.set failed")
+    var outcome = 1
+    for _ in range(1 + rng.below(4)):
+        var inner: List[UInt8]
+        var record: List[UInt8]
+        var expect = 0
+        var expect_type = 0
+        if rng.chance(30):
+            # The library's seal: the content, then its type.
+            var n = rng.below(64) if rng.chance(60) else (rng.below(MAX_PLAINTEXT + 1) if rng.chance(70) else MAX_PLAINTEXT - rng.below(3))
+            var content = random_bytes_of(rng, n, True)
+            var ct = 1 + rng.below(255)
+            var buf = ByteBuf(64)
+            # Fresh keys for each: the TLS 1.3 AEAD takes its nonce mask
+            # from the first nonce it seals, and refuses one out of order.
+            var ours = RecordKeys()
+            _ = ours.set(s, Int(secret.unsafe_ptr()))
+            ours.seq = keys.seq
+            if not ours.seal(buf, ct, Int(content.unsafe_ptr()), n):
+                fail(String("seal refused ", n, " bytes"))
+            record = List[UInt8](capacity=buf.readable())
+            for i in range(buf.readable()):
+                record.append(_at(buf.read_ptr(), i))
+            inner = content^
+            inner.append(UInt8(ct))
+            expect = n
+            expect_type = ct
+        else:
+            var shape = rng.below(100)
+            if shape < 5:
+                inner = List[UInt8](length=rng.below(24), fill=0)  # no type at all
+            else:
+                var n = rng.below(80) if rng.chance(80) else rng.below(MAX_PLAINTEXT + 1)
+                inner = random_bytes_of(rng, n, True)
+                inner.append(UInt8(rng.below(256)) if rng.chance(10) else UInt8(1 + rng.below(255)))
+                var pad = 0
+                var roll = rng.below(100)
+                if roll < 30:
+                    pad = 1 + rng.below(40)
+                elif roll < 36:
+                    pad = max(0, MAX_PLAINTEXT + 1 - len(inner) - rng.below(3))  # to the limit, or just under
+                elif roll < 40:
+                    pad = MAX_PLAINTEXT + 2 - len(inner) + rng.below(4)  # past it
+                for _ in range(pad):
+                    inner.append(0)
+            var seq = Int(keys.seq)
+            var roll = rng.below(100)
+            if roll < 4:
+                seq += 1 + rng.below(3)
+            elif roll < 8 and seq > 0:
+                seq -= 1
+            record = peer.seal(inner, seq)
+            if seq != Int(keys.seq) or len(inner) == 0:
+                expect = -1
+            elif len(inner) > MAX_PLAINTEXT + 1:
+                expect = -2
+            else:
+                expect = strip_padding(inner, expect_type)
+                if expect < 0:
+                    expect = -3
+        if rng.chance(12):
+            # Damage: a flipped bit anywhere but the length (the header is
+            # additional data), or the length cut short.
+            if rng.chance(70):
+                var at = rng.below(len(record) - 2)
+                at = at if at < 3 else at + 2
+                record[at] = record[at] ^ UInt8(1 << rng.below(8))
+            else:
+                var length = rng.below(len(record) - HEADER_LEN)
+                record = run_of(record, 0, HEADER_LEN + length)
+                record[3] = UInt8(length >> 8)
+                record[4] = UInt8(length & 0xFF)
+            expect = -1
+        var length = (Int(record[3]) << 8) | Int(record[4])
+        var p = exact_new(record)
+        var before = Int(keys.seq)
+        var ct = -1
+        var r = keys.open(p, length, ct)
+        try:
+            if r != expect:
+                fail(String("open returned ", r, ", expected ", expect, " (inner ", len(inner), " bytes, record ", len(record), ")"))
+            if Int(keys.seq) != before + (0 if expect == -1 else 1):
+                fail(String("sequence number ", before, " -> ", keys.seq, " for result ", r))
+            if r >= 0:
+                if ct != expect_type:
+                    fail(String("content type ", ct, ", expected ", expect_type))
+                for i in range(r):
+                    if _at(p, HEADER_LEN + i) != inner[i]:
+                        fail(String("content byte ", i, " came back different"))
+            else:
+                outcome = 2
+        finally:
+            exact_free(p, len(record))
+    _ = secret^  # read through its address above (R3)
+    return outcome
+
+
+# ------------------------------------------------------------ TLS sessions
+
+comptime ClientPtr = Pointer[TlsClient, MutUntrackedOrigin]
+
+
+@fieldwise_init
+struct Rec(Copyable, Movable):
+    """One record of a client flight, as the model reads it."""
+
+    var outer: Int
+    var plain: Bool
+    var body: List[UInt8]
+    """Unprotected: the content. Protected: the inner plaintext as sealed
+    (content, type, padding)."""
+    var gen: Int
+    """Protected: the keys sealed with (0 the handshake's, 1 the first
+    application keys, 2 after one KeyUpdate...)."""
+    var seq: Int
+    var corrupt: Bool
+    var wire: List[UInt8]
+
+
+def plain_rec(outer: Int, var body: List[UInt8]) -> Rec:
+    var wire = List[UInt8](capacity=HEADER_LEN + len(body))
+    wire.append(UInt8(outer & 0xFF))
+    wire.append(3)
+    wire.append(3)
+    wire.append(UInt8((len(body) >> 8) & 0xFF))
+    wire.append(UInt8(len(body) & 0xFF))
+    for b in body:
+        wire.append(b)
+    return Rec(outer, True, body^, -1, 0, False, wire^)
+
+
+def bytes_list(h: StringSpan) -> List[UInt8]:
+    return unhex(h)
+
+
+def hs_message(kind: Int, body: List[UInt8]) -> List[UInt8]:
+    var m = List[UInt8](capacity=4 + len(body))
+    m.append(UInt8(kind))
+    m.append(UInt8((len(body) >> 16) & 0xFF))
+    m.append(UInt8((len(body) >> 8) & 0xFF))
+    m.append(UInt8(len(body) & 0xFF))
+    for b in body:
+        m.append(b)
+    return m^
+
+
+struct TlsModel(Movable):
+    """What the server must do with a client's records (RFC 8446 5 and 4.6,
+    and the server's documented choices: dummy ChangeCipherSpecs dropped
+    until the client's Finished, even inside a fragmented message; at most
+    32 records in a row that make no progress; 0-RTT records skipped, up to
+    16 KiB, after a ClientHello that offered early data)."""
+
+    var st: Int
+    """The session's state constants (_WAIT_HELLO...)."""
+    var alert: Int
+    """The alert the server must send, or -1."""
+    var idle: Int
+    var hs: List[UInt8]
+    var gen: Int
+    """The keys the server reads with: -1 none yet, else as `Rec.gen`."""
+    var seq: Int
+    var early_skip: Int
+    var app: List[UInt8]
+    var hello: List[UInt8]
+    var early: Bool
+    var finished: List[UInt8]
+    var known: Bool
+    """False once an input's outcome can't be predicted (damaged bytes)."""
+    var waiting: Bool
+    var trace: String
+
+    def __init__(out self, var hello: List[UInt8], early: Bool):
+        self.st = _WAIT_HELLO
+        self.alert = -1
+        self.idle = 0
+        self.hs = List[UInt8]()
+        self.gen = -1
+        self.seq = 0
+        self.early_skip = 0
+        self.app = List[UInt8]()
+        self.hello = hello^
+        self.early = early
+        self.finished = List[UInt8]()
+        self.known = True
+        self.waiting = False
+        self.trace = String()
+
+    def refuse(mut self, alert: Int):
+        self.alert = alert
+        self.st = _FAILED
+
+    def idle_one(mut self) -> Bool:
+        self.idle += 1
+        return self.idle <= 32
+
+    def run(mut self, recs: List[Rec]):
+        for i in range(len(recs)):
+            if not self.known or self.waiting or self.st == _FAILED or self.st == _PEER_CLOSED:
+                return
+            self.step(recs[i])
+            self.trace += String(" ", i, ":", self.st, "/", self.alert)
+
+    def step(mut self, rec: Rec):
+        var outer = rec.outer
+        var length = len(rec.wire) - HEADER_LEN
+        if outer < CT_CHANGE_CIPHER_SPEC or outer > CT_APPLICATION_DATA:
+            return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+        if length > MAX_CIPHERTEXT or (outer != CT_APPLICATION_DATA and length > MAX_PLAINTEXT):
+            return self.refuse(ALERT_RECORD_OVERFLOW)
+        if outer == CT_CHANGE_CIPHER_SPEC:
+            if self.st != _WAIT_FINISHED or length != 1 or rec.body[0] != 1 or not self.idle_one():
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            return
+        var ctype: Int
+        var content: List[UInt8]
+        if outer == CT_ALERT and (self.gen < 0 or self.st == _WAIT_FINISHED):
+            ctype = CT_ALERT
+            content = rec.body.copy()
+        elif self.gen >= 0:
+            if outer != CT_APPLICATION_DATA:
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            var authentic = not rec.plain and rec.gen == self.gen and rec.seq == self.seq and not rec.corrupt and len(rec.body) > 0
+            if not authentic:
+                if self.early_skip > 0:
+                    if length > self.early_skip:
+                        return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+                    self.early_skip -= length
+                    return
+                return self.refuse(ALERT_BAD_RECORD_MAC)
+            self.seq += 1
+            self.early_skip = 0
+            if len(rec.body) > MAX_PLAINTEXT + 1:
+                return self.refuse(ALERT_RECORD_OVERFLOW)
+            ctype = 0
+            var n = strip_padding(rec.body, ctype)
+            if n < 0:
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            content = run_of(rec.body, 0, n)
+        elif outer != CT_HANDSHAKE or length == 0:
+            return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+        else:
+            ctype = CT_HANDSHAKE
+            content = rec.body.copy()
+        if len(self.hs) > 0 and ctype != CT_HANDSHAKE:
+            return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+        if ctype == CT_HANDSHAKE:
+            if len(content) == 0:
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            for b in content:
+                self.hs.append(b)
+            while len(self.hs) >= 4:
+                var mlen = 4 + (Int(self.hs[1]) << 16 | Int(self.hs[2]) << 8 | Int(self.hs[3]))
+                if mlen > MAX_CLIENT_HELLO:
+                    return self.refuse(ALERT_DECODE_ERROR)
+                if len(self.hs) < mlen:
+                    break
+                var before = self.st
+                var kind = Int(self.hs[0])
+                if kind == HS_KEY_UPDATE and not self.idle_one():
+                    return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+                var msg = run_of(self.hs, 0, mlen)
+                if self.st == _WAIT_HELLO and kind == HS_CLIENT_HELLO:
+                    if msg != self.hello:
+                        self.known = False
+                        return
+                    self.st = _WAIT_FINISHED
+                    self.gen = 0
+                    self.seq = 0
+                    self.early_skip = 16384 if self.early else 0
+                elif self.st == _WAIT_FINISHED and kind == HS_FINISHED:
+                    if mlen != len(self.finished):
+                        return self.refuse(ALERT_DECODE_ERROR)
+                    if msg != self.finished:
+                        return self.refuse(ALERT_DECRYPT_ERROR)
+                    self.st = _OPEN
+                    self.gen = 1
+                    self.seq = 0
+                elif self.st == _OPEN and kind == HS_KEY_UPDATE:
+                    if mlen != 5:
+                        return self.refuse(ALERT_DECODE_ERROR)
+                    if msg[4] > 1:
+                        return self.refuse(ALERT_ILLEGAL_PARAMETER)
+                    self.gen += 1
+                    self.seq = 0
+                else:
+                    return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+                self.hs = run_of(self.hs, mlen, len(self.hs) - mlen)
+                if self.st != before:
+                    self.idle = 0
+                if (self.st != before or kind == HS_KEY_UPDATE) and len(self.hs) > 0:
+                    return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+        elif ctype == CT_APPLICATION_DATA:
+            if self.st != _OPEN:
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            if len(content) == 0:
+                if not self.idle_one():
+                    return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            else:
+                self.idle = 0
+                for b in content:
+                    self.app.append(b)
+        elif ctype == CT_ALERT:
+            if len(content) == 0:
+                return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+            if len(content) != 2:
+                return self.refuse(ALERT_DECODE_ERROR)
+            if content[1] == ALERT_CLOSE_NOTIFY and self.st == _OPEN:
+                self.st = _PEER_CLOSED
+            else:
+                self.st = _FAILED  # the peer's alert: nothing to answer
+        else:
+            return self.refuse(ALERT_UNEXPECTED_MESSAGE)
+
+
+struct TlsRun(Movable):
+    """One in-process connection: our TLS client (for its ClientHello, its
+    keys, and as the judge of what the server sends), the server session,
+    and a peer's sealers for each of the client's traffic secrets."""
+
+    var client: Int
+    var server: Int
+    var s: Suite
+    var secrets: List[List[UInt8]]
+    var sealers: List[Sealer]
+    var finished: List[UInt8]
+    var alert: Int
+    """The alert the server sent, or -1."""
+    var app: List[UInt8]
+    """What the server delivered."""
+    var all_app: List[UInt8]
+    """Every byte of application data the flights carried, in order."""
+    var out: List[UInt8]
+    """The server's output not yet given to the client."""
+    var last_out: List[UInt8]
+    """The last record the server wrote."""
+    var dest: List[UInt8]
+    var filled: Int
+    var log: String
+
+    def __init__(out self, client: Int, server: Int):
+        self.client = client
+        self.server = server
+        self.s = Suite(0, 0, 0, 0, 0)
+        self.secrets = List[List[UInt8]]()
+        self.sealers = List[Sealer]()
+        self.finished = List[UInt8]()
+        self.alert = -1
+        self.app = List[UInt8]()
+        self.all_app = List[UInt8]()
+        self.out = List[UInt8]()
+        self.last_out = List[UInt8]()
+        self.dest = List[UInt8]()
+        self.filled = 0
+        self.log = String()
+
+    def __deinit__(deinit self):
+        tls_client_free(self.client)
+        quic_free(self.server)
+
+    def add_secret(mut self, var secret: List[UInt8]):
+        self.sealers.append(Sealer(self.s, secret))
+        self.secrets.append(secret^)
+
+    def ensure(mut self, gen: Int):
+        """Sealers up to `gen`, each KeyUpdate's secret from the last."""
+        while len(self.sealers) <= gen:
+            var next = List[UInt8](length=MAX_HASH, fill=0)
+            _ = next_traffic_secret(self.s, Int(self.secrets[len(self.secrets) - 1].unsafe_ptr()), Int(next.unsafe_ptr()))
+            self.add_secret(next^)
+
+    def feed(mut self, data: List[UInt8], points: List[Int]):
+        """Hand `data` to the server in pieces, as `TlsTransport.recv` does:
+        each complete record processed, its application data taken, a
+        refusal answered with its alert; what the server writes is taken
+        after each piece."""
+        var t = _tls(self.server)
+        var at = 0
+        for cut in points:
+            if self.alert >= 0 or t[].state == _FAILED or t[].state == _PEER_CLOSED:
+                break
+            # The unread bytes and the new ones, in an allocation of exactly
+            # their size: a read past them is a heap-buffer-overflow.
+            var keep = t[].rx.readable()
+            var rx = ByteBuf(max(keep + cut - at, 1))
+            rx.append(t[].rx.read_ptr(), keep)
+            rx.append(Int(data.unsafe_ptr()) + at, cut - at)
+            t[].rx = rx^
+            at = cut
+            while t[].state != _FAILED and t[].state != _PEER_CLOSED:
+                var step = _process_record(t)
+                for i in range(t[].plain.readable()):
+                    self.app.append(_at(t[].plain.read_ptr(), i))
+                t[].plain.clear()
+                if step < 0:
+                    _fail(t, -step)
+                    self.alert = -step
+                    break
+                if step == 0:
+                    break
+            self.take_output()
+
+    def take_output(mut self):
+        var t = _tls(self.server)
+        if t[].tx.readable() == 0:
+            return
+        var at = 0
+        var p = t[].tx.read_ptr()
+        var n = t[].tx.readable()
+        while at + HEADER_LEN <= n:
+            var end = at + HEADER_LEN + (Int(_at(p, at + 3)) << 8 | Int(_at(p, at + 4)))
+            if end > n:
+                break
+            if end == n:
+                self.last_out = List[UInt8](capacity=end - at)
+                for i in range(at, end):
+                    self.last_out.append(_at(p, i))
+            at = end
+        for i in range(n):
+            self.out.append(_at(p, i))
+        t[].tx.clear()
+
+    def to_client(mut self, n: Int) -> Int:
+        """The first `n` bytes of the server's output to the client: its
+        failure code, or 0."""
+        var code = 0
+        var at = 0
+        while at < n and code == 0:
+            var room = tls_room(self.client)
+            var k = min(n - at, tls_room_len(self.client))
+            for i in range(k):
+                _put(room, i, self.out[at + i])
+            code = tls_received(self.client, k, self.dest, self.filled)
+            at += k
+        self.out = run_of(self.out, n, len(self.out) - n)
+        return code
+
+
+def hello_with(hello: List[UInt8], ext: List[UInt8]) -> List[UInt8]:
+    """A ClientHello (as TlsClient writes it: a 32-byte session ID, two
+    suites) with one more extension at the end."""
+    var m = hello.copy()
+    for b in ext:
+        m.append(b)
+    var body = len(m) - 4
+    m[1] = UInt8((body >> 16) & 0xFF)
+    m[2] = UInt8((body >> 8) & 0xFF)
+    m[3] = UInt8(body & 0xFF)
+    var EXTS = 4 + 2 + 32 + 1 + 32 + 2 + 4 + 2
+    var exts = (Int(m[EXTS]) << 8 | Int(m[EXTS + 1])) + len(ext)
+    m[EXTS] = UInt8(exts >> 8)
+    m[EXTS + 1] = UInt8(exts & 0xFF)
+    return m^
+
+
+def junk_record(mut rng: Rng) -> Rec:
+    """A record out of place or malformed, unprotected."""
+    var k = rng.below(12)
+    if k == 0:
+        return plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("01"))
+    if k == 1:
+        return plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("02" if rng.chance(50) else "0101"))
+    if k == 2:
+        return plain_rec(CT_ALERT, bytes_list("0100" if rng.chance(50) else "0228"))
+    if k == 3:
+        return plain_rec(CT_ALERT, random_bytes_of(rng, rng.below(2) * 3))
+    if k == 4:
+        return plain_rec(CT_APPLICATION_DATA, random_bytes_of(rng, rng.below(40)))
+    if k == 5:
+        return plain_rec(CT_HANDSHAKE, List[UInt8]())
+    if k == 6:
+        return plain_rec(CT_HANDSHAKE, hs_message(HS_FINISHED, random_bytes_of(rng, 32)))
+    if k == 7:
+        return plain_rec(CT_HANDSHAKE, bytes_list("01020001"))  # past MAX_CLIENT_HELLO
+    if k == 8:
+        var t = [0, 19, 24, 0x80, 0x16 ^ 0x80, 255][rng.below(6)]
+        return plain_rec(t, random_bytes_of(rng, rng.below(20)))
+    if k == 9:
+        return plain_rec(CT_HANDSHAKE, random_bytes_of(rng, MAX_PLAINTEXT + 1))  # record_overflow
+    if k == 10:
+        return plain_rec(CT_HANDSHAKE, hs_message(HS_KEY_UPDATE, bytes_list("00")))
+    return plain_rec(CT_HANDSHAKE, hs_message(rng.below(256), random_bytes_of(rng, rng.below(30))))
+
+
+def pieces_of(mut rng: Rng, msg: List[UInt8]) -> List[List[UInt8]]:
+    """A message whole, or split at random points."""
+    var out = List[List[UInt8]]()
+    if len(msg) < 2 or rng.chance(65):
+        out.append(msg.copy())
+        return out^
+    var at = 0
+    var k = 2 + rng.below(4)
+    while at < len(msg):
+        var n = len(msg) - at if k == 1 else 1 + rng.below(max(1, (len(msg) - at) // k * 2))
+        n = min(n, len(msg) - at)
+        out.append(run_of(msg, at, n))
+        at += n
+        k = max(1, k - 1)
+    return out^
+
+
+def first_flight(mut rng: Rng, hello: List[UInt8], mut recs: List[Rec]):
+    """The ClientHello, whole or in fragments, maybe with records out of
+    place before, between or after them, or bytes after it in its record."""
+    if rng.chance(4):
+        recs.append(junk_record(rng))
+    var parts = pieces_of(rng, hello)
+    for i in range(len(parts)):
+        var body = parts[i].copy()
+        if i == len(parts) - 1 and rng.chance(3):
+            for b in random_bytes_of(rng, 1 + rng.below(6)):
+                body.append(b)  # more handshake bytes after it
+        recs.append(plain_rec(CT_HANDSHAKE, body^))
+        if i < len(parts) - 1 and rng.chance(3):
+            recs.append(junk_record(rng))
+    if rng.chance(30):
+        for _ in range(1 + rng.below(3)):
+            recs.append(plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("01")) if rng.chance(80) else junk_record(rng))
+
+
+def inner_of(mut rng: Rng, content: List[UInt8], ctype: Int) -> List[UInt8]:
+    """Content, its type and padding: mostly none, some, to the limit, or
+    past it; now and then all zeros or another type."""
+    var roll = rng.below(200)
+    if roll == 0:
+        return List[UInt8](length=rng.below(20), fill=0)
+    var inner = content.copy()
+    inner.append(UInt8(ctype) if roll > 2 else UInt8([0, 20, 24, 255][rng.below(4)]))
+    roll = rng.below(100)
+    var pad = 0
+    if roll < 25:
+        pad = 1 + rng.below(32)
+    elif roll < 27:
+        pad = max(0, MAX_PLAINTEXT + 1 - len(inner) - rng.below(2))
+    elif roll < 28:
+        pad = MAX_PLAINTEXT + 2 - len(inner) + rng.below(3)
+    for _ in range(pad):
+        inner.append(0)
+    return inner^
+
+
+def sealed(mut run: TlsRun, mut rng: Rng, cur: Int, var inner: List[UInt8]) -> Rec:
+    """A protected record under our current keys; now and then under the
+    wrong ones, at the wrong sequence number, or damaged."""
+    var gen = cur
+    var roll = rng.below(400)
+    if roll == 0 and gen > 0:
+        gen -= 1
+    elif roll == 1:
+        gen += 1
+    run.ensure(gen)
+    var seq = run.sealers[gen].seq
+    if roll == 2:
+        seq += 1
+    elif roll == 3 and seq > 0:
+        seq -= 1
+    var honest = gen == cur and seq == run.sealers[gen].seq
+    var wire = run.sealers[gen].seal(inner, seq)
+    run.sealers[gen].seq = seq + 1
+    var corrupt = roll >= 4 and roll < 7
+    # What it carries as application data, by its real type (RFC 8446 5.4:
+    # the last non-zero byte, whatever the type we meant); only from a
+    # record the server can open (one under the wrong keys or damaged is
+    # refused, or skipped while 0-RTT records are).
+    var ct = 0
+    var n = strip_padding(inner, ct)
+    if honest and not corrupt and ct == CT_APPLICATION_DATA and len(inner) <= MAX_PLAINTEXT + 1:
+        for i in range(n):
+            run.all_app.append(inner[i])
+    if corrupt:
+        var at = rng.below(len(wire) - 2)
+        at = at if at < 3 else at + 2
+        if at == 0:
+            at = 1  # the type stays application_data
+        wire[at] = wire[at] ^ UInt8(1 << rng.below(8))
+    return Rec(CT_APPLICATION_DATA, False, inner^, gen, seq, corrupt, wire^)
+
+
+def handshake_records(mut run: TlsRun, mut rng: Rng, msg: List[UInt8], cur: Int, mut recs: List[Rec]):
+    var parts = pieces_of(rng, msg)
+    for i in range(len(parts)):
+        var body = parts[i].copy()
+        if i == len(parts) - 1 and rng.chance(3):
+            for b in hs_message(HS_KEY_UPDATE, bytes_list("00")):
+                body.append(b)  # another message in the same record
+        if i > 0 and rng.chance(3):
+            recs.append(plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("01")))
+        recs.append(sealed(run, rng, cur, inner_of(rng, body, CT_HANDSHAKE)))
+
+
+def second_flight(mut run: TlsRun, mut rng: Rng, mut recs: List[Rec]):
+    """Dummy ChangeCipherSpecs, our Finished (damaged now and then), then
+    what follows the handshake: application data, empty records,
+    KeyUpdates, alerts, handshake messages a server never takes, and
+    records out of place."""
+    var cur = 0
+    var ccs = rng.below(3) if rng.chance(95) else 30 + rng.below(5)
+    for _ in range(ccs):
+        recs.append(plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("01")))
+    if rng.chance(4):
+        var k = rng.below(3)
+        if k == 0:
+            recs.append(junk_record(rng))
+        elif k == 1:
+            recs.append(sealed(run, rng, cur, inner_of(rng, random_bytes_of(rng, rng.below(30)), CT_APPLICATION_DATA)))
+        else:
+            recs.append(sealed(run, rng, cur, inner_of(rng, bytes_list("0228"), CT_ALERT)))
+    var fin = run.finished.copy()
+    var damage = rng.below(100)
+    if damage < 4:
+        var at = 4 + rng.below(len(fin) - 4)
+        fin[at] = fin[at] ^ UInt8(1 << rng.below(8))
+    elif damage < 6:
+        fin = hs_message(HS_FINISHED, random_bytes_of(rng, len(fin) - 4 + [-1, 1, 16][rng.below(3)]))
+    elif damage < 7:
+        fin[0] = UInt8([HS_KEY_UPDATE, HS_CLIENT_HELLO, 4, 0][rng.below(4)])
+    handshake_records(run, rng, fin, cur, recs)
+    cur = 1
+    var empties_long = rng.chance(3)
+    for _ in range(rng.below(8)):
+        var item = rng.below(100)
+        if item < 45 or item >= 94:
+            var data = random_bytes_of(rng, rng.below(200) if item < 94 else rng.below(MAX_PLAINTEXT + 1))
+            recs.append(sealed(run, rng, cur, inner_of(rng, data, CT_APPLICATION_DATA)))
+        elif item < 55:
+            for _ in range(1 + rng.below(3) if not empties_long else 30 + rng.below(5)):
+                recs.append(sealed(run, rng, cur, inner_of(rng, List[UInt8](), CT_APPLICATION_DATA)))
+        elif item < 75:
+            var request = rng.below(2) if rng.chance(95) else 2 + rng.below(254)
+            var ku = hs_message(HS_KEY_UPDATE, List[UInt8](length=1, fill=UInt8(request)))
+            if rng.chance(3):
+                ku = hs_message(HS_KEY_UPDATE, random_bytes_of(rng, [0, 2, 3][rng.below(3)]))
+            var reps = 1 if rng.chance(97) else 30 + rng.below(5)
+            for _ in range(reps):
+                handshake_records(run, rng, ku, cur, recs)
+                cur += 1
+        elif item < 82:
+            var a = bytes_list("0100")
+            if rng.chance(40):
+                a[0] = UInt8(1 + rng.below(2))
+                a[1] = UInt8([10, 40, 90, 0][rng.below(4)])
+            if rng.chance(5):
+                a = random_bytes_of(rng, [0, 1, 3][rng.below(3)])
+            recs.append(sealed(run, rng, cur, inner_of(rng, a, CT_ALERT)))
+        elif item < 85:
+            recs.append(plain_rec(CT_CHANGE_CIPHER_SPEC, bytes_list("01")))
+        elif item < 89:
+            var kind = [HS_CLIENT_HELLO, 4, HS_FINISHED, 5, 11, 15, 13, 254][rng.below(8)]
+            handshake_records(run, rng, hs_message(kind, random_bytes_of(rng, rng.below(40))), cur, recs)
+        elif item < 91:
+            recs.append(plain_rec(CT_ALERT, bytes_list("0100")))
+        else:
+            recs.append(junk_record(rng))
+
+
+def flatten(recs: List[Rec]) -> List[UInt8]:
+    var out = List[UInt8]()
+    for r in recs:
+        for b in r.wire:
+            out.append(b)
+    return out^
+
+
+def describe(recs: List[Rec]) -> String:
+    var s = String()
+    for i in range(len(recs)):
+        ref r = recs[i]
+        if r.plain:
+            s += String(" ", i, ":plain(", r.outer, ",", len(r.body), ")")
+        else:
+            var ct = 0
+            var n = strip_padding(r.body, ct)
+            s += String(" ", i, ":sealed(g", r.gen, ",s", r.seq, ",t", ct, ",", n, "/", len(r.body), "", ",bad" if r.corrupt else "", ")")
+    return s^
+
+
+def client_alert(why: String) -> Int:
+    """The alert number at the end of a TlsClient failure's message, or -1."""
+    var at = why.find("alert ")
+    if at < 0:
+        return -1
+    var n = 0
+    var b = why.as_bytes()
+    var i = at + 6
+    var digits = 0
+    while i < len(b) and b[i] >= 0x30 and b[i] <= 0x39:
+        n = n * 10 + Int(b[i] - 0x30)
+        i += 1
+        digits += 1
+    return n if digits > 0 else -1
+
+
+def check_against_model(run: TlsRun, model: TlsModel, what: String) raises:
+    var st = _tls(run.server)[].state
+    if st != model.st or run.alert != model.alert:
+        fail(String(what, ": server state ", st, " alert ", run.alert, "; expected state ", model.st, " alert ", model.alert,
+                    "\nrecords:", run.log, "\nmodel:", model.trace))
+    if run.app != model.app:
+        fail(String(what, ": the server delivered ", len(run.app), " bytes of application data, expected ", len(model.app),
+                    "\nrecords:", run.log))
+
+
+def check_always(run: TlsRun, what: String) raises:
+    """Whatever the input: application data only from our sealed records,
+    in order; a refusal is one alert, the last record written, in the
+    clear only before the server has keys."""
+    if len(run.app) > len(run.all_app):
+        fail(String(what, ": more application data delivered than sent"))
+    for i in range(len(run.app)):
+        if run.app[i] != run.all_app[i]:
+            fail(String(what, ": delivered application data differs at byte ", i))
+    var t = _tls(run.server)
+    if run.alert >= 0:
+        if t[].state != _FAILED:
+            fail(String(what, ": alert ", run.alert, " sent, yet the session goes on"))
+        if t[].write.active():
+            if len(run.last_out) != HEADER_LEN + 2 + 1 + AEAD_TAG_LEN or Int(run.last_out[0]) != CT_APPLICATION_DATA:
+                fail(String(what, ": the protected alert isn't the last record written"))
+        else:
+            var want = List[UInt8]()
+            for b in [CT_ALERT, 3, 3, 0, 2, 2, run.alert]:
+                want.append(UInt8(b))
+            if run.last_out != want:
+                fail(String(what, ": the plaintext alert isn't the last record written: ", tohex(run.last_out)))
+
+
+def t_tls_session(mut m: Mutator, cfg: Int, store: Int) raises -> Int:
+    """A server session (TlsConn, as TlsTransport.recv drives it) fed by our
+    TLS client's handshake, its records rebuilt, reordered, fragmented,
+    padded and damaged: the first flight (the ClientHello, sometimes with
+    early_data or padding added), then the second (the Finished) and what
+    follows it. A model of RFC 8446's record and handshake rules says what
+    the server must do with each record; the client must read whatever
+    the server writes; after it the connection must still carry data both
+    ways."""
+    var c = tls_client_new(store, "example.test", List[UInt8]())
+    var run = TlsRun(c, TlsTransport.open(0, 0, cfg))
+    if tls_code(c) != 0:
+        fail(String("client: ", tls_why(c)))
+    var cp = ClientPtr(unsafe_from_address=c)
+    var record = List[UInt8]()
+    for i in range(tls_out_len(c)):
+        record.append(_at(tls_out(c), i))
+    tls_sent(c)
+    var hello = run_of(record, HEADER_LEN, len(record) - HEADER_LEN)
+    # Extensions the server must take, the client's transcript redone.
+    var early = m.rng.chance(25)
+    if early:
+        hello = hello_with(hello, bytes_list("002a0000"))
+    if m.rng.chance(10):
+        var n = m.rng.below(300)
+        var ext = List[UInt8]()
+        for b in [0, 21, n >> 8, n & 255]:
+            ext.append(UInt8(b))
+        for _ in range(n):
+            ext.append(0)
+        hello = hello_with(hello, ext)
+    if m.rng.chance(10):
+        hello = hello_with(hello, bytes_list("002d00020100" if m.rng.chance(50) else "002d00020101"))
+    _ = cp[].transcript.start(sha256())
+    _ = cp[].transcript.update(Int(hello.unsafe_ptr()), len(hello))
+    var model = TlsModel(hello.copy(), early)
+    var sent = hello.copy()
+    if m.rng.chance(6):
+        var corpus = List[List[UInt8]]()
+        corpus.append(hello.copy())
+        sent = m.mutate(hello, corpus)
+        model.known = False
+    var recs = List[Rec]()
+    first_flight(m.rng, sent, recs)
+    var stream = flatten(recs)
+    if m.rng.chance(6):
+        var corpus = List[List[UInt8]]()
+        corpus.append(stream.copy())
+        stream = m.mutate(stream, corpus)
+        model.known = False
+    model.run(recs)
+    run.log = describe(recs)
+    run.feed(stream, cuts(m.rng, len(stream)))
+    check_always(run, "first flight")
+    if model.known:
+        check_against_model(run, model, "first flight")
+    # The client reads the answer: the ServerHello alone first, for its
+    # handshake secret.
+    var hs_secret = List[UInt8]()
+    if len(run.out) >= HEADER_LEN:
+        var first = min(len(run.out), HEADER_LEN + (Int(run.out[3]) << 8 | Int(run.out[4])))
+        var code = run.to_client(first)
+        if code == 0 and cp[].state == CLIENT_WAIT_EXTENSIONS:
+            run.s = cp[].s
+            hs_secret = List[UInt8](length=MAX_HASH, fill=0)
+            for i in range(MAX_HASH):
+                hs_secret[i] = cp[].client_secret[i]
+    var code = run.to_client(len(run.out))
+    var why = tls_why(c)
+    if model.known:
+        if model.st == _WAIT_FINISHED and (code != 0 or not tls_open(c)):
+            fail(String("first flight: the server took the ClientHello but the client failed: ", why, "\nrecords:", run.log))
+        if model.alert >= 0 and client_alert(why) != model.alert:
+            fail(String("first flight: the server sent alert ", model.alert, " but the client saw: ", why, "\nrecords:", run.log))
+        if model.alert < 0 and model.st == _FAILED and code != 0:
+            fail(String("first flight: the client failed on what the server sent: ", why))
+    if not model.known or model.st != _WAIT_FINISHED or len(hs_secret) == 0:
+        return 1 if model.st == _WAIT_FINISHED else 2
+    # The second flight, from our own keys.
+    run.add_secret(hs_secret^)
+    var app_secret = List[UInt8](length=MAX_HASH, fill=0)
+    for i in range(MAX_HASH):
+        app_secret[i] = cp[].client_secret[i]
+    run.add_secret(app_secret^)
+    var mac = List[UInt8](length=run.s.hash_len, fill=0)
+    for i in range(run.s.hash_len):
+        mac[i] = cp[].mac[i]
+    run.finished = hs_message(HS_FINISHED, mac)
+    model.finished = run.finished.copy()
+    tls_sent(c)  # its own Finished: ours replaces it
+    recs.clear()
+    second_flight(run, m.rng, recs)
+    stream = flatten(recs)
+    var damaged = m.rng.chance(6)
+    if damaged:
+        var corpus = List[List[UInt8]]()
+        corpus.append(stream.copy())
+        stream = m.mutate(stream, corpus)
+        model.known = False
+    model.trace = String()
+    model.run(recs)
+    run.log = describe(recs)
+    run.feed(stream, cuts(m.rng, len(stream)))
+    check_always(run, "second flight")
+    if model.known:
+        check_against_model(run, model, "second flight")
+    code = run.to_client(len(run.out))
+    why = tls_why(c)
+    if run.alert >= 0 and client_alert(why) != run.alert:
+        fail(String("second flight: the server sent alert ", run.alert, " but the client saw: ", why, "\nrecords:", run.log))
+    if run.alert < 0 and code != 0:
+        fail(String("second flight: the client failed on what the server sent: ", why, "\nrecords:", run.log))
+    var st = _tls(run.server)[].state
+    if st != _OPEN and st != _PEER_CLOSED:
+        return 2
+    # Still a connection: the server's records reach the client...
+    var t = _tls(run.server)
+    var ping = random_bytes_of(m.rng, 1 + m.rng.below(100))
+    if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, Int(ping.unsafe_ptr()), len(ping)):
+        fail("the server can't seal")
+    run.take_output()
+    var start = run.filled
+    code = run.to_client(len(run.out))
+    if code != 0 or run.filled - start != len(ping):
+        fail(String("after the flights the client can't read the server: ", tls_why(c), "\nrecords:", run.log))
+    for i in range(len(ping)):
+        if run.dest[start + i] != ping[i]:
+            fail("the server's data reached the client changed")
+    # ...and ours reach the server, under the keys the model says it holds.
+    if st == _OPEN and not damaged and _tls(run.server)[].rx.readable() == 0 and len(model.hs) == 0:
+        var data = random_bytes_of(m.rng, 1 + m.rng.below(100))
+        run.ensure(model.gen)
+        var inner = data.copy()
+        inner.append(UInt8(CT_APPLICATION_DATA))
+        var wire = run.sealers[model.gen].seal(inner, model.seq)
+        var before = len(run.app)
+        for b in data:
+            run.all_app.append(b)
+        var whole = List[Int]()
+        whole.append(len(wire))
+        run.feed(wire, whole)
+        if run.alert >= 0 or len(run.app) - before != len(data):
+            fail(String("after the flights the server can't read the client (alert ", run.alert, ")\nrecords:", run.log))
+        check_always(run, "after the flights")
+    return 1
+
+
+# ------------------------------------------------------------ the outbound client's responses
+
+
+def response_seeds() -> List[List[UInt8]]:
+    var s = List[List[UInt8]]()
+    for t in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nServer: x\r\n\r\nbody until the end",
+        "HTTP/1.1 200 OK\r\n\r\nno framing: until the end",
+        "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\nContent-Length: 10\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Fold: a\r\n  b\r\n\tc\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 3\r\n\r\nnot",
+        "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive, close\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length:\r\n 4\r\nTransfer-Encoding:\r\n\tchunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nX-Empty:\r\nContent-Length: 1\r\n\r\nx",
+    ]:
+        s.append(bytes_of(t))
+    var b = bytes_of("HTTP/1.1 200 OK\r\nX-Obs: caf")
+    b.append(0xE9)
+    for c in bytes_of("\r\nContent-Length: 1\r\n\r\nx"):
+        b.append(c)
+    s.append(b^)
+    return s^
+
+
+def response_tokens() -> List[List[UInt8]]:
+    var s = List[List[UInt8]]()
+    for t in [
+        "\r\n", "\r\n\r\n", "\n", "\r", " ", "\t", ":", "\r\n ", "\r\n\t", "HTTP/1.1 ", "HTTP/1.0 ", "HTTP/2 ", "100 ",
+        "Content-Length: ", "Content-Length: 1\r\n", "Content-Length: 99999999999999999999\r\n", "Content-Length: 5, 5\r\n",
+        "Transfer-Encoding: chunked\r\n", "Transfer-Encoding: gzip\r\n", "Connection: close\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\n", "0\r\n\r\n", "ffffffffffffffff\r\n", "1;a=\"b\"\r\n", "X-T: 1\r\n",
+        "Content-Length: 0\r\n\r\n",
+    ]:
+        s.append(bytes_of(t))
+    var nul = List[UInt8]()
+    nul.append(0)
+    s.append(nul^)
+    var d = List[UInt8]()
+    d.append(0x7F)
+    s.append(d^)
+    return s^
+
+
+struct ClientRead(Movable):
+    """A call's outcome: the failure, or the response; and whether every
+    byte had arrived when it was decided."""
+
+    var code: Int
+    var why: String
+    var status: Int
+    var names: List[String]
+    var values: List[List[UInt8]]
+    var body: List[UInt8]
+    var reusable: Bool
+    var length: Int
+    var chunked: Bool
+    var fed_all: Bool
+
+    def __init__(out self):
+        self.code = 0
+        self.why = String()
+        self.status = 0
+        self.names = List[String]()
+        self.values = List[List[UInt8]]()
+        self.body = List[UInt8]()
+        self.reusable = False
+        self.length = -1
+        self.chunked = False
+        self.fed_all = False
+
+    def same(self, other: Self) -> Bool:
+        if self.code != other.code or self.why != other.why:
+            return False
+        if self.code != 0:
+            return True
+        if self.status != other.status or self.body != other.body or len(self.names) != len(other.names):
+            return False
+        for i in range(len(self.names)):
+            if self.names[i] != other.names[i] or self.values[i] != other.values[i]:
+                return False
+        return self.length == other.length and self.chunked == other.chunked
+
+
+def client_read(data: List[UInt8], points: List[Int], head_request: Bool, max_body: Int) -> ClientRead:
+    """`data` arriving at a call (mojo_http/client) at each of `points`, then
+    the connection closing, as `read_response` does; but the call's buffer
+    is exactly what has arrived each time, so a read past it is a
+    heap-buffer-overflow."""
+    var mem = unsafe_alloc[_Call](1)
+    mem.unsafe_write(_Call(0))
+    var addr = Int(mem)
+    var c = _call(addr)
+    c[].head_request = head_request
+    c[].max_body = max_body
+    c[].connected = True
+    var r = ClientRead()
+    var at = 0
+    for cut in points:
+        if not _call_reading(addr):
+            break
+        # What arrived before (as the call left it: a chunked body is
+        # decoded in place), then the new bytes.
+        var buf = List[UInt8](capacity=max(cut, 1))
+        for i in range(c[].filled):
+            buf.append(c[].buf[i])
+        for i in range(at, cut):
+            buf.append(data[i])
+        c[].buf = buf^
+        c[].filled = cut
+        at = cut
+        _advance(c)
+    r.fed_all = at == len(data)
+    if _call_reading(addr):
+        _call_eof(c)
+        r.fed_all = True
+    r.code = c[].code
+    r.why = c[].message.copy()
+    if r.code == 0:
+        ref resp = c[].response
+        r.status = resp.status
+        for h in resp.headers:
+            r.names.append(h.name.copy())
+            r.values.append(h.value.copy())
+        r.body = resp.body.copy()
+        r.reusable = resp.reusable
+        r.length = resp.length
+        r.chunked = resp.chunked
+    c.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_Call].single()))
+    return r^
+
+
+def _lower_token(name: String) -> Bool:
+    var b = name.as_bytes()
+    if len(b) == 0 or not is_token(Int(name.unsafe_ptr()), len(b)):
+        return False
+    for c in b:
+        if c >= 0x41 and c <= 0x5A:
+            return False
+    return True
+
+
+def _value_ok(v: List[UInt8]) -> Bool:
+    if len(v) > 0 and (v[0] == 0x20 or v[0] == 0x09 or v[len(v) - 1] == 0x20 or v[len(v) - 1] == 0x09):
+        return False
+    return field_value_ok(Int(v.unsafe_ptr()), len(v))
+
+
+def _is_close(v: List[UInt8]) -> Bool:
+    """Whether a Connection value lists `close`."""
+    var i = 0
+    while i <= len(v):
+        var j = i
+        while j < len(v) and v[j] != 0x2C:
+            j += 1
+        var s = i
+        var e = j
+        while s < e and (v[s] == 0x20 or v[s] == 0x09):
+            s += 1
+        while e > s and (v[e - 1] == 0x20 or v[e - 1] == 0x09):
+            e -= 1
+        if e - s == 5 and eq_ignore_case(Int(v.unsafe_ptr()) + s, 5, "close"):
+            return True
+        i = j + 1
+    return False
+
+
+def exact_list(data: List[UInt8], n: Int) -> List[UInt8]:
+    """The first `n` bytes of `data` in a list of exactly that capacity."""
+    var out = List[UInt8](capacity=max(n, 1))
+    for i in range(n):
+        out.append(data[i])
+    return out^
+
+
+def check_response_head(b: List[UInt8], r: Int, framing: Int, resp: Response, head_request: Bool, max_body: Int) raises:
+    """What parse_response_head promises about a head it takes."""
+    var p = Int(b.unsafe_ptr())
+    var n = len(b)
+    if r > n or r < 16:
+        fail(String("head length ", r, " of ", n))
+    if _at(p, r - 4) != 0x0D or _at(p, r - 3) != 0x0A or _at(p, r - 2) != 0x0D or _at(p, r - 1) != 0x0A:
+        fail("a head that doesn't end in CRLF CRLF")
+    for i in range(r):
+        if i > 0 and _at(p, i) == 0x0A and _at(p, i - 1) != 0x0D:
+            fail("a bare LF in a head taken")
+        if i < r - 4 and _at(p, i) == 0x0D and _at(p, i + 1) == 0x0A and _at(p, i + 2) == 0x0D and _at(p, i + 3) == 0x0A:
+            fail(String("the head taken goes past its first empty line, at ", i))
+    if resp.status < 100 or resp.status > 999:
+        fail(String("status ", resp.status))
+    if len(resp.headers) > MAX_FIELDS:
+        fail("more fields than MAX_FIELDS")
+    var lengths = 0
+    var length = -1
+    var te = 0
+    var close = False
+    for h in resp.headers:
+        if not _lower_token(h.name):
+            fail(String("field name ", h.name))
+        if not _value_ok(h.value):
+            fail(String("field ", h.name, "'s value: ", tohex(h.value)))
+        if h.name == "content-length":
+            lengths += 1
+            length = 0
+            for c in h.value:
+                length = length * 10 + Int(c - 0x30)
+        elif h.name == "transfer-encoding":
+            te += 1
+        elif h.name == "connection" and _is_close(h.value):
+            close = True
+    if lengths > 1 or te > 1:
+        fail("a framing field twice")
+    if (resp.status < 200 or resp.status == 204) and (lengths > 0 or te > 0):
+        fail("framing fields on a response without a body")
+    var none = resp.status < 200 or resp.status == 204 or resp.status == 304 or head_request
+    if none != (framing == FRAME_NONE):
+        fail(String("framing ", framing, " for status ", resp.status, " head ", head_request))
+    if framing == FRAME_CHUNKED and (te != 1 or lengths != 0 or not resp.chunked):
+        fail("chunked framing without one Transfer-Encoding alone")
+    if framing == FRAME_LENGTH and (lengths != 1 or te != 0 or resp.length != length or length > max_body):
+        fail(String("length framing: ", resp.length, " for ", lengths, " Content-Length (", length, ")"))
+    if framing == FRAME_EOF and (lengths != 0 or te != 0 or resp.reusable):
+        fail("read-to-the-end framing with framing fields, or reusable")
+    if resp.reusable and (close or _at(p, 7) != 0x31):
+        fail("reusable, with Connection: close or HTTP/1.0")
+    _ = b  # read through its address above (R3)
+
+
+def t_client_response(data: List[UInt8], mut rng: Rng) raises -> Int:
+    var n = len(data)
+    var head_request = rng.chance(8)
+    var max_body = 1 << 20 if rng.chance(85) else rng.below(64)
+    var exact = exact_list(data, n)
+    var outcome = 0
+    if True:
+        # The head parser on the bytes alone.
+        var resp = Response()
+        var head = parse_response_head(Span(exact), head_request, max_body, resp)
+        var r = head[0]
+        if r < 0 and r != -ERR_HTTP_CLIENT and r != -ERR_HTTP_LIMIT:
+            fail(String("parse_response_head returned ", r))
+        if r > 0:
+            check_response_head(exact, r, head[1], resp, head_request, max_body)
+            # Every part of a head taken is incomplete, never refused...
+            for k in [0, 1, r // 2, r - 1, rng.below(r)]:
+                var q = exact_list(data, k)
+                var part = Response()
+                var pr = parse_response_head(Span(q), head_request, max_body, part)
+                if pr[0] != 0:
+                    fail(String("the first ", k, " bytes of a ", r, "-byte head: ", pr[0], " ", pr[2]))
+            # ...and what follows it changes nothing.
+            var longer = run_of(data, 0, r)
+            for b in random_bytes_of(rng, 1 + rng.below(16)):
+                longer.append(b)
+            var q = exact_list(longer, len(longer))
+            var other = Response()
+            var lr = parse_response_head(Span(q), head_request, max_body, other)
+            if lr[0] != r or lr[1] != head[1] or other.status != resp.status or len(other.headers) != len(resp.headers):
+                fail("bytes after a head changed how it was read")
+        # The whole response through a call, at once and in pieces.
+        var whole = List[Int]()
+        whole.append(n)
+        var a = client_read(data, whole, head_request, max_body)
+        var b = client_read(data, cuts(rng, n), head_request, max_body)
+        if not a.same(b):
+            fail(String("whole: ", a.code, " ", a.why, " status ", a.status, " body ", len(a.body), "; in pieces: ", b.code, " ", b.why,
+                        " status ", b.status, " body ", len(b.body)))
+        if a.fed_all and b.fed_all and a.reusable != b.reusable:
+            fail("whole and in pieces disagree on reusing the connection")
+        if a.code != 0 and a.code != ERR_HTTP_CLIENT and a.code != ERR_HTTP_LIMIT:
+            fail(String("failure code ", a.code))
+        if a.code == 0:
+            if a.status < 200 or a.status == 101:
+                fail(String("a final response with status ", a.status))
+            if len(a.body) > max_body:
+                fail(String("a body of ", len(a.body), " past max_body ", max_body))
+            if a.length >= 0 and not head_request and a.status != 304 and len(a.body) != a.length:
+                fail(String("a body of ", len(a.body), " for Content-Length ", a.length))
+            outcome = 1
+        else:
+            outcome = 2
+    return outcome
+
+
+# ------------------------------------------------------------ a QUIC connection
+
+comptime QConnPtr = Pointer[QuicConn, MutUntrackedOrigin]
+
+comptime A2_CLIENT_HELLO = (
+    "010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47"
+    "f06a2b69484c00000413011302010000c000000010000e00000b6578616d706c"
+    "652e636f6dff01000100000a00080006001d0017001800100007000504616c70"
+    "6e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559f"
+    "edba753de171fa71f50f1ce15d43e994ec74d748002b0003020304000d001000"
+    "0e0403050306030203080408050806002d00020101001c000240010039003204"
+    "08ffffffffffffffff05048000ffff07048000ffff0801100104800075300901"
+    "100f088394c8f03e51570806048000ffff"
+)
+"""RFC 9001 A.2's ClientHello: ALPN "alpn", quic_transport_parameters with
+initial_source_connection_id 8394c8f03e515708, no legacy_session_id."""
+
+comptime _A2_DCID = "8394c8f03e515708"
+"""The Destination Connection ID of the client's first Initial (the RFC's),
+and its Source Connection ID, which its parameters must echo."""
+
+
+def _put_varint_list(mut b: List[UInt8], v: Int, size: Int = 0):
+    var tmp = Array[UInt8, 8](fill=0)
+    var n = put_varint(Int(tmp.unsafe_ptr()), v, size)
+    for i in range(n):
+        b.append(tmp[i])
+    _ = tmp^
+
+
+def crypto_frame(offset: Int, data: List[UInt8]) -> List[UInt8]:
+    var f = List[UInt8]()
+    _put_varint_list(f, CRYPTO)
+    _put_varint_list(f, offset)
+    _put_varint_list(f, len(data))
+    for c in data:
+        f.append(c)
+    return f^
+
+
+def stream_frame(id: Int, offset: Int, data: List[UInt8], fin: Bool) -> List[UInt8]:
+    var f = List[UInt8]()
+    _put_varint_list(f, STREAM | 0x04 | 0x02 | (1 if fin else 0))
+    _put_varint_list(f, id)
+    _put_varint_list(f, offset)
+    _put_varint_list(f, len(data))
+    for c in data:
+        f.append(c)
+    return f^
+
+
+def ack_frame(largest: Int, first_range: Int) -> List[UInt8]:
+    var f = List[UInt8]()
+    _put_varint_list(f, ACK)
+    _put_varint_list(f, largest)
+    _put_varint_list(f, 0)  # delay
+    _put_varint_list(f, 0)  # range count
+    _put_varint_list(f, first_range)
+    return f^
+
+
+struct QuicPeer(Movable):
+    """A minimal QUIC client for one connection: Initial keys from the DCID,
+    then Handshake and 1-RTT keys taken from the server's own TLS session
+    (its view holds both sides' secrets), so it can seal real packets at
+    each level without a QUIC client of its own."""
+
+    var dcid: List[UInt8]
+    """The server's connection ID (its SCID), where packets go."""
+    var scid: List[UInt8]
+    var keys: List[PacketKeys]
+    """Initial, Handshake, 1-RTT."""
+    var pn: List[Int]
+    var cipher: Int
+
+    def __init__(out self, odcid: List[UInt8], server_scid: List[UInt8], client_scid: List[UInt8]):
+        self.dcid = server_scid.copy()
+        self.scid = client_scid.copy()
+        self.keys = List[PacketKeys]()
+        for _ in range(3):
+            self.keys.append(PacketKeys())
+        self.pn = List[Int](length=3, fill=0)
+        self.cipher = TLS_AES_128_GCM_SHA256
+        var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
+        _ = initial_secrets(Int(odcid.unsafe_ptr()), len(odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32)
+        try:
+            self.keys[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
+        except:
+            pass
+        _ = secrets^
+
+    def take_keys(mut self, conn_tls: Int, level: Int) -> Bool:
+        """The client's traffic secret for `level` from the server's TLS
+        session, as its Handshake or 1-RTT sending keys."""
+        if self.keys[level].ready():
+            return True
+        self.cipher = quic_cipher(conn_tls)
+        var client = List[UInt8](length=MAX_HASH, fill=0)
+        var server = List[UInt8](length=MAX_HASH, fill=0)
+        var n = quic_secrets(conn_tls, level, Int(client.unsafe_ptr()), Int(server.unsafe_ptr()))
+        var ok = False
+        if n > 0:
+            try:
+                self.keys[level] = PacketKeys(self.cipher, Int(client.unsafe_ptr()))
+                ok = True
+            except:
+                ok = False
+        _ = client^
+        _ = server^
+        return ok
+
+    def datagram(mut self, level: Int, payload: List[UInt8], pad_to: Int) -> List[UInt8]:
+        """One packet at `level` with `payload`'s frames, padded to `pad_to`
+        bytes, sealed. Empty if the level has no keys."""
+        if not self.keys[level].ready():
+            return List[UInt8]()
+        var long = level != QUIC_APP
+        var pn = self.pn[level]
+        self.pn[level] += 1
+        var pn_len = 4
+        # Header, then room for payload and the tag.
+        var frames = payload.copy()
+        while len(frames) + pn_len < 4:
+            frames.append(0)  # a sample needs four bytes after the pn start
+        var header = List[UInt8]()
+        if long:
+            var kind = 0 if level == QUIC_INITIAL else 2
+            header.append(UInt8(0xC0 | (kind << 4) | (pn_len - 1)))
+            for b in [0, 0, 0, 1]:
+                header.append(UInt8(b))
+            header.append(UInt8(len(self.dcid)))
+            for b in self.dcid:
+                header.append(b)
+            header.append(UInt8(len(self.scid)))
+            for b in self.scid:
+                header.append(b)
+            if level == QUIC_INITIAL:
+                header.append(0)  # token length 0
+            _put_varint_list(header, pn_len + len(frames) + TAG_LEN, 2)
+        else:
+            header.append(UInt8(0x40 | (pn_len - 1)))
+            for b in self.dcid:
+                header.append(b)
+        var header_len = len(header) + pn_len
+        var total = header_len + len(frames) + TAG_LEN
+        var pad = max(0, pad_to - total)
+        var rec = List[UInt8](length=total + pad, fill=0)
+        for i in range(len(header)):
+            rec[i] = header[i]
+        for i in range(pn_len):
+            rec[len(header) + i] = UInt8((pn >> (8 * (pn_len - 1 - i))) & 0xFF)
+        for i in range(len(frames)):
+            rec[header_len + i] = frames[i]
+        # Padding goes in the last (or only) coalesced packet's datagram, not
+        # inside this packet; return the sealed packet and the pad separately
+        # by appending zero bytes after the tag (they are a new, ignored
+        # PADDING-only region only if they parse as a packet; here they are
+        # just datagram tail the server stops reading at an unparsable byte).
+        var base = Int(rec.unsafe_ptr())
+        var sealed = self.keys[level].seal(base, header_len, pn_len, pn, len(frames))
+        _ = frames^
+        if sealed < 0:
+            return List[UInt8]()
+        var out = List[UInt8](capacity=sealed + pad)
+        for i in range(sealed):
+            out.append(rec[i])
+        for _ in range(pad):
+            out.append(0)
+        _ = rec^
+        return out^
+
+
+def client_finished_message(conn_tls: Int) -> List[UInt8]:
+    """The Finished the server expects from the client, as a handshake
+    message (read from the server's TLS session: it computed it with the
+    ClientHello)."""
+    var t = _tls(conn_tls)
+    var n = t[].s.hash_len
+    var mac = List[UInt8](capacity=n)
+    for i in range(n):
+        mac.append(t[].expected_finished[i])
+    return hs_message(HS_FINISHED, mac^)
+
+
+def quic_echo(conn: Int):
+    """An echo application: the client's bidirectional streams' bytes sent
+    back, FIN once their side ends (tests/quic/quic_echo_server.mojo)."""
+    var c = QConnPtr(unsafe_from_address=conn)
+    c[].events.clear()
+    for i in range(len(c[].streams)):
+        if (c[].streams[i].id & 3) != 0:
+            continue
+        var n = c[].stream_readable(i)
+        if n > 0:
+            c[].stream_write(i, c[].stream_read_ptr(i), n)
+            c[].stream_consume(i, n)
+        if c[].stream_finished(i) and not c[].streams[i].send.fin:
+            c[].stream_finish(i)
+
+
+def drain(c: QConnPtr, now: Int) raises -> Int:
+    """Every datagram the connection wants to send now, each into an
+    allocation of exactly the room it is given (so a write past it is a
+    heap-buffer-overflow). The total sent."""
+    var total = 0
+    var rounds = 0
+    while rounds < 64:
+        rounds += 1
+        var room = max(c[].datagram_size(), 1)
+        var zeros = List[UInt8](length=room, fill=0)
+        var p = exact_new(zeros)
+        _ = zeros^
+        var n = c[].next_datagram(p, room, now)
+        var sent = c[].bytes_sent
+        var recv = c[].bytes_received
+        var validated = c[].validated
+        exact_free(p, room)
+        if n < 0 or n > room:
+            fail(String("next_datagram returned ", n, " for room ", room))
+        if not validated and sent > 3 * recv:
+            fail(String("sent ", sent, " before validation, over three times the ", recv, " received"))
+        if n == 0:
+            break
+        total += n
+    return total
+
+
+def feed_datagram(c: QConnPtr, data: List[UInt8], now: Int) raises:
+    """One datagram into the connection, in an allocation of exactly its
+    size."""
+    var p = exact_new(data)
+    c[].on_datagram(p, len(data), now)
+    exact_free(p, len(data))
+
+
+def check_conn(c: QConnPtr) raises:
+    if c[].state < STATE_HANDSHAKE or c[].state > STATE_CLOSED:
+        fail(String("connection state ", c[].state))
+
+
+def t_quic_conn(mut m: Mutator, cfg: Int) raises -> Int:
+    """A QuicConn driven through a real handshake (a client built from the
+    server's own secrets), then fed mutated and adversarial 1-RTT
+    datagrams: stream frames within and past the limits, ACKs for packets
+    never sent, duplicates, reordering, coalesced and truncated datagrams,
+    and garbage. The connection must never crash or over-read, never send
+    more than three times what it received before the client's address is
+    proven, and stay in a valid state; every datagram it emits fits the
+    room it was given."""
+    var now = 1_000_000
+    var odcid = unhex(_A2_DCID)
+    var scid = List[UInt8](length=CID_LEN, fill=0)
+    for i in range(CID_LEN):
+        scid[i] = m.rng.byte()
+    var client_scid = unhex(_A2_DCID)
+    var conn = QuicConn(cfg, scid, odcid, client_scid, List[UInt8](length=PEER_SIZE, fill=0), now)
+    var mem = alloc(Layout[QuicConn].single())
+    mem.unsafe_ptr().unsafe_write(conn^)
+    var addr = Int(mem^.unsafe_leak())
+    var c = QConnPtr(unsafe_from_address=addr)
+    var outcome = 1
+    try:
+        var peer = QuicPeer(odcid, scid, client_scid)
+        # The ClientHello, in one Initial padded to 1200 bytes.
+        var hello = unhex(A2_CLIENT_HELLO)
+        var initial = peer.datagram(QUIC_INITIAL, crypto_frame(0, hello), MIN_INITIAL_DATAGRAM)
+        feed_datagram(c, initial, now)
+        check_conn(c)
+        quic_echo(addr)
+        _ = drain(c, now)
+        # The client's Finished at the Handshake level: it validates the
+        # path and completes the handshake. The 1-RTT keys come from the
+        # same TLS session.
+        var handshaked = False
+        if c[].state == STATE_HANDSHAKE and peer.take_keys(c[].tls, QUIC_HANDSHAKE):
+            var fin = client_finished_message(c[].tls)
+            var hs = peer.datagram(QUIC_HANDSHAKE, crypto_frame(0, fin), 0)
+            feed_datagram(c, hs, now)
+            check_conn(c)
+            quic_echo(addr)
+            _ = drain(c, now)
+            handshaked = c[].handshake_done and peer.take_keys(c[].tls, QUIC_APP)
+        if not handshaked:
+            # A clean handshake must go through; if the server didn't finish,
+            # something changed under us.
+            fail(String("the handshake didn't complete: state ", c[].state, " handshake_done ", c[].handshake_done))
+        # The 1-RTT path. Most datagrams are well-formed, so the connection
+        # lives on and its state machine runs over long sequences; some are
+        # dropped (garbage, a failed AEAD, a short datagram), which must not
+        # end it; a few carry an authentic but illegal frame, which must
+        # (a close is the right answer). The `extra` datagram, when set, is a
+        # separate datagram fed just before `dg`: out-of-order delivery.
+        var next_stream = 0
+        # The next fresh client bidirectional stream number (one frame each,
+        # offset 0: never a flow-control or final-size error of its own).
+        var rounds = 20 + m.rng.below(60)
+        for _ in range(rounds):
+            if c[].is_closed() or c[].state >= STATE_CLOSING:
+                break
+            now += m.rng.below(5_000_000)
+            var kind = m.rng.below(100)
+            var dg = List[UInt8]()
+            var extra = List[UInt8]()
+            if kind < 42:
+                # A fresh stream within the limits: data at offset 0, mostly
+                # with FIN, so the echo application answers it and it retires.
+                var id = (next_stream % 100) << 2
+                next_stream += 1
+                var data = random_bytes_of(m.rng, m.rng.below(300))
+                dg = peer.datagram(QUIC_APP, stream_frame(id, 0, data, m.rng.chance(80)), 0)
+            elif kind < 54:
+                # A fresh stream in two frames, the later half first: the
+                # reassembly holds the gap until the opening bytes arrive.
+                var id = (next_stream % 100) << 2
+                next_stream += 1
+                var half = 1 + m.rng.below(80)
+                var data = random_bytes_of(m.rng, half + m.rng.below(80))
+                extra = peer.datagram(QUIC_APP, stream_frame(id, half, run_of(data, half, len(data) - half), m.rng.chance(70)), 0)
+                dg = peer.datagram(QUIC_APP, stream_frame(id, 0, run_of(data, 0, half), False), 0)
+            elif kind < 60:
+                # A valid ACK of packets we may have sent, a PING, or a
+                # MAX_STREAM_DATA (a client may raise ours).
+                if m.rng.chance(40):
+                    dg = peer.datagram(QUIC_APP, ack_frame(m.rng.below(4), m.rng.below(2)), 0)
+                elif m.rng.chance(50):
+                    var ping = List[UInt8]()
+                    _put_varint_list(ping, PING)
+                    dg = peer.datagram(QUIC_APP, ping, 0)
+                else:
+                    var f = List[UInt8]()
+                    _put_varint_list(f, MAX_STREAM_DATA)
+                    _put_varint_list(f, (m.rng.below(next_stream + 1)) << 2)
+                    _put_varint_list(f, 1 << 20)
+                    dg = peer.datagram(QUIC_APP, f, 0)
+            elif kind < 72:
+                # Raw garbage, or a short header the keys can't open: dropped.
+                dg = random_bytes_of(m.rng, 1 + m.rng.below(200))
+                if len(dg) > 0 and m.rng.chance(50):
+                    dg[0] = UInt8(0x40 | m.rng.below(4))  # looks like a 1-RTT packet
+            elif kind < 84:
+                # A well-formed packet, then damaged, or truncated: its AEAD
+                # fails, so it is dropped.
+                dg = peer.datagram(QUIC_APP, stream_frame((next_stream % 100) << 2, 0, random_bytes_of(m.rng, m.rng.below(60)), False), 0)
+                if m.rng.chance(60) and len(dg) > 1:
+                    var at = 1 + m.rng.below(len(dg) - 1)
+                    dg[at] = dg[at] ^ UInt8(1 << m.rng.below(8))
+                elif len(dg) > 0:
+                    dg = run_of(dg, 0, m.rng.below(len(dg)))
+            elif kind < 88:
+                # A STREAM frame out of bounds: past the flow-control window,
+                # or on a server-only stream id (a close is the right answer).
+                var number = m.rng.below(110)
+                var id = (number << 2) | (0 if m.rng.chance(70) else [1, 2, 3][m.rng.below(3)])
+                var off = 1 << 20 if m.rng.chance(50) else (1 << 40) + m.rng.below(16)
+                dg = peer.datagram(QUIC_APP, stream_frame(id, off, random_bytes_of(m.rng, m.rng.below(40)), m.rng.chance(30)), 0)
+            elif kind < 92:
+                # An ACK for a packet never sent (PROTOCOL_VIOLATION).
+                var largest = 1000 + m.rng.below(1 << 30)
+                dg = peer.datagram(QUIC_APP, ack_frame(largest, m.rng.below(largest + 1)), 0)
+            elif kind < 96:
+                # A frame type QUIC v1 doesn't define, in an authentic packet.
+                var frames = List[UInt8]()
+                _put_varint_list(frames, [0x20, 0x3f, 0x40][m.rng.below(3)])
+                for b in random_bytes_of(m.rng, m.rng.below(20)):
+                    frames.append(b)
+                dg = peer.datagram(QUIC_APP, frames, 0)
+            else:
+                # A PING datagram, then a fresh stream datagram: two in a row.
+                var p1 = List[UInt8]()
+                _put_varint_list(p1, PING)
+                extra = peer.datagram(QUIC_APP, p1, 0)
+                dg = peer.datagram(QUIC_APP, stream_frame((next_stream % 100) << 2, 0, random_bytes_of(m.rng, m.rng.below(40)), m.rng.chance(50)), 0)
+                next_stream += 1
+            if len(extra) > 0:
+                feed_datagram(c, extra, now)
+                check_conn(c)
+            if len(dg) > 0:
+                feed_datagram(c, dg, now)
+                check_conn(c)
+                if m.rng.chance(25):
+                    feed_datagram(c, dg, now)  # a duplicate datagram
+            quic_echo(addr)
+            _ = drain(c, now)
+            var due = c[].deadline()
+            if due != 0 and m.rng.chance(20):
+                c[].on_timer(due + 1)
+                check_conn(c)
+                quic_echo(addr)
+                _ = drain(c, now)
+        if c[].state >= STATE_CLOSING:
+            outcome = 2
+    finally:
+        c.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[QuicConn].single()))
+    return outcome
+
+
 # ------------------------------------------------------------ deflate
 
 
@@ -1160,6 +2913,7 @@ def usage():
     print("usage: proto TARGET ITERATIONS SEED")
     print("targets: h1 chunked hpack hpack-roundtrip qpack quic-frames quic-header quic-params h3-settings")
     print("         hello inflate deflate-roundtrip inflate-message message-roundtrip proto resp")
+    print("         tls-record tls-session client-response quic-conn")
 
 
 def main() raises:
@@ -1211,7 +2965,10 @@ def main() raises:
     elif target == "resp":
         corpus = resp_seeds()
         tokens = resp_tokens()
-    elif target == "hpack-roundtrip" or target == "deflate-roundtrip" or target == "message-roundtrip":
+    elif target == "client-response":
+        corpus = response_seeds()
+        tokens = response_tokens()
+    elif target == "hpack-roundtrip" or target == "deflate-roundtrip" or target == "message-roundtrip" or target == "tls-record" or target == "tls-session" or target == "quic-conn":
         generated = True
     elif target != "asan-control":
         usage()
@@ -1227,6 +2984,11 @@ def main() raises:
     var m = Mutator(seed, tokens^)
     var ht = HpackTables()
     var qt = QpackTables()
+    # The TLS sessions' server configuration and the client's trust in it
+    # (kept to the end: their addresses are used, R3).
+    var tls_config = TlsConfig(read_text("tests/tls/data/test_ecdsa_cert.pem"), read_text("tests/tls/data/test_ecdsa_key.pem"))
+    var quic_config = TlsConfig(read_text("tests/tls/data/test_ecdsa_cert.pem"), read_text("tests/tls/data/test_ecdsa_key.pem"), "\x04alpn")
+    var trust = TrustStore(String("tests/tls/data/test_ecdsa_cert.pem"))
     var counts = List[Int](length=3, fill=0)
     for it in range(iterations):
         var data = List[UInt8]() if generated else m.input(corpus)
@@ -1264,6 +3026,14 @@ def main() raises:
                 outcome = t_proto(data, m.rng)
             elif target == "resp":
                 outcome = t_resp(data, m.rng)
+            elif target == "client-response":
+                outcome = t_client_response(data, m.rng)
+            elif target == "tls-record":
+                outcome = t_tls_record(m.rng)
+            elif target == "tls-session":
+                outcome = t_tls_session(m, Int(Pointer(to=tls_config)), trust.store)
+            elif target == "quic-conn":
+                outcome = t_quic_conn(m, Int(Pointer(to=quic_config)))
             counts[outcome] += 1
         except e:
             print(String("FAIL ", target, " seed ", seed, " iteration ", it, ": ", e))
@@ -1271,3 +3041,6 @@ def main() raises:
             exit(1)
     print(String("ok   ", target, ": ", iterations, " inputs (", counts[1], " accepted, ", counts[2], " refused, ",
                  counts[0], " incomplete), seed ", seed))
+    _ = tls_config^
+    _ = quic_config^
+    _ = trust^
