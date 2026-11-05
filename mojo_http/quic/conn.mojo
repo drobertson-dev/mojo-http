@@ -158,9 +158,11 @@ comptime _ITEM_RESET = 8
 
 comptime _SPARE_STREAMS = MAX_STREAMS
 comptime _SPARE_BUF = 64 * 1024
-"""Retired streams are kept for reuse (QuicConn's `spare`), as many as can
-be open at once, with buffers up to this capacity (a large response's
-don't stay): what a connection's busiest moment used, not more."""
+comptime _SPARE_BYTES = 256 * 1024
+"""Retired streams are kept for reuse (QuicConn's `spare`): as many as can
+be open at once, each with buffers up to _SPARE_BUF, all of them holding
+at most _SPARE_BYTES of buffer (64 connections serving static files held
+twice the memory with only the first two bounds)."""
 
 comptime _KEY_UPDATE_PACKETS = get_defined_int["QUIC_KEY_UPDATE_PACKETS", 1 << 22]()
 """Packets our 1-RTT send keys protect before we update them: 4M, half
@@ -289,6 +291,7 @@ struct QuicConn(Movable):
     var crypto_tx: List[SendBuffer]
     var streams: List[QStream]
     var spare: List[QStream]
+    var spare_bytes: Int
     """Streams over and retired, kept (at most _SPARE_STREAMS, their
     buffers small enough) for the next ones to reuse: each request is a
     new stream, and building one cost several allocations."""
@@ -390,6 +393,7 @@ struct QuicConn(Movable):
         self.streams = List[QStream]()
         self.events = List[Int]()
         self.spare = List[QStream]()
+        self.spare_bytes = 0
         self.pkt_items = List[Int]()
         self.ack_ranges = RangeSet()
         self.acked = List[SentPacket]()
@@ -861,6 +865,7 @@ struct QuicConn(Movable):
         """Stream `id`, appended to `streams`: a spare one if there is."""
         if len(self.spare) > 0:
             var s = self.spare.pop()
+            self.spare_bytes -= s.recv.buf.cap + s.send.buf.cap
             s.reuse(id, recv_limit, send_limit)
             self.streams.append(s^)
         else:
@@ -982,7 +987,14 @@ struct QuicConn(Movable):
                         self.retired_uni.add(number, number + 1)
                     self.max_streams_pending = True
                 var s = self.streams.pop(j)
-                if len(self.spare) < _SPARE_STREAMS and s.recv.buf.cap <= _SPARE_BUF and s.send.buf.cap <= _SPARE_BUF:
+                var held = s.recv.buf.cap + s.send.buf.cap
+                if (
+                    len(self.spare) < _SPARE_STREAMS
+                    and s.recv.buf.cap <= _SPARE_BUF
+                    and s.send.buf.cap <= _SPARE_BUF
+                    and self.spare_bytes + held <= _SPARE_BYTES
+                ):
+                    self.spare_bytes += held
                     self.spare.append(s^)
                 removed = True
                 continue

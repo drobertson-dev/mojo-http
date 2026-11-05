@@ -1375,3 +1375,21 @@ everything in this section.
   The night before, at `e3148e1`, the entry did 507-521k at 175-181%.
 - HttpArena's 64-core board has nginx at 797k on static-h2 and 361k on
   static-h3; these 4-vCPU numbers compare with each other, not with it.
+
+**Then the stream state pooled** (later that night): each HTTP/3 request's
+QUIC and HTTP/3 stream state is reused rather than built (bench/alloc_census.py:
+0 allocations a request at 1 and 32 in flight, 1 a static file). On the
+box, the lite driver, two passes:
+
+| Profile | before | pooled | pooled, spares bounded to 256 KiB a connection |
+|---|---|---|---|
+| static-h3 | 85.2k / 84.1k, 200%, 170-174 MiB | 84.4k / 84.5k, 187-199%, 357-363 MiB | 82.9k / 81.5k, 198-219%, 230-250 MiB |
+| baseline-h3 | 521k / 516k, 167-168% | 517k / 522k, 159-162% | |
+
+- The client (HTTP/3 h2load on the same cores) is the limit; the gain
+  is the server's CPU, 5-7% on baseline-h3.
+- Kept unbounded, the spare streams held their response buffers (up to
+  64 KiB each, for 64 connections): twice the memory on static-h3. With
+  the bound, a static file at 32 in flight costs 6.7 allocations again
+  (the streams past the bound are built), and the memory is a third
+  above the unpooled server's.
