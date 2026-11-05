@@ -4,6 +4,7 @@
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
+from mojo_http.tls.client import VERIFY_CA
 from mojo_http.redis import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Cmd, Reply, RedisConfig, reply_length
 
 
@@ -86,12 +87,19 @@ def test_urls() raises:
     var e = RedisConfig.parse("redis://:secret@[::1]")
     assert_equal(e.password, "secret")
     assert_equal(e.host, "::1")
-    var refused = False
-    try:
-        _ = RedisConfig.parse("rediss://x")
-    except:
-        refused = True
-    assert_true(refused)
+    assert_false(e.tls)
+    var t = RedisConfig.parse("rediss://cache.internal?ca_file=/etc/ca.pem&verify=ca")
+    assert_true(t.tls)
+    assert_equal(t.host, "cache.internal")
+    assert_equal(t.ca_file, "/etc/ca.pem")
+    assert_equal(t.verify, VERIFY_CA)
+    for bad in ["rediss://x?verify=maybe", "redis://x?verify=none", "rediss://x?colour=blue"]:
+        var refused = False
+        try:
+            _ = RedisConfig.parse(bad)
+        except:
+            refused = True
+        assert_true(refused, bad)
 
 
 def main() raises:

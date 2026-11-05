@@ -6,7 +6,7 @@
 from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 
 from mojo_http.pg.auth import Scram, b64_decode, b64_encode, md5_password
-from mojo_http.pg.client import PgConfig
+from mojo_http.pg.client import SSL_DISABLE, SSL_PREFER, SSL_REQUIRE, SSL_VERIFY_FULL, PgConfig
 from mojo_http.pg.rows import Params, Rows
 from mojo_http.pg.wire import (
     get_i16,
@@ -184,8 +184,14 @@ def test_config_urls() raises:
     assert_equal(e.database, "alice")
     with assert_raises():
         _ = PgConfig.parse("mysql://x@y/z")
+    assert_equal(e.sslmode, SSL_PREFER)  # libpq's default
+    var f = PgConfig.parse("postgres://x@y/z?sslmode=verify-full&sslrootcert=/etc/ca.pem")
+    assert_equal(f.sslmode, SSL_VERIFY_FULL)
+    assert_equal(f.sslrootcert, "/etc/ca.pem")
+    assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=disable").sslmode, SSL_DISABLE)
+    assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=require").sslmode, SSL_REQUIRE)
     with assert_raises():
-        _ = PgConfig.parse("postgres://x@y/z?sslmode=verify-full")
+        _ = PgConfig.parse("postgres://x@y/z?sslmode=sometimes")
     with assert_raises():
         _ = PgConfig.parse("postgres://localhost/z")
     with assert_raises():
