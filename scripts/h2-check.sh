@@ -149,17 +149,19 @@ if [ -z "$FILTER" ] || [ "$FILTER" = grpc ]; then
 fi
 
 if [ -z "$FILTER" ] && command -v curl >/dev/null; then
-    # A compressed message: refused, as UNIMPLEMENTED (Trailers-Only).
+    # A message compressed with a coding the server doesn't take (br):
+    # refused, as UNIMPLEMENTED (Trailers-Only). gzip and deflate are
+    # grpc_check.py's.
     printf '\001\000\000\000\002\010\001' > "$CONF/grpc-compressed.bin"
     status=$(curl -s --http2-prior-knowledge -X POST --data-binary "@$CONF/grpc-compressed.bin" \
-        -H 'content-type: application/grpc' -H 'te: trailers' -D - -o /dev/null \
+        -H 'content-type: application/grpc' -H 'grpc-encoding: br' -H 'te: trailers' -D - -o /dev/null \
         http://127.0.0.1:$PORT/benchmark.BenchmarkService/GetSum | tr -d '\r' | sed -n 's/^grpc-status: //p')
     # Trailers: after the body on HTTP/2, in the last chunk on HTTP/1.1.
     t2=$(curl -s --http2-prior-knowledge -D - http://127.0.0.1:$PORT/a/t/stream | tr -d '\r' | sed -n '/^piece/,$p' | tr '\n' '|')
     t1=$(curl -s --http1.1 --raw http://127.0.0.1:$PORT/t/body | tr -d '\r' | tr '\n' '|')
     if [ "$status" = 12 ] && [ "$t2" = "piece0;piece1;piece2;x-pieces: 3|" ] &&
         [ "$t1" = "c|trailed body|0|x-checksum: abc123|x-count: 2||" ]; then
-        printf 'ok   %-40s %s\n' "curl: trailers, gRPC" "compressed message refused, h2 and h1 trailers"
+        printf 'ok   %-40s %s\n' "curl: trailers, gRPC" "br-coded message refused, h2 and h1 trailers"
     else
         echo "FAIL curl trailers/gRPC: status '$status', h2 '$t2', h1 '$t1'"
         failed=$((failed + 1))

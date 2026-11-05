@@ -1,6 +1,7 @@
-"""gRPC's unary calls over mojo_http's HTTP/2 (and HTTP/3) server: the
-request's message unframed, the reply framed, `grpc-status` in the
-trailers ("gRPC over HTTP2", grpc/grpc's PROTOCOL-HTTP2.md).
+"""gRPC over mojo_http's HTTP/2 (and HTTP/3) server: unary calls
+(`GrpcCall`) and streaming ones (`GrpcStream`), the request's messages
+unframed, the replies framed, `grpc-status` in the trailers ("gRPC over
+HTTP2", grpc/grpc's PROTOCOL-HTTP2.md).
 
     def get_sum(req: Request, res: Response):
         var call = GrpcCall(req, res)
@@ -20,12 +21,45 @@ handler here is synchronous, its body read before it runs; an
 `__async def` one awaits `req.read_body()` first, then does the same.
 
 The request must say `application/grpc` (else HTTP 415) and hold one
-uncompressed message (a compressed one is UNIMPLEMENTED: this server
-accepts `identity` only, and says so), at most `MAX_MESSAGE` bytes. A
-failure is "Trailers-Only": the status in the response's fields, no body.
+message, at most `MAX_MESSAGE` bytes, compressed or not (`grpc-encoding`
+gzip or deflate, which this server decodes and says it takes; replies go
+uncompressed). A failure is "Trailers-Only": the status in the response's
+fields, no body. `grpc-timeout` is the call's deadline (`deadline_ns`); a
+reply after it is DEADLINE_EXCEEDED.
+
+Streaming calls (server, client and bidirectional) are `__async def`
+handlers with a `GrpcStream`:
+
+    __async def sums(req: Request, res: Response) -> Int:
+        var call = GrpcStream(req, res)
+        if not call.ok():
+            return 0
+        while True:
+            var got = __await call.recv()   # 1: a message, 0: no more, < 0: over
+            if got != 1:
+                break
+            ...                             # call.reader()
+            if __await call.send(w) != 0:
+                return 1                    # the client went away
+        call.finish()                       # or call.fail(code, "...")
+        return 0
 """
 
-from mojo_http.http.server import Request, Response
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+
+from mojo_http.compress.gzip import Gzip
+from mojo_http.compress.inflate import INFLATE_OK, INFLATE_TOO_LARGE, Inflater
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.server import (
+    Request,
+    Response,
+    StreamSend,
+    _body_step,
+    _ctl,
+)
+from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.io import IO_PENDING
+from mojo_http.runtime.io_wait import io_slot
 
 from .proto import ProtoReader, ProtoWriter
 
@@ -49,6 +83,103 @@ comptime GRPC_UNAUTHENTICATED = 16
 
 comptime MAX_MESSAGE = 4 * 1024 * 1024
 """gRPC's usual receive limit."""
+comptime ACCEPT_ENCODING = "identity,deflate,gzip"
+"""What this server decodes (`grpc-accept-encoding`)."""
+
+comptime _IDENTITY = 0
+comptime _GZIP = 1
+comptime _DEFLATE = 2
+comptime _UNKNOWN = 3
+
+
+def _encoding(req: Request) -> Int:
+    var e = req.header("grpc-encoding")
+    if e.byte_length() == 0 or e == "identity":
+        return _IDENTITY
+    if e == "gzip":
+        return _GZIP
+    if e == "deflate":
+        return _DEFLATE
+    return _UNKNOWN
+
+
+def grpc_timeout_ns(v: StringSpan) -> Int:
+    """A `grpc-timeout` value (1-8 digits, then H, M, S, m, u or n) in
+    nanoseconds; 0 if there is none or it's malformed (no deadline)."""
+    var b = v.as_bytes()
+    var n = len(b)
+    if n < 2 or n > 9:
+        return 0
+    var value = 0
+    for i in range(n - 1):
+        var c = Int(b[i])
+        if c < 48 or c > 57:
+            return 0
+        value = value * 10 + (c - 48)
+    var unit = Int(b[n - 1])
+    if unit == 72:  # H
+        return value * 3600 * 1_000_000_000
+    if unit == 77:  # M
+        return value * 60 * 1_000_000_000
+    if unit == 83:  # S
+        return value * 1_000_000_000
+    if unit == 109:  # m
+        return value * 1_000_000
+    if unit == 117:  # u
+        return value * 1_000
+    if unit == 110:  # n
+        return value
+    return 0
+
+
+def _deadline(req: Request) -> Int:
+    """The call's deadline on the worker's clock (monotonic ns), or 0."""
+    var t = grpc_timeout_ns(req.header("grpc-timeout"))
+    return req.context().now_ns() + t if t > 0 else 0
+
+
+def _adler32(p: Int, n: Int) -> UInt32:
+    var a: UInt32 = 1
+    var b: UInt32 = 0
+    var i = 0
+    while i < n:
+        var stop = min(n, i + 5552)  # no overflow before the modulo (zlib's NMAX)
+        while i < stop:
+            a += UInt32(_b(p + i))
+            b += a
+            i += 1
+        a %= 65521
+        b %= 65521
+    return (b << 16) | a
+
+
+def _decode(encoding: Int, src: Int, n: Int, mut out: ByteBuf) -> Int:
+    """A compressed message (`grpc-encoding` gzip, or deflate: zlib's
+    format) decoded into `out`: GRPC_OK, RESOURCE_EXHAUSTED past
+    MAX_MESSAGE, INTERNAL if it doesn't decode."""
+    out.clear()
+    if encoding == _GZIP:
+        var g = Gzip()
+        var err = g.decompress(src, n, out, MAX_MESSAGE)
+        if err == INFLATE_TOO_LARGE:
+            return GRPC_RESOURCE_EXHAUSTED
+        return GRPC_OK if err == INFLATE_OK else GRPC_INTERNAL
+    # zlib (RFC 1950): CMF and FLG, the deflate stream, its Adler-32.
+    if n < 6:
+        return GRPC_INTERNAL
+    var cmf = _b(src)
+    var flg = _b(src + 1)
+    if (cmf & 15) != 8 or (cmf >> 4) > 7 or (cmf * 256 + flg) % 31 != 0 or (flg & 0x20) != 0:
+        return GRPC_INTERNAL
+    var inf = Inflater()
+    var used = 0
+    var err = inf.inflate(src + 2, n - 6, out, MAX_MESSAGE, used)
+    if err == INFLATE_TOO_LARGE:
+        return GRPC_RESOURCE_EXHAUSTED
+    if err != INFLATE_OK or used != n - 6:
+        return GRPC_INTERNAL
+    var want = (UInt32(_b(src + n - 4)) << 24) | (UInt32(_b(src + n - 3)) << 16) | (UInt32(_b(src + n - 2)) << 8) | UInt32(_b(src + n - 1))
+    return GRPC_OK if _adler32(out.read_ptr(), out.readable()) == want else GRPC_INTERNAL
 
 
 @always_inline
@@ -82,6 +213,10 @@ struct GrpcCall:
     """The message's offset in the body, or -1 if the call was refused."""
     var _len: Int
     var _done: Bool
+    var _plain: ByteBuf
+    """A compressed message, decoded (`_coded`)."""
+    var _coded: Bool
+    var _deadline: Int
 
     def __init__(out self, req: Request, res: Response):
         self.req = req
@@ -89,6 +224,9 @@ struct GrpcCall:
         self._start = -1
         self._len = 0
         self._done = False
+        self._plain = ByteBuf(0)
+        self._coded = False
+        self._deadline = _deadline(req)
         var ct = req.header("content-type")
         if not ct.startswith("application/grpc"):
             res.status(415)
@@ -103,8 +241,8 @@ struct GrpcCall:
         var p = Int(body.unsafe_ptr())
         var flag = _b(p)
         var n = (_b(p + 1) << 24) | (_b(p + 2) << 16) | (_b(p + 3) << 8) | _b(p + 4)
-        if flag != 0:
-            self.fail(GRPC_UNIMPLEMENTED, "compressed messages aren't accepted (grpc-encoding identity only)")
+        if flag > 1:
+            self.fail(GRPC_INTERNAL, "a message flag other than 0 or 1")
             return
         if n > MAX_MESSAGE:
             self.fail(GRPC_RESOURCE_EXHAUSTED, "the message is larger than the server takes")
@@ -112,6 +250,19 @@ struct GrpcCall:
         if len(body) != 5 + n:
             self.fail(GRPC_INTERNAL, "a unary call takes exactly one whole message")
             return
+        if flag == 1:
+            var enc = _encoding(req)
+            if enc == _IDENTITY:
+                self.fail(GRPC_INTERNAL, "a compressed message without a grpc-encoding")
+                return
+            if enc == _UNKNOWN:
+                self.fail(GRPC_UNIMPLEMENTED, "grpc-encoding not taken (identity, deflate, gzip)")
+                return
+            var code = _decode(enc, p + 5, n, self._plain)
+            if code != GRPC_OK:
+                self.fail(code, "the compressed message doesn't decode" if code == GRPC_INTERNAL else "the message is larger than the server takes")
+                return
+            self._coded = True
         self._start = 5
         self._len = n
 
@@ -120,7 +271,13 @@ struct GrpcCall:
         return self._start >= 0 and not self._done
 
     def message(self) -> Span[UInt8, ImmUntrackedOrigin]:
-        """The request message's bytes (empty if refused)."""
+        """The request message's bytes, decoded if they came compressed
+        (empty if refused)."""
+        if self._coded:
+            return Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self._plain.read_ptr()),
+                length=self._plain.readable(),
+            )
         var body = self.req.body_bytes()
         var at = max(self._start, 0)
         return Span[UInt8, ImmUntrackedOrigin](
@@ -136,9 +293,17 @@ struct GrpcCall:
         base64), or ""."""
         return self.req.header(name)
 
+    def deadline_ns(self) -> Int:
+        """The call's deadline (`grpc-timeout`) on the worker's clock
+        (`req.context().now_ns()`), or 0 for none."""
+        return self._deadline
+
+    def expired(self) -> Bool:
+        return self._deadline != 0 and self.req.context().now_ns() >= self._deadline
+
     def _head(self):
         self.res.header("Content-Type", "application/grpc")
-        self.res.header("grpc-accept-encoding", "identity")
+        self.res.header("grpc-accept-encoding", ACCEPT_ENCODING)
 
     def reply(mut self, m: ProtoWriter):
         """Answer with `m` and status OK."""
@@ -147,6 +312,9 @@ struct GrpcCall:
     def reply_bytes(mut self, m: Span[UInt8, _]):
         """Answer with an already encoded message and status OK."""
         if self._done:
+            return
+        if self.expired():
+            self.fail(GRPC_DEADLINE_EXCEEDED, "the call's deadline passed")
             return
         self._done = True
         var n = len(m)
@@ -170,3 +338,233 @@ struct GrpcCall:
         self.res.header("grpc-status", String(code))
         if message.byte_length() > 0:
             self.res.header("grpc-message", grpc_message_text(message))
+
+
+# --------------------------------------------------------------------------
+# Streaming calls
+# --------------------------------------------------------------------------
+
+
+struct _StreamState(Movable):
+    var inbox: ByteBuf
+    """Request bytes read, not yet a whole message."""
+    var msg: ByteBuf
+    """The message `recv` gave last."""
+    var out: ByteBuf
+    """A reply being framed."""
+    var ended: Bool
+    """The request's body is over."""
+    var reading: Bool
+    """A body read waits (the next step resumes it)."""
+    var encoding: Int
+    var deadline: Int
+    var done: Bool
+    """finish or fail was called."""
+
+    def __init__(out self, encoding: Int, deadline: Int):
+        self.inbox = ByteBuf(1024)
+        self.msg = ByteBuf(256)
+        self.out = ByteBuf(256)
+        self.ended = False
+        self.reading = False
+        self.encoding = encoding
+        self.deadline = deadline
+        self.done = False
+
+
+comptime _StatePtr = Pointer[_StreamState, MutUntrackedOrigin]
+
+
+struct GrpcStream(Movable):
+    """A streaming call (server, client or bidirectional), in an async
+    handler: `recv` the client's messages as they come, `send` replies as
+    they're made, then `finish` (OK) or `fail`. The status goes in the
+    trailers, after whatever was sent. Its state is on the heap, so a
+    handler's frame holds only the handles across its awaits."""
+
+    var req: Request
+    var res: Response
+    var _st: Int
+
+    def __init__(out self, req: Request, res: Response):
+        self.req = req
+        self.res = res
+        self._st = 0
+        if not req.header("content-type").startswith("application/grpc"):
+            res.status(415)
+            res.header("Content-Type", "text/plain")
+            res.text("gRPC wants content-type application/grpc\n")
+            return
+        var mem = alloc(Layout[_StreamState].single())
+        mem.unsafe_ptr().unsafe_write(_StreamState(_encoding(req), _deadline(req)))
+        self._st = Int(mem^.unsafe_leak())
+        res.header("Content-Type", "application/grpc")
+        res.header("grpc-accept-encoding", ACCEPT_ENCODING)
+
+    def __del__(deinit self):
+        if self._st != 0:
+            var p = _StatePtr(unsafe_from_address=self._st)
+            p.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_StreamState].single()))
+
+    def ok(self) -> Bool:
+        """Whether the call goes on (it was refused: HTTP 415, answered)."""
+        return self._st != 0 and not _StatePtr(unsafe_from_address=self._st)[].done
+
+    def recv(self) -> GrpcRecv:
+        """Awaitable: 1 when the client's next message is in (`message`,
+        `reader`), 0 when it has sent its last, or a negative error: the
+        client went away or reset the call (an `ERR_` code), or its
+        messages were malformed, too large or undecodable (then the call
+        has failed already, with INTERNAL, RESOURCE_EXHAUSTED or
+        UNIMPLEMENTED)."""
+        return GrpcRecv(self.req._h, self.req._g, self._st, Int(Pointer(to=self.res)))
+
+    def message(self) -> Span[UInt8, ImmUntrackedOrigin]:
+        """The message the last `recv` gave (valid until the next one)."""
+        if self._st == 0:
+            return Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int("".ptr())), length=0)
+        var st = _StatePtr(unsafe_from_address=self._st)
+        return Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=st[].msg.read_ptr()),
+            length=st[].msg.readable(),
+        )
+
+    def reader(self) -> ProtoReader[ImmUntrackedOrigin]:
+        return ProtoReader(self.message())
+
+    def metadata(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
+        return self.req.header(name)
+
+    def deadline_ns(self) -> Int:
+        """As `GrpcCall.deadline_ns`."""
+        return _StatePtr(unsafe_from_address=self._st)[].deadline if self._st != 0 else 0
+
+    def expired(self) -> Bool:
+        var d = self.deadline_ns()
+        return d != 0 and self.req.context().now_ns() >= d
+
+    def send(self, m: ProtoWriter) -> StreamSend:
+        """Awaitable: a reply message, framed and sent (0, or an error: the
+        client went away). The first one sends the head."""
+        return self.send_bytes(Span(m.buf))
+
+    def send_bytes(self, m: Span[UInt8, _]) -> StreamSend:
+        var st = _StatePtr(unsafe_from_address=self._st)
+        var n = len(m)
+        st[].out.clear()
+        st[].out.append_byte(0)
+        st[].out.append_byte(UInt8((n >> 24) & 0xFF))
+        st[].out.append_byte(UInt8((n >> 16) & 0xFF))
+        st[].out.append_byte(UInt8((n >> 8) & 0xFF))
+        st[].out.append_byte(UInt8(n & 0xFF))
+        st[].out.append(Int(m.unsafe_ptr()), n)
+        # StreamSend copies the bytes when it's made: `out` is free after.
+        return self.res.send_bytes(st[].out.read_ptr(), st[].out.readable())
+
+    def finish(self):
+        """The call is done: status OK (DEADLINE_EXCEEDED past its
+        deadline), in the trailers."""
+        if self.expired():
+            self.fail(GRPC_DEADLINE_EXCEEDED, "the call's deadline passed")
+            return
+        if not self.ok():
+            return
+        _StatePtr(unsafe_from_address=self._st)[].done = True
+        self.res.trailer("grpc-status", "0")
+
+    def fail(self, code: Int, message: StringSpan = ""):
+        """The call fails with `code` (and a message), in the trailers."""
+        if not self.ok():
+            return
+        _StatePtr(unsafe_from_address=self._st)[].done = True
+        self.res.trailer("grpc-status", String(code))
+        if message.byte_length() > 0:
+            self.res.trailer("grpc-message", grpc_message_text(message))
+
+
+struct GrpcRecv:
+    var h: Int
+    var g: Int
+    var st: Int
+    var res: Int
+
+    def __init__(out self, h: Int, g: Int, st: Int, res: Int):
+        self.h = h
+        self.g = g
+        self.st = st
+        self.res = res
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _recv_step(self.h, self.g, self.st, self.res, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_ctl(self.h)[].ex))
+            code = _recv_step(self.h, self.g, self.st, self.res, True)
+        return code
+
+
+comptime _RECV_FAILED = -100
+"""`recv`'s answer when the messages were wrong: the call has failed."""
+
+
+@no_inline
+def _recv_step(h: Int, g: Int, st_addr: Int, res_addr: Int, resumed: Bool) -> Int:
+    """`GrpcStream.recv`'s step: a whole message out of what's been read,
+    else read more (IO_PENDING to wait)."""
+    if st_addr == 0:
+        return _RECV_FAILED
+    var st = _StatePtr(unsafe_from_address=st_addr)
+    if st[].done:
+        return _RECV_FAILED
+    var resume = resumed and st[].reading
+    while True:
+        var have = st[].inbox.readable()
+        if have >= 5:
+            var p = st[].inbox.read_ptr()
+            var flag = _b(p)
+            var n = (_b(p + 1) << 24) | (_b(p + 2) << 16) | (_b(p + 3) << 8) | _b(p + 4)
+            if flag > 1:
+                return _recv_fail(st, res_addr, GRPC_INTERNAL, "a message flag other than 0 or 1")
+            if n > MAX_MESSAGE:
+                return _recv_fail(st, res_addr, GRPC_RESOURCE_EXHAUSTED, "the message is larger than the server takes")
+            if have >= 5 + n:
+                if flag == 0:
+                    st[].msg.clear()
+                    st[].msg.append(p + 5, n)
+                else:
+                    if st[].encoding == _IDENTITY:
+                        return _recv_fail(st, res_addr, GRPC_INTERNAL, "a compressed message without a grpc-encoding")
+                    if st[].encoding == _UNKNOWN:
+                        return _recv_fail(st, res_addr, GRPC_UNIMPLEMENTED, "grpc-encoding not taken (identity, deflate, gzip)")
+                    var code = _decode(st[].encoding, p + 5, n, st[].msg)
+                    if code != GRPC_OK:
+                        return _recv_fail(st, res_addr, code, "the compressed message doesn't decode")
+                st[].inbox.consume(5 + n)
+                return 1
+        if st[].ended:
+            if have > 0:
+                return _recv_fail(st, res_addr, GRPC_INTERNAL, "the request ends inside a message")
+            return 0
+        var got = _body_step(h, g, False, resume)
+        resume = False
+        if got == IO_PENDING:
+            st[].reading = True
+            return IO_PENDING
+        st[].reading = False
+        if got < 0:
+            return got  # the client went away, or the call is over
+        if got == 0:
+            st[].ended = True
+            continue
+        var r = Request(h, g)
+        var chunk = r.chunk_bytes()
+        st[].inbox.append(Int(chunk.unsafe_ptr()), len(chunk))
+
+
+def _recv_fail(st: _StatePtr, res_addr: Int, code: Int, message: StringSpan) -> Int:
+    st[].done = True
+    var res = Pointer[Response, MutUntrackedOrigin](unsafe_from_address=res_addr)
+    res[].trailer("grpc-status", String(code))
+    res[].trailer("grpc-message", grpc_message_text(message))
+    return _RECV_FAILED

@@ -1,5 +1,5 @@
-"""gRPC over mojo_http's HTTP/2 server: unary calls (call.mojo) and
-Protocol Buffers' wire format (proto.mojo)."""
+"""gRPC over mojo_http's HTTP/2 server: unary and streaming calls
+(call.mojo) and Protocol Buffers' wire format (proto.mojo)."""
 
 from .call import (
     GRPC_ABORTED,
@@ -19,7 +19,12 @@ from .call import (
     GRPC_UNAVAILABLE,
     GRPC_UNIMPLEMENTED,
     GRPC_UNKNOWN,
+    ACCEPT_ENCODING,
+    MAX_MESSAGE,
     GrpcCall,
+    GrpcRecv,
+    GrpcStream,
     grpc_message_text,
+    grpc_timeout_ns,
 )
 from .proto import ProtoReader, ProtoWriter

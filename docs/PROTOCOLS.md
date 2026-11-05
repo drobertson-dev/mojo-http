@@ -349,15 +349,27 @@ HTTP/1.1) and `pixi run quic-check` (aioquic over HTTP/3).
 
 ## gRPC over HTTP/2
 
-`mojo_http.grpc`: unary calls on the server's routes, one route a method
-(`POST /package.Service/Method`), with no generated code.
-- **`GrpcCall(req, res)`** checks `application/grpc` (else HTTP 415) and
-  takes the request's one message: uncompressed (a compressed one is
-  UNIMPLEMENTED; `grpc-accept-encoding: identity` says so), at most 4 MiB
+`mojo_http.grpc`: unary and streaming calls on the server's routes, one
+route a method (`POST /package.Service/Method`), with no generated code.
+- **`GrpcCall(req, res)`** (unary) checks `application/grpc` (else HTTP
+  415) and takes the request's one message, at most 4 MiB
   (RESOURCE_EXHAUSTED), whole (INTERNAL otherwise). `reply` frames the
   answer and puts `grpc-status: 0` in the trailers; `fail(code, message)`
   answers Trailers-Only, the message %-encoded. An unrouted method is
   HTTP 404, which clients read as UNIMPLEMENTED.
+- **`GrpcStream(req, res)`** (server, client and bidirectional streaming,
+  in an `__async def` handler): `__await call.recv()` gives the client's
+  messages as they arrive (1 a message, 0 the last was sent, negative
+  when the client went away or its messages were wrong, which fails the
+  call), `__await call.send(w)` frames and sends a reply, `finish()` or
+  `fail(code, message)` puts the status in the trailers.
+- **Compression:** request messages coded with gzip or deflate (zlib's
+  format, its Adler-32 checked) are decoded, by this repository's
+  inflater; `grpc-accept-encoding: identity,deflate,gzip`. Another coding
+  is UNIMPLEMENTED, a compressed flag without one INTERNAL. Replies go
+  uncompressed.
+- **Deadlines:** `grpc-timeout` is the call's deadline (`deadline_ns`,
+  `expired`); a reply or `finish` after it is DEADLINE_EXCEEDED.
 - **Protocol Buffers' wire format** (`ProtoReader`, `ProtoWriter`):
   varints, zigzag, the fixed widths, floats, length-delimited fields and
   nested messages; groups and malformed input refused. The typed writers
@@ -365,14 +377,18 @@ HTTP/1.1) and `pixi run quic-check` (aioquic over HTTP/3).
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
   HTTP/3.
 
-**Not implemented:** streaming calls (server, client, bidirectional),
-compressed messages, deadlines from `grpc-timeout`, reflection, code
-generation from `.proto` files.
+**Not implemented:** compressed replies, cancelling a handler at its
+deadline (it can check `expired`), reflection, code generation from
+`.proto` files.
 
 **Checked by:** `pixi run h2-check`, with gRPC's own client (grpcio, its C
 core): sums, zero and negative values, an error and its message,
 metadata, a 100 KB echo, an unrouted method, 200 calls at once on one
-channel, over h2c and TLS; `tests/grpc/test_proto.mojo`.
+channel, requests compressed with gzip and deflate, a deadline as the
+server sees it, server streaming (2,000 replies), client streaming (with
+gzip), bidirectional (50 messages, and 20 calls side by side), a stream a
+client's deadline cuts short; over h2c and TLS, plain and under ASAN;
+`tests/grpc/test_proto.mojo`.
 
 ## PostgreSQL (protocol 3.0), client side
 

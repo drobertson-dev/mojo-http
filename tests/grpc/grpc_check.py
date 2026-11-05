@@ -5,8 +5,10 @@
 
 GetSum over random pairs, zero (proto3 leaves it out), negative int32s;
 an error with a %-encoded message; metadata and a 100 KB echo; an
-unrouted method; 200 calls at once on one channel; a client asked to
-compress, which the server's grpc-accept-encoding turns to identity.
+unrouted method; 200 calls at once on one channel; requests compressed
+with gzip and deflate (the server decodes both); a call's deadline as the
+server sees it; streaming calls: server (Count), client (Total) and
+bidirectional (Chat), and a server stream a client's deadline cuts short.
 """
 
 import random
@@ -116,10 +118,57 @@ def main():
     good = sum(1 for (a, b), f in zip(pairs, calls) if sum_reply(f.result()) == a + b)
     check("200 calls at once", good == 200, "%d good" % good)
 
-    # The server accepts identity only, and says so (grpc-accept-encoding):
-    # a client asked to compress sends it uncompressed.
-    got = sum_reply(get_sum(sum_request(1, 2), timeout=5, compression=grpc.Compression.Gzip))
-    check("gzip asked for: sent as identity", got == 3, got)
+    # Compressed requests: the server takes gzip and deflate (its
+    # grpc-accept-encoding says so), and decodes them.
+    for name, algo in (("gzip", grpc.Compression.Gzip), ("deflate", grpc.Compression.Deflate)):
+        got = sum_reply(get_sum(sum_request(1, 2), timeout=5, compression=algo))
+        check("GetSum compressed with %s" % name, got == 3, got)
+        text = b"a compressible message, over and over. " * 2500
+        reply = echo(text, timeout=5, compression=algo)
+        check("Echo: 100 KB compressed with %s, back" % name, reply == text, len(reply))
+
+    deadline = channel.unary_unary("/test.Check/Deadline", request_serializer=raw, response_deserializer=raw)
+    left = sum_reply(deadline(b"", timeout=2))
+    # The worker's clock is read once a scheduler tick: a few ms of slack.
+    check("a deadline of 2 s: the server sees it", 1500 < left <= 2050, left)
+    check("no deadline: none", sum_reply(deadline(b"")) == -1)
+
+    def num(n):
+        return b"\x08" + varint(n) if n else b""
+
+    count = channel.unary_stream("/test.Check/Count", request_serializer=raw, response_deserializer=raw)
+    got = [sum_reply(m) for m in count(num(5), timeout=5)]
+    check("server streaming: Count(5) gives 1..5", got == [1, 2, 3, 4, 5], got)
+    check("server streaming: Count(0) gives none", list(count(num(0), timeout=5)) == [])
+    got = [sum_reply(m) for m in count(num(2000), timeout=10)]
+    check("server streaming: Count(2000)", got == list(range(1, 2001)), len(got))
+
+    total = channel.stream_unary("/test.Check/Total", request_serializer=raw, response_deserializer=raw)
+    got = sum_reply(total(iter([num(i) for i in range(1, 101)]), timeout=5))
+    check("client streaming: Total(1..100)", got == 5050, got)
+    got = sum_reply(total(iter([num(i) for i in range(1, 101)]), timeout=5, compression=grpc.Compression.Gzip))
+    check("client streaming, gzip: Total(1..100)", got == 5050, got)
+    check("client streaming: Total of none", sum_reply(total(iter([]), timeout=5)) == 0)
+
+    chat = channel.stream_stream("/test.Check/Chat", request_serializer=raw, response_deserializer=raw)
+    sent = [bytes(random.getrandbits(8) for _ in range(random.randint(0, 3000))) for _ in range(50)]
+    got = list(chat(iter(sent), timeout=10))
+    check("bidirectional: 50 messages back, in order", got == sent, "%d back" % len(got))
+    many = [chat(iter(sent[:10]), timeout=10) for _ in range(20)]
+    good = sum(1 for m in many if list(m) == sent[:10])
+    check("bidirectional: 20 calls side by side", good == 20, "%d good" % good)
+
+    slow = channel.unary_stream("/test.Check/Slow", request_serializer=raw, response_deserializer=raw)
+    got = []
+    try:
+        for m in slow(num(1), timeout=0.35):
+            got.append(sum_reply(m))
+        check("a client's deadline cuts a stream short", False, got)
+    except grpc.RpcError as e:
+        check("a client's deadline cuts a stream short: DEADLINE_EXCEEDED after some",
+              e.code() == grpc.StatusCode.DEADLINE_EXCEEDED and 1 <= len(got) <= 4, (e.code(), got))
+    got = sum_reply(get_sum(sum_request(20, 22), timeout=5))
+    check("and the server goes on", got == 42, got)
 
     channel.close()
     sys.exit(1 if failed else 0)

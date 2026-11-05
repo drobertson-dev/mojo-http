@@ -8,7 +8,7 @@ from std.sys import argv
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, ProtoWriter
+from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, GrpcStream, ProtoWriter
 from mojo_http.http import ERR_TOO_LARGE, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
 from mojo_http.runtime import sleep_ms
 
@@ -365,6 +365,104 @@ def grpc_echo(req: Request, res: Response):
     call.reply_bytes(call.message())
 
 
+__async def grpc_count(req: Request, res: Response) -> Int:
+    """The test.Check/Count method, server streaming: Num{n} to n replies Num{1..n}."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    if __await call.recv() != 1:
+        return 0
+    var r = call.reader()
+    var n = 0
+    while r.next():
+        if r.field == 1:
+            n = r.int32()
+    var i = 1
+    while i <= n:
+        var w = ProtoWriter()
+        w.int32(1, i)
+        if __await call.send(w) != 0:
+            return 1
+        i += 1
+    call.finish()
+    return 0
+
+
+__async def grpc_total(req: Request, res: Response) -> Int:
+    """The test.Check/Total method, client streaming: the sum of Num{n}s, one reply."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    var total = 0
+    while True:
+        var got = __await call.recv()
+        if got != 1:
+            if got < 0:
+                return 0
+            break
+        var r = call.reader()
+        while r.next():
+            if r.field == 1:
+                total += r.int32()
+    var w = ProtoWriter()
+    w.int32(1, total)
+    if __await call.send(w) != 0:
+        return 1
+    call.finish()
+    return 0
+
+
+__async def grpc_chat(req: Request, res: Response) -> Int:
+    """The test.Check/Chat method, bidirectional: each message back as it comes."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    while True:
+        var got = __await call.recv()
+        if got != 1:
+            if got < 0:
+                return 0
+            break
+        if __await call.send_bytes(call.message()) != 0:
+            return 1
+    call.finish()
+    return 0
+
+
+__async def grpc_slow(req: Request, res: Response) -> Int:
+    """The test.Check/Slow method, server streaming: Num{i} every 100 ms, ten of them
+    (a client's deadline cuts it short)."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    if __await call.recv() != 1:
+        return 0
+    var i = 1
+    while i <= 10:
+        _ = __await req.context().sleep_ms(100)
+        var w = ProtoWriter()
+        w.int32(1, i)
+        if __await call.send(w) != 0:
+            return 1
+        i += 1
+    call.finish()
+    return 0
+
+
+def grpc_deadline(req: Request, res: Response):
+    """The test.Check/Deadline method: the milliseconds the call's grpc-timeout leaves
+    (Num{ms}), or -1 without one."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    var left = -1
+    if call.deadline_ns() != 0:
+        left = (call.deadline_ns() - req.context().now_ns()) // 1_000_000
+    var w = ProtoWriter()
+    w.int64(1, left)
+    call.reply(w)
+
+
 def app() -> Router:
     var r = Router()
     r.get("/t/body", with_trailers)
@@ -372,6 +470,11 @@ def app() -> Router:
     r.post("/benchmark.BenchmarkService/GetSum", get_sum)
     r.post("/test.Check/Fail", grpc_fail)
     r.post("/test.Check/Echo", grpc_echo)
+    r.post("/test.Check/Deadline", grpc_deadline)
+    r.post[grpc_count]("/test.Check/Count")
+    r.post[grpc_total]("/test.Check/Total")
+    r.post[grpc_chat]("/test.Check/Chat")
+    r.post[grpc_slow]("/test.Check/Slow")
     r.post[count_body]("/a/count")
     r.post[slow_count]("/a/slow-count")
     r.post[echo_all]("/a/echo")
