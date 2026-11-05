@@ -1,14 +1,17 @@
 # An HTTP/3 server for tests/h3/h3_check.py: start_tls with config.h3 on
 # 127.0.0.1, HTTP/3 on the same port over UDP. Routes: a synchronous
 # handler, an async one that streams, one that echoes the body, a
-# declared-length response, Static under /s/, all behind Compress. Prints
-# "ready <port>".
+# declared-length response, Static under /s/, all behind Compress; /slow
+# answers after 500 ms and /drain sends the process SIGTERM, which starts a
+# graceful shutdown (h3_check.py's drain lane). Prints "ready <port>".
 #
 #   h3_server <cert.pem> <key.pem> [workers]
 
+from std.ffi import c_int, external_call
 from std.sys import argv
 
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static
+from mojo_http.runtime import sleep_ms
 
 
 def hello(req: Request, res: Response):
@@ -70,6 +73,17 @@ __async def trailed_stream(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def slow(req: Request, res: Response) -> Int:
+    _ = __await sleep_ms(500)
+    res.text("slow done")
+    return 0
+
+
+def drain(req: Request, res: Response):
+    _ = external_call["kill", c_int](external_call["getpid", c_int](), c_int(15))
+    res.text("draining")
+
+
 def app() -> Router:
     var r = Router()
     r.get("/hello", hello)
@@ -79,6 +93,8 @@ def app() -> Router:
     r.get[trailed_stream]("/t/stream")
     r.get[stream_parts]("/parts")
     r.post[echo_body]("/echo")
+    r.get[slow]("/slow")
+    r.get("/drain", drain)
     return r^
 
 
@@ -98,4 +114,7 @@ def main() raises:
         Compress(Static(app(), "tests/h3/data", prefix="/s/")), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
     )
     print("ready", server.port(), flush=True)
+    if server.wait_for_signal() != 0:
+        server.shutdown(grace_ms=5000)
     _ = server.join()
+    print("stopped", flush=True)

@@ -118,6 +118,13 @@ def read_settings(p: Int, n: Int, mut s: H3Settings) -> Int:
     return 0
 
 
+def put_goaway(mut out: ByteBuf, stream_id: Int):
+    """GOAWAY (RFC 9114 5.2, 7.2.6): requests on client streams from
+    `stream_id` on won't be processed."""
+    put_frame_header(out, H3_GOAWAY, varint_size(stream_id))
+    put_varint_buf(out, stream_id)
+
+
 def put_settings(mut out: ByteBuf, max_field_section_size: Int):
     """This server's SETTINGS frame: the field section size it takes; a
     QPACK table capacity of 0 and no blocked streams are the defaults, so

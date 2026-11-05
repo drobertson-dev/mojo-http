@@ -24,6 +24,9 @@ if [ ! -x "$PY" ]; then
         { echo "virtualenv setup failed"; exit 1; }
 fi
 
+# The servers update their 1-RTT keys every 200 packets (not 4M), so that
+# every check below runs across key updates of theirs as well as aioquic's.
+KU="-D QUIC_KEY_UPDATE_PACKETS=200"
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
 RUN_ENV=""
 FLAGS=""
@@ -39,7 +42,7 @@ if [ "${ASAN:-0}" = 1 ]; then
     echo "== server built with AddressSanitizer"
 fi
 # shellcheck disable=SC2086
-mojo build -I . $FLAGS $LINK tests/quic/quic_echo_server.mojo -o "$CONF/quic_echo" >"$LOGS/quic-build.log" 2>&1 || {
+mojo build -I . $FLAGS $KU $LINK tests/quic/quic_echo_server.mojo -o "$CONF/quic_echo" >"$LOGS/quic-build.log" 2>&1 || {
     echo "build failed (see $LOGS/quic-build.log)"
     exit 1
 }
@@ -72,7 +75,7 @@ run_check() { # program, check script, server args...
     return $status
 }
 # shellcheck disable=SC2086
-mojo build -I . $FLAGS $LINK tests/h3/h3_server.mojo -o "$CONF/h3_server" >"$LOGS/h3-build.log" 2>&1 || {
+mojo build -I . $FLAGS $KU $LINK tests/h3/h3_server.mojo -o "$CONF/h3_server" >"$LOGS/h3-build.log" 2>&1 || {
     echo "build failed (see $LOGS/h3-build.log)"
     exit 1
 }

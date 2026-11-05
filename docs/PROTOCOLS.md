@@ -141,8 +141,10 @@ with it.
 - **Getting there:** `ServerConfig.h3` with `start_tls`: QUIC on the TCP
   port's number over UDP, ALPN `h3`. Each worker binds its own UDP socket
   (SO_REUSEPORT) and runs its own endpoint (`mojo_http/quic/server.mojo`).
-  Off by default for now. No Alt-Svc is sent yet, so clients must know to
-  try it.
+  Off by default for now. The first response on each TCP connection
+  (HTTP/1.1 or HTTP/2) says where it is, `Alt-Svc: h3=":<port>";
+  ma=86400`, which is how browsers find it; an application that sets its
+  own Alt-Svc (behind a port mapping, which only it knows) replaces it.
 - **The same applications:** a request stream becomes a request context as
   an HTTP/2 stream does, checked by the same rules (pseudo-headers,
   connection-specific fields, `te`, one content-length), for the same
@@ -160,11 +162,16 @@ with it.
   frame cut off by the stream's end, closes the connection; a malformed
   request gets a 400, one with fields over `max_head` a 431 (larger than a
   HEADERS frame may be: H3_EXCESSIVE_LOAD).
-- **Shutdown:** a stopping server (or a graceful shutdown, for now) closes
-  its HTTP/3 connections with CONNECTION_CLOSE at once.
+- **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
+  connections; each connection sends GOAWAY with the first client stream
+  it hasn't seen, refuses later ones with H3_REQUEST_REJECTED (never
+  processed, so a client may retry them elsewhere), answers the rest, and
+  closes with H3_NO_ERROR once they're over and the GOAWAY is
+  acknowledged. At the grace period's end, or on `stop`, the rest close
+  with CONNECTION_CLOSE at once.
 
-**Not implemented:** GOAWAY and a graceful drain, server push, CONNECT and
-WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table, Alt-Svc.
+**Not implemented:** server push, CONNECT and WebSockets over HTTP/3 (RFC
+9220), the QPACK dynamic table.
 
 **Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
 against `tests/h3/h3_server.mojo`, plain and under ASAN; unit tests for
@@ -181,12 +188,19 @@ QPACK (RFC 9204 B.1) and the framing.
   required), its keys installed level by level, HANDSHAKE_DONE; Initial
   keys dropped at the first Handshake packet, Handshake keys once
   confirmed.
+- **Key updates (RFC 9001 6):** a client's are followed (the next phase's
+  keys are ready before its first packet in it; the previous phase's open
+  packets reordered across the update for three PTOs). The server makes its
+  own after 4M packets under one key, half AES-GCM's confidentiality limit,
+  once the client has acknowledged a packet of the current phase.
 - **Recovery (RFC 9002):** RTT estimation, loss by packet and time
   threshold, probe timeouts with backoff, NewReno congestion control with
   persistent congestion; lost frames are resent, not packets.
 - **Streams:** reassembled in order within the flow control limits we set,
   which move on as the application reads; ours kept until acknowledged;
-  RESET_STREAM both ways. A client's stream numbered below the highest it
+  RESET_STREAM both ways (a stream reset stays until its RESET_STREAM is
+  acknowledged; STOP_SENDING is answered with one). A client's stream
+  numbered below the highest it
   has opened is taken when it comes late (reordered, or its first packet
   lost and sent again: RFC 9000 3.2); only the streams that were here and
   are over are ignored.
@@ -198,15 +212,18 @@ QPACK (RFC 9204 B.1) and the framing.
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
 
-**Not implemented:** Retry and address validation tokens, 0-RTT, key
-updates, connection migration (refused: `disable_active_migration`), more
+**Not implemented:** Retry and address validation tokens, 0-RTT,
+connection migration (refused: `disable_active_migration`), more
 than one connection ID, ECN, path MTU discovery, Version Negotiation,
 stateless reset, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
 stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
 of the datagrams both ways and delays another 5%: a 100 KB upload, four
-300 KB downloads at once and 50 requests at once, every byte checked), and
+300 KB downloads at once and 50 requests at once, every byte checked;
+across key updates, the client's and the server's, which updates every 200
+packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); and a graceful
+shutdown with a request in flight), and
 unit tests in `tests/quic/` (RFC 9000's and 9001's vectors).
 
 ## TLS 1.3 (RFC 8446), server side

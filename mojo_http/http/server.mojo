@@ -62,6 +62,7 @@ from mojo_http.h2.server import (
 )
 from mojo_http.h3.server import (
     h3_body_step,
+    h3_drain,
     h3_endpoint,
     h3_endpoint_free,
     h3_file_send,
@@ -289,6 +290,10 @@ struct ServerCtx(Movable):
     var resolve: Resolver
     var config: ServerConfig
     var date: DateCache
+    var alt_svc: ByteBuf
+    """`Alt-Svc: h3=":<port>"; ma=86400` and CRLF while this worker serves
+    HTTP/3, else empty: the first response on each TCP connection carries
+    it (`_alt_svc_line`), unless the application set its own."""
     var executor: Int
     var connections: Int
     var requests: Int
@@ -320,6 +325,10 @@ struct ServerCtx(Movable):
     var h3_task: RawTask
     """The worker's HTTP/3 endpoint (`start_tls` with `config.h3`), for a
     shutdown to stop; rec 0 if none."""
+    var h3_env: Int
+    """Its H3Env (0 if none), for a graceful shutdown to drain."""
+    var h3_draining: Bool
+    """Draining it counts in `pending` until its loop returns."""
     var watch: WaitToken
     """The supervisor's wait for the last connection to close (rec 0 if
     none)."""
@@ -349,6 +358,7 @@ struct ServerCtx(Movable):
         self.resolve = resolve
         self.config = config
         self.date = DateCache()
+        self.alt_svc = ByteBuf(48)
         self.executor = executor
         self.connections = 0
         self.requests = 0
@@ -364,6 +374,8 @@ struct ServerCtx(Movable):
         self.draining = False
         self.accept_task = RawTask(0, 0)
         self.h3_task = RawTask(0, 0)
+        self.h3_env = 0
+        self.h3_draining = False
         self.watch = WaitToken(0, 0, 0)
         self.ctl_pool = 0
         self.app_drop = _no_app_drop
@@ -549,6 +561,8 @@ struct Conn(Movable):
     var zsize: Int
     var head_made: Bool
     """A response head was produced (else `ResponseInfo.status` is 0)."""
+    var alt_svc_sent: Bool
+    """This connection's first response went out (with Alt-Svc, if any)."""
     var ws: Int
     """The request's WebSocket state once its handler accepted one, else 0
     (`websocket.mojo`)."""
@@ -631,6 +645,7 @@ struct Conn(Movable):
         self.zcrc = 0
         self.zsize = 0
         self.head_made = False
+        self.alt_svc_sent = False
         self.ws = 0
 
     def __deinit__(deinit self):
@@ -2117,13 +2132,40 @@ def _begin_response(c: ConnPtr, code: Int):
     ctx[].date.update(exec_at(ctx[].executor)[].now())
     if code == 200:
         c[].out.append(ctx[].date.ok_head.read_ptr(), ctx[].date.ok_head.readable())
-        return
-    c[].out.append_str("HTTP/1.1 ")
-    c[].out.append_int(code)
-    c[].out.append_byte(byte[" "]())
-    c[].out.append_str(reason_phrase(code))
-    c[].out.append_str("\r\n")
-    c[].out.append(ctx[].date.line.read_ptr(), ctx[].date.line.readable())
+    else:
+        c[].out.append_str("HTTP/1.1 ")
+        c[].out.append_int(code)
+        c[].out.append_byte(byte[" "]())
+        c[].out.append_str(reason_phrase(code))
+        c[].out.append_str("\r\n")
+        c[].out.append(ctx[].date.line.read_ptr(), ctx[].date.line.readable())
+    if not c[].alt_svc_sent and code >= 200:
+        c[].alt_svc_sent = True
+        if alt_svc_due(ctx[].alt_svc, c[].resp_headers):
+            c[].out.append(ctx[].alt_svc.read_ptr(), ctx[].alt_svc.readable())
+
+
+def alt_svc_due(line: ByteBuf, fields: ByteBuf) -> Bool:
+    """Whether to add the worker's Alt-Svc `line` to a connection's first
+    response: there is one (HTTP/3 is on), and the application's `fields`
+    ("name: value" CRLF lines) have none of their own (behind a port
+    mapping it knows the public port; the listener doesn't)."""
+    if line.readable() == 0:
+        return False
+    var p = fields.read_ptr()
+    var e = p + fields.readable()
+    while p < e:
+        if e - p >= 8 and eq_ignore_case(p, 8, "alt-svc:"):
+            return False
+        while p < e and _byte_at(p) != 10:
+            p += 1
+        p += 1
+    return True
+
+
+@always_inline
+def _byte_at(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
 
 
 def _assemble(c: ConnPtr):
@@ -3189,8 +3231,12 @@ def _begin_drain(ctx: Int):
     var cx = _ctx(ctx)
     cx[].draining = True
     raw_cancel(cx[].accept_task)
-    if cx[].h3_task.rec != 0:
-        raw_cancel(cx[].h3_task)  # HTTP/3's connections close now (H3_NO_ERROR)
+    if cx[].h3_task.rec != 0 and cx[].h3_env != 0:
+        # HTTP/3 drains as HTTP/2 does (GOAWAY, then each connection closes
+        # once its requests are over: h3_drain), waited for as pending work.
+        cx[].h3_draining = True
+        cx[].pending += 1
+        h3_drain(cx[].h3_env)
     var k = 0
     while k < len(cx[].conns):
         _drain_conn(cx[].conns[k])
@@ -3220,6 +3266,8 @@ def _drain_conn(addr: Int):
 @no_inline
 def _cancel_conns(ctx: Int):
     var cx = _ctx(ctx)
+    if cx[].h3_task.rec != 0:
+        raw_cancel(cx[].h3_task)  # its connections close at once (H3_NO_ERROR)
     var k = 0
     while k < len(cx[].conns):
         raw_cancel(_conn(cx[].conns[k])[].task)
@@ -3366,6 +3414,11 @@ def _h3_start(ctx: Int, args: Int):
     if env == 0:
         return  # no UDP socket: HTTP/1.1 and HTTP/2 go on
     _ctx(ctx)[].holders += 1
+    _ctx(ctx)[].h3_env = env
+    var alt = Pointer(to=_ctx(ctx)[].alt_svc)
+    alt[].append_str('Alt-Svc: h3=":')
+    alt[].append_int(a[].h3_port)
+    alt[].append_str('"; ma=86400\r\n')
     spawn(_h3_task(env, ctx)).detach()
 
 
@@ -3379,7 +3432,17 @@ def _h3_task_begin(ctx: Int):
 @no_inline
 def _h3_task_end(env: Int, ctx: Int):
     h3_endpoint_free(env)
-    _ctx(ctx)[].h3_task = RawTask(0, 0)
+    var cx = _ctx(ctx)
+    cx[].h3_task = RawTask(0, 0)
+    cx[].h3_env = 0
+    if cx[].h3_draining:
+        # Drained (or stopped at the grace period's end): the shutdown
+        # stops waiting for it.
+        cx[].h3_draining = False
+        cx[].pending -= 1
+        if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
+            _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
+            cx[].watch = WaitToken(0, 0, 0)
     _ctx_release(ctx)
 
 

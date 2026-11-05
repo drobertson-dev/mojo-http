@@ -103,6 +103,10 @@ struct QuicServer(Movable):
     var send_buf: List[UInt8]
     var peer: List[UInt8]
     var stopping: Bool
+    var draining: Bool
+    """A graceful shutdown (`drain`): no new connections; the application
+    closes each one once its requests are done (HTTP/3: GOAWAY first), and
+    the loop stops when none is left."""
     var app_ctx: Int
     var app_free: QuicAppFree
     var executor: Int
@@ -146,6 +150,7 @@ struct QuicServer(Movable):
         self.send_buf = List[UInt8](length=_SEND_BUF, fill=0)
         self.peer = List[UInt8](length=PEER_SIZE, fill=0)
         self.stopping = False
+        self.draining = False
 
     def __deinit__(deinit self):
         for i in range(len(self.conns)):
@@ -166,6 +171,8 @@ struct QuicServer(Movable):
             return
         var conn = self._lookup(_cid_key(data + h.dcid, h.dcid_len))
         if conn == 0:
+            if self.draining:
+                return  # shutting down: no new connections
             # Only a client's first Initial opens a connection.
             var first = _byte(data)
             if (first & FORM_LONG) == 0 or h.type != INITIAL or h.version != QUIC_V1:
@@ -248,7 +255,7 @@ struct QuicServer(Movable):
                 self._remove(i)
                 continue
             i += 1
-        if self.stopping and len(self.conns) == 0:
+        if (self.stopping or self.draining) and len(self.conns) == 0:
             return STEP_STOPPED
         var next = 0
         for k in range(len(self.conns)):
@@ -257,6 +264,12 @@ struct QuicServer(Movable):
                 next = d
         self.next_deadline = next
         return next
+
+    def drain(mut self):
+        """Start a graceful shutdown (`draining`), from the worker's own
+        thread; `stop` (cancelling the loop's task) still ends it at once."""
+        self.draining = True
+        self.wake()
 
     def wake(mut self):
         """Have the loop take its turn soon (from a handler's task)."""

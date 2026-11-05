@@ -263,6 +263,36 @@ def test_chacha20_short_header() raises:
     assert_equal(Int(packet[4]), 1)
 
 
+def test_key_update() raises:
+    """The next key phase's keys (`updated`, RFC 9001 6): the AEAD key and
+    IV from the next secret (A.5's "ku"), the header protection key kept;
+    a packet sealed under them opens under them, not under the old ones,
+    and its header comes off with either (`open_header`)."""
+    var secret = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    var ku = unhex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+    var keys = keys_for(TLS_CHACHA20_POLY1305_SHA256, secret)
+    var next = keys.updated(TLS_CHACHA20_POLY1305_SHA256, addr(ku))
+    assert_equal(iv_of(next), iv_of(keys_for(TLS_CHACHA20_POLY1305_SHA256, ku)))
+    assert_true(iv_of(next) != iv_of(keys))
+    assert_equal(mask_of(next, "5e5cd55c41f69080575d7999c25a5bfb"), "aefefe7d03")
+    var packet = unhex("4600bff4010203")  # key phase 1, a PING and PADDING
+    for _ in range(TAG_LEN):
+        packet.append(0)
+    var sealed = len(packet)
+    assert_equal(seal_packet(next, packet, 4, 3, 654360564, 3), sealed)
+    var copy = packet.copy()
+    var pn = -1
+    var header_len = 0
+    assert_true(keys.open_header(addr(copy), len(copy), 1, 654360563, pn, header_len))
+    assert_equal(pn, 654360564)
+    assert_equal((Int(copy[0]) >> 2) & 1, 1)  # the key phase, readable
+    assert_equal(keys.open_payload(addr(copy), len(copy), header_len, pn), -1)  # the old keys refuse it
+    assert_equal(open_packet(next, packet, 1, 654360563, pn, header_len), 3)
+    assert_equal(Int(packet[4]), 1)
+    _ = ku^
+    _ = copy^
+
+
 def test_packet_number_decoding() raises:
     # RFC 9000 A.3: 0x9b32 after 0xa82f30ea is 0xa82f9b32.
     assert_equal(decode_packet_number(0xA82F30EA, 0x9B32, 2), 0xA82F9B32)

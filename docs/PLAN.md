@@ -100,10 +100,10 @@ In order:
    (`ServerConfig.h3`), checked against aioquic
    ([protocols](PROTOCOLS.md)), and through a lossy proxy since
    2026-11-04 (which found requests dropped when their first packet was
-   lost). Next: pooling each request's QUIC and HTTP/3 stream state (10
-   allocations a request, bench/alloc_census.py), GOAWAY and a graceful
-   drain, peer key updates (mojo-native-http has both), Alt-Svc, path MTU
-   discovery, Retry.
+   lost). A graceful shutdown sends GOAWAY and drains, and key updates
+   go both ways (2026-11-04). Next: pooling each request's QUIC and
+   HTTP/3 stream state (10 allocations a request, bench/alloc_census.py),
+   path MTU discovery, Retry (Alt-Svc is sent since 2026-11-04).
 4. **The database, gRPC and proxy profiles: done** for HttpArena's
    async-db, unary-grpc(-tls) and gateway-64/h3
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).

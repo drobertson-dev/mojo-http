@@ -176,6 +176,15 @@ struct PacketKeys(Movable):
         if not ok or self.aead == 0:
             raise Error("QUIC: key derivation failed")
 
+    def updated(self, cipher: Int, secret: Int) raises -> PacketKeys:
+        """The next key phase's keys (RFC 9001 6): the AEAD key and IV from
+        `secret` (`next_secret` of this phase's), the header protection key
+        kept, as a key update keeps it."""
+        var k = PacketKeys(cipher, secret)
+        k.hp_aes = self.hp_aes.copy()
+        k.hp_chacha = self.hp_chacha.copy()
+        return k^
+
     def __deinit__(deinit self):
         aead_free(self.aead)
         wipe(Int(self.hp_aes.unsafe_ptr()), AES_KEY_SIZE)
@@ -241,8 +250,16 @@ struct PacketKeys(Movable):
         received at this level, or -1) into `pn`, its header's length into
         `header_len`, and the payload's length returned, or -1 if it isn't
         authentic (or is too short to be)."""
-        if end < pn_offset + 4 + SAMPLE_LEN:
+        if not self.open_header(packet, end, pn_offset, largest, pn, header_len):
             return -1
+        return self.open_payload(packet, end, header_len, pn)
+
+    def open_header(self, packet: Int, end: Int, pn_offset: Int, largest: Int, mut pn: Int, mut header_len: Int) -> Bool:
+        """`open`'s first half: header protection removed, in place (the
+        first byte's key phase bit readable then), the packet number into
+        `pn` and the header's length into `header_len`. False if too short."""
+        if end < pn_offset + 4 + SAMPLE_LEN:
+            return False
         var m = Array[UInt8, MASK_LEN](fill=0)
         self.mask(packet + pn_offset + 4, Int(m.unsafe_ptr()))
         var low = 0x0F if (_byte(packet) & 0x80) != 0 else 0x1F
@@ -257,8 +274,14 @@ struct PacketKeys(Movable):
         _ = m^
         header_len = pn_offset + pn_len
         if end - header_len < TAG_LEN:
-            return -1
+            return False
         pn = decode_packet_number(largest, truncated, pn_len)
+        return True
+
+    def open_payload(self, packet: Int, end: Int, header_len: Int, pn: Int) -> Int:
+        """`open`'s second half: the payload decrypted in place, its length,
+        or -1 if it isn't authentic under these keys (the bytes are then
+        spoiled: one try a packet)."""
         var nonce = Array[UInt8, IV_LEN](fill=0)
         self._nonce(pn, Int(nonce.unsafe_ptr()))
         var body = packet + header_len

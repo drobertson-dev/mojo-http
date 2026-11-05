@@ -27,9 +27,14 @@ connection that goes (closed, timed out, the server stopping) ends its
 requests: their handles go stale, so a waiting handler sees ERR_CLOSED,
 and its task is cancelled and collected later.
 
+A graceful shutdown (`h3_drain`) stops new connections; each connection
+sends GOAWAY with the first client stream it hasn't seen (RFC 9114 5.2),
+refuses later ones (H3_REQUEST_REJECTED: never processed), finishes the
+rest, and closes with H3_NO_ERROR once they're over and its GOAWAY is
+acknowledged. The grace period's end stops the endpoint at once.
+
 Not yet: server push (never: clients get no MAX_PUSH_ID use), CONNECT,
-WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table, GOAWAY on
-shutdown (connections are closed with H3_NO_ERROR).
+WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -87,6 +92,7 @@ from .frames import (
     H3_PUSH_PROMISE,
     H3_REQUEST_CANCELLED,
     H3_REQUEST_INCOMPLETE,
+    H3_REQUEST_REJECTED,
     H3_SETTINGS,
     H3_STREAM_CREATION_ERROR,
     STREAM_CONTROL,
@@ -97,6 +103,7 @@ from .frames import (
     frame_header,
     is_http2_frame,
     put_frame_header,
+    put_goaway,
     put_settings,
     read_settings,
 )
@@ -196,10 +203,13 @@ struct H3Conn(Movable):
     var fields: List[Int]
     var hbuf: ByteBuf
     var num: ByteBuf
+    var goaway_id: Int
+    """The GOAWAY sent (the first client stream refused), or -1."""
 
     def __init__(out self, quic: Int, env: Int):
         self.quic = quic
         self.env = env
+        self.goaway_id = -1
         self.control = -1
         self.peer_control = False
         self.peer_settings = H3Settings()
@@ -877,11 +887,23 @@ def h3_turn(env_addr: Int, conn: Int):
         return
     var h = H3Ptr(unsafe_from_address=q[].app_state)
     var executor = _ctx(env[].cx)[].executor
+    var draining = Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].draining
+    if draining and h[].goaway_id < 0:
+        _goaway(h, q)
     # The client's streams, as far as they go.
     for i in range(len(q[].streams)):
         var id = q[].streams[i].id
         if (id & 1) != 0 or q[].streams[i].app == RELEASED:
             continue  # ours, or done with
+        if q[].streams[i].app == 0 and (id & 2) == 0 and h[].goaway_id >= 0 and id >= h[].goaway_id:
+            # After our GOAWAY: refused (H3_REQUEST_REJECTED says it was
+            # never processed, so the client may retry it elsewhere); what
+            # it sends is read and dropped, so the stream ends.
+            q[].stream_reset(i, H3_REQUEST_REJECTED)
+            var n = q[].stream_readable(i)
+            if n > 0:
+                q[].stream_consume(i, n)
+            continue
         if q[].streams[i].app == 0:
             if q[].stream_readable(i) == 0 and not q[].stream_finished(i):
                 continue
@@ -917,6 +939,36 @@ def h3_turn(env_addr: Int, conn: Int):
             _ = h[].streams.pop()
             continue
         k += 1
+    if h[].goaway_id >= 0 and not _has_requests(h) and not q[].has_client_requests():
+        var c = _qstream(q, h[].control)
+        if c < 0 or q[].stream_unacked(c) == 0:
+            q[].close(H3_NO_ERROR, 0, True)  # drained: every request over, GOAWAY seen
+
+
+def _has_requests(h: H3Ptr) -> Bool:
+    for k in range(len(h[].streams)):
+        if H3StreamPtr(unsafe_from_address=h[].streams[k])[].kind == _KIND_REQUEST:
+            return True
+    return False
+
+
+def _goaway(h: H3Ptr, q: QuicPtr):
+    """GOAWAY on our control stream: client streams from the first not yet
+    opened on are refused (those opened go on)."""
+    h[].goaway_id = q[].opened_bidi << 2
+    var c = _qstream(q, h[].control)
+    if c < 0:
+        return
+    var b = ByteBuf(16)
+    put_goaway(b, h[].goaway_id)
+    q[].stream_write(c, b.read_ptr(), b.readable())
+    _ = b^
+
+
+def h3_drain(env: Int):
+    """A graceful shutdown of this worker's HTTP/3 (see the module docs);
+    the endpoint's loop returns once every connection has closed."""
+    Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=EnvPtr(unsafe_from_address=env)[].server)[].drain()
 
 
 def _collect_orphans(env: EnvPtr):

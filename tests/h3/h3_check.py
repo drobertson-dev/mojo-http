@@ -1,7 +1,11 @@
 """HTTP/3 against an independent client: aioquic's HTTP/3 implementation
 drives tests/h3/h3_server.mojo (start_tls with config.h3), directly, then
 through a UDP proxy that drops and delays datagrams both ways (`Lossy`), so
-loss detection and the frames sent again are checked too.
+loss detection and the frames sent again are checked too; then across key
+updates aioquic asks for (`key_updates`; the server, built by quic-check
+with QUIC_KEY_UPDATE_PACKETS=200, makes its own every 200 packets as well).
+Last, a graceful shutdown with a request in flight (`drain`): it ends the
+server.
 
     python h3_check.py <port>
 
@@ -11,14 +15,22 @@ Needs aioquic (pip install aioquic). Exits non-zero on a failure.
 import asyncio
 import gzip
 import random
+import shutil
+import socket
 import ssl
+import subprocess
 import sys
 
 from aioquic.asyncio import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic import tls
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.events import ConnectionTerminated, StreamReset
+
+H3_NO_ERROR = 0x100
+H3_REQUEST_REJECTED = 0x10B
 
 
 class Client(QuicConnectionProtocol):
@@ -27,8 +39,16 @@ class Client(QuicConnectionProtocol):
         self.http = H3Connection(self._quic)
         self.waiters = {}
         self.responses = {}
+        self.terminated = None
+        """The connection's ConnectionTerminated, once it comes."""
 
     def quic_event_received(self, event):
+        if isinstance(event, StreamReset):
+            waiter = self.waiters.pop(event.stream_id, None)
+            if waiter is not None:
+                waiter.set_result({"reset": event.error_code})
+        if isinstance(event, ConnectionTerminated):
+            self.terminated = event
         for ev in self.http.handle_event(event):
             if isinstance(ev, (HeadersReceived, DataReceived)):
                 r = self.responses.setdefault(ev.stream_id, {"headers": {}, "body": bytearray(), "trailers": {}})
@@ -128,6 +148,90 @@ async def lossy(port):
     check(proxy.dropped > 50, f"lossy: {proxy.dropped} of {proxy.dropped + proxy.passed} datagrams dropped")
 
 
+def alt_svc(port):
+    """Over TCP (the same port), the first response on a connection says
+    where HTTP/3 is (Alt-Svc), the next ones don't: HTTP/1.1 here, HTTP/2
+    through curl if it's there."""
+    want = f'h3=":{port}"; ma=86400'
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["http/1.1"])
+    with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port)), server_hostname="localhost") as s:
+        heads = []
+        for _ in range(2):
+            s.sendall(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += s.recv(4096)
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int([l.split(b":")[1] for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0])
+            while len(rest) < length:
+                rest += s.recv(4096)
+            heads.append({l.split(b":", 1)[0].lower().decode(): l.split(b":", 1)[1].strip().decode() for l in head.split(b"\r\n")[1:]})
+    check(heads[0].get("alt-svc") == want and "alt-svc" not in heads[1], f"Alt-Svc on HTTP/1.1: the first response only ({heads[0].get('alt-svc')})")
+    curl = shutil.which("curl")
+    if curl is None:
+        print("skip Alt-Svc on HTTP/2: no curl")
+        return
+    url = f"https://127.0.0.1:{port}/hello"
+    out = subprocess.run([curl, "-sk", "--http2", "-D", "-", "-o", "/dev/null", url, "-o", "/dev/null", url],
+                         capture_output=True, timeout=20).stdout.decode("latin-1")
+    blocks = [b for b in out.split("\r\n\r\n") if b.strip()]
+    seen = [any(l.lower().startswith("alt-svc: " + want.lower()) for l in b.split("\r\n")) for b in blocks]
+    check(blocks and blocks[0].startswith("HTTP/2") and seen == [True, False], f"Alt-Svc on HTTP/2: the first response only ({seen})")
+
+
+async def key_updates(port):
+    """Five key updates of aioquic's, a 300 KB download after each (with the
+    server's own updates on top), and requests in between."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    want = bytes(65 + (i * 7 + i // 256) % 26 for i in range(300_000))
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        crypto = c._quic._cryptos[tls.Epoch.ONE_RTT]
+        ok = True
+        changes = 0
+        phase = crypto.key_phase
+        for k in range(5):
+            c._quic.request_key_update()
+            r = await c.request(b"GET", b"/baseline2?a=%d&b=1" % k)
+            ok = ok and r.get("body") == str(k + 1).encode()
+            changes += crypto.key_phase != phase
+            phase = crypto.key_phase
+            r = await c.request(b"GET", b"/big")
+            ok = ok and bytes(r.get("body", b"")) == want
+            changes += crypto.key_phase != phase
+            phase = crypto.key_phase
+        check(ok, "key updates: the client's and the server's (every 200 packets), with 300 KB after each")
+        check(changes >= 5, f"key updates: the key phase changed {changes} times")
+
+
+async def drain(port):
+    """A graceful shutdown (SIGTERM, which /drain sends the server) while a
+    request is in flight: that request is answered, one opened after the
+    server's GOAWAY is refused with H3_REQUEST_REJECTED, and the connection
+    then closes with H3_NO_ERROR (RFC 9114 5.2)."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        slow = asyncio.ensure_future(c.request(b"GET", b"/slow"))
+        await asyncio.sleep(0.05)
+        r = await c.request(b"GET", b"/drain")
+        check(r.get("body") == b"draining", "drain: the request that starts the shutdown is answered")
+        await asyncio.sleep(0.15)  # the GOAWAY arrives
+        late = await c.request(b"GET", b"/hello")
+        check(late.get("reset") == H3_REQUEST_REJECTED, f"drain: a request after GOAWAY is refused (H3_REQUEST_REJECTED): {late}")
+        r = await slow
+        check(r.get("body") == b"slow done", "drain: the request in flight is answered")
+        for _ in range(100):
+            if c.terminated is not None:
+                break
+            await asyncio.sleep(0.05)
+        t = c.terminated
+        check(t is not None and t.error_code == H3_NO_ERROR, f"drain: then the connection closes with H3_NO_ERROR: {t}")
+
+
 def check(cond, what):
     if not cond:
         print("FAIL", what)
@@ -173,6 +277,9 @@ async def main(port):
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(lossy(port), 60)
+    await asyncio.wait_for(key_updates(port), 60)
+    alt_svc(port)
+    await asyncio.wait_for(drain(port), 30)
     print("== all passed")
 
 

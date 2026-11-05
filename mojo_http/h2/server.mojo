@@ -81,6 +81,7 @@ from mojo_http.http.server import (
     _res,
     _resolve_endpoint,
     _stream_result,
+    alt_svc_due,
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
@@ -266,6 +267,9 @@ struct H2(Movable):
     """Response header block being encoded."""
     var enc: HpackEncoder
     """Response fields already sent on this connection (RFC 7541 2.3.2)."""
+    var alt_svc_sent: Bool
+    """The connection's first response went out (with Alt-Svc while the
+    worker serves HTTP/3: `alt_svc_due`)."""
     var rc_version: Int
     """The response block cache (`_send_headers`): the last header block
     whose encoding left `enc`'s table unchanged, reused while the table
@@ -355,6 +359,7 @@ struct H2(Movable):
         self.hb_bad_dep = False
         self.hbuf = ByteBuf(512)
         self.enc = HpackEncoder()
+        self.alt_svc_sent = False
         self.rc_version = -1
         self.rc_code = 0
         self.rc_length = 0
@@ -1343,6 +1348,11 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         num[].clear()
         num[].append_int(length)
         enc[].field(hb[], t[], Int("content-length".ptr()), 14, num[].read_ptr(), num[].readable(), 28)
+    if not h[].alt_svc_sent:
+        h[].alt_svc_sent = True
+        if alt_svc_due(cx[].alt_svc, sc[].resp_headers):
+            # "Alt-Svc: <value>\r\n": the value, as a field.
+            enc[].field(hb[], t[], Int("alt-svc".ptr()), 7, cx[].alt_svc.read_ptr() + 9, cx[].alt_svc.readable() - 11)
     _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
     if enc[].version == version:
         h[].rc_version = version

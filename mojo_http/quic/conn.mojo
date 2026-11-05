@@ -25,12 +25,13 @@ What it does:
   address is validated (its first Handshake packet) at most three times
   what it sent (8.1);
 - closing: CONNECTION_CLOSE on an error, then silence; a peer's
-  CONNECTION_CLOSE or the idle timeout ends it too.
+  CONNECTION_CLOSE or the idle timeout ends it too;
+- key updates (RFC 9001 6): the client's followed, and ours every
+  _KEY_UPDATE_PACKETS packets (`_open_app`, `_maybe_update`).
 
 Not yet: connection migration (refused: disable_active_migration), more
-connection IDs than the one, Retry and tokens, 0-RTT, key updates, ECN,
-path MTU discovery (every datagram is at most 1200 bytes), stateless
-reset.
+connection IDs than the one, Retry and tokens, 0-RTT, ECN, path MTU
+discovery (datagrams are at most 1350 bytes), stateless reset.
 """
 
 from std.memory import unsafe_memcpy
@@ -59,6 +60,7 @@ from .frames import (
     CONNECTION_CLOSE_APP,
     CRYPTO,
     CRYPTO_ERROR,
+    INTERNAL_ERROR,
     DATA_BLOCKED,
     FLOW_CONTROL_ERROR,
     FINAL_SIZE_ERROR,
@@ -102,7 +104,9 @@ from .packet import (
     varint_size,
 )
 from .params import TransportParams, read_params, write_params
-from .protection import INITIAL_SECRET_LEN, QUIC_V1, TAG_LEN, PacketKeys, initial_secrets
+from std.sys import get_defined_int
+
+from .protection import INITIAL_SECRET_LEN, QUIC_V1, TAG_LEN, PacketKeys, initial_secrets, next_secret
 from .ranges import REASSEMBLY_FINAL_SIZE, REASSEMBLY_OK, REASSEMBLY_OVER, RangeSet, Reassembly
 from .recovery import (
     APP_SPACE,
@@ -152,7 +156,12 @@ comptime _ITEM_RESET = 8
 """stream ID"""
 
 
-@always_inline
+comptime _KEY_UPDATE_PACKETS = get_defined_int["QUIC_KEY_UPDATE_PACKETS", 1 << 22]()
+"""Packets our 1-RTT send keys protect before we update them: 4M, half
+AES-GCM's limit. A build can lower it (`-D QUIC_KEY_UPDATE_PACKETS=200`, as
+quic-check's server does) to exercise updates."""
+
+
 @always_inline
 def _copy(dst: Int, src: Int, n: Int):
     unsafe_memcpy(
@@ -205,6 +214,9 @@ struct QStream(Movable):
     var reset_code: Int
     """We reset our side with this code (-1: not reset)."""
     var reset_pending: Bool
+    var reset_acked: Bool
+    """Our RESET_STREAM was acknowledged: until then the stream stays (its
+    loss sends it again)."""
 
     def __init__(out self, id: Int, recv_limit: Int, send_limit: Int):
         self.id = id
@@ -218,6 +230,7 @@ struct QStream(Movable):
         self.app = 0
         self.reset_code = -1
         self.reset_pending = False
+        self.reset_acked = False
 
     def is_done(self) -> Bool:
         """Both ways over: the client's side read to its end (or reset),
@@ -225,7 +238,14 @@ struct QStream(Movable):
         var ours_uni = (self.id & 3) == 3
         var theirs_uni = (self.id & 3) == 2
         var recv_done = self.recv.finished() or self.reset or ours_uni
-        var send_done = self.send.all_acked() or self.stopped or theirs_uni or (self.reset_code >= 0 and not self.reset_pending)
+        # A reset side is over once its RESET_STREAM is acknowledged, not
+        # before (a stream reset with nothing written had an empty buffer,
+        # "all acknowledged", and went with its RESET_STREAM never sent).
+        var send_done: Bool
+        if self.reset_code >= 0:
+            send_done = self.reset_acked or theirs_uni
+        else:
+            send_done = self.send.all_acked() or self.stopped or theirs_uni
         return recv_done and send_done
 
 
@@ -293,6 +313,27 @@ struct QuicConn(Movable):
     var path_response: List[UInt8]
     var secret_c: List[UInt8]
     var secret_s: List[UInt8]
+    """The traffic secrets of the keys last installed: the 1-RTT ones of
+    the current key phases, once the handshake is done."""
+    var secret_c_next: List[UInt8]
+    var app_cipher: Int
+    var rx_phase: Int
+    var tx_phase: Int
+    """The 1-RTT key phase (RFC 9001 6) of our receive and send keys."""
+    var rx_next: PacketKeys
+    """The next phase's receive keys, ready before the client's first packet
+    in it."""
+    var rx_prev: PacketKeys
+    var rx_prev_until: Int
+    """The phase before's receive keys, for packets reordered across an
+    update, until three PTOs after it."""
+    var phase_first_pn: Int
+    """The first packet number received in the current receive phase."""
+    var tx_phase_first_pn: Int
+    var tx_phase_packets: Int
+    """The first packet number sent in the current send phase, and how many
+    have been: an update of ours waits for an ACK of one (6.1) and comes
+    after _KEY_UPDATE_PACKETS."""
     var payload: ByteBuf
     var probe_ping: Bool
     var app_state: Int
@@ -359,6 +400,16 @@ struct QuicConn(Movable):
         self.path_response = List[UInt8]()
         self.secret_c = List[UInt8](length=MAX_HASH, fill=0)
         self.secret_s = List[UInt8](length=MAX_HASH, fill=0)
+        self.secret_c_next = List[UInt8](length=MAX_HASH, fill=0)
+        self.app_cipher = 0
+        self.rx_phase = 0
+        self.tx_phase = 0
+        self.rx_next = PacketKeys()
+        self.rx_prev = PacketKeys()
+        self.rx_prev_until = 0
+        self.phase_first_pn = 0
+        self.tx_phase_first_pn = 0
+        self.tx_phase_packets = 0
         self.payload = ByteBuf(MAX_DATAGRAM)
         self.probe_ping = False
         self.app_state = 0
@@ -435,7 +486,11 @@ struct QuicConn(Movable):
             var pn = 0
             var header_len = 0
             var largest = self.recovery.spaces[_space(level)].received.highest()
-            var plen = self.rx[level].open(packet, h.end, h.pn_offset, largest, pn, header_len)
+            var plen: Int
+            if level == QUIC_APP:
+                plen = self._open_app(packet, h.end, h.pn_offset, largest, pn, header_len, now)
+            else:
+                plen = self.rx[level].open(packet, h.end, h.pn_offset, largest, pn, header_len)
             if plen < 0:
                 continue  # not authentic: dropped (RFC 9001 5.5)
             if level == QUIC_HANDSHAKE and not self.validated:
@@ -453,6 +508,85 @@ struct QuicConn(Movable):
                 self.ack_deadline = now + ACK_DELAY_NS
             if self.state >= STATE_CLOSING:
                 return
+
+    def _open_app(mut self, packet: Int, end: Int, pn_offset: Int, largest: Int, mut pn: Int, mut header_len: Int, now: Int) -> Int:
+        """A 1-RTT packet opened under the keys its key phase bit names
+        (one try: decryption is in place): the current phase's; the one
+        before's, for a packet sent before the client's update (a lower
+        number) and arriving late; or the next one's, which then becomes
+        current (the client's update, or its answer to ours)."""
+        if not self.rx[QUIC_APP].open_header(packet, end, pn_offset, largest, pn, header_len):
+            return -1
+        var phase = (_byte(packet) >> 2) & 1
+        if phase == self.rx_phase:
+            return self.rx[QUIC_APP].open_payload(packet, end, header_len, pn)
+        if self.rx_prev.ready() and pn < self.phase_first_pn:
+            if now >= self.rx_prev_until:
+                return -1
+            return self.rx_prev.open_payload(packet, end, header_len, pn)
+        if not self.rx_next.ready():
+            return -1
+        var n = self.rx_next.open_payload(packet, end, header_len, pn)
+        if n < 0:
+            return -1
+        if not self._rx_advance(pn, now):
+            return -1
+        return n
+
+    def _rx_advance(mut self, pn: Int, now: Int) -> Bool:
+        """The client's packet `pn` opened under the next phase's keys: they
+        become current, the current ones previous; our send keys follow
+        unless they're there already (we updated first). False if the keys
+        after can't be made."""
+        var current = PacketKeys()
+        swap(current, self.rx[QUIC_APP])
+        var next = PacketKeys()
+        swap(next, self.rx_next)
+        self.rx[QUIC_APP] = next^
+        self.rx_prev = current^
+        self.rx_prev_until = now + 3 * self._pto()
+        self.rx_phase ^= 1
+        self.phase_first_pn = pn
+        for i in range(MAX_HASH):
+            self.secret_c[i] = self.secret_c_next[i]
+        if not next_secret(self.app_cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr())):
+            return False
+        try:
+            self.rx_next = self.rx[QUIC_APP].updated(self.app_cipher, Int(self.secret_c_next.unsafe_ptr()))
+        except:
+            return False
+        if self.tx_phase != self.rx_phase:
+            return self._tx_advance()
+        return True
+
+    def _tx_advance(mut self) -> Bool:
+        """Our send keys to the next phase (answering the client's update,
+        or starting one: `_maybe_update`)."""
+        if not next_secret(self.app_cipher, Int(self.secret_s.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())):
+            return False
+        try:
+            self.tx[QUIC_APP] = self.tx[QUIC_APP].updated(self.app_cipher, Int(self.secret_s.unsafe_ptr()))
+        except:
+            return False
+        self.tx_phase ^= 1
+        self.tx_phase_first_pn = self.recovery.spaces[_space(QUIC_APP)].next_pn
+        self.tx_phase_packets = 0
+        return True
+
+    def _maybe_update(mut self):
+        """Start a key update of our own once the send keys have protected
+        _KEY_UPDATE_PACKETS packets, well before AES-GCM's confidentiality
+        limit (2^23 packets, RFC 9001 6.6), if allowed: the handshake
+        confirmed, the client's last update answered (both phases equal),
+        and a packet of this phase acknowledged (6.1)."""
+        if self.tx_phase_packets < _KEY_UPDATE_PACKETS or self.tx_phase != self.rx_phase:
+            return
+        if not self.handshake_done or not self.rx_next.ready():
+            return
+        if self.recovery.spaces[_space(QUIC_APP)].largest_acked < self.tx_phase_first_pn:
+            return
+        if not self._tx_advance():
+            self.close(INTERNAL_ERROR)
 
     def _frames(mut self, payload: Int, n: Int, packet_type: Int, level: Int, now: Int, mut eliciting: Bool) -> Int:
         """Handle a packet's frames: 0, or the transport error to close
@@ -488,6 +622,10 @@ struct QuicConn(Movable):
                 var i = self.find_stream(f.a)
                 if i >= 0:
                     self.streams[i].stopped = True
+                    # Answered with RESET_STREAM, with its code (RFC 9000
+                    # 3.5), unless all we sent is acknowledged already.
+                    if not self.streams[i].send.all_acked():
+                        self.stream_reset(i, f.b)
                     self.events.append(i)
             elif t == PATH_CHALLENGE:
                 self.path_response.clear()
@@ -575,10 +713,13 @@ struct QuicConn(Movable):
                     self.streams[i].recv_limit_sent = False
             elif kind == _ITEM_MAX_STREAMS and not acked:
                 self.max_streams_pending = True
-            elif kind == _ITEM_RESET and not acked:
+            elif kind == _ITEM_RESET:
                 var i = self.find_stream(a)
                 if i >= 0:
-                    self.streams[i].reset_pending = True
+                    if acked:
+                        self.streams[i].reset_acked = True
+                    else:
+                        self.streams[i].reset_pending = True
 
     def _on_crypto(mut self, payload: Int, f: Frame, level: Int, now: Int) -> Int:
         var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, f.a + f.data_len + 65536)
@@ -608,6 +749,12 @@ struct QuicConn(Movable):
                 try:
                     self.rx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()))
                     self.tx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()))
+                    # The next phase's receive keys, ready for the client's
+                    # first update (RFC 9001 6.3).
+                    self.app_cipher = cipher
+                    if not next_secret(cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr())):
+                        return CRYPTO_ERROR + 80
+                    self.rx_next = self.rx[QUIC_APP].updated(cipher, Int(self.secret_c_next.unsafe_ptr()))
                 except:
                     return CRYPTO_ERROR + 80
         for level in range(3):
@@ -748,6 +895,18 @@ struct QuicConn(Movable):
 
     def stream_unsent(self, i: Int) -> Int:
         return self.streams[i].send.unsent()
+
+    def stream_unacked(self, i: Int) -> Int:
+        """Bytes written to stream `i` that the client hasn't acknowledged."""
+        return self.streams[i].send.end - self.streams[i].send.base
+
+    def has_client_requests(self) -> Bool:
+        """Whether any of the client's bidirectional streams is still here
+        (not yet over both ways and retired)."""
+        for i in range(len(self.streams)):
+            if (self.streams[i].id & 3) == 0:
+                return True
+        return False
 
     def stream_reset(mut self, i: Int, code: Int):
         """Abandon our side of stream `i` (RESET_STREAM with `code`): what
@@ -977,7 +1136,9 @@ struct QuicConn(Movable):
             if level == QUIC_INITIAL:
                 p[unsafe_offset=at + 1 + len(self.scid)] = 0  # no token
         else:
-            p[unsafe_offset=0] = UInt8(0x40 | (pn_len - 1))
+            if level == QUIC_APP:
+                self._maybe_update()
+            p[unsafe_offset=0] = UInt8(0x40 | (self.tx_phase << 2) | (pn_len - 1))
             _copy(dst + 1, Int(self.dcid.unsafe_ptr()), len(self.dcid))
         self.payload.clear()
         # What the packet carries (records, four Ints each): the
@@ -1067,6 +1228,8 @@ struct QuicConn(Movable):
             return 0
         _ = self.recovery.take_pn(space)
         self.recovery.on_packet_sent(space, pn, now, size, eliciting, items)
+        if level == QUIC_APP:
+            self.tx_phase_packets += 1
         return size
 
     def _close_frame(mut self, level: Int):
