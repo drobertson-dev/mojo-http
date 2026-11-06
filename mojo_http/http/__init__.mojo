@@ -23,3 +23,10 @@ from .server import (
     serve_tls,
 )
 from .websocket import WS_BINARY, WS_TEXT, WebSocket
+from mojo_http.tls.identity import (
+    CLIENT_AUTH_NONE,
+    CLIENT_AUTH_OPTIONAL,
+    CLIENT_AUTH_REQUIRED,
+    ClientAuth,
+    ClientCertificate,
+)

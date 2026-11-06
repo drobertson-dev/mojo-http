@@ -21,6 +21,7 @@ comptime HS_SERVER_HELLO = 2
 comptime HS_NEW_SESSION_TICKET = 4
 comptime HS_ENCRYPTED_EXTENSIONS = 8
 comptime HS_CERTIFICATE = 11
+comptime HS_CERTIFICATE_REQUEST = 13
 comptime HS_CERTIFICATE_VERIFY = 15
 comptime HS_FINISHED = 20
 comptime HS_KEY_UPDATE = 24
@@ -31,6 +32,7 @@ comptime EXT_SUPPORTED_GROUPS = 10
 comptime EXT_SIGNATURE_ALGORITHMS = 13
 comptime EXT_ALPN = 16
 comptime EXT_PRE_SHARED_KEY = 41
+comptime EXT_CERTIFICATE_AUTHORITIES = 47
 comptime EXT_EARLY_DATA = 42
 comptime EXT_SUPPORTED_VERSIONS = 43
 comptime EXT_COOKIE = 44
@@ -47,6 +49,7 @@ comptime GROUP_X25519MLKEM768 = 0x11EC
 
 # Signature schemes (RFC 8446 4.2.3)
 comptime SIG_ECDSA_SECP256R1_SHA256 = 0x0403
+comptime SIG_ECDSA_SECP384R1_SHA384 = 0x0503
 comptime SIG_RSA_PSS_RSAE_SHA256 = 0x0804
 comptime SIG_RSA_PSS_RSAE_SHA384 = 0x0805
 comptime SIG_RSA_PSS_RSAE_SHA512 = 0x0806
@@ -57,12 +60,20 @@ comptime ALERT_UNEXPECTED_MESSAGE = 10
 comptime ALERT_BAD_RECORD_MAC = 20
 comptime ALERT_RECORD_OVERFLOW = 22
 comptime ALERT_HANDSHAKE_FAILURE = 40
+comptime ALERT_BAD_CERTIFICATE = 42
+comptime ALERT_UNSUPPORTED_CERTIFICATE = 43
+comptime ALERT_CERTIFICATE_REVOKED = 44
+comptime ALERT_CERTIFICATE_EXPIRED = 45
+comptime ALERT_CERTIFICATE_UNKNOWN = 46
 comptime ALERT_ILLEGAL_PARAMETER = 47
+comptime ALERT_UNKNOWN_CA = 48
 comptime ALERT_DECODE_ERROR = 50
 comptime ALERT_DECRYPT_ERROR = 51
 comptime ALERT_PROTOCOL_VERSION = 70
 comptime ALERT_INTERNAL_ERROR = 80
 comptime ALERT_MISSING_EXTENSION = 109
+comptime ALERT_UNSUPPORTED_EXTENSION = 110
+comptime ALERT_CERTIFICATE_REQUIRED = 116
 comptime ALERT_NO_APPLICATION_PROTOCOL = 120
 
 comptime NEED_HELLO_RETRY = -1
@@ -735,16 +746,18 @@ def build_certificate(mut buf: ByteBuf, chain: List[List[UInt8]]):
 
 
 comptime _SERVER_VERIFY_CONTEXT = "TLS 1.3, server CertificateVerify"
+comptime _CLIENT_VERIFY_CONTEXT = "TLS 1.3, client CertificateVerify"
 
 
-def certificate_verify_input(dst: Int, transcript_hash: Int, hash_len: Int) -> Int:
-    """What the server signs (RFC 8446 4.4.3): 64 spaces, the context
-    string, a zero byte, the transcript hash. Its length (at most
-    64 + 33 + 1 + 48 = 146 bytes) in `dst`."""
+def certificate_verify_input(dst: Int, transcript_hash: Int, hash_len: Int, client: Bool = False) -> Int:
+    """What the server signs (RFC 8446 4.4.3), or with `client` what the
+    client does: 64 spaces, the context string, a zero byte, the
+    transcript hash. Its length (at most 64 + 33 + 1 + 48 = 146 bytes) in
+    `dst`."""
     var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
     for i in range(64):
         p[unsafe_offset=i] = 0x20
-    var ctx = _SERVER_VERIFY_CONTEXT.as_bytes()
+    var ctx = _CLIENT_VERIFY_CONTEXT.as_bytes() if client else _SERVER_VERIFY_CONTEXT.as_bytes()
     for i in range(len(ctx)):
         p[unsafe_offset=64 + i] = ctx[i]
     p[unsafe_offset=64 + len(ctx)] = 0
@@ -761,6 +774,36 @@ def build_certificate_verify(mut buf: ByteBuf, scheme: Int, sig: Int, sig_len: I
     _append_u16(buf, scheme)
     _append_u16(buf, sig_len)
     buf.append(sig, sig_len)
+
+
+comptime CLIENT_SIG_SCHEMES = "\x04\x03\x05\x03\x08\x04\x08\x05\x08\x06"
+"""The signature schemes a client's CertificateVerify may use, as a
+CertificateRequest lists them: ECDSA P-256 with SHA-256 and P-384 with
+SHA-384, RSA-PSS with SHA-256, -384 and -512."""
+
+
+def build_certificate_request(mut buf: ByteBuf, ca_names: List[UInt8]):
+    """CertificateRequest (RFC 8446 4.3.2) in the main handshake: an empty
+    context, signature_algorithms (CLIENT_SIG_SCHEMES) and, when
+    `ca_names` isn't empty, certificate_authorities with that list body (a
+    DistinguishedName for each root, without the list's length)."""
+    var sigs = CLIENT_SIG_SCHEMES.byte_length()
+    var exts_len = 4 + 2 + sigs
+    if len(ca_names) > 0:
+        exts_len += 4 + 2 + len(ca_names)
+    buf.append_byte(UInt8(HS_CERTIFICATE_REQUEST))
+    _append_u24(buf, 1 + 2 + exts_len)
+    buf.append_byte(0)  # certificate_request_context
+    _append_u16(buf, exts_len)
+    _append_u16(buf, EXT_SIGNATURE_ALGORITHMS)
+    _append_u16(buf, 2 + sigs)
+    _append_u16(buf, sigs)
+    buf.append_str(CLIENT_SIG_SCHEMES)
+    if len(ca_names) > 0:
+        _append_u16(buf, EXT_CERTIFICATE_AUTHORITIES)
+        _append_u16(buf, 2 + len(ca_names))
+        _append_u16(buf, len(ca_names))
+        buf.append(Int(ca_names.unsafe_ptr()), len(ca_names))
 
 
 def build_finished(mut buf: ByteBuf, verify_data: Int, n: Int):

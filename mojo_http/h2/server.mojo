@@ -527,6 +527,7 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
         r[].gen = c[].gen
         r[].tx = c[].tx
         r[].tx_state = c[].tx_state
+        r[].tls = c[].tls
         r[].peer = c[].peer
         r[].peer6 = c[].peer6
     else:

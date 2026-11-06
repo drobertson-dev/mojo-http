@@ -57,6 +57,7 @@ from mojo_http.tls.session import (
     QUIC_APP,
     QUIC_HANDSHAKE,
     QUIC_INITIAL,
+    quic_app_input_ok,
     quic_cipher,
     quic_crypto,
     quic_free,
@@ -593,6 +594,8 @@ struct QuicConn(Movable):
                 continue
             if not self.rx[level].ready():
                 continue  # keys not there yet, or already dropped
+            if level == QUIC_APP and not self.handshake_done and not quic_app_input_ok(self.tls):
+                continue  # a client asked for a certificate isn't authenticated yet (RFC 9001 5.7)
             var pn = 0
             var header_len = 0
             var largest = self.recovery.spaces[_space(level)].received.highest()

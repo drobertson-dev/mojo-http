@@ -24,8 +24,13 @@ The profile is mojo-native-http's (its docs/OUTBOUND.md):
   default), the chain only (VERIFY_CA), or neither (VERIFY_NONE, for
   PostgreSQL's sslmode=require: encrypted, the server unchecked). The
   CertificateVerify signature is checked in every case.
+- **Client certificates** (mutual TLS): a server's CertificateRequest is
+  answered with the session's `TlsIdentity` (Certificate, then a
+  CertificateVerify signed with a scheme the server listed: ECDSA P-256 or
+  P-384, RSA-PSS), or with an empty Certificate when there is none or no
+  scheme fits; the server then decides.
 - **Not supported** (the handshake fails): HelloRetryRequest, TLS 1.2,
-  client certificates, PSK and 0-RTT.
+  PSK and 0-RTT, a CertificateRequest after the handshake.
 - **Tickets:** checked for form and dropped, 32 at most.
 - **The end:** a TCP EOF without close_notify is truncation
   (ERR_TLS_TRUNCATED), which the caller reports.
@@ -33,11 +38,31 @@ The profile is mojo-native-http's (its docs/OUTBOUND.md):
 No alert is sent on a failure: the connection is closed. Temporaries live
 in the session, on the heap, not on the stack (C16)."""
 
+from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
 
-from .crypto import KEY_EC, KEY_RSA, NID_P256, NID_P384, HashState, PublicKey, ct_equal, random_bytes, sha256, sha384, wipe, x25519, x25519_public
+from .crypto import (
+    KEY_EC,
+    KEY_RSA,
+    MAX_SIGNATURE,
+    NID_P256,
+    NID_P384,
+    HashState,
+    PrivateKey,
+    PublicKey,
+    certificate_chain_der,
+    certificate_matches_key,
+    ct_equal,
+    random_bytes,
+    sha256,
+    sha384,
+    sha512,
+    wipe,
+    x25519,
+    x25519_public,
+)
 from .keys import MAX_HASH, KeySchedule, Suite, finished_key, finished_mac, next_traffic_secret, suite
 from .messages import (
     ALERT_CLOSE_NOTIFY,
@@ -45,10 +70,12 @@ from .messages import (
     EXT_EARLY_DATA,
     EXT_KEY_SHARE,
     EXT_SERVER_NAME,
+    EXT_SIGNATURE_ALGORITHMS,
     EXT_SUPPORTED_GROUPS,
     EXT_SUPPORTED_VERSIONS,
     GROUP_X25519,
     HS_CERTIFICATE,
+    HS_CERTIFICATE_REQUEST,
     HS_CERTIFICATE_VERIFY,
     HS_CLIENT_HELLO,
     HS_ENCRYPTED_EXTENSIONS,
@@ -57,12 +84,16 @@ from .messages import (
     HS_NEW_SESSION_TICKET,
     HS_SERVER_HELLO,
     SIG_ECDSA_SECP256R1_SHA256,
+    SIG_ECDSA_SECP384R1_SHA384,
     SIG_RSA_PSS_RSAE_SHA256,
     SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512,
     TLS13,
     _Reader,
     _append_u16,
     _append_u24,
+    build_certificate,
+    build_certificate_verify,
     build_finished,
     certificate_verify_input,
 )
@@ -86,8 +117,8 @@ comptime ERR_TLS_CERTIFICATE = 7201
 comptime ERR_TLS_TRUNCATED = 7202
 """The connection closed without close_notify."""
 
-comptime _SIG_ECDSA_SECP384R1_SHA384 = 0x0503
-comptime _HS_CERTIFICATE_REQUEST = 13
+comptime _SIG_ECDSA_SECP384R1_SHA384 = SIG_ECDSA_SECP384R1_SHA384
+comptime _ALERT_CERTIFICATE_REQUIRED = 116
 
 comptime _WAIT_SERVER_HELLO = 0
 comptime _WAIT_EXTENSIONS = 1
@@ -123,6 +154,87 @@ comptime VERIFY_NONE = 0
 """Neither: encrypted, but to whoever answered."""
 
 
+struct _Identity(Movable):
+    var refs: Atomic[Int]
+    var chain: List[List[UInt8]]
+    var key: PrivateKey
+    var kind: Int
+    var bits: Int
+
+    def __init__(out self, var chain: List[List[UInt8]], var key: PrivateKey, kind: Int, bits: Int):
+        self.refs = Atomic[Int](1)
+        self.chain = chain^
+        self.key = key^
+        self.kind = kind
+        self.bits = bits
+
+
+comptime _IdentityPtr = Pointer[_Identity, MutUntrackedOrigin]
+
+
+def _identity_retain(addr: Int):
+    if addr != 0:
+        _ = _IdentityPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+
+
+def _identity_release(addr: Int):
+    if addr == 0:
+        return
+    var p = _IdentityPtr(unsafe_from_address=addr)
+    if p[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+        p.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Identity].single()))
+
+
+struct TlsIdentity(ImplicitlyCopyable):
+    """A client certificate chain (leaf first) and its private key, which
+    a TLS client presents when a server asks (mutual TLS): ECDSA P-256 or
+    P-384, or RSA of 2048 bits or more. Empty (the default) for none.
+    Copies share it; it is freed with the last."""
+
+    var addr: Int
+    """The shared `_Identity`, or 0."""
+
+    def __init__(out self):
+        self.addr = 0
+
+    def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan) raises:
+        """From PEM text; raises if the key doesn't match the (first)
+        certificate or isn't a kind a TLS 1.3 client signs with."""
+        var chain = certificate_chain_der(cert_pem)
+        var key = PrivateKey(key_pem)
+        if not certificate_matches_key(cert_pem, key):
+            raise Error("the client key doesn't match the (first) client certificate")
+        var kind = key.kind()
+        var bits = key.bits()
+        if not ((kind == KEY_EC and (bits == 256 or bits == 384)) or (kind == KEY_RSA and bits >= 2048)):
+            raise Error("unsupported client key: use ECDSA P-256 or P-384, or RSA of 2048 bits or more")
+        var mem = alloc(Layout[_Identity].single())
+        mem.unsafe_ptr().unsafe_write(_Identity(chain^, key^, kind, bits))
+        self.addr = Int(mem^.unsafe_leak())
+
+    @staticmethod
+    def from_files(cert_file: String, key_file: String) raises -> TlsIdentity:
+        """From a PEM certificate file and a PEM (unencrypted) key file."""
+        var cert: String
+        var key: String
+        with open(cert_file, "r") as f:
+            cert = f.read()
+        with open(key_file, "r") as f:
+            key = f.read()
+        return TlsIdentity(cert, key)
+
+    def __init__(out self, *, copy: Self):
+        self.addr = copy.addr
+        _identity_retain(self.addr)
+
+    def __deinit__(deinit self):
+        _identity_release(self.addr)
+
+    def present(self) -> Bool:
+        return self.addr != 0
+
+
 struct TlsClient(Movable):
     var state: Int
     var code: Int
@@ -156,8 +268,17 @@ struct TlsClient(Movable):
     var alpn: String
     """The application protocol offered ("" for none)."""
     var verify: Int
+    var identity: Int
+    """The `_Identity` presented if the server asks (a reference held), or
+    0."""
+    var cert_requested: Bool
+    """The server sent a CertificateRequest."""
+    var cert_scheme: Int
+    """The scheme our CertificateVerify uses (0: an empty Certificate)."""
+    var client_app: Array[UInt8, MAX_HASH]
+    """Our application secret, while our last flight is put together."""
 
-    def __init__(out self, store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL):
+    def __init__(out self, store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL, identity: Int = 0):
         self.state = _WAIT_SERVER_HELLO
         self.code = 0
         self.why = String()
@@ -185,8 +306,15 @@ struct TlsClient(Movable):
         self.tickets = 0
         self.alpn = alpn.copy()
         self.verify = verify
+        self.identity = identity
+        _identity_retain(identity)
+        self.cert_requested = False
+        self.cert_scheme = 0
+        self.client_app = Array[UInt8, MAX_HASH](fill=0)
 
     def __deinit__(deinit self):
+        _identity_release(self.identity)
+        wipe(Int(self.client_app.unsafe_ptr()), MAX_HASH)
         if self.peer_key != 0:
             _ = PublicKey(owned_pkey=self.peer_key)  # frees it
         wipe(Int(self.private_key.unsafe_ptr()), 32)
@@ -234,13 +362,17 @@ def _bad(t: _Ptr, what: StaticString) -> Bool:
 # --------------------------------------------------------------------------
 
 
-def tls_client_new(store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL) -> Int:
+def tls_client_new(
+    store: Int, host: String, var ip: List[UInt8], alpn: String = "http/1.1", verify: Int = VERIFY_FULL, identity: Int = 0
+) -> Int:
     """A session to `host` (a DNS name, or an IP literal whose bytes are
     `ip`) verified against `store` as `verify` says, offering `alpn` ("" for
-    no ALPN), its ClientHello queued: its address, to free with
-    `tls_client_free`. Check `tls_code` (entropy can fail)."""
+    no ALPN), presenting the TlsIdentity whose `addr` is `identity` if the
+    server asks for a certificate (0: none), its ClientHello queued: its
+    address, to free with `tls_client_free`. Check `tls_code` (entropy can
+    fail)."""
     var mem = alloc(Layout[TlsClient].single())
-    mem.unsafe_ptr().unsafe_write(TlsClient(store, host, ip^, alpn, verify))
+    mem.unsafe_ptr().unsafe_write(TlsClient(store, host, ip^, alpn, verify, identity))
     var addr = Int(mem^.unsafe_leak())
     _ = _hello(_tls(addr))
     return addr
@@ -582,9 +714,105 @@ def _verify(t: _Ptr, m: Int, n: Int) -> Bool:
     return True
 
 
+def _cert_request(t: _Ptr, m: Int, n: Int) -> Bool:
+    """CertificateRequest (RFC 8446 4.3.2), before the server's
+    Certificate: an empty context (the main handshake's), and
+    signature_algorithms, from which our CertificateVerify's scheme is
+    chosen (none fitting our key: we'll send an empty Certificate). Other
+    extensions (certificate_authorities, oid_filters) are ignored."""
+    if t[].cert_requested:
+        return _bad(t, "a second CertificateRequest")
+    var r = _Reader(m, 4, n)
+    var context = r.sub(1)
+    var exts = r.sub(2)
+    if not r.done() or context.end != context.pos:
+        return _bad(t, "a malformed CertificateRequest")
+    var seen = List[Int]()
+    var sigs = False
+    var scheme = 0
+    while exts.ok and exts.pos < exts.end:
+        var kind = exts.u16()
+        var e = exts.sub(2)
+        for k in seen:
+            if k == kind:
+                return _bad(t, "a repeated extension in CertificateRequest")
+        seen.append(kind)
+        if kind == EXT_SIGNATURE_ALGORITHMS:
+            var list = e.sub(2)
+            if not e.done() or (list.end - list.pos) % 2 != 0 or list.end == list.pos:
+                return _bad(t, "a malformed CertificateRequest")
+            sigs = True
+            var best = 99
+            while list.ok and list.pos < list.end:
+                var offered = list.u16()
+                var rank = _scheme_rank(t[].identity, offered)
+                if rank < best:
+                    best = rank
+                    scheme = offered
+        elif not e.ok:
+            return _bad(t, "a malformed CertificateRequest")
+    if not exts.ok or not sigs:
+        return _bad(t, "a CertificateRequest without signature_algorithms")
+    if not t[].transcript.update(m, n):
+        return _bad(t, "TLS hashing failed")
+    t[].cert_requested = True
+    t[].cert_scheme = scheme
+    return True
+
+
+def _scheme_rank(identity: Int, scheme: Int) -> Int:
+    """How well `scheme` suits our key (lower is better), 99 if not at
+    all: the key's own hash for ECDSA, RSA-PSS with SHA-256 first."""
+    if identity == 0:
+        return 99
+    var id = _IdentityPtr(unsafe_from_address=identity)
+    if id[].kind == KEY_EC:
+        if id[].bits == 256 and scheme == SIG_ECDSA_SECP256R1_SHA256:
+            return 0
+        if id[].bits == 384 and scheme == SIG_ECDSA_SECP384R1_SHA384:
+            return 0
+        return 99
+    if scheme == SIG_RSA_PSS_RSAE_SHA256:
+        return 0
+    if scheme == SIG_RSA_PSS_RSAE_SHA384:
+        return 1
+    return 2 if scheme == SIG_RSA_PSS_RSAE_SHA512 else 99
+
+
+def _client_auth_flight(t: _Ptr, mut flight: ByteBuf) -> Bool:
+    """Our Certificate, and CertificateVerify when we sign, into `flight`
+    and the transcript (after the server's Finished, before ours)."""
+    var mark = flight.end
+    if t[].cert_scheme == 0:
+        build_certificate(flight, List[List[UInt8]]())  # none to send
+        return t[].transcript.update(flight.ptr() + mark, flight.end - mark)
+    var id = _IdentityPtr(unsafe_from_address=t[].identity)
+    build_certificate(flight, id[].chain)
+    if not t[].transcript.update(flight.ptr() + mark, flight.end - mark):
+        return False
+    var s = t[].s
+    if t[].transcript.current(_at(t[].h)) != s.hash_len:
+        return False
+    var scheme = t[].cert_scheme
+    var k = certificate_verify_input(Int(t[].content.unsafe_ptr()), _at(t[].h), s.hash_len, client=True)
+    var digest = sha256()
+    if scheme == SIG_ECDSA_SECP384R1_SHA384 or scheme == SIG_RSA_PSS_RSAE_SHA384:
+        digest = sha384()
+    elif scheme == SIG_RSA_PSS_RSAE_SHA512:
+        digest = sha512()
+    var sig = List[UInt8](length=MAX_SIGNATURE, fill=0)
+    var sig_len = id[].key.sign(digest, id[].kind == KEY_RSA, Int(t[].content.unsafe_ptr()), k, Int(sig.unsafe_ptr()), len(sig))
+    if sig_len <= 0:
+        return False
+    mark = flight.end
+    build_certificate_verify(flight, scheme, Int(sig.unsafe_ptr()), sig_len)
+    _ = sig^
+    return t[].transcript.update(flight.ptr() + mark, flight.end - mark)
+
+
 def _finished(t: _Ptr, m: Int, n: Int) -> Bool:
-    """The server's Finished (RFC 8446 4.4.4); then ours, and the
-    application keys."""
+    """The server's Finished (RFC 8446 4.4.4); then our flight (our
+    certificate if asked, and Finished), and the application keys."""
     var s = t[].s
     if n != 4 + s.hash_len:
         return _bad(t, "a malformed Finished")
@@ -595,19 +823,33 @@ def _finished(t: _Ptr, m: Int, n: Int) -> Bool:
         return _bad(t, "TLS hashing failed")
     if not ct_equal(_at(t[].mac), m + 4, s.hash_len):
         return _bad(t, "the server's Finished doesn't verify")
+    # The application secrets come from the transcript up to the server's
+    # Finished; our Finished covers our certificate too.
     ok = t[].transcript.update(m, n) and t[].transcript.current(_at(t[].h)) == s.hash_len
     ok = ok and finished_key(s, _at(t[].client_secret), _at(t[].fkey))
-    ok = ok and finished_mac(s, _at(t[].fkey), _at(t[].h), _at(t[].mac))
-    var fin = ByteBuf(64)
-    build_finished(fin, _at(t[].mac), s.hash_len)
-    t[].tx.append_str(_CCS_RECORD)
-    ok = ok and t[].write.seal(t[].tx, CT_HANDSHAKE, fin.read_ptr(), fin.readable())
-    _ = fin^
     ok = ok and t[].ks.to_master()
     ok = ok and t[].ks.derive(_at(t[].server_secret), "s ap traffic", _at(t[].h))
-    ok = ok and t[].ks.derive(_at(t[].client_secret), "c ap traffic", _at(t[].h))
+    ok = ok and t[].ks.derive(_at(t[].client_app), "c ap traffic", _at(t[].h))
     t[].ks.wipe()
+    if not ok:
+        return _bad(t, "the TLS key schedule failed")
+    var flight = ByteBuf(4096)
+    if t[].cert_requested and not _client_auth_flight(t, flight):
+        return _bad(t, "signing our CertificateVerify failed")
+    ok = t[].transcript.current(_at(t[].h)) == s.hash_len
+    ok = ok and finished_mac(s, _at(t[].fkey), _at(t[].h), _at(t[].mac))
+    build_finished(flight, _at(t[].mac), s.hash_len)
+    t[].tx.append_str(_CCS_RECORD)
+    var done = 0
+    while ok and done < flight.readable():
+        var k = min(flight.readable() - done, MAX_PLAINTEXT)
+        ok = t[].write.seal(t[].tx, CT_HANDSHAKE, flight.read_ptr() + done, k)
+        done += k
+    _ = flight^
     wipe(_at(t[].fkey), MAX_HASH)
+    for i in range(MAX_HASH):
+        t[].client_secret[i] = t[].client_app[i]
+    wipe(_at(t[].client_app), MAX_HASH)
     ok = ok and t[].read.set(s, _at(t[].server_secret)) and t[].write.set(s, _at(t[].client_secret))
     if not ok:
         return _bad(t, "the TLS key schedule failed")
@@ -677,8 +919,8 @@ def _message(t: _Ptr, m: Int, n: Int) -> Bool:
         return _extensions(t, m, n)
     if st == _WAIT_CERTIFICATE and kind == HS_CERTIFICATE:
         return _certificate(t, m, n)
-    if st == _WAIT_CERTIFICATE and kind == _HS_CERTIFICATE_REQUEST:
-        return _bad(t, "the server asks for a client certificate, which this client doesn't send")
+    if st == _WAIT_CERTIFICATE and kind == HS_CERTIFICATE_REQUEST:
+        return _cert_request(t, m, n)
     if st == _WAIT_VERIFY and kind == HS_CERTIFICATE_VERIFY:
         return _verify(t, m, n)
     if st == _WAIT_FINISHED and kind == HS_FINISHED:
@@ -770,10 +1012,15 @@ def _record(t: _Ptr, mut dest: List[UInt8], mut filled: Int) -> Bool:
     elif kind == CT_ALERT:
         if count != 2:
             return _bad(t, "a malformed TLS alert")
-        if _byte(content + 1) == ALERT_CLOSE_NOTIFY and t[].state == _OPEN:
+        var alert = _byte(content + 1)
+        if alert == ALERT_CLOSE_NOTIFY and t[].state == _OPEN:
             t[].state = _CLOSED
+        elif alert == _ALERT_CERTIFICATE_REQUIRED:
+            return _fail(t, ERR_TLS_CLIENT, "the server requires a client certificate (TLS alert 116)")
+        elif t[].cert_requested and (alert == 42 or alert == 43 or alert == 44 or alert == 45 or alert == 48):
+            return _fail(t, ERR_TLS_CLIENT, String("the server refused our client certificate (TLS alert ", alert, ")"))
         else:
-            return _fail(t, ERR_TLS_CLIENT, String("the server sent TLS alert ", _byte(content + 1)))
+            return _fail(t, ERR_TLS_CLIENT, String("the server sent TLS alert ", alert))
     else:
         return _bad(t, "a TLS record of an unknown type")
     t[].rx.consume(HEADER_LEN + length)

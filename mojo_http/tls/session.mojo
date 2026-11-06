@@ -25,7 +25,28 @@ is checked, the key exchange is still fresh (psk_dhe_ke only), and the
 certificate and its signature are skipped. No 0-RTT, so no replay
 protection is needed.
 
-Not yet: 0-RTT, client certificates.
+Client certificates (mutual TLS, `TlsConfig.set_client_auth`): a full
+handshake's flight has a CertificateRequest after EncryptedExtensions, and
+the client answers with its own encrypted flight:
+
+    {Certificate, [CertificateVerify], Finished}
+
+Its chain is verified against the client roots (x509.mojo), its
+CertificateVerify against the chain's key; an empty Certificate is taken
+when they are optional and refused (certificate_required) when they are
+required. The client's Finished, and so the resumption secret, cover its
+flight. A ticket carries the client's certificate (ticket.mojo); one
+without a certificate isn't taken when certificates are required (the
+client gets a full handshake instead), nor is one whose certificate has
+expired since.
+
+The certificate and key are swappable while the server runs
+(`TlsConfig.install`, for a rotation): each handshake takes a reference to
+the current `TlsCert` at its first ClientHello and lets it go once its
+flight is signed, so connections keep the certificate they started with
+and an old one is freed by the last handshake using it.
+
+Not yet: 0-RTT.
 
 Over QUIC (RFC 9001; `quic_session`) the same handshake runs without the
 record layer: QUIC hands in the client's CRYPTO bytes at each encryption
@@ -39,6 +60,7 @@ EncryptedExtensions. A ClientHello with a legacy_session_id is refused
 (RFC 9001 8.4: no middlebox compatibility mode).
 """
 
+from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
@@ -58,8 +80,11 @@ from .crypto import (
     KEY_EC,
     KEY_RSA,
     MAX_SIGNATURE,
+    NID_P256,
+    NID_P384,
     HashState,
     PrivateKey,
+    PublicKey,
     certificate_chain_der,
     certificate_matches_key,
     ct_equal,
@@ -80,8 +105,13 @@ from .keys import (
     next_traffic_secret,
     suite,
 )
+from .identity import CLIENT_AUTH_NONE, CLIENT_AUTH_OPTIONAL, CLIENT_AUTH_REQUIRED, ClientCertificate
 from .messages import (
+    ALERT_BAD_CERTIFICATE,
     ALERT_BAD_RECORD_MAC,
+    ALERT_CERTIFICATE_EXPIRED,
+    ALERT_CERTIFICATE_REQUIRED,
+    ALERT_CERTIFICATE_REVOKED,
     ALERT_CLOSE_NOTIFY,
     ALERT_DECODE_ERROR,
     ALERT_DECRYPT_ERROR,
@@ -92,18 +122,26 @@ from .messages import (
     ALERT_NO_APPLICATION_PROTOCOL,
     ALERT_RECORD_OVERFLOW,
     ALERT_UNEXPECTED_MESSAGE,
+    ALERT_UNKNOWN_CA,
+    ALERT_UNSUPPORTED_CERTIFICATE,
+    ALERT_UNSUPPORTED_EXTENSION,
+    HS_CERTIFICATE,
+    HS_CERTIFICATE_VERIFY,
     HS_CLIENT_HELLO,
     HS_FINISHED,
     HS_KEY_UPDATE,
     MAX_CLIENT_HELLO,
     NEED_HELLO_RETRY,
     SIG_ECDSA_SECP256R1_SHA256,
+    SIG_ECDSA_SECP384R1_SHA384,
     SIG_RSA_PSS_RSAE_SHA256,
     SIG_RSA_PSS_RSAE_SHA384,
     SIG_RSA_PSS_RSAE_SHA512,
     ClientHello,
     Negotiated,
+    _Reader,
     build_certificate,
+    build_certificate_request,
     build_certificate_verify,
     build_encrypted_extensions,
     build_finished,
@@ -121,7 +159,25 @@ from .messages import (
     OFFER_AES_256_GCM,
     OFFER_CHACHA20,
 )
-from .ticket import TICKET_LIFETIME, TICKET_MAX, TicketKey, now_seconds
+from .ticket import TICKET_CERT_MAX, TICKET_LIFETIME, TICKET_MAX, TicketKey, now_seconds
+from .x509 import (
+    X509_CERT_HAS_EXPIRED,
+    X509_CERT_REVOKED,
+    X509_CERT_SIGNATURE_FAILURE,
+    X509_CERT_UNTRUSTED,
+    X509_DEPTH_ZERO_SELF_SIGNED_CERT,
+    X509_INVALID_CA,
+    X509_INVALID_PURPOSE,
+    X509_SELF_SIGNED_CERT_IN_CHAIN,
+    X509_UNABLE_TO_GET_ISSUER_CERT,
+    X509_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+    X509_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+    TrustStore,
+    certificate_authorities,
+    certificate_current,
+    client_certificate_from_der,
+    verify_client_chain,
+)
 from .record import (
     CT_ALERT,
     CT_APPLICATION_DATA,
@@ -141,15 +197,96 @@ comptime H3_ALPN = "\x02h3"
 """HTTP/3's, for a QUIC listener's configuration (RFC 9114 3.1)."""
 
 
-struct TlsConfig(Movable):
-    """A listener's certificate chain, private key and settings, shared
-    read-only by its connections. The defaults are the recommended ones;
-    the other fields can be changed before the listener starts."""
+struct TlsCert(Movable):
+    """A certificate chain and its private key, as a server presents them:
+    on the heap, shared by its TlsConfigs and the handshakes using it, and
+    freed by the last of them to let go (`tls_cert_release`)."""
 
+    var refs: Atomic[Int]
     var chain: List[List[UInt8]]
     var key: PrivateKey
     var sig_scheme: Int
     var rsa_pss: Bool
+
+    def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan) raises:
+        """`cert_pem`: the leaf certificate, then any intermediates."""
+        self.refs = Atomic[Int](1)
+        self.chain = certificate_chain_der(cert_pem)
+        self.key = PrivateKey(key_pem)
+        if not certificate_matches_key(cert_pem, self.key):
+            raise Error("the private key doesn't match the (first) certificate")
+        var kind = self.key.kind()
+        if kind == KEY_EC and self.key.bits() == 256:
+            self.sig_scheme = SIG_ECDSA_SECP256R1_SHA256
+            self.rsa_pss = False
+        elif kind == KEY_RSA and 2048 <= self.key.bits() <= 8192:
+            self.sig_scheme = SIG_RSA_PSS_RSAE_SHA256
+            self.rsa_pss = True
+        else:
+            raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 to 8192 bits")
+
+
+comptime CertPtr = Pointer[TlsCert, MutUntrackedOrigin]
+
+
+def tls_cert_new(cert_pem: StringSpan, key_pem: StringSpan) raises -> Int:
+    """A TlsCert on the heap, with one reference (the caller's): its
+    address. Raises if the pair is unusable (see TlsCert)."""
+    var mem = alloc(Layout[TlsCert].single())
+    try:
+        mem.unsafe_ptr().unsafe_write(TlsCert(cert_pem, key_pem))
+    except e:
+        dealloc(mem^)
+        raise e^
+    return Int(mem^.unsafe_leak())
+
+
+def tls_cert_retain(addr: Int):
+    _ = CertPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+
+
+def tls_cert_release(addr: Int):
+    """Drop a reference; the last one frees the certificate."""
+    if addr == 0:
+        return
+    var c = CertPtr(unsafe_from_address=addr)
+    if c[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+        c.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[TlsCert].single()))
+
+
+@always_inline
+def _lock(mut a: Atomic[Int]):
+    while True:
+        var expected = 0
+        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+            return
+
+
+@always_inline
+def _unlock(mut a: Atomic[Int]):
+    a.store[ordering=Ordering.RELEASE](0)
+
+
+struct TlsConfig(Movable):
+    """A listener's certificate chain, private key and settings, shared by
+    its connections. The defaults are the recommended ones; the other
+    fields can be changed before the listener starts. The certificate can
+    be replaced while it runs (`reload`, `install`); nothing else can."""
+
+    var cert: Int
+    """The current TlsCert (its address), swapped under `lock`; this
+    config holds a reference to it."""
+    var lock: Atomic[Int]
+    var client_auth: Int
+    """CLIENT_AUTH_NONE (the default), _OPTIONAL or _REQUIRED
+    (`set_client_auth`)."""
+    var client_roots: Int
+    """The X509_STORE clients are verified against (0 without client
+    certificates)."""
+    var client_ca_names: List[UInt8]
+    """certificate_authorities' list for the CertificateRequest (empty: not
+    sent)."""
     var alpn: String
     """ProtocolNameList in wire format, most preferred first; empty: no
     ALPN (a client's list is ignored)."""
@@ -167,19 +304,11 @@ struct TlsConfig(Movable):
 
     def __init__(out self, cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan = HTTP11_ALPN) raises:
         """`cert_pem`: the leaf certificate, then any intermediates."""
-        self.chain = certificate_chain_der(cert_pem)
-        self.key = PrivateKey(key_pem)
-        if not certificate_matches_key(cert_pem, self.key):
-            raise Error("the private key doesn't match the (first) certificate")
-        var kind = self.key.kind()
-        if kind == KEY_EC and self.key.bits() == 256:
-            self.sig_scheme = SIG_ECDSA_SECP256R1_SHA256
-            self.rsa_pss = False
-        elif kind == KEY_RSA and 2048 <= self.key.bits() <= 8192:
-            self.sig_scheme = SIG_RSA_PSS_RSAE_SHA256
-            self.rsa_pss = True
-        else:
-            raise Error("unsupported key: use ECDSA P-256 or RSA of 2048 to 8192 bits")
+        self.cert = tls_cert_new(cert_pem, key_pem)
+        self.lock = Atomic[Int](0)
+        self.client_auth = CLIENT_AUTH_NONE
+        self.client_roots = 0
+        self.client_ca_names = List[UInt8]()
         self.alpn = String(alpn)
         self.tickets = TicketKey()
         self.groups = GroupPrefs.default()
@@ -188,8 +317,72 @@ struct TlsConfig(Movable):
         self.max_fragment = MAX_PLAINTEXT
         self.rekey_after = _REKEY_AFTER
 
+    def __deinit__(deinit self):
+        tls_cert_release(self.cert)
+        if self.client_roots != 0:
+            _ = TrustStore(adopt=self.client_roots)  # frees it
+
+    def set_client_auth(mut self, mode: Int, ca_pem: StringSpan, name_roots: Bool = True) raises:
+        """Ask clients for certificates (before the listener starts):
+        `mode` CLIENT_AUTH_OPTIONAL or _REQUIRED, verified against the
+        roots in `ca_pem`, which the CertificateRequest names (unless
+        `name_roots` is False). CLIENT_AUTH_NONE turns it off."""
+        if mode != CLIENT_AUTH_NONE and mode != CLIENT_AUTH_OPTIONAL and mode != CLIENT_AUTH_REQUIRED:
+            raise Error("client_auth: CLIENT_AUTH_NONE, _OPTIONAL or _REQUIRED")
+        if self.client_roots != 0:
+            _ = TrustStore(adopt=self.client_roots)
+            self.client_roots = 0
+        self.client_ca_names.clear()
+        self.client_auth = CLIENT_AUTH_NONE
+        if mode == CLIENT_AUTH_NONE:
+            return
+        var store = TrustStore(pem=ca_pem)
+        self.client_roots = store.retained()
+        if name_roots:
+            self.client_ca_names = certificate_authorities(ca_pem)
+        self.client_auth = mode
+
+    def acquire(mut self) -> Int:
+        """The current TlsCert, with a reference for the caller (a
+        handshake) to release."""
+        _lock(self.lock)
+        var c = self.cert
+        tls_cert_retain(c)
+        _unlock(self.lock)
+        return c
+
+    def install(mut self, cert: Int):
+        """Use the TlsCert at `cert` for new handshakes from now on (this
+        config takes its own reference). Handshakes under way keep theirs;
+        the previous certificate is freed once the last of them is done.
+        Safe while workers use the config."""
+        tls_cert_retain(cert)
+        _lock(self.lock)
+        var old = self.cert
+        self.cert = cert
+        _unlock(self.lock)
+        tls_cert_release(old)
+
+    def reload(mut self, cert_pem: StringSpan, key_pem: StringSpan) raises:
+        """`install` a new certificate chain and key; raises, changing
+        nothing, if they don't make a usable pair."""
+        var c = tls_cert_new(cert_pem, key_pem)
+        self.install(c)
+        tls_cert_release(c)
+
 
 comptime TlsConfigPtr = Pointer[TlsConfig, MutUntrackedOrigin]
+
+
+def tls_reload(configs: List[Int], cert_pem: StringSpan, key_pem: StringSpan) raises:
+    """Give every TlsConfig at `configs` (addresses; 0s skipped) the same
+    new certificate and key, or raise, changing none, if the pair is
+    unusable."""
+    var c = tls_cert_new(cert_pem, key_pem)
+    for addr in configs:
+        if addr != 0:
+            TlsConfigPtr(unsafe_from_address=addr)[].install(c)
+    tls_cert_release(c)
 
 comptime _WAIT_HELLO = 0
 comptime _WAIT_FINISHED = 1
@@ -198,6 +391,12 @@ comptime _PEER_CLOSED = 3
 comptime _FAILED = 4
 comptime _WAIT_HELLO2 = 5
 """After a HelloRetryRequest: waiting for the second ClientHello."""
+comptime _WAIT_CERT = 6
+"""After a CertificateRequest: waiting for the client's Certificate."""
+comptime _WAIT_CERT_VERIFY = 7
+"""After a client's (non-empty) Certificate: its CertificateVerify."""
+comptime _MAX_CLIENT_CHAIN = 16
+"""Certificates in a client's chain, at most."""
 
 comptime _TICKET_NONCE = "\x00"
 """Each connection gets one ticket, so its ticket_nonce is a constant."""
@@ -287,6 +486,21 @@ struct TlsConn(Movable):
     """Over QUIC, the client's transport parameters, as sent."""
     var server_hs: Array[UInt8, MAX_HASH]
     """Over QUIC, the server's handshake traffic secret."""
+    var cert: Int
+    """The TlsCert this handshake presents, held from the first ClientHello
+    until the flight is signed (then 0)."""
+    var cert_requested: Bool
+    """A CertificateRequest was sent: the client's flight has a
+    Certificate, and its Finished covers it."""
+    var peer_key: Int
+    """The client certificate's key (`EVP_PKEY`), from its Certificate to
+    its CertificateVerify."""
+    var peer_der: List[UInt8]
+    """The client's (verified) certificate, DER, or from the ticket a
+    resumed session came from; empty without one."""
+    var peer: ClientCertificate
+    var peer_read: Bool
+    """`peer` was read from `peer_der` (`tls_client_certificate`)."""
 
     def __init__(out self, config: Int):
         self.config = config
@@ -331,8 +545,17 @@ struct TlsConn(Movable):
         self.quic_params = List[UInt8]()
         self.peer_params = List[UInt8]()
         self.server_hs = Array[UInt8, MAX_HASH](fill=0)
+        self.cert = 0
+        self.cert_requested = False
+        self.peer_key = 0
+        self.peer_der = List[UInt8]()
+        self.peer = ClientCertificate()
+        self.peer_read = False
 
     def __deinit__(deinit self):
+        tls_cert_release(self.cert)
+        if self.peer_key != 0:
+            _ = PublicKey(owned_pkey=self.peer_key)  # frees it
         wipe(Int(self.client_secret.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.server_secret.unsafe_ptr()), MAX_HASH)
         wipe(Int(self.client_app.unsafe_ptr()), MAX_HASH)
@@ -479,22 +702,32 @@ def _find_ticket(
     mut psk_len: Int,
     mut suite_id: Int,
     mut offer: PskOffer,
+    mut client_cert: List[UInt8],
 ) -> Int:
     """The first offered ticket we can resume: one of ours, unexpired, for a
-    suite the client offers (`need_suite` after a HelloRetryRequest). Its
-    index, with its PSK, suite and binder; or -1."""
+    suite the client offers (`need_suite` after a HelloRetryRequest), and
+    when client certificates are required, carrying one that is still
+    valid. Its index, with its PSK, suite, binder and client certificate;
+    or -1."""
     if not ch.psk_dhe or ch.psk_identities_len == 0:
         return -1
     var now = now_seconds()
     var i = 0
     while i < _MAX_PSK_TRIED and psk_offer(msg, ch, i, offer):
         var id = 0
-        var n = cfg[].tickets.open(msg + offer.identity_off, offer.identity_len, now, id, psk_dst)
-        if n > 0 and _offered(ch, id) and (need_suite == 0 or id == need_suite) and n == suite(id).hash_len:
+        var n = cfg[].tickets.open(msg + offer.identity_off, offer.identity_len, now, id, psk_dst, client_cert)
+        var ok = n > 0 and _offered(ch, id) and (need_suite == 0 or id == need_suite) and n == suite(id).hash_len
+        if ok and len(client_cert) == 0:
+            ok = cfg[].client_auth != CLIENT_AUTH_REQUIRED  # it can't stand in for a certificate
+        elif ok:
+            ok = certificate_current(client_cert)  # not one that has expired since
+        if ok:
             psk_len = n
             suite_id = id
             return i
+        wipe(psk_dst, MAX_HASH)
         i += 1
+    client_cert.clear()
     return -1
 
 
@@ -528,6 +761,9 @@ def _handle_client_hello(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
 
 def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    if t[].cert == 0:
+        t[].cert = cfg[].acquire()  # kept across a HelloRetryRequest
+    var crt = CertPtr(unsafe_from_address=t[].cert)
     var second = t[].state == _WAIT_HELLO2
     var ch = ClientHello.empty()
     var code = parse_client_hello(msg, msg_len, ch)
@@ -551,7 +787,7 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         if not t[].hello1_psk and ch.psk_identities_len > 0:
             return ALERT_ILLEGAL_PARAMETER
     var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
-    code = negotiate(msg, ch, cfg[].sig_scheme, cfg[].alpn, chosen, cfg[].groups, cfg[].sig_mask)
+    code = negotiate(msg, ch, crt[].sig_scheme, cfg[].alpn, chosen, cfg[].groups, cfg[].sig_mask)
     if code != 0 and code != NEED_HELLO_RETRY:
         return code
     if t[].quic and chosen.alpn_len == 0:
@@ -565,7 +801,10 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     var psk_len = 0
     var ticket_suite = 0
     var offer = PskOffer(0, 0, 0, 0, 0)
-    var psk_index = _find_ticket(cfg, msg, ch, chosen.suite if second else 0, _arr(sc[].psk), psk_len, ticket_suite, offer)
+    var ticket_cert = List[UInt8]()
+    var psk_index = _find_ticket(
+        cfg, msg, ch, chosen.suite if second else 0, _arr(sc[].psk), psk_len, ticket_suite, offer, ticket_cert
+    )
     if psk_index >= 0:
         chosen.suite = ticket_suite
     if code == NEED_HELLO_RETRY:
@@ -599,6 +838,7 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         if code != 0:
             return code
         t[].resumed = True
+        t[].peer_der = ticket_cert^  # the identity the ticket's session had
     if not t[].transcript.update(msg, msg_len):
         return ALERT_INTERNAL_ERROR
     for i in range(chosen.alpn_len):
@@ -675,16 +915,22 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     )
     _transcript_add(t, flight, 0)
     var mark = flight.end
+    if not t[].resumed and cfg[].client_auth != CLIENT_AUTH_NONE:
+        # Not when resuming (RFC 8446 4.3.2): the ticket has the identity.
+        build_certificate_request(flight, cfg[].client_ca_names)
+        _transcript_add(t, flight, mark)
+        t[].cert_requested = True
+        mark = flight.end
     if not t[].resumed:
-        build_certificate(flight, cfg[].chain)
+        build_certificate(flight, crt[].chain)
         _transcript_add(t, flight, mark)
         _ = t[].transcript.current(h)
         var content = Int(sc[].content.unsafe_ptr())
         var n = certificate_verify_input(content, h, s.hash_len)
         var sig = List[UInt8](length=MAX_SIGNATURE, fill=0)
-        var sig_len = cfg[].key.sign(
+        var sig_len = crt[].key.sign(
             _signature_digest(chosen.sig_scheme),
-            cfg[].rsa_pss,
+            crt[].rsa_pss,
             content,
             n,
             Int(sig.unsafe_ptr()),
@@ -696,6 +942,10 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         build_certificate_verify(flight, chosen.sig_scheme, Int(sig.unsafe_ptr()), sig_len)
         _ = sig^
         _transcript_add(t, flight, mark)
+    # The certificate is done with: a reload's old one can go once the
+    # handshakes that took it have got here.
+    tls_cert_release(t[].cert)
+    t[].cert = 0
     var fkey = _arr(sc[].fkey)
     var mac = _arr(sc[].mac)
     _ = t[].transcript.current(h)
@@ -720,38 +970,191 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
     ok = ok and t[].ks.derive(_arr(t[].client_app), "c ap traffic", h)
     ok = ok and t[].ks.derive(_arr(t[].server_secret), "s ap traffic", h)
     ok = ok and t[].ks.derive(_arr(t[].exporter), "exp master", h)
-    ok = ok and finished_key(s, _arr(t[].client_secret), fkey)
-    ok = ok and finished_mac(s, fkey, h, _arr(t[].expected_finished))
     ok = ok and (t[].quic or t[].write.set(s, _arr(t[].server_secret)))
+    if not ok:
+        return ALERT_INTERNAL_ERROR
+    if t[].cert_requested:
+        # The client's Finished will cover its Certificate and
+        # CertificateVerify: it and the resumption secret wait for them
+        # (`_expect_finished`), and so does the master secret.
+        t[].state = _WAIT_CERT
+        return 0
     # Without client certificates the client's Finished is known now, so the
     # resumption secret is too (RFC 8446 4.6.1); the ticket waits for it.
+    return _expect_finished(t)
+
+
+def _expect_finished(t: TlsPtr) -> Int:
+    """The client's Finished over the transcript so far, into
+    `expected_finished`, and the resumption PSK of the session it ends,
+    into `ticket_psk` (RFC 8446 4.4.4, 4.6.1); then the master secret goes,
+    and the Finished is next. 0, or the alert."""
+    var s = t[].s
+    var h = _arr(t[].scratch)
+    var buf = List[UInt8](length=MAX_HASH, fill=0)  # heap, not stack (C16)
+    var tmp = Int(buf.unsafe_ptr())
+    var ok = t[].transcript.current(h) == s.hash_len
+    ok = ok and finished_key(s, _arr(t[].client_secret), tmp)
+    ok = ok and finished_mac(s, tmp, h, _arr(t[].expected_finished))
     var fin = ByteBuf(4 + MAX_HASH)
     build_finished(fin, _arr(t[].expected_finished), s.hash_len)
     ok = ok and t[].transcript.current_with(fin.read_ptr(), fin.readable(), h) == s.hash_len
     _ = fin^
-    ok = ok and t[].ks.derive(server_hs, "res master", h)
-    ok = ok and hkdf_expand_label(
-        _arr(t[].ticket_psk), s.hash_len, s, server_hs, "resumption", Int(_TICKET_NONCE.ptr()), 1
-    )
+    ok = ok and t[].ks.derive(tmp, "res master", h)
+    ok = ok and hkdf_expand_label(_arr(t[].ticket_psk), s.hash_len, s, tmp, "resumption", Int(_TICKET_NONCE.ptr()), 1)
+    wipe(tmp, MAX_HASH)
+    wipe(h, MAX_HASH)
+    _ = buf^
+    t[].ks.wipe()
     if not ok:
         return ALERT_INTERNAL_ERROR
-    t[].ks.wipe()
     t[].state = _WAIT_FINISHED
     return 0
 
 
-def _send_ticket(t: TlsPtr) -> Bool:
-    """Queue a NewSessionTicket for the PSK in `ticket_psk`."""
+def _x509_alert(code: Int) -> Int:
+    """The alert for a client chain that didn't verify (as OpenSSL and
+    BoringSSL choose them)."""
+    if (
+        code == X509_UNABLE_TO_GET_ISSUER_CERT
+        or code == X509_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        or code == X509_DEPTH_ZERO_SELF_SIGNED_CERT
+        or code == X509_SELF_SIGNED_CERT_IN_CHAIN
+        or code == X509_UNABLE_TO_VERIFY_LEAF_SIGNATURE
+        or code == X509_INVALID_CA
+        or code == X509_CERT_UNTRUSTED
+    ):
+        return ALERT_UNKNOWN_CA
+    if code == X509_CERT_HAS_EXPIRED:
+        return ALERT_CERTIFICATE_EXPIRED
+    if code == X509_CERT_REVOKED:
+        return ALERT_CERTIFICATE_REVOKED
+    if code == X509_INVALID_PURPOSE:
+        return ALERT_UNSUPPORTED_CERTIFICATE
+    if code == X509_CERT_SIGNATURE_FAILURE:
+        return ALERT_DECRYPT_ERROR
+    return ALERT_BAD_CERTIFICATE  # not yet valid, malformed, and the rest
+
+
+def _handle_client_certificate(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
+    """The client's Certificate (RFC 8446 4.4.2): our (empty) request
+    context, then its chain, each entry without extensions (ours asked for
+    none). Empty: taken if certificates are optional, else
+    certificate_required. Otherwise verified against the client roots."""
     var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
-    var ticket = List[UInt8](length=TICKET_MAX, fill=0)  # heap, not stack (C16)
-    var n = cfg[].tickets.seal(t[].s.id, now_seconds(), _arr(t[].ticket_psk), t[].s.hash_len, Int(ticket.unsafe_ptr()))
+    var r = _Reader(msg, 4, msg_len)
+    var context = r.sub(1)
+    var list_len = r.u24()
+    var at = r.take(list_len)
+    if not r.done():
+        return ALERT_DECODE_ERROR
+    if context.end != context.pos:
+        return ALERT_ILLEGAL_PARAMETER  # not the request's context
+    var entries = _Reader(msg, at, at + list_len)
+    var chain = List[List[UInt8]]()
+    while entries.ok and entries.pos < entries.end:
+        var k = entries.u24()
+        var der = entries.take(k)
+        var ext = entries.sub(2)
+        if not entries.ok or k == 0:
+            return ALERT_DECODE_ERROR
+        if ext.end != ext.pos:
+            return ALERT_UNSUPPORTED_EXTENSION  # none were requested
+        if len(chain) == _MAX_CLIENT_CHAIN:
+            return ALERT_BAD_CERTIFICATE
+        var cert = List[UInt8](length=k, fill=0)
+        unsafe_memcpy(
+            dest=cert.unsafe_ptr(),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=msg + der),
+            count=k,
+        )
+        chain.append(cert^)
+    if not entries.ok:
+        return ALERT_DECODE_ERROR
+    if len(chain) == 0:
+        if cfg[].client_auth == CLIENT_AUTH_REQUIRED:
+            return ALERT_CERTIFICATE_REQUIRED
+        if not t[].transcript.update(msg, msg_len):
+            return ALERT_INTERNAL_ERROR
+        return _expect_finished(t)  # no CertificateVerify then
+    var why = 0
+    var key = verify_client_chain(cfg[].client_roots, chain, why)
+    if key == 0:
+        return _x509_alert(why)
+    t[].peer_key = key
+    t[].peer_der = chain[0].copy()
+    if not t[].transcript.update(msg, msg_len):
+        return ALERT_INTERNAL_ERROR
+    t[].state = _WAIT_CERT_VERIFY
+    return 0
+
+
+def _handle_client_verify(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
+    """The client's CertificateVerify (RFC 8446 4.4.3): its certificate's
+    key signed the transcript so far, with a scheme the CertificateRequest
+    listed and that fits the key."""
+    var r = _Reader(msg, 4, msg_len)
+    var scheme = r.u16()
+    var sig = r.sub(2)
+    if not r.done():
+        return ALERT_DECODE_ERROR
+    var key = PublicKey(owned_pkey=t[].peer_key)
+    t[].peer_key = 0
+    var rsa = scheme == SIG_RSA_PSS_RSAE_SHA256 or scheme == SIG_RSA_PSS_RSAE_SHA384 or scheme == SIG_RSA_PSS_RSAE_SHA512
+    var fits: Bool
+    if scheme == SIG_ECDSA_SECP256R1_SHA256:
+        fits = key.kind() == KEY_EC and key.curve() == NID_P256
+    elif scheme == SIG_ECDSA_SECP384R1_SHA384:
+        fits = key.kind() == KEY_EC and key.curve() == NID_P384
+    elif rsa:
+        fits = key.kind() == KEY_RSA
+    else:
+        return ALERT_ILLEGAL_PARAMETER  # not a scheme we asked for
+    if not fits:
+        return ALERT_ILLEGAL_PARAMETER  # the scheme doesn't fit the key
+    if rsa and key.bits() < 2048:
+        return ALERT_BAD_CERTIFICATE
+    var h = _arr(t[].scratch)
+    if t[].transcript.current(h) != t[].s.hash_len:
+        return ALERT_INTERNAL_ERROR
+    var content = List[UInt8](length=160, fill=0)  # heap, not stack (C16)
+    var n = certificate_verify_input(Int(content.unsafe_ptr()), h, t[].s.hash_len, client=True)
+    var digest = _signature_digest(scheme) if rsa else (sha384() if scheme == SIG_ECDSA_SECP384R1_SHA384 else sha256())
+    var good = key.verify(digest, rsa, Int(content.unsafe_ptr()), n, msg + sig.pos, sig.end - sig.pos)
+    _ = content^
+    if not good:
+        return ALERT_DECRYPT_ERROR
+    if not t[].transcript.update(msg, msg_len):
+        return ALERT_INTERNAL_ERROR
+    return _expect_finished(t)
+
+
+def _send_ticket(t: TlsPtr) -> Bool:
+    """Queue a NewSessionTicket for the PSK in `ticket_psk`, carrying the
+    client's certificate if it sent one. None if that certificate is too
+    large for a ticket: resuming without it would lose the identity."""
+    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    var cert_len = len(t[].peer_der)
+    if cert_len > TICKET_CERT_MAX:
+        wipe(_arr(t[].ticket_psk), MAX_HASH)
+        return True
+    var ticket = List[UInt8](length=TICKET_MAX + cert_len, fill=0)  # heap, not stack (C16)
+    var n = cfg[].tickets.seal(
+        t[].s.id,
+        now_seconds(),
+        _arr(t[].ticket_psk),
+        t[].s.hash_len,
+        Int(ticket.unsafe_ptr()),
+        Int(t[].peer_der.unsafe_ptr()),
+        cert_len,
+    )
     wipe(_arr(t[].ticket_psk), MAX_HASH)
     var rnd = List[UInt8](length=5, fill=0)
     var ok = n > 0 and random_bytes(Int(rnd.unsafe_ptr()), 5)
     if ok:
         var add = Int(rnd[0]) << 24 | Int(rnd[1]) << 16 | Int(rnd[2]) << 8 | Int(rnd[3])
         var grease = 0x0A0A + 0x1010 * (Int(rnd[4]) & 15)  # RFC 8701
-        var nst = ByteBuf(TICKET_MAX + 32)
+        var nst = ByteBuf(TICKET_MAX + cert_len + 32)
         build_new_session_ticket(
             nst, TICKET_LIFETIME, add, Int(_TICKET_NONCE.ptr()), 1, Int(ticket.unsafe_ptr()), n, grease
         )
@@ -811,12 +1214,30 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     return 0 if ok else ALERT_INTERNAL_ERROR
 
 
+def _client_auth(t: TlsPtr) -> Int:
+    return TlsConfigPtr(unsafe_from_address=t[].config)[].client_auth
+
+
+@always_inline
+def _client_flight(t: TlsPtr) -> Bool:
+    """Waiting for the client's second flight (its Finished, and its
+    certificate before that if asked)."""
+    var st = t[].state
+    return st == _WAIT_FINISHED or st == _WAIT_CERT or st == _WAIT_CERT_VERIFY
+
+
 def _handle_handshake(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var kind = _byte(msg)
     if (t[].state == _WAIT_HELLO or t[].state == _WAIT_HELLO2) and kind == HS_CLIENT_HELLO:
         return _handle_client_hello(t, msg, msg_len)
     if t[].state == _WAIT_FINISHED and kind == HS_FINISHED:
         return _handle_finished(t, msg, msg_len)
+    if t[].state == _WAIT_CERT and kind == HS_CERTIFICATE:
+        return _handle_client_certificate(t, msg, msg_len)
+    if t[].state == _WAIT_CERT_VERIFY and kind == HS_CERTIFICATE_VERIFY:
+        return _handle_client_verify(t, msg, msg_len)
+    if t[].state == _WAIT_CERT and kind == HS_FINISHED:
+        return ALERT_CERTIFICATE_REQUIRED if _client_auth(t) == CLIENT_AUTH_REQUIRED else ALERT_UNEXPECTED_MESSAGE
     if t[].state == _OPEN and kind == HS_KEY_UPDATE and not t[].quic:
         return _handle_key_update(t, msg, msg_len)  # QUIC has its own (RFC 9001 6)
     return ALERT_UNEXPECTED_MESSAGE
@@ -843,7 +1264,9 @@ def _handshake_bytes(t: TlsPtr, data: Int, n: Int) -> Int:
         t[].hs.consume(msg_len)
         if t[].state != before:
             t[].idle = 0  # the handshake moved on
-        var key_change = t[].state != before or kind == HS_KEY_UPDATE
+        # The messages a key change follows end their record (a client's
+        # Certificate and CertificateVerify don't).
+        var key_change = kind == HS_CLIENT_HELLO or kind == HS_FINISHED or kind == HS_KEY_UPDATE
         if key_change and t[].hs.readable() > 0:
             return ALERT_UNEXPECTED_MESSAGE  # a key change ends its record (RFC 8446 5.1)
     return 0
@@ -888,14 +1311,14 @@ def _process_record(t: TlsPtr) -> Int:
         # complete ClientHello to the client's Finished, however many and
         # even inside a fragmented handshake message (RFC 8446 5); a long
         # run of them is refused (`_no_progress`).
-        var expected = t[].state == _WAIT_FINISHED or t[].state == _WAIT_HELLO2
+        var expected = _client_flight(t) or t[].state == _WAIT_HELLO2
         if not expected or length != 1 or _byte(content) != 1 or not _no_progress(t):
             return -ALERT_UNEXPECTED_MESSAGE
         t[].rx.consume(HEADER_LEN + length)
         return 1
     if outer == CT_APPLICATION_DATA and t[].early_skip > 0 and t[].state == _WAIT_HELLO2:
         return _skip_early(t, length)  # 0-RTT data after a HelloRetryRequest
-    if outer == CT_ALERT and (not t[].read.active() or t[].state == _WAIT_FINISHED):
+    if outer == CT_ALERT and (not t[].read.active() or _client_flight(t)):
         # A plaintext alert: a client that can't (or won't) use our keys
         # aborts this way during the handshake.
         content_type = CT_ALERT
@@ -1133,6 +1556,25 @@ def tls_group(state: Int) -> Int:
     return _tls(state)[].group
 
 
+def tls_client_certificate(state: Int) -> ClientCertificate:
+    """The certificate the client authenticated with (or the one of the
+    session it resumed), once the handshake is done; else empty. Read from
+    its DER the first time it's asked for. 0 (no TLS) is empty too."""
+    if state == 0 or not tls_is_open(state):
+        return ClientCertificate()
+    var t = _tls(state)
+    if not t[].peer_read:
+        if len(t[].peer_der) > 0:
+            t[].peer = client_certificate_from_der(t[].peer_der)
+        t[].peer_read = True
+    return t[].peer.copy()
+
+
+def tls_cert_requested(state: Int) -> Bool:
+    """Whether the handshake asked the client for a certificate."""
+    return _tls(state)[].cert_requested
+
+
 def tls_hello_retried(state: Int) -> Bool:
     """Whether the handshake needed a HelloRetryRequest."""
     return _tls(state)[].retried
@@ -1243,7 +1685,7 @@ def _quic_level(t: TlsPtr) -> Int:
     """The level the client's next handshake bytes belong to."""
     if t[].state == _WAIT_HELLO or t[].state == _WAIT_HELLO2:
         return QUIC_INITIAL
-    if t[].state == _WAIT_FINISHED:
+    if _client_flight(t):
         return QUIC_HANDSHAKE
     return QUIC_APP
 
@@ -1283,15 +1725,15 @@ def quic_secrets(state: Int, level: Int, client_dst: Int, server_dst: Int) -> In
     var t = _tls(state)
     var n = t[].s.hash_len
     var client: Int
-    if level == QUIC_HANDSHAKE and t[].state == _WAIT_FINISHED:
+    if level == QUIC_HANDSHAKE and _client_flight(t):
         client = _arr(t[].client_secret)
         unsafe_memcpy(
             dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=server_dst),
             src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=_arr(t[].server_hs)),
             count=n,
         )
-    elif level == QUIC_APP and (t[].state == _WAIT_FINISHED or t[].state == _OPEN):
-        client = _arr(t[].client_app) if t[].state == _WAIT_FINISHED else _arr(t[].client_secret)
+    elif level == QUIC_APP and (_client_flight(t) or t[].state == _OPEN):
+        client = _arr(t[].client_app) if _client_flight(t) else _arr(t[].client_secret)
         unsafe_memcpy(
             dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=server_dst),
             src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=_arr(t[].server_secret)),
@@ -1315,6 +1757,15 @@ def quic_cipher(state: Int) -> Int:
 def quic_handshake_done(state: Int) -> Bool:
     """The client's Finished arrived and checked out."""
     return _tls(state)[].state == _OPEN
+
+
+def quic_app_input_ok(state: Int) -> Bool:
+    """Whether the client's 1-RTT packets may be processed yet. Not before
+    the handshake is done when the client was asked for a certificate:
+    until its CertificateVerify and Finished have checked out, it is not
+    authenticated (RFC 9001 5.7)."""
+    var t = _tls(state)
+    return t[].state == _OPEN or not t[].cert_requested
 
 
 def quic_peer_params(state: Int) -> List[UInt8]:

@@ -307,6 +307,7 @@ def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
         addr = Int(mem^.unsafe_leak())
     var sc = _conn(addr)
     sc[].h3 = hs
+    sc[].tls = QuicPtr(unsafe_from_address=H3StreamPtr(unsafe_from_address=hs)[].quic)[].tls  # its TLS session
     sc[].inbuf.clear()
     sc[].head.reset()
     sc[].resp_headers.clear()

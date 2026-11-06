@@ -94,6 +94,8 @@ from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
+from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
+from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -380,6 +382,9 @@ struct ServerCtx(Movable):
     """Those tasks, once running, for the grace period's end to cancel."""
     var background_cancelled: Bool
     """The grace period ended: work that starts later starts cancelled."""
+    var client_cert: def(Int) thin -> ClientCertificate
+    """A TLS session's client certificate (`Request.client_certificate`):
+    only `start_tls` sets a real one, as for `_tls_free`."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -410,6 +415,7 @@ struct ServerCtx(Movable):
         self.ctl_pool = 0
         self.app_drop = _no_app_drop
         self.response_hook = _no_hook
+        self.client_cert = no_client_certificate
         self.stats = 0
         self.conn_cap = 0
         self.slot_wait = WaitToken(0, 0, 0)
@@ -596,6 +602,10 @@ struct Conn(Movable):
     var ws: Int
     """The request's WebSocket state once its handler accepted one, else 0
     (`websocket.mojo`)."""
+    var tls: Int
+    """The TLS session the request came over (its address: the
+    connection's `tx_state` over TCP, the QUIC connection's over HTTP/3),
+    or 0 without TLS."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -677,6 +687,7 @@ struct Conn(Movable):
         self.head_made = False
         self.alt_svc_sent = False
         self.ws = 0
+        self.tls = tx_state
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -1010,6 +1021,18 @@ struct Request(TrivialRegisterPassable):
     def _peer(self) -> Int:
         var a = self._c()
         return _conn(a)[].peer if a != 0 else 0
+
+    def client_certificate(self) -> ClientCertificate:
+        """The certificate the client authenticated with over TLS (mutual
+        TLS: `start_tls`'s `client_auth`), verified against the server's
+        client roots; empty (`present()` False) without one, without TLS,
+        and after the request. A session resumed from a ticket has the
+        certificate of the handshake that issued it. HTTP/1.1, HTTP/2 and
+        HTTP/3 alike."""
+        var a = self._c()
+        if a == 0 or _conn(a)[].tls == 0:
+            return ClientCertificate()
+        return _ctx(_conn(a)[].ctx)[].client_cert(_conn(a)[].tls)
 
     def is_live(self) -> Bool:
         """Whether the request is still in progress (this handle valid)."""
@@ -2962,6 +2985,8 @@ struct _ServeArgs(Movable):
     var h3_token_key: List[UInt8]
     """The key of every worker's QUIC address tokens (mojo_http/quic/token.mojo):
     one per server, so a token one worker gave works on another's."""
+    var client_cert: def(Int) thin -> ClientCertificate
+    """For each worker's `ServerCtx.client_cert`."""
 
     def __init__(
         out self,
@@ -3005,6 +3030,7 @@ struct _ServeArgs(Movable):
         self.h3_port = 0
         self.h3_start = _no_h3_start
         self.h3_token_key = List[UInt8]()
+        self.client_cert = no_client_certificate
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -3048,6 +3074,7 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     cx[].ctl_pool = a[].pools + worker * size_of[_CtlPool]()
     cx[].stats = a[].stats + worker * size_of[_Stats]()
     cx[].response_hook = a[].response_hook
+    cx[].client_cert = a[].client_cert
     var cap = a[].config.max_connections
     if cap > 0:
         cx[].conn_cap = max(1, (cap + a[].workers - 1) // a[].workers)
@@ -3510,6 +3537,8 @@ struct HttpServer(Movable):
     never use TLS don't link the TLS code or AWS-LC."""
     var _h3_tls: Int
     """HTTP/3's TlsConfig (`config.h3`), or 0; freed as `_tls` is."""
+    var _tls_reload: def(Int, Int, StringSpan, StringSpan) raises thin -> None
+    """`reload_tls`'s work (set by `start_tls`, as `_tls_free` is)."""
 
     def __init__(
         out self,
@@ -3530,6 +3559,7 @@ struct HttpServer(Movable):
         self._tls = tls
         self._tls_free = tls_free
         self._h3_tls = 0
+        self._tls_reload = _no_tls_reload
 
     @staticmethod
     def start(
@@ -3588,8 +3618,9 @@ struct HttpServer(Movable):
         key_pem: StringSpan,
         workers: Int = 1,
         config: ServerConfig = ServerConfig.default(),
+        client_auth: ClientAuth = ClientAuth(),
     ) raises -> HttpServer:
-        return HttpServer.start_tls(FnApp(handler), host, port, cert_pem, key_pem, workers, config)
+        return HttpServer.start_tls(FnApp(handler), host, port, cert_pem, key_pem, workers, config, client_auth)
 
     @staticmethod
     def start_tls[A: App](
@@ -3600,29 +3631,24 @@ struct HttpServer(Movable):
         key_pem: StringSpan,
         workers: Int = 1,
         config: ServerConfig = ServerConfig.default(),
+        client_auth: ClientAuth = ClientAuth(),
     ) raises -> HttpServer:
         """Like `start`, over TLS 1.3 (mojo_http/tls): `cert_pem` holds the
         certificate chain (leaf first), `key_pem` its unencrypted private
         key (ECDSA P-256 or RSA). ALPN offers h2 (with `config.h2`) and
-        http/1.1."""
-        var mem = alloc(Layout[TlsConfig].single())
-        try:
-            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN))
-        except e:
-            dealloc(mem^)
-            raise e^
-        var tls = Int(mem^.unsafe_leak())
+        http/1.1. `client_auth` asks clients for certificates (mutual TLS:
+        `ClientAuth.required(ca_pem)` or `.optional(ca_pem)`), over every
+        protocol; handlers see them with `Request.client_certificate`.
+        `reload_tls` replaces the certificate while the server runs."""
+        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
         var h3_tls = 0
         if config.h3:
             # QUIC's own: ALPN h3 only (its TLS runs without records).
-            var m3 = alloc(Layout[TlsConfig].single())
             try:
-                m3.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H3_ALPN))
+                h3_tls = _tls_config_new(cert_pem, key_pem, H3_ALPN, client_auth)
             except e:
-                dealloc(m3^)
                 _free_tls_config(tls)
                 raise e^
-            h3_tls = Int(m3^.unsafe_leak())
         # One key for every worker's QUIC address tokens.
         var token_key = List[UInt8](length=TOKEN_KEY_LEN, fill=0)
         if config.h3 and not random_bytes(Int(token_key.unsafe_ptr()), TOKEN_KEY_LEN):
@@ -3640,9 +3666,11 @@ struct HttpServer(Movable):
             h3_tls=h3_tls,
             h3_start=_h3_start,
             h3_token_key=token_key,
+            client_cert=tls_client_certificate,
         )
         server._tls_free = _free_tls_config
         server._h3_tls = h3_tls
+        server._tls_reload = _reload_tls_configs
         return server^
 
     @staticmethod
@@ -3653,19 +3681,28 @@ struct HttpServer(Movable):
         cert_pem: StringSpan,
         key_pem: StringSpan,
         config: ServerConfig = ServerConfig.default(),
+        client_auth: ClientAuth = ClientAuth(),
     ) raises -> HttpServer:
-        """`start_driven` over TLS 1.3, with `start_tls`'s certificate and
-        key."""
-        var mem = alloc(Layout[TlsConfig].single())
-        try:
-            mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN))
-        except e:
-            dealloc(mem^)
-            raise e^
-        var tls = Int(mem^.unsafe_leak())
-        var server = HttpServer._start(app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True)
+        """`start_driven` over TLS 1.3, with `start_tls`'s certificate, key
+        and client certificates."""
+        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
+        var server = HttpServer._start(
+            app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate
+        )
         server._tls_free = _free_tls_config
+        server._tls_reload = _reload_tls_configs
         return server^
+
+    def reload_tls(self, cert_pem: StringSpan, key_pem: StringSpan) raises:
+        """Replace the certificate chain and key (as `start_tls` takes
+        them) while the server runs, HTTP/3's included: handshakes from now
+        on present the new ones; connections already open, and handshakes
+        already under way, keep theirs. Raises, changing nothing, if the
+        pair is unusable (a key that doesn't match, an unsupported kind),
+        or if the server isn't serving TLS. Safe from any thread."""
+        if self._tls == 0:
+            raise Error("reload_tls: this server isn't serving TLS")
+        self._tls_reload(self._tls, self._h3_tls, cert_pem, key_pem)
 
     @staticmethod
     def _start[A: App](
@@ -3680,6 +3717,7 @@ struct HttpServer(Movable):
         h3_tls: Int = 0,
         h3_start: def(Int, Int) thin -> None = _no_h3_start,
         h3_token_key: List[UInt8] = List[UInt8](),
+        client_cert: def(Int) thin -> ClientCertificate = no_client_certificate,
     ) raises -> HttpServer:
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
@@ -3703,6 +3741,7 @@ struct HttpServer(Movable):
             _ServeArgs(listener.fd, app_addr, apps^, _app_start[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
         )
         a.unsafe_ptr()[].response_hook = _on_response[A]
+        a.unsafe_ptr()[].client_cert = client_cert
         a.unsafe_ptr()[].own_fds = own_fds^
         if unix.byte_length() > 0 and getenv(LISTEN_FD_ENV).byte_length() == 0:
             a.unsafe_ptr()[].unix_path = String(unix)
@@ -3808,6 +3847,38 @@ def _no_tls_free(addr: Int):
     pass
 
 
+def _tls_config_new(cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan, client_auth: ClientAuth) raises -> Int:
+    """A TlsConfig on the heap (its address), asking for client
+    certificates as `client_auth` says."""
+    var mem = alloc(Layout[TlsConfig].single())
+    try:
+        mem.unsafe_ptr().unsafe_write(TlsConfig(cert_pem, key_pem, alpn))
+    except e:
+        dealloc(mem^)
+        raise e^
+    var addr = Int(mem^.unsafe_leak())
+    if client_auth.mode != CLIENT_AUTH_NONE:
+        try:
+            Pointer[TlsConfig, MutUntrackedOrigin](unsafe_from_address=addr)[].set_client_auth(
+                client_auth.mode, client_auth.ca_pem
+            )
+        except e:
+            _free_tls_config(addr)
+            raise e^
+    return addr
+
+
+def _reload_tls_configs(tls: Int, h3_tls: Int, cert_pem: StringSpan, key_pem: StringSpan) raises:
+    var configs = List[Int]()
+    configs.append(tls)
+    configs.append(h3_tls)
+    tls_reload(configs, cert_pem, key_pem)
+
+
+def _no_tls_reload(tls: Int, h3_tls: Int, cert_pem: StringSpan, key_pem: StringSpan) raises:
+    raise Error("reload_tls: this server isn't serving TLS")
+
+
 def _free_tls_config(addr: Int):
     var t = Pointer[TlsConfig, MutUntrackedOrigin](unsafe_from_address=addr)
     t.unsafe_deinit_pointee()
@@ -3849,8 +3920,9 @@ def serve_tls(
     key_pem: StringSpan,
     workers: Int = 1,
     config: ServerConfig = ServerConfig.default(),
+    client_auth: ClientAuth = ClientAuth(),
 ) raises:
-    serve_tls(FnApp(handler), host, port, cert_pem, key_pem, workers, config)
+    serve_tls(FnApp(handler), host, port, cert_pem, key_pem, workers, config, client_auth)
 
 
 def serve_tls[A: App](
@@ -3861,10 +3933,11 @@ def serve_tls[A: App](
     key_pem: StringSpan,
     workers: Int = 1,
     config: ServerConfig = ServerConfig.default(),
+    client_auth: ClientAuth = ClientAuth(),
 ) raises:
     """Serve HTTPS (TLS 1.3) until SIGTERM or SIGINT, then shut down
     gracefully, as `serve` does; see `HttpServer.start_tls`."""
-    var server = HttpServer.start_tls(app^, host, port, cert_pem, key_pem, workers, config)
+    var server = HttpServer.start_tls(app^, host, port, cert_pem, key_pem, workers, config, client_auth)
     print("mojo_http (TLS 1.3) listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
     _stop_on_signal(server)
 

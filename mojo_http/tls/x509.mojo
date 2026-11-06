@@ -1,22 +1,54 @@
-"""Server certificates, checked for the outbound client by AWS-LC's X.509
-code (`X509_verify_cert`): the chain the server sent, up to a trusted
-root; each certificate's validity; the server-authentication purpose; and
-the name the client asked for, a DNS name (its SANs) or an IP address (its
-IP SANs). There is no way to skip the check.
+"""Certificates checked by AWS-LC's X.509 code (`X509_verify_cert`).
+
+A server's, for the outbound client: the chain the server sent, up to a
+trusted root; each certificate's validity; the server-authentication
+purpose; and the name the client asked for, a DNS name (its SANs) or an IP
+address (its IP SANs). There is no way to skip the check.
+
+A client's, for the server asking for one (mutual TLS,
+`verify_client_chain`): the chain up to the server's client roots, each
+certificate's validity and the client-authentication purpose; no name.
+What the application sees of it is read here too
+(`client_certificate_from_der`).
 
 The trust store is a PEM file of roots, which replaces the defaults, or
 the system's: /etc/ssl/cert.pem on macOS (not the Keychain); on Linux the
 first readable of the distributions' bundles, else AWS-LC's default paths
-(mojo-native-http's profile, its docs/OUTBOUND.md). No AIA fetching or
-revocation."""
+(mojo-native-http's profile, its docs/OUTBOUND.md). A server's client
+roots are PEM text (`TrustStore(pem=)`). No AIA fetching or revocation."""
 
 from std.ffi import c_int, external_call
 from std.os.path import exists
 from std.sys.info import CompilationTarget
 
-from .crypto import PublicKey
+from .crypto import PublicKey, digest_once, sha256
+from .identity import ClientCertificate
 
+comptime _X509_PURPOSE_SSL_CLIENT = c_int(1)
 comptime _X509_PURPOSE_SSL_SERVER = c_int(2)
+comptime _NID_SUBJECT_ALT_NAME = c_int(85)
+comptime _GEN_EMAIL = 1
+comptime _GEN_DNS = 2
+comptime _GEN_URI = 6
+comptime _XN_FLAG_RFC2253 = UInt(0x1110317)
+"""ASN1_STRFLGS_RFC2253 | XN_FLAG_SEP_COMMA_PLUS | XN_FLAG_DN_REV |
+XN_FLAG_FN_SN | XN_FLAG_DUMP_UNKNOWN_FIELDS: AWS-LC's XN_FLAG_RFC2253."""
+
+# X509_V_ERR_* codes (x509.h)
+comptime X509_UNABLE_TO_GET_ISSUER_CERT = 2
+comptime X509_CERT_SIGNATURE_FAILURE = 7
+comptime X509_CERT_NOT_YET_VALID = 9
+comptime X509_CERT_HAS_EXPIRED = 10
+comptime X509_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+comptime X509_SELF_SIGNED_CERT_IN_CHAIN = 19
+comptime X509_UNABLE_TO_GET_ISSUER_CERT_LOCALLY = 20
+comptime X509_UNABLE_TO_VERIFY_LEAF_SIGNATURE = 21
+comptime X509_CERT_REVOKED = 23
+comptime X509_INVALID_CA = 24
+comptime X509_INVALID_PURPOSE = 26
+comptime X509_CERT_UNTRUSTED = 27
+comptime X509_MALFORMED = -1
+"""Not AWS-LC's: a certificate that doesn't parse."""
 
 
 def default_ca_files() -> List[String]:
@@ -53,6 +85,26 @@ struct TrustStore(ImplicitlyCopyable):
             external_call["X509_STORE_free", NoneType](self.store)
             raise Error("no trusted roots: give a CA file")
 
+    def __init__(out self, *, pem: StringSpan) raises:
+        """A store of the roots in `pem` (one or more certificates), for
+        verifying clients; none is an error."""
+        # Built in a local: `self` is only whole (and destroyed) once
+        # `store` is set, so a failure frees the store once, here.
+        var store = external_call["X509_STORE_new", Int]()
+        if store == 0:
+            raise Error("X509_STORE_new failed")
+        var certs = _pem_certificates(pem)
+        var added = 0
+        for x in certs:
+            if external_call["X509_STORE_add_cert", c_int](store, x) == 1:
+                added += 1
+            external_call["X509_free", NoneType](x)
+        external_call["ERR_clear_error", NoneType]()
+        if added == 0:
+            external_call["X509_STORE_free", NoneType](store)
+            raise Error("no PEM certificate among the client roots")
+        self.store = store
+
     def __init__(out self, *, unloaded: Bool) raises:
         """A store with no roots, for a client that won't use TLS (nothing
         read)."""
@@ -71,6 +123,16 @@ struct TrustStore(ImplicitlyCopyable):
         self.store = copy.store
         _ = external_call["X509_STORE_up_ref", c_int](self.store)
 
+    def __init__(out self, *, adopt: Int):
+        """Take over a reference to an X509_STORE (from `retained`)."""
+        self.store = adopt
+
+    def retained(self) -> Int:
+        """The store's address with a reference of its own, for a holder
+        that keeps it as an Int and lets go with `TrustStore(adopt=)`."""
+        _ = external_call["X509_STORE_up_ref", c_int](self.store)
+        return self.store
+
     def __deinit__(deinit self):
         external_call["X509_STORE_free", NoneType](self.store)
 
@@ -86,6 +148,52 @@ def _c_text(p: Int) -> String:
             break
         out += chr(Int(c))
         i += 1
+    return out^
+
+
+def _pem_certificates(pem: StringSpan) -> List[Int]:
+    """Each certificate in PEM text, as an `X509` (the caller frees them)."""
+    var out = List[Int]()
+    var bio = external_call["BIO_new_mem_buf", Int](Int(pem.unsafe_ptr()), pem.byte_length())
+    if bio == 0:
+        return out^
+    while True:
+        var x = external_call["PEM_read_bio_X509", Int](bio, 0, 0, 0)
+        if x == 0:
+            break
+        out.append(x)
+    _ = external_call["BIO_free", c_int](bio)
+    external_call["ERR_clear_error", NoneType]()  # the end of input is reported as one
+    return out^
+
+
+def certificate_authorities(pem: StringSpan) -> List[UInt8]:
+    """The body of a certificate_authorities extension (RFC 8446 4.2.4)
+    naming each root in `pem`: each subject as a DER DistinguishedName
+    with its 16-bit length. Empty if they won't all fit in the extension
+    (then none is named)."""
+    var out = List[UInt8]()
+    var certs = _pem_certificates(pem)
+    for x in certs:
+        var name = external_call["X509_get_subject_name", Int](x)
+        var n = Int(external_call["i2d_X509_NAME", c_int](name, Int(0)))
+        if n <= 0:
+            continue
+        if len(out) + 2 + n > 0xFF00:
+            out.clear()
+            break
+        var at = len(out) + 2
+        out.resize(at + n, 0)
+        out[at - 2] = UInt8(n >> 8)
+        out[at - 1] = UInt8(n & 0xFF)
+        var p = Int(out.unsafe_ptr()) + at
+        var wrote = Int(external_call["i2d_X509_NAME", c_int](name, Int(Pointer(to=p))))
+        _ = p
+        if wrote != n:
+            out.resize(at - 2, 0)
+    for x in certs:
+        external_call["X509_free", NoneType](x)
+    external_call["ERR_clear_error", NoneType]()
     return out^
 
 
@@ -170,3 +278,139 @@ def leaf_key(chain: List[List[UInt8]]) -> Tuple[Int, String]:
     if key == 0:
         return (0, String("the certificate's key can't be read"))
     return (key, String())
+
+
+def verify_client_chain(store: Int, chain: List[List[UInt8]], mut x509_error: Int) -> Int:
+    """Check a client's chain (its certificate first) against a
+    TrustStore's `store`: up to a root there, each certificate valid now,
+    and the leaf fit for client authentication (no name is checked). The
+    leaf's public key (an `EVP_PKEY` for `PublicKey(owned_pkey=)`), or 0
+    with `x509_error` set (an X509_V_ERR code, or X509_MALFORMED)."""
+    x509_error = 0
+    if len(chain) == 0:
+        x509_error = X509_MALFORMED
+        return 0
+    var certs = List[Int]()
+    for der in chain:
+        var x = _parse(der)
+        if x == 0:
+            x509_error = X509_MALFORMED
+            break
+        certs.append(x)
+    var key = 0
+    if x509_error == 0:
+        var untrusted = external_call["OPENSSL_sk_new_null", Int]()
+        for i in range(1, len(certs)):
+            _ = external_call["OPENSSL_sk_push", Int](untrusted, certs[i])
+        var ctx = external_call["X509_STORE_CTX_new", Int]()
+        if ctx == 0 or external_call["X509_STORE_CTX_init", c_int](ctx, store, certs[0], untrusted) != 1:
+            x509_error = X509_CERT_UNTRUSTED
+        else:
+            _ = external_call["X509_STORE_CTX_set_purpose", c_int](ctx, _X509_PURPOSE_SSL_CLIENT)
+            if external_call["X509_verify_cert", c_int](ctx) != 1:
+                x509_error = Int(external_call["X509_STORE_CTX_get_error", c_int](ctx))
+                if x509_error == 0:
+                    x509_error = X509_CERT_UNTRUSTED
+            else:
+                key = external_call["X509_get_pubkey", Int](certs[0])
+                if key == 0:
+                    x509_error = X509_MALFORMED
+        if ctx != 0:
+            external_call["X509_STORE_CTX_free", NoneType](ctx)
+        external_call["OPENSSL_sk_free", NoneType](untrusted)
+    for x in certs:
+        external_call["X509_free", NoneType](x)
+    external_call["ERR_clear_error", NoneType]()
+    return key
+
+
+def certificate_current(der: List[UInt8]) -> Bool:
+    """Whether a certificate parses and is within its validity period now
+    (a ticket's client certificate, checked again when it resumes)."""
+    var x = _parse(der)
+    if x == 0:
+        external_call["ERR_clear_error", NoneType]()
+        return False
+    var before = external_call["X509_cmp_current_time", c_int](external_call["X509_get0_notBefore", Int](x))
+    var after = external_call["X509_cmp_current_time", c_int](external_call["X509_get0_notAfter", Int](x))
+    external_call["X509_free", NoneType](x)
+    external_call["ERR_clear_error", NoneType]()
+    return before < 0 and after > 0
+
+
+def _name_text(name: Int) -> String:
+    """An X509_NAME in RFC 4514 form (OpenSSL's RFC2253 printing, which
+    escapes every byte outside ASCII)."""
+    var out = String()
+    var bio = external_call["BIO_new", Int](external_call["BIO_s_mem", Int]())
+    if bio == 0:
+        return out^
+    if Int(external_call["X509_NAME_print_ex", c_int](bio, name, c_int(0), _XN_FLAG_RFC2253)) >= 0:
+        var data = 0
+        var n = UInt(0)
+        if external_call["BIO_mem_contents", c_int](bio, Int(Pointer(to=data)), Int(Pointer(to=n))) == 1:
+            out = _ascii(data, Int(n), True)
+        _ = data
+        _ = n
+    _ = external_call["BIO_free", c_int](bio)
+    return out^
+
+
+def _ascii(p: Int, n: Int, spaces: Bool) -> String:
+    """The bytes as text if they are printable ASCII (spaces only if
+    `spaces`), else empty."""
+    var out = String(capacity_bytes=n)
+    for i in range(n):
+        var c = Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + i)[])
+        if c < 0x20 or c > 0x7E or (c == 0x20 and not spaces):
+            return String()
+        out += chr(c)
+    return out^
+
+
+def client_certificate_from_der(der: List[UInt8]) -> ClientCertificate:
+    """What the application sees of a (verified) client certificate; empty
+    if `der` doesn't parse."""
+    var cert = ClientCertificate()
+    var x = _parse(der)
+    if x == 0:
+        external_call["ERR_clear_error", NoneType]()
+        return cert^
+    cert.der = der.copy()
+    cert.subject = _name_text(external_call["X509_get_subject_name", Int](x))
+    cert.issuer = _name_text(external_call["X509_get_issuer_name", Int](x))
+    var names = external_call["X509_get_ext_d2i", Int](x, _NID_SUBJECT_ALT_NAME, Int(0), Int(0))
+    if names != 0:
+        var count = Int(external_call["OPENSSL_sk_num", UInt](names))
+        for i in range(count):
+            var gen = external_call["OPENSSL_sk_value", Int](names, UInt(i))
+            var kind = c_int(-1)
+            var value = external_call["GENERAL_NAME_get0_value", Int](gen, Int(Pointer(to=kind)))
+            var k = Int(kind)
+            _ = kind
+            if value != 0 and (k == _GEN_DNS or k == _GEN_EMAIL or k == _GEN_URI):
+                var data = external_call["ASN1_STRING_get0_data", Int](value)
+                var n = Int(external_call["ASN1_STRING_length", c_int](value))
+                var text = _ascii(data, n, False)
+                if text.byte_length() > 0:
+                    if k == _GEN_DNS:
+                        cert.dns_names.append(text^)
+                    elif k == _GEN_EMAIL:
+                        cert.emails.append(text^)
+                    else:
+                        cert.uris.append(text^)
+        external_call["GENERAL_NAMES_free", NoneType](names)
+    external_call["X509_free", NoneType](x)
+    external_call["ERR_clear_error", NoneType]()
+    var digest = List[UInt8](length=32, fill=0)
+    if digest_once(Int(digest.unsafe_ptr()), sha256(), Int(der.unsafe_ptr()), len(der)) == 32:
+        var hex = String(capacity_bytes=64)
+        for b in digest:
+            hex += _HEX[byte=Int(b >> 4)]
+            hex += _HEX[byte=Int(b & 15)]
+        cert.fingerprint = hex^
+    _ = digest^
+    return cert^
+
+
+comptime _HEX = "0123456789abcdef"
