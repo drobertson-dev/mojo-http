@@ -291,6 +291,45 @@ def _compressor(c: ConnPtr) -> _CompressorPtr:
     return _CompressorPtr(unsafe_from_address=ctx[].gzip)
 
 
+def code_message(req: Request, zlib: Bool, src: Int, n: Int, mut out: ByteBuf) -> Bool:
+    """Append the `n` bytes at `src`, coded by the worker's coder (made
+    the first time, as `Compress` makes it), to `out`: a gzip member, or
+    with `zlib` a zlib stream (RFC 1950: what gRPC's and HTTP's "deflate"
+    name). False if the request is over."""
+    var a = req._c()
+    if a == 0:
+        return False
+    var z = _compressor(ConnPtr(unsafe_from_address=a))
+    z[].gzip.deflater.set_level(DEFAULT_LEVEL)
+    if not zlib:
+        z[].gzip.compress(src, n, out)
+        return True
+    out.append_byte(0x78)  # deflate, a 32 KiB window
+    out.append_byte(0x01)  # the fastest level; check bits (0x7801 % 31 == 0)
+    z[].gzip.deflater.compress(src, n, out)
+    var adler = _adler32(src, n)
+    out.append_byte(UInt8((adler >> 24) & 0xFF))
+    out.append_byte(UInt8((adler >> 16) & 0xFF))
+    out.append_byte(UInt8((adler >> 8) & 0xFF))
+    out.append_byte(UInt8(adler & 0xFF))
+    return True
+
+
+def _adler32(p: Int, n: Int) -> UInt32:
+    var a: UInt32 = 1
+    var b: UInt32 = 0
+    var i = 0
+    while i < n:
+        var stop = min(n, i + 5552)  # no overflow before the modulo (zlib's NMAX)
+        while i < stop:
+            a += UInt32(_b(p + i))
+            b += a
+            i += 1
+        a %= 65521
+        b %= 65521
+    return (b << 16) | a
+
+
 def _accepted(c: ConnPtr) -> Bool:
     """The request's Accept-Encoding takes gzip (HTTP/2 lays its fields out
     as HTTP/1.1's)."""

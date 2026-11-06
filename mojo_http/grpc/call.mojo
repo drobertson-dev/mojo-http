@@ -22,8 +22,13 @@ handler here is synchronous, its body read before it runs; an
 
 The request must say `application/grpc` (else HTTP 415) and hold one
 message, at most `MAX_MESSAGE` bytes, compressed or not (`grpc-encoding`
-gzip or deflate, which this server decodes and says it takes; replies go
-uncompressed). A failure is "Trailers-Only": the status in the response's
+gzip or deflate, which this server decodes and says it takes). Replies
+are compressed as the request was, if the client takes that encoding back
+(`grpc-accept-encoding`, or none said), as grpc-go's servers answer; a
+handler can ask for one the client lists (`compress_replies("gzip")`), or
+for none (`compress_replies("identity")`). A reply message under
+`COMPRESS_MIN` bytes, or one that codes no smaller, goes as it is (its
+flag 0). A failure is "Trailers-Only": the status in the response's
 fields, no body. `grpc-timeout` is the call's deadline (`deadline_ns`); a
 reply after it is DEADLINE_EXCEEDED.
 
@@ -50,6 +55,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 from mojo_http.compress.gzip import Gzip
 from mojo_http.compress.inflate import INFLATE_OK, INFLATE_TOO_LARGE, Inflater
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.compress import code_message
 from mojo_http.http.server import (
     Request,
     Response,
@@ -86,6 +92,9 @@ comptime MAX_MESSAGE = 4 * 1024 * 1024
 comptime ACCEPT_ENCODING = "identity,deflate,gzip"
 """What this server decodes (`grpc-accept-encoding`)."""
 
+comptime COMPRESS_MIN = 64
+"""Reply messages shorter than this go uncompressed."""
+
 comptime _IDENTITY = 0
 comptime _GZIP = 1
 comptime _DEFLATE = 2
@@ -101,6 +110,74 @@ def _encoding(req: Request) -> Int:
     if e == "deflate":
         return _DEFLATE
     return _UNKNOWN
+
+
+def _accepts(req: Request, encoding: Int) -> Bool:
+    """The client takes replies in `encoding` (its grpc-accept-encoding
+    lists it)."""
+    var name = "gzip" if encoding == _GZIP else "deflate"
+    var a = req.header("grpc-accept-encoding")
+    var p = Int(a.unsafe_ptr())
+    var n = a.byte_length()
+    var i = 0
+    while i < n:
+        while i < n and (_b(p + i) == 32 or _b(p + i) == 44):
+            i += 1
+        var j = i
+        while j < n and _b(p + j) != 44 and _b(p + j) != 32:
+            j += 1
+        if j - i == name.byte_length() and a[byte = i : j] == name:
+            return True
+        i = j
+    return False
+
+
+def _reply_encoding(req: Request) -> Int:
+    """Replies go as the request came (grpc-go's servers' rule), if the
+    client takes that back: it lists it, or lists nothing."""
+    var e = _encoding(req)
+    if e != _GZIP and e != _DEFLATE:
+        return _IDENTITY
+    if req.header("grpc-accept-encoding").byte_length() == 0 or _accepts(req, e):
+        return e
+    return _IDENTITY
+
+
+def _pick(req: Request, name: StringSpan) -> Int:
+    """`compress_replies`' choice: gzip or deflate if the client lists it,
+    else identity."""
+    if name == "gzip" and _accepts(req, _GZIP):
+        return _GZIP
+    if name == "deflate" and _accepts(req, _DEFLATE):
+        return _DEFLATE
+    return _IDENTITY
+
+
+def _frame(req: Request, encoding: Int, m: Int, n: Int, mut out: ByteBuf):
+    """A reply message's gRPC framing, after what `out` holds: compressed
+    (flag 1) if the reply encoding is on, the message long enough, and its
+    coding smaller; else as it is."""
+    var at = out.readable()
+    if encoding != _IDENTITY and n >= COMPRESS_MIN:
+        out.append_byte(1)
+        for _ in range(4):
+            out.append_byte(0)  # the length, once known
+        if code_message(req, encoding == _DEFLATE, m, n, out):
+            var coded = out.readable() - at - 5
+            if coded < n:
+                var p = out.read_ptr() + at
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 1)[] = UInt8((coded >> 24) & 0xFF)
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 2)[] = UInt8((coded >> 16) & 0xFF)
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 3)[] = UInt8((coded >> 8) & 0xFF)
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 4)[] = UInt8(coded & 0xFF)
+                return
+        out.end = out.start + at  # no smaller (or no coder): as it is
+    out.append_byte(0)
+    out.append_byte(UInt8((n >> 24) & 0xFF))
+    out.append_byte(UInt8((n >> 16) & 0xFF))
+    out.append_byte(UInt8((n >> 8) & 0xFF))
+    out.append_byte(UInt8(n & 0xFF))
+    out.append(m, n)
 
 
 def grpc_timeout_ns(v: StringSpan) -> Int:
@@ -217,6 +294,7 @@ struct GrpcCall:
     """A compressed message, decoded (`_coded`)."""
     var _coded: Bool
     var _deadline: Int
+    var _reply_enc: Int
 
     def __init__(out self, req: Request, res: Response):
         self.req = req
@@ -227,6 +305,7 @@ struct GrpcCall:
         self._plain = ByteBuf(0)
         self._coded = False
         self._deadline = _deadline(req)
+        self._reply_enc = _reply_encoding(req)
         var ct = req.header("content-type")
         if not ct.startswith("application/grpc"):
             res.status(415)
@@ -301,9 +380,19 @@ struct GrpcCall:
     def expired(self) -> Bool:
         return self._deadline != 0 and self.req.context().now_ns() >= self._deadline
 
+    def compress_replies(mut self, encoding: StringSpan):
+        """Compress the reply with "gzip" or "deflate" if the client lists
+        it in grpc-accept-encoding (else it goes as it is); "identity" for
+        none, whatever the request was."""
+        self._reply_enc = _pick(self.req, encoding)
+
     def _head(self):
         self.res.header("Content-Type", "application/grpc")
         self.res.header("grpc-accept-encoding", ACCEPT_ENCODING)
+        if self._reply_enc == _GZIP:
+            self.res.header("grpc-encoding", "gzip")
+        elif self._reply_enc == _DEFLATE:
+            self.res.header("grpc-encoding", "deflate")
 
     def reply(mut self, m: ProtoWriter):
         """Answer with `m` and status OK."""
@@ -318,15 +407,21 @@ struct GrpcCall:
             return
         self._done = True
         var n = len(m)
-        var prefix = List[UInt8](capacity=5)
-        prefix.append(0)
-        prefix.append(UInt8((n >> 24) & 0xFF))
-        prefix.append(UInt8((n >> 16) & 0xFF))
-        prefix.append(UInt8((n >> 8) & 0xFF))
-        prefix.append(UInt8(n & 0xFF))
         self._head()
-        self.res.write_bytes(Span(prefix))
-        self.res.write_bytes(m)
+        if self._reply_enc == _IDENTITY or n < COMPRESS_MIN:
+            var prefix = List[UInt8](capacity=5)
+            prefix.append(0)
+            prefix.append(UInt8((n >> 24) & 0xFF))
+            prefix.append(UInt8((n >> 16) & 0xFF))
+            prefix.append(UInt8((n >> 8) & 0xFF))
+            prefix.append(UInt8(n & 0xFF))
+            self.res.write_bytes(Span(prefix))
+            self.res.write_bytes(m)
+        else:
+            var out = ByteBuf(n // 2 + 64)
+            _frame(self.req, self._reply_enc, Int(m.unsafe_ptr()), n, out)
+            self.res.write_bytes(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=out.read_ptr()), length=out.readable()))
+            _ = out^
         self.res.trailer("grpc-status", "0")
 
     def fail(mut self, code: Int, message: StringSpan = ""):
@@ -360,8 +455,11 @@ struct _StreamState(Movable):
     var deadline: Int
     var done: Bool
     """finish or fail was called."""
+    var reply_enc: Int
+    var head_said: Bool
+    """grpc-encoding is in the response's fields (at the first send)."""
 
-    def __init__(out self, encoding: Int, deadline: Int):
+    def __init__(out self, encoding: Int, deadline: Int, reply_enc: Int):
         self.inbox = ByteBuf(1024)
         self.msg = ByteBuf(256)
         self.out = ByteBuf(256)
@@ -370,6 +468,8 @@ struct _StreamState(Movable):
         self.encoding = encoding
         self.deadline = deadline
         self.done = False
+        self.reply_enc = reply_enc
+        self.head_said = False
 
 
 comptime _StatePtr = Pointer[_StreamState, MutUntrackedOrigin]
@@ -396,7 +496,7 @@ struct GrpcStream(Movable):
             res.text("gRPC wants content-type application/grpc\n")
             return
         var mem = alloc(Layout[_StreamState].single())
-        mem.unsafe_ptr().unsafe_write(_StreamState(_encoding(req), _deadline(req)))
+        mem.unsafe_ptr().unsafe_write(_StreamState(_encoding(req), _deadline(req), _reply_encoding(req)))
         self._st = Int(mem^.unsafe_leak())
         res.header("Content-Type", "application/grpc")
         res.header("grpc-accept-encoding", ACCEPT_ENCODING)
@@ -449,16 +549,24 @@ struct GrpcStream(Movable):
         client went away). The first one sends the head."""
         return self.send_bytes(Span(m.buf))
 
+    def compress_replies(self, encoding: StringSpan):
+        """As `GrpcCall.compress_replies`; before the first `send`."""
+        if self._st != 0:
+            var st = _StatePtr(unsafe_from_address=self._st)
+            if not st[].head_said:
+                st[].reply_enc = _pick(self.req, encoding)
+
     def send_bytes(self, m: Span[UInt8, _]) -> StreamSend:
         var st = _StatePtr(unsafe_from_address=self._st)
         var n = len(m)
+        if not st[].head_said:
+            st[].head_said = True
+            if st[].reply_enc == _GZIP:
+                self.res.header("grpc-encoding", "gzip")
+            elif st[].reply_enc == _DEFLATE:
+                self.res.header("grpc-encoding", "deflate")
         st[].out.clear()
-        st[].out.append_byte(0)
-        st[].out.append_byte(UInt8((n >> 24) & 0xFF))
-        st[].out.append_byte(UInt8((n >> 16) & 0xFF))
-        st[].out.append_byte(UInt8((n >> 8) & 0xFF))
-        st[].out.append_byte(UInt8(n & 0xFF))
-        st[].out.append(Int(m.unsafe_ptr()), n)
+        _frame(self.req, st[].reply_enc, Int(m.unsafe_ptr()), n, st[].out)
         # StreamSend copies the bytes when it's made: `out` is free after.
         return self.res.send_bytes(st[].out.read_ptr(), st[].out.readable())
 

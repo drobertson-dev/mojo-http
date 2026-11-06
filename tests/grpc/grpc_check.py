@@ -9,10 +9,17 @@ unrouted method; 200 calls at once on one channel; requests compressed
 with gzip and deflate (the server decodes both); a call's deadline as the
 server sees it; streaming calls: server (Count), client (Total) and
 bidirectional (Chat), and a server stream a client's deadline cuts short.
+Then, through curl (HTTP/2 in cleartext, if curl is there), the replies'
+coding as sent: as the request came, as a handler asks, none.
 """
 
+import gzip
 import random
+import shutil
+import subprocess
 import sys
+import tempfile
+import zlib
 from concurrent import futures
 
 import grpc
@@ -171,7 +178,51 @@ def main():
     check("and the server goes on", got == 42, got)
 
     channel.close()
+    if len(sys.argv) <= 2 and shutil.which("curl"):
+        raw_replies(port)
     sys.exit(1 if failed else 0)
+
+
+def curl_call(port, path, body, fields):
+    """A gRPC call through curl: the response's fields and body as sent."""
+    with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+        f.write(body)
+        f.flush()
+        args = ["curl", "-s", "--http2-prior-knowledge", "-X", "POST", "--data-binary", "@" + f.name,
+                "-H", "content-type: application/grpc", "-H", "te: trailers", "-D", "-", "-o", f.name + ".out"]
+        for k, v in fields:
+            args += ["-H", "%s: %s" % (k, v)]
+        head = subprocess.run(args + ["http://127.0.0.1:%d%s" % (port, path)], capture_output=True, timeout=10).stdout
+        with open(f.name + ".out", "rb") as o:
+            data = o.read()
+    got = {}
+    for line in head.decode("latin-1").split("\r\n"):
+        if ":" in line:
+            k, v = line.split(":", 1)
+            got[k.strip().lower()] = v.strip()
+    return got, data
+
+
+def frame(flag, data):
+    return bytes([flag]) + len(data).to_bytes(4, "big") + data
+
+
+def raw_replies(port):
+    text = b"a compressible message, over and over. " * 200
+    for name, code, decode in (("gzip", gzip.compress, gzip.decompress), ("deflate", zlib.compress, zlib.decompress)):
+        fields, data = curl_call(port, "/test.Check/Echo", frame(1, code(text)),
+                                 [("grpc-encoding", name), ("grpc-accept-encoding", "gzip,deflate")])
+        ok = fields.get("grpc-encoding") == name and data[:1] == b"\x01" and decode(data[5:]) == text
+        check("a %s-coded request's reply comes %s-coded (flag 1)" % (name, name), ok, (fields.get("grpc-encoding"), data[:6]))
+    fields, data = curl_call(port, "/test.Check/Echo", frame(0, text), [("grpc-accept-encoding", "gzip"), ("x-compress", "gzip")])
+    check("an uncoded request, the handler asking for gzip: coded",
+          fields.get("grpc-encoding") == "gzip" and data[:1] == b"\x01" and gzip.decompress(data[5:]) == text, data[:6])
+    fields, data = curl_call(port, "/test.Check/Echo", frame(1, gzip.compress(text)),
+                             [("grpc-encoding", "gzip"), ("grpc-accept-encoding", "identity")])
+    check("a client that takes no coding back: the reply as it is",
+          "grpc-encoding" not in fields and data == frame(0, text), data[:6])
+    fields, data = curl_call(port, "/test.Check/Echo", frame(0, b"short"), [("grpc-accept-encoding", "gzip"), ("x-compress", "gzip")])
+    check("a reply under 64 bytes: flag 0, though gzip was chosen", data == frame(0, b"short"), data)
 
 
 if __name__ == "__main__":

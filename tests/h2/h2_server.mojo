@@ -357,11 +357,14 @@ def grpc_fail(req: Request, res: Response):
 
 def grpc_echo(req: Request, res: Response):
     """The test.Check/Echo method: the message back, and a metadata value
-    as a response field."""
+    as a response field; `x-compress` chooses the reply's coding."""
     var call = GrpcCall(req, res)
     if not call.ok():
         return
     res.header("x-seen", String(call.metadata("x-tag")))
+    var want = call.metadata("x-compress")
+    if want.byte_length() > 0:
+        call.compress_replies(want)  # gzip, deflate or identity
     call.reply_bytes(call.message())
 
 

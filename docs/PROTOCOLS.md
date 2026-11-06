@@ -462,8 +462,12 @@ route a method (`POST /package.Service/Method`), with no generated code.
 - **Compression:** request messages coded with gzip or deflate (zlib's
   format, its Adler-32 checked) are decoded, by this repository's
   inflater; `grpc-accept-encoding: identity,deflate,gzip`. Another coding
-  is UNIMPLEMENTED, a compressed flag without one INTERNAL. Replies go
-  uncompressed.
+  is UNIMPLEMENTED, a compressed flag without one INTERNAL. Replies are
+  coded as the request was, when the client takes that back (its
+  `grpc-accept-encoding` lists it, or it lists none), as grpc-go's
+  servers answer; `compress_replies("gzip" | "deflate" | "identity")`
+  chooses otherwise. A reply under 64 bytes, or one no smaller coded, goes
+  as it is (flag 0). The coder is the worker's (`Compress`'s).
 - **Deadlines:** `grpc-timeout` is the call's deadline (`deadline_ns`,
   `expired`); a reply or `finish` after it is DEADLINE_EXCEEDED.
 - **Protocol Buffers' wire format** (`ProtoReader`, `ProtoWriter`):
@@ -473,7 +477,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
   HTTP/3.
 
-**Not implemented:** compressed replies, cancelling a handler at its
+**Not implemented:** cancelling a handler at its
 deadline (it can check `expired`), reflection, code generation from
 `.proto` files.
 
@@ -484,6 +488,9 @@ channel, requests compressed with gzip and deflate, a deadline as the
 server sees it, server streaming (2,000 replies), client streaming (with
 gzip), bidirectional (50 messages, and 20 calls side by side), a stream a
 client's deadline cuts short; over h2c and TLS, plain and under ASAN;
+through curl, the replies' coding as sent (gzip and deflate back for
+coded requests, a handler's choice, a client that takes none, a short
+reply);
 `tests/grpc/test_proto.mojo`.
 
 ## PostgreSQL (protocol 3.0), client side
