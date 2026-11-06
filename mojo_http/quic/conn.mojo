@@ -931,6 +931,19 @@ struct QuicConn(Movable):
     def stream_write(mut self, i: Int, data: Int, n: Int):
         self.streams[i].send.write(data, n)
 
+    def stream_write_shared(mut self, i: Int, block: Int, offset: Int, n: Int):
+        """`n` bytes of a shared block onto stream `i`, by reference (the
+        block is kept until they're acknowledged: SendBuffer.write_shared)."""
+        self.streams[i].send.write_shared(block, offset, n)
+
+    def stream_room(mut self, i: Int, n: Int) -> Int:
+        """Where `n` bytes for stream `i` can be put directly (then
+        `stream_wrote`)."""
+        return self.streams[i].send.room(n)
+
+    def stream_wrote(mut self, i: Int, n: Int):
+        self.streams[i].send.wrote(n)
+
     def stream_finish(mut self, i: Int):
         self.streams[i].send.finish()
 

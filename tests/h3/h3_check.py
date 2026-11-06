@@ -31,6 +31,9 @@ from aioquic.quic.events import ConnectionTerminated, StreamReset
 
 H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
+RFC = open("tests/h3/data/rfc9204.txt", "rb").read()
+"""Served from /s/ (Static's cache: sent by reference) and /u/ (no cache:
+read from the file into the stream)."""
 
 
 class Client(QuicConnectionProtocol):
@@ -64,11 +67,12 @@ class Client(QuicConnectionProtocol):
                     if waiter is not None:
                         waiter.set_result(self.responses.pop(ev.stream_id))
 
-    async def request(self, method, path, body=b"", gzip_ok=False):
+    async def request(self, method, path, body=b"", gzip_ok=False, extra=()):
         sid = self._quic.get_next_available_stream_id()
         headers = [(b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path)]
         if gzip_ok:
             headers.append((b"accept-encoding", b"gzip"))
+        headers.extend(extra)
         if body:
             headers.append((b"content-length", str(len(body)).encode()))
         self.http.send_headers(sid, headers, end_stream=not body)
@@ -144,6 +148,8 @@ async def lossy(port):
         check(all(bytes(x["body"]) == want for x in results), "lossy: four 300 KB responses at once")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(50)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(50)], "lossy: 50 requests at once")
+        results = await asyncio.gather(*[c.request(b"GET", b"/s/rfc9204.txt" if i % 2 else b"/u/rfc9204.txt") for i in range(4)])
+        check(all(bytes(x["body"]) == RFC for x in results), "lossy: four 99 KB static files at once, cached and read")
     proxy.close()
     check(proxy.dropped > 50, f"lossy: {proxy.dropped} of {proxy.dropped + proxy.passed} datagrams dropped")
 
@@ -270,6 +276,11 @@ async def main(port):
         check(r["headers"].get("content-encoding") == "gzip" and gzip.decompress(coded) == want and len(coded) < 300_000, "the same, gzip-coded (Compress)")
         r = await c.request(b"GET", b"/s/hello.txt")
         check(r["body"] == b"static over http/3\n" and r["headers"].get("etag", "").startswith('W/"'), "Static: a cached file")
+        for where, what in ((b"/s/", "cached"), (b"/u/", "read from the file")):
+            r = await c.request(b"GET", where + b"rfc9204.txt")
+            check(bytes(r["body"]) == RFC and r["headers"].get("content-length") == str(len(RFC)), f"Static: 99 KB, {what}")
+            r = await c.request(b"GET", where + b"rfc9204.txt", extra=[(b"range", b"bytes=1000-70999")])
+            check(r["headers"].get(":status") == "206" and bytes(r["body"]) == RFC[1000:71000], f"Static: a range of it, {what}")
         # No HEAD here: aioquic 1.7.2 checks a response's content-length
         # against its DATA even for HEAD (it doesn't know the method), so it
         # refuses a HEAD response carrying the GET's length, as RFC 9110 9.3.2

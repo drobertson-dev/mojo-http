@@ -69,7 +69,7 @@ from mojo_http.http.shared import shared_bytes
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import AF_INET, Ipv6, SockAddrIn6
 from mojo_http.quic.conn import STATE_CLOSING, QuicConn
-from mojo_http.quic.packet import get_varint
+from mojo_http.quic.packet import get_varint, put_varint, varint_size
 from mojo_http.net.udp import UdpSocket
 from mojo_http.quic.server import QuicServer
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release
@@ -373,11 +373,13 @@ def _write(q: QuicPtr, i: Int, b: ByteBuf):
     q[].stream_write(i, b.read_ptr(), b.readable())
 
 
-def _frame(h: H3Ptr, q: QuicPtr, i: Int, frame_type: Int, data: Int, n: Int):
+def _frame(h: H3Ptr, q: QuicPtr, i: Int, frame_type: Int, data: Int, n: Int, header_only: Bool = False):
+    """A frame onto stream `i`: its header, then its `n` bytes from `data`
+    (unless `header_only`: the caller puts them)."""
     h[].num.clear()
     put_frame_header(h[].num, frame_type, n)
     _write(q, i, h[].num)
-    if n > 0:
+    if n > 0 and not header_only:
         q[].stream_write(i, data, n)
 
 
@@ -1154,8 +1156,10 @@ def h3_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
 
 
 def h3_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> Int:
-    """`Response.send_shared`: up to _FILE_STEP bytes of the block copied
-    into the stream; their count, IO_PENDING, or an error."""
+    """`Response.send_shared`: up to _FILE_STEP bytes of the block onto the
+    stream, by reference (a DATA frame's header, then the block's bytes:
+    the QUIC stream keeps the block until they're acknowledged, rather than
+    a copy); their count, IO_PENDING, or an error."""
     var m = min(n, _FILE_STEP)
     var q = 0
     var i = 0
@@ -1169,7 +1173,9 @@ def h3_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> I
     var sc = _conn(ca)
     var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
     var h = H3Ptr(unsafe_from_address=hs[].h3)
-    _frame(h, QuicPtr(unsafe_from_address=q), i, H3_DATA, shared_bytes(block) + offset, m)
+    var qp = QuicPtr(unsafe_from_address=q)
+    _frame(h, qp, i, H3_DATA, 0, m, header_only=True)
+    qp[].stream_write_shared(i, block, offset, m)
     sc[].resp_bytes += m
     _wake_endpoint(h)
     return m
@@ -1191,14 +1197,19 @@ def h3_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     var sc = _conn(ca)
     var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
     var h = H3Ptr(unsafe_from_address=hs[].h3)
-    var tmp = ByteBuf(m)
-    tmp.reserve(m)
-    var got = pread(fd, tmp.write_ptr(), m, offset)
+    # Read straight into the stream's buffer, after room for the DATA
+    # frame's header; the header goes in after, its length in the width
+    # `m` takes (QUIC's varints needn't be minimal), so a short read
+    # still fits it.
+    var qp = QuicPtr(unsafe_from_address=q)
+    var width = varint_size(m)
+    var p = qp[].stream_room(i, 1 + width + m)
+    var got = pread(fd, p + 1 + width, m, offset)
     if got <= 0:
         return ERR_FILE
-    tmp.commit(got)
-    _frame(h, QuicPtr(unsafe_from_address=q), i, H3_DATA, tmp.read_ptr(), tmp.readable())
-    _ = tmp^
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)[] = UInt8(H3_DATA)
+    _ = put_varint(p + 1, got, width)
+    qp[].stream_wrote(i, 1 + width + got)
     sc[].resp_bytes += got
     _wake_endpoint(h)
     return got

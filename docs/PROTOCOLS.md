@@ -152,6 +152,11 @@ with it.
   at once, read the body as it arrives and stream their responses, files
   and `Static`'s cached copies included. A handler's send waits while 256
   KiB of its stream is unsent. `Compress` codes HTTP/3 responses too.
+- **Files without copies:** a cached file's bytes (`Static`) aren't
+  copied into the stream: its send buffer holds a reference to the cache's
+  block until they're acknowledged, and sends (and resends) frame them from
+  there. An uncached file is read straight into the stream's buffer, behind
+  a DATA header of fixed width (a varint needn't be minimal).
 - **QPACK:** a dynamic table capacity of 0 (the default, unsaid in our
   SETTINGS), so field sections are static references and literals, Huffman
   coded when shorter; the encoder and decoder streams are read and

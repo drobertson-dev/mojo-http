@@ -110,8 +110,10 @@ def main() raises:
     var workers = Int(String(args[3])) if len(args) > 3 else 1
     var config = ServerConfig.default()
     config.h3 = True
+    # /s/ from Static's cache, /u/ (no cache) read from the files.
+    var files = Static(Static(app(), "tests/h3/data", prefix="/u/", cache_bytes=0), "tests/h3/data", prefix="/s/")
     var server = HttpServer.start_tls(
-        Compress(Static(app(), "tests/h3/data", prefix="/s/")), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
+        Compress(files^), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
     )
     print("ready", server.port(), flush=True)
     if server.wait_for_signal() != 0:
