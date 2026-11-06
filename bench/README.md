@@ -1413,3 +1413,39 @@ lite driver, the same afternoon:
   spare streams' bound doesn't bite either.
 - Against nginx on this host: 87% on static-h3 (78% the night before, on
   the other host: 82-85k against 106-108k), 1.22x on baseline-h3.
+
+**Then a profile of HTTP/1.1, and path MTU discovery** (2026-11-05). perf
+(`-e cpu-clock -a`: the VM has no hardware counters) on the box while the
+lite driver ran the arena server, its binary taken out of the image for
+the symbols:
+
+- **baseline** (one request a round trip, 512 connections): of the
+  server's time, 80% is the kernel's (TCP over loopback, conntrack, epoll,
+  the syscalls), 17% ours, 3% libc. Our code isn't what limits it.
+- **pipelined** (16 a round trip): 53% ours, and a quarter of that in the
+  middleware and routing around the handlers: `Compress` scanning the
+  response fields three times before its minimum size test (5.6% of all
+  samples), `Router` copying each route's record and scanning the path's
+  first segment again for every route (4.2%), `Static` working out every
+  request's path (2.7%). Fixed in `f500484` (the size test first; one scan
+  of the first segment, routes of another first literal's length passed
+  over; the prefix tested on the target).
+
+The same afternoon, `1be6b86` (before both) against `f500484`, two passes
+interleaved:
+
+| Profile | `1be6b86` | `f500484` |
+|---|---|---|
+| pipelined | 3.35M / 3.35M, 239-240% | **3.64M / 3.63M**, 222-225% |
+| baseline | 342k / 340k, 187-189% | 352k / 347k, 183% |
+| static-h3 | 75.2k / 74.8k | 77.8k / 79.0k |
+| baseline-h3 | 456k / 459k, 149-150% | 460k / 457k, 141% |
+
+- pipelined gains 8.6% with 7% less CPU; baseline 2.5%.
+- static-h3 gains 4.5% from path MTU discovery (datagrams of 1472 bytes
+  rather than 1350; the box's loopback keeps its 65536 MTU, as the
+  driver's host tuning is skipped, and the probes stop at a 1500-byte
+  link's size anyway). HttpArena's own runs set loopback to 1500, the
+  same size.
+- baseline-h3 holds its rate on 6% less CPU (the router and middleware
+  serve HTTP/3 too).
