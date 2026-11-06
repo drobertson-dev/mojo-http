@@ -135,7 +135,9 @@ live metrics and an access log through `App.on_response` and
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
-  X25519MLKEM768 exchange and ticket resumption.
+  X25519MLKEM768 exchange, ticket resumption, client certificates (mutual
+  TLS, over HTTP/1.1, HTTP/2 and HTTP/3) and certificate reload without a
+  restart.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
 - A FastAPI-shaped layer: endpoint structs, JSON and validation by
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
@@ -143,7 +145,8 @@ live metrics and an access log through `App.on_response` and
 - An outbound HTTP/1.1 client, plain and HTTPS (TLS 1.3, certificates
   always verified), with a worker-local pool. The database clients and
   the proxy use its TLS sessions, verified unless their configuration says
-  otherwise (PostgreSQL's sslmode, `rediss://?verify=`).
+  otherwise (PostgreSQL's sslmode, `rediss://?verify=`), and present a
+  client certificate when a server asks.
 
 Application dependencies are Mojo/stdlib and platform system libraries, plus
 pinned AWS-LC cryptographic primitives. There is no Python (outside the optional ASGI bridge), external scheduler,
@@ -167,6 +170,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run fuzz` | The API layer's parsers fuzzed against FastAPI, Starlette and Pydantic |
 | `pixi run probes` | Compiler behavior and retained failure reproducers |
 | `pixi run tls-interop` | Independent TLS clients |
+| `pixi run mtls-check` | Client certificates and certificate reload against OpenSSL, Python's ssl, curl and aioquic |
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
 | `pixi run h2-check` | h2spec, independent H2 checks, and gRPC with grpcio |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic |

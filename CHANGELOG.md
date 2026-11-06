@@ -89,7 +89,21 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   AWS-LC's `libcrypto`.
 - Key exchange: X25519MLKEM768, X25519 and P-256.
 - ECDSA and RSA certificates, ALPN, session tickets and resumption.
-- Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients.
+- Client certificates (mutual TLS): `start_tls`'s `client_auth`
+  (`ClientAuth.required(ca_pem)` or `.optional(ca_pem)`), over HTTP/1.1,
+  HTTP/2 and HTTP/3, with the RFC's alerts; handlers read the identity
+  with `Request.client_certificate()` (subject, issuer, SAN DNS names,
+  emails and URIs, SHA-256 fingerprint, DER). Tickets carry it, and a
+  ticket without one doesn't resume where certificates are required.
+- Certificate reload without a restart: `HttpServer.reload_tls(cert_pem,
+  key_pem)`, for new handshakes (HTTP/3's too); open connections keep
+  theirs, a mismatched pair is refused.
+- The outbound client presents a client certificate when a server asks
+  (`ClientTlsConfig`'s `cert_file` and `key_file`; PostgreSQL's
+  `sslcert`/`sslkey`, Redis's `cert_file`/`key_file`, an upstream's).
+- Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients;
+  client certificates and reload with `pixi run mtls-check` (OpenSSL,
+  Python's ssl, curl, aioquic).
 
 **WebSockets**
 - RFC 6455 over HTTP/1.1, in cleartext and over TLS.

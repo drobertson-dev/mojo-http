@@ -19,6 +19,43 @@ runtimes and systemd both send SIGTERM first, so their stops are graceful.
 A program with its own `main` gets the same with
 `HttpServer.wait_for_signal()`, then `shutdown(grace_ms)` and `join()`.
 
+## Rotating certificates
+
+A server started with `start_tls` replaces its certificate and key without
+a restart: `server.reload_tls(cert_pem, key_pem)`, with PEM text as
+`start_tls` takes it (the chain, leaf first; an unencrypted key).
+
+- New handshakes, HTTP/3's included, present the new certificate.
+  Connections already open keep the one they started with, so nothing in
+  flight is disturbed. Session tickets keep working across it.
+- A pair that doesn't fit (a key for another certificate, a key of an
+  unsupported kind, a file that isn't PEM) raises, and the server keeps
+  the certificate it had: read both files, call `reload_tls`, and report
+  the error if it raises.
+- It is safe from any thread, while the workers run. It doesn't watch the
+  files or answer a signal by itself: the program calls it. A program with
+  its own `main` can call it from a thread of its own (on a timer, or
+  after checking the files' modification times), or when a deployment tool
+  tells it to; `serve_tls` has no hook for it.
+- The client roots for client certificates (`client_auth`) are fixed when
+  the server starts; changing them needs a restart.
+
+With certbot, for instance, a deploy hook can tell the program to reload
+(over a local control socket or a file the program watches) once the new
+files are in place. Certificates renewed weeks before they expire leave
+plenty of time for that.
+
+## Client certificates
+
+`start_tls(..., client_auth=ClientAuth.required(read(ca.pem)))` (or
+`serve_tls`'s same argument) refuses clients without a certificate from
+those roots, over HTTP/1.1, HTTP/2 and HTTP/3; `ClientAuth.optional(...)`
+asks without insisting. Handlers read the identity with
+`Request.client_certificate()` (its subject, SANs and fingerprint). Behind
+a TLS-terminating proxy the server never sees the client's certificate:
+terminate TLS here, or have the proxy verify clients and pass what it
+found in a header it controls.
+
 ## A container
 
 The [Dockerfile](../Dockerfile) builds an application with the pinned

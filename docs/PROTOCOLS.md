@@ -272,6 +272,42 @@ tokens).
 - **Certificates:** one chain per server, ECDSA P-256 or RSA, signing with
   RSA-PSS SHA-256/384/512, and RSA keys up to 8192 bits. Encrypted PEM keys
   are refused.
+- **Certificate reload** (`HttpServer.reload_tls(cert_pem, key_pem)`): the
+  chain and key are replaced while the server runs, HTTP/3's too. New
+  handshakes present the new ones; connections already open, and
+  handshakes already started, keep theirs. A pair that
+  doesn't match (or a key of an unsupported kind) raises, and nothing
+  changes. Each certificate is reference-counted: the config holds one
+  reference, each handshake takes one at its first ClientHello (so a
+  HelloRetryRequest doesn't change it) and drops it once its flight is
+  signed, and the last to let go frees it. The swap is a pointer exchange
+  under a spinlock, so workers never wait on more than that. Session
+  tickets survive a reload.
+- **Client certificates** (mutual TLS, RFC 8446 4.3.2, 4.4.2, 4.4.3):
+  `start_tls(..., client_auth=ClientAuth.required(ca_pem))`, or
+  `.optional(ca_pem)`. Over HTTP/1.1, HTTP/2 and HTTP/3 alike.
+  - The flight has a CertificateRequest after EncryptedExtensions: an empty
+    context, signature_algorithms (ECDSA P-256 with SHA-256, P-384 with
+    SHA-384, RSA-PSS with SHA-256, -384 and -512), and
+    certificate_authorities naming the roots (left out if they don't fit
+    in 64 KB).
+  - The client's chain (16 certificates at most, no extensions) is
+    verified by AWS-LC against the roots given: the validity dates and
+    the client-authentication purpose, no name. Its CertificateVerify
+    ("TLS 1.3, client CertificateVerify") must use a scheme listed and fit
+    its key (RSA of 2048 bits or more).
+  - Alerts: no certificate when required, certificate_required (116);
+    another CA's, unknown_ca (48); expired, certificate_expired (45); not
+    for client authentication, unsupported_certificate (43); a bad
+    signature, decrypt_error (51); a scheme not listed or not fit for the
+    key, illegal_parameter (47); otherwise bad_certificate (42).
+  - Optional means a client may send none; one it sends must verify.
+  - The client's Finished (and so the resumption secret) covers its
+    Certificate and CertificateVerify.
+  - Over QUIC, the client's 1-RTT packets aren't processed until its
+    Finished checks out (RFC 9001 5.7), so no request runs unauthenticated.
+  - Handlers see the certificate with `Request.client_certificate()`
+    ([APP-CONTRACT.md](APP-CONTRACT.md#client-certificates-proposed)).
 - **ALPN** `h2` and `http/1.1`. SNI is acknowledged.
 - **Resumption:**
   - One session ticket per connection, sent with the first response, sealed
@@ -279,6 +315,12 @@ tokens).
   - Tickets last 2 hours and die with the process.
   - Resumption is `psk_dhe_ke` only: there's a fresh key exchange every
     time.
+  - A ticket from a session with a client certificate carries it (the
+    DER, up to 8 KiB; a larger one gets no ticket), so the resumed session
+    has the same identity; no CertificateRequest is sent when resuming
+    (RFC 8446 4.3.2). Where certificates are required, a ticket without
+    one isn't taken (the client gets a full handshake, which asks), nor is
+    one whose certificate has expired since.
 - **0-RTT is not accepted.** Early data is skipped up to 16 KiB, then the
   connection is refused.
 - **KeyUpdate** is handled both ways. The server rekeys by itself before
@@ -295,7 +337,8 @@ tokens).
 
 **Not implemented:**
 - TLS 1.2 and earlier;
-- client certificates;
+- post-handshake client authentication, revocation checks for client
+  certificates, and reloading the client roots (they are fixed at start);
 - `psk_ke` and external PSKs;
 - 0-RTT;
 - ECH, OCSP stapling and certificate compression;
@@ -303,11 +346,17 @@ tokens).
 - kTLS.
 
 **Checked by:**
-- `pixi run tlsfuzzer`: 37 TLS 1.3 scripts, about 2,100 probes. Probes for
+- `pixi run tlsfuzzer`: 37 TLS 1.3 scripts, about 2,100 probes, and
+  against a server asking for client certificates
+  (`tests/tls/mtls_server.mojo`, optional mode) `certificate-request`,
+  `certificate-verify` (RSA-PSS) and `ecdsa-in-certificate-verify`
+  (P-256 and P-384), 299 probes of malformed and mis-signed
+  CertificateVerify messages among them. Probes for
   features left out on purpose are listed in
   `tests/tls/tlsfuzzer-expected.txt`, with three of
   `test-tls13-multiple-ccs-messages`, which expects a second dummy CCS to
-  be refused. It also runs `tests/tls/rekey_check.py` (the server's own
+  be refused, and one of `certificate-request`, which doesn't expect
+  certificate_authorities. It also runs `tests/tls/rekey_check.py` (the server's own
   KeyUpdates) and `tests/tls/progress_check.py`, which checks the bound on
   records that make no progress: CCS runs, KeyUpdates and empty records,
   32 taken and the 33rd refused.
@@ -315,14 +364,23 @@ tokens).
   ones are listed with reasons in `tests/tls/bogo/config.json`.
 - `pixi run tls-interop`: 38 checks against OpenSSL, AWS-LC's `bssl` and
   curl.
+- `pixi run mtls-check`: 59 checks of client certificates and reload, over
+  HTTP/1.1, HTTP/2 and HTTP/3, against OpenSSL's `s_client` and
+  `s_server`, Python's `ssl`, curl (LibreSSL) and aioquic: each mode, key
+  kind and refusal with its alert, a chain through an intermediate, what
+  the handler sees (against OpenSSL's printing and hashlib), resumption
+  with the identity, reloads with connections open and 2,000 or more
+  handshakes racing 40 reloads, and the outbound client's certificate;
+  plain and under ASAN.
+  `tests/tls/test_mtls.mojo` runs the same cases in memory.
 - RFC 8448's traces, as test vectors in `tests/tls/`.
 
 ## TLS 1.3, client side
 
 The outbound client's HTTPS: the same key schedule and record layer, a
 client handshake of its own, and AWS-LC's X.509 checks. Its profile (TLS
-1.3, X25519, ECDSA and RSA-PSS servers, KeyUpdate, close_notify) and
-checks are in [OUTBOUND.md](OUTBOUND.md#https).
+1.3, X25519, ECDSA and RSA-PSS servers, KeyUpdate, close_notify, a client
+certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
 
 ## WebSockets (RFC 6455)
 

@@ -124,6 +124,18 @@ profile is mojo-native-http's:
   default paths. No AIA fetching, no revocation checks.
 - **ALPN** offers `http/1.1`. A server may leave it out, but not choose
   another protocol.
+- **A client certificate** (mutual TLS), beyond mojo-native-http's
+  profile: `ClientTlsConfig(ca_file, cert_file=, key_file=)` loads a PEM
+  chain (leaf first) and its unencrypted key (ECDSA P-256 or P-384, RSA of
+  2048 bits or more) once; a server's CertificateRequest is answered with
+  it and a CertificateVerify signed with a scheme the server listed. With
+  none configured, or no scheme in common, the client sends an empty
+  Certificate and the server decides. A server that then refuses is
+  `ERR_TLS_CLIENT`, "the server requires a client certificate (TLS alert
+  116)" or "the server refused our client certificate". The same goes for
+  PostgreSQL (`sslcert`, `sslkey`, as libpq's), Redis
+  (`rediss://...?cert_file=&key_file=`) and an `https://` upstream
+  (`UpstreamConfig.cert_file`, `key_file`).
 - **Records:** a record's legacy version is ignored, as RFC 8446 5.1 asks
   (its header is still authenticated). Dummy ChangeCipherSpec records
   (one byte, 01) are dropped, however many, from the ClientHello to the
@@ -132,8 +144,8 @@ profile is mojo-native-http's:
 - **After the handshake:** KeyUpdate both ways (ours before 2^24
   records). Session tickets are checked for form and dropped, 32 at most.
 - **Refused, so the call fails:** TLS 1.2 and older, a HelloRetryRequest,
-  another group or suite, a request for a client certificate, PSK and
-  0-RTT, any alert but close_notify.
+  another group or suite, a CertificateRequest after the handshake, PSK
+  and 0-RTT, any alert but close_notify.
 - **The end of the data is close_notify.** A body read until the
   connection closes needs it; a TCP close without it is truncation.
 - **Pooling:** a connection goes back to the pool with its session, open
@@ -166,8 +178,9 @@ portable error list.
 - **Streaming bodies,** either way: a body is held whole.
 - **Happy Eyeballs** and a DNS cache.
 - **On purpose, as in mojo-native-http:** no redirects, decompression,
-  cookie jar, proxies or retries; over HTTPS, no session resumption,
-  client certificates or HTTP/2.
+  cookie jar, proxies or retries; over HTTPS, no session resumption or
+  HTTP/2. (Client certificates are supported here; mojo-native-http's
+  profile leaves them out.)
 
 ## The portable example
 

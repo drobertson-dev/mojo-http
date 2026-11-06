@@ -173,6 +173,39 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   - On HTTP/2 the stream is reset with RST_STREAM(NO_ERROR) once the
     response is complete.
 
+### Client certificates (proposed)
+
+Proposed by mojo-http on 2026-11-05 for both cores; mojo-http implements
+it, mojo-native-http hasn't taken it up yet, so it isn't in `http_app` (it
+is in `mojo_http.http`). How a server asks for certificates is each core's
+own server configuration (mojo-http: `start_tls`'s `client_auth`, see
+[PROTOCOLS.md](PROTOCOLS.md#tls-13-rfc-8446-server-side)); what a handler
+sees is the shared part.
+
+- **`req.client_certificate()`** returns a `ClientCertificate`: the
+  certificate the client authenticated with over TLS, already verified by
+  the core against its client roots. `present()` (and the value as a
+  `Bool`) is False when there is none: no TLS, a client that sent none
+  where they are optional, or a request that is over. Every field is then
+  empty.
+- **Its fields:**
+
+  | Field | What |
+  |---|---|
+  | `subject`, `issuer` | distinguished names in RFC 4514 form, as OpenSSL prints them with `-nameopt RFC2253`: `CN=alice,O=Example`, most specific first, bytes outside ASCII escaped as `\XX` |
+  | `dns_names`, `emails`, `uris` | the subjectAltName entries of those kinds (`List[String]`), in the certificate's order; entries that aren't printable ASCII are left out |
+  | `fingerprint` | SHA-256 of the certificate's DER, 64 lowercase hex digits |
+  | `der` | the certificate's DER (`List[UInt8]`), for anything else |
+
+- **Only the leaf.** The chain was checked; the application gets the
+  client's own certificate.
+- **The same over HTTP/1.1, HTTP/2 and HTTP/3.** Every request on a
+  connection sees the same certificate.
+- **Resumption keeps it.** A session resumed from a ticket has the
+  certificate of the handshake that issued the ticket; a core that can't
+  carry it must not resume such a session.
+- **A value.** It is a copy, valid after the request too.
+
 ## 5. Responses
 
 - **Open.** Until the response is committed, the handler may change it:
