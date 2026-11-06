@@ -182,7 +182,19 @@ send each lane's cases, one connection each:
   their DATA, and SETTINGS, WINDOW_UPDATE, PING, PRIORITY, RST_STREAM,
   GOAWAY, CONTINUATION and unknown frames in between;
 - **ws**: an upgrade, then text, binary, fragmented, control and close
-  frames, unmasked, reserved bits, oversized lengths and broken UTF-8.
+  frames, unmasked, reserved bits, oversized lengths and broken UTF-8;
+- **h3**, and **h3 with Retry** ([h3_fuzz.py](h3_fuzz.py), on aioquic,
+  against tests/h3/h3_server.mojo as it starts and with `h3_retry`): half
+  the cases a datagram with no connection (aioquic's real Initial
+  mutated, or carrying a token of its own, Retry's and NEW_TOKEN's kinds
+  included; long headers of the other types; short headers aimed at a
+  connection kept open, which must go on answering; random bytes), half a
+  connection whose HTTP/3 bytes the case writes: request streams of
+  HEADERS (QPACK field sections with dynamic references, impossible
+  static indexes, truncated integers, Huffman garbage, pseudo-headers out
+  of place), DATA and frames no request stream carries, with lying
+  lengths; control, QPACK and unknown unidirectional streams; resets and
+  STOP_SENDING.
 
 Each case picks how often its parts go wrong (never, rarely, or often), so
 most get past the first check into the handlers and stream states, and a
@@ -200,3 +212,16 @@ pixi run net-fuzz                # 2000 cases per lane, seed 1
 pixi run net-fuzz 20000 7        # CASES SEED
 ASAN=0 pixi run net-fuzz         # without the sanitizer
 ```
+
+### What the HTTP/3 lanes found (2026-11-05)
+
+In its first 75 cases: a field section that doesn't decode closes the
+connection (QPACK_DECOMPRESSION_FAILED), but the request stream had taken
+a context and not yet a request handle, and the connection, closing
+rather than closed, still had its HTTP/3 turns: the next one read the
+stream's FIN and ran the handler with no request to run it for (a null
+handle; a worker's crash for one packet from any client). Fixed: no
+HTTP/3 turn once a connection is closing, the failed request's context
+given back at once, and the dispatch refusing a context without a
+request. quic-check keeps the case (`bad_qpack`). Since: 2000 cases a
+lane clean.

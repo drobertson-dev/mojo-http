@@ -162,7 +162,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run test FILTER` | Tests selected by path substring |
 | `pixi run sanitize FILTER` | AddressSanitizer checks; see `scripts/sanitize.sh` |
 | `pixi run proto-fuzz` | Protocol parsers (HTTP/1.1, HPACK, QPACK, QUIC, TLS, inflate...) fuzzed under AddressSanitizer |
-| `pixi run net-fuzz` | HTTP/1.1, HTTP/2 and WebSocket conversations fuzzed against AddressSanitizer servers |
+| `pixi run net-fuzz` | HTTP/1.1, HTTP/2, WebSocket and HTTP/3 conversations fuzzed against AddressSanitizer servers |
 | `pixi run alloc-census` | Heap allocations per request in steady state, HTTP/1.1, HTTP/2 and HTTP/3 |
 | `pixi run fuzz` | The API layer's parsers fuzzed against FastAPI, Starlette and Pydantic |
 | `pixi run probes` | Compiler behavior and retained failure reproducers |

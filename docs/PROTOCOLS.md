@@ -248,7 +248,8 @@ of the datagrams both ways and delays another 5%: a 100 KB upload, four
 300 KB downloads at once and 50 requests at once, every byte checked;
 across key updates, the client's and the server's, which updates every 200
 packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); a NEW_TOKEN
-token taken back; path MTU discovery through the proxy on a 1500-byte
+token taken back; a field section that doesn't decode, with its FIN;
+path MTU discovery through the proxy on a 1500-byte
 path (datagrams of 1472), one of 1400 (1395) and one of 1350 (no
 raise); a graceful shutdown with a request in flight; then a
 server with `h3_retry`: a Retry before the first connection, none with a

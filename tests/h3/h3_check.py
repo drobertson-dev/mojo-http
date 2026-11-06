@@ -313,6 +313,42 @@ async def connected(port, token=b"", label=""):
         return c._quic._retry_count, tokens
 
 
+class Watch(QuicConnectionProtocol):
+    """QUIC alone (the check writes its own HTTP/3 bytes): how it ended."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.closed = asyncio.get_running_loop().create_future()
+
+    def quic_event_received(self, ev):
+        if isinstance(ev, ConnectionTerminated) and not self.closed.done():
+            self.closed.set_result(ev.error_code)
+
+
+async def bad_qpack(port):
+    """A request whose field section doesn't decode (a dynamic table
+    reference, the table being empty), with its FIN in the same packet:
+    the connection closes with QPACK_DECOMPRESSION_FAILED, and the server
+    goes on. (h3_fuzz.py found it running the handler, with no request to
+    run it for, in the turn after the close.)"""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Watch) as c:
+        q = c._quic
+        ctl = q.get_next_available_stream_id(is_unidirectional=True)
+        q.send_stream_data(ctl, b"\x00\x04\x00")
+        block = b"\x00\x00\x80"  # an indexed field line, dynamic index 0
+        q.send_stream_data(q.get_next_available_stream_id(), bytes([1, len(block)]) + block, end_stream=True)
+        c.transmit()
+        code = await asyncio.wait_for(c.closed, 5)
+    check(code == 0x200, f"a field section that doesn't decode, with FIN: QPACK_DECOMPRESSION_FAILED ({code:#x})")
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        r = await c.request(b"GET", b"/hello")
+    check(r["headers"].get(":status") == "200", "the server answers after it")
+
+
 async def new_tokens(port):
     """Without Retry: each connection gets a token, and one that brings it
     back is served (its address taken as proven)."""
@@ -389,6 +425,7 @@ async def main(port):
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
+    await asyncio.wait_for(bad_qpack(port), 30)
     await asyncio.wait_for(new_tokens(port), 30)
     await asyncio.wait_for(pmtu(port), 60)
     await asyncio.wait_for(lossy(port), 60)

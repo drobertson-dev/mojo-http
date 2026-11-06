@@ -128,12 +128,14 @@ In order:
    deflate, protobuf, RESP; TLS records and the server's handshake after
    the ClientHello, checked against a model of RFC 8446's rules; a QUIC
    connection through a real handshake and then mutated 1-RTT datagrams;
-   the outbound client's responses), and whole HTTP/1.1, HTTP/2 and
-   WebSocket conversations against sanitized servers
-   (`pixi run net-fuzz`). The first runs found three bugs, fixed
-   (tests/fuzz/README.md): HPACK and QPACK integers that wrapped negative,
-   and deflate code lengths no decoder takes; the TLS, QUIC and client
-   targets ran clean.
+   the outbound client's responses), and whole HTTP/1.1, HTTP/2,
+   WebSocket and (since 2026-11-05) HTTP/3 conversations against
+   sanitized servers (`pixi run net-fuzz`). The first runs found three
+   bugs, fixed (tests/fuzz/README.md): HPACK and QPACK integers that
+   wrapped negative, and deflate code lengths no decoder takes; the TLS,
+   QUIC and client targets ran clean. The HTTP/3 lanes found a fourth: a
+   handler run on a closing connection after a QPACK failure (a worker's
+   crash), fixed.
 6. **Proof on many cores.**
    - HttpArena's own 64-core runs, through a pull request once the
      repositories are public.

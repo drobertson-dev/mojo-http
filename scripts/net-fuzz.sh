@@ -2,8 +2,10 @@
 # Network fuzzing (tests/fuzz/net_fuzz.py): generated and mutated HTTP/1.1,
 # HTTP/2 (cleartext and over TLS) and WebSocket conversations against
 # AddressSanitizer builds of tests/h2/h2_server.mojo and
-# tests/ws/ws_server.mojo. A server must keep answering a well-formed request
-# between cases, and its log must hold no sanitizer report.
+# tests/ws/ws_server.mojo; then QUIC datagrams and HTTP/3 streams
+# (tests/fuzz/h3_fuzz.py, on aioquic) against tests/h3/h3_server.mojo, as
+# it starts and with Retry. A server must keep answering a well-formed
+# request between cases, and its log must hold no sanitizer report.
 #
 #   pixi run net-fuzz                # 2000 cases per lane, seed 1
 #   pixi run net-fuzz 20000 7        # CASES SEED
@@ -32,7 +34,7 @@ if [ "${ASAN:-1}" = 1 ]; then
     fi
     RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
 fi
-for s in h2/h2_server ws/ws_server; do
+for s in h2/h2_server ws/ws_server h3/h3_server; do
     name=$(basename $s)
     # shellcheck disable=SC2086
     mojo build -I . $FLAGS $LINK tests/$s.mojo -o "$OUT/$name" >"$OUT/$name.build.log" 2>&1 ||
@@ -49,7 +51,15 @@ start() { # binary log args...
 H2_PID=$(start h2_server "$OUT/h2_server.log" $PORT)
 TLS_PID=$(start h2_server "$OUT/h2_server-tls.log" $((PORT + 1)) $D/test_ecdsa_cert.pem $D/test_ecdsa_key.pem)
 WS_PID=$(start ws_server "$OUT/ws_server.log" $((PORT + 2)) -)
-trap 'kill $H2_PID $TLS_PID $WS_PID 2>/dev/null' EXIT
+H3_PID=$(start h3_server "$OUT/h3_server.log" $D/test_ecdsa_cert.pem $D/test_ecdsa_key.pem 1)
+RETRY_PID=$(start h3_server "$OUT/h3_server-retry.log" $D/test_ecdsa_cert.pem $D/test_ecdsa_key.pem 1 retry)
+trap 'kill $H2_PID $TLS_PID $WS_PID $H3_PID $RETRY_PID 2>/dev/null' EXIT
+# aioquic for the HTTP/3 lanes: quic-check's virtualenv (made here if not).
+QPY=$ROOT/build/conformance/quicvenv/bin/python3
+if [ ! -x "$QPY" ]; then
+    python3 -m venv "$ROOT/build/conformance/quicvenv" && "$ROOT/build/conformance/quicvenv/bin/pip" install -q "aioquic==1.7.2" ||
+        { echo "virtualenv setup failed"; exit 1; }
+fi
 sleep 2
 echo "== network fuzzing: $CASES cases per lane, seed $SEED$([ "${ASAN:-1}" = 1 ] && echo ', AddressSanitizer')"
 failed=0
@@ -61,9 +71,17 @@ lane h1 $PORT
 lane h2 $PORT
 lane h2 $((PORT + 1)) --tls
 lane ws $((PORT + 2))
-kill -TERM $H2_PID $TLS_PID $WS_PID 2>/dev/null
+h3_lane() { # log [--retry]
+    port=$(awk '/^ready/ {print $2}' "$1")
+    [ -n "$port" ] || { echo "FAIL: $(basename "$1") didn't start"; failed=$((failed + 1)); return; }
+    perl -e 'alarm 3600; exec @ARGV' "$QPY" -I tests/fuzz/h3_fuzz.py --port "$port" ${2:-} \
+        --cases "$CASES" --seed "$SEED" --stats || failed=$((failed + 1))
+}
+h3_lane "$OUT/h3_server.log"
+h3_lane "$OUT/h3_server-retry.log" --retry
+kill -TERM $H2_PID $TLS_PID $WS_PID $H3_PID $RETRY_PID 2>/dev/null
 sleep 2
-for log in "$OUT/h2_server.log" "$OUT/h2_server-tls.log" "$OUT/ws_server.log"; do
+for log in "$OUT/h2_server.log" "$OUT/h2_server-tls.log" "$OUT/ws_server.log" "$OUT/h3_server.log" "$OUT/h3_server-retry.log"; do
     if grep -qE "ERROR: AddressSanitizer|Assert Error|SUMMARY: AddressSanitizer|Segmentation|ABORT" "$log"; then
         echo "FAIL $(basename "$log"):"
         grep -E "ERROR: AddressSanitizer|Assert Error|SUMMARY|#[0-9] " "$log" | head -12

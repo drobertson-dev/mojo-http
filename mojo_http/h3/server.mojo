@@ -580,6 +580,8 @@ def _wake_waiter(hs: H3StreamPtr, executor: Int):
 
 def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     """Run a synchronous handler (its body is in) and answer."""
+    if hs[].ctx == 0 or _conn(hs[].ctx)[].ctl == 0:
+        return  # no request to run (never begun, or over)
     var sc = _conn(hs[].ctx)
     var cx = _ctx(sc[].ctx)
     sc[].status = 200
@@ -599,6 +601,8 @@ def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
 
 
 def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
+    if hs[].ctx == 0 or _conn(hs[].ctx)[].ctl == 0:
+        return
     var sc = _conn(hs[].ctx)
     sc[].body_streamed = True
     sc[].body_done = hs[].fin
@@ -637,6 +641,12 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     hs[].block.clear()
     hs[].headers_done = True
     if code == QPACK_DECOMPRESSION_FAILED:
+        # A connection error; the request never starts, so its context
+        # goes back now (it has no handle to run a handler with).
+        _resolve_none(hs)
+        _ctx_put(env, hs[].ctx)
+        hs[].ctx = 0
+        hs[].finished = True
         return QPACK_DECOMPRESSION_FAILED
     if code == QPACK_TOO_LARGE:
         _resolve_none(hs)
@@ -937,7 +947,10 @@ def h3_turn(env_addr: Int, conn: Int):
     var env = EnvPtr(unsafe_from_address=env_addr)
     var q = QuicPtr(unsafe_from_address=conn)
     _collect_orphans(env)
-    if not q[].handshake_done:
+    if not q[].handshake_done or q[].state >= STATE_CLOSING:
+        # Not yet, or no more: once closing (an error of ours, or of the
+        # peer's), nothing of what's left on its streams is read or run;
+        # the connection's end lets go of it (`h3_free`).
         return
     if q[].app_state == 0 and not _open(env, q):
         q[].close(H3_STREAM_CREATION_ERROR, 0, True)
