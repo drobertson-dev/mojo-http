@@ -415,10 +415,10 @@ def compress_buffered(c: ConnPtr):
     if c[].streaming:
         _start_stream(c, level)
         return
-    if not _eligible(c):
-        return
     var n = c[].resp_body.readable()
     if n < c[].compress_min:
+        return  # first: the cheapest test, and most small answers end here
+    if not _eligible(c):
         return
     c[].resp_headers.append_str("Vary: Accept-Encoding\r\n")
     if not _accepted(c):

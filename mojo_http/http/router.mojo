@@ -228,7 +228,7 @@ struct Router(App):
     def _match(self, k: Int, path: Int, n: Int, req: Request, record: Bool) -> Bool:
         """Whether route `k`'s pattern matches the path; with `record`, also
         add its parameters to `req`."""
-        var r = self._routes[k]
+        ref r = self._routes[k]
         var base = Int(self._arena.unsafe_ptr())
         var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
         if r.seg_count == 0:
@@ -259,7 +259,7 @@ struct Router(App):
         return pos == n + 1
 
     def _method_ok(self, k: Int, method: Int, mn: Int, head: Bool) -> Bool:
-        var r = self._routes[k]
+        ref r = self._routes[k]
         if r.method_len == 0:
             return True
         var m = Int(self._arena.unsafe_ptr()) + r.method_off
@@ -275,8 +275,19 @@ struct Router(App):
         var mp = Int(method.unsafe_ptr())
         var mn = method.byte_length()
         var head = _same(mp, mn, Int("HEAD".ptr()), 4)
+        # The path's first segment's length, found once: a route whose
+        # pattern starts with a literal of another length can't match, and
+        # most are passed over on that alone.
+        var first = 1 if n > 0 and _byte(p, 0) == byte["/"]() else 0
+        var first_end = first
+        while first_end < n and _byte(p, first_end) != byte["/"]():
+            first_end += 1
+        var first_len = first_end - first
         var other = -1
         for k in range(len(self._routes)):
+            ref r = self._routes[k]
+            if r.seg_count > 0 and self._segs[3 * r.seg_first] == _LIT and self._segs[3 * r.seg_first + 2] != first_len:
+                continue
             if not self._match(k, p, n, req, False):
                 continue
             if self._method_ok(k, mp, mn, head):

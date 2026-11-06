@@ -417,6 +417,19 @@ struct _Cache(Movable):
     def pick(mut self, root: StringSpan, prefix: StringSpan, req: Request) -> Int:
         """The block to answer `req` from, with a reference taken for it;
         0 if the path names no file under the root."""
+        # Most requests aren't for files: an origin-form target (the path,
+        # then any query) that doesn't start with the prefix (less its
+        # slash) is passed over before the path is worked out.
+        var t = req.target()
+        var pl = prefix.byte_length() - 1
+        var tp = t.unsafe_ptr()
+        if t.byte_length() > 0 and tp[0] == UInt8(47):  # "/"
+            if t.byte_length() < pl:
+                return 0
+            var pp = prefix.unsafe_ptr()
+            for k in range(pl):
+                if tp[k] != pp[k]:
+                    return 0
         var path = req.path()
         if not _under(path, prefix):
             return 0
