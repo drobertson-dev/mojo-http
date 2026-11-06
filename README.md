@@ -130,7 +130,7 @@ live metrics and an access log through `App.on_response` and
   response trailers, and gRPC (unary and streaming calls, compressed
   requests and replies, deadlines) with a Protocol Buffers codec.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256
-  for PostgreSQL; TLS to both), a process-wide cache, and a reverse proxy
+  and pipelined transactions for PostgreSQL; TLS to both), a process-wide cache, and a reverse proxy
   to HTTP/1.1 upstreams, plain or HTTPS.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.

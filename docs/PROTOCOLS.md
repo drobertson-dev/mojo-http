@@ -571,6 +571,15 @@ each worker opens its own connections as queries need them, up to
   back in order. The pool grows while every connection is busy, up to
   four connecting at once; a server out of slots (`53300`) lowers the
   cap.
+- **Transactions:** a `Batch` of statements, each with its parameters,
+  run by `transaction` as one pipeline under a single Sync, which the
+  server runs as one implicit transaction: all commit (`BatchRows`, one
+  `Rows` each), or the first failure rolls back the rest, its error
+  naming the statement after the SQLSTATE (`23505 statement 2 of 3:
+  ...`). No connection is set aside: it pipelines with other queries. Not
+  interactive (a statement can't use an earlier one's result); no BEGIN or
+  COMMIT inside, nor statements barred from transaction blocks. Parsed
+  unnamed, not cached.
 - **Text both ways:** parameters as the server would read them in SQL,
   results as it writes them (`Rows.text`, `int`, `float`, `bool`,
   `is_null`, column names and type OIDs).
@@ -590,15 +599,17 @@ each worker opens its own connections as queries need them, up to
   the system's. Bytes after the server's `S` are refused (plain text
   slipped in ahead of the handshake).
 
-**Not implemented:** direct TLS (`sslnegotiation=direct`), client
-certificates, Unix sockets, COPY, LISTEN/NOTIFY, transactions over several
-statements (the connections are shared), binary formats, cancel
-requests.
+**Not implemented:** direct TLS (`sslnegotiation=direct`), Unix sockets,
+COPY, LISTEN/NOTIFY, interactive transactions (the connections are
+shared), binary formats, cancel requests.
 
 **Checked by:** `pixi run pg-check` (postgres:18 in Docker: every
 password method and their failures, types, errors that leave the
 connection usable, a deadline, 50,000 rows, DML, 500 queries at once over
-four connections, handlers on two workers and a graceful shutdown; and a
+four connections, transactions (committed together; a unique violation
+and a syntax error each rolling back what came before; none; 50 beside 50
+queries on two connections, each counted once), handlers on two workers
+and a graceful shutdown; and a
 second server with ssl=on: require, prefer, verify-ca, verify-full and an
 unknown root refused, require refused by the plain server, the server's
 own view of the TLS, 500 queries at once over it; also under ASAN);

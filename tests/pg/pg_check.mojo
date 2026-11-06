@@ -5,8 +5,10 @@
 # usable, a deadline that passes, a big result and the result limit, DML
 # and a unique violation, 500 queries at once over a small pool, the
 # statement cache's overflow, each password method (SCRAM, md5, cleartext,
-# trust) and their failures, `close()`; then an HTTP server whose handlers
-# query, with two workers, and its graceful shutdown.
+# trust) and their failures, `close()`; transactions (`Batch`): committed
+# together, rolled back together on a failure, empty, and 50 at once beside
+# 50 queries on two connections; then an HTTP server whose handlers query,
+# with two workers, and its graceful shutdown.
 #
 # Usage: pg_check HOST PORT    (prints "ok NAME" per check; exit 1 on a failure)
 # HOST may be a name: it is looked up.
@@ -19,7 +21,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, Params, PgConfig, Postgres, Rows, sqlstate
+from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, Batch, BatchRows, Params, PgConfig, Postgres, Rows, sqlstate
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.platform.clock import monotonic_ns
@@ -218,6 +220,145 @@ def finished(dest: Int) -> Int:
 def high_water(dest: Int, n: Int):
     var counts = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
     counts[][2] = max(counts[][2], n)
+
+
+@no_inline
+def rec_tx(dest: Int, var o: TaskOutcome[BatchRows]):
+    """`N|each statement's tag, ;-separated|the last's first cell`, or
+    `failed CODE SQLSTATE` and whether the message names the statement
+    after the SQLSTATE (`23505 statement 2 of 3: `)."""
+    var text: String
+    if o.is_success():
+        var b = o.take_value()
+        var tags = String()
+        for i in range(len(b)):
+            if i > 0:
+                tags += ";"
+            tags += b.tag(i)
+        var last = String()
+        if len(b) > 0:
+            var r = b.take(len(b) - 1)
+            if len(r) > 0 and r.columns > 0:
+                last = String(r.text(0, 0))
+        text = String(len(b), "|", tags, "|", last)
+    else:
+        text = String("failed ", o.error.code, " ", sqlstate(o), " ", String(o.error.message).find(" statement ") == 5)
+    _Out(unsafe_from_address=dest)[].append(text^)
+
+
+@no_inline
+def row_params(id: Int, v: StaticString) -> Params:
+    var p = Params()
+    p.add_int(id)
+    p.add_text(v)
+    return p^
+
+
+@no_inline
+def tx_two() -> Batch:
+    var b = Batch()
+    b.add("INSERT INTO mojo_pg_tx VALUES ($1, $2)", row_params(1, "a"))
+    b.add("INSERT INTO mojo_pg_tx VALUES ($1, $2)", row_params(2, "b"))
+    b.add("SELECT count(*) FROM mojo_pg_tx")
+    return b^
+
+
+@no_inline
+def tx_dup() -> Batch:
+    """The second insert repeats a key: the first (id 3) must roll back."""
+    var b = Batch()
+    b.add("INSERT INTO mojo_pg_tx VALUES ($1, $2)", row_params(3, "c"))
+    b.add("INSERT INTO mojo_pg_tx VALUES ($1, $2)", row_params(1, "dup"))
+    b.add("SELECT 1")
+    return b^
+
+
+@no_inline
+def tx_syntax() -> Batch:
+    var b = Batch()
+    b.add("UPDATE mojo_pg_tx SET v = 'changed'")
+    b.add("SELEC 2")
+    return b^
+
+
+@no_inline
+def tx_bump() -> Batch:
+    var b = Batch()
+    b.add("UPDATE mojo_pg_count SET n = n + 1")
+    b.add("SELECT n FROM mojo_pg_count")
+    return b^
+
+
+__async def transactions(db_addr: Int, dest: Int) -> Int:
+    var db = db_at(db_addr)
+    var o0 = __await db[].query("DROP TABLE IF EXISTS mojo_pg_tx")
+    rec(dest, o0^)
+    var o1 = __await db[].query("CREATE TABLE mojo_pg_tx (id int PRIMARY KEY, v text)")
+    rec(dest, o1^)
+    var b1 = tx_two()
+    var t1 = __await db[].transaction(b1)
+    rec_tx(dest, t1^)
+    var b2 = tx_dup()
+    var t2 = __await db[].transaction(b2)
+    rec_tx(dest, t2^)
+    var o2 = __await db[].query("SELECT count(*), max(id) FROM mojo_pg_tx")
+    rec(dest, o2^)
+    var b3 = Batch()
+    var t3 = __await db[].transaction(b3)
+    rec_tx(dest, t3^)
+    var b4 = tx_syntax()
+    var t4 = __await db[].transaction(b4)
+    rec_tx(dest, t4^)
+    var o3 = __await db[].query("SELECT count(*) FROM mojo_pg_tx WHERE v = 'changed'")
+    rec(dest, o3^)
+    var o4 = __await db[].query("DROP TABLE mojo_pg_tx")
+    rec(dest, o4^)
+    close_db(db_addr)
+    return 0
+
+
+@no_inline
+def tally_tx(dest: Int, var o: TaskOutcome[BatchRows]):
+    var counts = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
+    if o.is_success():
+        var b = o.take_value()
+        if len(b) == 2 and b.tag(0) == "UPDATE 1" and len(b.results[1]) == 1:
+            counts[][0] += 1
+        else:
+            counts[][1] += 1
+    else:
+        counts[][1] += 1
+
+
+__async def bump(db_addr: Int, dest: Int) -> Int:
+    var b = tx_bump()
+    var o = __await db_at(db_addr)[].transaction(b)
+    tally_tx(dest, o^)
+    return 0
+
+
+@no_inline
+def spawn_mixed(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int):
+    for i in range(n):
+        spawn(bump(db_addr, tx_dest)).detach()
+        spawn(one(db_addr, i, q_dest)).detach()
+
+
+__async def tx_many(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int, dest: Int) -> Int:
+    var db = db_at(db_addr)
+    var o0 = __await db[].query("DROP TABLE IF EXISTS mojo_pg_count")
+    _ = o0^
+    var o1 = __await db[].query("CREATE TABLE mojo_pg_count AS SELECT 0 AS n")
+    _ = o1^
+    spawn_mixed(db_addr, n, tx_dest, q_dest)
+    while finished(tx_dest) < n or finished(q_dest) < n:
+        _ = __await sleep_ms(1)
+    var o2 = __await db[].query("SELECT n FROM mojo_pg_count")
+    rec(dest, o2^)
+    var o3 = __await db[].query("DROP TABLE mojo_pg_count")
+    _ = o3^
+    close_db(db_addr)
+    return 0
 
 
 __async def one(db_addr: Int, i: Int, dest: Int) -> Int:
@@ -468,6 +609,32 @@ def main() raises:
         out4.append("missing")
     bad += check("under the limit", out4[0], "1|a|SELECT 1")
     _ = db4^
+
+    # Transactions: a Batch under one Sync.
+    var dbx = Postgres(String("postgres://bench:bench@", hp, "/benchmark"), max_conns=2)
+    var outx = List[String]()
+    var rtx = Runtime()
+    _ = rtx.block_on(transactions(Int(Pointer(to=dbx)), Int(Pointer(to=outx))))
+    _ = rtx^
+    while len(outx) < 9:
+        outx.append("missing")
+    bad += check("transaction: two inserts and a count, together", outx[2], "3|INSERT 0 1;INSERT 0 1;SELECT 1|2")
+    bad += check("transaction: a unique violation, which statement said", outx[3], String("failed ", ERR_PG, " 23505 True"))
+    bad += check("transaction: the insert before it rolled back", outx[4], "1|2,2|SELECT 1")
+    bad += check("transaction: none", outx[5], "0||")
+    bad += check("transaction: a syntax error", outx[6], String("failed ", ERR_PG, " 42601 True"))
+    bad += check("transaction: the update before it rolled back", outx[7], "1|0|SELECT 1")
+    _ = dbx^
+    var dby = Postgres(String("postgres://bench:bench@", hp, "/benchmark"), max_conns=2)
+    var txc = List[Int](length=3, fill=0)
+    var qc = List[Int](length=3, fill=0)
+    var outm = List[String]()
+    var rtm2 = Runtime()
+    _ = rtm2.block_on(tx_many(Int(Pointer(to=dby)), 50, Int(Pointer(to=txc)), Int(Pointer(to=qc)), Int(Pointer(to=outm))))
+    _ = rtm2^
+    bad += check("50 transactions beside 50 queries", String(txc[0], " ok, ", txc[1], " bad; ", qc[0], " ok, ", qc[1], " bad"), "50 ok, 0 bad; 50 ok, 0 bad")
+    bad += check("each counted once", outm[0] if len(outm) > 0 else String("nothing"), "1|50|SELECT 1")
+    _ = dby^
 
     # Each password method, and failures.
     bad += run_who(String("postgres://bench:bench@", hp, "/benchmark"), "1|bench|SELECT 1")

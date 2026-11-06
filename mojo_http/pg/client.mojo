@@ -26,6 +26,17 @@ Each query is its own Sync: one failing doesn't touch the others, and
 each runs in its own implicit transaction. So a statement that changes
 the session (`BEGIN`, `SET`, `LISTEN`) is out: the connection is shared.
 
+Several statements as one transaction: a `Batch` (rows.mojo), run by
+`transaction`, goes as one pipeline under a single Sync, which PostgreSQL
+runs as one implicit transaction: all of them commit, or the first that
+fails rolls back the rest (its error says which: "23505 statement 2 of
+3: duplicate key ..."). No
+connection is set aside for it, so it pipelines with the other queries.
+What a statement sends can't depend on an earlier one's result (no
+interactive transactions); a batch mustn't hold BEGIN, COMMIT, or
+statements that can't run in a transaction block (VACUUM, CREATE INDEX
+CONCURRENTLY). Its statements are parsed unnamed, not cached.
+
 A connection is driven by a task of its own, which writes what's queued,
 reads what arrives and wakes each query's task when its ReadyForQuery is
 in. A query's wait has a deadline (30 s by default); a query given up on
@@ -52,9 +63,8 @@ a server that asks for one, as libpq's (none given: none sent). Bytes after
 the server's 'S' are refused (they'd be plain text pretending to be inside
 TLS).
 
-Not done yet: Unix sockets, COPY, LISTEN/NOTIFY, transactions over several
-statements, binary formats, cancel requests, client certificates, direct
-TLS (`sslnegotiation=direct`).
+Not done yet: Unix sockets, COPY, LISTEN/NOTIFY, interactive transactions,
+binary formats, cancel requests, direct TLS (`sslnegotiation=direct`).
 
 The frames of the awaiting functions hold Ints only (the async envelope,
 docs/ASYNC-ENVELOPE.md); the work is in `@no_inline` helpers over heap
@@ -101,7 +111,7 @@ from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .auth import SCRAM_SHA_256, Scram, md5_password, new_nonce
-from .rows import Params, Rows
+from .rows import Batch, BatchRows, Params, Rows
 from .wire import (
     AUTH_CLEARTEXT,
     AUTH_MD5,
@@ -564,6 +574,10 @@ struct _Query(Movable):
     var message: String
     var rows: Rows
     var max_result: Int
+    var batch_n: Int
+    """A transaction's statement count (0: one query)."""
+    var batch: List[Rows]
+    """A transaction's results so far, one per statement completed."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -579,6 +593,8 @@ struct _Query(Movable):
         self.message = String()
         self.rows = Rows()
         self.max_result = 0
+        self.batch_n = 0
+        self.batch = List[Rows]()
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0:
@@ -660,6 +676,64 @@ def _query_new(shared: Int, sql: StringSpan, params: Params, has_params: Bool, d
     q[].state = _Q_QUEUED
     _route(w_addr, addr, 0)
     return addr
+
+
+@no_inline
+def _batch_new(shared: Int, batch: Batch, deadline_ns: Int) -> Int:
+    """A transaction's record: each statement parsed unnamed, bound,
+    described and executed, then one Sync (PostgreSQL runs what comes
+    before a Sync as one implicit transaction)."""
+    var mem = unsafe_alloc[_Query](1)
+    mem.unsafe_write(_Query(0, -1))
+    var addr = Int(mem)
+    var q = _query(addr)
+    var ex = current_executor()
+    if Int(ex) == 0:
+        q[].fail(ERR_CLOSED, "a query runs in a task, on a worker")
+        return addr
+    var now = ex[].now()
+    q[].deadline = now + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    if q[].deadline <= now:
+        q[].fail(ERR_TIMED_OUT, "the query's deadline passed")
+        return addr
+    if len(batch) == 0:
+        return addr  # nothing to run: done, with no results
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed:
+        q[].fail(ERR_CLOSED, "the database client is closed")
+        return addr
+    var w = _worker(w_addr)
+    q[].worker = w_addr
+    w[].holders += 1
+    q[].max_result = w[].config.max_result
+    q[].batch_n = len(batch)
+    for i in range(len(batch)):
+        put_parse(q[].msg, "", batch.sql[i])
+        put_bind(q[].msg, "", batch.params[i].data, batch.params[i].lens)
+        put_describe(q[].msg, 80, "")  # 'P'
+        put_execute(q[].msg)
+    put_sync(q[].msg)
+    q[].state = _Q_QUEUED
+    _route(w_addr, addr, 0)
+    return addr
+
+
+@no_inline
+def _batch_finish(addr: Int, code: Int) -> TaskOutcome[BatchRows]:
+    if code == ERR_CANCELLED:
+        return TaskOutcome[BatchRows].cancelled()
+    if code == ERR_TIMED_OUT:
+        return TaskOutcome[BatchRows].failed(ERR_TIMED_OUT, "the query's deadline passed")
+    var q = _query(addr)
+    var outcome: TaskOutcome[BatchRows]
+    if q[].code != 0:
+        outcome = TaskOutcome[BatchRows].failed(q[].code, q[].message.copy())
+    else:
+        var out = BatchRows()
+        swap(out.results, q[].batch)
+        outcome = TaskOutcome[BatchRows].success(out^)
+    _query_free(addr)
+    return outcome^
 
 
 @no_inline
@@ -1403,6 +1477,9 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     if t == MSG_PARSE_COMPLETE:
         q[].parse_ok = True
         return True
+    if t == MSG_EMPTY_QUERY and q[].batch_n > 0:
+        q[].batch.append(Rows())  # an empty statement: no rows, no tag
+        return True
     if t == MSG_BIND_COMPLETE or t == MSG_PARAMETER_DESCRIPTION or t == MSG_CLOSE_COMPLETE or t == MSG_EMPTY_QUERY or t == MSG_PORTAL_SUSPENDED:
         return True
     if t == MSG_ROW_DESCRIPTION or t == MSG_NO_DATA:
@@ -1418,7 +1495,13 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
         q[].rows.tag = String(text_at(p, end if end >= 0 else n))
         if q[].stmt >= 0 and len(q[].rows.desc) == 0:
             q[].rows.desc = _worker(c[].worker)[].stmt_desc[q[].stmt].copy()
+        if q[].batch_n > 0:
+            # A transaction's statement is done: its rows, then the next's.
+            var r = Rows()
+            swap(r, q[].rows)
+            q[].batch.append(r^)
         return True
+
     if t == MSG_ERROR:
         var e = parse_error(p, n)
         var k = q[].stmt
@@ -1429,7 +1512,15 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
                 c[].prepared[k] = 0  # gone from the session (DISCARD ALL?)
             elif e.code == "0A000":
                 c[].prepared[k] = 2  # the plan's result changed: re-prepare
-        q[].fail(ERR_PG, e.text())
+        if q[].batch_n > 0:
+            # The rest are skipped, and the transaction rolled back.
+            # SQLSTATE first, as every query's error (`sqlstate`), then which.
+            var text = e.text()
+            var rest = String(text[byte = min(e.code.byte_length() + 1, text.byte_length()) :])
+            q[].fail(ERR_PG, String(e.code, " statement ", len(q[].batch) + 1, " of ", q[].batch_n, ": ", rest))
+            q[].batch.clear()
+        else:
+            q[].fail(ERR_PG, e.text())
         q[].rows = Rows()
         return True
     if t == MSG_COPY_IN or t == MSG_COPY_OUT or t == MSG_COPY_BOTH:
@@ -1640,3 +1731,12 @@ struct Postgres(ImplicitlyCopyable):
         var q = _query_new(self._shared, sql, Params(), False, deadline_ns)
         var code = __await _QueryWait(q)
         return _query_finish(q, code)
+
+    @always_inline
+    __async def transaction(self, batch: Batch, deadline_ns: Int = -1) -> TaskOutcome[BatchRows]:
+        """Run the batch's statements as one transaction (module docs): all
+        commit, with each one's rows; or none, the error naming the one that
+        failed."""
+        var q = _batch_new(self._shared, batch, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _batch_finish(q, code)

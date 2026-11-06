@@ -18,4 +18,4 @@ from .client import (
     Postgres,
     sqlstate,
 )
-from .rows import Params, Rows
+from .rows import Batch, BatchRows, Params, Rows

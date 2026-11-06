@@ -235,3 +235,56 @@ struct Rows(Movable, Sized):
             scale *= 10
             i -= 1
         return v if i < len(b) else 0
+
+
+struct Batch(Movable, Sized):
+    """Statements to run as one transaction (`Postgres.transaction`): all
+    of them, or, if one fails, none. Each with its own parameters.
+
+        var b = Batch()
+        b.add("UPDATE accounts SET balance = balance - $1 WHERE id = $2", debit)
+        b.add("UPDATE accounts SET balance = balance + $1 WHERE id = $2", credit)
+        var done = __await db.transaction(b)
+    """
+
+    var sql: List[String]
+    var params: List[Params]
+
+    def __init__(out self):
+        self.sql = List[String]()
+        self.params = List[Params]()
+
+    def __len__(self) -> Int:
+        return len(self.sql)
+
+    def add(mut self, sql: StringSpan, params: Params):
+        self.sql.append(String(sql))
+        self.params.append(params.copy())
+
+    def add(mut self, sql: StringSpan):
+        """A statement that takes no parameters."""
+        self.sql.append(String(sql))
+        self.params.append(Params())
+
+
+struct BatchRows(Movable, Sized):
+    """What a transaction's statements returned, one `Rows` each, in
+    order."""
+
+    var results: List[Rows]
+
+    def __init__(out self):
+        self.results = List[Rows]()
+
+    def __len__(self) -> Int:
+        return len(self.results)
+
+    def tag(self, i: Int) -> String:
+        """Statement `i`'s command tag (`UPDATE 1`)."""
+        return self.results[i].tag.copy()
+
+    def take(mut self, i: Int) -> Rows:
+        """Statement `i`'s rows, moved out (an empty `Rows` stays)."""
+        var r = Rows()
+        swap(r, self.results[i])
+        return r^
