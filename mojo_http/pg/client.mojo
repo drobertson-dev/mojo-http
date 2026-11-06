@@ -63,8 +63,20 @@ a server that asks for one, as libpq's (none given: none sent). Bytes after
 the server's 'S' are refused (they'd be plain text pretending to be inside
 TLS).
 
-Not done yet: Unix sockets, COPY, LISTEN/NOTIFY, interactive transactions,
-binary formats, cancel requests, direct TLS (`sslnegotiation=direct`).
+LISTEN/NOTIFY: `listen(channels)` gives a `Listener` with a connection of
+its own on the calling worker, outside the pool (LISTEN is the session's,
+and pool connections are shared), which runs `LISTEN "channel"` for each
+once it's up. Notifications wait in its inbox, up to `max_pending` (the
+oldest dropped past that), until `__await l.next()` takes the next: 1
+(`channel`, `payload`, the sending backend's `pid`, until the next
+`next`), 0 at the deadline, ERR_PG_LOST once if the connection went (it
+listens again on a new one, at most once a second; notifications sent
+meanwhile are lost), ERR_PG once if a LISTEN failed, ERR_CLOSED once
+closed. `notify` is `SELECT pg_notify($1, $2)` on the pool. A listener is
+its worker's.
+
+Not done yet: Unix sockets, COPY, interactive transactions, binary
+formats, cancel requests, direct TLS (`sslnegotiation=direct`).
 
 The frames of the awaiting functions hold Ints only (the async envelope,
 docs/ASYNC-ENVELOPE.md); the work is in `@no_inline` helpers over heap
@@ -178,6 +190,9 @@ comptime ERR_PG_CONNECT = 7405
 """The server couldn't be reached (a lookup, a connect)."""
 
 comptime DEFAULT_DEADLINE_NS = 30_000_000_000
+comptime LISTEN_MAX_PENDING = 10_000
+"""Notifications a listener keeps before dropping its oldest."""
+comptime _LISTEN_RETRY_NS = 1_000_000_000
 
 
 def sqlstate[T: Movable & Deinitable](outcome: TaskOutcome[T]) -> String:
@@ -578,6 +593,8 @@ struct _Query(Movable):
     """A transaction's statement count (0: one query)."""
     var batch: List[Rows]
     """A transaction's results so far, one per statement completed."""
+    var listen: Int
+    """A listener's own LISTEN (its `_Listen`): nobody waits for it."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -595,6 +612,7 @@ struct _Query(Movable):
         self.max_result = 0
         self.batch_n = 0
         self.batch = List[Rows]()
+        self.listen = 0
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0:
@@ -622,6 +640,11 @@ def _deliver(addr: Int):
     """A query's result is in (or it failed): its task is woken, or, if it
     was given up on, it's freed."""
     var q = _query(addr)
+    if q[].listen != 0:
+        if q[].code != 0:
+            _listen_failed(q[].listen, q[].message)
+        _query_free(addr)
+        return
     if q[].state == _Q_ABANDONED:
         _query_free(addr)
         return
@@ -716,6 +739,14 @@ def _batch_new(shared: Int, batch: Batch, deadline_ns: Int) -> Int:
     q[].state = _Q_QUEUED
     _route(w_addr, addr, 0)
     return addr
+
+
+@no_inline
+def _notify_new(shared: Int, channel: StringSpan, payload: StringSpan, deadline_ns: Int) -> Int:
+    var p = Params()
+    p.add_text(channel)
+    p.add_text(payload)
+    return _query_new(shared, "SELECT pg_notify($1, $2)", p, True, deadline_ns)
 
 
 @no_inline
@@ -848,6 +879,8 @@ struct _Conn(Movable):
     var counted_connecting: Bool
     var tls: Int
     """The connection's TLS session, or 0."""
+    var listen: Int
+    """A listener's (its `_Listen`), outside the pool; 0 for the pool's."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -878,6 +911,7 @@ struct _Conn(Movable):
         self.was_ready = False
         self.counted_connecting = True
         self.tls = 0
+        self.listen = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -894,8 +928,9 @@ def _wake_driver(addr: Int):
         c[].notify = WaitToken(0, 0, 0)
 
 
-def _conn_new(w_addr: Int) -> Int:
-    """A connection for the worker, its driver spawned."""
+def _conn_new(w_addr: Int, listen: Int = 0) -> Int:
+    """A connection for the worker (or for listener `listen`, outside the
+    pool, its LISTENs queued), its driver spawned."""
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
@@ -913,8 +948,28 @@ def _conn_new(w_addr: Int) -> Int:
     else:
         c[].lookup = start_lookup(host)
         c[].state = _C_LOOKUP
-    w[].conns.append(addr)
-    w[].connecting += 1
+    if listen != 0:
+        c[].listen = listen
+        c[].counted_connecting = False
+        ref names = _ListenPtr(unsafe_from_address=listen)[].channels
+        for i in range(len(names)):
+            var mem = unsafe_alloc[_Query](1)
+            mem.unsafe_write(_Query(w_addr, -1))
+            var qa = Int(mem)
+            _query(qa)[].listen = listen
+            _query(qa)[].state = _Q_QUEUED
+            _query(qa)[].max_result = w[].config.max_result
+            put_parse(_query(qa)[].msg, "", _listen_sql(names[i]))
+            put_bind(_query(qa)[].msg, "", List[UInt8](), List[Int]())
+            put_describe(_query(qa)[].msg, 80, "")
+            put_execute(_query(qa)[].msg)
+            put_sync(_query(qa)[].msg)
+            _query(qa)[].conn = addr
+            w[].holders += 1
+            c[].queue.append(qa)
+    else:
+        w[].conns.append(addr)
+        w[].connecting += 1
     w[].holders += 1
     spawn(_driver(addr)).detach()
     return addr
@@ -998,6 +1053,12 @@ def _die(addr: Int, code: Int, var message: String):
     swap(queue, c[].queue)
     var sent = c[].sent
     c[].sent = 0
+    if c[].listen != 0:
+        # A listener's: its LISTENs go with it (never to the pool's).
+        for i in range(len(queue)):
+            _query_free(queue[i])
+        _listen_lost(c[].listen, addr)
+        return
     var others = False
     for i in range(len(w[].conns)):
         if _conn(w[].conns[i])[].state == _C_READY:
@@ -1110,8 +1171,10 @@ def _conn_connected(addr: Int, result: ConnectResult):
 
 def _idle_end(c: _ConnPtr) -> Bool:
     """Whether a ready connection should end now: nothing outstanding, and
-    the pool closed or the worker draining."""
+    the pool closed or the worker draining; or its listener closed."""
     var w = _worker(c[].worker)
+    if c[].listen != 0 and _ListenPtr(unsafe_from_address=c[].listen)[].closed:
+        return c[].state == _C_READY
     return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or w[].draining)
 
 
@@ -1448,7 +1511,11 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
 
 def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     var c = _conn(addr)
-    if t == MSG_PARAMETER_STATUS or t == MSG_NOTICE or t == MSG_NOTIFICATION:
+    if t == MSG_NOTIFICATION:
+        if c[].listen != 0:
+            _listen_push(c[].listen, p, n)
+        return True
+    if t == MSG_PARAMETER_STATUS or t == MSG_NOTICE:
         return True
     if t == MSG_ERROR:
         var e = parse_error(p, n)
@@ -1732,6 +1799,24 @@ struct Postgres(ImplicitlyCopyable):
         var code = __await _QueryWait(q)
         return _query_finish(q, code)
 
+    def listen(self, channels: List[String], max_pending: Int = LISTEN_MAX_PENDING) -> Listener:
+        """LISTEN on `channels`, on a connection of the listener's own
+        (module docs); `ok()` is False outside a task or once closed."""
+        return Listener(_listen_new(self._shared, channels, max_pending))
+
+    def listen(self, channel: StringSpan, max_pending: Int = LISTEN_MAX_PENDING) -> Listener:
+        var one = List[String]()
+        one.append(String(channel))
+        return Listener(_listen_new(self._shared, one, max_pending))
+
+    @always_inline
+    __async def notify(self, channel: StringSpan, payload: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        """NOTIFY, as `SELECT pg_notify($1, $2)` on the pool (delivered when
+        that statement's transaction commits: at once, here)."""
+        var q = _notify_new(self._shared, channel, payload, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _query_finish(q, code)
+
     @always_inline
     __async def transaction(self, batch: Batch, deadline_ns: Int = -1) -> TaskOutcome[BatchRows]:
         """Run the batch's statements as one transaction (module docs): all
@@ -1740,3 +1825,311 @@ struct Postgres(ImplicitlyCopyable):
         var q = _batch_new(self._shared, batch, deadline_ns)
         var code = __await _QueryWait(q)
         return _batch_finish(q, code)
+
+
+# ---------------------------------------------------------- LISTEN/NOTIFY
+
+
+def _listen_sql(name: StringSpan) -> String:
+    """`LISTEN "name"`, the name quoted as an identifier (its `"` doubled):
+    case and characters kept as given."""
+    var q = String('LISTEN "')
+    for cp in name.codepoint_slices():
+        q += '""' if cp == '"' else String(cp)
+    q += '"'
+    return q^
+
+
+struct _Listen(Movable):
+    """A listener: its worker, its connection (0 between connections), its
+    channels, and the notifications waiting."""
+
+    var worker: Int
+    var conn: Int
+    var channels: List[String]
+    var inbox: List[UInt8]
+    """Notifications, oldest first from `in_start`: the pid (4 bytes), then
+    the channel and the payload, each a 4-byte length and its bytes."""
+    var in_start: Int
+    var count: Int
+    var dropped: Int
+    var max_pending: Int
+    var lost: Bool
+    var failed: String
+    """A LISTEN's error, until `next` says so."""
+    var closed: Bool
+    var last_connect: Int
+    var refs: Int
+    var waiter: WaitToken
+    var channel: List[UInt8]
+    var payload: List[UInt8]
+    var pid: Int
+
+    def __init__(out self, worker: Int, var channels: List[String], max_pending: Int):
+        self.worker = worker
+        self.conn = 0
+        self.channels = channels^
+        self.inbox = List[UInt8]()
+        self.in_start = 0
+        self.count = 0
+        self.dropped = 0
+        self.max_pending = max(max_pending, 1)
+        self.lost = False
+        self.failed = String()
+        self.closed = False
+        self.last_connect = 0
+        self.refs = 1
+        self.waiter = WaitToken(0, 0, 0)
+        self.channel = List[UInt8]()
+        self.payload = List[UInt8]()
+        self.pid = 0
+
+
+comptime _ListenPtr = Pointer[_Listen, MutUntrackedOrigin]
+
+
+def _listen_unref(addr: Int):
+    var l = _ListenPtr(unsafe_from_address=addr)
+    l[].refs -= 1
+    if l[].refs > 0:
+        return
+    var worker = l[].worker
+    l.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=l).unsafe_with_layout(Layout[_Listen].single()))
+    _worker_unhold(worker)
+
+
+def _listen_connect(addr: Int):
+    var l = _ListenPtr(unsafe_from_address=addr)
+    l[].last_connect = exec_at(_worker(l[].worker)[].executor)[].now()
+    l[].refs += 1
+    l[].conn = _conn_new(l[].worker, addr)
+
+
+def _listen_wake(l: _ListenPtr):
+    if l[].waiter.rec != 0:
+        _ = exec_at(_worker(l[].worker)[].executor)[].wake(l[].waiter, WAKE_NOTIFY)
+        l[].waiter = WaitToken(0, 0, 0)
+
+
+def _listen_lost(addr: Int, conn: Int):
+    var l = _ListenPtr(unsafe_from_address=addr)
+    if l[].conn == conn:
+        l[].conn = 0
+        if not l[].closed:
+            l[].lost = True
+        _listen_wake(l)
+    _conn(conn)[].listen = 0
+    _listen_unref(addr)
+
+
+def _listen_failed(addr: Int, message: String):
+    var l = _ListenPtr(unsafe_from_address=addr)
+    if l[].failed.byte_length() == 0:
+        l[].failed = message.copy()
+    _listen_wake(l)
+
+
+def _put_part(mut out: List[UInt8], p: Int, n: Int):
+    out.append(UInt8((n >> 24) & 0xFF))
+    out.append(UInt8((n >> 16) & 0xFF))
+    out.append(UInt8((n >> 8) & 0xFF))
+    out.append(UInt8(n & 0xFF))
+    for i in range(n):
+        out.append(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + i)[])
+
+
+def _take_part(l: _ListenPtr, mut into: List[UInt8]):
+    var at = l[].in_start
+    var n = (Int(l[].inbox[at]) << 24) | (Int(l[].inbox[at + 1]) << 16) | (Int(l[].inbox[at + 2]) << 8) | Int(l[].inbox[at + 3])
+    into.clear()
+    for i in range(n):
+        into.append(l[].inbox[at + 4 + i])
+    l[].in_start = at + 4 + n
+
+
+def _listen_pop(l: _ListenPtr):
+    var at = l[].in_start
+    l[].pid = (Int(l[].inbox[at]) << 24) | (Int(l[].inbox[at + 1]) << 16) | (Int(l[].inbox[at + 2]) << 8) | Int(l[].inbox[at + 3])
+    l[].in_start = at + 4
+    _take_part(l, l[].channel)
+    _take_part(l, l[].payload)
+    l[].count -= 1
+    if l[].count == 0:
+        l[].inbox.clear()
+        l[].in_start = 0
+    elif l[].in_start > 65536 and 2 * l[].in_start > len(l[].inbox):
+        var rest = len(l[].inbox) - l[].in_start
+        for i in range(rest):
+            l[].inbox[i] = l[].inbox[l[].in_start + i]
+        l[].inbox.resize(rest, 0)
+        l[].in_start = 0
+
+
+def _listen_push(addr: Int, p: Int, n: Int):
+    """A NotificationResponse: the backend's pid, the channel, the payload
+    (each NUL-terminated)."""
+    var l = _ListenPtr(unsafe_from_address=addr)
+    if n < 6:
+        return
+    var pid = get_i32(p)
+    var c_end = cstring_end(p + 4, n - 4)
+    if c_end < 0:
+        return
+    var rest = p + 4 + c_end + 1
+    var r_end = cstring_end(rest, n - 4 - c_end - 1)
+    if r_end < 0:
+        return
+    if l[].count >= l[].max_pending:
+        var drop = List[UInt8]()
+        l[].in_start += 4
+        _take_part(l, drop)
+        _take_part(l, drop)
+        l[].count -= 1
+        l[].dropped += 1
+    l[].inbox.append(UInt8((pid >> 24) & 0xFF))
+    l[].inbox.append(UInt8((pid >> 16) & 0xFF))
+    l[].inbox.append(UInt8((pid >> 8) & 0xFF))
+    l[].inbox.append(UInt8(pid & 0xFF))
+    _put_part(l[].inbox, p + 4, c_end)
+    _put_part(l[].inbox, rest, r_end)
+    l[].count += 1
+    _listen_wake(l)
+
+
+@no_inline
+def _listen_new(shared: Int, channels: List[String], max_pending: Int) -> Int:
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed or len(channels) == 0:
+        return 0
+    var names = List[String]()
+    for i in range(len(channels)):
+        names.append(channels[i].copy())
+    var mem = unsafe_alloc[_Listen](1)
+    mem.unsafe_write(_Listen(w_addr, names^, max_pending))
+    _worker(w_addr)[].holders += 1
+    var addr = Int(mem)
+    _listen_connect(addr)
+    return addr
+
+
+@no_inline
+def _listen_step(addr: Int, deadline: Int, resumed: Bool) -> Int:
+    if addr == 0:
+        return ERR_CLOSED
+    var l = _ListenPtr(unsafe_from_address=addr)
+    var ex = current_executor()
+    if Int(ex) == 0 or Int(ex) != _worker(l[].worker)[].executor:
+        return ERR_CLOSED
+    if resumed:
+        l[].waiter = WaitToken(0, 0, 0)
+        if io_wake_check(Int(ex)) == ERR_CANCELLED:
+            return ERR_CANCELLED
+    if l[].closed:
+        return ERR_CLOSED
+    if l[].count > 0:
+        _listen_pop(l)
+        return 1
+    if l[].failed.byte_length() > 0:
+        l[].payload = List[UInt8](l[].failed.as_bytes())
+        l[].failed = String()
+        return ERR_PG
+    if l[].lost:
+        l[].lost = False
+        return ERR_PG_LOST
+    var now = ex[].now()
+    var retry = 0
+    if l[].conn == 0:
+        retry = l[].last_connect + _LISTEN_RETRY_NS
+        if now >= retry and not _worker(l[].worker)[].closed:
+            _listen_connect(addr)
+            retry = 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline >= 0 and deadline <= now:
+        return 0
+    l[].waiter = ex[].begin_wait()
+    var wake = deadline if deadline >= 0 else 0
+    if retry != 0 and (wake == 0 or retry < wake):
+        wake = retry
+    if wake != 0:
+        ex[].arm_timer(wake, l[].waiter)
+    return IO_PENDING
+
+
+struct _ListenWait:
+    var addr: Int
+    var deadline: Int
+
+    def __init__(out self, addr: Int, deadline: Int):
+        self.addr = addr
+        self.deadline = deadline
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _listen_step(self.addr, self.deadline, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(Int(current_executor())))
+            code = _listen_step(self.addr, self.deadline, True)
+        return code
+
+
+@no_inline
+def _listen_close(addr: Int):
+    if addr == 0:
+        return
+    var l = _ListenPtr(unsafe_from_address=addr)
+    l[].closed = True
+    if l[].conn != 0:
+        _wake_driver(l[].conn)
+    _listen_unref(addr)
+
+
+@always_inline
+def _view(b: List[UInt8]) -> Span[UInt8, ImmUntrackedOrigin]:
+    return Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(b.unsafe_ptr())), length=len(b))
+
+
+struct Listener(Movable):
+    """Channels LISTENed to (`Postgres.listen`), on the worker that made
+    it; closed when dropped."""
+
+    var _l: Int
+
+    def __init__(out self, l: Int):
+        self._l = l
+
+    def __deinit__(deinit self):
+        _listen_close(self._l)
+
+    def ok(self) -> Bool:
+        return self._l != 0
+
+    def next(self, deadline_ns: Int = -1) -> _ListenWait:
+        """Awaitable: the next notification (1), or 0 at `deadline_ns`
+        (absolute; -1 for none), ERR_PG_LOST once after the connection went
+        (it listens again), ERR_PG once a LISTEN failed (its error in
+        `payload`), ERR_CLOSED, ERR_CANCELLED."""
+        return _ListenWait(self._l, deadline_ns)
+
+    def channel(self) -> StringSpan[ImmUntrackedOrigin]:
+        if self._l == 0:
+            return StringSpan[ImmUntrackedOrigin]()
+        return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=_view(_ListenPtr(unsafe_from_address=self._l)[].channel))
+
+    def payload(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The notification's payload (text, as PostgreSQL's), until the next
+        `next`."""
+        if self._l == 0:
+            return StringSpan[ImmUntrackedOrigin]()
+        return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=_view(_ListenPtr(unsafe_from_address=self._l)[].payload))
+
+    def pid(self) -> Int:
+        """The notifying backend's process ID."""
+        return _ListenPtr(unsafe_from_address=self._l)[].pid if self._l != 0 else 0
+
+    def dropped(self) -> Int:
+        return _ListenPtr(unsafe_from_address=self._l)[].dropped if self._l != 0 else 0
+
+    def pending(self) -> Int:
+        return _ListenPtr(unsafe_from_address=self._l)[].count if self._l != 0 else 0

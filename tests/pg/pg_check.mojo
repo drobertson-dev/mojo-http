@@ -7,7 +7,10 @@
 # statement cache's overflow, each password method (SCRAM, md5, cleartext,
 # trust) and their failures, `close()`; transactions (`Batch`): committed
 # together, rolled back together on a failure, empty, and 50 at once beside
-# 50 queries on two connections; then an HTTP server whose handlers query,
+# 50 queries on two connections; LISTEN/NOTIFY (in order with the sender's
+# pid, a deadline, a name that needs quoting, the listening backend
+# terminated and the listener back, the inbox's bound, closing); then an
+# HTTP server whose handlers query,
 # with two workers, and its graceful shutdown.
 #
 # Usage: pg_check HOST PORT    (prints "ok NAME" per check; exit 1 on a failure)
@@ -21,7 +24,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, Batch, BatchRows, Params, PgConfig, Postgres, Rows, sqlstate
+from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, ERR_PG_LOST, Batch, BatchRows, Listener, Params, PgConfig, Postgres, Rows, sqlstate
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.platform.clock import monotonic_ns
@@ -361,6 +364,126 @@ __async def tx_many(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int, dest: Int) 
     return 0
 
 
+# ------------------------------------------------------------- LISTEN/NOTIFY
+
+
+@no_inline
+def heard(l: Listener) -> String:
+    return String(l.channel(), "|", l.payload())
+
+
+@no_inline
+def names(a: StaticString, b: StaticString) -> List[String]:
+    var l = List[String]()
+    l.append(String(a))
+    l.append(String(b))
+    return l^
+
+
+@no_inline
+def numbered(prefix: StaticString, i: Int) -> String:
+    return String(prefix, i)
+
+
+@no_inline
+def count_in_order(count: Int, l: Listener, i: Int, pid_seen: Int):
+    """`count` is two Ints (a List's data): in order so far, a pid seen."""
+    if String(l.channel()) == "mh_chan" and String(l.payload()) == String("n", i):
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=count)[] += 1
+    if l.pid() > 0:
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=count + 8)[] = l.pid()
+
+
+@always_inline
+__async def until_listening(db_addr: Int, l_addr: Int, channel: StaticString) -> Int:
+    """NOTIFY `warmup` on `channel` until the listener hears it: 0 once it
+    has (and the warmups are drained), -1 after five seconds."""
+    var db = db_at(db_addr)
+    var l = Pointer[Listener, MutUntrackedOrigin](unsafe_from_address=l_addr)
+    var start = now_ns()
+    while True:
+        var o = __await db[].notify(channel, "warmup")
+        _ = o^
+        var got = __await l[].next(now_ns() + 20_000_000)
+        if got == 1:
+            while True:
+                var more = __await l[].next(now_ns() + 30_000_000)
+                if more != 1:
+                    return 0
+        if now_ns() - start > 5_000_000_000:
+            return -1
+
+
+@always_inline
+__async def listening_backends(db_addr: Int, want: Int) -> Int:
+    """Poll pg_stat_activity until `want` backends' last query was a LISTEN:
+    0 once so, -1 after three seconds."""
+    var db = db_at(db_addr)
+    var start = now_ns()
+    while True:
+        var o = __await db[].query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
+        var n = -1
+        if o.is_success():
+            var rows = o.take_value()
+            n = rows.int(0, 0)
+        if n == want:
+            return 0
+        if now_ns() - start > 3_000_000_000:
+            return -1
+        _ = __await sleep_ms(20)
+
+
+__async def listen_notify(db_addr: Int, dest: Int, count: Int) -> Int:
+    var db = db_at(db_addr)
+    var l = db[].listen(names("mh_chan", "we\"ird"))
+    note(dest, String(l.ok()))  # 0
+    note(dest, String(__await until_listening(db_addr, Int(Pointer(to=l)), "mh_chan")))  # 1
+    var i = 0
+    while i < 50:
+        var o = __await db[].notify("mh_chan", numbered("n", i))
+        _ = o^
+        i += 1
+    var k = 0
+    while k < 50:
+        var got = __await l.next(now_ns() + 2_000_000_000)
+        if got == 1:
+            count_in_order(count, l, k, 0)
+        k += 1
+    var empty = __await l.next(now_ns() + 50_000_000)
+    note(dest, String(empty))  # 2
+    var oq = __await db[].notify("we\"ird", "quoted")
+    _ = oq^
+    var got_q = __await l.next(now_ns() + 2_000_000_000)
+    note(dest, String(got_q, " ", heard(l)))  # 3
+    # The listening backend terminated: said once, then listening again.
+    var kill = __await db[].query("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE query LIKE 'LISTEN %' AND pid <> pg_backend_pid()")
+    rec(dest, kill^)  # 4
+    var lost = __await l.next(now_ns() + 3_000_000_000)
+    note(dest, String(lost == ERR_PG_LOST))  # 5
+    note(dest, String(__await until_listening(db_addr, Int(Pointer(to=l)), "mh_chan")))  # 6
+    var oa = __await db[].notify("mh_chan", "again")
+    _ = oa^
+    var got_a = __await l.next(now_ns() + 2_000_000_000)
+    note(dest, String(got_a, " ", heard(l)))  # 7
+    # Closed: its backend goes.
+    _ = l^
+    note(dest, String(__await listening_backends(db_addr, 0)))  # 8
+    # The inbox's bound.
+    var small = db[].listen("mh_small", max_pending=5)
+    note(dest, String(__await until_listening(db_addr, Int(Pointer(to=small)), "mh_small")))  # 9
+    var j = 0
+    while j < 10:
+        var o = __await db[].notify("mh_small", numbered("d", j))
+        _ = o^
+        j += 1
+    _ = __await sleep_ms(100)
+    var first = __await small.next(now_ns() + 1_000_000_000)
+    note(dest, String(first, " ", heard(small), " dropped ", small.dropped(), " pending ", small.pending()))  # 10
+    _ = small^
+    close_db(db_addr)
+    return 0
+
+
 __async def one(db_addr: Int, i: Int, dest: Int) -> Int:
     var p = one_int(i)
     var o = __await db_at(db_addr)[].query("SELECT $1::int * 2", p)
@@ -635,6 +758,30 @@ def main() raises:
     bad += check("50 transactions beside 50 queries", String(txc[0], " ok, ", txc[1], " bad; ", qc[0], " ok, ", qc[1], " bad"), "50 ok, 0 bad; 50 ok, 0 bad")
     bad += check("each counted once", outm[0] if len(outm) > 0 else String("nothing"), "1|50|SELECT 1")
     _ = dby^
+
+    # LISTEN/NOTIFY.
+    var dbl = Postgres(String("postgres://bench:bench@", hp, "/benchmark"), max_conns=2)
+    var outl = List[String]()
+    var lc = List[Int](length=2, fill=0)
+    var rtl = Runtime()
+    _ = rtl.block_on(listen_notify(Int(Pointer(to=dbl)), Int(Pointer(to=outl)), Int(lc.unsafe_ptr())))
+    _ = rtl^
+    while len(outl) < 11:
+        outl.append("missing")
+    bad += check("listen", outl[0], "True")
+    bad += check("listening: a NOTIFY reaches it", outl[1], "0")
+    bad += check("50 notifications, in order, with the sender's pid", String(lc[0], " ", lc[1] > 0), "50 True")
+    bad += check("a deadline with nothing waiting", outl[2], "0")
+    bad += check("a channel name that needs quoting", outl[3], "1 we\"ird|quoted")
+    bad += check("its backend terminated", outl[4], "1|1|SELECT 1")
+    bad += check("said once", outl[5], "True")
+    bad += check("listening again", outl[6], "0")
+    bad += check("and hears it", outl[7], "1 mh_chan|again")
+    bad += check("closed: its backend goes", outl[8], "0")
+    bad += check("max_pending: listening", outl[9], "0")
+    bad += check("max_pending: the oldest dropped", outl[10], "1 mh_small|d5 dropped 5 pending 4")
+    _ = lc^
+    _ = dbl^
 
     # Each password method, and failures.
     bad += run_who(String("postgres://bench:bench@", hp, "/benchmark"), "1|bench|SELECT 1")

@@ -14,6 +14,8 @@ from .client import (
     SSL_REQUIRE,
     SSL_VERIFY_CA,
     SSL_VERIFY_FULL,
+    LISTEN_MAX_PENDING,
+    Listener,
     PgConfig,
     Postgres,
     sqlstate,

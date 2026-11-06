@@ -676,17 +676,31 @@ each worker opens its own connections as queries need them, up to
   the system's. Bytes after the server's `S` are refused (plain text
   slipped in ahead of the handshake).
 
+- **LISTEN/NOTIFY:** `listen(channels)` gives a `Listener` with a
+  connection of its own on the calling worker, outside the pool (LISTEN
+  is the session's), which runs `LISTEN "channel"` (the name quoted as an
+  identifier) for each once it's up. `__await l.next(deadline)` takes the
+  next notification (1: `channel`, `payload`, the sender's `pid`), or 0
+  at the deadline, `ERR_PG_LOST` once after the connection went (it
+  listens again on a new one, at most once a second; what was sent
+  meanwhile is lost), `ERR_PG` once a LISTEN failed, `ERR_CLOSED`. Up to
+  `max_pending` (10,000) wait, the oldest dropped past that. Dropping the
+  handle closes its connection. `notify(channel, payload)` is
+  `SELECT pg_notify($1, $2)` on the pool.
+
 **Not implemented:** direct TLS (`sslnegotiation=direct`), Unix sockets,
-COPY, LISTEN/NOTIFY, interactive transactions (the connections are
-shared), binary formats, cancel requests.
+COPY, interactive transactions (the connections are shared), binary
+formats, cancel requests.
 
 **Checked by:** `pixi run pg-check` (postgres:18 in Docker: every
 password method and their failures, types, errors that leave the
 connection usable, a deadline, 50,000 rows, DML, 500 queries at once over
 four connections, transactions (committed together; a unique violation
 and a syntax error each rolling back what came before; none; 50 beside 50
-queries on two connections, each counted once), handlers on two workers
-and a graceful shutdown; and a
+queries on two connections, each counted once), LISTEN/NOTIFY (50 in
+order with the sender's pid, a deadline, a name that needs quoting, the
+listening backend terminated and the listener back, closing, the inbox's
+bound), handlers on two workers and a graceful shutdown; and a
 second server with ssl=on: require, prefer, verify-ca, verify-full and an
 unknown root refused, require refused by the plain server, the server's
 own view of the TLS, 500 queries at once over it; also under ASAN);

@@ -86,6 +86,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   cancellation. Checked against postgres:18 (`pixi run pg-check`).
 - Transactions of several statements (`Batch`, `Postgres.transaction`),
   pipelined under one Sync: all commit, or none.
+- LISTEN/NOTIFY: `listen` (a `Listener` with its own connection, awaited
+  notification by notification, listening again after a lost connection)
+  and `notify`.
 - TLS as libpq's `sslmode`, client certificates included.
 
 **Redis**
