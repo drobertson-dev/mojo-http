@@ -1214,7 +1214,10 @@ struct Request(TrivialRegisterPassable):
         c[].params.append(Int(name.unsafe_ptr()))
         c[].params.append(name.byte_length())
         var base = c[].inbuf.ptr()
-        if v >= base and v + n <= base + c[].inbuf.cap:
+        # Inside the buffer only if it starts there: an empty value at its
+        # very end may be the start of whatever follows it (the ASGI
+        # bridge's queue address, say), not a view that moves with it.
+        if v >= base and v < base + c[].inbuf.cap and v + n <= base + c[].inbuf.cap:
             c[].params.append(v - base)
             c[].params.append(-n - 1)
         else:
