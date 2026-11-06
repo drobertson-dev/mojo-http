@@ -34,14 +34,24 @@ the client's original Destination Connection ID and the Retry's; a client
 whose token proved its address skips the amplification limit; and each
 client gets a token for its next connection (NEW_TOKEN, `new_token`).
 
+Path MTU discovery (RFC 9000 14.3, RFC 8899's search, simplified): the
+datagrams start at 1350 bytes; once the handshake is confirmed, a probe (a
+1-RTT packet of PING and padding, sent on its own: `probe_datagram`) tries
+the most a 1500-byte link carries (1472 bytes over IPv4, 1452 over IPv6),
+within the client's max_udp_payload_size. One acknowledged raises the size;
+one lost three times narrows a binary search, which stops within 16 bytes.
+A lost probe isn't congestion; persistent congestion at a raised size
+goes back to 1350 and stops probing (a black hole). The socket sets
+Don't Fragment (net/udp.mojo), so a probe too big is lost, not cut up.
+
 Not yet: connection migration (refused: disable_active_migration), more
-connection IDs than the one, 0-RTT, ECN, path MTU discovery (datagrams are
-at most 1350 bytes), stateless reset.
+connection IDs than the one, 0-RTT, ECN, stateless reset.
 """
 
 from std.memory import unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.platform.socket import AF_INET6, SockAddrIn6
 from mojo_http.tls.keys import MAX_HASH
 from mojo_http.tls.session import (
     QUIC_APP,
@@ -160,6 +170,14 @@ comptime _ITEM_MAX_STREAMS = 7
 comptime _ITEM_RESET = 8
 """stream ID"""
 comptime _ITEM_NEW_TOKEN = 9
+comptime _ITEM_PMTU = 10
+"""the probe's size"""
+
+comptime PMTU_MAX = 1500
+"""The largest datagram path MTU discovery tries: a 1500-byte link's, less
+the IP and UDP headers (`_path_max`)."""
+comptime _PMTU_TRIES = 3
+comptime _PMTU_STEP = 16
 
 
 comptime _SPARE_STREAMS = MAX_STREAMS
@@ -187,6 +205,15 @@ def _copy(dst: Int, src: Int, n: Int):
 
 def _byte(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+def _path_max(peer: List[UInt8]) -> Int:
+    """The largest UDP payload a 1500-byte link carries to `peer` (a
+    sockaddr's bytes): 1472 over IPv4 (an IPv4-mapped IPv6 address too),
+    1452 over IPv6."""
+    var sa = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=Int(peer.unsafe_ptr()))
+    var six = sa[].family() == Int(AF_INET6) and sa[].address().mapped_ipv4() < 0
+    return PMTU_MAX - (40 if six else 20) - 8
 
 
 def _space(level: Int) -> Int:
@@ -380,6 +407,21 @@ struct QuicConn(Movable):
     """A token for the client's next connection (token.mojo), sent in
     NEW_TOKEN once the handshake is confirmed; empty once acknowledged."""
     var new_token_pending: Bool
+    var pmtu: Int
+    """The datagram size the path is known to carry (MAX_DATAGRAM to
+    start)."""
+    var pmtu_top: Int
+    """The largest this path could carry (`_path_max`, the client's
+    max_udp_payload_size), or 0 until probing starts."""
+    var pmtu_hi: Int
+    """The smallest size known (or assumed) too large."""
+    var pmtu_probe: Int
+    """The size being tried, 0 once the search is over."""
+    var pmtu_tries: Int
+    var pmtu_pending: Bool
+    """A probe of `pmtu_probe` bytes should go out."""
+    var pmtu_sending: Bool
+    """`_fill` is building a probe."""
 
     def __init__(
         out self,
@@ -464,12 +506,19 @@ struct QuicConn(Movable):
         self.phase_first_pn = 0
         self.tx_phase_first_pn = 0
         self.tx_phase_packets = 0
-        self.payload = ByteBuf(MAX_DATAGRAM)
+        self.payload = ByteBuf(PMTU_MAX)
         self.probe_ping = False
         self.app_state = 0
         self.fill = False
         self.new_token = List[UInt8]()
         self.new_token_pending = False
+        self.pmtu = MAX_DATAGRAM
+        self.pmtu_top = 0
+        self.pmtu_hi = 0
+        self.pmtu_probe = 0
+        self.pmtu_tries = 0
+        self.pmtu_pending = False
+        self.pmtu_sending = False
         # Initial keys, and the TLS session with our transport parameters.
         var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
         if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
@@ -738,6 +787,7 @@ struct QuicConn(Movable):
                 self._items(acked[i], True)
             for i in range(len(lost)):
                 self._items(lost[i], False)
+            self._black_hole()
         swap(acked, self.acked)
         swap(lost, self.lost)
         return 0 if ok else PROTOCOL_VIOLATION
@@ -779,6 +829,8 @@ struct QuicConn(Movable):
                     self.new_token = List[UInt8]()
                 elif len(self.new_token) > 0:
                     self.new_token_pending = True
+            elif kind == _ITEM_PMTU:
+                self._pmtu_result(a, acked)
             elif kind == _ITEM_RESET:
                 var i = self.find_stream(a)
                 if i >= 0:
@@ -849,6 +901,7 @@ struct QuicConn(Movable):
             self.handshake_done = True
             self.handshake_done_pending = True
             self.new_token_pending = len(self.new_token) > 0
+            self._pmtu_start()
             self.state = STATE_OPEN
             self.recovery.handshake_confirmed = True  # a server's is (RFC 9001 4.1.2)
             self._drop_keys(QUIC_HANDSHAKE)
@@ -1086,8 +1139,78 @@ struct QuicConn(Movable):
             for i in range(len(lost)):
                 self._items(lost[i], False)
             swap(lost, self.lost)
+            self._black_hole()
             if what == TIMEOUT_PROBE:
                 self.probe_ping = True
+
+    # ------------------------------------------------------------ path MTU
+
+    def _pmtu_start(mut self):
+        var top = _path_max(self.peer)
+        if self.have_peer_params:
+            top = min(top, self.peer_params.max_udp_payload_size)
+        if top - self.pmtu <= _PMTU_STEP:
+            return
+        self.pmtu_top = top
+        self.pmtu_hi = top + 1
+        self._pmtu_next()
+
+    def _pmtu_next(mut self):
+        """The next size to try: the largest first (most paths carry it),
+        then halfway between what's known to pass and what isn't."""
+        self.pmtu_tries = 0
+        if self.pmtu_hi - self.pmtu <= _PMTU_STEP:
+            self.pmtu_probe = 0
+            self.pmtu_pending = False
+            return
+        self.pmtu_probe = self.pmtu_top if self.pmtu_hi == self.pmtu_top + 1 else (self.pmtu + self.pmtu_hi) // 2
+        self.pmtu_pending = True
+
+    def _pmtu_result(mut self, size: Int, acked: Bool):
+        """A probe of `size` bytes was acknowledged, or lost."""
+        if size != self.pmtu_probe:
+            return  # an old one (the search moved on)
+        if acked:
+            if size > self.pmtu:
+                self.pmtu = size
+                self.recovery.max_datagram = size
+            self._pmtu_next()
+            return
+        self.pmtu_tries += 1
+        if self.pmtu_tries < _PMTU_TRIES:
+            self.pmtu_pending = True
+            return
+        self.pmtu_hi = size
+        self._pmtu_next()
+
+    def _black_hole(mut self):
+        """Persistent congestion at a raised size: the path may have
+        stopped carrying it. Back to the starting size, and no more
+        probes."""
+        if not self.recovery.persistent:
+            return
+        self.recovery.persistent = False
+        if self.pmtu > MAX_DATAGRAM:
+            self.pmtu = MAX_DATAGRAM
+            self.recovery.max_datagram = MAX_DATAGRAM
+            self.pmtu_probe = 0
+            self.pmtu_pending = False
+
+    def probe_datagram(mut self, buf: Int, room: Int, now: Int) -> Int:
+        """A path MTU probe, if one is due, into `buf`: its length (sent
+        on its own, at its size), or 0."""
+        if not self.pmtu_pending or self.state != STATE_OPEN or not self.tx[QUIC_APP].ready():
+            return 0
+        var size = self.pmtu_probe
+        if size > room or self.recovery.window() < size:
+            return 0
+        self.pmtu_sending = True
+        var n = self._packet(QUIC_APP, buf, size, size, now)
+        self.pmtu_sending = False
+        if n > 0:
+            self.pmtu_pending = False
+            self.bytes_sent += n
+        return n
 
     # ------------------------------------------------------------ sending
 
@@ -1132,7 +1255,7 @@ struct QuicConn(Movable):
     def datagram_size(self) -> Int:
         """The size of a full datagram to this client."""
         if self.have_peer_params:
-            return min(MAX_DATAGRAM, max(self.peer_params.max_udp_payload_size, MIN_INITIAL_DATAGRAM))
+            return min(self.pmtu, max(self.peer_params.max_udp_payload_size, MIN_INITIAL_DATAGRAM))
         return MIN_INITIAL_DATAGRAM
 
     def next_datagram(mut self, buf: Int, room: Int, now: Int, fill: Bool = False) -> Int:
@@ -1270,10 +1393,19 @@ struct QuicConn(Movable):
         var eliciting = False
         if self.close_pending:
             self._close_frame(level)
+        elif self.pmtu_sending:
+            # A probe: PING alone (and padding), so that its loss costs
+            # nothing to send again.
+            _put_var(self.payload, PING)
+            items.append(_ITEM_PMTU)
+            items.append(self.pmtu_probe)
+            items.append(0)
+            items.append(0)
+            eliciting = True
         else:
             if self.recovery.spaces[space].ack_pending or (level != QUIC_APP and not self.recovery.spaces[space].received.is_empty() and self.crypto_tx[level].has_data()):
                 self._ack_frame(space, now)
-            var cc = self.recovery.window() >= MAX_DATAGRAM or self.probe_ping
+            var cc = self.recovery.window() >= self.pmtu or self.probe_ping
             # CRYPTO: the handshake's bytes at this level.
             while cc and self.crypto_tx[level].has_data() and budget - self.payload.readable() > 24:
                 var off = 0
@@ -1297,7 +1429,7 @@ struct QuicConn(Movable):
                 eliciting = True
         if self.payload.readable() == 0:
             return 0
-        if eliciting and self.recovery.probe_space == space:
+        if eliciting and self.recovery.probe_space == space and not self.pmtu_sending:
             self.probe_ping = False
         # Padding: room for the header protection sample, and the 1200
         # bytes an ack-eliciting Initial's datagram needs.
@@ -1415,7 +1547,10 @@ struct QuicConn(Movable):
         for i in range(len(self.streams)):
             while self._stream_can_send(i) and budget - self.payload.readable() > 32:
                 var s = Pointer(to=self.streams[i])
-                var room = budget - self.payload.readable() - 24
+                # The frame's header, at most: its type, the stream ID, an
+                # offset no larger than the stream's end, a length of two
+                # bytes (a packet holds less than 16 KiB).
+                var room = budget - self.payload.readable() - 3 - varint_size(s[].id) - varint_size(s[].send.end)
                 var off = 0
                 var n = 0
                 if not s[].send.next_chunk(room, off, n):

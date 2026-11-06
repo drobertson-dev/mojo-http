@@ -48,7 +48,7 @@ from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.tls.crypto import random_bytes
 
-from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, STATE_CLOSED, QuicConn
+from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, QuicConn
 from .packet import FORM_LONG, HEADER_OK, INITIAL, Header, parse_header
 from .protection import QUIC_V1, TAG_LEN, retry_tag
 from .token import TOKEN_BAD_RETRY, TOKEN_KEY_LEN, TOKEN_NEW, TOKEN_RETRY, TokenKey, make_token, open_token
@@ -65,7 +65,7 @@ def _no_app_free(app_ctx: Int, conn: Int):
     pass
 
 comptime _RECV_BUF = 65536
-comptime _SEND_BUF = 1500
+comptime _SEND_BUF = PMTU_MAX
 comptime _BATCH = 32
 """Datagrams one `recvmmsg` takes (Linux)."""
 comptime _SLOT = 2048
@@ -379,6 +379,10 @@ struct QuicServer(Movable):
             self.notify = WaitToken(0, 0, 0)
 
     def _flush(mut self, c: ConnPtr, now: Int):
+        # A path MTU probe goes alone, at its own size.
+        var probe = c[].probe_datagram(Int(self.send_buf.unsafe_ptr()), _SEND_BUF, now)
+        if probe > 0:
+            _ = self.sock.send_to(Int(self.send_buf.unsafe_ptr()), probe, Int(c[].peer.unsafe_ptr()))
         comptime if CompilationTarget.is_linux():
             if self.gso:
                 self._flush_gso(c, now)

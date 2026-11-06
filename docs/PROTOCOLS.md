@@ -209,9 +209,17 @@ QPACK (RFC 9204 B.1) and the framing.
   has opened is taken when it comes late (reordered, or its first packet
   lost and sent again: RFC 9000 3.2); only the streams that were here and
   are over are ignored.
-- **Datagrams:** at most 1350 bytes, or the client's max_udp_payload_size
-  if lower (no path MTU discovery yet; Initials padded to 1200); before the
-  client's address is validated, at most three times what it sent. On
+- **Datagrams:** 1350 bytes to start, or the client's max_udp_payload_size
+  if lower (Initials padded to 1200); before the client's address is
+  validated, at most three times what it sent. Path MTU discovery (RFC
+  9000 14.3, RFC 8899's search) then raises it: once the handshake is
+  confirmed a probe (PING and padding, on its own) tries 1472 bytes (1452
+  over IPv6: a 1500-byte link's), within the client's limit; one
+  acknowledged raises the size, one lost three times narrows a binary
+  search that stops within 16 bytes. A lost probe isn't congestion;
+  persistent congestion at a raised size goes back to 1350 and stops the
+  probes. The socket sets Don't Fragment (IP_PMTUDISC_PROBE on Linux), so
+  a probe too large is dropped rather than fragmented. On
   Linux, bursts of same-size datagrams go out in one `sendmsg` (UDP GSO)
   and arrive by `recvmmsg`, 32 at a time.
 - **Address validation (RFC 9000 8.1):** with `ServerConfig.h3_retry`, a
@@ -231,7 +239,7 @@ QPACK (RFC 9204 B.1) and the framing.
 
 **Not implemented:** 0-RTT,
 connection migration (refused: `disable_active_migration`), more
-than one connection ID, ECN, path MTU discovery, Version Negotiation,
+than one connection ID, ECN, Version Negotiation,
 stateless reset, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
@@ -240,7 +248,9 @@ of the datagrams both ways and delays another 5%: a 100 KB upload, four
 300 KB downloads at once and 50 requests at once, every byte checked;
 across key updates, the client's and the server's, which updates every 200
 packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); a NEW_TOKEN
-token taken back; a graceful shutdown with a request in flight; then a
+token taken back; path MTU discovery through the proxy on a 1500-byte
+path (datagrams of 1472), one of 1400 (1395) and one of 1350 (no
+raise); a graceful shutdown with a request in flight; then a
 server with `h3_retry`: a Retry before the first connection, none with a
 token back, one for a forged token, and no connection for a forged Retry
 token), and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,

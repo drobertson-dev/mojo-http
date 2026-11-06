@@ -92,15 +92,21 @@ class Lossy:
     """A UDP proxy on 127.0.0.1 for one client: each datagram, either way,
     dropped with probability `drop` or held back `delay_ms` (so it arrives
     after later ones) with probability `late`. Seeded, so a failure
-    repeats."""
+    repeats. With `mtu`, the server's datagrams larger than it are dropped
+    too (a path that carries no more: `too_big`); `largest` is the largest
+    of the server's that passed, `sizes` how many passed of each size."""
 
-    def __init__(self, server_port, drop=0.05, late=0.05, delay_ms=4, seed=1):
+    def __init__(self, server_port, drop=0.05, late=0.05, delay_ms=4, seed=1, mtu=None):
         self.server = ("127.0.0.1", server_port)
         self.drop, self.late, self.delay = drop, late, delay_ms / 1000
         self.rng = random.Random(seed)
         self.client = None
         self.dropped = 0
         self.passed = 0
+        self.mtu = mtu
+        self.too_big = 0
+        self.largest = 0
+        self.sizes = {}
 
     async def start(self):
         loop = asyncio.get_running_loop()
@@ -113,7 +119,12 @@ class Lossy:
 
         class Back(asyncio.DatagramProtocol):
             def datagram_received(self, data, addr):
+                if proxy.mtu is not None and len(data) > proxy.mtu:
+                    proxy.too_big += 1
+                    return
                 if proxy.client is not None:
+                    proxy.largest = max(proxy.largest, len(data))
+                    proxy.sizes[len(data)] = proxy.sizes.get(len(data), 0) + 1
                     proxy._pass(proxy.front, data, proxy.client)
 
         self.front, _ = await loop.create_datagram_endpoint(Front, local_addr=("127.0.0.1", 0))
@@ -156,6 +167,36 @@ async def lossy(port):
         check(all(bytes(x["body"]) == RFC for x in results), "lossy: four 99 KB static files at once, cached and read")
     proxy.close()
     check(proxy.dropped > 50, f"lossy: {proxy.dropped} of {proxy.dropped + proxy.passed} datagrams dropped")
+
+
+async def pmtu(port):
+    """Path MTU discovery through `Lossy` (no loss): the datagrams grow to
+    1472 bytes (IPv4 over a 1500-byte link) once a probe gets through; on
+    a path that carries 1400 they settle between 1350 and it, the probes
+    too big dropped; on one that carries 1350, they stay there. Each byte
+    of a 300 KB response checked every time."""
+    want = bytes(65 + (i * 7 + i // 256) % 26 for i in range(300_000))
+    for mtu, low, high in ((None, 1470, 1472), (1400, 1380, 1400), (1350, 1340, 1350)):
+        proxy = Lossy(port, drop=0, late=0, mtu=mtu)
+        via = await proxy.start()
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", via, configuration=config, create_protocol=Client) as c:
+            r = await c.request(b"GET", b"/baseline2?a=1&b=2")
+            await asyncio.sleep(0.2)  # the probes' round trips
+            r = await c.request(b"GET", b"/big")
+            ok = bytes(r["body"]) == want
+            r = await c.request(b"GET", b"/big")
+            ok = ok and bytes(r["body"]) == want
+        proxy.close()
+        # The size most datagrams had (the data's): within a few bytes of
+        # what the search settled on.
+        common = max(proxy.sizes, key=proxy.sizes.get)
+        where = f"a path of {mtu}" if mtu else "a 1500-byte path"
+        check(
+            ok and low <= common <= high and proxy.largest <= (mtu or 1472) and proxy.sizes[common] > 150,
+            f"PMTU, {where}: 300 KB twice, most datagrams {common} bytes ({proxy.sizes[common]}; {proxy.too_big} too big)",
+        )
 
 
 def alt_svc(port):
@@ -349,6 +390,7 @@ async def main(port):
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(new_tokens(port), 30)
+    await asyncio.wait_for(pmtu(port), 60)
     await asyncio.wait_for(lossy(port), 60)
     await asyncio.wait_for(key_updates(port), 60)
     alt_svc(port)

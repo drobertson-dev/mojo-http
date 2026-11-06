@@ -104,7 +104,8 @@ In order:
    go both ways (2026-11-04). Each request's QUIC and HTTP/3 stream state
    is pooled (0 allocations a request, bench/alloc_census.py), files are
    sent without copies, and `h3_retry` validates addresses with Retry and
-   NEW_TOKEN (2026-11-05). Next: path MTU discovery.
+   NEW_TOKEN, and path MTU discovery raises datagrams to 1472 bytes
+   (2026-11-05).
 4. **The database, gRPC and proxy profiles: done** for HttpArena's
    async-db, unary-grpc(-tls) and gateway-64/h3
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).

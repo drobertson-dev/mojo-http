@@ -115,6 +115,7 @@ struct UdpSocket(TrivialRegisterPassable):
             _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0)
         _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_RCVBUF, SOCKET_BUFFER)
         _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_SNDBUF, SOCKET_BUFFER)
+        _dont_fragment(fd, six)
         var bound = sys_bind6(fd, SockAddrIn6.ipv6(v6, port)) if six else sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port))
         if bound != 0:
             var e = errno()
@@ -308,6 +309,23 @@ struct UdpWait:
 
 
 @always_inline
+def _dont_fragment(fd: c_int, six: Bool):
+    """Don't Fragment on what the socket sends (IPv4 and, on a dual-stack
+    socket, IPv6 too): a datagram too big for the path is dropped, not cut
+    up, as QUIC's path MTU probes need (RFC 9000 14). Linux's
+    IP_PMTUDISC_PROBE also leaves its own path MTU estimate out of it (the
+    connection keeps its own); one larger than the interface's fails at
+    once. Best effort: a socket that refuses goes on as it was."""
+    comptime if CompilationTarget.is_linux():
+        _ = sys_setsockopt_int(fd, c_int(0), c_int(10), 3)  # IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE
+        if six:
+            _ = sys_setsockopt_int(fd, IPPROTO_IPV6, c_int(23), 3)  # IPV6_MTU_DISCOVER, IPV6_PMTUDISC_PROBE
+    else:
+        if six:
+            _ = sys_setsockopt_int(fd, IPPROTO_IPV6, c_int(62), 1)  # IPV6_DONTFRAG
+        _ = sys_setsockopt_int(fd, c_int(0), c_int(28), 1)  # IPPROTO_IP, IP_DONTFRAG
+
+
 def batch_length(hdrs: Int, i: Int) -> Int:
     """The length of datagram `i` of a `recv_batch` (msg_len)."""
     return Int(Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=hdrs + i * MMSG_SIZE + 56)[])

@@ -33,10 +33,10 @@ comptime GRANULARITY_NS = 1_000_000
 comptime INITIAL_RTT_NS = 333_000_000
 comptime PERSISTENT_CONGESTION_THRESHOLD = 3
 comptime MAX_DATAGRAM = 1350
-"""The datagram size this server sends at most: what common paths carry
-without path MTU discovery (which isn't done yet), as Cloudflare's quiche
-chooses. A client's max_udp_payload_size can lower it; Initial packets
-are padded to QUIC's 1200 minimum regardless."""
+"""The datagram size this server starts with: what common paths carry, as
+Cloudflare's quiche chooses. Path MTU discovery (the connection's) may
+raise it (`Recovery.max_datagram`); a client's max_udp_payload_size can
+lower it; Initial packets are padded to QUIC's 1200 minimum regardless."""
 comptime MIN_WINDOW = 2 * MAX_DATAGRAM
 comptime INITIAL_WINDOW = 10 * MAX_DATAGRAM
 
@@ -119,6 +119,13 @@ struct Recovery(Movable):
     var probe_space: Int
     var probes: Int
     """Ack-eliciting packets the connection owes after a probe timeout."""
+    var max_datagram: Int
+    """The connection's datagram size now (RFC 9002 7.2's
+    max_datagram_size). A packet larger than it is a path MTU probe: its
+    loss says nothing about congestion (RFC 9000 14.4)."""
+    var persistent: Bool
+    """Persistent congestion was declared (7.6): the connection reads and
+    clears it (a path that stopped carrying its larger datagrams)."""
 
     def __init__(out self):
         self.latest_rtt = 0
@@ -138,6 +145,8 @@ struct Recovery(Movable):
         self.recovery_start = -1  # no recovery period yet
         self.probe_space = INITIAL_SPACE
         self.probes = 0
+        self.max_datagram = MAX_DATAGRAM
+        self.persistent = False
 
     # ------------------------------------------------------------ sending
 
@@ -269,7 +278,7 @@ struct Recovery(Movable):
         if self.cwnd < self.ssthresh:
             self.cwnd += p.size
         else:
-            self.cwnd += MAX_DATAGRAM * p.size // self.cwnd
+            self.cwnd += self.max_datagram * p.size // self.cwnd
 
     # ------------------------------------------------------------ loss
 
@@ -309,20 +318,22 @@ struct Recovery(Movable):
         var newest = -1
         var oldest = 1 << 62
         for i in range(first, len(lost)):
-            if lost[i].in_flight:
+            if lost[i].in_flight and lost[i].size <= self.max_datagram:
                 newest = max(newest, lost[i].time_sent)
                 oldest = min(oldest, lost[i].time_sent)
         if newest < 0:
-            return  # none of them counted in flight
+            return  # none of them counted in flight (or all were probes)
+        var floor = 2 * self.max_datagram
         if newest > self.recovery_start:
             # A new congestion event: halve the window (NewReno, 7.3.2).
             self.recovery_start = now
-            self.ssthresh = max(self.cwnd // 2, MIN_WINDOW)
+            self.ssthresh = max(self.cwnd // 2, floor)
             self.cwnd = self.ssthresh
         if self.has_rtt_sample:
             var duration = (self.smoothed_rtt + max(4 * self.rttvar, GRANULARITY_NS) + self.max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD
             if newest - oldest > duration:
-                self.cwnd = MIN_WINDOW  # persistent congestion (7.6)
+                self.cwnd = floor  # persistent congestion (7.6)
+                self.persistent = True
 
     # ------------------------------------------------------------ timer
 
