@@ -1393,3 +1393,23 @@ box, the lite driver, two passes:
   the bound, a static file at 32 in flight costs 6.7 allocations again
   (the streams past the bound are built), and the memory is a third
   above the unpooled server's.
+
+**Then files without copies** (`d6ca80d`, 2026-11-05): a cached file's
+bytes stay in the cache's block, which the QUIC send buffer references
+until they're acknowledged, and an uncached file is read straight into
+the stream. The census at 32 in flight: 6.67 allocations a request -> 1
+(the static handler's coroutine frame, as on HTTP/1.1 and HTTP/2). The box
+came back from a stop on another host, slower for both servers, so the
+previous commit (`ac650f7`) and nginx were measured again beside it, the
+lite driver, the same afternoon:
+
+| Profile | `ac650f7` | `d6ca80d` | nginx |
+|---|---|---|---|
+| static-h3 | 76.6k / 75.8k, 212-217%, 231-237 MiB | 76.0k / 75.6k, 192-227%, 74-85 MiB | 86.9k, 239%, 271 MiB |
+| baseline-h3 | 457.6k / 459.0k, 138-140% | 461.3k / 459.0k, 144% | 375.3k, 145%, 195 MiB |
+
+- The same requests a second (h2load is the limit) in a third of the
+  memory: the response buffers no longer grow to hold files, so the
+  spare streams' bound doesn't bite either.
+- Against nginx on this host: 87% on static-h3 (78% the night before, on
+  the other host: 82-85k against 106-108k), 1.22x on baseline-h3.
