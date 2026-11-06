@@ -20,7 +20,7 @@ each milestone's notes, measurements and decisions, in order.
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK with indexed responses, flow control, streamed responses, abuse limits; h2spec 146/146 over TLS |
 | 10: application interface | Done: an `App` interface bound at compile time, async handlers, a router, graceful shutdown, on HTTP/1.1 and HTTP/2. The [portable contract](APP-CONTRACT.md) is shared with mojo-native-http (v1 agreed 2026-10-26; v1.1 and v1.2 agreed since) |
 | 11: production basics | Done: a connection cap, server statistics, a per-request hook, an access log, static files, a soak lane |
-| 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, a conformance lane, WebSockets in the soak |
+| 12: WebSockets | Done: RFC 6455 over HTTP/1.1 and TLS, HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220), permessage-deflate, a conformance lane, WebSockets in the soak |
 | 13: FastAPI-shaped layer | Done: endpoint structs, JSON and validation by reflection, FastAPI's errors, OpenAPI and Swagger UI; answers checked against FastAPI's ([API.md](API.md)) |
 | 14: ASGI bridge | Done: Python ASGI applications served unchanged (FastAPI answers exactly as on uvicorn), on every core through processes or free-threaded CPython, with streaming both ways and WebSocket scopes ([ASGI.md](ASGI.md)) |
 | 15: outbound HTTP | Done: HTTP/1.1 and HTTPS (a TLS 1.3 client to mojo-native-http's profile) with lookups, a worker-local pool, deadlines and cancellation, checked against h11 and mojo-native-http's wire harness ([OUTBOUND.md](OUTBOUND.md)); streaming bodies later |
@@ -150,8 +150,6 @@ After 1.0:
   - list lengths, `time` and `timedelta`;
   - nested dependencies, and security schemes in the document.
 - **Protocol additions:**
-  - WebSockets over HTTP/2 (RFC 8441), permessage-deflate and server
-    pings;
   - RFC 9218 priorities.
 - **Runtime:**
   - channels between workers (the wake side is done: `remote_wake`);

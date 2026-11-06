@@ -162,6 +162,21 @@ __async def hold(req: Request, res: Response) -> Int:
 
 
 
+@no_inline
+def whoami_text(req: Request) -> String:
+    return String(req.method(), " ", req.target(), " websocket=", req.is_websocket(), " http2=", req.is_http2())
+
+
+__async def whoami(req: Request, res: Response) -> Int:
+    """What the request looks like to the application (over HTTP/2: the
+    GET an extended CONNECT stands for)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    _ = __await ws.send_text(whoami_text(req))
+    return 0
+
+
 def plain(req: Request, res: Response):
     res.text(String("plain ", "ws" if req.is_websocket() else "http"))
 
@@ -179,6 +194,7 @@ def app() -> Router:
     r.get[fail]("/fail")
     r.get[info]("/info")
     r.get[hold]("/hold")
+    r.get[whoami]("/whoami")
     r.get("/plain", plain)
     return r^
 

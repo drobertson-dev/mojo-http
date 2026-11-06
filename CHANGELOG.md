@@ -34,6 +34,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 
 **HTTP/2**
 - ALPN `h2` and cleartext prior knowledge.
+- The extended CONNECT (RFC 8441), offered in every connection's SETTINGS,
+  for WebSockets.
 - HPACK with response fields indexed in the dynamic table.
 - Flow control and streamed responses.
 - Abuse limits and a GOAWAY drain.
@@ -49,6 +51,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   `App`s: synchronous and async handlers, streamed bodies both ways,
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by
   default).
+- The extended CONNECT (RFC 9220) for WebSockets, as over HTTP/2.
 - Checked against aioquic (`pixi run quic-check`, plain and under ASAN);
   the packet protection against RFC 9001's sample packets byte for byte.
 
@@ -107,6 +110,15 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 
 **WebSockets**
 - RFC 6455 over HTTP/1.1, in cleartext and over TLS.
+- Over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220), with the same handlers:
+  the extended CONNECT reaches the application as the GET it stands for
+  (`is_websocket()` true), `accept` answers 200, and the frames travel in
+  DATA under the streams' flow control. Closing ends the stream
+  (END_STREAM or FIN after the close frames); an HTTP/2 stream whose
+  client doesn't close within 2 s is reset with CANCEL. A 2xx answered
+  without `accept`, and a `:protocol` other than websocket, get a 501.
+  Checked with hyper-h2 (25 checks per lane), Node's nghttp2 client and
+  aioquic, and through the ASGI bridge (HTTP/2).
 - Accept or refuse from any async handler.
 - The core handles fragments, UTF-8, pings and close codes, and closes open
   WebSockets with 1001 during a graceful shutdown.

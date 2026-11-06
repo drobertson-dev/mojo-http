@@ -124,8 +124,8 @@ live metrics and an access log through `App.on_response` and
   timers, bounded channels and native threads.
 - Nonblocking TCP, HTTP/1.1 persistence and streaming, HTTP/2 with HPACK and flow
   control, and graceful service shutdown.
-- WebSockets (RFC 6455) over HTTP/1.1 and TLS, with permessage-deflate
-  (RFC 7692) when enabled.
+- WebSockets (RFC 6455) over HTTP/1.1 and TLS, HTTP/2 (RFC 8441) and
+  HTTP/3 (RFC 9220), with permessage-deflate (RFC 7692) when enabled.
 - HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc, Retry),
   response trailers, and gRPC (unary and streaming calls, compressed
   requests and replies, deadlines) with a Protocol Buffers codec.
@@ -176,7 +176,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker |
 | `pixi run redis-check` | The Redis client against redis:7 in Docker |
-| `pixi run ws-check` | WebSocket (RFC 6455, RFC 7692) checks, cleartext and TLS |
+| `pixi run ws-check` | WebSocket (RFC 6455, RFC 7692, RFC 8441) checks, cleartext and TLS, HTTP/1.1 and HTTP/2 |
 | `pixi run api-check` | The API layer's answers compared with FastAPI's |
 | `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |

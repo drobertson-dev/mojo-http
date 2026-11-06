@@ -3,14 +3,16 @@
 # handler, an async one that streams, one that echoes the body, a
 # declared-length response, Static under /s/, all behind Compress; /slow
 # answers after 500 ms and /drain sends the process SIGTERM, which starts a
-# graceful shutdown (h3_check.py's drain lane). Prints "ready <port>".
+# graceful shutdown (h3_check.py's drain lane). WebSockets (RFC 9220):
+# /ws/echo echoes, /ws/goodbye sends one message and closes with 4000.
+# Prints "ready <port>".
 #
 #   h3_server <cert.pem> <key.pem> [workers]
 
 from std.ffi import c_int, external_call
 from std.sys import argv
 
-from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static
+from mojo_http.http import WS_TEXT, Compress, HttpServer, Request, Response, Router, ServerConfig, Static
 from mojo_http.runtime import sleep_ms
 
 
@@ -79,6 +81,36 @@ __async def slow(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def ws_echo(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+        if kind == WS_TEXT:
+            if __await ws.send_text(ws.message()) != 0:
+                return 0
+        elif __await ws.send_binary(ws.message_bytes()) != 0:
+            return 0
+
+
+@no_inline
+def ws_hello(req: Request) -> String:
+    return String("bye from ", req.method(), " ", req.path(), " over http/3: ", req.is_http3() and req.is_websocket())
+
+
+__async def ws_goodbye(req: Request, res: Response) -> Int:
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    if __await ws.send_text(ws_hello(req)) != 0:
+        return 0
+    _ = __await ws.close(4000, "done")
+    return 0
+
+
 def drain(req: Request, res: Response):
     _ = external_call["kill", c_int](external_call["getpid", c_int](), c_int(15))
     res.text("draining")
@@ -95,6 +127,8 @@ def app() -> Router:
     r.post[echo_body]("/echo")
     r.get[slow]("/slow")
     r.get("/drain", drain)
+    r.get[ws_echo]("/ws/echo")
+    r.get[ws_goodbye]("/ws/goodbye")
     return r^
 
 

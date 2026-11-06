@@ -4,9 +4,10 @@ HTTP/1.1 and HTTP/2.
 Each worker serving HTTP/3 runs a `QuicServer` (mojo_http/quic) whose
 application is `h3_turn`: on each connection it opens our control stream
 (SETTINGS: a QPACK table capacity of 0, the field section size the server
-takes), reads the client's control stream (SETTINGS first, then GOAWAY and
-the like) and its QPACK streams (dropped: a capacity of 0 leaves them
-nothing to say), and turns each request stream into a request.
+takes, the extended CONNECT), reads the client's control stream (SETTINGS
+first, then GOAWAY and the like) and its QPACK streams (dropped: a
+capacity of 0 leaves them nothing to say), and turns each request stream
+into a request.
 
 A request stream's HEADERS are decoded (qpack.mojo) into a request context
 (`Conn`), as an HTTP/2 stream's are, and checked by the same rules
@@ -33,8 +34,13 @@ refuses later ones (H3_REQUEST_REJECTED: never processed), finishes the
 rest, and closes with H3_NO_ERROR once they're over and its GOAWAY is
 acknowledged. The grace period's end stops the endpoint at once.
 
-Not yet: server push (never: clients get no MAX_PUSH_ID use), CONNECT,
-WebSockets over HTTP/3 (RFC 9220), the QPACK dynamic table.
+WebSockets (RFC 9220): SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an
+extended CONNECT with :protocol websocket reaches the application as the
+GET it stands for; an accepting handler's stream then carries its frames in
+DATA frames (see "WebSockets" below). Another :protocol is answered 501.
+
+Not yet: server push (never: clients get no MAX_PUSH_ID use), CONNECT
+tunnels, the QPACK dynamic table.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -43,6 +49,7 @@ from mojo_http.h2.server import build_request_head
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
+from mojo_http.http.websocket import ws_end, ws_unaccepted
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     Conn,
@@ -50,6 +57,8 @@ from mojo_http.http.server import (
     CtxPtr,
     ERR_FILE,
     ERR_TOO_LARGE,
+    EXT_OTHER,
+    EXT_WEBSOCKET,
     Stream,
     _buf,
     _collect_begin,
@@ -164,6 +173,9 @@ struct H3Stream(Movable):
     var expect: Int
     var body: Int
     var waiter: WaitToken
+    var ws_waiter: WaitToken
+    """A WebSocket's sender waiting for room (its reader waits in `waiter`:
+    the two may be different tasks)."""
 
     def __init__(out self, id: Int, quic: Int, h3: Int):
         self.block = ByteBuf(0)
@@ -184,6 +196,7 @@ struct H3Stream(Movable):
         self.expect = -1
         self.body = 0
         self.waiter = WaitToken(0, 0, 0)
+        self.ws_waiter = WaitToken(0, 0, 0)
         self.reuse(id, quic, h3)
 
     def reuse(mut self, id: Int, quic: Int, h3: Int):
@@ -207,6 +220,7 @@ struct H3Stream(Movable):
         self.expect = -1
         self.body = 0
         self.waiter = WaitToken(0, 0, 0)
+        self.ws_waiter = WaitToken(0, 0, 0)
 
 
 comptime H3StreamPtr = Pointer[H3Stream, MutUntrackedOrigin]
@@ -503,6 +517,7 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     """A buffered response: HEADERS, the body in one DATA frame, FIN; or,
     for a streamed one, HEADERS, then its streamer's task sends."""
     var sc = _conn(hs[].ctx)
+    ws_unaccepted(sc)
     compress_buffered(sc)
     var code = sc[].status
     var bodyless = code == 204 or code == 304
@@ -660,6 +675,11 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         hs[].answered_early = not hs[].fin
         _simple(h, q, hs, 400)  # malformed (RFC 9114 4.1.2): answered, not reset
         return 0
+    if sc[].ext_connect == EXT_OTHER:
+        _resolve_none(hs)
+        hs[].answered_early = not hs[].fin
+        _simple(h, q, hs, 501)  # an extended CONNECT for a protocol we don't speak (RFC 9220 3)
+        return 0
     hs[].expect = expect
     if hs[].fin and expect > 0:
         _resolve_none(hs)
@@ -669,6 +689,11 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     if sc[].endpoint.is_task():
         _start_task(h, q, hs)
     elif hs[].fin:
+        _dispatch(h, q, hs)
+    elif sc[].ext_connect == EXT_WEBSOCKET:
+        # A WebSocket's request has no body before its answer: a
+        # synchronous handler, which can't accept, answers at once.
+        hs[].answered_early = True
         _dispatch(h, q, hs)
     elif expect > cx[].config.max_body:
         hs[].answered_early = True
@@ -748,11 +773,15 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             hs[].frame_left = n
             if n > 0:
                 continue
+        var take = min(avail, hs[].frame_left)
         if hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
             var sc = _conn(hs[].ctx)
-            if sc[].inbuf.end - sc[].head.head_len >= _BODY_HIGH:
+            var room = _BODY_HIGH - (sc[].inbuf.end - sc[].head.head_len)
+            if room <= 0:
                 break  # the handler reads first
-        var take = min(avail, hs[].frame_left)
+            if sc[].ws != 0 and q[].stream_unsent(i) >= _STREAM_HIGH:
+                break  # a WebSocket's output waits: its pongs can't pile up
+            take = min(take, room)  # within the room reserved: the head's views stay put
         if hs[].frame_type == H3_HEADERS and not hs[].headers_done:
             hs[].block.append(p, take)
         elif hs[].frame_type == H3_DATA:
@@ -899,6 +928,13 @@ def _reap(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
             sc[].streaming = sc[].stream_quiet
             _respond(h, q, hs)
         return
+    if sc[].ws != 0:
+        # A WebSocket's handler returned: our close (if none went out),
+        # then FIN. The client's close and FIN are read and dropped as they
+        # come (the stream is over once its side ends).
+        ws_end(hs[].ctx, ok)
+        _finish(h, q, hs)
+        return
     if not ok or sc[].aborted or (hs[].task and sc[].declared_len >= 0 and sc[].resp_bytes != sc[].declared_len):
         _abandon(h, q, hs, H3_INTERNAL_ERROR)
         return
@@ -995,7 +1031,16 @@ def h3_turn(env_addr: Int, conn: Int):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].producing and hs[].ctx != 0 and raw_done(_conn(hs[].ctx)[].stream_task):
             _reap(h, q, hs)
-        if hs[].waiter.rec != 0 and hs[].ctx != 0:
+        if hs[].ctx != 0 and _conn(hs[].ctx)[].ws != 0:
+            # A WebSocket: its sender for room, its reader (woken as DATA
+            # comes) while the server drains, to close with 1001.
+            var i = _qstream(q, hs[].id)
+            if hs[].ws_waiter.rec != 0 and (i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2):
+                _ = exec_at(executor)[].wake(hs[].ws_waiter, WAKE_NOTIFY)
+                hs[].ws_waiter = WaitToken(0, 0, 0)
+            if hs[].waiter.rec != 0 and (i < 0 or draining):
+                _wake_waiter(hs, executor)
+        elif hs[].waiter.rec != 0 and hs[].ctx != 0:
             var i = _qstream(q, hs[].id)
             if i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
                 _wake_waiter(hs, executor)
@@ -1110,6 +1155,7 @@ def _send_prelude(ca: Int, n: Int, resumed: Bool, compress: Bool, mut q: Int, mu
     var qp = QuicPtr(unsafe_from_address=q)
     var h = H3Ptr(unsafe_from_address=hs[].h3)
     if not hs[].head_sent:
+        ws_unaccepted(sc)
         var code = sc[].status
         var quiet = sc[].is_head or code == 204 or code == 304
         if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
@@ -1283,6 +1329,94 @@ def h3_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
         return ERR_TIMED_OUT
     hs[].waiter = ex[].begin_wait()
     ex[].arm_timer(deadline, hs[].waiter)
+    return IO_PENDING
+
+
+# --------------------------------------------------------------------------
+# WebSockets (RFC 9220): an extended CONNECT's stream once accepted
+# --------------------------------------------------------------------------
+#
+# As over HTTP/2 (mojo_http/h2/server.mojo): the handler accepts with a
+# HEADERS frame (:status 200, no content-length); its frames go out in DATA
+# frames as it sends (`h3_ws_out`, waiting while _STREAM_HIGH bytes are
+# unsent), the client's are read behind the head like a body (within
+# _BODY_HIGH, and not while our output waits), and `h3_ws_input` waits for
+# more. When the handler returns, our close and FIN go (`_reap`); the
+# client's side then ends with its own (FIN: RFC 9220 3).
+
+
+def h3_ws_accept(ca: Int) -> Int:
+    """`WebSocket.accept` on an extended CONNECT: HEADERS with :status 200
+    (`status`) and the response's fields, no content-length. 0, or
+    ERR_CLOSED if the stream is gone."""
+    var sc = _conn(ca)
+    var q = 0
+    var i = 0
+    if not _live_stream(sc, q, i):
+        return ERR_CLOSED
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    if hs[].head_sent:
+        return ERR_CLOSED
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    sc[].compress_level = 0
+    sc[].streaming = True
+    _send_head(h, QuicPtr(unsafe_from_address=q), hs, sc, sc[].status, -1)
+    _wake_endpoint(h)
+    return 0
+
+
+def h3_ws_out(ca: Int, wait: Bool) -> Int:
+    """The WebSocket's frames queued in `stream_out` go on the stream as a
+    DATA frame. 1; with `wait`, IO_PENDING while _STREAM_HIGH bytes are
+    unsent (`h3_turn` wakes it as they go); ERR_CLOSED once the stream is
+    gone, ERR_CANCELLED."""
+    var sc = _conn(ca)
+    var q = 0
+    var i = 0
+    if not _live_stream(sc, q, i):
+        sc[].stream_out.clear()
+        return ERR_CLOSED
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var h = H3Ptr(unsafe_from_address=hs[].h3)
+    var qp = QuicPtr(unsafe_from_address=q)
+    if sc[].stream_out.readable() > 0:
+        _frame(h, qp, i, H3_DATA, sc[].stream_out.read_ptr(), sc[].stream_out.readable())
+        sc[].stream_out.clear()
+        _wake_endpoint(h)
+    if not wait or qp[].stream_unsent(i) < _STREAM_HIGH:
+        return 1
+    var ex = exec_at(_ctx(sc[].ctx)[].executor)
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    hs[].ws_waiter = ex[].begin_wait()
+    return IO_PENDING
+
+
+def h3_ws_input(ca: Int, deadline: Int) -> Int:
+    """The WebSocket's reader decoded what had come and wants more: 0 once
+    the client ended its side (FIN), ERR_CLOSED once the stream is gone,
+    ERR_TIMED_OUT past `deadline` (if > 0), ERR_CANCELLED, or IO_PENDING
+    until DATA comes (or the deadline). If QUIC holds more of the stream
+    than was read (no room before), the endpoint is woken to read it."""
+    var sc = _conn(ca)
+    var q = 0
+    var i = 0
+    if not _live_stream(sc, q, i):
+        return ERR_CLOSED
+    var hs = H3StreamPtr(unsafe_from_address=sc[].h3)
+    var qp = QuicPtr(unsafe_from_address=q)
+    if qp[].stream_readable(i) > 0:
+        _wake_endpoint(H3Ptr(unsafe_from_address=hs[].h3))
+    if sc[].body_done:
+        return 0
+    var ex = exec_at(_ctx(sc[].ctx)[].executor)
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline > 0 and deadline <= ex[].now():
+        return ERR_TIMED_OUT
+    hs[].waiter = ex[].begin_wait()
+    if deadline > 0:
+        ex[].arm_timer(deadline, hs[].waiter)
     return IO_PENDING
 
 

@@ -1013,11 +1013,14 @@ def declared_length(port, tls):
 
 @check
 def websocket_route_is_400(port, tls):
-    # No WebSockets over HTTP/2 here (RFC 8441 isn't offered): a WebSocket
-    # route's accept answers 400 on the stream, and the connection goes on.
+    # A GET isn't a WebSocket handshake over HTTP/2 (that's the extended
+    # CONNECT of RFC 8441, which the SETTINGS offer; tests/ws/ws_h2_check.py
+    # has those): a WebSocket route's accept answers 400 on the stream, and
+    # the connection goes on.
     c = Client(port, tls)
     r = get(c, 1, "/a/ws")
     assert r["status"] == 400, r["status"]
+    assert c.server_settings.get(8) == 1, c.server_settings  # SETTINGS_ENABLE_CONNECT_PROTOCOL
     r = get(c, 3, "/a/ws")
     assert r["status"] == 400, r["status"]
 

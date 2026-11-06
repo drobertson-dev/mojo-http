@@ -168,7 +168,11 @@ yet.
    handler's task decodes frames from the input buffer, behind the request
    head (whose views stay valid), and sends whole frames through the
    connection's output buffer. When the handler returns, the connection
-   finishes the closing handshake.
+   finishes the closing handshake. Over HTTP/2 and HTTP/3 (RFC 8441, RFC
+   9220) the WebSocket is a stream: the same code decodes the stream's
+   DATA behind its head and queues frames on the stream, whose own flow
+   control and backpressure apply; the connection's task finishes the
+   closing handshake on the stream.
 9. **Shutdown.**
    - `HttpServer.stop()` cancels everything at once.
    - `HttpServer.shutdown(grace_ms)` drains instead. It fixes a deadline,

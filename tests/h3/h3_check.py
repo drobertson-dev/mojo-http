@@ -4,8 +4,9 @@ through a UDP proxy that drops and delays datagrams both ways (`Lossy`), so
 loss detection and the frames sent again are checked too; then across key
 updates aioquic asks for (`key_updates`; the server, built by quic-check
 with QUIC_KEY_UPDATE_PACKETS=200, makes its own every 200 packets as well).
-Last, a graceful shutdown with a request in flight (`drain`): it ends the
-server.
+WebSockets over HTTP/3 (RFC 9220, `websockets`): extended CONNECTs, frames
+in DATA both ways, closes and refusals. Last, a graceful shutdown with a
+request and a WebSocket in flight (`drain`): it ends the server.
 
     python h3_check.py <port>          # the server as it starts by default
     python h3_check.py <port> retry    # one started with `retry` (h3_retry)
@@ -18,16 +19,18 @@ Needs aioquic (pip install aioquic). Exits non-zero on a failure.
 
 import asyncio
 import gzip
+import os
 import random
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 
 from aioquic.asyncio import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
-from aioquic.h3.connection import H3_ALPN, H3Connection
+from aioquic.h3.connection import H3_ALPN, H3Connection, Setting
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic import tls
 from aioquic.quic.configuration import QuicConfiguration
@@ -40,16 +43,102 @@ RFC = open("tests/h3/data/rfc9204.txt", "rb").read()
 read from the file into the stream)."""
 
 
+def ws_frame(op, payload=b"", fin=True, mask=True):
+    """A WebSocket frame (RFC 6455 5.2), masked as a client's must be."""
+    n = len(payload)
+    b0 = (0x80 if fin else 0) | op
+    mbit = 0x80 if mask else 0
+    if n < 126:
+        head = bytes([b0, mbit | n])
+    elif n < 65536:
+        head = bytes([b0, mbit | 126]) + struct.pack("!H", n)
+    else:
+        head = bytes([b0, mbit | 127]) + struct.pack("!Q", n)
+    if not mask:
+        return head + payload
+    m = os.urandom(4)
+    full = (m * (n // 4 + 1))[:n]
+    return head + m + (int.from_bytes(payload, "big") ^ int.from_bytes(full, "big")).to_bytes(n, "big")
+
+
+class Ws:
+    """A WebSocket on an extended CONNECT's stream (`Client.websocket`)."""
+
+    def __init__(self, client, sid):
+        self.c = client
+        self.sid = sid
+        self.headers = {}
+        self.buf = bytearray()
+        self.ended = False
+        self.reset = None
+        self.news = asyncio.Event()
+
+    def send(self, op, payload=b"", fin=True, mask=True):
+        self.c.http.send_data(self.sid, ws_frame(op, payload, fin, mask), end_stream=False)
+        self.c.transmit()
+
+    def finish(self):
+        self.c.http.send_data(self.sid, b"", end_stream=True)
+        self.c.transmit()
+
+    def _take(self):
+        b = self.buf
+        if len(b) < 2:
+            return None
+        assert b[1] & 0x80 == 0, "a server frame was masked"
+        n, h = b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, h = struct.unpack("!H", b[2:4])[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, h = struct.unpack("!Q", b[2:10])[0], 10
+        if len(b) < h + n:
+            return None
+        f = ((b[0] & 0x80) != 0, b[0] & 0x0F, bytes(b[h : h + n]))
+        del b[: h + n]
+        return f
+
+    async def read(self, timeout=5):
+        """The next frame; None once the stream is over."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            f = self._take()
+            if f is not None:
+                return f
+            if self.ended or self.reset is not None:
+                return None
+            self.news.clear()
+            await asyncio.wait_for(self.news.wait(), max(deadline - loop.time(), 0.01))
+
+    async def end(self, timeout=5):
+        """Wait for the server's side to end: "fin", or ("reset", code)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not self.ended and self.reset is None:
+            self.news.clear()
+            await asyncio.wait_for(self.news.wait(), max(deadline - loop.time(), 0.01))
+        return "fin" if self.ended else ("reset", self.reset)
+
+
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.http = H3Connection(self._quic)
         self.waiters = {}
         self.responses = {}
+        self.sockets = {}
         self.terminated = None
         """The connection's ConnectionTerminated, once it comes."""
 
     def quic_event_received(self, event):
+        ws = self.sockets.get(getattr(event, "stream_id", None))
+        if ws is not None and isinstance(event, StreamReset):
+            ws.reset = event.error_code
+            ws.news.set()
         if isinstance(event, StreamReset):
             waiter = self.waiters.pop(event.stream_id, None)
             if waiter is not None:
@@ -57,6 +146,17 @@ class Client(QuicConnectionProtocol):
         if isinstance(event, ConnectionTerminated):
             self.terminated = event
         for ev in self.http.handle_event(event):
+            ws = self.sockets.get(getattr(ev, "stream_id", None))
+            if ws is not None:
+                if isinstance(ev, HeadersReceived):
+                    for k, v in ev.headers:
+                        ws.headers[k.decode()] = v.decode()
+                elif isinstance(ev, DataReceived):
+                    ws.buf += ev.data
+                if getattr(ev, "stream_ended", False):
+                    ws.ended = True
+                ws.news.set()
+                continue
             if isinstance(ev, (HeadersReceived, DataReceived)):
                 r = self.responses.setdefault(ev.stream_id, {"headers": {}, "body": bytearray(), "trailers": {}})
                 if isinstance(ev, HeadersReceived):
@@ -86,6 +186,25 @@ class Client(QuicConnectionProtocol):
         self.waiters[sid] = waiter
         self.transmit()
         return await asyncio.wait_for(waiter, 10)
+
+
+    async def websocket(self, path, extra=(), protocol=b"websocket", version=b"13"):
+        """An extended CONNECT for a WebSocket (RFC 9220): its Ws, once the
+        answer's fields are in."""
+        sid = self._quic.get_next_available_stream_id()
+        headers = [(b":method", b"CONNECT"), (b":protocol", protocol), (b":scheme", b"https"),
+                   (b":authority", b"localhost"), (b":path", path)]
+        if version is not None:
+            headers.append((b"sec-websocket-version", version))
+        headers += list(extra)
+        ws = Ws(self, sid)
+        self.sockets[sid] = ws
+        self.http.send_headers(sid, headers, end_stream=False)
+        self.transmit()
+        while ":status" not in ws.headers and ws.reset is None:
+            ws.news.clear()
+            await asyncio.wait_for(ws.news.wait(), 5)
+        return ws
 
 
 class Lossy:
@@ -266,16 +385,25 @@ async def key_updates(port):
 
 async def drain(port):
     """A graceful shutdown (SIGTERM, which /drain sends the server) while a
-    request is in flight: that request is answered, one opened after the
-    server's GOAWAY is refused with H3_REQUEST_REJECTED, and the connection
-    then closes with H3_NO_ERROR (RFC 9114 5.2)."""
+    request is in flight and a WebSocket open: that request is answered,
+    the WebSocket closes with 1001, one opened after the server's GOAWAY is
+    refused with H3_REQUEST_REJECTED, and the connection then closes with
+    H3_NO_ERROR (RFC 9114 5.2)."""
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        ws = await c.websocket(b"/ws/echo")
+        ws.send(9, b"alive")
+        check(await ws.read() == (True, 10, b"alive"), "drain: a WebSocket waiting in receive")
         slow = asyncio.ensure_future(c.request(b"GET", b"/slow"))
         await asyncio.sleep(0.05)
         r = await c.request(b"GET", b"/drain")
         check(r.get("body") == b"draining", "drain: the request that starts the shutdown is answered")
+        f = await ws.read()
+        check(f is not None and f[1] == 8 and f[2] == struct.pack("!H", 1001), f"drain: the WebSocket closes with 1001 ({f})")
+        check(await ws.end() == "fin", "drain: then its stream ends")
+        ws.send(8, struct.pack("!H", 1001))
+        ws.finish()
         await asyncio.sleep(0.15)  # the GOAWAY arrives
         late = await c.request(b"GET", b"/hello")
         check(late.get("reset") == H3_REQUEST_REJECTED, f"drain: a request after GOAWAY is refused (H3_REQUEST_REJECTED): {late}")
@@ -287,6 +415,70 @@ async def drain(port):
             await asyncio.sleep(0.05)
         t = c.terminated
         check(t is not None and t.error_code == H3_NO_ERROR, f"drain: then the connection closes with H3_NO_ERROR: {t}")
+
+
+async def websockets(port):
+    """WebSockets over HTTP/3 (RFC 9220): the setting, an accept (a 200
+    without a length), text and binary echoed (one of 300 KB, past QUIC's
+    windows and the server's send queue), fragments and pings, closes both
+    ways and the stream's end after them, refusals, and several at once
+    beside ordinary requests."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        await c.request(b"GET", b"/hello")  # the server's SETTINGS are in by its answer
+        check((c.http.received_settings or {}).get(Setting.ENABLE_CONNECT_PROTOCOL) == 1,
+              "websockets: SETTINGS_ENABLE_CONNECT_PROTOCOL = 1")
+        ws = await c.websocket(b"/ws/echo")
+        check(ws.headers.get(":status") == "200" and "content-length" not in ws.headers
+              and "sec-websocket-accept" not in ws.headers, f"websockets: accepted with a 200 ({ws.headers})")
+        ws.send(1, "héllo over http/3".encode())
+        check(await ws.read() == (True, 1, "héllo over http/3".encode()), "websockets: text echoed")
+        big = bytes((i * 7 + i // 251) % 256 for i in range(300_000))
+        ws.send(2, big)
+        check(await ws.read(10) == (True, 2, big), "websockets: 300 KB binary echoed")
+        ws.send(1, b"frag", fin=False)
+        ws.send(9, b"mid")
+        ws.send(0, b"mented")
+        check(await ws.read() == (True, 10, b"mid") and await ws.read() == (True, 1, b"fragmented"),
+              "websockets: a ping between fragments answered, the fragments joined")
+        ws.send(8, struct.pack("!H", 1000) + b"bye")
+        f = await ws.read()
+        check(f is not None and f[1] == 8 and f[2][:2] == struct.pack("!H", 1000), f"websockets: the client's close echoed ({f})")
+        ws.finish()
+        check(await ws.end() == "fin", "websockets: then the server's FIN")
+        ws = await c.websocket(b"/ws/goodbye")
+        f = await ws.read()
+        check(f == (True, 1, b"bye from GET /ws/goodbye over http/3: True"), f"websockets: the request seen as a GET ({f})")
+        f = await ws.read()
+        check(f is not None and f[1] == 8 and f[2] == struct.pack("!H", 4000) + b"done", f"websockets: the server's close ({f})")
+        check(await ws.end() == "fin", "websockets: FIN after it")
+        ws.send(8, struct.pack("!H", 4000))
+        ws.finish()
+        ws = await c.websocket(b"/ws/echo")
+        ws.send(1, b"unmasked", mask=False)
+        f = await ws.read()
+        check(f is not None and f[1] == 8 and f[2][:2] == struct.pack("!H", 1002), f"websockets: an unmasked frame closes with 1002 ({f})")
+        ws.finish()
+        ws = await c.websocket(b"/ws/echo", version=None)
+        check(ws.headers.get(":status") == "426" and ws.headers.get("sec-websocket-version") == "13",
+              f"websockets: no version: 426 ({ws.headers})")
+        ws = await c.websocket(b"/ws/echo", protocol=b"connect-udp")
+        check(ws.headers.get(":status") == "501", f"websockets: another :protocol: 501 ({ws.headers})")
+        ws = await c.websocket(b"/hello")
+        check(ws.headers.get(":status") == "501", f"websockets: a route that doesn't take them: 501 ({ws.headers})")
+        socks = [await c.websocket(b"/ws/echo") for _ in range(5)]
+        for k, w in enumerate(socks):
+            w.send(1, b"ws %d" % k)
+        rs = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(10)])
+        got = [await w.read() for w in socks]
+        check(got == [(True, 1, b"ws %d" % k) for k in range(5)] and [r["body"] for r in rs] == [str(i + 1).encode() for i in range(10)],
+              "websockets: five at once, beside ten requests")
+        for w in socks:
+            w.send(8, struct.pack("!H", 1000))
+            w.finish()
+        ends = [await w.end() for w in socks]
+        check(ends == ["fin"] * 5, f"websockets: each closed ({ends})")
 
 
 def check(cond, what):
@@ -431,6 +623,7 @@ async def main(port):
     await asyncio.wait_for(lossy(port), 60)
     await asyncio.wait_for(key_updates(port), 60)
     alt_svc(port)
+    await asyncio.wait_for(websockets(port), 60)
     await asyncio.wait_for(drain(port), 30)
     print("== all passed")
 

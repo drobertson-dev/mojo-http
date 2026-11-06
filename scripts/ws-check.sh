@@ -2,7 +2,11 @@
 # WebSocket conformance and behaviour (RFC 6455, and RFC 7692's
 # permessage-deflate): tests/ws/ws_check.py against tests/ws/ws_server.mojo
 # (with ws_deflate), in cleartext and over TLS, each with a second server
-# in the default configuration for the drain check.
+# in the default configuration for the drain check. Then the same servers
+# over HTTP/2 (RFC 8441): tests/ws/ws_h2_check.py, with prior knowledge in
+# cleartext and ALPN h2 over TLS (a third server for its drain check), and
+# tests/ws/ws_h2_node.mjs if node is on PATH (Node's HTTP/2 client, which
+# is nghttp2).
 #
 #   pixi run ws-check            # everything
 #   pixi run ws-check close      # only checks containing "close"
@@ -10,10 +14,13 @@
 #   WS_INTEROP_PYTHON=build/venv/bin/python pixi run ws-check
 #                                # and tests/ws/ws_interop.py (cleartext)
 #
-# The checker uses the Python standard library only. ws_interop.py needs
-# the `websockets` library, which isn't one of the project's dependencies:
-# WS_INTEROP_PYTHON names a Python that has it (its header says how to make
-# one). Logs: build/conformance/logs.
+# ws_check.py uses the Python standard library only. ws_h2_check.py's HTTP/2
+# client, hyper-h2 (the `h2` package, MIT), goes into a virtualenv under
+# build/conformance at a pinned version; nothing is vendored. ws_interop.py
+# needs the `websockets` library, which isn't one of the project's
+# dependencies: WS_INTEROP_PYTHON names a Python that has it (its header
+# says how to make one). Ports: WS_PORT (18570) to WS_PORT+5. Logs:
+# build/conformance/logs.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -39,6 +46,11 @@ if [ "${ASAN:-0}" = 1 ]; then
     echo "== servers built with AddressSanitizer"
 fi
 mkdir -p "$LOGS"
+H2PY=$CONF/wsh2venv/bin/python3
+if [ ! -x "$H2PY" ]; then
+    python3 -m venv "$CONF/wsh2venv" && "$CONF/wsh2venv/bin/pip" install -q h2==4.3.0 ||
+        { echo "virtualenv setup failed"; exit 1; }
+fi
 # shellcheck disable=SC2086
 mojo build -I . $FLAGS $LINK tests/ws/ws_server.mojo -o "$CONF/ws_server" >"$LOGS/ws-build.log" 2>&1 || {
     echo "build failed (see $LOGS/ws-build.log)"
@@ -56,19 +68,24 @@ failed=0
 for lane in plain tls; do
     if [ $lane = tls ]; then
         p=$((PORT + 2))
+        p2=$((PORT + 5))
         tls_args="$D/test_ecdsa_cert.pem $D/test_ecdsa_key.pem"
         flag=--tls
     else
         p=$PORT
+        p2=$((PORT + 4))
         tls_args=""
         flag=""
     fi
     drain=$CONF/ws-drain-$lane
-    rm -f "$drain"
+    drain2=$CONF/ws-drain-h2-$lane
+    rm -f "$drain" "$drain2"
     # shellcheck disable=SC2086
     MAIN=$(start "$LOGS/ws-server-$lane.log" --deflate $p - $tls_args)
     # shellcheck disable=SC2086
     DRAIN=$(start "$LOGS/ws-drain-$lane.log" $((p + 1)) "$drain" $tls_args)
+    # shellcheck disable=SC2086
+    DRAIN2=$(start "$LOGS/ws-drain-h2-$lane.log" $p2 "$drain2" $tls_args)
     sleep 1
     log=$LOGS/ws-check-$lane.log
     # shellcheck disable=SC2086
@@ -78,6 +95,26 @@ for lane in plain tls; do
         echo "FAIL ws_check.py ($lane):"
         grep '^FAIL' "$log" | sed 's/^/       /'
         failed=$((failed + 1))
+    fi
+    log=$LOGS/ws-h2-check-$lane.log
+    # shellcheck disable=SC2086
+    if perl -e 'alarm 300; exec @ARGV' "$H2PY" -I tests/ws/ws_h2_check.py $p $flag --drain $p2 "$drain2" $FILTER >"$log" 2>&1; then
+        printf 'ok   %-40s %s checks\n' "ws_h2_check.py ($lane, HTTP/2)" "$(grep -c '^ok' "$log")"
+    else
+        echo "FAIL ws_h2_check.py ($lane, HTTP/2):"
+        grep '^FAIL' "$log" | sed 's/^/       /'
+        failed=$((failed + 1))
+    fi
+    if command -v node >/dev/null && [ -z "$FILTER" ]; then
+        log=$LOGS/ws-h2-node-$lane.log
+        # shellcheck disable=SC2086
+        if perl -e 'alarm 120; exec @ARGV' node tests/ws/ws_h2_node.mjs $p $flag >"$log" 2>&1; then
+            printf 'ok   %-40s %s checks\n' "ws_h2_node.mjs ($lane, nghttp2)" "$(grep -c '^ok' "$log")"
+        else
+            echo "FAIL ws_h2_node.mjs ($lane, nghttp2):"
+            grep '^FAIL' "$log" | head -5 | sed 's/^/       /'
+            failed=$((failed + 1))
+        fi
     fi
     if [ $lane = plain ] && [ -n "${WS_INTEROP_PYTHON:-}" ] && [ -z "$FILTER" ]; then
         log=$LOGS/ws-interop.log
@@ -89,26 +126,30 @@ for lane in plain tls; do
             failed=$((failed + 1))
         fi
     fi
-    touch "$drain"
+    touch "$drain" "$drain2"
     kill "$MAIN" 2>/dev/null
-    # The drain server must have exited by itself, cleanly.
+    # The drain servers must have exited by themselves, cleanly.
     sleep 1
-    if kill -0 "$DRAIN" 2>/dev/null; then
-        kill "$DRAIN" 2>/dev/null
-        echo "FAIL drain server ($lane) still running"
-        failed=$((failed + 1))
-    elif ! grep -q '^STOPPED connections=0' "$LOGS/ws-drain-$lane.log"; then
-        echo "FAIL drain server ($lane): $(tail -3 "$LOGS/ws-drain-$lane.log")"
-        failed=$((failed + 1))
-    fi
-    for f in "$LOGS/ws-server-$lane.log" "$LOGS/ws-drain-$lane.log"; do
+    for pair in "$DRAIN:ws-drain-$lane" "$DRAIN2:ws-drain-h2-$lane"; do
+        pid=${pair%%:*}
+        name=${pair#*:}
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null
+            echo "FAIL $name server still running"
+            failed=$((failed + 1))
+        elif ! grep -q '^STOPPED connections=0' "$LOGS/$name.log"; then
+            echo "FAIL $name server: $(tail -3 "$LOGS/$name.log")"
+            failed=$((failed + 1))
+        fi
+    done
+    for f in "$LOGS/ws-server-$lane.log" "$LOGS/ws-drain-$lane.log" "$LOGS/ws-drain-h2-$lane.log"; do
         if grep -q "AddressSanitizer\|Assertion\|ABORT" "$f"; then
             echo "FAIL $(basename "$f"):"
             grep -m 5 "ERROR\|SUMMARY\|Assertion" "$f" | sed 's/^/       /'
             failed=$((failed + 1))
         fi
     done
-    rm -f "$drain"
+    rm -f "$drain" "$drain2"
 done
 if [ $failed -eq 0 ]; then
     echo "== all passed"

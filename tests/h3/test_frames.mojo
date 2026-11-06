@@ -60,6 +60,7 @@ def test_settings() raises:
     _ = out^  # alive through the reads of its address (runtime finding R3)
     assert_equal(s.max_field_section_size, 65536)
     assert_equal(s.qpack_max_table_capacity, 0)
+    assert_equal(s.enable_connect_protocol, 1)  # RFC 9220: WebSockets
     # A client's: table capacity 4096, 16 blocked streams, and a grease
     # setting (0x1f * 1 + 0x21 = 0x40, two bytes).
     assert_equal(settings_of(unhex("0150000710404000"), s), 0)
@@ -68,6 +69,9 @@ def test_settings() raises:
     assert_equal(settings_of(unhex("0201"), s), H3_SETTINGS_ERROR)  # HTTP/2's ENABLE_PUSH
     assert_equal(settings_of(unhex("06100610"), s), H3_SETTINGS_ERROR)  # repeated
     assert_equal(settings_of(unhex("0640"), s), H3_FRAME_ERROR)  # cut short
+    assert_equal(settings_of(unhex("0801"), s), 0)
+    assert_equal(s.enable_connect_protocol, 1)
+    assert_equal(settings_of(unhex("0802"), s), H3_SETTINGS_ERROR)  # ENABLE_CONNECT_PROTOCOL is 0 or 1
 
 
 def main() raises:

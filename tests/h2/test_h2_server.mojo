@@ -108,6 +108,25 @@ __async def sleepy(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def ws_echo(req: Request, res: Response) -> Int:
+    """A WebSocket (RFC 8441 over HTTP/2): each message answered with what
+    the request looked like."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while True:
+        var kind = __await ws.receive()
+        if kind < 0:
+            return 0
+        if __await ws.send_text(ws_reply(req, ws.message())) != 0:
+            return 0
+
+
+@no_inline
+def ws_reply(req: Request, msg: StringSpan) -> String:
+    return String("echo ", msg, " ", req.method(), " ", req.is_websocket())
+
+
 __async def forever(req: Request, res: Response) -> Int:
     var st = __await sleep_ms(30_000)
     res.text("woke")
@@ -124,6 +143,7 @@ def start_server() raises -> HttpServer:
     app.get[fail]("/a/fail")
     app.get[sleepy]("/a/sleepy")
     app.get[forever]("/a/forever")
+    app.get[ws_echo]("/a/ws")
     app.fallback(handler)
     return HttpServer.start(app^, "127.0.0.1", 0, workers=1, config=config)
 
@@ -200,6 +220,47 @@ __async def h2_exchange(port: Int, req: Int, deadline_ms: Int, goaway: Bool) -> 
         buf_commit(out, r.n)
 
 
+__async def h2_exchange_later(port: Int, first: Int, second: Int, delay_ms: Int) -> Int:
+    """As `h2_exchange`, the bytes in two writes `delay_ms` apart (a
+    WebSocket's frames after its answer), then a GOAWAY."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    var out = new_buf()
+    if not c.ok():
+        return out
+    var b = BufPtr(unsafe_from_address=second)
+    append_frame_header(b[], 8, GOAWAY, 0, 0)
+    for _ in range(8):
+        b[].append_byte(0)  # last stream 0, NO_ERROR
+    _ = __await c.stream.write_all(buf_ptr(first), buf_len(first))
+    _ = __await sleep_ms(delay_ms)
+    _ = __await c.stream.write_all(buf_ptr(second), buf_len(second))
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(out, 16384)
+        var r = __await c.stream.read_until(w, buf_writable(out), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return out
+        buf_commit(out, r.n)
+
+
+def server_setting(addr: Int, id: Int) -> Int:
+    """A setting from the server's SETTINGS frame, or -1."""
+    var p = buf_ptr(addr)
+    var end = p + buf_len(addr)
+    while end - p >= 9:
+        var n = frame_length(p)
+        if frame_type(p) == SETTINGS and (frame_flags(p) & 1) == 0:
+            var k = 0
+            while k + 6 <= n:
+                var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + 9 + k)
+                if (Int(q[]) << 8 | Int(q[unsafe_offset=1])) == id:
+                    return u32(p + 9 + k + 2)
+                k += 6
+        p += 9 + n
+    return -1
+
+
 def run(port: Int, req: Int, deadline_ms: Int = 3000, goaway: Bool = True) -> Int:
     var rt = Runtime()
     return rt.block_on(h2_exchange(port, req, deadline_ms, goaway))
@@ -239,6 +300,51 @@ struct Client(Movable):
         encode_field(
             block, self.t, Int(name.unsafe_ptr()), name.byte_length(), Int(value.unsafe_ptr()), value.byte_length()
         )
+
+
+    def connect(mut self, sid: Int, path: StringSpan, protocol: StringSpan = "websocket"):
+        """An extended CONNECT (RFC 8441), its stream left open."""
+        var block = ByteBuf(256)
+        self._field(block, ":method", "CONNECT")
+        self._field(block, ":protocol", protocol)
+        self._field(block, ":scheme", "http")
+        self._field(block, ":authority", "example.test")
+        self._field(block, ":path", path)
+        self._field(block, "sec-websocket-version", "13")
+        var b = BufPtr(unsafe_from_address=self.addr)
+        append_frame_header(b[], block.readable(), HEADERS, FLAG_END_HEADERS, sid)
+        b[].append(block.read_ptr(), block.readable())
+        _ = block^  # alive until the copy is made (runtime finding R3)
+
+
+@no_inline
+def ws_data(addr: Int, sid: Int, op: Int, payload: StringSpan, end: Bool = False):
+    """A DATA frame holding one masked WebSocket frame (a client's), its
+    payload under 126 bytes."""
+    var b = BufPtr(unsafe_from_address=addr)
+    var n = payload.byte_length()
+    append_frame_header(b[], n + 6, DATA, FLAG_END_STREAM if end else 0, sid)
+    b[].append_byte(UInt8(0x80 | op))
+    b[].append_byte(UInt8(0x80 | n))
+    var key = [0x12, 0x34, 0x56, 0x78]
+    for k in range(4):
+        b[].append_byte(UInt8(key[k]))
+    var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(payload.unsafe_ptr()))
+    for i in range(n):
+        b[].append_byte(q[unsafe_offset=i] ^ UInt8(key[i & 3]))
+
+
+@no_inline
+def ws_close(addr: Int, sid: Int, code: Int, end: Bool = False):
+    """A DATA frame holding a masked close frame with `code`."""
+    var b = BufPtr(unsafe_from_address=addr)
+    append_frame_header(b[], 8, DATA, FLAG_END_STREAM if end else 0, sid)
+    b[].append_byte(0x88)
+    b[].append_byte(0x82)
+    for _ in range(4):
+        b[].append_byte(0)  # a zero mask
+    b[].append_byte(UInt8(code >> 8))
+    b[].append_byte(UInt8(code & 0xFF))
 
 
 @fieldwise_init
@@ -535,6 +641,47 @@ def test_h2c_async_handlers() raises:
     var s9 = parse(resp, 9, goaway)
     assert_equal(s9.body, "Hello")
     free_buf(c.addr)
+    free_buf(resp)
+
+
+def test_h2c_websocket() raises:
+    # RFC 8441: the SETTINGS offer the extended CONNECT; one with :protocol
+    # websocket reaches a GET route as a GET, is answered 200 (no length,
+    # the stream open), and carries the WebSocket's frames in DATA both
+    # ways; the client's close (with its END_STREAM) is echoed and ends the
+    # stream. A route that doesn't take WebSockets, and another protocol,
+    # get a 501.
+    var server = start_server()
+    var c = Client()
+    c.connect(1, "/a/ws")
+    c.connect(3, "/")
+    c.connect(5, "/a/ws", "connect-udp")
+    var second = new_buf()
+    ws_data(second, 1, 1, "hello")
+    ws_close(second, 1, 1000, end=True)
+    var rt = Runtime()
+    var resp = rt.block_on(h2_exchange_later(server.port(), c.addr, second, 100))
+    server.stop()
+    _ = server.join()
+    assert_equal(server_setting(resp, 8), 1)  # SETTINGS_ENABLE_CONNECT_PROTOCOL
+    var goaway = 0
+    var r = parse(resp, 1, goaway)
+    assert_equal(r.status, "200")
+    assert_true(r.fields.find("content-length") == -1, r.fields)
+    var want = "echo hello GET True"
+    assert_equal(len(r.raw), 2 + want.byte_length() + 4, r.body)
+    assert_true(Int(r.raw[0]) == 0x81 and Int(r.raw[1]) == want.byte_length())  # text, unmasked
+    var got = String()
+    for i in range(want.byte_length()):
+        got += chr(Int(r.raw[2 + i]))
+    assert_equal(got, want)
+    var k = 2 + want.byte_length()
+    assert_true(Int(r.raw[k]) == 0x88 and Int(r.raw[k + 1]) == 2 and Int(r.raw[k + 2]) == 0x03 and Int(r.raw[k + 3]) == 0xE8)
+    assert_true(r.ended and r.reset == -1)
+    assert_equal(parse(resp, 3, goaway).status, "501")
+    assert_equal(parse(resp, 5, goaway).status, "501")
+    free_buf(c.addr)
+    free_buf(second)
     free_buf(resp)
 
 

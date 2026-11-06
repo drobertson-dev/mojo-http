@@ -40,6 +40,11 @@ of filling memory. Its first `Response.send` sends HEADERS (no
 content-length), later ones queue DATA as a producer's do; when it
 returns, the stream ends.
 
+WebSockets (RFC 8441): our SETTINGS offer the extended CONNECT, and one
+with `:protocol websocket` becomes a request shown as the GET it stands
+for; an accepting handler's stream then carries the WebSocket's frames in
+DATA (see "WebSockets" below). Another `:protocol` gets a 501.
+
 Limits, per connection. At most MAX_STREAMS concurrent streams (more are
 refused), header lists up to `max_head` (431 beyond; a hard cap fails the
 connection), bodies up to `max_body` (413). Request bodies get stream
@@ -69,6 +74,8 @@ from mojo_http.http.server import (
     Stream,
     ERR_FILE,
     ERR_TOO_LARGE,
+    EXT_OTHER,
+    EXT_WEBSOCKET,
     _declared_mismatch,
     _buf,
     _collect_begin,
@@ -84,6 +91,7 @@ from mojo_http.http.server import (
     alt_svc_due,
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
+from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws_unaccepted
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
@@ -121,6 +129,7 @@ from .frame import (
     REFUSED_STREAM,
     RST_STREAM,
     SETTINGS,
+    SETTINGS_ENABLE_CONNECT_PROTOCOL,
     SETTINGS_ENABLE_PUSH,
     SETTINGS_HEADER_TABLE_SIZE,
     SETTINGS_INITIAL_WINDOW_SIZE,
@@ -171,6 +180,9 @@ connection with 100 streams in flight takes that many at once."""
 comptime _POOL_BUF_MAX = 64 * 1024
 """A stream context whose input buffer grew past this isn't pooled."""
 comptime _MAX_CONTINUATIONS = 64
+comptime _WS_CLOSE_NS = 2_000_000_000
+"""How long a WebSocket's stream waits for the client's close after ours
+(as over HTTP/1.1)."""
 
 # Token buckets (milli-tokens, refilled per second).
 comptime _RESET_BURST = 256
@@ -235,10 +247,18 @@ struct _Slot(ImplicitlyCopyable, Movable):
     """Or a shared block the body continues from (`Response.send_shared`):
     the stream holds a reference, and DATA is copied from it, from
     `file_off`; 0 if none."""
+    var ws_rec: Int
+    """A WebSocket's sender waiting for room (its reader waits in
+    `waiter_*`: the two may be different tasks)."""
+    var ws_gen: Int
+    var ws_seq: Int
+    var ws_closing: Bool
+    """A WebSocket's handler returned and our close and END_STREAM went;
+    the client's close (or END_STREAM) is awaited until `deadline`."""
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, False)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -486,11 +506,15 @@ def _h2_new(ca: Int) -> Int:
     mem.unsafe_ptr().unsafe_write(H2(ca, cx[].executor, cx[].h2_tables, exec_at(cx[].executor)[].now()))
     var addr = Int(mem^.unsafe_leak())
     var h = _h2(addr)
-    # Our preface: SETTINGS, then the connection window opened up.
+    # Our preface: SETTINGS, then the connection window opened up. The
+    # extended CONNECT is always offered: any async handler may accept a
+    # WebSocket, as over HTTP/1.1, and a route that doesn't answers as it
+    # would anything else (a 2xx becoming a 501: `ws_unaccepted`).
     var out = Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin]()
-    append_frame_header(out[], 12, SETTINGS, 0, 0)
+    append_frame_header(out[], 18, SETTINGS, 0, 0)
     append_setting(out[], SETTINGS_MAX_CONCURRENT_STREAMS, MAX_STREAMS)
     append_setting(out[], SETTINGS_MAX_HEADER_LIST_SIZE, h[].max_head)
+    append_setting(out[], SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)
     append_frame_header(out[], 4, WINDOW_UPDATE, 0, 0)
     append_u32(out[], _CONN_WINDOW - DEFAULT_WINDOW)
     return addr
@@ -712,6 +736,7 @@ def _abort(h: H2Ptr, i: Int, code: Int):
     if s[].producing:
         raw_cancel(sc[].stream_task)
         _wake_waiter(h, s)
+        _wake_ws_sender(h, s)
         if s[].state == _OPEN or s[].state == _RESPONDING:
             h[].open_count -= 1
             if h[].open_count == 0:
@@ -727,9 +752,20 @@ def _abort(h: H2Ptr, i: Int, code: Int):
 def _close_slot(h: H2Ptr, i: Int):
     """The response is complete (END_STREAM queued). The slot is free at
     once; the request ends once the output holding END_STREAM is written
-    (`_written`)."""
+    (`_written`). A WebSocket's stream first waits for the client's close,
+    if it may still send one (`_ws_closing_data`): up to _WS_CLOSE_NS, then
+    it's reset (CANCEL, `_on_timer`)."""
     var s = _slot(h, i)
-    _conn(s[].ctx)[].resp_done = True
+    var sc = _conn(s[].ctx)
+    if s[].state == _OPEN and sc[].ws != 0 and not s[].ws_closing and ws_open_input(s[].ctx):
+        s[].ws_closing = True
+        s[].end_pending = False
+        s[].deadline = _now(h) + _WS_CLOSE_NS
+        if not ws_closing_input(s[].ctx):  # what came already may hold it
+            _ws_grant(h, s, sc)
+            return
+    if sc[].ws == 0:
+        sc[].resp_done = True  # a WebSocket's was set as its handler returned (`ws_end`)
     if s[].state == _OPEN:
         # Answered before the request finished arriving: ask the peer to
         # stop sending it (RFC 9113 8.1).
@@ -928,16 +964,24 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
     shares (RFC 9113 8.2-8.3, RFC 9114 4.2-4.3): pseudo-headers first and
     once each, no connection-specific fields, `te` only as "trailers", one
-    content-length (into `expect_out`, -1 if none). False if malformed."""
+    content-length (into `expect_out`, -1 if none). False if malformed.
+
+    The extended CONNECT (RFC 8441 4, RFC 9220 3): `:protocol` only on a
+    CONNECT, which then has `:scheme` and `:path` as a GET does. For
+    `websocket` the request is presented as the GET it stands for (RFC 8441
+    5: method GET, the path as its target) and `ext_connect` is
+    EXT_WEBSOCKET; for another protocol EXT_OTHER (answered 501)."""
     var base = sc[].inbuf.ptr()
     var hd = Pointer(to=sc[].head).unsafe_origin_cast[MutUntrackedOrigin]()
     hd[].reset()
+    sc[].ext_connect = 0
     var f = fields.unsafe_ptr()
     var nf = len(fields) // 4
     var method = -1
     var path = -1
     var scheme = -1
     var authority = -1
+    var protocol = -1
     var regular = False
     var host = False
     var cookies = 0
@@ -968,6 +1012,10 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
                 if authority >= 0:
                     return False
                 authority = k
+            elif _eq(base + no, nl, ":protocol"):
+                if protocol >= 0 or vl == 0:
+                    return False
+                protocol = k
             else:
                 return False  # unknown, or a response pseudo-header
             continue
@@ -992,7 +1040,10 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
         hd[].headers.append(vl)
     if method < 0:
         return False
-    if _eq(base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3], "CONNECT"):
+    var connect = _eq(base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3], "CONNECT")
+    if protocol >= 0 and not connect:
+        return False  # :protocol belongs to the extended CONNECT
+    if connect and protocol < 0:
         if authority < 0 or scheme >= 0 or path >= 0:
             return False
         path = authority
@@ -1000,16 +1051,25 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
         return False
     else:
         # :path is origin-form or "*" (RFC 9113 8.3.1), with HTTP/1.1's
-        # target rules: ASCII, anything else percent-encoded.
+        # target rules: ASCII, anything else percent-encoded. An extended
+        # CONNECT's is checked as a GET's.
         var po = base + f[unsafe_offset=4 * path + 2]
         if _b(po) != 0x2F and _b(po) != 0x2A:
             return False
-        if not target_valid(
-            po, f[unsafe_offset=4 * path + 3], base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3]
-        ):
+        var mp = Int("GET".ptr()) if connect else base + f[unsafe_offset=4 * method + 2]
+        var mn = 3 if connect else f[unsafe_offset=4 * method + 3]
+        if not target_valid(po, f[unsafe_offset=4 * path + 3], mp, mn):
             return False
     hd[].method_off = f[unsafe_offset=4 * method + 2]
     hd[].method_len = f[unsafe_offset=4 * method + 3]
+    if protocol >= 0:
+        if eq_ignore_case(base + f[unsafe_offset=4 * protocol + 2], f[unsafe_offset=4 * protocol + 3], "websocket"):
+            sc[].ext_connect = EXT_WEBSOCKET
+            hd[].method_off = sc[].inbuf.end
+            hd[].method_len = 3
+            sc[].inbuf.append_str("GET")
+        else:
+            sc[].ext_connect = EXT_OTHER
     hd[].target_off = f[unsafe_offset=4 * path + 2]
     hd[].target_len = f[unsafe_offset=4 * path + 3]
     hd[].content_length = expect
@@ -1026,7 +1086,8 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
         _join_cookies(sc)
     hd[].head_len = sc[].inbuf.end
     expect_out = expect
-    sc[].is_head = eq_ignore_case(base + hd[].method_off, hd[].method_len, "HEAD")
+    # The buffer may have moved with what was appended ("host", "GET").
+    sc[].is_head = eq_ignore_case(sc[].inbuf.ptr() + hd[].method_off, hd[].method_len, "HEAD")
     return True
 
 
@@ -1135,6 +1196,9 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
     if not _build_head(h, i):
         _abort(h, i, PROTOCOL_ERROR)
         return
+    if sc[].ext_connect == EXT_OTHER:
+        _simple(h, i, 501)  # an extended CONNECT for a protocol we don't speak (RFC 9220 3)
+        return
     if h[].max_requests > 0 and h[].started >= h[].max_requests:
         _drain(h)  # this one is answered; GOAWAY tells the peer to stop
     if end_stream and s[].expect > 0:
@@ -1144,7 +1208,9 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
     if sc[].endpoint.is_task():
         _start_task(h, i, end_stream)
         return
-    if end_stream:
+    if end_stream or sc[].ext_connect == EXT_WEBSOCKET:
+        # A WebSocket's request has no body before its answer: a
+        # synchronous handler, which can't accept, answers at once.
         _dispatch(h, i)
     elif s[].expect > h[].max_body:
         _simple(h, i, 413)
@@ -1182,6 +1248,9 @@ def _request_done(h: H2Ptr, i: Int):
     """The request's END_STREAM arrived."""
     var s = _slot(h, i)
     s[].state = _RESPONDING
+    if s[].ws_closing:
+        _close_slot(h, i)  # the client ended its side: the WebSocket is over
+        return
     if s[].task:
         if s[].expect >= 0 and s[].body != s[].expect:
             _abort(h, i, PROTOCOL_ERROR)
@@ -1286,6 +1355,7 @@ def _respond(h: H2Ptr, i: Int):
     """Send the response's HEADERS; its body follows through _schedule."""
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
+    ws_unaccepted(sc)
     compress_buffered(sc)
     var code = sc[].status
     var bodyless = code == 204 or code == 304
@@ -1512,6 +1582,9 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
     var end = (flags & FLAG_END_STREAM) != 0
     if length == 0 and not end and not _spend(h, False):
         return
+    if s[].ws_closing:
+        _ws_closing_data(h, i, data, length, end)
+        return
     if s[].head_sent and not s[].task:
         # Answered early (413, 408): the rest of the body is dropped.
         if end:
@@ -1611,9 +1684,9 @@ def _on_settings(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
             if value != h[].peer_table:
                 h[].peer_table = value
                 h[].enc.set_peer_limit(value)
-        elif id == SETTINGS_ENABLE_PUSH:
+        elif id == SETTINGS_ENABLE_PUSH or id == SETTINGS_ENABLE_CONNECT_PROTOCOL:
             if value > 1:
-                _fail(h, PROTOCOL_ERROR)
+                _fail(h, PROTOCOL_ERROR)  # 0 or 1 (RFC 9113 6.5.2, RFC 8441 3)
                 return
         elif id == SETTINGS_INITIAL_WINDOW_SIZE:
             if value > MAX_WINDOW:
@@ -1868,6 +1941,11 @@ def _reap(h: H2Ptr) -> Bool:
             else:
                 sc[].streaming = sc[].stream_quiet
                 _respond(h, i)
+        elif sc[].ws != 0:
+            # A WebSocket's handler returned: our close (if none went out),
+            # then END_STREAM, and the client's close is awaited (`_close_slot`).
+            ws_end(s[].ctx, ok)
+            s[].end_pending = True
         elif ok and s[].task and sc[].declared_len >= 0 and sc[].resp_bytes != sc[].declared_len:
             _abort(h, i, INTERNAL_ERROR)  # fewer bytes than declared
         elif ok:
@@ -1961,6 +2039,12 @@ def _schedule(h: H2Ptr) -> Bool:
                 if _has_trailers(s, sc):
                     _send_trailers(h, s[].id, sc)
                 _close_slot(h, i)
+            elif sc[].ws != 0:
+                # A WebSocket's sender waits for room, its reader (maybe)
+                # for the window held back while its output was full.
+                if sc[].resp_body.readable() < _STREAM_BUF // 2:
+                    _wake_ws_sender(h, s)
+                    _ws_grant(h, s, sc)
             elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
                 _wake_waiter(h, s)
         if not sent:
@@ -1982,6 +2066,7 @@ def _h2_send_head(ca: Int, n: Int, compress: Bool = True) -> Int:
     var ex = exec_at(h[].ex)
     var s = _slot(h, sc[].h2_slot)
     if s[].task and not s[].head_sent and not sc[].stream_quiet:
+        ws_unaccepted(sc)
         var code = sc[].status
         var quiet = s[].is_head or code == 204 or code == 304
         if not quiet and sc[].declared_len >= 0 and sc[].resp_body.readable() + max(n, 0) > sc[].declared_len:
@@ -2259,12 +2344,168 @@ def _credit(h: H2Ptr, s: SlotPtr, sc: ConnPtr, all: Bool):
         _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
 
 
+# --------------------------------------------------------------------------
+# WebSockets (RFC 8441): an extended CONNECT's stream once accepted
+# --------------------------------------------------------------------------
+#
+# The handler accepts (`h2_ws_accept`): HEADERS with :status 200 and no
+# END_STREAM. Its frames then go out as any streamed body's (`h2_ws_out`:
+# the stream's pending DATA, scheduled within the windows), and the client's
+# arrive as a body does, behind the head, where the WebSocket's reader
+# decodes them (`h2_ws_input` waits for more, and reopens the window for
+# what it took). When the handler returns, our close and END_STREAM go;
+# the stream then waits up to _WS_CLOSE_NS for the client's close or
+# END_STREAM (`_ws_closing_data`), and is reset with CANCEL if neither
+# comes (RFC 8441 5: END_STREAM is the orderly end, RST_STREAM(CANCEL) the
+# other).
+
+
+@always_inline
+def _notify(h: H2Ptr):
+    """Wake the connection's task (it sends what was queued)."""
+    if h[].notify_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+
+
+def _wake_ws_sender(h: H2Ptr, s: SlotPtr):
+    if s[].ws_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(s[].ws_rec, s[].ws_gen, s[].ws_seq), WAKE_NOTIFY)
+        s[].ws_rec = 0
+
+
+def _ws_grant(h: H2Ptr, s: SlotPtr, sc: ConnPtr):
+    """Reopen a WebSocket stream's receive window for the bytes its reader
+    has decoded: undecoded bytes and the window stay within one window, so
+    the input buffer never grows (the head's views stay put). Not while
+    _STREAM_BUF of its output waits: a client that sends pings but doesn't
+    read the pongs is held to a window of them."""
+    if s[].state != _OPEN or sc[].resp_body.readable() >= _STREAM_BUF:
+        return
+    var room = DEFAULT_WINDOW - (sc[].inbuf.end - sc[].head.head_len)
+    var inc = room - s[].recv_window
+    if inc <= 0 or s[].recv_window >= room // 2:
+        return
+    _window_update(h, s[].id, inc)
+    s[].recv_window += inc
+    _notify(h)
+
+
+def _ws_closing_data(h: H2Ptr, i: Int, data: Int, n: Int, end: Bool):
+    """DATA while the stream waits for the client's close (`_close_slot`):
+    decoded only for that close, the rest dropped. The close, or the
+    client's END_STREAM, ends the stream (a reset with NO_ERROR if the
+    client's side is still open: RFC 9113 8.1)."""
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    if end:
+        s[].state = _RESPONDING
+        _close_slot(h, i)
+        return
+    sc[].inbuf.append(data, n)
+    if ws_closing_input(s[].ctx):
+        _close_slot(h, i)
+        return
+    _ws_grant(h, s, sc)
+
+
+def _ws_stream(ca: Int) -> SlotPtr:
+    var sc = _conn(ca)
+    return _slot(_h2(sc[].h2), sc[].h2_slot)
+
+
+@always_inline
+def _ws_live(h: H2Ptr, s: SlotPtr, ca: Int) -> Bool:
+    return (s[].state == _OPEN or s[].state == _RESPONDING) and s[].ctx == ca and h[].closing != _ABORTING
+
+
+@no_inline
+def h2_ws_accept(ca: Int) -> Int:
+    """`WebSocket.accept` on an extended CONNECT: HEADERS with :status 200
+    (`status`) and the response's fields, no content-length and no
+    END_STREAM (RFC 8441 5). 0, or ERR_CLOSED if the stream is gone."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var s = _ws_stream(ca)
+    if not _ws_live(h, s, ca) or s[].head_sent:
+        return ERR_CLOSED
+    sc[].compress_level = 0
+    sc[].streaming = True
+    _send_headers(h, s[].id, sc, sc[].status, -1, False)
+    s[].head_sent = True
+    s[].end_pending = False
+    sc[].head_out = True
+    _notify(h)
+    return 0
+
+
+@no_inline
+def h2_ws_out(ca: Int, wait: Bool) -> Int:
+    """The WebSocket's frames queued in `stream_out` join the stream's
+    pending DATA (`resp_body`), which `_schedule` sends within the windows.
+    1; with `wait`, IO_PENDING while _STREAM_BUF bytes are unsent (it's
+    woken as they drain); ERR_CLOSED once the stream is gone (reset, or
+    the connection closing), ERR_CANCELLED."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var s = _ws_stream(ca)
+    if not _ws_live(h, s, ca):
+        sc[].stream_out.clear()
+        return ERR_CLOSED
+    if sc[].stream_out.readable() > 0:
+        sc[].resp_body.append(sc[].stream_out.read_ptr(), sc[].stream_out.readable())
+        sc[].stream_out.clear()
+        _notify(h)
+    if not wait or sc[].resp_body.readable() < _STREAM_BUF:
+        return 1
+    var ex = exec_at(h[].ex)
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    var tok = ex[].begin_wait()
+    s[].ws_rec = tok.rec
+    s[].ws_gen = tok.gen
+    s[].ws_seq = tok.seq
+    return IO_PENDING
+
+
+@no_inline
+def h2_ws_input(ca: Int, deadline: Int) -> Int:
+    """The WebSocket's reader decoded what had come and wants more: the
+    window reopens for what it took (`_ws_grant`). 0 once the client ended
+    its side (END_STREAM), ERR_CLOSED once the stream is gone,
+    ERR_TIMED_OUT past `deadline` (if > 0), ERR_CANCELLED, or IO_PENDING
+    until DATA comes (or the deadline)."""
+    var sc = _conn(ca)
+    var h = _h2(sc[].h2)
+    var s = _ws_stream(ca)
+    if not _ws_live(h, s, ca):
+        return ERR_CLOSED
+    _ws_grant(h, s, sc)
+    if sc[].body_done:
+        return 0
+    var ex = exec_at(h[].ex)
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline > 0 and deadline <= _now(h):
+        return ERR_TIMED_OUT
+    var tok = ex[].begin_wait()
+    s[].waiter_rec = tok.rec
+    s[].waiter_gen = tok.gen
+    s[].waiter_seq = tok.seq
+    if deadline > 0:
+        ex[].arm_timer(deadline, tok)
+    return IO_PENDING
+
+
 @no_inline
 def h2_drain(addr: Int):
     """Graceful shutdown of the server: GOAWAY, finish the streams in
     progress, then close (called while the connection's task waits)."""
     var h = _h2(addr)
     _drain(h)
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if s[].producing and s[].ctx != 0 and _conn(s[].ctx)[].ws != 0:
+            _wake_waiter(h, s)  # a WebSocket's receive closes with 1001
     if h[].notify_rec != 0:
         _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
 

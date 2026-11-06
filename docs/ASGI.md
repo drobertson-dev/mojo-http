@@ -349,12 +349,14 @@ ASGI 3.0, the HTTP and lifespan protocols:
 - **Failures:** an exception before `http.response.start` gets a 500. An
   exception after it abandons the connection, so a truncated response is
   never sent as a whole one.
-- **WebSockets** (ASGI's WebSocket protocol, over HTTP/1.1 and TLS):
+- **WebSockets** (ASGI's WebSocket protocol, over HTTP/1.1, TLS and
+  HTTP/2's extended CONNECT, RFC 8441; the scope's `http_version` says
+  which):
   - **The scope:** `scheme` "ws" or "wss", `subprotocols` as the client
     offered them, and the HTTP scope's path, headers, client and `state`.
   - **The accept** can choose one of those subprotocols (another raises
     `ValueError`, as does a sec-websocket-protocol field), and add fields
-    to the 101, cookies say.
+    to the 101 (over HTTP/2, the 200), cookies say.
   - **Instead of accepting:** a close is a 403, as ASGI says. An exception,
     or returning without either, is a 500, as in uvicorn.
   - **Messages:** text or bytes, a client's fragments joined, pings
@@ -379,9 +381,8 @@ ASGI 3.0, the HTTP and lifespan protocols:
     (`ServerConfig.ws_deflate`), a client's permessage-deflate offer is
     taken. The server decodes and codes the messages, so the application
     sees the same messages either way.
-  - **Not offered:** WebSockets over HTTP/2 (RFC 8441), and the
-    denial-response extension (`websocket.http.response`), so a refusal
-    is always a bare 403.
+  - **Not offered:** the denial-response extension
+    (`websocket.http.response`), so a refusal is always a bare 403.
 - **Lifespan** runs as in uvicorn's "auto" mode: an application that fails
   before completing startup is taken not to support it. Every event loop
   runs its own (with several loops, on a free-threaded CPython), and its
@@ -513,6 +514,6 @@ use a second core, and inline still matches it on one: at 64 connections,
 - **Several event loops in one process:** each runs the lifespan, so an
   application's startup runs once per loop. One that must run once per
   process (a migration, say) needs `loops=1`, or processes.
-- **WebSockets** are HTTP/1.1's (and TLS's): none over HTTP/2
-  ([above](#what-the-application-sees)). Compression is off unless
-  `--ws-per-message-deflate` is given.
+- **WebSockets** come over HTTP/1.1 and HTTP/2
+  ([above](#what-the-application-sees)); the bridge doesn't serve HTTP/3.
+  Compression is off unless `--ws-per-message-deflate` is given.

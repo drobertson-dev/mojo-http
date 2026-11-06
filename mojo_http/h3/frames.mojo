@@ -26,6 +26,8 @@ comptime STREAM_QPACK_DECODER = 0x03
 comptime SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0x01
 comptime SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06
 comptime SETTINGS_QPACK_BLOCKED_STREAMS = 0x07
+comptime SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08
+"""RFC 9220 3: the extended CONNECT (WebSockets over HTTP/3)."""
 
 comptime H3_NO_ERROR = 0x100
 comptime H3_GENERAL_PROTOCOL_ERROR = 0x101
@@ -78,17 +80,20 @@ struct H3Settings(ImplicitlyCopyable, Movable):
     var max_field_section_size: Int
     var qpack_max_table_capacity: Int
     var qpack_blocked_streams: Int
+    var enable_connect_protocol: Int
 
     def __init__(out self):
         self.max_field_section_size = -1  # unlimited
         self.qpack_max_table_capacity = 0
         self.qpack_blocked_streams = 0
+        self.enable_connect_protocol = 0
 
 
 def read_settings(p: Int, n: Int, mut s: H3Settings) -> Int:
     """A SETTINGS frame's payload: 0, or H3_SETTINGS_ERROR (an HTTP/2
-    setting, a repeat), or H3_FRAME_ERROR (malformed). Unknown settings,
-    grease among them, are ignored."""
+    setting, a repeat, SETTINGS_ENABLE_CONNECT_PROTOCOL other than 0 or 1),
+    or H3_FRAME_ERROR (malformed). Unknown settings, grease among them, are
+    ignored."""
     s = H3Settings()
     var seen = List[Int]()
     var at = 0
@@ -115,6 +120,10 @@ def read_settings(p: Int, n: Int, mut s: H3Settings) -> Int:
             s.qpack_max_table_capacity = value
         elif id == SETTINGS_QPACK_BLOCKED_STREAMS:
             s.qpack_blocked_streams = value
+        elif id == SETTINGS_ENABLE_CONNECT_PROTOCOL:
+            if value > 1:
+                return H3_SETTINGS_ERROR  # 0 or 1 (RFC 8441 3, which RFC 9220 follows)
+            s.enable_connect_protocol = value
     return 0
 
 
@@ -126,10 +135,12 @@ def put_goaway(mut out: ByteBuf, stream_id: Int):
 
 
 def put_settings(mut out: ByteBuf, max_field_section_size: Int):
-    """This server's SETTINGS frame: the field section size it takes; a
-    QPACK table capacity of 0 and no blocked streams are the defaults, so
-    they go unsaid."""
-    var body = varint_size(SETTINGS_MAX_FIELD_SECTION_SIZE) + varint_size(max_field_section_size)
+    """This server's SETTINGS frame: the field section size it takes, and
+    the extended CONNECT (RFC 9220: WebSockets); a QPACK table capacity of
+    0 and no blocked streams are the defaults, so they go unsaid."""
+    var body = varint_size(SETTINGS_MAX_FIELD_SECTION_SIZE) + varint_size(max_field_section_size) + 2
     put_frame_header(out, H3_SETTINGS, body)
     put_varint_buf(out, SETTINGS_MAX_FIELD_SECTION_SIZE)
     put_varint_buf(out, max_field_section_size)
+    put_varint_buf(out, SETTINGS_ENABLE_CONNECT_PROTOCOL)
+    put_varint_buf(out, 1)

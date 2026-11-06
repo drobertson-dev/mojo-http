@@ -15,7 +15,11 @@ joining or splitting):
   seen from further streams on the same connection;
 - a connection closed without a reset: its streams' receive() say
   http.disconnect;
-- GOAWAY(NO_ERROR) with the connection kept: admitted work finishes.
+- GOAWAY(NO_ERROR) with the connection kept: admitted work finishes;
+- WebSockets over HTTP/2 (RFC 8441's extended CONNECT): accepted with the
+  subprotocol, messages echoed, the client's close reaching the
+  application as websocket.disconnect, the scope (http_version "2"), and
+  a denial answered 403.
 
 Each departure case waits for its handler to have started (the fixture's
 "NAME.entered"), so a close before admission can't pass.
@@ -30,6 +34,7 @@ follow tests/asgi/results.py (--json PATH writes them).
 import hashlib
 import json
 import os
+import struct
 import sys
 import time
 import urllib.parse
@@ -51,6 +56,7 @@ NAMES = HEADER_NAMES + ["h2.cookie." + c["name"] for c in json.load(open(CASES))
     "h2.target_form." + c["name"] for c in json.load(open(TARGET_FORMS))["cases"]] + [
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
     "h2.streaming.response_first_piece", "h2.streaming.request_pieces",
+    "h2.websocket.echo", "h2.websocket.scope", "h2.websocket.deny",
 ]
 STREAMING = {"h2.streaming.response_first_piece", "h2.streaming.request_pieces"}
 
@@ -168,7 +174,86 @@ def checks(r):
         other.close()
     streaming(r, c, base)
     header_bytes(r, c)
+    websockets(r, c, seen)
     c.close()
+
+
+def ws_frame(op, payload):
+    """A masked WebSocket frame (a client's: RFC 6455 5.3), under 64 KiB."""
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytes([0x80 | op, 0x80 | n]) if n < 126 else bytes([0x80 | op, 0x80 | 126]) + struct.pack("!H", n)
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def ws_open(c, path, fields=()):
+    """An extended CONNECT for a WebSocket: its stream, once the answer's
+    fields are in."""
+    sid = c.send(path, [(":protocol", "websocket"), ("sec-websocket-version", "13")] + list(fields), end=False,
+                 method="CONNECT")
+    c.streams[sid]["pos"] = 0
+    while not c.streams[sid]["headers"] and not c.streams[sid]["done"]:
+        c._one()
+    return sid
+
+
+def ws_read(c, sid):
+    """The next frame the server sent on `sid` (opcode, payload), or None
+    once the stream is over."""
+    s = c.streams[sid]
+    while True:
+        b, p = s["body"], s["pos"]
+        if len(b) - p >= 2:
+            n, h = b[p + 1] & 0x7F, 2
+            if n == 126 and len(b) - p >= 4:
+                n, h = struct.unpack("!H", b[p + 2:p + 4])[0], 4
+            if n < 126 or h == 4:
+                if len(b) - p >= h + n:
+                    s["pos"] = p + h + n
+                    return b[p] & 0x0F, b[p + h:p + h + n]
+        if s["done"]:
+            return None
+        c._one()
+
+
+def websockets(r, c, seen):
+    """WebSockets over HTTP/2: the same application, through the extended
+    CONNECT (the bridge sees `is_websocket`, as for an HTTP/1.1 upgrade)."""
+    with r.guard("h2.websocket.echo"):
+        sid = ws_open(c, "/ws/echo/h2ws?protocol=chat", [("sec-websocket-protocol", "chat")])
+        fields = dict(c.streams[sid]["headers"])
+        c.sock.sendall(_data(sid, ws_frame(1, "héllo".encode())))
+        echo = ws_read(c, sid)
+        c.sock.sendall(_data(sid, ws_frame(8, struct.pack("!H", 1000) + b"bye")))
+        close = ws_read(c, sid)
+        c.sock.sendall(_data(sid, b"", end=True))
+        while not c.streams[sid]["done"]:
+            c._one()
+        got = seen("h2ws", 1.0)
+        r.check("h2.websocket.echo", fields.get(":status") == "200" and fields.get("sec-websocket-protocol") == "chat"
+                and echo == (1, "héllo".encode()) and close is not None and close[1][:2] == struct.pack("!H", 1000)
+                and got == [1000, "bye"], f"{fields} {echo} {close} {got}")
+    with r.guard("h2.websocket.scope"):
+        sid = ws_open(c, "/ws/scope")
+        got = ws_read(c, sid)
+        scope = json.loads(got[1]) if got and got[0] == 1 else {}
+        c.sock.sendall(_data(sid, ws_frame(8, struct.pack("!H", 1000)), end=True))
+        r.check("h2.websocket.scope", scope.get("type") == "websocket" and scope.get("http_version") == "2"
+                and scope.get("scheme") == ("wss" if c.scheme == "https" else "ws") and scope.get("path") == "/ws/scope",
+                str(scope))
+    with r.guard("h2.websocket.deny"):
+        sid = ws_open(c, "/ws/deny")
+        r.check("h2.websocket.deny", dict(c.streams[sid]["headers"]).get(":status") == "403",
+                str(c.streams[sid]["headers"]))
+
+
+def _data(sid, payload, end=False):
+    from hyperframe.frame import DataFrame
+
+    f = DataFrame(sid, payload)
+    if end:
+        f.flags.add("END_STREAM")
+    return f.serialize()
 
 
 def capabilities():

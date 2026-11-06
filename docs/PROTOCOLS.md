@@ -122,11 +122,17 @@ with it.
   - Request, write-stall and idle deadlines.
 - **Shutdown:** a GOAWAY, then the streams in progress finish. DATA for
   streams above our GOAWAY's last stream ID is dropped (RFC 9113, 6.8).
+- **Extended CONNECT (RFC 8441):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 is
+  always sent, and `:protocol websocket` carries a WebSocket on its stream
+  ([WebSockets](#websockets-rfc-6455)). `:protocol` is refused (a stream
+  error) on a method other than CONNECT, or without `:scheme` and `:path`;
+  another protocol gets a 501 (RFC 9220, 3). A CONNECT without `:protocol`
+  goes to the application as before.
 
 **Not implemented:**
 - server push;
 - priorities (RFC 9218);
-- extended CONNECT (RFC 8441), so no WebSockets over HTTP/2;
+- CONNECT tunnels;
 - the h2c upgrade.
 
 **Checked by:**
@@ -135,6 +141,7 @@ with it.
   expected).
 - About 50 raw-frame behaviour checks (`tests/h2/h2_check.py`), in both
   modes and under ASAN.
+- WebSockets over HTTP/2: `pixi run ws-check` (below).
 
 ## HTTP/3 (RFC 9114) and QPACK (RFC 9204)
 
@@ -167,6 +174,9 @@ with it.
   frame cut off by the stream's end, closes the connection; a malformed
   request gets a 400, one with fields over `max_head` a 431 (larger than a
   HEADERS frame may be: H3_EXCESSIVE_LOAD).
+- **Extended CONNECT (RFC 9220):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1,
+  and WebSockets on request streams, as over HTTP/2
+  ([WebSockets](#websockets-rfc-6455)).
 - **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
   connections; each connection sends GOAWAY with the first client stream
   it hasn't seen, refuses later ones with H3_REQUEST_REJECTED (never
@@ -175,12 +185,12 @@ with it.
   acknowledged. At the grace period's end, or on `stop`, the rest close
   with CONNECTION_CLOSE at once.
 
-**Not implemented:** server push, CONNECT and WebSockets over HTTP/3 (RFC
-9220), the QPACK dynamic table.
+**Not implemented:** server push, CONNECT tunnels, the QPACK dynamic
+table.
 
 **Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
-against `tests/h3/h3_server.mojo`, plain and under ASAN; unit tests for
-QPACK (RFC 9204 B.1) and the framing.
+against `tests/h3/h3_server.mojo`, plain and under ASAN, WebSockets
+included; unit tests for QPACK (RFC 9204 B.1) and the framing.
 
 ## QUIC (RFC 9000, 9001, 9002), server side
 
@@ -384,9 +394,10 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
 
 ## WebSockets (RFC 6455)
 
-- **Over HTTP/1.1, in cleartext and over TLS.** Any async handler accepts
-  with `res.websocket()` and `__await ws.accept(protocol)`, or refuses by
-  answering normally.
+- **Over HTTP/1.1 (in cleartext and over TLS), HTTP/2 (RFC 8441) and
+  HTTP/3 (RFC 9220).** Any async handler accepts with `res.websocket()`
+  and `__await ws.accept(protocol)`, or refuses by answering normally. The
+  same handler serves all three ([below](#over-http2-and-http3-rfc-8441-rfc-9220)).
   - An invalid handshake gets a 400, or a 426 for a protocol version other
     than 13. Invalid includes a repeated key or version field, and an
     invalid subprotocol offer (a non-token, a repeat, more than 128).
@@ -409,6 +420,48 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
 - **Closing:** a peer's close is echoed. When the handler returns, the core
   sends a close (1000, or 1011 after a failure), waits up to 2 s for the
   peer's, and closes first. A graceful shutdown sends 1001.
+
+### Over HTTP/2 and HTTP/3 (RFC 8441, RFC 9220)
+
+- **Offered always:** the server's SETTINGS carry
+  SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 on every HTTP/2 and HTTP/3
+  connection. The server can't tell which routes take WebSockets (any
+  async handler may accept, as over HTTP/1.1), and a route that doesn't
+  answers as it would anything else. Browsers then open WebSockets on a
+  connection they already have.
+- **The handshake** is an extended CONNECT with `:protocol websocket`. The
+  application sees the GET it stands for: method GET, `:path` as the
+  target, `:authority` as Host, `is_websocket()` true. So routes and
+  handlers are the HTTP/1.1 ones, unchanged; `is_http2()` and `is_http3()`
+  tell the protocols apart.
+  - `accept` answers 200 (not 101) with the handler's fields and the
+    subprotocol, without Sec-WebSocket-Accept (the client sends no key).
+  - Refused as over HTTP/1.1 (400; 426 for a version other than 13), and
+    with a 400 when the client's side of the stream has already ended, or
+    content came before the answer (a content-length, or DATA).
+  - A 2xx answer made without `accept` becomes a 501, since a 2xx tells
+    the client its WebSocket was accepted (RFC 9110, 9.3.6). Another
+    `:protocol` gets a 501 too (RFC 9220, 3).
+- **Frames** travel in DATA both ways, under the streams' flow control.
+  - A send waits while 64 KiB (HTTP/2) or 256 KiB (HTTP/3) of its stream
+    is unsent.
+  - The client's frames are decoded behind the request head. The client's
+    window reopens as they're decoded, and not while that much output
+    waits, so a client that sends pings without reading the pongs is held
+    to about a window of them.
+  - An HTTP/2 stream whose window stays shut past `write_timeout_ms` is
+    reset (CANCEL), and its sends return ERR_CLOSED.
+- **The end:**
+  - The client's END_STREAM (FIN) without a close is the end of input, as
+    TCP's end is (1006). A reset ends it too.
+  - When the handler returns, our close goes, then END_STREAM (FIN). Over
+    HTTP/2 the stream then waits up to 2 s for the client's close or its
+    END_STREAM. If the close comes while the client's side is still open,
+    the stream is reset with NO_ERROR (RFC 9113, 8.1); if neither comes,
+    with CANCEL (RFC 8441, 5). Over HTTP/3, what the client still sends is
+    read and dropped until its FIN.
+  - A graceful shutdown sends GOAWAY, then each WebSocket's 1001.
+- **The response hook** sees status 200.
 
 ### Compression: permessage-deflate (RFC 7692)
 
@@ -453,11 +506,12 @@ nothing different: messages arrive decoded and are coded as they're sent.
   response or message.
 
 **Not implemented:**
-- WebSockets over HTTP/2;
 - context takeover in the server's own coder (it always answers
   server_no_context_takeover), and extensions other than
   permessage-deflate;
-- automatic heartbeats (handlers can send pings).
+- automatic heartbeats (handlers can send pings);
+- the ASGI bridge serves WebSockets over HTTP/1.1 and HTTP/2, not HTTP/3
+  (it doesn't serve HTTP/3 at all).
 
 **Checked by:**
 - `pixi run ws-check`: 60 raw-frame checks, in cleartext and over TLS, and
@@ -465,6 +519,29 @@ nothing different: messages arrive decoded and are coded as they're sent.
   the client's coder: negotiation, windows kept and dropped, fragments,
   the RFC's examples, server_max_window_bits read back by a decoder that
   checks every distance, the 1009 limit, and protocol errors.
+- The same `ws-check`, over HTTP/2 (h2c and ALPN h2), plain and under
+  ASAN:
+  - `tests/ws/ws_h2_check.py`: 25 checks with hyper-h2 (the `h2` package,
+    pinned) as the HTTP/2 client. They cover the setting, the 200, echo of
+    text and binary up to the limit, fragments and pings, subprotocols and
+    fields, the request seen as a GET, refusals (400, 426, 501, malformed
+    CONNECTs reset with PROTOCOL_ERROR, DATA before the answer), closes
+    both ways and the stream's end after them, the 2 s wait then CANCEL,
+    END_STREAM and RST_STREAM from the client, protocol errors (1002,
+    1007, 1009), the message timeout (1008), six WebSockets and requests
+    on one connection, flow control both ways with a 4 KiB client window,
+    a ping flood held back, permessage-deflate, and the drain's 1001
+    after GOAWAY.
+  - `tests/ws/ws_h2_node.mjs`, when node is on PATH: 11 checks with
+    Node's HTTP/2 client (nghttp2).
+- Over HTTP/3: 16 checks in `pixi run quic-check` with aioquic (the
+  setting, the 200, echo up to 300 KB, fragments and pings, closes both
+  ways and FIN after them, 1002, refusals, five WebSockets beside ten
+  requests), and 3 in its drain lane (the 1001 after GOAWAY), plain and
+  under ASAN.
+- The ASGI bridge over HTTP/2: `tests/asgi/h2_asgi_check.py`'s
+  `h2.websocket.*` cases in `pixi run asgi-check` (echo with a
+  subprotocol, the close reaching the application, the scope, a denial).
 - `tests/ws/ws_interop.py` (`WS_INTEROP_PYTHON=... pixi run ws-check`):
   the `websockets` library's client, at its defaults and at every window
   size it can ask for.

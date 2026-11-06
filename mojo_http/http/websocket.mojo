@@ -1,4 +1,5 @@
-"""WebSockets (RFC 6455) over HTTP/1.1.
+"""WebSockets (RFC 6455) over HTTP/1.1, HTTP/2 (RFC 8441) and HTTP/3 (RFC
+9220).
 
 An async handler turns its request into a WebSocket. Any async route can
 (`Router.get[h]`); the handshake is checked when the handler accepts:
@@ -85,10 +86,39 @@ Sec-WebSocket-Extensions; nothing changes for the handler.
   sent as they are when that doesn't make them smaller; control frames
   never are.
 
-The response hook sees status 101, the payload bytes sent (compressed, if
-they were), and `complete` if the handler returned 0 and the connection
-didn't fail. HTTP/2 has no WebSockets here (RFC 8441 isn't offered), so
-browsers use HTTP/1.1 for them; `accept` on an HTTP/2 stream sets a 400.
+**Over HTTP/2 and HTTP/3** (RFC 8441, RFC 9220) the same handler serves
+the WebSocket on a stream. The server's SETTINGS always offer the extended
+CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL), since any async handler may
+accept, as over HTTP/1.1.
+- **The request.** An extended CONNECT with `:protocol websocket` is shown
+  as the GET it stands for: method GET, `:path` the target, `:authority`
+  the Host; `is_websocket()` is true, a GET route takes it, and
+  `is_http2()` or `is_http3()` tells the protocols apart. Another
+  `:protocol` is answered 501 (RFC 9220 3), and a malformed one (no
+  `:scheme` or `:path`, `:protocol` on another method) is a stream error.
+- **Accepting.** `accept` answers 200 with the same fields (no
+  Sec-WebSocket-Accept: no key is sent). It refuses as over HTTP/1.1 (400,
+  426, 503), and with a 400 a stream the client already ended or that
+  brought content before the answer. A 2xx answer made without `accept`
+  becomes a 501: a 2xx would tell the client its WebSocket was accepted.
+- **Frames** go in DATA both ways, within the stream's flow control. A
+  send waits while 64 KiB (HTTP/2) or 256 KiB (HTTP/3) of the stream is
+  unsent. The client's frames are taken as the reader decodes them, and
+  not while that much of the server's output waits, so a client that sends
+  pings without reading the pongs can't pile them up. An HTTP/2 stream
+  stalled past `write_timeout_ms` is reset, and its sends return
+  ERR_CLOSED.
+- **The end.** The client's END_STREAM (FIN) without a close is the end of
+  input, as TCP's (1006); a reset ends it too (ERR_CLOSED). When the
+  handler returns, our close and END_STREAM (FIN) go. HTTP/2 then waits up
+  to two seconds for the client's close or END_STREAM: its close with its
+  side still open is answered with RST_STREAM(NO_ERROR), nothing at all
+  with RST_STREAM(CANCEL) (RFC 8441 5). HTTP/3 reads and drops what the
+  client still sends, until its FIN.
+
+The response hook sees status 101 (200 over HTTP/2 and HTTP/3), the
+payload bytes sent (compressed, if they were), and `complete` if the
+handler returned 0 and the connection (the stream) didn't fail.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
@@ -100,6 +130,8 @@ from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PE
 from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.compress import INFLATE_OK, INFLATE_TOO_LARGE
+from mojo_http.h2.server import h2_ws_accept, h2_ws_input, h2_ws_out
+from mojo_http.h3.server import h3_ws_accept, h3_ws_input, h3_ws_out
 from .buffer import ByteBuf
 from .compress import ws_deflate, ws_inflate
 from .parser import byte, eq_ignore_case, utf8_valid
@@ -108,6 +140,7 @@ from .server import (
     ConnPtr,
     ERR_BUSY,
     ERR_MALFORMED,
+    EXT_WEBSOCKET,
     ERR_TOO_LARGE,
     Request,
     S_CLOSE,
@@ -309,13 +342,17 @@ def _fields_have(req: Request, name: StringSpan, token: StringSpan) -> Bool:
 
 
 def is_upgrade(req: Request) -> Bool:
-    """A GET asking for a WebSocket (Upgrade: websocket, Connection:
-    upgrade) over HTTP/1.1. The rest of the handshake is checked when the
-    handler accepts."""
+    """Whether the request asks for a WebSocket: over HTTP/1.1 a GET with
+    Upgrade: websocket and Connection: upgrade; over HTTP/2 and HTTP/3 an
+    extended CONNECT with :protocol websocket (RFC 8441 5, RFC 9220), which
+    the request shows as the GET it stands for. The rest of the handshake
+    is checked when the handler accepts."""
+    var a = _live(req._h, req._g)
+    if a != 0 and _tunnel(_conn(a)):
+        return _conn(a)[].ext_connect == EXT_WEBSOCKET
     var m = req.method()
     return (
-        not req.is_http2()
-        and req.version_minor() == 1
+        req.version_minor() == 1
         and eq_ignore_case(Int(m.unsafe_ptr()), m.byte_length(), "GET")
         and _fields_have(req, "upgrade", "websocket")
         and _fields_have(req, "connection", "upgrade")
@@ -400,18 +437,39 @@ def _protocols(req: Request, found: Int, fn_len: Int, mut offered: List[Int]) ->
     return fn_len <= 0
 
 
+@always_inline
+def _tunnel(c: ConnPtr) -> Bool:
+    """The request is an HTTP/2 or HTTP/3 stream's: a WebSocket there is the
+    stream itself (RFC 8441, RFC 9220), its frames in DATA."""
+    return c[].h2_slot >= 0 or c[].h3 != 0
+
+
 def _check(c: ConnPtr, req: Request) -> Int:
     """0 if the request is a valid opening handshake, else the status to
     answer: 426 for another protocol version, 400 otherwise (also for a
-    repeated key or version field, or an invalid subprotocol offer)."""
-    if not is_upgrade(req) or not c[].body_done:
+    repeated key or version field, or an invalid subprotocol offer). Over
+    HTTP/2 and HTTP/3 the handshake is an extended CONNECT (RFC 8441 5),
+    without Sec-WebSocket-Key, on a stream that stays open: one the client
+    ended, or that brought content before the answer, is refused."""
+    var tunnel = _tunnel(c)
+    if tunnel:
+        if (
+            c[].ext_connect != EXT_WEBSOCKET
+            or c[].body_done
+            or c[].head.content_length >= 0
+            or c[].inbuf.end > c[].head.head_len
+            or c[].body_len > 0
+            or c[].chunk_len > 0
+        ):
+            return 400
+    elif not is_upgrade(req) or not c[].body_done:
         return 400
     if _field_count(req, "sec-websocket-version") != 1:
         return 400 if _field_count(req, "sec-websocket-version") > 1 else 426
     var v = req.header("sec-websocket-version")
     if not eq_ignore_case(Int(v.unsafe_ptr()), v.byte_length(), "13"):
         return 426
-    if _field_count(req, "sec-websocket-key") != 1 or not _key_ok(req.header("sec-websocket-key")):
+    if not tunnel and (_field_count(req, "sec-websocket-key") != 1 or not _key_ok(req.header("sec-websocket-key"))):
         return 400
     var offered = List[Int]()
     if not _protocols(req, 0, 0, offered):
@@ -777,7 +835,13 @@ def _queue_close(c: ConnPtr, w: _WsPtr, code: Int, reason: Int, n: Int):
 def _try_flush(c: ConnPtr, w: _WsPtr):
     """Send what is queued without waiting (control frames the reader
     queued while no sender is active). What doesn't fit stays queued for
-    the next send, receive or the closing handshake."""
+    the next send, receive or the closing handshake. Over HTTP/2 and
+    HTTP/3 it all goes to the stream at once."""
+    if _tunnel(c):
+        var r = h2_ws_out(Int(c), False) if c[].h2_slot >= 0 else h3_ws_out(Int(c), False)
+        if r < 0:
+            w[].broken = True
+        return
     while c[].stream_out.readable() > 0:
         var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].stream_out.read_ptr(), c[].stream_out.readable())
         if n > 0:
@@ -788,6 +852,17 @@ def _try_flush(c: ConnPtr, w: _WsPtr):
             w[].broken = True
             c[].stream_out.clear()
             return
+
+
+def _send(c: ConnPtr) -> Int:
+    """Send what is queued, waiting as needed: 1 once it has gone (over
+    HTTP/2 and HTTP/3: once it is on the stream, with room for more),
+    IO_PENDING, or an error."""
+    if c[].h2_slot >= 0:
+        return h2_ws_out(Int(c), True)
+    if c[].h3 != 0:
+        return h3_ws_out(Int(c), True)
+    return _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
 
 
 def _fail(c: ConnPtr, w: _WsPtr, code: Int) -> Int:
@@ -1088,7 +1163,7 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             return 0  # already accepted
         if c[].head_out or c[].send_busy:
             return ERR_BUSY  # the response was already committed
-        var bad = 400 if c[].h2_slot >= 0 or c[].h3 != 0 else _check(c, Request(h, g))
+        var bad = _check(c, Request(h, g))
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED
@@ -1110,6 +1185,17 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             w[].keep_window = not offer.client_no_context_takeover
             if offer.server_max_window_bits > 0:
                 w[].send_bits = offer.server_max_window_bits
+        if _tunnel(c):
+            # RFC 8441 5: a 200 (no Upgrade, no Sec-WebSocket-Accept) after
+            # the handler's fields, then frames in DATA on the stream.
+            _answer_fields(Pointer(to=c[].resp_headers).unsafe_origin_cast[MutUntrackedOrigin](), proto, pn, w, offer)
+            c[].status = 200
+            c[].raw_pos = c[].head.head_len  # frames arrive behind the head
+            var r = h2_ws_accept(Int(c)) if c[].h2_slot >= 0 else h3_ws_accept(Int(c))
+            if r != 0:
+                w[].broken = True
+                return ERR_CLOSED
+            return 0
         c[].status = 101
         c[].keep_alive = False
         c[].head_out = True
@@ -1117,24 +1203,7 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         c[].out.append_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
         c[].out.append_str(accept_value(Request(h, g).header("sec-websocket-key")))
         c[].out.append_str("\r\n")
-        if pn > 0:
-            c[].out.append_str("Sec-WebSocket-Protocol: ")
-            c[].out.append(proto, pn)
-            c[].out.append_str("\r\n")
-        if w[].deflate:
-            # Our messages are each coded on their own, whatever the client
-            # asked (7.1.1.1 lets the server say so unasked). Its
-            # client_no_context_takeover is agreed to (the decoder then
-            # keeps no window), its server_max_window_bits honoured as
-            # offered. client_max_window_bits isn't answered: the decoder
-            # keeps the whole 32 KiB window, which suits any client (7.2.2).
-            c[].out.append_str("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover")
-            if offer.client_no_context_takeover:
-                c[].out.append_str("; client_no_context_takeover")
-            if offer.server_max_window_bits > 0:
-                c[].out.append_str("; server_max_window_bits=")
-                c[].out.append_int(offer.server_max_window_bits)
-            c[].out.append_str("\r\n")
+        _answer_fields(Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin](), proto, pn, w, offer)
         c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
         c[].out.append_str("\r\n")
         c[].stream_out.clear()
@@ -1151,6 +1220,28 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         return 0
     _ws(c)[].broken = True
     return ERR_CLOSED
+
+
+def _answer_fields(dst: Pointer[ByteBuf, MutUntrackedOrigin], proto: Int, pn: Int, w: _WsPtr, offer: DeflateOffer):
+    """The accept's Sec-WebSocket-Protocol and Sec-WebSocket-Extensions."""
+    if pn > 0:
+        dst[].append_str("Sec-WebSocket-Protocol: ")
+        dst[].append(proto, pn)
+        dst[].append_str("\r\n")
+    if w[].deflate:
+        # Our messages are each coded on their own, whatever the client
+        # asked (7.1.1.1 lets the server say so unasked). Its
+        # client_no_context_takeover is agreed to (the decoder then keeps no
+        # window), its server_max_window_bits honoured as offered.
+        # client_max_window_bits isn't answered: the decoder keeps the whole
+        # 32 KiB window, which suits any client (7.2.2).
+        dst[].append_str("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover")
+        if offer.client_no_context_takeover:
+            dst[].append_str("; client_no_context_takeover")
+        if offer.server_max_window_bits > 0:
+            dst[].append_str("; server_max_window_bits=")
+            dst[].append_int(offer.server_max_window_bits)
+        dst[].append_str("\r\n")
 
 
 @no_inline
@@ -1207,7 +1298,13 @@ def _receive(c: ConnPtr, w: _WsPtr) -> Int:
         else:
             w[].msg_deadline = 0
         c[].deadline = w[].msg_deadline if w[].msg_deadline > 0 else -1
-        var got = _recv(c, 4096)
+        var got: Int
+        if c[].h2_slot >= 0:
+            got = h2_ws_input(Int(c), w[].msg_deadline)  # waits for DATA, never reads
+        elif c[].h3 != 0:
+            got = h3_ws_input(Int(c), w[].msg_deadline)
+        else:
+            got = _recv(c, 4096)
         if got == IO_PENDING:
             return IO_PENDING
         if got == ERR_TIMED_OUT:
@@ -1275,7 +1372,7 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
                     c[].resp_bytes += n
         w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
     c[].deadline = w[].send_deadline
-    var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
+    var r = _send(c)
     if r == IO_PENDING:
         c[].send_busy = True
         return r
@@ -1283,7 +1380,7 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
     if r == 1:
         return 0
     w[].broken = True
-    return ERR_CLOSED
+    return ERR_CANCELLED if r == ERR_CANCELLED else ERR_CLOSED
 
 
 # --------------------------------------------------------------------------
@@ -1349,6 +1446,58 @@ def ws_drain(c: ConnPtr):
 
 
 # --------------------------------------------------------------------------
+# The core's side over HTTP/2 and HTTP/3 (the streams' code calls these)
+# --------------------------------------------------------------------------
+
+
+def ws_end(ca: Int, ok: Bool):
+    """An HTTP/2 or HTTP/3 WebSocket's handler returned (`ok`: it returned
+    0): our close frame goes on the stream unless one went out or the
+    stream failed, 1000 after a return of 0 and 1011 otherwise; the stream's
+    end follows it (END_STREAM, FIN)."""
+    var c = _conn(ca)
+    var w = _ws(c)
+    c[].streaming = False
+    c[].resp_done = ok and w[].failed == 0 and not w[].broken
+    if not w[].broken and not w[].close_sent:
+        _queue_close(c, w, 1000 if ok else 1011, 0, 0)
+    _try_flush(c, w)
+
+
+def ws_open_input(ca: Int) -> Bool:
+    """Whether the client may still send its close: none came, and its side
+    of the stream hasn't ended."""
+    var w = _ws(_conn(ca))
+    return not (w[].close_received or w[].broken)
+
+
+def ws_closing_input(ca: Int) -> Bool:
+    """After the handler returned, while an HTTP/2 stream waits for the
+    client's close: decode what came, dropping it. True once its close
+    frame is in. After a protocol failure the frames can't be trusted:
+    they're dropped, and the stream waits for its end (or gives up)."""
+    var c = _conn(ca)
+    var w = _ws(c)
+    if w[].failed == 0:
+        _ = _take(c, w, True)
+    if w[].failed != 0:
+        c[].inbuf.end = c[].head.head_len
+        c[].raw_pos = c[].head.head_len
+    return w[].close_received
+
+
+def ws_unaccepted(c: ConnPtr):
+    """An extended CONNECT for a WebSocket is answered without `accept` (by
+    a handler that refused it, or one that doesn't take WebSockets): a 2xx
+    would tell the client its WebSocket was accepted (RFC 9110 9.3.6), so
+    it becomes a 501, as RFC 9220 answers a protocol not supported."""
+    if c[].ext_connect != EXT_WEBSOCKET or c[].ws != 0 or c[].status < 200 or c[].status >= 300:
+        return
+    c[].resp_headers.clear()
+    _refuse(c, 501)
+
+
+# --------------------------------------------------------------------------
 # The handle
 # --------------------------------------------------------------------------
 
@@ -1371,7 +1520,7 @@ struct WebSocket(TrivialRegisterPassable):
         if a == 0:
             return ERR_CLOSED
         var c = _conn(a)
-        var bad = 400 if c[].h2_slot >= 0 or c[].h3 != 0 else _check(c, Request(self._h, self._g))
+        var bad = _check(c, Request(self._h, self._g))
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED

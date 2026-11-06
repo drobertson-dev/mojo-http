@@ -448,6 +448,11 @@ comptime S_WS_CLOSE = 13
 """A WebSocket's handler returned: the closing handshake
 (`websocket.mojo`)."""
 
+comptime EXT_WEBSOCKET = 1
+"""`Conn.ext_connect`: an extended CONNECT with `:protocol websocket`."""
+comptime EXT_OTHER = 2
+"""`Conn.ext_connect`: an extended CONNECT for another protocol."""
+
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
 comptime _COALESCE_MAX = 64 * 1024
@@ -606,6 +611,10 @@ struct Conn(Movable):
     """The TLS session the request came over (its address: the
     connection's `tx_state` over TCP, the QUIC connection's over HTTP/3),
     or 0 without TLS."""
+    var ext_connect: Int
+    """An HTTP/2 or HTTP/3 request's extended CONNECT (RFC 8441, RFC 9220):
+    EXT_WEBSOCKET for `:protocol websocket` (presented as the GET it stands
+    for), EXT_OTHER for another protocol (answered 501), else 0."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -688,6 +697,7 @@ struct Conn(Movable):
         self.alt_svc_sent = False
         self.ws = 0
         self.tls = tx_state
+        self.ext_connect = 0
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -1216,8 +1226,10 @@ struct Request(TrivialRegisterPassable):
         return Context(self._h, self._g)
 
     def is_websocket(self) -> Bool:
-        """The request asks for a WebSocket (a GET with `Upgrade: websocket`
-        over HTTP/1.1); see `Response.websocket`."""
+        """The request asks for a WebSocket: a GET with `Upgrade: websocket`
+        over HTTP/1.1, an extended CONNECT with `:protocol websocket` over
+        HTTP/2 or HTTP/3 (shown as the GET it stands for); see
+        `Response.websocket`."""
         return is_upgrade(self)
 
 
@@ -1583,9 +1595,10 @@ struct Response(TrivialRegisterPassable):
         return SharedSend(self._h, self._g, block, offset, n)
 
     def websocket(self) -> WebSocket:
-        """This request as a WebSocket (async handlers; HTTP/1.1): accept it
-        with `__await ws.accept()`, which checks the handshake and sends
-        the 101 (`mojo_http/http/websocket.mojo`)."""
+        """This request as a WebSocket (async handlers; HTTP/1.1, HTTP/2 and
+        HTTP/3): accept it with `__await ws.accept()`, which checks the
+        handshake and sends the 101 (over HTTP/2 and HTTP/3 the 200) (see
+        `mojo_http/http/websocket.mojo`)."""
         return WebSocket(self._h, self._g)
 
 
@@ -1934,6 +1947,8 @@ def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
     if ca == 0:
         return ERR_CLOSED
     var c = _conn(ca)
+    if c[].ws != 0:
+        return ERR_CLOSED  # the request became a WebSocket: its input is frames
     if not resumed and c[].read_busy:
         return ERR_BUSY
     var r: Int
