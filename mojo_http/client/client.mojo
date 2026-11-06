@@ -58,6 +58,7 @@ from mojo_http.tls.client import (
     tls_sent,
     tls_why,
 )
+from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 
 from .dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
@@ -84,15 +85,30 @@ comptime DEFAULT_DEADLINE_NS = 30_000_000_000
 struct ClientTlsConfig(ImplicitlyCopyable):
     """The roots the client's HTTPS connections are verified against: a
     PEM CA file, which replaces the defaults, or "" for the system's
-    (mojo_http/tls/x509.mojo). They are loaded here, so a file that can't
-    be read fails at once; copies share them."""
+    (mojo_http/tls/x509.mojo); and the client certificate presented to a
+    server that asks for one (mutual TLS): a PEM certificate file (the
+    leaf, then any intermediates) and its unencrypted PEM key file, or
+    neither (a server that asks then gets an empty Certificate). They are
+    loaded here, so a file that can't be read, or a key that doesn't match,
+    fails at once; copies share them."""
 
     var ca_file: String
     var trust: TrustStore
+    var identity: TlsIdentity
 
-    def __init__(out self, ca_file: String = "") raises:
+    def __init__(out self, ca_file: String = "", cert_file: String = "", key_file: String = "") raises:
         self.ca_file = ca_file
         self.trust = TrustStore(ca_file)
+        self.identity = _identity_files(cert_file, key_file)
+
+
+def _identity_files(cert_file: String, key_file: String) raises -> TlsIdentity:
+    """A client certificate from its files, or none if neither is given."""
+    if cert_file.byte_length() == 0 and key_file.byte_length() == 0:
+        return TlsIdentity()
+    if cert_file.byte_length() == 0 or key_file.byte_length() == 0:
+        raise Error("a client certificate needs both its certificate file and its key file")
+    return TlsIdentity.from_files(cert_file, key_file)
 
 
 # --------------------------------------------------------------- the pool
@@ -432,7 +448,7 @@ def _call_connected(addr: Int, result: ConnectResult):
         c[].connected = True
         if c[].secure:
             var p = _PoolPtr(unsafe_from_address=c[].pool)
-            c[].tls = tls_client_new(p[].trust.trust.store, c[].host, _ip_bytes(c[].host))
+            c[].tls = tls_client_new(p[].trust.trust.store, c[].host, _ip_bytes(c[].host), identity=p[].trust.identity.addr)
             if tls_code(c[].tls) != 0:
                 c[].fail(tls_code(c[].tls), tls_why(c[].tls))
     elif result.err == ERR_CANCELLED or result.err == ERR_TIMED_OUT:

@@ -47,8 +47,10 @@ insists, unverified (or the chain checked, given `sslrootcert`);
 `disable` and `allow` don't ask. TLS 1.3 with ALPN "postgresql" (as
 PostgreSQL 17's direct negotiation wants), by the outbound client's
 sessions (mojo_http/tls/client.mojo); roots from `sslrootcert`, else the
-system's. Bytes after the server's 'S' are refused (they'd be plain text
-pretending to be inside TLS).
+system's; a client certificate from `sslcert` and `sslkey` (PEM files) for
+a server that asks for one, as libpq's (none given: none sent). Bytes after
+the server's 'S' are refused (they'd be plain text pretending to be inside
+TLS).
 
 Not done yet: Unix sockets, COPY, LISTEN/NOTIFY, transactions over several
 statements, binary formats, cancel requests, client certificates, direct
@@ -88,6 +90,7 @@ from mojo_http.tls.client import (
     tls_sent_part,
     tls_why,
 )
+from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
@@ -233,6 +236,10 @@ struct PgConfig(Copyable, Movable):
     """SSL_PREFER by default, as libpq's."""
     var sslrootcert: String
     """The roots to verify the server against ("": the system's)."""
+    var sslcert: String
+    var sslkey: String
+    """The client certificate and key files, for a server that asks ("":
+    none)."""
 
     def __init__(out self):
         self.host = String("localhost")
@@ -247,6 +254,8 @@ struct PgConfig(Copyable, Movable):
         self.statement_cache = 256
         self.sslmode = SSL_PREFER
         self.sslrootcert = String()
+        self.sslcert = String()
+        self.sslkey = String()
 
     @staticmethod
     def parse(url: StringSpan) raises -> PgConfig:
@@ -254,7 +263,8 @@ struct PgConfig(Copyable, Movable):
         `postgresql://`: user, password and database percent-decoded; IPv6
         hosts in brackets; `application_name` and `connect_timeout`
         (seconds) among the params; `sslmode` (disable, allow, prefer,
-        require, verify-ca, verify-full) and `sslrootcert` as libpq's."""
+        require, verify-ca, verify-full), `sslrootcert`, `sslcert` and
+        `sslkey` as libpq's."""
         var c = PgConfig()
         var text = String(url)
         var start: Int
@@ -338,6 +348,10 @@ struct PgConfig(Copyable, Movable):
                         raise Error(String("postgres URL: sslmode=", value, " (disable, allow, prefer, require, verify-ca or verify-full)"))
                 elif key == "sslrootcert":
                     c.sslrootcert = value
+                elif key == "sslcert":
+                    c.sslcert = value
+                elif key == "sslkey":
+                    c.sslkey = value
                 elif key == "user":
                     c.user = value
                 elif key == "password":
@@ -361,12 +375,15 @@ struct _Shared(Movable):
     var trust: TrustStore
     """The roots TLS connections are verified against (loaded once, for
     the modes that verify)."""
+    var identity: TlsIdentity
+    """`sslcert` and `sslkey`, loaded once (empty without them)."""
 
-    def __init__(out self, var config: PgConfig, key: pthread_key_t, trust: TrustStore):
+    def __init__(out self, var config: PgConfig, key: pthread_key_t, trust: TrustStore, identity: TlsIdentity):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
         self.trust = trust
+        self.identity = identity
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -1204,7 +1221,9 @@ def _ssl_answer(addr: Int) -> Bool:
         elif cfg.sslmode == SSL_VERIFY_CA or (cfg.sslmode == SSL_REQUIRE and cfg.sslrootcert.byte_length() > 0):
             mode = VERIFY_CA
         var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
-        c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="postgresql", verify=mode)
+        c[].tls = tls_client_new(
+            shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="postgresql", verify=mode, identity=shared[].identity.addr
+        )
         if tls_code(c[].tls) != 0:
             _die(addr, ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
             return False
@@ -1553,13 +1572,18 @@ struct Postgres(ImplicitlyCopyable):
     var _shared: Int
 
     def __init__(out self, var config: PgConfig) raises:
+        var identity = TlsIdentity()
+        if config.sslcert.byte_length() > 0 or config.sslkey.byte_length() > 0:
+            if config.sslcert.byte_length() == 0 or config.sslkey.byte_length() == 0:
+                raise Error("postgres: sslcert and sslkey go together")
+            identity = TlsIdentity.from_files(config.sslcert, config.sslkey)
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("postgres: no thread-specific key left")
         var verifies = config.sslmode >= SSL_VERIFY_CA or (config.sslmode == SSL_REQUIRE and config.sslrootcert.byte_length() > 0)
         var trust = TrustStore(config.sslrootcert) if verifies else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key, trust))
+        p.unsafe_write(_Shared(config^, key, trust, identity))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 16) raises:

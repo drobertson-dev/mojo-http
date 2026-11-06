@@ -93,7 +93,17 @@ def test_urls() raises:
     assert_equal(t.host, "cache.internal")
     assert_equal(t.ca_file, "/etc/ca.pem")
     assert_equal(t.verify, VERIFY_CA)
-    for bad in ["rediss://x?verify=maybe", "redis://x?verify=none", "rediss://x?colour=blue"]:
+    var m = RedisConfig.parse("rediss://cache.internal?cert_file=/etc/client.pem&key_file=/etc/client.key")
+    assert_equal(m.cert_file, "/etc/client.pem")
+    assert_equal(m.key_file, "/etc/client.key")
+    var refusals = [
+        "rediss://x?verify=maybe",
+        "redis://x?verify=none",
+        "rediss://x?colour=blue",
+        "redis://x?cert_file=/c&key_file=/k",
+        "rediss://x?cert_file=/c",
+    ]
+    for bad in refusals:
         var refused = False
         try:
             _ = RedisConfig.parse(bad)

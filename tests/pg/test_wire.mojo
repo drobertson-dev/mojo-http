@@ -188,6 +188,10 @@ def test_config_urls() raises:
     var f = PgConfig.parse("postgres://x@y/z?sslmode=verify-full&sslrootcert=/etc/ca.pem")
     assert_equal(f.sslmode, SSL_VERIFY_FULL)
     assert_equal(f.sslrootcert, "/etc/ca.pem")
+    var g = PgConfig.parse("postgres://x@y/z?sslmode=require&sslcert=/etc/client.pem&sslkey=/etc/client.key")
+    assert_equal(g.sslcert, "/etc/client.pem")
+    assert_equal(g.sslkey, "/etc/client.key")
+    assert_equal(f.sslcert, "")
     assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=disable").sslmode, SSL_DISABLE)
     assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=require").sslmode, SSL_REQUIRE)
     with assert_raises():

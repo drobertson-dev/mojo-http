@@ -7,9 +7,11 @@
 # MODE: sequential, concurrent (one task per URL), cancel (the task cancelled
 # after 30 ms, then a recovery request) or close (the client closed after
 # 30 ms). Each request prints a RESULT line; then POOL active idle; then
-# CLEAN once the client is closed and every socket with it.
+# CLEAN once the client is closed and every socket with it. CLIENT_CERT and
+# CLIENT_KEY in the environment (PEM files) give it a client certificate
+# (scripts/mtls-check.sh).
 
-from std.os import abort
+from std.os import abort, getenv
 from std.sys import argv
 from std.time import perf_counter_ns
 
@@ -30,7 +32,7 @@ struct Config(Movable):
 
     def __init__(out self, args: List[String]) raises:
         self.client = Client(
-            ClientTlsConfig(args[1]),
+            ClientTlsConfig(args[1], getenv("CLIENT_CERT"), getenv("CLIENT_KEY")),
             capacity=Int(args[3]),
             per_origin=Int(args[3]),
             idle_ms=Int(args[4]),

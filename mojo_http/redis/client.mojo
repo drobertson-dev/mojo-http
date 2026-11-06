@@ -20,7 +20,9 @@ in order.
 `rediss://` is TLS (TLS 1.3, mojo_http/tls/client.mojo, no ALPN): the
 server's certificate is verified against the system's roots, or
 `?ca_file=PATH`'s, for the host (`?verify=ca`: the chain only, any name;
-`?verify=none`: encrypted, unchecked).
+`?verify=none`: encrypted, unchecked). `?cert_file=PATH&key_file=PATH` is
+the client certificate (PEM) for a server that asks for one (Redis's
+`tls-auth-clients`).
 
 A connection begins with AUTH (`redis://user:password@...`) and SELECT
 (`/db`) if the URL asks; an error there fails what's queued on it. An
@@ -60,6 +62,7 @@ from mojo_http.tls.client import (
     tls_sent_part,
     tls_why,
 )
+from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
@@ -133,6 +136,9 @@ struct RedisConfig(Copyable, Movable):
     """The roots to verify the server against ("": the system's)."""
     var verify: Int
     """VERIFY_FULL (the default), VERIFY_CA or VERIFY_NONE."""
+    var cert_file: String
+    var key_file: String
+    """The client certificate and key files ("": none)."""
 
     def __init__(out self):
         self.host = String("127.0.0.1")
@@ -146,11 +152,14 @@ struct RedisConfig(Copyable, Movable):
         self.tls = False
         self.ca_file = String()
         self.verify = VERIFY_FULL
+        self.cert_file = String()
+        self.key_file = String()
 
     @staticmethod
     def parse(url: StringSpan) raises -> RedisConfig:
         """`redis://[user:password@]host[:port][/db]`, or `rediss://` for
-        TLS with `?ca_file=PATH` and `?verify=full|ca|none`; IPv6 hosts in
+        TLS with `?ca_file=PATH`, `?verify=full|ca|none` and a client
+        certificate's `?cert_file=PATH&key_file=PATH`; IPv6 hosts in
         brackets."""
         var c = RedisConfig()
         var text = String(url)
@@ -171,6 +180,10 @@ struct RedisConfig(Copyable, Movable):
                 var value = _unescape(part[byte = eq + 1 :]) if eq >= 0 else String()
                 if key == "ca_file":
                     c.ca_file = value^
+                elif key == "cert_file":
+                    c.cert_file = value^
+                elif key == "key_file":
+                    c.key_file = value^
                 elif key == "verify":
                     if value == "full":
                         c.verify = VERIFY_FULL
@@ -182,8 +195,11 @@ struct RedisConfig(Copyable, Movable):
                         raise Error(String("redis URL: verify=", value, " (full, ca or none)"))
                 elif key.byte_length() > 0:
                     raise Error(String("redis URL: an unknown parameter, ", key))
-            if not c.tls and (c.ca_file.byte_length() > 0 or c.verify != VERIFY_FULL):
-                raise Error("redis URL: ca_file and verify are for rediss://")
+            var client_cert = c.cert_file.byte_length() > 0 or c.key_file.byte_length() > 0
+            if not c.tls and (c.ca_file.byte_length() > 0 or c.verify != VERIFY_FULL or client_cert):
+                raise Error("redis URL: ca_file, verify, cert_file and key_file are for rediss://")
+            if client_cert and (c.cert_file.byte_length() == 0 or c.key_file.byte_length() == 0):
+                raise Error("redis URL: cert_file and key_file go together")
         var slash = rest.find("/")
         var authority = rest.copy()
         if slash >= 0:
@@ -235,12 +251,15 @@ struct _Shared(Movable):
     var config: RedisConfig
     var trust: TrustStore
     """The roots TLS connections are verified against (loaded once)."""
+    var identity: TlsIdentity
+    """The client certificate (`cert_file`, `key_file`), or empty."""
 
-    def __init__(out self, var config: RedisConfig, key: pthread_key_t, trust: TrustStore):
+    def __init__(out self, var config: RedisConfig, key: pthread_key_t, trust: TrustStore, identity: TlsIdentity):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
         self.trust = trust
+        self.identity = identity
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -805,7 +824,9 @@ def _conn_connected(addr: Int, result: ConnectResult):
         c[].was_ready = not cfg.tls  # over TLS, once the handshake is done
         if cfg.tls:
             var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
-            c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="", verify=cfg.verify)
+            c[].tls = tls_client_new(
+                shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="", verify=cfg.verify, identity=shared[].identity.addr
+            )
             if tls_code(c[].tls) != 0:
                 _die(addr, ERR_REDIS_CONNECT, String("TLS to Redis failed: ", tls_why(c[].tls)))
                 return
@@ -1133,12 +1154,15 @@ struct Redis(ImplicitlyCopyable):
     var _shared: Int
 
     def __init__(out self, var config: RedisConfig) raises:
+        var identity = TlsIdentity()
+        if config.tls and config.cert_file.byte_length() > 0:
+            identity = TlsIdentity.from_files(config.cert_file, config.key_file)
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("redis: no thread-specific key left")
         var trust = TrustStore(config.ca_file) if config.tls else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key, trust))
+        p.unsafe_write(_Shared(config^, key, trust, identity))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 4) raises:

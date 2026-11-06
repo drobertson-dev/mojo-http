@@ -34,8 +34,10 @@ bodies are whole, up to `max_body`.
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions (mojo_http/tls/client.mojo), verified
 against the system's roots or `ca_file`'s, for its host (`verify`:
-VERIFY_CA the chain only, VERIFY_NONE nothing). A connection whose
-handshake fails counts as one never reached (502).
+VERIFY_CA the chain only, VERIFY_NONE nothing), presenting the client
+certificate in `cert_file` and `key_file` (PEM) if the upstream asks for
+one. A connection whose handshake fails counts as one never reached
+(502).
 
 The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers over heap records.
@@ -67,6 +69,7 @@ from mojo_http.tls.client import (
     tls_sent_part,
     tls_why,
 )
+from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
@@ -105,6 +108,10 @@ struct UpstreamConfig(Copyable, Movable):
     """The roots to verify the upstream against ("": the system's)."""
     var verify: Int
     """VERIFY_FULL (the default), VERIFY_CA or VERIFY_NONE."""
+    var cert_file: String
+    var key_file: String
+    """A client certificate and its key, for an upstream that asks for one
+    (mutual TLS); "" for none."""
 
     def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:
         var u = URL(url)
@@ -123,6 +130,8 @@ struct UpstreamConfig(Copyable, Movable):
         self.tls = u.secure
         self.ca_file = String()
         self.verify = VERIFY_FULL
+        self.cert_file = String()
+        self.key_file = String()
 
 
 # --------------------------------------------------------------- shared handle
@@ -134,12 +143,15 @@ struct _Shared(Movable):
     var config: UpstreamConfig
     var trust: TrustStore
     """The roots TLS connections are verified against (loaded once)."""
+    var identity: TlsIdentity
+    """The client certificate (`cert_file`, `key_file`), or empty."""
 
-    def __init__(out self, var config: UpstreamConfig, key: pthread_key_t, trust: TrustStore):
+    def __init__(out self, var config: UpstreamConfig, key: pthread_key_t, trust: TrustStore, identity: TlsIdentity):
         self.refs = Atomic[Int](1)
         self.key = key
         self.config = config^
         self.trust = trust
+        self.identity = identity
 
 
 comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
@@ -813,7 +825,9 @@ def _conn_connected(addr: Int, result: ConnectResult):
         ref cfg = _worker(c[].worker)[].config
         if cfg.tls:
             var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
-            c[].tls = tls_client_new(shared[].trust.store, cfg.host, _ip_bytes(cfg.host), verify=cfg.verify)
+            c[].tls = tls_client_new(
+                shared[].trust.store, cfg.host, _ip_bytes(cfg.host), verify=cfg.verify, identity=shared[].identity.addr
+            )
             if tls_code(c[].tls) != 0:
                 _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
     elif result.err == ERR_CANCELLED:
@@ -1191,12 +1205,17 @@ struct Upstream(ImplicitlyCopyable):
     var _shared: Int
 
     def __init__(out self, var config: UpstreamConfig) raises:
+        var identity = TlsIdentity()
+        if config.cert_file.byte_length() > 0 or config.key_file.byte_length() > 0:
+            if config.cert_file.byte_length() == 0 or config.key_file.byte_length() == 0:
+                raise Error("upstream: cert_file and key_file go together")
+            identity = TlsIdentity.from_files(config.cert_file, config.key_file)
         var key: pthread_key_t = 0
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("upstream: no thread-specific key left")
         var trust = TrustStore(config.ca_file) if config.tls else TrustStore(unloaded=True)
         var p = unsafe_alloc[_Shared](1)
-        p.unsafe_write(_Shared(config^, key, trust))
+        p.unsafe_write(_Shared(config^, key, trust, identity))
         self._shared = Int(p)
 
     def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:
