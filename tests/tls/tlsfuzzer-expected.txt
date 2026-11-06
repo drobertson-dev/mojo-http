@@ -57,3 +57,8 @@ test-tls13-finished padding - cipher TLS_AES_*_GCM_SHA*, pad_byte 0, pad_left 0,
 test-tls13-multiple-ccs-messages second CCS before client finished
 test-tls13-multiple-ccs-messages multiple CCS Messages in one TCP packet
 test-tls13-multiple-ccs-messages CH and multiple CCS Messages in one TCP packet
+
+# The CertificateRequest names the client roots in certificate_authorities
+# (RFC 8446 4.2.4), as OpenSSL and Go servers do once given them; this
+# probe expects signature_algorithms alone.
+test-tls13-certificate-request verify extensions in CertificateRequest
