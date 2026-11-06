@@ -52,25 +52,46 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by
   default).
 - The extended CONNECT (RFC 9220) for WebSockets, as over HTTP/2.
+- A graceful drain (GOAWAY, H3_REQUEST_REJECTED for streams after it),
+  key updates both ways, and Alt-Svc on each TCP connection's first
+  response.
+- Address validation (`ServerConfig.h3_retry`, off by default): a
+  stateless Retry before a new client's handshake, and NEW_TOKEN tokens
+  that let a returning client skip it.
+- Path MTU discovery: datagrams start at 1350 bytes and grow to 1472
+  (1452 over IPv6) once a probe gets through, by a binary search where
+  the path carries less.
+- Files sent without copies: a cached file's bytes are referenced from
+  the send buffers until acknowledged; an uncached file is read straight
+  into the stream. No allocation a request in steady state.
 - Checked against aioquic (`pixi run quic-check`, plain and under ASAN);
-  the packet protection against RFC 9001's sample packets byte for byte.
+  the packet protection against RFC 9001's sample packets byte for byte;
+  datagrams and HTTP/3 streams fuzzed against an ASAN server
+  (`pixi run net-fuzz`), which found a worker crash on a QPACK failure,
+  fixed.
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per
   method, `grpc-status` in the trailers, Trailers-Only errors, and
   Protocol Buffers' wire format (`ProtoReader`, `ProtoWriter`) without
   generated code. Checked with grpcio over h2c and TLS.
+- Streaming calls (`GrpcStream`: server, client and bidirectional),
+  `grpc-timeout` deadlines, compressed requests (gzip, deflate) and
+  replies (as the request came, or as the handler asks).
 
 **PostgreSQL**
 - A client in Mojo (`mojo_http.pg`): protocol 3.0, trust, cleartext, md5
   and SCRAM-SHA-256 authentication, statements prepared once per
   connection, queries pipelined over worker-local pools, deadlines and
   cancellation. Checked against postgres:18 (`pixi run pg-check`).
+- Transactions of several statements (`Batch`, `Postgres.transaction`),
+  pipelined under one Sync: all commit, or none.
+- TLS as libpq's `sslmode`, client certificates included.
 
 **Redis**
 - A client in Mojo (`mojo_http.redis`): RESP2, AUTH and SELECT, commands
-  pipelined over worker-local pools, fire-and-forget `send`, deadlines.
-  Checked against redis:7 (`pixi run redis-check`).
+  pipelined over worker-local pools, fire-and-forget `send`, deadlines,
+  TLS (`rediss://`). Checked against redis:7 (`pixi run redis-check`).
 - `mojo_http.cache.MemoryCache`: a process-wide cache with a time to
   live, shared by every worker.
 
@@ -85,7 +106,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `Upstream`: requests forwarded from a handler to an HTTP/1.1 server over
   worker-local pools of pipelined connections, hop-by-hop fields dropped,
   `X-Forwarded-*` added, idempotent requests retried once on a lost
-  connection, 502 and 504.
+  connection, 502 and 504; `https://` upstreams over TLS.
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from
