@@ -758,18 +758,30 @@ worker's pool of pipelined connections, as the PostgreSQL client pools.
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions, verified against the system's roots or
 `UpstreamConfig.ca_file`'s, for its host (`verify`: VERIFY_CA the chain
-only, VERIFY_NONE nothing); a failed handshake is a 502.
+only, VERIFY_NONE nothing), with a client certificate if the upstream
+asks (`cert_file`, `key_file`); a failed handshake is a 502.
 
-**Not implemented:** client certificates to the upstream, upgrades
-(WebSockets),
-streaming either way (bodies are whole, up to `max_body`), load
-balancing over several upstreams, health checks.
+**Several servers** (`Upstreams(urls)`, or from configured `Upstream`s):
+each request goes to the member with the fewest requests in flight on
+this worker, the scan starting at a member that turns with each request,
+so ties go round. A member that can't be reached (its lookup, connect or
+handshake failed, nothing sent, none of its connections up) is down on
+that worker for 5 s (`DOWN_NS`), passed over while another is up, and
+the request goes on to the next member, whatever its method; afterwards
+it's tried again (passive health). A request sent and then lost or
+answered late stays 502 or 504; one deadline covers every member tried.
+
+**Not implemented:** upgrades (WebSockets), streaming either way (bodies
+are whole, up to `max_body`), active health checks, weights.
 
 **Checked by:** `tests/http/test_upstream.mojo` (both servers in the
 test: fields, bodies, chunked, HEAD, an upstream closing after each
-response, 300 requests at once over four connections, 502 and 504; and an
+response, 300 requests at once over four connections, 502 and 504; an
 `https://` upstream: forwarded, 300 at once, 502 for a certificate of
-another name), plain and under ASAN.
+another name; a group of two servers and a closed port: spread over the
+two and none lost, 300 at once, a group of closed ports 502, one server
+stopped and the rest, a POST included, from the other), plain and under
+ASAN.
 
 ## Static files
 

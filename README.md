@@ -131,7 +131,7 @@ live metrics and an access log through `App.on_response` and
   requests and replies, deadlines) with a Protocol Buffers codec.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256
   and pipelined transactions for PostgreSQL; TLS to both), a process-wide cache, and a reverse proxy
-  to HTTP/1.1 upstreams, plain or HTTPS.
+  to HTTP/1.1 upstreams, plain or HTTPS, one or a balanced group.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including

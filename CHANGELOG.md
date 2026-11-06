@@ -107,6 +107,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   worker-local pools of pipelined connections, hop-by-hop fields dropped,
   `X-Forwarded-*` added, idempotent requests retried once on a lost
   connection, 502 and 504; `https://` upstreams over TLS.
+- `Upstreams`: a group of upstreams, each request to the least busy one
+  that's up, the next if it can't be reached (down for 5 s).
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from

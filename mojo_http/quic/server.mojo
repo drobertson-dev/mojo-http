@@ -257,24 +257,24 @@ struct QuicServer(Movable):
             return
         var out = self.send_buf.unsafe_ptr()
         var at = 0
-        out[at] = 0xF0  # long header, fixed bit, Retry; the four unused bits 0
-        out[at + 1] = 0
-        out[at + 2] = 0
-        out[at + 3] = 0
-        out[at + 4] = 1  # QUIC v1
+        out[unsafe_offset=at] = 0xF0  # long header, fixed bit, Retry; the four unused bits 0
+        out[unsafe_offset=at + 1] = 0
+        out[unsafe_offset=at + 2] = 0
+        out[unsafe_offset=at + 3] = 0
+        out[unsafe_offset=at + 4] = 1  # QUIC v1
         at += 5
-        out[at] = UInt8(h.scid_len)  # to the client's Source Connection ID
+        out[unsafe_offset=at] = UInt8(h.scid_len)  # to the client's Source Connection ID
         at += 1
         for i in range(h.scid_len):
-            out[at + i] = UInt8(_byte(data + h.scid + i))
+            out[unsafe_offset=at + i] = UInt8(_byte(data + h.scid + i))
         at += h.scid_len
-        out[at] = UInt8(CID_LEN)
+        out[unsafe_offset=at] = UInt8(CID_LEN)
         at += 1
         for i in range(CID_LEN):
-            out[at + i] = rscid[i]
+            out[unsafe_offset=at + i] = rscid[i]
         at += CID_LEN
         for i in range(len(self.token)):
-            out[at + i] = self.token[i]
+            out[unsafe_offset=at + i] = self.token[i]
         at += len(self.token)
         var base = Int(out)
         if not retry_tag(Int(odcid.unsafe_ptr()), len(odcid), base, at, base + at):

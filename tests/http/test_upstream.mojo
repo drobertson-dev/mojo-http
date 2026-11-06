@@ -4,7 +4,10 @@
 # forwarded-for chain, a POST body, a chunked
 # response decoded, HEAD keeping the length, a back server that closes
 # after each response, 300 requests at once over at most 4 connections,
-# a deadline (504) and an upstream that isn't there (502).
+# a deadline (504) and an upstream that isn't there (502). A group
+# (`Upstreams`) of two servers and a closed port: requests spread over the
+# two, none lost to the closed one, 300 at once; a group of closed ports
+# (502); one server stopped, and the rest (a POST too) go to the other.
 
 from std.ffi import _Global
 from std.os import abort
@@ -14,7 +17,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.http.upstream import Upstream, UpstreamConfig, _hop_by_hop
+from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams, _hop_by_hop
 from mojo_http.tls.client import VERIFY_CA
 from mojo_http.runtime import Runtime, sleep_ms, spawn
 
@@ -398,6 +401,200 @@ def test_hop_by_hop_fields() raises:
     assert_true(not _hop("X-Kept", "close, X-Hop"))
     assert_true(not _hop("Content-Type", ""))
     assert_true(not _hop("X-Hop", "X-Hopper"))
+
+
+# ------------------------------------------------- a group of upstreams
+
+
+def who_a(req: Request, res: Response):
+    res.text("A")
+
+
+def who_b(req: Request, res: Response):
+    res.text("B")
+
+
+def who_routes(a: Bool) -> Router:
+    var r = Router()
+    r.get("/who", who_a if a else who_b)
+    r.post[echo]("/echo")
+    return r^
+
+
+@fieldwise_init
+struct _GroupPorts(Movable):
+    var a: Int
+    var b: Int
+    var dead1: Int
+    var dead2: Int
+
+
+def _no_group_ports() -> _GroupPorts:
+    return _GroupPorts(0, 0, 0, 0)
+
+
+@no_inline
+def _gports() -> Pointer[_GroupPorts, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream.gports", _no_group_ports].get_or_create_ptr()
+    except:
+        abort("no ports")
+
+
+struct _Groups(Movable):
+    var mixed: Upstreams
+    """A, a closed port, B."""
+    var dead: Upstreams
+    """Two closed ports."""
+
+    def __init__(out self) raises:
+        var p = _gports()
+        var urls = List[String]()
+        urls.append(String("http://127.0.0.1:", p[].a))
+        urls.append(String("http://127.0.0.1:", p[].dead1))
+        urls.append(String("http://127.0.0.1:", p[].b))
+        self.mixed = Upstreams(urls, max_conns=4)
+        var dead = List[String]()
+        dead.append(String("http://127.0.0.1:", p[].dead1))
+        dead.append(String("http://127.0.0.1:", p[].dead2))
+        self.dead = Upstreams(dead)
+
+
+def _make_groups() -> _Groups:
+    try:
+        return _Groups()
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def _groups() -> Pointer[_Groups, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream.groups", _make_groups].get_or_create_ptr()
+    except:
+        abort("no groups")
+
+
+@no_inline
+def _is_dead_path(req: Request) -> Bool:
+    return req.path().startswith("/dead")
+
+
+__async def forward_group(req: Request, res: Response) -> Int:
+    var g = _groups()
+    if _is_dead_path(req):
+        return __await g[].dead.forward(req, res)
+    return __await g[].mixed.forward(req, res)
+
+
+def group_front() -> Router:
+    var r = Router()
+    r.fallback[forward_group]()
+    return r^
+
+
+@no_inline
+def count_who(dest: Int, var o: TaskOutcome[OutResponse]):
+    """Counts in `dest`: A, B, anything else."""
+    var c = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
+    if o.is_success():
+        var r = o.take_value()
+        var body = String(StringSlice(unsafe_from_utf8=Span(r.body)))
+        if r.status == 200 and body == "A":
+            c[][0] += 1
+            return
+        if r.status == 200 and body == "B":
+            c[][1] += 1
+            return
+    c[][2] += 1
+
+
+__async def who_seq(port: Int, n: Int, dest: Int) -> Int:
+    var client = make_client()
+    var i = 0
+    while i < n:
+        var r = make(port, "/who")
+        var o = __await client.request(r)
+        count_who(dest, o^)
+        i += 1
+    return 0
+
+
+__async def who_one(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var r = make(port, "/who")
+    var o = __await client.request(r)
+    count_who(dest, o^)
+    return 0
+
+
+@no_inline
+def spawn_who(port: Int, n: Int, dest: Int):
+    for _ in range(n):
+        spawn(who_one(port, dest)).detach()
+
+
+@no_inline
+def who_done(dest: Int) -> Int:
+    var c = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
+    return c[][0] + c[][1] + c[][2]
+
+
+__async def who_many(port: Int, n: Int, dest: Int) -> Int:
+    spawn_who(port, n, dest)
+    while who_done(dest) < n:
+        _ = __await sleep_ms(2)
+    return 0
+
+
+__async def group_misc(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var r0 = make(port, "/dead/who")
+    var o0 = __await client.request(r0)
+    record(dest, o0^)
+    return 0
+
+
+__async def group_post(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    var r0 = make(port, "/echo", "POST", "sent on")
+    var o0 = __await client.request(r0)
+    record(dest, o0^)
+    return 0
+
+
+def test_group() raises:
+    var a = HttpServer.start(who_routes(True), "127.0.0.1", 0, workers=1)
+    var b = HttpServer.start(who_routes(False), "127.0.0.1", 0, workers=1)
+    _gports()[] = _GroupPorts(a.port(), b.port(), closed_port(), closed_port())
+    var front = HttpServer.start(group_front(), "127.0.0.1", 0, workers=1)
+    var seq = List[Int](length=3, fill=0)
+    var lots = List[Int](length=3, fill=0)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(who_seq(front.port(), 40, Int(Pointer(to=seq))))
+    _ = rt.block_on(who_many(front.port(), 300, Int(Pointer(to=lots))))
+    _ = rt.block_on(group_misc(front.port(), Int(Pointer(to=out))))
+    a.stop()
+    _ = a.join()
+    var after = List[Int](length=3, fill=0)
+    _ = rt.block_on(who_seq(front.port(), 20, Int(Pointer(to=after))))
+    _ = rt.block_on(group_post(front.port(), Int(Pointer(to=out))))
+    _ = rt^
+    front.shutdown(2000)
+    _ = front.join()
+    b.stop()
+    _ = b.join()
+    # Spread over A and B, none lost to the closed port between them.
+    assert_equal(seq[2], 0)
+    assert_true(seq[0] >= 10 and seq[1] >= 10, String("A ", seq[0], ", B ", seq[1]))
+    assert_equal(String(lots[0] + lots[1], " ok, ", lots[2], " bad"), "300 ok, 0 bad")
+    while len(out) < 2:
+        out.append("missing")
+    assert_true(out[0].startswith("502|502 Bad Gateway"), out[0])
+    # A stopped: the rest from B, a POST (sent nowhere before) too.
+    assert_equal(String(after[0], " A, ", after[1], " B, ", after[2], " bad"), "0 A, 20 B, 0 bad")
+    assert_equal(out[1], "200|sent on|content-length=7;x-method=POST;")
 
 
 def main() raises:

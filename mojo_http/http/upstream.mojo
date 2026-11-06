@@ -39,6 +39,20 @@ certificate in `cert_file` and `key_file` (PEM) if the upstream asks for
 one. A connection whose handshake fails counts as one never reached
 (502).
 
+Several servers for one service: `Upstreams` (a group of `Upstream`s)
+sends each request to the member with the fewest requests in flight on
+this worker, the scan starting at a member that turns with each request
+(so ties go round). A member that can't be reached (nothing was sent:
+its lookup, connect or handshake failed, and none of its connections is
+up) is down on that worker for `DOWN_NS`, passed over while another
+member is up, and the request goes on to the next member; once the time
+is out it's tried again. A request sent and lost or answered late stays a
+502 or 504 (the member's own retry of idempotent requests applies).
+
+    var group = Upstreams(["http://10.0.0.1:8080", "http://10.0.0.2:8080"])
+    ...
+    return __await group.forward(req, res)
+
 The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers over heap records.
 """
@@ -87,6 +101,9 @@ comptime ERR_UPSTREAM = 7500
 with something unreadable (a 502)."""
 
 comptime DEFAULT_DEADLINE_NS = 30_000_000_000
+comptime DOWN_NS = 5_000_000_000
+"""How long an `Upstreams` member that couldn't be reached is passed over,
+on the worker that found it so."""
 
 
 struct UpstreamConfig(Copyable, Movable):
@@ -194,9 +211,12 @@ struct _Worker(Movable):
     var draining: Bool
     var watcher: RawTask
     var holders: Int
+    var down_until: Int
+    """An `Upstreams` member found unreachable: passed over until then."""
 
     def __init__(out self, shared: Int, executor: Int):
         self.shared = shared
+        self.down_until = 0
         self.executor = executor
         self.config = _SharedPtr(unsafe_from_address=shared)[].config.copy()
         self.conns = List[Int]()
@@ -295,6 +315,8 @@ struct _Call(Movable):
     var message: String
     var response: UpResponse
     var max_body: Int
+    var unreached: Bool
+    """It failed unsent, its upstream unreachable: another may take it."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -310,6 +332,7 @@ struct _Call(Movable):
         self.message = String()
         self.response = UpResponse()
         self.max_body = 0
+        self.unreached = False
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0:
@@ -748,6 +771,7 @@ def _die(addr: Int, code: Int, var message: String):
             _route(c[].worker, qa, addr)
         else:
             q[].fail(code, message.copy())
+            q[].unreached = not was_ready and i >= sent and not others
             _deliver(qa)
 
 
@@ -1225,6 +1249,11 @@ struct Upstream(ImplicitlyCopyable):
         self._shared = copy._shared
         _hold(self._shared)
 
+    def __init__(out self, *, copy_shared: Int):
+        """Another handle to the upstream at `copy_shared` (a group's member)."""
+        self._shared = copy_shared
+        _hold(self._shared)
+
     def __deinit__(deinit self):
         _release_shared(self._shared)
 
@@ -1263,3 +1292,211 @@ struct Upstream(ImplicitlyCopyable):
         var call = _call_new(self._shared, req, got, deadline_ns)
         var code = __await _CallWait(call)
         return _call_finish(call, code, res)
+
+
+# ------------------------------------------------------------- a group of them
+
+
+struct _Group(Movable):
+    var members: List[Int]
+    """Each member's `_Shared` (held)."""
+    var next: Atomic[Int]
+    """Where the next request's scan starts (turns with each request)."""
+    var refs: Atomic[Int]
+
+    def __init__(out self):
+        self.members = List[Int]()
+        self.next = Atomic[Int](0)
+        self.refs = Atomic[Int](1)
+
+
+comptime _GroupPtr = Pointer[_Group, MutUntrackedOrigin]
+
+
+struct _Plan(Movable):
+    """One request's way through a group: the members tried, the one now."""
+
+    var group: Int
+    var got: Int
+    var deadline: Int
+    var tried: List[Bool]
+    var member: Int
+
+    def __init__(out self, group: Int, got: Int, deadline: Int, n: Int):
+        self.group = group
+        self.got = got
+        self.deadline = deadline
+        self.tried = List[Bool](length=n, fill=False)
+        self.member = -1
+
+
+comptime _PlanPtr = Pointer[_Plan, MutUntrackedOrigin]
+
+
+def _member_worker(shared: Int) -> Int:
+    """The member's record for this worker, if it has one (0: none yet)."""
+    var w = _slot(shared)
+    if w == 0 or w == _GONE:
+        return 0
+    var ex = current_executor()
+    if Int(ex) == 0 or _worker(w)[].executor != Int(ex):
+        return 0
+    return w
+
+
+def _in_flight(shared: Int) -> Int:
+    var w = _member_worker(shared)
+    if w == 0:
+        return 0
+    var n = 0
+    for i in range(len(_worker(w)[].conns)):
+        n += len(_conn(_worker(w)[].conns[i])[].queue)
+    return n
+
+
+@no_inline
+def _plan_new(group: Int, got: Int, deadline_ns: Int) -> Int:
+    var g = _GroupPtr(unsafe_from_address=group)
+    var deadline = deadline_ns
+    var ex = current_executor()
+    if deadline == -1 and Int(ex) != 0:
+        deadline = ex[].now() + DEFAULT_DEADLINE_NS  # one deadline for every try
+    var p = unsafe_alloc[_Plan](1)
+    p.unsafe_write(_Plan(group, got, deadline, len(g[].members)))
+    return Int(p)
+
+
+@no_inline
+def _plan_call(plan: Int, req: Request) -> Int:
+    """The request, sent to the next member: one up (not found unreachable
+    lately) with the fewest in flight here, the scan starting where the
+    group's turn is; or, if every one left is down, the first of those."""
+    var pl = _PlanPtr(unsafe_from_address=plan)
+    var g = _GroupPtr(unsafe_from_address=pl[].group)
+    var n = len(g[].members)
+    var start = g[].next.fetch_add(1) % n if n > 0 else 0
+    var ex = current_executor()
+    var now = ex[].now() if Int(ex) != 0 else 0
+    var best = -1
+    var best_load = 0
+    var fallback = -1
+    for k in range(n):
+        var i = (start + k) % n
+        if pl[].tried[i]:
+            continue
+        var shared = g[].members[i]
+        var w = _member_worker(shared)
+        if w != 0 and _worker(w)[].down_until > now:
+            if fallback < 0:
+                fallback = i
+            continue
+        var load = _in_flight(shared)
+        if best < 0 or load < best_load:
+            best = i
+            best_load = load
+    if best < 0:
+        best = fallback
+    pl[].member = best
+    if best < 0:
+        # None left (`_plan_settled` ends the plan before): a 502.
+        var mem = unsafe_alloc[_Call](1)
+        mem.unsafe_write(_Call(0, pl[].deadline))
+        mem[].fail(ERR_UPSTREAM, "no upstream left to try")
+        return Int(mem)
+    pl[].tried[best] = True
+    return _call_new(g[].members[best], req, pl[].got, pl[].deadline)
+
+
+@no_inline
+def _plan_settled(plan: Int, call: Int, code: Int) -> Bool:
+    """Whether the request's answer is this call's: True unless the member
+    couldn't be reached and another is left to try (then the member is
+    down here for DOWN_NS, and the call is dropped)."""
+    if code != 0:
+        return True
+    var q = _call(call)
+    if not (q[].unreached and q[].code == ERR_UPSTREAM):
+        return True
+    var pl = _PlanPtr(unsafe_from_address=plan)
+    var g = _GroupPtr(unsafe_from_address=pl[].group)
+    if pl[].member >= 0:
+        var w = _member_worker(g[].members[pl[].member])
+        var ex = current_executor()
+        if w != 0 and Int(ex) != 0:
+            _worker(w)[].down_until = ex[].now() + DOWN_NS
+    var left = False
+    for i in range(len(pl[].tried)):
+        if not pl[].tried[i]:
+            left = True
+    if not left:
+        return True
+    _call_free(call)
+    return False
+
+
+@no_inline
+def _plan_finish(plan: Int, call: Int, code: Int, res: Response) -> Int:
+    var status = _call_finish(call, code, res)
+    var p = _PlanPtr(unsafe_from_address=plan)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Plan].single()))
+    return status
+
+
+struct Upstreams(ImplicitlyCopyable, Sized):
+    """Several upstream servers for one service (module docs): each request
+    to the least busy member that's up, the next one if it can't be
+    reached."""
+
+    var _group: Int
+
+    def __init__(out self, urls: List[String], max_conns: Int = 64) raises:
+        """One `Upstream(url, max_conns)` a URL."""
+        var members = List[Upstream]()
+        for i in range(len(urls)):
+            members.append(Upstream(urls[i], max_conns))
+        self = Upstreams(members^)
+
+    def __init__(out self, var members: List[Upstream]) raises:
+        """From members configured as each needs (TLS, Host, limits)."""
+        if len(members) == 0:
+            raise Error("Upstreams: no members")
+        var p = unsafe_alloc[_Group](1)
+        p.unsafe_write(_Group())
+        for i in range(len(members)):
+            _hold(members[i]._shared)
+            p[].members.append(members[i]._shared)
+        self._group = Int(p)
+
+    def __init__(out self, *, copy: Self):
+        self._group = copy._group
+        _ = _GroupPtr(unsafe_from_address=self._group)[].refs.fetch_add(1)
+
+    def __deinit__(deinit self):
+        var g = _GroupPtr(unsafe_from_address=self._group)
+        if g[].refs.fetch_sub(1) != 1:
+            return
+        for i in range(len(g[].members)):
+            _release_shared(g[].members[i])
+        g.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=g).unsafe_with_layout(Layout[_Group].single()))
+
+    def __len__(self) -> Int:
+        return len(_GroupPtr(unsafe_from_address=self._group)[].members)
+
+    def member(self, i: Int) -> Upstream:
+        """Member `i`'s handle (to close it, or count its connections)."""
+        var u = Upstream(copy_shared=_GroupPtr(unsafe_from_address=self._group)[].members[i])
+        return u^
+
+    @always_inline
+    __async def forward(self, req: Request, res: Response, deadline_ns: Int = -1) -> Int:
+        """As `Upstream.forward`, through the group: the deadline covers
+        every member tried."""
+        var got = __await req.read_body()
+        var plan = _plan_new(self._group, got, deadline_ns)
+        while True:
+            var call = _plan_call(plan, req)
+            var code = __await _CallWait(call)
+            if _plan_settled(plan, call, code):
+                return _plan_finish(plan, call, code, res)
