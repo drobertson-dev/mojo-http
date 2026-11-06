@@ -91,6 +91,8 @@ from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
+from mojo_http.quic.token import TOKEN_KEY_LEN
+from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
 from mojo_http.runtime.executor import (
     RawTask,
@@ -208,11 +210,32 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     messages are then compressed both ways. Off by default: it costs CPU
     per message, and a WebSocket whose client keeps its window holds 64 KiB
     more for it. See `websocket.mojo`."""
+    var h3_retry: Bool
+    """HTTP/3: prove each new client's address with a QUIC Retry before
+    its handshake (RFC 9000 8.1.2), so a forged source address gets no
+    handshake (nor three times its bytes) out of the server. It costs a new
+    client a round trip; one back with a token from its last connection
+    (NEW_TOKEN) skips it. Off by default, as in nginx's `quic_retry`."""
 
     @staticmethod
     def default() -> Self:
         return Self(
-            16 * 1024, 1024 * 1024, 5_000, 10_000, 10_000, 0, True, 10_000, 0, 0, 1024 * 1024, 30_000, False, False, False
+            16 * 1024,
+            1024 * 1024,
+            5_000,
+            10_000,
+            10_000,
+            0,
+            True,
+            10_000,
+            0,
+            0,
+            1024 * 1024,
+            30_000,
+            False,
+            False,
+            False,
+            False,
         )
 
 
@@ -2936,6 +2959,9 @@ struct _ServeArgs(Movable):
     var h3_start: def(Int, Int) thin -> None
     """Starts a worker's HTTP/3 endpoint (only `start_tls` sets a real one,
     so a plain server doesn't link QUIC's TLS)."""
+    var h3_token_key: List[UInt8]
+    """The key of every worker's QUIC address tokens (mojo_http/quic/token.mojo):
+    one per server, so a token one worker gave works on another's."""
 
     def __init__(
         out self,
@@ -2978,6 +3004,7 @@ struct _ServeArgs(Movable):
         self.h3_host = String()
         self.h3_port = 0
         self.h3_start = _no_h3_start
+        self.h3_token_key = List[UInt8]()
 
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -3417,7 +3444,9 @@ def _h3_start(ctx: Int, args: Int):
     """A worker's HTTP/3 endpoint: its UDP socket and task (`start_tls`
     sets this with `config.h3`)."""
     var a = _ArgsPtr(unsafe_from_address=args)
-    var env = h3_endpoint(ctx, a[].h3_tls, a[].h3_host, a[].h3_port)
+    var env = h3_endpoint(
+        ctx, a[].h3_tls, a[].h3_host, a[].h3_port, a[].config.h3_retry, Int(a[].h3_token_key.unsafe_ptr())
+    )
     if env == 0:
         return  # no UDP socket: HTTP/1.1 and HTTP/2 go on
     _ctx(ctx)[].holders += 1
@@ -3594,8 +3623,23 @@ struct HttpServer(Movable):
                 _free_tls_config(tls)
                 raise e^
             h3_tls = Int(m3^.unsafe_leak())
+        # One key for every worker's QUIC address tokens.
+        var token_key = List[UInt8](length=TOKEN_KEY_LEN, fill=0)
+        if config.h3 and not random_bytes(Int(token_key.unsafe_ptr()), TOKEN_KEY_LEN):
+            _free_tls_config(tls)
+            _free_tls_config(h3_tls)
+            raise Error("HTTP/3: no random bytes for the token key")
         var server = HttpServer._start(
-            app^, host, port, workers, config, transport_ops[TlsTransport](), tls, h3_tls=h3_tls, h3_start=_h3_start
+            app^,
+            host,
+            port,
+            workers,
+            config,
+            transport_ops[TlsTransport](),
+            tls,
+            h3_tls=h3_tls,
+            h3_start=_h3_start,
+            h3_token_key=token_key,
         )
         server._tls_free = _free_tls_config
         server._h3_tls = h3_tls
@@ -3635,6 +3679,7 @@ struct HttpServer(Movable):
         driven: Bool = False,
         h3_tls: Int = 0,
         h3_start: def(Int, Int) thin -> None = _no_h3_start,
+        h3_token_key: List[UInt8] = List[UInt8](),
     ) raises -> HttpServer:
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
@@ -3666,6 +3711,7 @@ struct HttpServer(Movable):
             a.unsafe_ptr()[].h3_host = String(host)
             a.unsafe_ptr()[].h3_port = listener.local_port()
             a.unsafe_ptr()[].h3_start = h3_start
+            a.unsafe_ptr()[].h3_token_key = h3_token_key.copy()
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)

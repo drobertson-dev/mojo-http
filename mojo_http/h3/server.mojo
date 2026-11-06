@@ -1277,17 +1277,18 @@ def h3_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
 # --------------------------------------------------------------------------
 
 
-def h3_endpoint(ctx: Int, tls: Int, host: String, port: Int) -> Int:
+def h3_endpoint(ctx: Int, tls: Int, host: String, port: Int, retry: Bool = False, token_key: Int = 0) -> Int:
     """A worker's HTTP/3 endpoint on `host:port` over UDP (its own socket,
     SO_REUSEPORT): its H3Env's address (with the QuicServer), or 0 if the
-    socket can't be had."""
+    socket can't be had. `retry` and `token_key` are the QuicServer's
+    (address validation)."""
     try:
         var sock = UdpSocket.bind(host, port, reuse_port=True)
         var em = alloc(Layout[H3Env].single())
         em.unsafe_ptr().unsafe_write(H3Env(ctx))
         var env = Int(em^.unsafe_leak())
         var sm = alloc(Layout[QuicServer].single())
-        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free))
+        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free, retry, token_key))
         EnvPtr(unsafe_from_address=env)[].server = Int(sm^.unsafe_leak())
         return env
     except:

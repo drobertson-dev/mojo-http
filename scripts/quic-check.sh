@@ -64,7 +64,8 @@ run_check() { # program, check script, server args...
         echo "$prog didn't start (see $LOGS/$prog.log)"
         return 1
     fi
-    "$PY" -I "$check" "$PORT"
+    # shellcheck disable=SC2086
+    "$PY" -I "$check" "$PORT" $MODE
     status=$?
     kill "$SERVER" 2>/dev/null
     wait "$SERVER" 2>/dev/null
@@ -81,7 +82,10 @@ mojo build -I . $FLAGS $KU $LINK tests/h3/h3_server.mojo -o "$CONF/h3_server" >"
 }
 STATUS=0
 echo "== QUIC"
-run_check quic_echo tests/quic/quic_check.py 0 || STATUS=1
+MODE="" run_check quic_echo tests/quic/quic_check.py 0 || STATUS=1
 echo "== HTTP/3"
-run_check h3_server tests/h3/h3_check.py || STATUS=1
+MODE="" run_check h3_server tests/h3/h3_check.py || STATUS=1
+echo "== HTTP/3 with Retry (h3_retry)"
+MODE=retry run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 retry ||
+    STATUS=1
 exit $STATUS

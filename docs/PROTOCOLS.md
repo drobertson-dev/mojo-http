@@ -214,10 +214,22 @@ QPACK (RFC 9204 B.1) and the framing.
   client's address is validated, at most three times what it sent. On
   Linux, bursts of same-size datagrams go out in one `sendmsg` (UDP GSO)
   and arrive by `recvmmsg`, 32 at a time.
+- **Address validation (RFC 9000 8.1):** with `ServerConfig.h3_retry`, a
+  new client gets a Retry first (stateless; its token holds the original
+  Destination Connection ID, and the transport parameters then name both
+  IDs), and only the Initial that brings the token back opens a
+  connection. Each connection gives its client a NEW_TOKEN token once the
+  handshake is confirmed; a later connection from that address that
+  presents it skips the Retry and the amplification limit. Tokens are
+  AES-128-GCM sealed under a key made at start and shared by the workers,
+  bound to the address (a Retry's to its port too); a Retry's lasts 10 s,
+  NEW_TOKEN's a day, neither past a restart. An Initial with a Retry token
+  that doesn't open is dropped (RFC 9000 8.1.2 allows that instead of
+  INVALID_TOKEN, and it builds nothing for a forged source).
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
 
-**Not implemented:** Retry and address validation tokens, 0-RTT,
+**Not implemented:** 0-RTT,
 connection migration (refused: `disable_active_migration`), more
 than one connection ID, ECN, path MTU discovery, Version Negotiation,
 stateless reset, GSO-like batching on macOS.
@@ -227,9 +239,12 @@ stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
 of the datagrams both ways and delays another 5%: a 100 KB upload, four
 300 KB downloads at once and 50 requests at once, every byte checked;
 across key updates, the client's and the server's, which updates every 200
-packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); and a graceful
-shutdown with a request in flight), and
-unit tests in `tests/quic/` (RFC 9000's and 9001's vectors).
+packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); a NEW_TOKEN
+token taken back; a graceful shutdown with a request in flight; then a
+server with `h3_retry`: a Retry before the first connection, none with a
+token back, one for a forged token, and no connection for a forged Retry
+token), and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
+tokens).
 
 ## TLS 1.3 (RFC 8446), server side
 

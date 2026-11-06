@@ -126,7 +126,7 @@ live metrics and an access log through `App.on_response` and
   control, and graceful service shutdown.
 - WebSockets (RFC 6455) over HTTP/1.1 and TLS, with permessage-deflate
   (RFC 7692) when enabled.
-- HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc),
+- HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc, Retry),
   response trailers, and gRPC (unary and streaming calls, compressed
   requests, deadlines) with a Protocol Buffers codec.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256

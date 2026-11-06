@@ -29,9 +29,14 @@ What it does:
 - key updates (RFC 9001 6): the client's followed, and ours every
   _KEY_UPDATE_PACKETS packets (`_open_app`, `_maybe_update`).
 
+After a Retry (the server's, server.mojo) the transport parameters name
+the client's original Destination Connection ID and the Retry's; a client
+whose token proved its address skips the amplification limit; and each
+client gets a token for its next connection (NEW_TOKEN, `new_token`).
+
 Not yet: connection migration (refused: disable_active_migration), more
-connection IDs than the one, Retry and tokens, 0-RTT, ECN, path MTU
-discovery (datagrams are at most 1350 bytes), stateless reset.
+connection IDs than the one, 0-RTT, ECN, path MTU discovery (datagrams are
+at most 1350 bytes), stateless reset.
 """
 
 from std.memory import unsafe_memcpy
@@ -154,6 +159,7 @@ comptime _ITEM_MAX_STREAMS = 7
 """1 for bidirectional, 0 for unidirectional"""
 comptime _ITEM_RESET = 8
 """stream ID"""
+comptime _ITEM_NEW_TOKEN = 9
 
 
 comptime _SPARE_STREAMS = MAX_STREAMS
@@ -370,10 +376,27 @@ struct QuicConn(Movable):
     server's `app_free` lets go of it."""
     var fill: Bool
     """`next_datagram`'s fill, for `_packet`."""
+    var new_token: List[UInt8]
+    """A token for the client's next connection (token.mojo), sent in
+    NEW_TOKEN once the handshake is confirmed; empty once acknowledged."""
+    var new_token_pending: Bool
 
     def __init__(
-        out self, config: Int, scid: List[UInt8], odcid: List[UInt8], client_scid: List[UInt8], peer: List[UInt8], now: Int
+        out self,
+        config: Int,
+        scid: List[UInt8],
+        odcid: List[UInt8],
+        client_scid: List[UInt8],
+        peer: List[UInt8],
+        now: Int,
+        retry_odcid: List[UInt8] = List[UInt8](),
+        validated: Bool = False,
     ) raises:
+        """`odcid` is the Destination Connection ID of the client's Initial
+        (its keys come from it); after a Retry (`retry_odcid` not empty,
+        from its token) it's the Retry's Source Connection ID, and
+        `retry_odcid` the client's first. `validated`: a token proved the
+        client's address (RFC 9000 8.1), so no amplification limit."""
         self.state = STATE_HANDSHAKE
         self.scid = scid.copy()
         self.dcid = client_scid.copy()
@@ -418,7 +441,7 @@ struct QuicConn(Movable):
         self.next_uni = 3
         self.handshake_done = False
         self.handshake_done_pending = False
-        self.validated = False
+        self.validated = validated
         self.bytes_received = 0
         self.bytes_sent = 0
         self.idle_deadline = now + IDLE_TIMEOUT_MS * 1_000_000
@@ -445,6 +468,8 @@ struct QuicConn(Movable):
         self.probe_ping = False
         self.app_state = 0
         self.fill = False
+        self.new_token = List[UInt8]()
+        self.new_token_pending = False
         # Initial keys, and the TLS session with our transport parameters.
         var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
         if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
@@ -453,7 +478,12 @@ struct QuicConn(Movable):
         self.tx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()) + 32)
         _ = secrets^
         var ours = TransportParams()
-        ours.original_dcid = self.odcid.copy()
+        if len(retry_odcid) > 0:
+            ours.original_dcid = retry_odcid.copy()
+            ours.retry_scid = self.odcid.copy()
+            ours.has_retry_scid = True
+        else:
+            ours.original_dcid = self.odcid.copy()
         ours.has_original_dcid = True
         ours.initial_scid = self.scid.copy()
         ours.has_initial_scid = True
@@ -744,6 +774,11 @@ struct QuicConn(Movable):
                     self.streams[i].recv_limit_sent = False
             elif kind == _ITEM_MAX_STREAMS and not acked:
                 self.max_streams_pending = True
+            elif kind == _ITEM_NEW_TOKEN:
+                if acked:
+                    self.new_token = List[UInt8]()
+                elif len(self.new_token) > 0:
+                    self.new_token_pending = True
             elif kind == _ITEM_RESET:
                 var i = self.find_stream(a)
                 if i >= 0:
@@ -813,6 +848,7 @@ struct QuicConn(Movable):
         if quic_handshake_done(self.tls) and not self.handshake_done:
             self.handshake_done = True
             self.handshake_done_pending = True
+            self.new_token_pending = len(self.new_token) > 0
             self.state = STATE_OPEN
             self.recovery.handshake_confirmed = True  # a server's is (RFC 9001 4.1.2)
             self._drop_keys(QUIC_HANDSHAKE)
@@ -1072,7 +1108,7 @@ struct QuicConn(Movable):
         if self.probe_ping and self.recovery.probe_space == space:
             return True
         if level == QUIC_APP:
-            if self.handshake_done_pending or self.max_data_pending or self.max_streams_pending:
+            if self.handshake_done_pending or self.max_data_pending or self.max_streams_pending or self.new_token_pending:
                 return True
             if len(self.path_response) > 0:
                 return True
@@ -1312,6 +1348,16 @@ struct QuicConn(Movable):
             _put_var(self.payload, HANDSHAKE_DONE)
             self.handshake_done_pending = False
             items.append(_ITEM_HANDSHAKE_DONE)
+            items.append(0)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        if self.new_token_pending and budget - self.payload.readable() > len(self.new_token) + 8:
+            _put_var(self.payload, NEW_TOKEN)
+            _put_var(self.payload, len(self.new_token))
+            self.payload.append(Int(self.new_token.unsafe_ptr()), len(self.new_token))
+            self.new_token_pending = False
+            items.append(_ITEM_NEW_TOKEN)
             items.append(0)
             items.append(0)
             items.append(0)

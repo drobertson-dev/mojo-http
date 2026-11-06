@@ -7,7 +7,11 @@ with QUIC_KEY_UPDATE_PACKETS=200, makes its own every 200 packets as well).
 Last, a graceful shutdown with a request in flight (`drain`): it ends the
 server.
 
-    python h3_check.py <port>
+    python h3_check.py <port>          # the server as it starts by default
+    python h3_check.py <port> retry    # one started with `retry` (h3_retry)
+
+With `retry`, address validation alone (`retry_lane`): a Retry before the
+first connection, none for one that brings a NEW_TOKEN token back.
 
 Needs aioquic (pip install aioquic). Exits non-zero on a failure.
 """
@@ -251,6 +255,57 @@ def check(cond, what):
     print("ok  ", what)
 
 
+async def connected(port, token=b"", label=""):
+    """A connection (a token from an earlier one, if given) that makes two
+    requests: how many Retries it took, and the NEW_TOKEN tokens it got."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, token=token)
+    config.verify_mode = ssl.CERT_NONE
+    tokens = []
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client, token_handler=tokens.append) as c:
+        r = await c.request(b"GET", b"/baseline2?a=13&b=42")
+        r2 = await c.request(b"GET", b"/s/rfc9204.txt")
+        check(r["body"] == b"55" and bytes(r2["body"]) == RFC, f"{label}: two requests, a 99 KB file")
+        for _ in range(50):
+            if tokens:
+                break
+            await asyncio.sleep(0.02)
+        return c._quic._retry_count, tokens
+
+
+async def new_tokens(port):
+    """Without Retry: each connection gets a token, and one that brings it
+    back is served (its address taken as proven)."""
+    retries, tokens = await connected(port, label="NEW_TOKEN")
+    check(retries == 0 and len(tokens) == 1 and tokens[0][0] == 1, f"NEW_TOKEN: a token for the next connection ({len(tokens)})")
+    retries, _ = await connected(port, tokens[0], "NEW_TOKEN, presented")
+    check(retries == 0, "NEW_TOKEN, presented: no Retry")
+
+
+async def retry_lane(port):
+    retries, tokens = await connected(port, label="Retry")
+    # aioquic checks the transport parameters a Retry calls for (the
+    # original and the Retry's connection IDs): the handshake fails if not.
+    check(retries == 1, f"Retry: one before the first connection ({retries})")
+    check(len(tokens) == 1, "Retry: then a NEW_TOKEN token")
+    retries, _ = await connected(port, tokens[0], "Retry, token back")
+    check(retries == 0, "Retry, token back: none")
+    forged = bytes([1]) + bytes(random.randrange(256) for _ in range(60))
+    retries, _ = await connected(port, forged, "Retry, a forged token")
+    check(retries == 1, "Retry, a forged token: taken as none, so one Retry")
+    # One that says it's a Retry's: the client won't take another Retry,
+    # so its Initials are dropped and it gives up.
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, token=bytes(61), idle_timeout=1.5)
+    config.verify_mode = ssl.CERT_NONE
+    refused = False
+    try:
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Client):
+            pass
+    except ConnectionError:
+        refused = True
+    check(refused, "Retry, a forged Retry token: no connection")
+    print("== all passed")
+
+
 async def main(port):
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
@@ -293,6 +348,7 @@ async def main(port):
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
+    await asyncio.wait_for(new_tokens(port), 30)
     await asyncio.wait_for(lossy(port), 60)
     await asyncio.wait_for(key_updates(port), 60)
     alt_svc(port)
@@ -301,4 +357,7 @@ async def main(port):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(int(sys.argv[1])))
+    if sys.argv[2:] == ["retry"]:
+        asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
+    else:
+        asyncio.run(main(int(sys.argv[1])))

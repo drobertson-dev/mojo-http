@@ -13,6 +13,16 @@ for a datagram, the next deadline, the application's tasks returning
 A client's first Initial must come in a datagram of at least 1200 bytes
 (RFC 9000 14.1), and only QUIC v1 is spoken: other versions are dropped
 (no Version Negotiation yet).
+
+Address validation (RFC 9000 8.1, token.mojo): with `retry`, a client's
+first Initial without a token of ours gets a Retry (stateless: a token
+with its original Destination Connection ID), and only the Initial that
+brings it back opens a connection, its address proven. Every connection
+gives its client a NEW_TOKEN token once the handshake is confirmed; a
+later connection from that address that presents it skips the Retry and
+the amplification limit. A Retry token that doesn't open (forged, from
+elsewhere, or older than 10 s) drops the Initial: the client won't take a
+second Retry (8.1.2 lets the server drop it rather than close).
 """
 
 from std.collections import Dict
@@ -40,7 +50,8 @@ from mojo_http.tls.crypto import random_bytes
 
 from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, STATE_CLOSED, QuicConn
 from .packet import FORM_LONG, HEADER_OK, INITIAL, Header, parse_header
-from .protection import QUIC_V1
+from .protection import QUIC_V1, TAG_LEN, retry_tag
+from .token import TOKEN_BAD_RETRY, TOKEN_KEY_LEN, TOKEN_NEW, TOKEN_RETRY, TokenKey, make_token, open_token
 
 comptime QuicApp = def(Int, Int) thin -> None
 """The application's turn on one connection: its context (`app_ctx`) and
@@ -80,6 +91,15 @@ def _cid_key(addr: Int, n: Int) -> Int:
     for i in range(n):
         k = (k * 1099511628211) ^ _byte(addr + i)
     return k ^ n
+
+
+def _same(a: List[UInt8], addr: Int, n: Int) -> Bool:
+    if len(a) != n:
+        return False
+    for i in range(n):
+        if Int(a[i]) != _byte(addr + i):
+            return False
+    return True
 
 
 def _list_key(cid: List[UInt8]) -> Int:
@@ -123,11 +143,39 @@ struct QuicServer(Movable):
     var rx_iovs: List[UInt8]
     var gso_buf: List[UInt8]
     var gso_sizes: List[Int]
+    var retry: Bool
+    """Validate every new client's address with a Retry first."""
+    var token_key: TokenKey
+    var token: List[UInt8]
+    var token_odcid: List[UInt8]
+    var token_rscid: List[UInt8]
+    """Scratch for `_datagram`'s tokens."""
 
     def __init__(
-        out self, sock: UdpSocket, config: Int, app: QuicApp, app_ctx: Int = 0, app_free: QuicAppFree = _no_app_free
+        out self,
+        sock: UdpSocket,
+        config: Int,
+        app: QuicApp,
+        app_ctx: Int = 0,
+        app_free: QuicAppFree = _no_app_free,
+        retry: Bool = False,
+        token_key: Int = 0,
     ):
+        """`token_key`: TOKEN_KEY_LEN bytes every endpoint of the process
+        shares (so a token works on any worker's); 0 for one of its own."""
         self.sock = sock
+        self.retry = retry
+        var key = List[UInt8](length=TOKEN_KEY_LEN, fill=0)
+        if token_key != 0:
+            for i in range(TOKEN_KEY_LEN):
+                key[i] = UInt8(_byte(token_key + i))
+        else:
+            _ = random_bytes(Int(key.unsafe_ptr()), TOKEN_KEY_LEN)
+        self.token_key = TokenKey(Int(key.unsafe_ptr()))
+        _ = key^
+        self.token = List[UInt8]()
+        self.token_odcid = List[UInt8]()
+        self.token_rscid = List[UInt8]()
         self.config = config
         self.app_ctx = app_ctx
         self.app_free = app_free
@@ -179,12 +227,63 @@ struct QuicServer(Movable):
                 return
             if n < MIN_INITIAL_DATAGRAM or h.dcid_len < 8:
                 return
-            conn = self._accept(data, h, peer, now)
+            var kind = open_token(
+                self.token_key, data + h.token, h.token_len, peer, now, self.token_odcid, self.token_rscid
+            )
+            if kind == TOKEN_RETRY and not _same(self.token_rscid, data + h.dcid, h.dcid_len):
+                kind = TOKEN_BAD_RETRY  # not the ID that Retry gave
+            if kind == TOKEN_BAD_RETRY:
+                return
+            if self.retry and kind != TOKEN_RETRY and kind != TOKEN_NEW:
+                self._send_retry(data, h, peer, now)
+                return
+            if kind != TOKEN_RETRY:
+                self.token_odcid.clear()
+            conn = self._accept(data, h, peer, now, kind == TOKEN_RETRY or kind == TOKEN_NEW)
             if conn == 0:
                 return
         ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, now)
 
-    def _accept(mut self, data: Int, h: Header, peer: Int, now: Int) -> Int:
+    def _send_retry(mut self, data: Int, h: Header, peer: Int, now: Int):
+        """A Retry (RFC 9000 17.2.5) to the client's first Initial: a new
+        connection ID for its next one, and a token with the first one."""
+        var rscid = List[UInt8](length=CID_LEN, fill=0)
+        if not random_bytes(Int(rscid.unsafe_ptr()), CID_LEN):
+            return
+        var odcid = List[UInt8](capacity=h.dcid_len)
+        for i in range(h.dcid_len):
+            odcid.append(UInt8(_byte(data + h.dcid + i)))
+        if not make_token(self.token_key, TOKEN_RETRY, peer, now, odcid, rscid, self.token):
+            return
+        var out = self.send_buf.unsafe_ptr()
+        var at = 0
+        out[at] = 0xF0  # long header, fixed bit, Retry; the four unused bits 0
+        out[at + 1] = 0
+        out[at + 2] = 0
+        out[at + 3] = 0
+        out[at + 4] = 1  # QUIC v1
+        at += 5
+        out[at] = UInt8(h.scid_len)  # to the client's Source Connection ID
+        at += 1
+        for i in range(h.scid_len):
+            out[at + i] = UInt8(_byte(data + h.scid + i))
+        at += h.scid_len
+        out[at] = UInt8(CID_LEN)
+        at += 1
+        for i in range(CID_LEN):
+            out[at + i] = rscid[i]
+        at += CID_LEN
+        for i in range(len(self.token)):
+            out[at + i] = self.token[i]
+        at += len(self.token)
+        var base = Int(out)
+        if not retry_tag(Int(odcid.unsafe_ptr()), len(odcid), base, at, base + at):
+            return
+        _ = self.sock.send_to(base, at + TAG_LEN, peer)
+        _ = odcid^
+        _ = rscid^
+
+    def _accept(mut self, data: Int, h: Header, peer: Int, now: Int, validated: Bool) -> Int:
         var scid = List[UInt8](length=CID_LEN, fill=0)
         if not random_bytes(Int(scid.unsafe_ptr()), CID_LEN):
             return 0
@@ -197,9 +296,11 @@ struct QuicServer(Movable):
         var from_ = List[UInt8](capacity=PEER_SIZE)
         for i in range(PEER_SIZE):
             from_.append(UInt8(_byte(peer + i)))
-        var conn = _new_conn(self.config, scid, odcid, client, from_, now)
+        var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated)
         if conn == 0:
             return 0
+        var c = ConnPtr(unsafe_from_address=conn)
+        _ = make_token(self.token_key, TOKEN_NEW, peer, now, List[UInt8](), List[UInt8](), c[].new_token)
         self.conns.append(conn)
         self.by_cid[_list_key(scid)] = conn
         self.by_cid[_list_key(odcid)] = conn
@@ -352,10 +453,19 @@ struct QuicServer(Movable):
         _free_conn(conn)
 
 
-def _new_conn(config: Int, scid: List[UInt8], odcid: List[UInt8], client: List[UInt8], peer: List[UInt8], now: Int) -> Int:
+def _new_conn(
+    config: Int,
+    scid: List[UInt8],
+    odcid: List[UInt8],
+    client: List[UInt8],
+    peer: List[UInt8],
+    now: Int,
+    retry_odcid: List[UInt8],
+    validated: Bool,
+) -> Int:
     """A connection on the heap: its address, or 0."""
     try:
-        var c = QuicConn(config, scid, odcid, client, peer, now)
+        var c = QuicConn(config, scid, odcid, client, peer, now, retry_odcid, validated)
         var mem = alloc(Layout[QuicConn].single())
         mem.unsafe_ptr().unsafe_write(c^)
         return Int(mem^.unsafe_leak())
