@@ -92,6 +92,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - A client in Mojo (`mojo_http.redis`): RESP2, AUTH and SELECT, commands
   pipelined over worker-local pools, fire-and-forget `send`, deadlines,
   TLS (`rediss://`). Checked against redis:7 (`pixi run redis-check`).
+- Pub/sub: `subscribe`, `psubscribe` (a `Subscription` with its own
+  connection, awaited message by message, subscribing again after a lost
+  connection) and `publish`.
 - `mojo_http.cache.MemoryCache`: a process-wide cache with a time to
   live, shared by every worker.
 

@@ -715,14 +715,30 @@ what's queued on each.
   `?ca_file=`'s, for the host; `?verify=ca` checks the chain only,
   `?verify=none` nothing (encrypted, to whoever answers). A refused
   handshake fails what was queued as a connection that never was
-  (`ERR_REDIS_CONNECT`).
+  (`ERR_REDIS_CONNECT`). A client certificate (`?cert_file=&key_file=`)
+  for a server that asks.
+- **Pub/sub:** `subscribe(channels)` and `psubscribe(patterns)` give a
+  `Subscription` with a connection of its own on the calling worker,
+  outside the pool (a subscribed connection takes no other commands): it
+  begins as any (AUTH, SELECT), then subscribes; what it's pushed is kept,
+  confirmations dropped. `__await sub.next(deadline)` takes the next
+  message (1: `channel`, `pattern`, `payload`, until the next call), or 0
+  at the deadline, `ERR_REDIS_LOST` once after the connection went (it
+  subscribes again on a new one, at most once a second; what was
+  published meanwhile is lost), `ERR_CLOSED`. Up to `max_pending` wait
+  (10,000), the oldest dropped past that (`dropped`). Dropping the
+  handle closes its connection. `publish(channel, message)` is PUBLISH on
+  the pool.
 
-**Not implemented:** RESP3, pub/sub, `MULTI` across commands (the
-connections are shared), cluster and sentinel, client certificates.
+**Not implemented:** RESP3, `MULTI` across commands (the connections are
+shared), cluster and sentinel.
 
 **Checked by:** `pixi run redis-check` (redis:7 in Docker, open, with a
 password, and over TLS only: every reply type, an error, a time to live, a
 deadline, 500 commands at once, AUTH and SELECT, handlers on two workers;
+pub/sub: 100 messages in order, a deadline, 100 KB, a pattern, both
+subscriptions' connections killed (`CLIENT KILL TYPE pubsub`) and back,
+closing, the inbox's bound;
 TLS verified for its chain, unverified, refused for its name and for an
 unknown root, 500 commands at once over it; also under ASAN);
 `tests/redis/test_resp.mojo`.

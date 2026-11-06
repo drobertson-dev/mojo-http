@@ -4,7 +4,9 @@
 # reply that leaves the connection usable, INCR, MGET's array, `send`
 # without waiting, a deadline that passes, 500 commands at once over at
 # most 4 connections, AUTH and SELECT and a wrong password, a port with
-# nothing on it, `close()`; then handlers on two workers. With
+# nothing on it, `close()`; pub/sub (100 messages in order, a deadline, a
+# 100 KB payload, a pattern, the connection killed and the subscription
+# back, the inbox's bound, closing); then handlers on two workers. With
 # REDIS_TLS_PORT, a third server's TLS (`rediss://`): verified for its
 # chain, unverified, refused for its name and for an unknown root, and 500
 # commands at once over it.
@@ -21,7 +23,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.redis import ERR_REDIS, ERR_REDIS_AUTH, ERR_REDIS_CONNECT, Cmd, Redis, Reply
+from mojo_http.redis import ERR_REDIS, ERR_REDIS_AUTH, ERR_REDIS_CONNECT, ERR_REDIS_LOST, Cmd, Redis, Reply, Subscription
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 
@@ -200,6 +202,164 @@ __async def many(addr: Int, n: Int, dest: Int) -> Int:
     return 0
 
 
+# ------------------------------------------------------------- pub/sub
+
+
+@no_inline
+def note(dest: Int, var s: String):
+    _Out(unsafe_from_address=dest)[].append(s^)
+
+
+@no_inline
+def int_of(var o: TaskOutcome[Reply]) -> Int:
+    if not o.is_success():
+        return -1
+    var r = o.take_value()
+    return r.int() if r.kind() == 3 else -1
+
+
+@no_inline
+def described(sub: Subscription) -> String:
+    """`channel|pattern|payload` (a long payload as its length)."""
+    var p = sub.payload()
+    var body = String(sub.text()) if len(p) <= 64 else String("len=", len(p))
+    return String(sub.channel(), "|", sub.pattern(), "|", body)
+
+
+@no_inline
+def msg_bytes(prefix: StaticString, i: Int) -> List[UInt8]:
+    var s = String(prefix, i)
+    return List[UInt8](s.as_bytes())
+
+
+@no_inline
+def big_payload() -> List[UInt8]:
+    var b = List[UInt8](capacity=100_000)
+    for i in range(100_000):
+        b.append(UInt8(97 + i % 26))
+    return b^
+
+
+@no_inline
+def channels(a: StaticString) -> List[String]:
+    var l = List[String]()
+    l.append(String(a))
+    return l^
+
+
+@no_inline
+def kill_pubsub() -> Cmd:
+    return Cmd("CLIENT").arg("KILL").arg("TYPE").arg("pubsub")
+
+
+@no_inline
+def in_order(count: Int, sub: Subscription, i: Int):
+    """One more in `count` if the message is the one expected (`m<i>`)."""
+    if String(sub.text()) == String("m", i) and String(sub.channel()) == "mh:chan":
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=count)[] += 1
+
+
+@no_inline
+def note_count(dest: Int, count: Int):
+    note(dest, String(Pointer[Int, MutUntrackedOrigin](unsafe_from_address=count)[]))
+
+
+@always_inline
+__async def until_heard(addr: Int, channel: StaticString, want: Int) -> Int:
+    """Publish `warmup` to `channel` until `want` subscribers get it (0:
+    until none do): 0 once so, -1 after two seconds."""
+    var db = db_at(addr)
+    var start = now_ns()
+    while True:
+        var w = msg_bytes("warmup", 0)
+        var o = __await db[].publish(channel, w)
+        var n = int_of(o^)
+        if (want > 0 and n >= want) or (want == 0 and n == 0):
+            return 0
+        if now_ns() - start > 2_000_000_000:
+            return -1
+        _ = __await sleep_ms(5)
+
+
+@always_inline
+__async def drain_warmups(sub_addr: Int) -> Int:
+    """Take the warmup messages a subscription got; 0 once it's quiet."""
+    var sub = Pointer[Subscription, MutUntrackedOrigin](unsafe_from_address=sub_addr)
+    while True:
+        var got = __await sub[].next(now_ns() + 30_000_000)
+        if got != 1:
+            return 0
+
+
+__async def pubsub(addr: Int, dest: Int, count: Int) -> Int:
+    var db = db_at(addr)
+    var sub = db[].subscribe("mh:chan")
+    note(dest, String(sub.ok()))  # 0
+    note(dest, String(__await until_heard(addr, "mh:chan", 1)))  # 1
+    _ = __await drain_warmups(Int(Pointer(to=sub)))
+    var i = 0
+    while i < 100:
+        var m = msg_bytes("m", i)
+        _ = __await db[].publish("mh:chan", m)
+        i += 1
+    var k = 0
+    while k < 100:
+        var got = __await sub.next(now_ns() + 2_000_000_000)
+        if got == 1:
+            in_order(count, sub, k)
+        k += 1
+    note_count(dest, count)  # 2: how many came in order
+    var empty = __await sub.next(now_ns() + 50_000_000)
+    note(dest, String(empty))  # 3: the deadline, nothing waiting
+    var big = big_payload()
+    var n_big = __await db[].publish("mh:chan", big)
+    _ = n_big^
+    var got_big = __await sub.next(now_ns() + 2_000_000_000)
+    note(dest, String(got_big, " ", described(sub)))  # 4
+    # A pattern.
+    var psub = db[].psubscribe(channels("mh:p.*"))
+    note(dest, String(__await until_heard(addr, "mh:p.warm", 1)))  # 5
+    _ = __await drain_warmups(Int(Pointer(to=psub)))
+    var one = msg_bytes("x", 1)
+    _ = __await db[].publish("mh:p.one", one)
+    var got_p = __await psub.next(now_ns() + 2_000_000_000)
+    note(dest, String(got_p, " ", described(psub)))  # 6
+    # Both connections killed: each says so once, then is back.
+    var killed = __await db[].run(kill_pubsub())
+    note(dest, String(int_of(killed^)))  # 7: two clients killed
+    var lost = __await sub.next(now_ns() + 2_000_000_000)
+    var lost_p = __await psub.next(now_ns() + 2_000_000_000)
+    note(dest, String(lost == ERR_REDIS_LOST, " ", lost_p == ERR_REDIS_LOST))  # 8
+    # The next `next` reconnects (at most once a second after the last).
+    var nothing = __await sub.next(now_ns() + 1_500_000_000)
+    _ = nothing
+    note(dest, String(__await until_heard(addr, "mh:chan", 1)))  # 9
+    _ = __await drain_warmups(Int(Pointer(to=sub)))
+    var again = msg_bytes("again", 1)
+    _ = __await db[].publish("mh:chan", again)
+    var got_again = __await sub.next(now_ns() + 2_000_000_000)
+    note(dest, String(got_again, " ", described(sub)))  # 10
+    # Closing: dropped, and no one hears the channel after.
+    _ = sub^
+    _ = psub^
+    note(dest, String(__await until_heard(addr, "mh:chan", 0)))  # 11
+    # The inbox's bound: 5 kept of 10, the oldest dropped.
+    var small = db[].subscribe("mh:small", max_pending=5)
+    note(dest, String(__await until_heard(addr, "mh:small", 1)))  # 12
+    _ = __await drain_warmups(Int(Pointer(to=small)))
+    var j = 0
+    while j < 10:
+        var d = msg_bytes("d", j)
+        _ = __await db[].publish("mh:small", d)
+        j += 1
+    _ = __await sleep_ms(50)
+    var first = __await small.next(now_ns() + 1_000_000_000)
+    note(dest, String(first, " ", described(small), " dropped ", small.dropped(), " pending ", small.pending()))  # 13
+    _ = small^
+    close_db(addr)
+    return 0
+
+
 __async def ping_once(addr: Int, dest: Int) -> Int:
     var c = ping()
     var o = __await db_at(addr)[].run(c)
@@ -339,6 +499,31 @@ def main() raises:
     bad += check("DEL again", out[13], "int:0")
     bad += check("closed", out[14], String("failed ", ERR_CLOSED))
     _ = db^
+
+    var dps = Redis(String("redis://", host, ":", port), max_conns=2)
+    var ps = List[String]()
+    var in_order_count = List[Int](length=1, fill=0)  # on the heap: an Int local's address doesn't keep it (rule 8)
+    var rtp = Runtime()
+    _ = rtp.block_on(pubsub(Int(Pointer(to=dps)), Int(Pointer(to=ps)), Int(in_order_count.unsafe_ptr())))
+    _ = rtp^
+    _ = in_order_count^
+    while len(ps) < 14:
+        ps.append("missing")
+    bad += check("subscribe", ps[0], "True")
+    bad += check("subscribed: a publish reaches it", ps[1], "0")
+    bad += check("100 messages, in order", ps[2], "100")
+    bad += check("a deadline with nothing waiting", ps[3], "0")
+    bad += check("100 KB", ps[4], "1 mh:chan||len=100000")
+    bad += check("psubscribe: heard", ps[5], "0")
+    bad += check("psubscribe: the pattern and the channel", ps[6], "1 mh:p.one|mh:p.*|x1")
+    bad += check("CLIENT KILL TYPE pubsub", ps[7], "2")
+    bad += check("each says its connection went, once", ps[8], "True True")
+    bad += check("subscribed again", ps[9], "0")
+    bad += check("and hears it", ps[10], "1 mh:chan||again1")
+    bad += check("closed: no one hears the channel", ps[11], "0")
+    bad += check("max_pending: subscribed", ps[12], "0")
+    bad += check("max_pending: the oldest dropped", ps[13], "1 mh:small||d5 dropped 5 pending 4")
+    _ = dps^
 
     var db2 = Redis(String("redis://", host, ":", port), max_conns=4)
     var counts = List[Int](length=3, fill=0)

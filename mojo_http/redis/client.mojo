@@ -33,8 +33,20 @@ those (ERR_REDIS_LOST: they may have run) and moves the unsent ones. A
 graceful stop closes each connection once idle; `close()` closes the
 calling worker's.
 
-Not done yet: RESP3, pub/sub, MULTI across commands (the connections are
-shared), cluster and sentinel, client certificates.
+Pub/sub: `subscribe` (channels) and `psubscribe` (patterns) give a
+`Subscription`, with a connection of its own on the calling worker (kept
+out of the pool: a subscribed connection takes no other commands), which
+begins as any does (AUTH, SELECT) and then subscribes. Messages wait in
+its inbox, up to `max_pending` (the oldest dropped past that: `dropped`),
+until `__await sub.next()` takes the next: 1 (`channel`, `pattern` for a
+`psubscribe`, `payload`, views valid until the next `next`), 0 at the
+deadline, ERR_REDIS_LOST once if the connection went (messages published
+meanwhile are lost; it subscribes again on a new one, at most once a
+second), ERR_CLOSED once closed. `publish` is PUBLISH on the pool. A
+subscription is its worker's: `next` from another worker fails.
+
+Not done yet: RESP3, MULTI across commands (the connections are shared),
+cluster and sentinel.
 """
 
 from std.atomic import Atomic, Ordering
@@ -75,7 +87,7 @@ from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
-from .resp import R_ERROR, Cmd, Reply, reply_length
+from .resp import R_ARRAY, R_ERROR, Cmd, Reply, reply_length
 
 comptime ERR_REDIS = 7600
 """The server answered with an error: the message is its text."""
@@ -91,6 +103,9 @@ comptime ERR_REDIS_CONNECT = 7605
 """The server couldn't be reached."""
 
 comptime DEFAULT_DEADLINE_NS = 30_000_000_000
+comptime SUB_MAX_PENDING = 10_000
+"""Messages a subscription keeps before dropping its oldest."""
+comptime _SUB_RETRY_NS = 1_000_000_000
 
 
 def _hex_value(b: UInt8) -> Int:
@@ -584,6 +599,8 @@ struct _Conn(Movable):
     var counted_connecting: Bool
     var tls: Int
     """The connection's TLS session (`rediss://`), or 0."""
+    var sub: Int
+    """A subscription's (its `_Sub`), outside the pool; 0 for the pool's."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -606,6 +623,7 @@ struct _Conn(Movable):
         self.was_ready = False
         self.counted_connecting = True
         self.tls = 0
+        self.sub = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -634,7 +652,9 @@ def _ctl_call(w_addr: Int, cmd: Cmd) -> Int:
     return addr
 
 
-def _conn_new(w_addr: Int) -> Int:
+def _conn_new(w_addr: Int, sub: Int = 0) -> Int:
+    """A connection for the pool, or for subscription `sub` (not in the
+    pool's list, so commands never go to it)."""
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
@@ -660,8 +680,20 @@ def _conn_new(w_addr: Int) -> Int:
         c[].queue.append(_ctl_call(w_addr, auth^.arg(cfg.password)))
     if cfg.db != 0:
         c[].queue.append(_ctl_call(w_addr, Cmd("SELECT").arg_int(cfg.db)))
-    w[].conns.append(addr)
-    w[].connecting += 1
+    if sub != 0:
+        c[].sub = sub
+        c[].counted_connecting = False
+        # Its (P)SUBSCRIBE, a reply nobody waits for: the first channel's
+        # confirmation takes it; the rest come as pushes (`_process`).
+        var mem = unsafe_alloc[_Call](1)
+        mem.unsafe_write(_Call(w_addr, -1))
+        _call(Int(mem))[].state = _Q_ABANDONED
+        _call(Int(mem))[].msg = _SubPtr(unsafe_from_address=sub)[].cmd.copy()
+        w[].holders += 1
+        c[].queue.append(Int(mem))
+    else:
+        w[].conns.append(addr)
+        w[].connecting += 1
     w[].holders += 1
     spawn(_driver(addr)).detach()
     return addr
@@ -727,6 +759,8 @@ def _die(addr: Int, code: Int, var message: String):
         release_lookup(c[].lookup)
         c[].lookup = 0
     _remove_conn(c, addr)
+    if c[].sub != 0:
+        _sub_lost(c[].sub, addr)
     var w = _worker(c[].worker)
     var queue = List[Int]()
     swap(queue, c[].queue)
@@ -844,6 +878,8 @@ def _conn_connected(addr: Int, result: ConnectResult):
 
 def _idle_end(c: _ConnPtr) -> Bool:
     var w = _worker(c[].worker)
+    if c[].sub != 0 and _SubPtr(unsafe_from_address=c[].sub)[].closed:
+        return True  # its subscription was closed: no UNSUBSCRIBE needed, it just goes
     return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or w[].draining)
 
 
@@ -1005,6 +1041,10 @@ def _process(addr: Int) -> Bool:
                 return False
             return True
         if c[].sent == 0:
+            if c[].sub != 0:
+                c[].in_start += k
+                _sub_push(c[].sub, p, k)  # a message, or a confirmation
+                continue
             _die(addr, ERR_REDIS_PROTOCOL, "a reply nothing asked for")
             return False
         var qa = c[].queue[0]
@@ -1231,9 +1271,337 @@ struct Redis(ImplicitlyCopyable):
         var code = __await _CallWait(q)
         return _call_finish(q, code)
 
+    def subscribe(self, channels: List[String], max_pending: Int = SUB_MAX_PENDING) -> Subscription:
+        """SUBSCRIBE to `channels`, on a connection of the subscription's
+        own (module docs); `ok()` is False outside a task or once closed."""
+        return Subscription(_sub_new(self._shared, channels, False, max_pending))
+
+    def subscribe(self, channel: StringSpan, max_pending: Int = SUB_MAX_PENDING) -> Subscription:
+        var one = List[String]()
+        one.append(String(channel))
+        return Subscription(_sub_new(self._shared, one, False, max_pending))
+
+    def psubscribe(self, patterns: List[String], max_pending: Int = SUB_MAX_PENDING) -> Subscription:
+        """PSUBSCRIBE to glob-style `patterns` (`news.*`)."""
+        return Subscription(_sub_new(self._shared, patterns, True, max_pending))
+
+    @always_inline
+    __async def publish(self, channel: StringSpan, message: Span[UInt8, _], deadline_ns: Int = -1) -> TaskOutcome[Reply]:
+        """PUBLISH: how many subscribers got it (an integer reply)."""
+        var q = _call_new(self._shared, Cmd("PUBLISH").arg(channel).arg_bytes(message), deadline_ns, True)
+        var code = __await _CallWait(q)
+        return _call_finish(q, code)
+
     @always_inline
     __async def delete(self, key: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Reply]:
         """DEL: how many keys went (0 or 1)."""
         var q = _call_del(self._shared, key, deadline_ns)
         var code = __await _CallWait(q)
         return _call_finish(q, code)
+
+
+# ---------------------------------------------------------------- pub/sub
+
+
+struct _Sub(Movable):
+    """A subscription: its worker, its connection (0 between connections),
+    the (P)SUBSCRIBE it makes on each, and the messages waiting."""
+
+    var worker: Int
+    var conn: Int
+    var cmd: List[UInt8]
+    var inbox: List[UInt8]
+    """Messages, oldest first from `in_start`: pattern, channel and payload,
+    each a 4-byte length and its bytes."""
+    var in_start: Int
+    var count: Int
+    var dropped: Int
+    var max_pending: Int
+    var lost: Bool
+    """The connection went since `next` last said so."""
+    var closed: Bool
+    var last_connect: Int
+    var refs: Int
+    """The handle, and the connection while it has one."""
+    var waiter: WaitToken
+    var channel: List[UInt8]
+    var pattern: List[UInt8]
+    var payload: List[UInt8]
+    """The message `next` took last."""
+
+    def __init__(out self, worker: Int, var cmd: List[UInt8], max_pending: Int):
+        self.worker = worker
+        self.conn = 0
+        self.cmd = cmd^
+        self.inbox = List[UInt8]()
+        self.in_start = 0
+        self.count = 0
+        self.dropped = 0
+        self.max_pending = max(max_pending, 1)
+        self.lost = False
+        self.closed = False
+        self.last_connect = 0
+        self.refs = 1
+        self.waiter = WaitToken(0, 0, 0)
+        self.channel = List[UInt8]()
+        self.pattern = List[UInt8]()
+        self.payload = List[UInt8]()
+
+
+comptime _SubPtr = Pointer[_Sub, MutUntrackedOrigin]
+
+
+def _sub_unref(addr: Int):
+    var s = _SubPtr(unsafe_from_address=addr)
+    s[].refs -= 1
+    if s[].refs > 0:
+        return
+    var worker = s[].worker
+    s.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Sub].single()))
+    _worker_unhold(worker)
+
+
+def _sub_connect(addr: Int):
+    var s = _SubPtr(unsafe_from_address=addr)
+    s[].last_connect = exec_at(_worker(s[].worker)[].executor)[].now()
+    s[].refs += 1
+    s[].conn = _conn_new(s[].worker, addr)
+
+
+def _sub_wake(s: _SubPtr):
+    if s[].waiter.rec != 0:
+        _ = exec_at(_worker(s[].worker)[].executor)[].wake(s[].waiter, WAKE_NOTIFY)
+        s[].waiter = WaitToken(0, 0, 0)
+
+
+def _sub_lost(addr: Int, conn: Int):
+    """Its connection is gone (`_die`)."""
+    var s = _SubPtr(unsafe_from_address=addr)
+    if s[].conn == conn:
+        s[].conn = 0
+        if not s[].closed:
+            s[].lost = True
+        _sub_wake(s)
+    _conn(conn)[].sub = 0
+    _sub_unref(addr)
+
+
+def _put_part(mut out: List[UInt8], b: Span[UInt8, _]):
+    var n = len(b)
+    out.append(UInt8((n >> 24) & 0xFF))
+    out.append(UInt8((n >> 16) & 0xFF))
+    out.append(UInt8((n >> 8) & 0xFF))
+    out.append(UInt8(n & 0xFF))
+    out.extend(b)
+
+
+def _take_part(s: _SubPtr, mut into: List[UInt8]):
+    var at = s[].in_start
+    var n = (Int(s[].inbox[at]) << 24) | (Int(s[].inbox[at + 1]) << 16) | (Int(s[].inbox[at + 2]) << 8) | Int(s[].inbox[at + 3])
+    into.clear()
+    for i in range(n):
+        into.append(s[].inbox[at + 4 + i])
+    s[].in_start = at + 4 + n
+
+
+def _sub_pop(s: _SubPtr):
+    """The oldest message into `pattern`, `channel`, `payload`."""
+    _take_part(s, s[].pattern)
+    _take_part(s, s[].channel)
+    _take_part(s, s[].payload)
+    s[].count -= 1
+    if s[].count == 0:
+        s[].inbox.clear()
+        s[].in_start = 0
+    elif s[].in_start > 65536 and 2 * s[].in_start > len(s[].inbox):
+        var rest = len(s[].inbox) - s[].in_start
+        for i in range(rest):
+            s[].inbox[i] = s[].inbox[s[].in_start + i]
+        s[].inbox.resize(rest, 0)
+        s[].in_start = 0
+
+
+def _sub_push(addr: Int, p: Int, k: Int):
+    """A pushed reply on the subscription's connection: a message (kept)
+    or a confirmation (dropped)."""
+    var s = _SubPtr(unsafe_from_address=addr)
+    var r = Reply.parse(p, k)
+    if r.kind() != R_ARRAY or r.len() < 3:
+        return
+    var kind = r.text(r.item(0))
+    var pattern = -1
+    var channel: Int
+    var payload: Int
+    if kind == "message":
+        channel = r.item(1)
+        payload = r.item(2)
+    elif kind == "pmessage" and r.len() >= 4:
+        pattern = r.item(1)
+        channel = r.item(2)
+        payload = r.item(3)
+    else:
+        return  # subscribe, psubscribe, unsubscribe: what was asked
+    if s[].count >= s[].max_pending:
+        var drop = List[UInt8]()
+        _take_part(s, drop)
+        _take_part(s, drop)
+        _take_part(s, drop)
+        s[].count -= 1
+        s[].dropped += 1
+    if pattern >= 0:
+        _put_part(s[].inbox, r.bytes(pattern))
+    else:
+        _put_part(s[].inbox, Span[UInt8, ImmUntrackedOrigin]())
+    _put_part(s[].inbox, r.bytes(channel))
+    _put_part(s[].inbox, r.bytes(payload))
+    s[].count += 1
+    _sub_wake(s)
+
+
+@no_inline
+def _sub_new(shared: Int, names: List[String], patterns: Bool, max_pending: Int) -> Int:
+    """A subscription, connecting; 0 outside a worker, or closed."""
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed or len(names) == 0:
+        return 0
+    var cmd = Cmd("PSUBSCRIBE" if patterns else "SUBSCRIBE")
+    for i in range(len(names)):
+        cmd = cmd^.arg(names[i])
+    var bytes = List[UInt8]()
+    cmd.encode(bytes)
+    var mem = unsafe_alloc[_Sub](1)
+    mem.unsafe_write(_Sub(w_addr, bytes^, max_pending))
+    _worker(w_addr)[].holders += 1
+    var addr = Int(mem)
+    _sub_connect(addr)
+    return addr
+
+
+@no_inline
+def _sub_step(addr: Int, deadline: Int, resumed: Bool) -> Int:
+    """1 with a message taken; 0 at the deadline; ERR_REDIS_LOST once after
+    the connection went; ERR_CLOSED; ERR_CANCELLED; else IO_PENDING."""
+    if addr == 0:
+        return ERR_CLOSED
+    var s = _SubPtr(unsafe_from_address=addr)
+    var ex = current_executor()
+    if Int(ex) == 0 or Int(ex) != _worker(s[].worker)[].executor:
+        return ERR_CLOSED  # another worker's subscription
+    if resumed:
+        s[].waiter = WaitToken(0, 0, 0)
+        if io_wake_check(Int(ex)) == ERR_CANCELLED:
+            return ERR_CANCELLED
+    if s[].closed:
+        return ERR_CLOSED
+    if s[].count > 0:
+        _sub_pop(s)
+        return 1
+    if s[].lost:
+        s[].lost = False
+        return ERR_REDIS_LOST
+    var now = ex[].now()
+    var retry = 0
+    if s[].conn == 0:
+        retry = s[].last_connect + _SUB_RETRY_NS
+        if now >= retry and not _worker(s[].worker)[].closed:
+            _sub_connect(addr)
+            retry = 0
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline >= 0 and deadline <= now:
+        return 0
+    s[].waiter = ex[].begin_wait()
+    var wake = deadline if deadline >= 0 else 0
+    if retry != 0 and (wake == 0 or retry < wake):
+        wake = retry
+    if wake != 0:
+        ex[].arm_timer(wake, s[].waiter)
+    return IO_PENDING
+
+
+struct _SubWait:
+    var addr: Int
+    var deadline: Int
+
+    def __init__(out self, addr: Int, deadline: Int):
+        self.addr = addr
+        self.deadline = deadline
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _sub_step(self.addr, self.deadline, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(Int(current_executor())))
+            code = _sub_step(self.addr, self.deadline, True)
+        return code
+
+
+@no_inline
+def _sub_close(addr: Int):
+    if addr == 0:
+        return
+    var s = _SubPtr(unsafe_from_address=addr)
+    s[].closed = True
+    if s[].conn != 0:
+        _wake_driver(s[].conn)
+    _sub_unref(addr)
+
+
+struct Subscription(Movable):
+    """Channels or patterns subscribed to (`Redis.subscribe`,
+    `psubscribe`), on the worker that made it; closed when dropped."""
+
+    var _sub: Int
+
+    def __init__(out self, sub: Int):
+        self._sub = sub
+
+    def __deinit__(deinit self):
+        _sub_close(self._sub)
+
+    def ok(self) -> Bool:
+        """It was made (inside a task, on an open client)."""
+        return self._sub != 0
+
+    def next(self, deadline_ns: Int = -1) -> _SubWait:
+        """Awaitable: the next message (1), or 0 at `deadline_ns` (absolute,
+        the executor's clock; -1 for none), ERR_REDIS_LOST once after the
+        connection went (it subscribes again), ERR_CLOSED, ERR_CANCELLED."""
+        return _SubWait(self._sub, deadline_ns)
+
+    def channel(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The message's channel (until the next `next`)."""
+        if self._sub == 0:
+            return StringSpan[ImmUntrackedOrigin]()
+        ref b = _SubPtr(unsafe_from_address=self._sub)[].channel
+        return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(b.unsafe_ptr())), length=len(b)))
+
+    def pattern(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The pattern it matched (a `psubscribe`'s), else empty."""
+        if self._sub == 0:
+            return StringSpan[ImmUntrackedOrigin]()
+        ref b = _SubPtr(unsafe_from_address=self._sub)[].pattern
+        return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(b.unsafe_ptr())), length=len(b)))
+
+    def payload(self) -> Span[UInt8, ImmUntrackedOrigin]:
+        """The message's bytes (until the next `next`)."""
+        if self._sub == 0:
+            return Span[UInt8, ImmUntrackedOrigin]()
+        ref b = _SubPtr(unsafe_from_address=self._sub)[].payload
+        return Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(b.unsafe_ptr())), length=len(b))
+
+    def text(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The payload as text (empty unless UTF-8)."""
+        var p = self.payload()
+        try:
+            return StringSpan[ImmUntrackedOrigin](from_utf8=p)
+        except:
+            return StringSpan[ImmUntrackedOrigin]()
+
+    def dropped(self) -> Int:
+        """Messages dropped (oldest first) past `max_pending`."""
+        return _SubPtr(unsafe_from_address=self._sub)[].dropped if self._sub != 0 else 0
+
+    def pending(self) -> Int:
+        return _SubPtr(unsafe_from_address=self._sub)[].count if self._sub != 0 else 0

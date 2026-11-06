@@ -8,7 +8,9 @@ from .client import (
     ERR_REDIS_LIMIT,
     ERR_REDIS_LOST,
     ERR_REDIS_PROTOCOL,
+    SUB_MAX_PENDING,
     Redis,
     RedisConfig,
+    Subscription,
 )
 from .resp import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Cmd, Reply, reply_length
