@@ -68,13 +68,18 @@ def teardown():
         ROOT + "/app.js.br",
         ROOT + "/app.js.gz",
         ROOT + "/only.js.gz",
+        ROOT + "/sub/c.txt",
+        ROOT + "/sub/c.txt.br",
+        ROOT + "/sub.old/b.css",
+        ROOT + "/sub.old/c.txt",
+        ROOT + "/sub.old/c.txt.br",
         OUTSIDE,
     ]:
         try:
             remove(p)
         except:
             pass
-    for d in [ROOT + "/sub", ROOT + "/empty", ROOT, "/tmp/mojo-http-static-test"]:
+    for d in [ROOT + "/sub", ROOT + "/sub.old", ROOT + "/empty", ROOT, "/tmp/mojo-http-static-test"]:
         try:
             rmdir(d)
         except:
@@ -394,6 +399,46 @@ def test_follows_the_disk() raises:
 
 def test_follows_the_disk_uncached() raises:
     follows_the_disk(0)
+
+
+def test_follows_the_disk_along_the_path() raises:
+    """What a worker learns without a `stat` (on Linux it watches the
+    directories, and skips them while nothing happens) still follows the
+    disk: a twin that wasn't there appears, a parent directory is swapped
+    for another (whose files are then watched in their turn: a later edit
+    there is seen too), and every answer in between comes from the cache."""
+    setup()
+    write_file(ROOT + "/sub/c.txt", "old c")
+    var server = start_precompressed()
+    var p = server.port()
+    var br = "Accept-Encoding: br\r\n"
+    var plain = get(p, req("GET", "/sub/c.txt", br))
+    var plain_again = get(p, req("GET", "/sub/c.txt", br))
+    write_file(ROOT + "/sub/c.txt.br", "BR-C")
+    var twin = get(p, req("GET", "/sub/c.txt", br))
+    var twin_again = get(p, req("GET", "/sub/c.txt", br))
+    rename(ROOT + "/sub", ROOT + "/sub.old")
+    makedirs(ROOT + "/sub")
+    write_file(ROOT + "/sub/c.txt", "new c")
+    var swapped = get(p, req("GET", "/sub/c.txt", br))
+    var swapped_again = get(p, req("GET", "/sub/c.txt"))
+    write_file(ROOT + "/sub/c.txt", "newer")
+    var edited = get(p, req("GET", "/sub/c.txt", br))
+    write_file(ROOT + "/sub.old/c.txt", "moved away")
+    var unmoved = get(p, req("GET", "/sub/c.txt"))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(plain.text(), "old c")
+    assert_equal(plain_again.text(), "old c")
+    assert_equal(twin.text(), "BR-C")
+    assert_equal(twin.field("Content-Encoding"), "br")
+    assert_equal(twin_again.text(), "BR-C")
+    assert_equal(swapped.text(), "new c")
+    assert_equal(swapped.field("Content-Encoding"), "MISSING")
+    assert_equal(swapped_again.text(), "new c")
+    assert_equal(edited.text(), "newer")
+    assert_equal(unmoved.text(), "newer")
 
 
 def peak_rss() -> Int:

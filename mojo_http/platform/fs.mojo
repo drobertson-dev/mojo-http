@@ -191,6 +191,110 @@ def real_path(path: StringSpan) -> String:
 
 
 
+# --------------------------------------------------------------------------
+# Watching directories (inotify; Linux)
+# --------------------------------------------------------------------------
+
+comptime _IN_NONBLOCK = 0x800
+comptime _IN_CLOEXEC = 0x80000
+comptime _WATCH_MASK = UInt32(
+    0x2  # IN_MODIFY
+    | 0x4  # IN_ATTRIB
+    | 0x8  # IN_CLOSE_WRITE
+    | 0x40  # IN_MOVED_FROM
+    | 0x80  # IN_MOVED_TO
+    | 0x100  # IN_CREATE
+    | 0x200  # IN_DELETE
+    | 0x400  # IN_DELETE_SELF
+    | 0x800  # IN_MOVE_SELF
+    | 0x01000000  # IN_ONLYDIR
+)
+"""Every change to a directory's entries, to the files in it (writes,
+attributes) and to the directory itself."""
+def _remote_fs(kind: Int) -> Bool:
+    """A filesystem where a change can come from elsewhere than this
+    kernel, which then never hears of it (no inotify event)."""
+    return (
+        kind == 0x6969  # NFS
+        or kind == 0x517B  # SMB
+        or kind == 0xFF534D42  # CIFS
+        or kind == 0xFE534D42  # SMB2
+        or kind == 0x65735546  # FUSE (virtiofs, sshfs, Docker Desktop's file sharing)
+        or kind == 0x01021997  # 9P
+        or kind == 0x00C36400  # Ceph
+        or kind == 0x5346414F  # AFS
+        or kind == 0x73757245  # Coda
+        or kind == 0x0BD00BD0  # Lustre
+        or kind == 0x01161970  # GFS2
+        or kind == 0x7461636F  # OCFS2
+        or kind == 0x47504653  # GPFS
+    )
+
+
+def watch_open() -> Int:
+    """A nonblocking inotify instance for `watch_dir` and `watch_changed`:
+    its fd, or -1 (not Linux, or refused: `max_user_instances`)."""
+    comptime if CompilationTarget.is_linux():
+        return Int(external_call["inotify_init1", c_int](c_int(_IN_NONBLOCK | _IN_CLOEXEC)))
+    else:
+        return -1
+
+
+def watch_dir(fd: Int, path: StringSpan) -> Int:
+    """Watch the directory at `path` (again: inotify keeps one watch per
+    directory, and a new directory at the same path gets its own): the
+    watch descriptor events name, or -1 if it can't be (not a directory,
+    gone, or `max_user_watches` reached)."""
+    comptime if CompilationTarget.is_linux():
+        var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+        if not _put_cstr(path, Int(z.unsafe_ptr())):
+            return -1
+        var rc = external_call["inotify_add_watch", c_int](c_int(fd), _bytes_at(Int(z.unsafe_ptr())), _WATCH_MASK)
+        _ = z^
+        return Int(rc)
+    else:
+        return -1
+
+
+comptime IN_ISDIR = 0x40000000
+comptime IN_IGNORED = 0x8000
+"""The watch is gone (its directory deleted, or unmounted)."""
+comptime IN_Q_OVERFLOW = 0x4000
+"""Events were lost (wd -1)."""
+comptime IN_SELF = 0x400 | 0x800 | IN_IGNORED
+"""The watched directory itself was deleted or moved."""
+comptime WATCH_EVENT_HEADER = 16
+"""`struct inotify_event`: wd, mask, cookie and the name's length (4 bytes
+each), then the name, NUL-padded to that length."""
+
+
+def watch_read(fd: Int, dst: Int, room: Int) -> Int:
+    """Read the watch's pending events (whole ones) into `dst`: how many
+    bytes, 0 or less if there are none (EAGAIN). `room` of 4096 always fits
+    one, name and all."""
+    return Int(external_call["read", c_ssize_t](c_int(fd), _bytes_at(dst), room))
+
+
+def watchable(path: StringSpan) -> Bool:
+    """Whether every change to the files under `path` reaches this kernel's
+    inotify: on Linux, and not on a network or FUSE filesystem (where
+    another machine, or the FUSE daemon's host, can change them unseen)."""
+    comptime if CompilationTarget.is_linux():
+        var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+        if not _put_cstr(path, Int(z.unsafe_ptr())):
+            return False
+        var buf = Array[Int, 32](fill=0)  # struct statfs: 120 bytes; f_type first
+        var rc = external_call["statfs", c_int](_bytes_at(Int(z.unsafe_ptr())), _bytes_at(Int(buf.unsafe_ptr())))
+        _ = z^
+        if rc != 0:
+            return False
+        var kind = buf[0] & 0xFFFFFFFF
+        _ = buf^
+        return not _remote_fs(kind)
+    else:
+        return False
+
+
 def list_dir(path: StringSpan) raises -> List[String]:
     """The names in a directory, "." and ".." left out, in readdir(3)'s
     order; invalid UTF-8 becomes U+FFFD. For `std.os.listdir`, which copies

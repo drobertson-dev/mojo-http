@@ -85,9 +85,10 @@ In order:
    ([protocols](PROTOCOLS.md)). Brotli comes later, if a measurement
    asks for it.
 2. **Static files at nginx's level: done** (`8c9bf93`). Each worker
-   caches the files it serves and `stat`s them on every request (inode,
-   size, modification and change times), so a replaced file is served at
-   once; `precompressed=True` negotiates `.br` and `.gz` twins. On the dev
+   caches the files it serves and checks them on every request (inode,
+   size, modification and change times, by `stat`; on Linux only after an
+   inotify event in a directory on the file's path), so a replaced file is
+   served at once; `precompressed=True` negotiates `.br` and `.gz` twins. On the dev
    box, static-h2 went from hyper's rate to 1.13 times it on the same
    bytes and 2.9 times with the twins
    ([bench](../bench/README.md#httparena-locally-on-the-dev-box-2026-11-03)).

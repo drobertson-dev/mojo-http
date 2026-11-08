@@ -192,8 +192,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `Static` file serving: conditional requests, single ranges, safe paths.
   Any `If-Range` gets the whole file, since none of its validators is
   strong. Each worker caches the files it serves (32 MiB, 1 MiB a file, by
-  default) and `stat`s the file on every request, so a changed or
-  replaced file is served on the next response. `precompressed=True`
+  default) and checks the file on every request, so a changed or
+  replaced file is served on the next response: by `stat`, or on Linux,
+  while no inotify event has come from a directory on its path, by one
+  read of the watch (network and FUSE filesystems are `stat`ed). On the
+  32-core box, static-h2 +19 to 29%, static-tls +10 to 11%. `precompressed=True`
   sends a file's `.br` or `.gz` twin to a client that takes it. Cached
   files go out through `Response.send_shared` (HTTP/2 copies each DATA
   frame from the cached copy, which the stream holds a reference to);

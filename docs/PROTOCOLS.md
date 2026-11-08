@@ -842,13 +842,20 @@ passes everything else to the wrapped application.
   Accept-Encoding`; a range request gets the original. A twin is sent
   whatever its age, as nginx's `gzip_static` does.
 - **The cache:** each worker keeps the files it served, up to
-  `cache_bytes` (32 MiB) in all and `cache_file_max` (1 MiB) each. Every
+  `cache_bytes` (32 MiB) in all and `cache_file_max` (1 MiB) each. A
   request `stat`s the file as named (symlinks followed) and compares inode,
   size, and modification and change times (to the nanosecond) with the
   cached copy's, so an edit, a rename over it, a retargeted symlink or a
   file put back with its old modification time is served on that very
-  response. A hit costs that `stat`, one more for a twin; a miss, the
-  `realpath` and the read. Requests and HTTP/2 streams hold references to
+  response. On Linux each worker also watches (inotify) every directory a
+  cached file's path goes through, up to `/` (above the root, only the
+  entry on the way down counts), and skips those `stat`s while no event has
+  come: a hit then costs one read of the watch that finds none. That is
+  exact rather than a delay, since a file replaced before the client sent
+  its request has its event queued before the request is read. Network and
+  FUSE filesystems aren't watched (a change made elsewhere makes no event),
+  nor is anything once a watch is refused; then a hit costs the `stat`,
+  one more for a twin. A miss costs the `realpath` and the read. Requests and HTTP/2 streams hold references to
   the copy they send, so a replacement never disturbs a response under
   way.
 - **Reading:** a cached copy is copied into the output (HTTP/2: each DATA

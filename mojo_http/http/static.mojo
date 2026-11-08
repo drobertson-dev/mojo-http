@@ -43,13 +43,23 @@ part, as with nginx's `gzip_static`: a twin is sent whatever its age.
 The cache: each worker keeps the files it has served in memory, up to
 `cache_bytes` in all (32 MiB) and `cache_file_max` each (1 MiB); larger
 files, and any once the budget is spent, are read from the disk for each
-response. It follows the disk: every request `stat`s the file as named
-(symlinks followed) and compares its inode, size and modification time (to
-the nanosecond) with the cached copy's, so a file edited in place or
-replaced (a rename, a retargeted symlink) is read again for that very
-response. What a request costs, then, is that `stat` (one more for a
-twin), against the `realpath` (a `stat` per path segment) and the open a
-miss pays. `cache_bytes=0` keeps no file's bytes, only what was found.
+response. It follows the disk: a file edited in place or replaced (a
+rename, a retargeted symlink) is read again for the very next response.
+To know, a request `stat`s the file as named (symlinks followed) and
+compares its inode, size and modification time (to the nanosecond) with
+the cached copy's, one more `stat` for a twin. On Linux, each worker also
+watches (inotify) every directory a cached file's path goes through, up to
+`/`, and skips those `stat`s while nothing has happened in any of them:
+one read of the watch, which finds no event, instead. That is exact, not a
+delay: a file replaced before a client sent its request has its event
+queued before the request can be read. Not watched, so `stat`ed for every
+request: network and FUSE filesystems (another machine can change them
+unseen), or everything once a watch is refused (`max_user_instances`,
+`max_user_watches`, past 1024 directories). A file changed through a
+shared writable `mmap` makes no event (nor, until the kernel writes it
+back, a new modification time). Against these, a miss pays the `realpath`
+(a `stat` per path segment) and the open. `cache_bytes=0` keeps no file's
+bytes, only what was found.
 
 The body goes out through `Response.send_shared` from the cached copy, or
 `Response.send_file` from the disk; either works the same over HTTP/1.1,
@@ -75,6 +85,13 @@ from mojo_http.platform.fs import (
     path_info,
     pread,
     real_path,
+    IN_Q_OVERFLOW,
+    IN_SELF,
+    WATCH_EVENT_HEADER,
+    watch_dir,
+    watch_open,
+    watch_read,
+    watchable,
 )
 
 from .app import App, Endpoint, ResponseInfo
@@ -132,6 +149,8 @@ struct Static[A: App](App):
         mem.unsafe_ptr().unsafe_write(_Cache(self.cache_bytes, self.cache_file_max, self.precompressed))
         self.cache = Int(mem^.unsafe_leak())
         _cache(self.cache)[].owner = self.cache
+        if watchable(self.root):
+            _cache(self.cache)[].watch_start(self.root)
         self.app.start(worker)
 
     def stop(mut self):
@@ -139,6 +158,7 @@ struct Static[A: App](App):
         if self.cache != 0:
             var p = _cache(self.cache)
             p[].clear()
+            p[].watch_stop()
             p.unsafe_deinit_pointee()
             dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Cache].single()))
             self.cache = 0
@@ -203,6 +223,9 @@ comptime _MAX_ENTRIES = 4096
 """Distinct request paths a worker remembers; past that it starts over (a
 path can be spelled many ways: `%61` for `a`)."""
 comptime _BLOCK_PARAM = "*static-file"
+comptime _MAX_WATCHED = 1024
+"""Directories a worker watches, at most; past that it checks with `stat`
+again."""
 
 
 @always_inline
@@ -262,11 +285,15 @@ struct _Rep(Copyable, Movable):
     var info: FileInfo
     var block: Int
     """Its block, holding a reference; 0 if none."""
+    var checked: Int
+    """The cache's `gen` when this was last found to match the disk (its
+    file, or that there's none: a twin); -1 if never."""
 
     def __init__(out self, var path: String):
         self.path = path^
         self.info = FileInfo.empty()
         self.block = 0
+        self.checked = -1
 
 
 struct _Cache(Movable):
@@ -283,6 +310,22 @@ struct _Cache(Movable):
     var file_max: Int
     var precompressed: Bool
     var owner: Int
+    var watch: Int
+    """The inotify instance watching every directory a cached file's path
+    goes through (`dirs`); -1 if none (not Linux, a network filesystem, or
+    a watch refused): then every request checks with `stat`."""
+    var dirs: List[String]
+    var wds: List[Int]
+    """Each directory's watch descriptor."""
+    var only: List[String]
+    """For a directory above the root, the one entry in it that matters
+    (the next on the way to the root); empty for the root and below, where
+    any entry may be a cached file."""
+    var root: String
+    var events: List[UInt8]
+    var gen: Int
+    """How many times something that matters has happened in `dirs`
+    (`sync`)."""
 
     def __init__(out self, budget: Int, file_max: Int, precompressed: Bool):
         self.keys = List[String]()
@@ -293,6 +336,138 @@ struct _Cache(Movable):
         self.file_max = file_max
         self.precompressed = precompressed
         self.owner = 0
+        self.watch = -1
+        self.dirs = List[String]()
+        self.wds = List[Int]()
+        self.only = List[String]()
+        self.root = String()
+        self.events = List[UInt8]()
+        self.gen = 0
+
+    def watch_start(mut self, root: StringSpan):
+        self.watch = watch_open()
+        self.root = String(root)
+        self.events = List[UInt8](length=4096, fill=0)
+
+    def watch_stop(mut self):
+        if self.watch >= 0:
+            close_file(self.watch)
+        self.watch = -1
+        self.dirs.clear()
+        self.wds.clear()
+        self.only.clear()
+
+    def _matters(self, wd: Int, name: Int, name_len: Int) -> Bool:
+        """An event on entry `name` of the directory watched as `wd` could
+        change what a cached path names."""
+        for k in range(len(self.wds)):
+            if self.wds[k] == wd:
+                var want = self.only[k].byte_length()
+                if want == 0:
+                    return True
+                # The name is NUL-padded to name_len.
+                var n = 0
+                var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
+                while n < name_len and p[unsafe_offset=n] != 0:
+                    n += 1
+                return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
+        return False  # a directory no longer on any cached path
+
+    def sync(mut self) -> Int:
+        """The generation a check made now belongs to, or -1 (no watch:
+        check with `stat`). Anything that matters since the last call (a
+        change in a directory at or under the root, or to the entry on the
+        way to it in one above) starts a new one; if a watched directory
+        itself went (moved, deleted), every directory is watched again
+        first, by path: a new one there is then watched itself. Exact, not
+        a debounce: a file replaced before a client sent its request has
+        its event queued by the time the request is read, so this sees it."""
+        if self.watch < 0:
+            return -1
+        var changed = False
+        var rewatch = False
+        var buf = Int(self.events.unsafe_ptr())
+        while True:
+            var n = watch_read(self.watch, buf, len(self.events))
+            if n <= 0:
+                break
+            var at = 0
+            while at + WATCH_EVENT_HEADER <= n:
+                var e = Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=buf + at)
+                var wd = Int(Int32(e[unsafe_offset=0]))
+                var mask = Int(e[unsafe_offset=1])
+                var name_len = Int(e[unsafe_offset=3])
+                if (mask & IN_Q_OVERFLOW) != 0:
+                    changed = True
+                    rewatch = True
+                elif (mask & IN_SELF) != 0:
+                    for k in range(len(self.wds)):
+                        if self.wds[k] == wd:
+                            changed = True
+                            rewatch = True
+                            break
+                elif self._matters(wd, buf + at + WATCH_EVENT_HEADER, name_len):
+                    changed = True
+                at += WATCH_EVENT_HEADER + name_len
+        if changed:
+            self.gen += 1
+        if rewatch:
+            var k = 0
+            while k < len(self.dirs):
+                var wd = watch_dir(self.watch, self.dirs[k])
+                if wd >= 0:
+                    self.wds[k] = wd
+                    k += 1
+                else:  # gone; a file found there again is watched anew
+                    var last = len(self.dirs) - 1
+                    self.dirs[k] = self.dirs[last]
+                    self.wds[k] = self.wds[last]
+                    self.only[k] = self.only[last]
+                    _ = self.dirs.pop()
+                    _ = self.wds.pop()
+                    _ = self.only.pop()
+        return self.gen
+
+    def watch_path(mut self, path: StringSpan):
+        """Watch every directory `path` (a file's) goes through, up to `/`:
+        a change anywhere along it (a parent renamed, a symlink retargeted)
+        is heard. Above the root only the entry on the way down counts, so
+        a busy `/tmp` above it doesn't make every request `stat` again. If
+        one can't be watched, the watch stops: `stat` from then on."""
+        if self.watch < 0:
+            return
+        var end = path.byte_length()
+        var p = path.unsafe_ptr()
+        var rl = self.root.byte_length()
+        while end > 0:
+            var child_end = end
+            end -= 1
+            while end > 0 and p[end] != UInt8(47):  # back to the previous "/"
+                end -= 1
+            var dir = path[byte = 0 : max(end, 1)]
+            var known = False
+            for k in range(len(self.dirs)):
+                if self.dirs[k] == dir:
+                    known = True
+                    break
+            if known:
+                continue
+            if len(self.dirs) >= _MAX_WATCHED:
+                self.watch_stop()
+                return
+            var wd = watch_dir(self.watch, dir)
+            if wd < 0:
+                self.watch_stop()
+                return
+            self.dirs.append(String(dir))
+            self.wds.append(wd)
+            # Above the root (a proper prefix of it): the next entry only.
+            var above = end < rl and path.byte_length() > rl and self.root == path[byte = 0 : rl]
+            if above:
+                var from_ = end + 1 if end > 0 or p[0] == UInt8(47) else end
+                self.only.append(String(path[byte = from_ : child_end]))
+            else:
+                self.only.append(String())
 
     def find(self, key: StringSpan) -> Int:
         var mask = len(self.slots) - 1
@@ -338,7 +513,12 @@ struct _Cache(Movable):
 
     def load(mut self, r: Int, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
         """Open the file and make representation `r`'s block: its bytes if
-        they fit, else its canonical path."""
+        they fit, else its canonical path. Its directories are watched
+        first, so a change while it's read is heard."""
+        var named = self.reps[r].path.copy()
+        self.watch_path(named)
+        if canonical != named:
+            self.watch_path(canonical)
         var fd = open_read(canonical)
         if fd < 0:
             return False
@@ -399,9 +579,13 @@ struct _Cache(Movable):
         self.reps[r].block = b
         return True
 
-    def twin(mut self, i: Int, root: StringSpan, coding: Int) -> Bool:
-        """Whether entry `i`'s .br (.gz) twin is there, its block current."""
+    def twin(mut self, i: Int, root: StringSpan, coding: Int, gen: Int) -> Bool:
+        """Whether entry `i`'s .br (.gz) twin is there, its block current
+        (known without a `stat` if checked in generation `gen`)."""
         var r = 3 * i + coding
+        if gen >= 0 and self.reps[r].checked == gen:
+            return self.reps[r].block != 0
+        self.reps[r].checked = gen
         var info = FileInfo.empty()
         if not path_info(self.reps[r].path, info) or info.kind != S_IFREG:
             self.drop(r)
@@ -434,15 +618,22 @@ struct _Cache(Movable):
         if not _under(path, prefix):
             return 0
         var i = self.find(path)
+        var gen = self.sync()
         if i >= 0:
-            var info = FileInfo.empty()
             var r = 3 * i
-            if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
-                self.drop(r)
-                self.drop(r + 1)
-                self.drop(r + 2)
-                if not self.locate(i, root, prefix, path):
-                    return 0
+            # Checked in this generation: nothing has happened along its
+            # path since, so it still matches the disk.
+            if not (gen >= 0 and self.reps[r].checked == gen and self.reps[r].block != 0):
+                var info = FileInfo.empty()
+                if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
+                    self.drop(r)
+                    self.drop(r + 1)
+                    self.drop(r + 2)
+                    self.reps[r + 1].checked = -1
+                    self.reps[r + 2].checked = -1
+                    if not self.locate(i, root, prefix, path):
+                        return 0
+                self.reps[r].checked = gen
         else:
             if len(self.keys) >= _MAX_ENTRIES:
                 self.clear()
@@ -454,6 +645,7 @@ struct _Cache(Movable):
             self.name(i, named)
             if not self.load(3 * i, canonical, content_type(named), _IDENTITY):
                 return 0
+            self.reps[3 * i].checked = gen
         var block = self.reps[3 * i].block
         if self.precompressed and not req.has_header("range"):
             var ae = req.header("accept-encoding")
@@ -461,11 +653,11 @@ struct _Cache(Movable):
                 var p = Int(ae.unsafe_ptr())
                 var qb = coding_q(p, ae.byte_length(), "br")
                 var qg = coding_q(p, ae.byte_length(), "gzip")
-                if qb > 0 and qb >= qg and self.twin(i, root, _BR):
+                if qb > 0 and qb >= qg and self.twin(i, root, _BR, gen):
                     block = self.reps[3 * i + _BR].block
-                elif qg > 0 and self.twin(i, root, _GZIP):
+                elif qg > 0 and self.twin(i, root, _GZIP, gen):
                     block = self.reps[3 * i + _GZIP].block
-                elif qb > 0 and qb < qg and self.twin(i, root, _BR):
+                elif qb > 0 and qb < qg and self.twin(i, root, _BR, gen):
                     block = self.reps[3 * i + _BR].block
         shared_retain(block)
         return block
@@ -483,6 +675,15 @@ struct _Cache(Movable):
             return False
         self.name(i, named)
         return self.load(3 * i, canonical, content_type(named), _IDENTITY)
+
+
+def _same(a: Int, b: Int, n: Int) -> Bool:
+    var x = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
+    var y = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b)
+    for k in range(n):
+        if x[unsafe_offset=k] != y[unsafe_offset=k]:
+            return False
+    return True
 
 
 @always_inline
