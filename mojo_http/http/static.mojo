@@ -63,9 +63,11 @@ bytes, only what was found.
 
 The body goes out through `Response.send_shared` from the cached copy, or
 `Response.send_file` from the disk; either works the same over HTTP/1.1,
-HTTP/2 and TLS. An HTTP/2 stream copies its DATA from the cached copy as
-it goes (it holds a reference: a file replaced meanwhile doesn't disturb
-it), HTTP/1.1 64 kB at a time. A file from the disk is read (`pread`)
+HTTP/2 and TLS. An HTTP/2 stream takes its DATA from the cached copy as it
+goes (it holds a reference: a file replaced meanwhile doesn't disturb it),
+HTTP/1.1 64 kB at a time. Over TLS the records are sealed straight from
+the cached copy; in the clear HTTP/2 copies a frame's payload into its
+output, HTTP/1.1 sends from the copy. A file from the disk is read (`pread`)
 straight into the connection's (an HTTP/2 stream's) buffer, at most 64 kB
 at a time and only once there's room, so a response holds at most one
 buffer of its file. A read from a cold disk blocks the worker while it
@@ -442,7 +444,7 @@ struct _Cache(Movable):
         while end > 0:
             var child_end = end
             end -= 1
-            while end > 0 and p[end] != UInt8(47):  # back to the previous "/"
+            while end > 0 and p[unsafe_offset=end] != UInt8(47):  # back to the previous "/"
                 end -= 1
             var dir = path[byte = 0 : max(end, 1)]
             var known = False
@@ -464,7 +466,7 @@ struct _Cache(Movable):
             # Above the root (a proper prefix of it): the next entry only.
             var above = end < rl and path.byte_length() > rl and self.root == path[byte = 0 : rl]
             if above:
-                var from_ = end + 1 if end > 0 or p[0] == UInt8(47) else end
+                var from_ = end + 1 if end > 0 or p[unsafe_offset=0] == UInt8(47) else end
                 self.only.append(String(path[byte = from_ : child_end]))
             else:
                 self.only.append(String())
@@ -607,12 +609,12 @@ struct _Cache(Movable):
         var t = req.target()
         var pl = prefix.byte_length() - 1
         var tp = t.unsafe_ptr()
-        if t.byte_length() > 0 and tp[0] == UInt8(47):  # "/"
+        if t.byte_length() > 0 and tp[unsafe_offset=0] == UInt8(47):  # "/"
             if t.byte_length() < pl:
                 return 0
             var pp = prefix.unsafe_ptr()
             for k in range(pl):
-                if tp[k] != pp[k]:
+                if tp[unsafe_offset=k] != pp[unsafe_offset=k]:
                     return 0
         var path = req.path()
         if not _under(path, prefix):

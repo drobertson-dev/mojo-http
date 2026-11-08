@@ -92,7 +92,8 @@ from mojo_http.http.server import (
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws_unaccepted
-from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
+from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE, TcpTransport
+from mojo_http.tls.session import tls_record_room, tls_send_pieces
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
@@ -168,6 +169,9 @@ comptime _CONN_WINDOW = 1 << 24
 per stream and by the body budget instead)."""
 comptime _OUT_HIGH = 256 * 1024
 comptime _COALESCE = 64 * 1024
+comptime _EXT_MIN = 1024
+"""A cached file's DATA payload of at least this much goes out from the
+file over TLS (`ext`); a smaller one is copied (fewer pieces a record)."""
 comptime _STREAM_BUF = 64 * 1024
 comptime _RESET_RING = 128
 """Streams we reset recently: frames still in flight for them are ignored.
@@ -349,6 +353,21 @@ struct H2(Movable):
     var write_ns: Int
     var sent: Int
     """Bytes of output written to the transport so far."""
+    var ext: List[Int]
+    """Over TLS: DATA payloads that stay in their cached file rather than
+    being copied into `out` (`_schedule`), in output order, four Ints each:
+    the payload's position in `out`'s byte stream (`out_gone` counts),
+    address, length, and the block it holds a reference to. `_flush`
+    seals records from `out` and these together (`tls_send_pieces`)."""
+    var ext_head: Int
+    """The first of `ext` still to go (4 Ints each), and how much of it has."""
+    var ext_off: Int
+    var ext_bytes: Int
+    """Bytes in `ext` still to go."""
+    var out_gone: Int
+    """Bytes taken out of `out` so far (the stream `ext`'s positions count)."""
+    var pieces: List[Int]
+    """A record's pieces, (address, length) pairs (`_flush_pieces`)."""
     var flushing: List[Int]
     """Contexts of streams whose response is complete but not yet written
     (END_STREAM is in the output buffer), and, after each, the `sent`
@@ -369,6 +388,12 @@ struct H2(Movable):
         for i in range(_SLOTS - 1, -1, -1):
             self.free_slots.append(i)
         self.sent = 0
+        self.ext = List[Int]()
+        self.ext_head = 0
+        self.ext_off = 0
+        self.ext_bytes = 0
+        self.out_gone = 0
+        self.pieces = List[Int]()
         self.flushing = List[Int]()
         self.fields = List[Int](capacity=4 * 32)
         self.scratch = ByteBuf(1024)
@@ -523,6 +548,7 @@ def _h2_new(ca: Int) -> Int:
 @no_inline
 def _h2_free(h: H2Ptr):
     _unflushed(h)
+    _ext_clear(h)
     for i in range(_SLOTS):
         var s = _slot(h, i)
         if s[].state != _FREE:
@@ -770,7 +796,7 @@ def _close_slot(h: H2Ptr, i: Int):
         # Answered before the request finished arriving: ask the peer to
         # stop sending it (RFC 9113 8.1).
         _reset_live(h, s[].id, NO_ERROR)
-    var queued = _c(h)[].out.readable()
+    var queued = _pending(h)
     if queued > 0:
         h[].flushing.append(s[].ctx)
         h[].flushing.append(h[].sent + queued)
@@ -1829,7 +1855,7 @@ def _frames(h: H2Ptr) -> Bool:
         c[].inbuf.consume(PREFACE_LEN)
         h[].preface_done = True
         progress = True
-    while h[].closing != _ABORTING and c[].out.readable() < _OUT_HIGH:
+    while h[].closing != _ABORTING and _pending(h) < _OUT_HIGH:
         var avail = c[].inbuf.readable()
         if avail < FRAME_HEADER:
             break
@@ -1856,7 +1882,7 @@ def _frame_ready(h: H2Ptr) -> Bool:
 
 @always_inline
 def _can_read(h: H2Ptr) -> Bool:
-    return h[].closing != _ABORTING and not h[].peer_eof and _c(h)[].out.readable() < _OUT_HIGH
+    return h[].closing != _ABORTING and not h[].peer_eof and _pending(h) < _OUT_HIGH
 
 
 def _recv(h: H2Ptr) -> Int:
@@ -1868,16 +1894,125 @@ def _recv(h: H2Ptr) -> Int:
     return n
 
 
+@always_inline
+def _pending(h: H2Ptr) -> Int:
+    """Output not yet written: `out`'s and `ext`'s."""
+    return _c(h)[].out.readable() + h[].ext_bytes
+
+
+def _ext_add(h: H2Ptr, addr: Int, n: Int, block: Int):
+    """A DATA payload of `n` bytes at `addr` (in `block`, retained) goes
+    after what's in `out` now, from where it is."""
+    shared_retain(block)
+    h[].ext.append(h[].out_gone + _c(h)[].out.readable())
+    h[].ext.append(addr)
+    h[].ext.append(n)
+    h[].ext.append(block)
+    h[].ext_bytes += n
+
+
+def _ext_clear(h: H2Ptr):
+    var k = h[].ext_head
+    while k < len(h[].ext):
+        shared_release(h[].ext[k + 3])
+        k += 4
+    h[].ext.clear()
+    h[].ext_head = 0
+    h[].ext_off = 0
+    h[].ext_bytes = 0
+
+
+comptime _MAX_PIECES = 32
+"""Pieces in one record at most (`_flush_pieces`)."""
+
+
+def _flush_pieces(h: H2Ptr) -> Int:
+    """Over TLS, while `ext` has payloads to go: records of up to a
+    record's room each, sealed from `out`'s bytes and the payloads
+    together in output order (frame headers and all), so a cached file's
+    bytes are encrypted straight from it. 1 once `ext` is empty (what's
+    left in `out` then goes as usual), WANT_READ/WANT_WRITE, or an error."""
+    var c = _c(h)
+    var room = tls_record_room(c[].tx_state)
+    while h[].ext_head < len(h[].ext):
+        h[].pieces.clear()
+        var total = 0
+        var used = 0  # of `out`'s bytes, into this record
+        var k = h[].ext_head
+        var eo = h[].ext_off
+        var avail = c[].out.readable()
+        while total < room and len(h[].pieces) < 2 * _MAX_PIECES:
+            var before: Int
+            if k < len(h[].ext):
+                before = h[].ext[k] - (h[].out_gone + used)
+            else:
+                before = avail - used
+                if before == 0:
+                    break
+            if before > 0:
+                var take = min(before, room - total)
+                h[].pieces.append(c[].out.read_ptr() + used)
+                h[].pieces.append(take)
+                used += take
+                total += take
+                continue
+            var left = h[].ext[k + 2] - eo
+            var take = min(left, room - total)
+            h[].pieces.append(h[].ext[k + 1] + eo)
+            h[].pieces.append(take)
+            total += take
+            if take == left:
+                k += 4
+                eo = 0
+            else:
+                eo += take
+        var r = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
+        if r < 0:
+            _written(h)
+            return r
+        # The record is taken: what went into it is gone.
+        c[].out.consume(used)
+        h[].out_gone += used
+        var j = h[].ext_head
+        while j < k:
+            h[].ext_bytes -= h[].ext[j + 2] - (h[].ext_off if j == h[].ext_head else 0)
+            shared_release(h[].ext[j + 3])
+            j += 4
+        if k < len(h[].ext):
+            h[].ext_bytes -= eo - (h[].ext_off if k == h[].ext_head else 0)
+        h[].ext_head = k
+        h[].ext_off = eo
+        h[].sent += total
+        h[].write_since = -1
+    h[].ext.clear()
+    h[].ext_head = 0
+    h[].ext_off = 0
+    return 1
+
+
 def _flush(h: H2Ptr) -> Int:
     """Send the output buffer: 1 when it's empty, WANT_READ/WANT_WRITE, or
     an error code."""
     var c = _c(h)
+    if h[].ext_bytes > 0:
+        var r = _flush_pieces(h)
+        if r != 1:
+            return r
     while c[].out.readable() > 0:
-        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].out.read_ptr(), c[].out.readable())
+        var n: Int
+        if c[].tls == 0:
+            # Plain TCP: on io_uring the buffer itself becomes the send
+            # queue when that's empty (no copy), and `out` gets the
+            # queue's old storage.
+            n = TcpTransport.send_buf(c[].src, c[].gen, c[].out)
+        else:
+            n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].out.read_ptr(), c[].out.readable())
+            if n > 0:
+                c[].out.consume(n)
+                h[].out_gone += n
         if n < 0:
             _written(h)
             return n
-        c[].out.consume(n)
         h[].sent += n
         h[].write_since = -1
     _written(h)
@@ -1887,6 +2022,7 @@ def _flush(h: H2Ptr) -> Int:
 def _lost(h: H2Ptr):
     """The transport failed (or the peer stopped reading): no more I/O."""
     _c(h)[].out.clear()
+    _ext_clear(h)
     _unflushed(h)
     h[].lost = True
     _abort_all(h)
@@ -1978,7 +2114,7 @@ def _schedule(h: H2Ptr) -> Bool:
     while not full:
         var sent = False
         for k in range(n):
-            if out[].readable() >= _COALESCE:
+            if out[].readable() + h[].ext_bytes >= _COALESCE:
                 full = True
                 break
             var i = h[].active[(h[].rr + k) % n]
@@ -2005,7 +2141,17 @@ def _schedule(h: H2Ptr) -> Bool:
                     s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
                 continue
             var last: Bool
-            if from_file:
+            if from_file and s[].mem_block != 0 and _c(h)[].tls != 0 and m >= _EXT_MIN:
+                # Over TLS: the header here, the payload left where it is
+                # (`ext`), sealed straight from the cached file at `_flush`.
+                last = s[].end_pending and m == pending and sc[].resp_body.readable() == 0
+                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
+                _ext_add(h, shared_bytes(s[].mem_block) + s[].file_off, m, s[].mem_block)
+                s[].file_off += m
+                s[].file_left -= m
+                if s[].file_left == 0:
+                    _drop_file(s)
+            elif from_file:
                 # Read the frame's payload straight into the output, after
                 # room for its header, then write the header for what came.
                 out[].reserve(9 + m)
@@ -2561,7 +2707,7 @@ def _on_timer(h: H2Ptr):
 def _finished(h: H2Ptr) -> Bool:
     if h[].closing == _RUNNING:
         return False
-    var out_done = _c(h)[].out.readable() == 0 or h[].lost
+    var out_done = _pending(h) == 0 or h[].lost
     for k in range(len(h[].active)):
         var s = _slot(h, h[].active[k])
         if s[].state != _FREE and (h[].closing == _DRAINING or s[].producing):
@@ -2642,7 +2788,7 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
         if _schedule(h):
             progress = True
         _sweep(h)
-        if c[].out.readable() > 0 and not h[].lost and (got <= 0 or c[].out.readable() >= _COALESCE):
+        if _pending(h) > 0 and not h[].lost and (got <= 0 or _pending(h) >= _COALESCE):
             var r = _flush(h)
             if r == 1:
                 progress = True

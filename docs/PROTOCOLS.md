@@ -858,6 +858,9 @@ passes everything else to the wrapped application.
   one more for a twin. A miss costs the `realpath` and the read. Requests and HTTP/2 streams hold references to
   the copy they send, so a replacement never disturbs a response under
   way.
-- **Reading:** a cached copy is copied into the output (HTTP/2: each DATA
-  frame as it goes); a larger file is read with `pread`, 64 KiB at a time.
+- **Reading:** a cached copy goes out from where it is: over TLS its records
+  are sealed straight from it (HTTP/2: DATA frame headers and payloads
+  sealed together, `seal_gather`); in the clear HTTP/1.1 sends from it and
+  HTTP/2 copies each DATA frame's payload into its output. A larger file is
+  read with `pread`, 64 KiB at a time.
   No `sendfile` yet.

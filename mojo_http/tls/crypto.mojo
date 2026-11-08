@@ -129,6 +129,72 @@ def aead_seal_scatter(
     return result
 
 
+# Streaming AEAD (EVP_CIPHER): a record sealed from several pieces in one
+# pass (`RecordKeys.seal_gather`). The one-shot EVP_AEAD calls above take
+# their plaintext in one piece.
+
+comptime EVP_CTRL_AEAD_GET_TAG = 0x10
+
+
+def cipher_aes_128_gcm() -> Int:
+    return external_call["EVP_aes_128_gcm", Int]()
+
+
+def cipher_aes_256_gcm() -> Int:
+    return external_call["EVP_aes_256_gcm", Int]()
+
+
+def cipher_chacha20_poly1305() -> Int:
+    return external_call["EVP_chacha20_poly1305", Int]()
+
+
+def cipher_ctx_new(cipher: Int, key: Int) -> Int:
+    """An encrypting context for `cipher` with `key` (12-byte nonces, set
+    per record by `cipher_ctx_nonce`), or 0."""
+    var ctx = external_call["EVP_CIPHER_CTX_new", Int]()
+    if ctx == 0:
+        return 0
+    if external_call["EVP_EncryptInit_ex", c_int](ctx, cipher, 0, key, 0) != 1:
+        cipher_ctx_free(ctx)
+        return 0
+    return ctx
+
+
+def cipher_ctx_free(ctx: Int):
+    if ctx != 0:
+        external_call["EVP_CIPHER_CTX_free", NoneType](ctx)
+
+
+def cipher_ctx_nonce(ctx: Int, nonce: Int) -> Bool:
+    """Start a message under `nonce` (the key kept)."""
+    return external_call["EVP_EncryptInit_ex", c_int](ctx, 0, 0, 0, nonce) == 1
+
+
+def cipher_ctx_update(ctx: Int, dst: Int, src: Int, n: Int) -> Int:
+    """Encrypt `n` bytes into `dst` (`dst` 0: authenticate them as
+    additional data): how many bytes were written (all of them, for these
+    stream-like AEADs), or -1."""
+    var out_len = c_int(0)
+    var ok = external_call["EVP_EncryptUpdate", c_int](ctx, dst, Int(Pointer(to=out_len)), src, c_int(n))
+    var result = Int(out_len) if ok == 1 else -1
+    _ = out_len
+    return result
+
+
+def cipher_ctx_finish(ctx: Int, dst: Int) -> Int:
+    """End the message: what's left of the ciphertext (nothing, for these)
+    then the 16-byte tag, at `dst`: how many bytes in all, or -1."""
+    var out_len = c_int(0)
+    var ok = external_call["EVP_EncryptFinal_ex", c_int](ctx, dst, Int(Pointer(to=out_len)))
+    var n = Int(out_len)
+    _ = out_len
+    if ok != 1:
+        return -1
+    if external_call["EVP_CIPHER_CTX_ctrl", c_int](ctx, c_int(EVP_CTRL_AEAD_GET_TAG), c_int(AEAD_TAG_LEN), dst + n) != 1:
+        return -1
+    return n + AEAD_TAG_LEN
+
+
 def aead_open(
     ctx: Int, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
 ) -> Int:

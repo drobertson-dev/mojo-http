@@ -13,6 +13,8 @@ steady state, the connection's setup excluded. Workloads, GET
 
     h1          HTTP/1.1, one request at a time
     h1-pipe     HTTP/1.1, 16 pipelined at a time
+    h1-async    HTTP/1.1, GET /delay/1 (an async handler that sleeps 1 ms:
+                the async profile's shape)
     h2c         HTTP/2 by prior knowledge, one stream at a time
     h2c-32      HTTP/2, 32 streams at a time
     h2-tls      HTTP/2 over TLS, one stream at a time
@@ -83,6 +85,8 @@ def requests_for(kind):
     """(path, extra fields, the body expected) for each request, in turn."""
     if kind == "baseline":
         return [(PATH, [], b"2")]
+    if kind == "delay":
+        return [(b"/delay/1", [], b"1")]
     out = []
     for name, twin in (("style.css", "style.css.br"), ("logo.webp", "logo.webp"), ("app.js", "app.js.br")):
         with open(os.path.join(STATIC, twin), "rb") as f:
@@ -378,6 +382,7 @@ def h3_client(port, kind):
 WORKLOADS = {  # name: server mode, client, requests in flight, request set
     "h1": ("plain", lambda port, kind: H1(port, kind), 1, "baseline"),
     "h1-pipe": ("plain", lambda port, kind: H1(port, kind), 16, "baseline"),
+    "h1-async": ("plain", lambda port, kind: H1(port, kind), 1, "delay"),
     "h2c": ("plain", lambda port, kind: H2(port, False, kind), 1, "baseline"),
     "h2c-32": ("plain", lambda port, kind: H2(port, False, kind), 32, "baseline"),
     "h2-tls": ("h2", lambda port, kind: H2(port, True, kind), 1, "baseline"),

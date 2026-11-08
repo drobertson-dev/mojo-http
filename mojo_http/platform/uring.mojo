@@ -343,7 +343,7 @@ struct Uring(Movable):
         _release(self.sq_tail, self.tail)
         self.enters += 1
         var flags = ENTER_GETEVENTS if self.deferred else 0
-        var took = 0
+        var took: Int
         while True:
             var r = external_call["syscall", Int, num_fixed_args=1](Int(SYS_IO_URING_ENTER), self.fd, self.queued, Int(0), flags, Int(0), Int(0))
             if r >= 0:

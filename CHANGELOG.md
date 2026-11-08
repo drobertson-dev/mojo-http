@@ -17,6 +17,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (`ServerConfig.io_uring`, `MOJO_HTTP_IO_URING=0` to turn it off). On a
   32-core x86-64 box under HttpArena's driver: baseline +9%, WebSocket
   echo +6 to 9%, pipelined +4%, connection churn (limited-conn) -2%.
+  A connection's output (8 KiB or more) is handed to the send queue whole,
+  swapped for the queue's empty storage, rather than copied into it:
+  json-h2c +6 to 13%.
 - IPv4 and IPv6 (`::` takes both families). The peer's address of
   either family reaches `Request.peer_host`, the access log, the proxy
   trust lists (`fd00::/8`) and the ASGI `client`.
@@ -36,6 +39,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   ways; `Response.header_bytes` sends bytes (the ASGI bridge's
   `asgi.header_bytes`).
 - Keep-alive, and pipelined responses coalesced into one write.
+- A large piece of a response (`Response.send` of 2 KiB or more,
+  unchunked; a cached file's bytes) goes out from where it is, after the
+  head, rather than through a copy: over TLS and io_uring its records are
+  sealed straight from the caller's memory.
 - `100-continue`, streamed responses, and lingering close.
 - Idle, request, write, body-idle and body-deadline timeouts.
 
@@ -143,7 +150,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Over io_uring, records are sealed straight into the connection's send
   queue (AWS-LC's `seal_scatter`, the content type sealed from its own
   byte) instead of in a buffer of their own and then copied: static files
-  over HTTP/1.1 and TLS +7.5% on the 32-core box.
+  over HTTP/1.1 and TLS +7.5% on the 32-core box. A cached file's bytes
+  are sealed from the cache itself, with the frame headers (HTTP/2) or the
+  head (HTTP/1.1) before them in the same record, in one pass (a streaming
+  AEAD context, `seal_gather`): static-h2 +13 to 16%.
 - Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients;
   client certificates and reload with `pixi run mtls-check` (OpenSSL,
   Python's ssl, curl, aioquic).

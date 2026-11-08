@@ -95,7 +95,7 @@ from mojo_http.quic.token import TOKEN_KEY_LEN
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
 from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
+from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_record_room, tls_reload, tls_send_pieces
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -601,6 +601,10 @@ struct Conn(Movable):
     """`Response.content_length` (-1: not declared)."""
     var file_got: Int
     """The bytes `Response.send_file` read for the write in progress."""
+    var ext_data: Int
+    var ext_left: Int
+    """A send's bytes still to go straight from the caller's memory, after
+    `stream_out` (`_h1_send_step`): a large piece isn't copied there."""
     var compress_level: Int
     """`Request.compress_response`'s level for this response (0: none)."""
     var compress_min: Int
@@ -696,6 +700,8 @@ struct Conn(Movable):
         self.after_write = False
         self.declared_len = -1
         self.file_got = 0
+        self.ext_data = 0
+        self.ext_left = 0
         self.compress_level = 0
         self.compress_min = 0
         self.zstream = False
@@ -1771,9 +1777,15 @@ def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
         var left = b[].readable()
         if left == 0:
             return 1
-        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b[].read_ptr(), left)
+        var n: Int
+        if c[].tls == 0:
+            n = TcpTransport.send_buf(c[].src, c[].gen, b[])  # takes what it sends out of b
+        else:
+            n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b[].read_ptr(), left)
+            if n > 0:
+                b[].consume(n)
         if n >= 0:
-            b[].consume(n)
+            pass
         elif n == WANT_WRITE:
             return io_begin_wait[True](c[].src, c[].deadline)
         elif n == WANT_READ:
@@ -1829,6 +1841,7 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
             if not quiet and c[].resp_body.readable() + max(m, 0) > c[].declared_len:
                 return ERR_TOO_LARGE
         c[].stream_out.clear()
+        c[].ext_left = 0
         if not c[].head_out:
             # An async handler's first send: the head goes first. A file
             # starting the body isn't compressed (`compress.mojo`).
@@ -1866,6 +1879,16 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
             if c[].declared_len >= 0 and c[].resp_bytes + m > c[].declared_len:
                 c[].stream_out.clear()
                 return ERR_TOO_LARGE
+            if fd < 0 and m >= _DIRECT_MIN and not c[].stream_chunked:
+                # Sent from where it is, after what's in stream_out: the
+                # caller's memory stays put until the send returns (it
+                # awaits it), so a large piece isn't copied first (over TLS
+                # and io_uring its records are sealed straight from it).
+                c[].ext_data = data
+                c[].ext_left = m
+                c[].resp_bytes += m
+                c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+                return _send_ext(c)
             if c[].stream_chunked:
                 c[].stream_out.append_hex(m)
                 c[].stream_out.append_str("\r\n")
@@ -1886,10 +1909,71 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
                 c[].stream_out.append_str("\r\n")
             c[].resp_bytes += m
         c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    if c[].ext_left > 0:
+        return _send_ext(c)  # resumed: stream_out, then the caller's bytes
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
     if r == 1:
         return 0 if fd < 0 else c[].file_got
     return r
+
+
+comptime _DIRECT_MIN = 2048
+"""A send of at least this much (unchunked) goes from the caller's memory
+rather than through `stream_out`: below it, one write (one TLS record) for
+the head and the bytes is worth the copy."""
+
+
+def _send_ext(c: ConnPtr) -> Int:
+    """`stream_out`, then the caller's bytes (`ext_data`): 0 when all are
+    sent, IO_PENDING, or an error code. Over TLS the records are sealed
+    from both together (`tls_send_pieces`), the head and the start of the
+    body in one record as when they were copied together: a record of its
+    own for the head costs the client a record more a response."""
+    if c[].tls != 0:
+        var pieces = Array[Int, 4](fill=0)
+        while c[].stream_out.readable() > 0 or c[].ext_left > 0:
+            var room = tls_record_room(c[].tx_state)
+            var a = min(c[].stream_out.readable(), room)
+            var b = min(c[].ext_left, room - a)
+            pieces[0] = c[].stream_out.read_ptr()
+            pieces[1] = a
+            pieces[2] = c[].ext_data
+            pieces[3] = b
+            var n = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(pieces.unsafe_ptr()), 2, a + b)
+            if n >= 0:
+                c[].stream_out.consume(a)
+                c[].ext_data += b
+                c[].ext_left -= b
+            elif n == WANT_WRITE:
+                _ = pieces^
+                return io_begin_wait[True](c[].src, c[].deadline)
+            elif n == WANT_READ:
+                _ = pieces^
+                return io_begin_wait[False](c[].src, c[].deadline)
+            else:
+                c[].ext_left = 0
+                _ = pieces^
+                return n
+        _ = pieces^
+        return 0
+    var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
+    if r != 1:
+        if r < 0 and r != IO_PENDING:
+            c[].ext_left = 0
+        return r
+    while c[].ext_left > 0:
+        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].ext_data, c[].ext_left)
+        if n >= 0:
+            c[].ext_data += n
+            c[].ext_left -= n
+        elif n == WANT_WRITE:
+            return io_begin_wait[True](c[].src, c[].deadline)
+        elif n == WANT_READ:
+            return io_begin_wait[False](c[].src, c[].deadline)
+        else:
+            c[].ext_left = 0
+            return n
+    return 0
 
 
 comptime _NO_LIMIT = 1 << 62

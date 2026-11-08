@@ -17,7 +17,7 @@ comptime _PAIRS = "0001020304050607080910111213141516171819202122232425262728293
 @always_inline
 def _put_pair(at: Int, r: Int):
     """The two digits of `r` (0-99) at `at`."""
-    var src = Int(_PAIRS.unsafe_ptr()) + 2 * r
+    var src = Int(_PAIRS.ptr()) + 2 * r
     Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)[]
     Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at + 1)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src + 1)[]
 

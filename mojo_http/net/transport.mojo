@@ -16,6 +16,7 @@ calls of about half a microsecond.
 
 from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
 from mojo_http.runtime.executor import exec_at
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.runtime.io import ERR_CLOSED, errno_code, src_at
 
 from .tcp import TcpStream
@@ -144,11 +145,29 @@ struct TcpTransport(Transport):
         return WANT_WRITE if r == -1 else r
 
     @staticmethod
-    def send_commit(src: Int, gen: Int, unused: Int):
-        """After `send_room`: all but the last `unused` bytes are written;
-        send them."""
+    def send_commit(src: Int, gen: Int, used: Int):
+        """After `send_room`: the first `used` bytes are written; send
+        them."""
         var s = src_at(src)
-        exec_at(s[].executor)[].io.uring_tx_commit(src, unused)
+        exec_at(s[].executor)[].io.uring_tx_commit(src, used)
+
+    @staticmethod
+    def send_buf(src: Int, gen: Int, mut buf: ByteBuf) -> Int:
+        """Send a buffer's unread bytes, taking what's taken out of it: on
+        io_uring by swapping it for the empty send queue when nothing is
+        queued (no copy: `buf` comes back empty, with the queue's old
+        storage), else by copying as `send` does. How many bytes,
+        `WANT_WRITE`, or an error code."""
+        var s = src_at(src)
+        if s[].gen != gen or not s[].open:
+            return ERR_CLOSED
+        if s[].uring:
+            var r = exec_at(s[].executor)[].io.uring_send_buf(src, buf)
+            return WANT_WRITE if r == -1 else r
+        var k = TcpTransport.send(src, gen, 0, buf.read_ptr(), buf.readable())
+        if k > 0:
+            buf.consume(k)
+        return k
 
     @staticmethod
     def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:

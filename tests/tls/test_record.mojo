@@ -91,6 +91,56 @@ def test_seal_to_matches_seal() raises:
         _ = content^
 
 
+def test_seal_gather_matches_seal() raises:
+    # A record sealed from pieces in one pass (EVP_CIPHER, streaming) is the
+    # record `seal` makes from the same bytes copied together: every suite,
+    # pieces split anywhere (empty ones too), and the sequence numbers
+    # advance alike, so the two can follow each other on one connection.
+    for id in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]:
+        var a = keys_for(id)
+        var b = keys_for(id)
+        var content = List[UInt8](length=MAX_PLAINTEXT, fill=0)
+        for i in range(MAX_PLAINTEXT):
+            content[i] = UInt8((i * 13 + 5) & 0xFF)
+        var base = Int(content.unsafe_ptr())
+        for n in [0, 1, 9, 100, 16393 - 9, MAX_PLAINTEXT]:
+            for cut in [0, 1, 9, n // 2, n]:
+                var c1 = min(cut, n)
+                var pieces = List[Int]()
+                pieces.append(base)
+                pieces.append(c1)
+                pieces.append(base + c1)
+                pieces.append(0)  # an empty piece
+                pieces.append(base + c1)
+                pieces.append(n - c1)
+                var buf = ByteBuf(64)
+                assert_true(a.seal(buf, CT_APPLICATION_DATA, base, n))
+                var out = List[UInt8](length=sealed_len(n) + 4, fill=0xEE)
+                assert_true(b.seal_gather(Int(out.unsafe_ptr()), CT_APPLICATION_DATA, Int(pieces.unsafe_ptr()), 3, n))
+                var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=buf.read_ptr())
+                var same = buf.readable() == sealed_len(n)
+                for i in range(sealed_len(n)):
+                    if p[unsafe_offset=i] != out[i]:
+                        same = False
+                assert_true(same, String("suite ", id, " n ", n, " cut ", cut))
+                assert_equal(out[sealed_len(n)], UInt8(0xEE))
+                # And a one-shot seal after it, on the same keys, still matches.
+                var buf2 = ByteBuf(64)
+                var out2 = List[UInt8](length=sealed_len(5), fill=0)
+                assert_true(a.seal(buf2, CT_HANDSHAKE, base, 5))
+                assert_true(b.seal_to(Int(out2.unsafe_ptr()), CT_HANDSHAKE, base, 5))
+                var q = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=buf2.read_ptr())
+                for i in range(sealed_len(5)):
+                    assert_equal(q[unsafe_offset=i], out2[i])
+                _ = buf^
+                _ = buf2^
+                _ = out^
+                _ = out2^
+                _ = pieces^
+        assert_equal(a.seq, b.seq)
+        _ = content^
+
+
 def test_sequence_numbers_advance() raises:
     # The same content sealed twice gives different records, and they open
     # only in order.

@@ -10,8 +10,32 @@ the connection's own buffers.
 
 from mojo_http.http.buffer import ByteBuf
 
-from .crypto import AEAD_TAG_LEN, aead_free, aead_new, aead_open, aead_seal, aead_seal_scatter, wipe
-from .keys import IV_LEN, MAX_HASH, Suite, traffic_key_iv
+from .crypto import (
+    AEAD_TAG_LEN,
+    aead_free,
+    aead_new,
+    aead_open,
+    aead_seal,
+    aead_seal_scatter,
+    cipher_aes_128_gcm,
+    cipher_aes_256_gcm,
+    cipher_chacha20_poly1305,
+    cipher_ctx_finish,
+    cipher_ctx_free,
+    cipher_ctx_new,
+    cipher_ctx_nonce,
+    cipher_ctx_update,
+    wipe,
+)
+from .keys import (
+    IV_LEN,
+    MAX_HASH,
+    Suite,
+    TLS_AES_128_GCM_SHA256,
+    TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256,
+    traffic_key_iv,
+)
 
 comptime CT_CHANGE_CIPHER_SPEC = 20
 comptime CT_ALERT = 21
@@ -56,28 +80,38 @@ struct RecordKeys(Movable):
     var _ctx: Int
     var iv: Array[UInt8, IV_LEN]
     var seq: UInt64
+    var _cctx: Int
+    """The streaming context `seal_gather` uses, made at its first call
+    (0 until then: most connections never need it)."""
+    var _key: Array[UInt8, 32]
+    var _suite: Int
 
     def __init__(out self):
         self._ctx = 0
         self.iv = Array[UInt8, IV_LEN](fill=0)
         self.seq = 0
+        self._cctx = 0
+        self._key = Array[UInt8, 32](fill=0)
+        self._suite = 0
 
     def __deinit__(deinit self):
         aead_free(self._ctx)
+        cipher_ctx_free(self._cctx)
         wipe(Int(self.iv.unsafe_ptr()), IV_LEN)
+        wipe(Int(self._key.unsafe_ptr()), 32)
 
     def active(self) -> Bool:
         return self._ctx != 0
 
     def set(mut self, s: Suite, traffic_secret: Int) -> Bool:
         """Switch to the keys for a traffic secret; the sequence restarts."""
-        var key = Array[UInt8, 32](fill=0)
-        var k = Int(key.unsafe_ptr())
+        var k = Int(self._key.unsafe_ptr())
         var ok = traffic_key_iv(s, traffic_secret, k, Int(self.iv.unsafe_ptr()))
         aead_free(self._ctx)
         self._ctx = aead_new(s.aead, k, s.key_len) if ok else 0
-        wipe(k, 32)
-        _ = key^
+        cipher_ctx_free(self._cctx)  # the old key's
+        self._cctx = 0
+        self._suite = s.id
         self.seq = 0
         return self._ctx != 0
 
@@ -149,6 +183,62 @@ struct RecordKeys(Movable):
         )
         _ = nonce^
         if tag_len != 1 + AEAD_TAG_LEN:
+            return False
+        self.seq += 1
+        return True
+
+    def seal_gather(mut self, dst: Int, content_type: Int, pieces: Int, count: Int, n: Int) -> Bool:
+        """One protected record at `dst` (room for `sealed_len(n)`) whose
+        content is `count` pieces, (address, length) Int pairs at `pieces`,
+        `n` bytes in all (at most MAX_PLAINTEXT): sealed from where they are
+        in one pass (a frame's header from one buffer, its payload from a
+        cached file), as `seal` would seal them copied together. False if it
+        can't (nothing is consumed)."""
+        if n > MAX_PLAINTEXT or self.seq == ~UInt64(0) or self._ctx == 0:
+            return False
+        if self._cctx == 0:
+            var cipher: Int
+            if self._suite == TLS_AES_128_GCM_SHA256:
+                cipher = cipher_aes_128_gcm()
+            elif self._suite == TLS_AES_256_GCM_SHA384:
+                cipher = cipher_aes_256_gcm()
+            elif self._suite == TLS_CHACHA20_POLY1305_SHA256:
+                cipher = cipher_chacha20_poly1305()
+            else:
+                return False
+            self._cctx = cipher_ctx_new(cipher, Int(self._key.unsafe_ptr()))
+            if self._cctx == 0:
+                return False
+        var length = n + 1 + AEAD_TAG_LEN
+        var h = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+        h[unsafe_offset=0] = UInt8(CT_APPLICATION_DATA)
+        h[unsafe_offset=1] = 0x03
+        h[unsafe_offset=2] = 0x03
+        h[unsafe_offset=3] = UInt8((length >> 8) & 0xFF)
+        h[unsafe_offset=4] = UInt8(length & 0xFF)
+        var nonce = Array[UInt8, IV_LEN + 1](fill=0)
+        self._nonce(Int(nonce.unsafe_ptr()))
+        nonce[IV_LEN] = UInt8(content_type)
+        var ok = cipher_ctx_nonce(self._cctx, Int(nonce.unsafe_ptr()))
+        ok = ok and cipher_ctx_update(self._cctx, 0, dst, HEADER_LEN) >= 0
+        var w = dst + HEADER_LEN
+        var p = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=pieces)
+        var total = 0
+        for k in range(count):
+            if not ok:
+                break
+            var m = p[unsafe_offset=2 * k + 1]
+            var got = cipher_ctx_update(self._cctx, w, p[unsafe_offset=2 * k], m)
+            ok = got == m
+            w += m
+            total += m
+        if ok:
+            ok = total == n and cipher_ctx_update(self._cctx, w, Int(nonce.unsafe_ptr()) + IV_LEN, 1) == 1
+            w += 1
+        if ok:
+            ok = cipher_ctx_finish(self._cctx, w) == AEAD_TAG_LEN
+        _ = nonce^
+        if not ok:
             return False
         self.seq += 1
         return True

@@ -1495,9 +1495,9 @@ struct TlsTransport(Transport):
             var room = TcpTransport.send_room(src, gen, sealed_len(k))
             if room > 0:
                 if t[].write.seal_to(room, CT_APPLICATION_DATA, data, k):
-                    TcpTransport.send_commit(src, gen, 0)
+                    TcpTransport.send_commit(src, gen, sealed_len(k))
                     return k
-                TcpTransport.send_commit(src, gen, sealed_len(k))  # unused
+                TcpTransport.send_commit(src, gen, 0)  # nothing written
             elif room != 0:
                 return room  # WANT_WRITE (call again with the same bytes) or an error
         if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data, k):
@@ -1532,6 +1532,61 @@ struct TlsTransport(Transport):
         if t[].alpn_len == 2 and t[].alpn[0] == UInt8(ord("h")) and t[].alpn[1] == UInt8(ord("2")):
             return PROTO_H2
         return PROTO_HTTP11 if t[].alpn_len > 0 else PROTO_UNKNOWN
+
+
+def tls_record_room(state: Int) -> Int:
+    """The most content one record carries on this session (`send`'s and
+    `tls_send_pieces`'s limit)."""
+    var t = _tls(state)
+    return TlsConfigPtr(unsafe_from_address=t[].config)[].max_fragment
+
+
+def tls_send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: Int) -> Int:
+    """`TlsTransport.send` of one record whose content is `count` pieces,
+    (address, length) Int pairs at `pieces`, `n` bytes in all (at most
+    `tls_record_room`): sealed from where they are (`seal_gather`), into the
+    connection's send queue on io_uring. `n` once the record is taken,
+    WANT_WRITE (call again with the same pieces), WANT_READ, or an error."""
+    var t = _tls(state)
+    if t[].state == _FAILED:
+        return ERR_TLS
+    if t[].pending > 0:
+        # The record for these bytes is already in tx.
+        var r = _flush(src, gen, t)
+        if r != 1:
+            return r
+        var k = t[].pending
+        t[].pending = 0
+        return k
+    if t[].state != _OPEN and t[].state != _PEER_CLOSED:
+        return WANT_READ  # the handshake isn't done; reading drives it
+    if t[].sent_close:
+        return ERR_TLS
+    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    if n > cfg[].max_fragment:
+        return ERR_TLS
+    if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
+        return ERR_TLS  # a fresh key before this one is used up
+    if t[].tx.readable() == 0:
+        var room = TcpTransport.send_room(src, gen, sealed_len(n))
+        if room > 0:
+            if t[].write.seal_gather(room, CT_APPLICATION_DATA, pieces, count, n):
+                TcpTransport.send_commit(src, gen, sealed_len(n))
+                return n
+            TcpTransport.send_commit(src, gen, 0)
+            return ERR_TLS
+        elif room != 0:
+            return room  # WANT_WRITE or an error
+    t[].tx.reserve(sealed_len(n))
+    if not t[].write.seal_gather(t[].tx.write_ptr(), CT_APPLICATION_DATA, pieces, count, n):
+        return ERR_TLS
+    t[].tx.commit(sealed_len(n))
+    t[].pending = n
+    var r = _flush(src, gen, t)
+    if r != 1:
+        return r  # WANT_WRITE: the record waits in tx; call again with the same pieces
+    t[].pending = 0
+    return n
 
 
 def tls_alpn(state: Int) -> String:

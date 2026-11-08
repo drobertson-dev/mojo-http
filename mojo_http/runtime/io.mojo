@@ -57,6 +57,7 @@ from std.os import abort
 from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget
 
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
@@ -132,8 +133,9 @@ struct IoSource(Movable):
     """1 while the stream goes on; 0 at end of input; an error code."""
     var tx_op: Int
     """The send in flight (its op index + 1), or 0."""
-    var tx_pend: List[UInt8]
-    """Bytes taken by `uring_send`, for the send after the one in flight."""
+    var tx_pend: ByteBuf
+    """Bytes taken by `uring_send` (or a whole buffer swapped in by
+    `uring_send_buf`), for the send after the one in flight."""
     var tx_err: Int
     """0, or the error a send failed with (every later send reports it)."""
     var tx_fin: Bool
@@ -173,7 +175,7 @@ struct IoSource(Movable):
         self.rx_stop = False
         self.rx_end = 1
         self.tx_op = 0
-        self.tx_pend = List[UInt8]()
+        self.tx_pend = ByteBuf(64)
         self.tx_err = 0
         self.tx_fin = False
         self.tx_full = False
@@ -232,6 +234,19 @@ comptime _TX_HIGH = 256 * 1024
 comptime URING_TX_SLACK = 2 * _TX_HIGH
 """How many bytes an io_uring source may take beyond what its socket has:
 the send in flight and the queue behind it (write-behind: module docs)."""
+comptime _SWAP_MIN = 8192
+"""The least `uring_send_buf` swaps in rather than copies. Swapped buffers
+travel (through the send slots, which every connection shares), so the
+writer's next buffer is one another connection last wrote, likely cold.
+Small batches keep the copy, which is cheap, and their own warm buffer
+(pipelined, h2c's baseline and WebSocket echo measured the same either
+way); large ones skip the copy, which is what costs there (json-h2c's
+batches, about 100 KB: +6 to 13%)."""
+comptime _TX_KEEP = _TX_HIGH + 64 * 1024
+"""A send buffer larger than this is let go once sent, not kept for the
+next. Buffers circulate (`uring_send_buf` swaps a connection's output in,
+and gets the queue's old storage back), so a smaller bound would make the
+writer grow a fresh one, copying as it goes, for every batch above it."""
 comptime _LINGER_NS = 10_000_000_000
 """How long a closed source's sends may go on before they're cancelled."""
 comptime _RING_ENTRIES = 4096
@@ -264,14 +279,14 @@ struct IoDriver(Movable):
     0 before, or -1 if the kernel won't."""
     var ring_src: Int
     var ops: List[Int]
-    var op_bufs: List[List[UInt8]]
+    var op_bufs: List[ByteBuf]
     var op_free: List[Int]
     var op_seq: Int
     var ops_live: Int
     var rx_retry: List[Int]
     """Sources whose receive the buffer ring couldn't serve (ENOBUFS):
     queued again before the next submission."""
-    var op_next: List[List[UInt8]]
+    var op_next: List[ByteBuf]
     """A lingering send's queue: what goes after it (by op index)."""
     var lingers: List[Int]
     """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
@@ -308,12 +323,12 @@ struct IoDriver(Movable):
         self.ring = 0
         self.ring_src = 0
         self.ops = List[Int]()
-        self.op_bufs = List[List[UInt8]]()
+        self.op_bufs = List[ByteBuf]()
         self.op_free = List[Int]()
         self.op_seq = 0
         self.ops_live = 0
         self.rx_retry = List[Int]()
-        self.op_next = List[List[UInt8]]()
+        self.op_next = List[ByteBuf]()
         self.lingers = List[Int]()
         self.tx_kick = List[Int]()
         self.turns = 0
@@ -498,8 +513,8 @@ struct IoDriver(Movable):
             i = len(self.ops) // _OP_INTS
             for _ in range(_OP_INTS):
                 self.ops.append(0)
-            self.op_bufs.append(List[UInt8]())
-            self.op_next.append(List[UInt8]())
+            self.op_bufs.append(ByteBuf(64))
+            self.op_next.append(ByteBuf(64))
         self.op_seq += 1
         self.ops[i * _OP_INTS] = kind
         self.ops[i * _OP_INTS + 1] = src
@@ -595,21 +610,41 @@ struct IoDriver(Movable):
         var s = src_at(src)
         if s[].tx_err != 0:
             return s[].tx_err
-        var room = _TX_HIGH - len(s[].tx_pend)
+        var room = _TX_HIGH - s[].tx_pend.readable()
         if room <= 0:
             s[].writable = False
             s[].tx_full = True
             return -1
         var k = min(n, room)
-        var at = len(s[].tx_pend)
-        s[].tx_pend.resize(unsafe_uninit_length=at + k)  # written just below
-        unsafe_memcpy(
-            dest=s[].tx_pend.unsafe_ptr().unsafe_offset(at),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data),
-            count=k,
-        )
+        s[].tx_pend.append(data, k)
         if s[].tx_op == 0:
             self._tx_issue(src)
+        return k
+
+    def uring_send_buf(mut self, src: Int, mut buf: ByteBuf) -> Int:
+        """`uring_send` of a whole buffer's unread bytes, taking them out of
+        it: by swapping it for the empty queue when nothing is queued (no
+        copy; `buf` comes back empty, with that queue's storage), else as
+        `uring_send` (`buf` consumed by what was taken; always for less
+        than _SWAP_MIN or more than _TX_HIGH). How many bytes, an error
+        code, or -1 meaning not yet."""
+        var s = src_at(src)
+        if s[].tx_err != 0:
+            return s[].tx_err
+        var n = buf.readable()
+        if n == 0:
+            return 0
+        if s[].tx_pend.readable() == 0 and n >= _SWAP_MIN and n <= _TX_HIGH:
+            # (A larger buffer goes through the copy, which takes what fits:
+            # the queue stays within _TX_HIGH, as URING_TX_SLACK promises.)
+            swap(s[].tx_pend, buf)
+            buf.clear()
+            if s[].tx_op == 0:
+                self._tx_issue(src)
+            return n
+        var k = self.uring_send(src, buf.read_ptr(), n)
+        if k > 0:
+            buf.consume(k)
         return k
 
     def uring_tx_room(mut self, src: Int, n: Int) -> Int:
@@ -623,27 +658,25 @@ struct IoDriver(Movable):
         var s = src_at(src)
         if s[].tx_err != 0:
             return s[].tx_err
-        var at = len(s[].tx_pend)
-        if at >= _TX_HIGH:
+        if s[].tx_pend.readable() >= _TX_HIGH:
             s[].writable = False
             s[].tx_full = True
             return -1
-        s[].tx_pend.resize(unsafe_uninit_length=at + n)  # the caller writes them
-        return Int(s[].tx_pend.unsafe_ptr()) + at
+        s[].tx_pend.reserve(n)
+        return s[].tx_pend.write_ptr()
 
-    def uring_tx_commit(mut self, src: Int, unused: Int):
-        """After `uring_tx_room`: the last `unused` bytes of the room weren't
-        written (they're dropped); the rest go out."""
+    def uring_tx_commit(mut self, src: Int, used: Int):
+        """After `uring_tx_room`: the first `used` bytes of the room were
+        written; they go out."""
         var s = src_at(src)
-        if unused > 0:
-            s[].tx_pend.resize(unsafe_uninit_length=len(s[].tx_pend) - unused)
+        s[].tx_pend.commit(used)
         if s[].tx_op == 0:
             self._tx_issue(src)
 
     def _tx_issue(mut self, src: Int):
         """The source's queue handed to a send (none in flight)."""
         var s = src_at(src)
-        if len(s[].tx_pend) == 0:
+        if s[].tx_pend.readable() == 0:
             return
         var e = self._sqe()
         if e == 0:
@@ -651,9 +684,9 @@ struct IoDriver(Movable):
             return
         var i = self._op_new(_OP_SEND, src)
         swap(self.op_bufs[i], s[].tx_pend)
-        s[].tx_pend.resize(0, 0)
+        s[].tx_pend.clear()
         ref b = self.op_bufs[i]
-        sqe_set(e, OP_SEND, s[].fd, Int(b.unsafe_ptr()), len(b), self._op_data(i))
+        sqe_set(e, OP_SEND, s[].fd, b.read_ptr(), b.readable(), self._op_data(i))
         sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
         s[].tx_op = i + 1
 
@@ -693,7 +726,7 @@ struct IoDriver(Movable):
         sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, self._op_data(i))
         Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=e + 16)[] = self._op_data(target)
 
-    def _linger_send(mut self, fd: Int, mut bytes: List[UInt8]) -> Bool:
+    def _linger_send(mut self, fd: Int, mut bytes: ByteBuf) -> Bool:
         """A send of `bytes` on a closed source's lingering fd; False if no
         entry was free."""
         var e = self._sqe()
@@ -703,7 +736,7 @@ struct IoDriver(Movable):
         self.ops[i * _OP_INTS + 1] = fd
         swap(self.op_bufs[i], bytes)
         ref b = self.op_bufs[i]
-        sqe_set(e, OP_SEND, fd, Int(b.unsafe_ptr()), len(b), self._op_data(i))
+        sqe_set(e, OP_SEND, fd, b.read_ptr(), b.readable(), self._op_data(i))
         sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
         return True
 
@@ -748,7 +781,7 @@ struct IoDriver(Movable):
         once what's queued is sent (as the kernel queues it behind a socket's
         buffered bytes)."""
         var s = src_at(src)
-        if s[].tx_op == 0 and len(s[].tx_pend) == 0:
+        if s[].tx_op == 0 and s[].tx_pend.readable() == 0:
             _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
         else:
             s[].tx_fin = True
@@ -772,7 +805,7 @@ struct IoDriver(Movable):
             s[].rx_op = 0
             s[].rx_stop = False
         var lingering = False
-        if s[].tx_op != 0 and s[].tx_err == 0 and len(s[].tx_pend) > 0:
+        if s[].tx_op != 0 and s[].tx_err == 0 and s[].tx_pend.readable() > 0:
             # More queued behind the send in flight: that send becomes the
             # fd's, and closes the fd once the rest is sent. (With nothing
             # behind it the fd closes now: the kernel keeps the socket for
@@ -788,9 +821,9 @@ struct IoDriver(Movable):
         if s[].tx_op != 0 and not lingering:
             self.orphans += 1
         s[].tx_op = 0
-        s[].tx_pend.resize(0, 0)
-        if s[].tx_pend.capacity() > 65536:
-            s[].tx_pend = List[UInt8]()
+        s[].tx_pend.clear()
+        if s[].tx_pend.cap > _TX_KEEP:
+            s[].tx_pend = ByteBuf(64)
         s[].tx_err = 0
         s[].tx_fin = False  # a lingering fd's close sends it
         if not lingering and r[].queued > 0:
@@ -965,16 +998,15 @@ struct IoDriver(Movable):
                     if res < 0:
                         s[].tx_err = errno_code(-res)
                         s[].err = True
-                        s[].tx_pend.resize(0, 0)
-                    elif res < len(b):
+                        s[].tx_pend.clear()
+                    elif res < b.readable():
                         # Short (a signal, despite MSG_WAITALL): the rest first.
-                        var rest = List[UInt8](capacity=len(b) - res + len(s[].tx_pend))
-                        rest.extend(Span(b)[res:])
-                        rest.extend(Span(s[].tx_pend))
-                        s[].tx_pend = rest^
-                    b.resize(0, 0)
-                    if b.capacity() > 65536:
-                        b = List[UInt8]()
+                        b.consume(res)
+                        b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
+                        swap(b, s[].tx_pend)
+                    b.clear()
+                    if b.cap > _TX_KEEP:
+                        b = ByteBuf(64)
                     if s[].tx_err == 0:
                         self._tx_issue(src)
                     if s[].tx_fin and s[].tx_op == 0:
@@ -986,15 +1018,14 @@ struct IoDriver(Movable):
                         woken.append(s[].take_writer())
                 elif kind == _OP_LINGER:
                     var fd = src
-                    var queued = List[UInt8]()
+                    var queued = ByteBuf(64)
                     swap(queued, self.op_next[i])
-                    if res >= 0 and res < len(self.op_bufs[i]):
-                        var rest = List[UInt8](capacity=len(self.op_bufs[i]) - res + len(queued))
-                        rest.extend(Span(self.op_bufs[i])[res:])
-                        rest.extend(Span(queued))
-                        queued = rest^
-                    self.op_bufs[i].resize(0, 0)
-                    var go_on = res >= 0 and len(queued) > 0 and self._linger_live(fd) and not self.tearing
+                    if res >= 0 and res < self.op_bufs[i].readable():
+                        self.op_bufs[i].consume(res)
+                        self.op_bufs[i].append(queued.read_ptr(), queued.readable())
+                        swap(queued, self.op_bufs[i])
+                    self.op_bufs[i].clear()
+                    var go_on = res >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
                     if go_on:
                         go_on = self._linger_send(fd, queued)
                     if not go_on:
