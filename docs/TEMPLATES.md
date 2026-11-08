@@ -54,6 +54,11 @@ Nothing is cached between renders, and the data isn't copied.
 
 The data is a struct. Its fields may be:
 - `String`, `Int`, `Float64` and `Bool`;
+- `TextRef` (`mojo_http.template`): text written as a `String` is, but held
+  as an address and a length, for bytes that outlive the render (a database
+  row's text in the result it came in, a constant), so the data needn't
+  copy each one into a `String` first. Keep what it points into alive until
+  the render returns: an address keeps nothing alive;
 - `List` and `Optional` of any of these;
 - other structs;
 - the API layer's `Field`, `Enum`, `IntEnum`, `Map`, `Date`, `DateTime`

@@ -121,6 +121,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   `v-pre`), over a Mojo struct read by reflection. Every name is checked
   when the template loads, with its line and column; rendering runs over
   the data in place, escaping by default ([guide](docs/TEMPLATES.md)).
+  `TextRef` fields write text the data doesn't own (a database row's, in
+  its result), with no `String` made and freed per value: HttpArena's
+  fortunes +41% on the 32-core box.
 
 **Reverse proxy**
 - `Upstream`: requests forwarded from a handler to an HTTP/1.1 server over

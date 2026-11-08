@@ -8,7 +8,7 @@
 
 from std.testing import assert_equal, assert_raises, assert_true, TestSuite
 
-from mojo_http.template import Template
+from mojo_http.template import Template, TextRef, escape_html
 
 
 @fieldwise_init
@@ -74,6 +74,83 @@ def test_values_and_escaping() raises:
     assert_equal(render("{{ items[0].best }}"), "{&quot;name&quot;:&quot;top&quot;,&quot;weight&quot;:2.0}")  # a model: JSON
     assert_equal(render("{{ words }}"), "[&quot;ünï&quot;,&quot;b&#39;c&quot;]")
     assert_equal(render("{{ items[0].best.name }}|{{ items[1].best.name }}"), "top|")  # through None: nothing
+
+
+@fieldwise_init
+struct Row(Copyable):
+    var id: Int
+    var text: TextRef
+
+
+@fieldwise_init
+struct Rows(Copyable):
+    var rows: List[Row]
+    var head: TextRef
+
+
+comptime _BYTES = "Gadget & <Co> \"q\" 'a'"
+
+
+def test_text_refs() raises:
+    # A TextRef (an address and a length the data outlives) writes as a
+    # String does: escaped, raw with v-html, its length, compared, and as
+    # JSON; from a loop's item too (the field fast path).
+    var src = String(_BYTES)
+    var data = Rows(List[Row](), TextRef(src))
+    data.rows.append(Row(1, TextRef(src)))
+    data.rows.append(Row(2, TextRef("plain")))
+    var t = Template[Rows].parse(
+        "<td v-for=\"r in rows\">{{ r.id }}:{{ r.text }}</td>|<b v-html=\"head\"></b>|{{ head.length }}"
+        + "|{{ rows[1].text == 'plain' }}|{{ rows }}",
+        "rows.html",
+    )
+    var out = t.render(data)
+    _ = src^
+    assert_equal(
+        out,
+        "<td>1:Gadget &amp; &lt;Co&gt; &quot;q&quot; &#39;a&#39;</td><td>2:plain</td>|<b>"
+        + _BYTES
+        + "</b>|21|true|[{&quot;id&quot;:1,&quot;text&quot;:&quot;Gadget &amp; &lt;Co&gt; \\&quot;q\\&quot; &#39;a&#39;&quot;},{&quot;id&quot;:2,&quot;text&quot;:&quot;plain&quot;}]",
+    )
+
+
+def _reference_escape(b: List[UInt8]) -> String:
+    var out = String()
+    for c in b:
+        if c == 38:
+            out += "&amp;"
+        elif c == 60:
+            out += "&lt;"
+        elif c == 62:
+            out += "&gt;"
+        elif c == 34:
+            out += "&quot;"
+        elif c == 39:
+            out += "&#39;"
+        else:
+            out += chr(Int(c))
+    return out^
+
+
+def test_escape_html_every_position() raises:
+    # Each special byte at each position of strings 0 to 40 long (the
+    # eight-at-a-time scan, its overlapping last window, the byte tail), and
+    # two specials at once, against a byte-at-a-time reference.
+    var specials = [UInt8(38), UInt8(60), UInt8(62), UInt8(34), UInt8(39)]
+    for n in range(41):
+        var clean = List[UInt8](length=n, fill=UInt8(97))
+        var got = List[UInt8]()
+        escape_html(Int(clean.unsafe_ptr()), n, got)
+        assert_equal(String(unsafe_from_utf8=Span(got)), _reference_escape(clean))
+        for at in range(n):
+            for sp in specials:
+                var b = List[UInt8](length=n, fill=UInt8(98))
+                b[at] = sp
+                if n - 1 - at != at:
+                    b[n - 1 - at] = UInt8(60)
+                var o = List[UInt8]()
+                escape_html(Int(b.unsafe_ptr()), n, o)
+                assert_equal(String(unsafe_from_utf8=Span(o)), _reference_escape(b), String("n ", n, " at ", at))
 
 
 def test_conditions() raises:

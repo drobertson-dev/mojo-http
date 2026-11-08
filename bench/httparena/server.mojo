@@ -31,7 +31,8 @@ from mojo_http.http.upstream import Upstream, UpstreamConfig
 from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.redis import Cmd, Redis, Reply
 from mojo_http.runtime import sleep_ms
-from mojo_http.template import Template
+from mojo_http.template import Template, TextRef
+from std.bit import byte_swap
 
 comptime _AMP = UInt8(38)  # &
 comptime _EQ = UInt8(61)  # =
@@ -354,7 +355,7 @@ __async def async_db(req: Request, res: Response) -> Int:
 
 
 def get_sum(req: Request, res: Response):
-    """gRPC benchmark.BenchmarkService/GetSum (unary-grpc, unary-grpc-tls):
+    """The gRPC call benchmark.BenchmarkService/GetSum (unary-grpc, unary-grpc-tls):
     SumRequest{a, b} to SumReply{result: a + b}, over HTTP/2."""
     var call = GrpcCall(req, res)
     if not call.ok():
@@ -381,7 +382,9 @@ def get_sum(req: Request, res: Response):
 @fieldwise_init
 struct Fortune(Copyable, Movable):
     var id: Int
-    var message: String
+    var message: TextRef
+    """The row's text where the query's result holds it (or a constant):
+    no String per row, made and freed for each request."""
 
 
 @fieldwise_init
@@ -425,7 +428,10 @@ def _fortunes_addr() -> Int:
 @always_inline
 def _key8(p: Int, n: Int, at: Int) -> UInt64:
     """Bytes [at, at + 8) of the n at `p`, big-endian, zero past the end:
-    keys that order as the bytes do."""
+    keys that order as the bytes do. One load and a byte swap when all
+    eight are there."""
+    if at + 8 <= n:
+        return byte_swap(Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=p + at)[])
     var k: UInt64 = 0
     for i in range(8):
         k <<= 8
@@ -445,8 +451,8 @@ def _sorted(var fs: List[Fortune]) -> List[Fortune]:
     var ptr = List[Int](capacity=n)
     var len_ = List[Int](capacity=n)
     for i in range(n):
-        var p = Int(fs[i].message.unsafe_ptr())
-        var m = fs[i].message.byte_length()
+        var p = fs[i].message.addr
+        var m = fs[i].message.len
         k1.append(_key8(p, m, 0))
         k2.append(_key8(p, m, 8))
         ptr.append(p)
@@ -473,33 +479,33 @@ def _sorted(var fs: List[Fortune]) -> List[Fortune]:
             var b = mid
             var k = lo
             while a < mid and b < hi:
-                var ia = src[a]
-                var ib = src[b]
+                var ia = src[unsafe_offset=a]
+                var ib = src[unsafe_offset=b]
                 var b_first: Bool
-                if K1[ib] != K1[ia]:
-                    b_first = K1[ib] < K1[ia]
-                elif K2[ib] != K2[ia]:
-                    b_first = K2[ib] < K2[ia]
+                if K1[unsafe_offset=ib] != K1[unsafe_offset=ia]:
+                    b_first = K1[unsafe_offset=ib] < K1[unsafe_offset=ia]
+                elif K2[unsafe_offset=ib] != K2[unsafe_offset=ia]:
+                    b_first = K2[unsafe_offset=ib] < K2[unsafe_offset=ia]
                 else:
-                    var la = L[ia]
-                    var lb = L[ib]
+                    var la = L[unsafe_offset=ia]
+                    var lb = L[unsafe_offset=ib]
                     var r = 0
                     if la > 16 and lb > 16:
-                        r = Int(external_call["memcmp", c_int](P[ib] + 16, P[ia] + 16, min(la, lb) - 16))
+                        r = Int(external_call["memcmp", c_int](P[unsafe_offset=ib] + 16, P[unsafe_offset=ia] + 16, min(la, lb) - 16))
                     b_first = r < 0 or (r == 0 and lb < la)
                 if b_first:
-                    dst[k] = ib
+                    dst[unsafe_offset=k] = ib
                     b += 1
                 else:
-                    dst[k] = ia
+                    dst[unsafe_offset=k] = ia
                     a += 1
                 k += 1
             while a < mid:
-                dst[k] = src[a]
+                dst[unsafe_offset=k] = src[unsafe_offset=a]
                 a += 1
                 k += 1
             while b < hi:
-                dst[k] = src[b]
+                dst[unsafe_offset=k] = src[unsafe_offset=b]
                 b += 1
                 k += 1
             lo = hi
@@ -519,6 +525,9 @@ def _sorted(var fs: List[Fortune]) -> List[Fortune]:
     return fs^
 
 
+comptime _EXTRA_FORTUNE = "Additional fortune added at request time."
+
+
 @no_inline
 def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
     """The rows, the request's own fortune, sorted, through the template."""
@@ -527,11 +536,11 @@ def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
         res.status(500)
         res.text("no fortunes\n")
         return
-    var rows = o.take_value()
+    var rows = o.take_value()  # holds the rows' text until the page is written
     var fs = List[Fortune](capacity=len(rows) + 1)
     for r in range(len(rows)):
-        fs.append(Fortune(rows.int(r, 0), String(rows.text(r, 1))))
-    fs.append(Fortune(0, "Additional fortune added at request time."))
+        fs.append(Fortune(rows.int(r, 0), TextRef(rows.text(r, 1))))
+    fs.append(Fortune(0, TextRef(_EXTRA_FORTUNE)))
     var data = FortunesPage(_sorted(fs^))
     res.header("Content-Type", "text/html; charset=utf-8")
     # Into a buffer of about the page's size (24 KB), then the body: no
@@ -540,6 +549,7 @@ def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
     Pointer[Template[FortunesPage], MutUntrackedOrigin](unsafe_from_address=page)[].render_into(data, html)
     res.write_bytes(Int(html.unsafe_ptr()), len(html))
     _ = html^
+    _ = rows^  # the TextRefs' bytes: alive until the page is written (an address keeps nothing alive)
 
 
 __async def fortunes(req: Request, res: Response) -> Int:

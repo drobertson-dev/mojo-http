@@ -44,11 +44,14 @@ from mojo_http.api.json import (
     K_OTHER,
     K_STRING,
     K_UUID,
+    JsonWritable,
     encode,
     kind,
     write_float,
+    write_string_bytes,
 )
 from mojo_http.api.rules import ModelField
+from mojo_http.http.buffer import ByteBuf
 
 from .syntax import (
     A_BIND,
@@ -118,6 +121,43 @@ def _opt_at[E: Copyable](addr: Int) -> Int:
     return 0
 
 
+@fieldwise_init
+struct TextRef(ImplicitlyCopyable, JsonWritable, Movable):
+    """Text a template writes as it writes a String, without owning it: an
+    address and a length. For bytes that outlive the render (a database
+    row's in the result it came in, a constant), so a page's data needn't
+    copy each one into a String of its own first (and free it after)."""
+
+    var addr: Int
+    var len: Int
+
+    def __init__(out self, s: StringSpan):
+        self.addr = Int(s.unsafe_ptr())
+        self.len = s.byte_length()
+
+    def text(self) -> StringSpan[ImmUntrackedOrigin]:
+        return StringSpan[ImmUntrackedOrigin](
+            unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self.addr),
+                length=self.len,
+            )
+        )
+
+    def write_json(self, mut out: ByteBuf):
+        """As a JSON string (in data a template writes whole as JSON)."""
+        write_string_bytes(self.text(), out)
+
+
+comptime K_TEXT = 100
+"""The template's own kind for `TextRef` (the API layer's are below it)."""
+
+
+def _json_text(addr: Int) -> String:
+    var out = String()
+    encode(String(Pointer[TextRef, ImmUntrackedOrigin](unsafe_from_address=addr)[].text()), out)
+    return out^
+
+
 def _json_of[V: AnyType](addr: Int) -> String:
     var out = String()
     encode(Pointer[V, ImmUntrackedOrigin](unsafe_from_address=addr)[], out)
@@ -174,7 +214,7 @@ def _describe[T: AnyType](mut types: List[_TypeInfo]) -> Int:
     for i in range(len(types)):
         if types[i].name == name:
             return i
-    comptime K = kind[T]()
+    comptime K = K_TEXT if name == reflect[TextRef].name() else kind[T]()
     var idx = len(types)
     types.append(_TypeInfo(K, String(name)))
     comptime if K == K_LIST and conforms_to(T, Iterable):
@@ -207,7 +247,9 @@ def _describe[T: AnyType](mut types: List[_TypeInfo]) -> Int:
             types[idx].field_names.append(String(materialize[names[f]]()))
             types[idx].field_offsets.append(reflect[T].field_offset[index=f]())
             types[idx].field_types.append(ft)
-    comptime if K != K_OTHER:
+    comptime if K == K_TEXT:
+        types[idx].json = _json_text
+    elif K != K_OTHER:
         types[idx].json = _json_of[T]
     comptime if (K == K_DATE or K == K_DATETIME or K == K_UUID) and conforms_to(T, Writable):
         types[idx].text = _text_of[T]
@@ -239,7 +281,7 @@ struct _Static(ImplicitlyCopyable):
 
 def _static_of(types: List[_TypeInfo], t: Int) -> _Static:
     var k = types[t].kind
-    if k == K_STRING:
+    if k == K_STRING or k == K_TEXT:
         return _Static(S_STR, -1)
     if k == K_INT:
         return _Static(S_INT, -1)
@@ -309,6 +351,9 @@ def _load(types: List[_TypeInfo], addr: Int, t: Int) -> _Val:
     if k == K_STRING:
         ref s = Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]
         return _Val.str(Int(s.unsafe_ptr()), s.byte_length())
+    if k == K_TEXT:
+        var w = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)
+        return _Val.str(w[unsafe_offset=0], w[unsafe_offset=1])
     if k == K_INT:
         return _Val.int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)[])
     if k == K_FLOAT:
@@ -793,8 +838,16 @@ def escape_html(p: Int, n: Int, mut out: List[UInt8]):
     """`n` bytes at `p` as HTML text or an attribute's value: & < > " '
     as entities, the rest as they are. Eight bytes at a time while none of
     them needs it (most text), the run copied whole."""
-    var run = 0
     var i = 0
+    if n >= 8:
+        # Most text has nothing to escape: eight at a time, the last eight
+        # overlapping what came before, then one copy.
+        while i + 8 <= n and not _special8(p + i):
+            i += 8
+        if i + 8 > n and (i == n or not _special8(p + n - 8)):
+            _append(out, p, n)
+            return
+    var run = 0
     while i < n:
         if i + 8 <= n and not _special8(p + i):
             i += 8
@@ -990,6 +1043,13 @@ struct Template[T: AnyType](Movable):
                 _append(out, Int(s.unsafe_ptr()), s.byte_length())
             else:
                 escape_html(Int(s.unsafe_ptr()), s.byte_length(), out)
+            return True
+        if k == K_TEXT:
+            var w = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)
+            if raw:
+                _append(out, w[unsafe_offset=0], w[unsafe_offset=1])
+            else:
+                escape_html(w[unsafe_offset=0], w[unsafe_offset=1], out)
             return True
         if k == K_INT:
             _write_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)[], out)
