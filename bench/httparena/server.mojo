@@ -1068,7 +1068,14 @@ def main() raises:
     var static_dir = getenv("ARENA_STATIC")
     if static_dir.byte_length() == 0:
         static_dir = "/data/static"
-    var app = Compress(Static(router^, static_dir, prefix="/static/", precompressed=True))
+    # Level 2: json-comp is scored on rps / bytes^2 (bytes a response, against
+    # the league's smallest). On the 32-core box: level 1, 572k at 1,835 B;
+    # level 2, 435k at 1,448 B (+22% on that score); level 4, 323k at 1,333 B
+    # (+7%). MOJO_COMPRESS_LEVEL overrides it.
+    var app = Compress(
+        Static(router^, static_dir, prefix="/static/", precompressed=True),
+        level=_env_int("MOJO_COMPRESS_LEVEL", 2),
+    )
     var config = ServerConfig.default()
     if mode == "gateway":
         _ = setenv("MOJO_UPSTREAM", String(args[6]) if len(args) > 6 else String("http://127.0.0.1:8080"))

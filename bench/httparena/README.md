@@ -38,15 +38,17 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
 - `meta.json` subscribes to the profiles that pass validation.
-- `caddy/` is a second entry, `mojo-http_caddy`, for the gateway profiles:
-  Caddy at the edge (`proxy/`: TLS with h2 and h3 on 8443, the static
-  files with their `.br`/`.gz` twins) and this entry's image, unchanged,
-  behind it on 8080 over pooled HTTP/1.1 (`compose.gateway.yml`,
-  `compose.gateway-h3.yml`). The standard tier wants a production proxy at
-  the edge. `compose.gateway-mojo.yml` (not a profile's file) puts
-  mojo-http there instead (`arena-server gateway`, through
+- `nginx/` is a second entry, `mojo-http_nginx`, for the gateway profiles and
+  production-stack: stock nginx at the edge (`proxy/`, `proxy-h3/`: TLS with
+  h2, and h3 through its http_v3_module, on 8443, the static files with
+  their `.gz` twins) and this entry's image, unchanged, behind it on 8080
+  over pooled HTTP/1.1 (`compose.gateway.yml`, `compose.gateway-h3.yml`).
+  The standard tier wants a production proxy at the edge.
+- `caddy/` is a third, `mojo-http_caddy`: the gateway profiles with Caddy at
+  the edge instead, a quarter of nginx's rate on gateway-64 on the 32-core
+  box (39k against 142k). `compose.gateway-mojo.yml` (not a profile's file)
+  puts mojo-http there instead (`arena-server gateway`, through
   `mojo_http.http.upstream`), to compare.
-- `nginx/` is a third, `mojo-http_nginx`, for production-stack (below).
 - `prepare.sh` stages the three into an HttpArena checkout as
   `frameworks/mojo-http`, `frameworks/mojo-http_caddy` and
   `frameworks/mojo-http_nginx`, with a `git archive` of the commit to
@@ -71,8 +73,8 @@ git clone --depth 1 https://github.com/MDA2AV/HttpArena.git ~/httparena
 sh bench/httparena/prepare.sh ~/httparena                # or: ... ~/httparena <commit>
 cd ~/httparena
 ./scripts/validate.sh mojo-http
-./scripts/validate.sh mojo-http_caddy                    # needs Docker Compose
-./scripts/validate.sh mojo-http_nginx
+./scripts/validate.sh mojo-http_nginx                    # needs Docker Compose
+./scripts/validate.sh mojo-http_caddy
 ./scripts/benchmark-lite.sh mojo-http baseline,pipelined
 ```
 
@@ -110,10 +112,9 @@ streaming gRPC profiles).
 - `unary-grpc` and `unary-grpc-tls`;
 - `echo-ws`, `echo-ws-pipeline` and `echo-ws-limited` (WebSockets).
 
-`mojo-http_caddy`: `gateway-64` and `gateway-h3` (validation needs Docker
-Compose).
-
-`mojo-http_nginx`: `production-stack`:
+`mojo-http_nginx` (validation needs Docker Compose): `gateway-64`,
+`gateway-h3` and `production-stack`. The gateway profiles need nothing
+beyond the entry's image and the proxy's config. production-stack:
 - nginx at the edge (`proxy-production/`), checking the JWT through
   HttpArena's shared authsvc;
 - Redis;
