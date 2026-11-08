@@ -2576,8 +2576,12 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
     c[].body_collected = False
     c[].wait_since = -1
     c[].body_start = _now_ns(c)
-    # Room for body reads, so they never move the head views point into.
-    c[].inbuf.reserve(32 * 1024)
+    if not c[].body_done or c[].watch_off:
+        # Room for body reads (or a WebSocket's), so they never move the
+        # head views point into. Not for a request that reads nothing
+        # more: an idle connection's buffer stays small, which matters at
+        # tens of thousands held.
+        c[].inbuf.reserve(32 * 1024)
     if c[].body_done:
         c[].req_end = end
     else:
@@ -2826,8 +2830,8 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             c[].req_end = end
             _resolve_endpoint(ca)
             if c[].endpoint.is_task():
-                _begin_task(c, end, avail)
                 c[].watch_off = is_upgrade(_req(ca))  # its handler reads the socket
+                _begin_task(c, end, avail)
                 continue
             if h[].content_length > cfg.max_body:
                 _error_response(c, 413)
