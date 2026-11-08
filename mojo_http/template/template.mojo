@@ -758,11 +758,12 @@ def _byte(p: Int, i: Int) -> UInt8:
     return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=i]
 
 
+@always_inline
 def _append(mut out: List[UInt8], p: Int, n: Int):
     if n <= 0:
         return
     var at = len(out)
-    out.resize(at + n, 0)
+    out.resize(unsafe_uninit_length=at + n)  # written just below
     unsafe_memcpy(
         dest=out.unsafe_ptr().unsafe_offset(at),
         src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
@@ -774,13 +775,33 @@ def _append_str(mut out: List[UInt8], s: StringSpan):
     out.extend(s.as_bytes())
 
 
+@always_inline
+def _has8(w: UInt64, c: UInt64) -> UInt64:
+    """Nonzero if a byte of `w` is `c` (the zero-byte test on w ^ c...c)."""
+    var x = w ^ (c * 0x0101010101010101)
+    return (x - 0x0101010101010101) & ~x & 0x8080808080808080
+
+
+@always_inline
+def _special8(addr: Int) -> Bool:
+    """Whether the eight bytes at `addr` hold & < > " or '."""
+    var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+    return (_has8(w, 38) | _has8(w, 60) | _has8(w, 62) | _has8(w, 34) | _has8(w, 39)) != 0
+
+
 def escape_html(p: Int, n: Int, mut out: List[UInt8]):
     """`n` bytes at `p` as HTML text or an attribute's value: & < > " '
-    as entities, the rest as they are."""
+    as entities, the rest as they are. Eight bytes at a time while none of
+    them needs it (most text), the run copied whole."""
     var run = 0
-    for i in range(n):
+    var i = 0
+    while i < n:
+        if i + 8 <= n and not _special8(p + i):
+            i += 8
+            continue
         var c = _byte(p, i)
         if c != 38 and c != 60 and c != 62 and c != 34 and c != 39:
+            i += 1
             continue
         _append(out, p + run, i - run)
         if c == 38:
@@ -793,7 +814,8 @@ def escape_html(p: Int, n: Int, mut out: List[UInt8]):
             _append_str(out, "&quot;")
         else:
             _append_str(out, "&#39;")
-        run = i + 1
+        i += 1
+        run = i
     _append(out, p + run, n - run)
 
 
@@ -893,6 +915,9 @@ struct Template[T: AnyType](Movable):
                 _append(out, pool + op.a, op.b)
                 pc += 1
             elif code == OP_OUT:
+                if self._out_field(op.a, op.b == 1, st, out):
+                    pc += 1
+                    continue
                 var v = self._eval(op.a, st)
                 if op.b == 1:
                     self._string(v, out, False)
@@ -941,6 +966,35 @@ struct Template[T: AnyType](Movable):
                     _ = st.loops.pop()
                     pc += 1
         _ = st^
+
+    @always_inline
+    def _out_field(self, e: Int, raw: Bool, st: _State, mut out: List[UInt8]) -> Bool:
+        """`{{ item.field }}` written straight from the field when it's text
+        or an integer (the commonest output, as in a loop's rows): no
+        expression walk, no value in between. False to take the general
+        way."""
+        ref x = self._p.exprs[e]
+        if x.op != E_FIELD:
+            return False
+        ref bx = self._p.exprs[x.a]
+        if bx.op != E_SLOT:
+            return False
+        ref base = st.slots[bx.i]
+        if base.tag != V_REF:
+            return False
+        var addr = base.addr + x.i
+        var k = self._p.types[x.t].kind
+        if k == K_STRING:
+            ref s = Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+            if raw:
+                _append(out, Int(s.unsafe_ptr()), s.byte_length())
+            else:
+                escape_html(Int(s.unsafe_ptr()), s.byte_length(), out)
+            return True
+        if k == K_INT:
+            _write_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)[], out)
+            return True
+        return False
 
     def _set_item(self, mut st: _State, slot: Int, islot: Int, k: Int):
         ref lp = st.loops[k]

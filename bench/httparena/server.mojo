@@ -14,7 +14,7 @@
 #
 # See bench/httparena/README.md for what it covers and skips.
 
-from std.ffi import _Global
+from std.ffi import _Global, c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
@@ -422,15 +422,49 @@ def _fortunes_addr() -> Int:
         return 0
 
 
+@always_inline
+def _key8(p: Int, n: Int, at: Int) -> UInt64:
+    """Bytes [at, at + 8) of the n at `p`, big-endian, zero past the end:
+    keys that order as the bytes do."""
+    var k: UInt64 = 0
+    for i in range(8):
+        k <<= 8
+        if at + i < n:
+            k |= UInt64(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + at + i)[])
+    return k
+
+
 def _sorted(var fs: List[Fortune]) -> List[Fortune]:
-    """By message, byte for byte (a merge sort: 201 rows a request)."""
+    """By message, byte for byte: a merge sort of indices on each message's
+    first 16 bytes as two integers (most comparisons end there), memcmp for
+    the rest, then the rows moved into that order in place (no copies).
+    The table's 12 rows and 188 more, and the request's own."""
     var n = len(fs)
+    var k1 = List[UInt64](capacity=n)
+    var k2 = List[UInt64](capacity=n)
+    var ptr = List[Int](capacity=n)
+    var len_ = List[Int](capacity=n)
+    for i in range(n):
+        var p = Int(fs[i].message.unsafe_ptr())
+        var m = fs[i].message.byte_length()
+        k1.append(_key8(p, m, 0))
+        k2.append(_key8(p, m, 8))
+        ptr.append(p)
+        len_.append(m)
     var idx = List[Int](capacity=n)
     for i in range(n):
         idx.append(i)
     var tmp = List[Int](length=n, fill=0)
+    # The merge reads and writes through raw pointers: no bounds checks in
+    # the loop that runs about n log n times.
+    var K1 = k1.unsafe_ptr()
+    var K2 = k2.unsafe_ptr()
+    var P = ptr.unsafe_ptr()
+    var L = len_.unsafe_ptr()
     var width = 1
     while width < n:
+        var src = idx.unsafe_ptr()
+        var dst = tmp.unsafe_ptr()
         var lo = 0
         while lo < n:
             var mid = min(lo + width, n)
@@ -439,28 +473,50 @@ def _sorted(var fs: List[Fortune]) -> List[Fortune]:
             var b = mid
             var k = lo
             while a < mid and b < hi:
-                if fs[idx[b]].message < fs[idx[a]].message:
-                    tmp[k] = idx[b]
+                var ia = src[a]
+                var ib = src[b]
+                var b_first: Bool
+                if K1[ib] != K1[ia]:
+                    b_first = K1[ib] < K1[ia]
+                elif K2[ib] != K2[ia]:
+                    b_first = K2[ib] < K2[ia]
+                else:
+                    var la = L[ia]
+                    var lb = L[ib]
+                    var r = 0
+                    if la > 16 and lb > 16:
+                        r = Int(external_call["memcmp", c_int](P[ib] + 16, P[ia] + 16, min(la, lb) - 16))
+                    b_first = r < 0 or (r == 0 and lb < la)
+                if b_first:
+                    dst[k] = ib
                     b += 1
                 else:
-                    tmp[k] = idx[a]
+                    dst[k] = ia
                     a += 1
                 k += 1
             while a < mid:
-                tmp[k] = idx[a]
+                dst[k] = src[a]
                 a += 1
                 k += 1
             while b < hi:
-                tmp[k] = idx[b]
+                dst[k] = src[b]
                 b += 1
                 k += 1
             lo = hi
         swap(idx, tmp)
         width *= 2
-    var out = List[Fortune](capacity=n)
+    # Position i takes row idx[i]: follow each cycle with swaps.
     for i in range(n):
-        out.append(fs[idx[i]].copy())
-    return out^
+        var j = idx[i]
+        while j < i:
+            j = idx[j]  # moved already: where it went
+        if j != i:
+            fs.swap_elements(i, j)
+    _ = k1^
+    _ = k2^
+    _ = ptr^
+    _ = len_^
+    return fs^
 
 
 @no_inline
@@ -478,7 +534,12 @@ def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
     fs.append(Fortune(0, "Additional fortune added at request time."))
     var data = FortunesPage(_sorted(fs^))
     res.header("Content-Type", "text/html; charset=utf-8")
-    res.text(Pointer[Template[FortunesPage], MutUntrackedOrigin](unsafe_from_address=page)[].render(data))
+    # Into a buffer of about the page's size (24 KB), then the body: no
+    # growing, and no String between.
+    var html = List[UInt8](capacity=32 * 1024)
+    Pointer[Template[FortunesPage], MutUntrackedOrigin](unsafe_from_address=page)[].render_into(data, html)
+    res.write_bytes(Int(html.unsafe_ptr()), len(html))
+    _ = html^
 
 
 __async def fortunes(req: Request, res: Response) -> Int:
