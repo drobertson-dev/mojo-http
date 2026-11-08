@@ -392,6 +392,9 @@ struct Deflater(Movable):
         if n >= _MAX_BASE // 2:
             self._stored_only(src, n, out, final)
             return
+        if self.level == 1:
+            self._quick(src, n, out, final)
+            return
         if self.base + n + WINDOW > _MAX_BASE:
             for k in range(_HASH_SIZE):
                 self.head[k] = 0
@@ -457,6 +460,76 @@ struct Deflater(Movable):
             _sync_flush(w)
         w.flush()
         out.commit(w.dst - start)
+
+    def _quick(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool):
+        """Level 1, as zlib-ng's deflate_quick: one hash probe a position,
+        no chains, positions inside a match not hashed, and the fixed code
+        written as it goes: no symbols kept, no frequencies, no trees to
+        build, so a small body costs little more than its bytes. The output
+        is somewhat larger than level 2's; one larger than stored blocks
+        would be is sent stored."""
+        if self.base + n + WINDOW > _MAX_BASE:
+            for k in range(_HASH_SIZE):
+                self.head[k] = 0
+            self.base = 0
+        var g0 = self.base + WINDOW  # nothing from an earlier body is in reach
+        self.base = g0 + n
+        var stored = n + 6 * (n // _STORED_MAX + 1) + 8
+        out.reserve(max(n + (n >> 3) + 64, stored))
+        var start = out.write_ptr()
+        var w = _Bits(start)
+        w.put(1 if final else 0, 1)
+        w.put(1, 2)  # the fixed code
+        var head = self.head.unsafe_ptr()
+        var lc = self.fixed_lit_code.unsafe_ptr()
+        var ll = self.fixed_lit_len.unsafe_ptr()
+        var dc = self.fixed_dist_code.unsafe_ptr()
+        var len_code = self.len_code.unsafe_ptr()
+        var len_base = self.t.len_base.unsafe_ptr()
+        var len_extra = self.t.len_extra.unsafe_ptr()
+        var dist_base = self.t.dist_base.unsafe_ptr()
+        var dist_extra = self.t.dist_extra.unsafe_ptr()
+        var reach = self.reach
+        var pos = 0
+        while pos + _MIN_MATCH <= n:
+            var at = src + pos
+            var h = _hash(at)
+            var cand = Int(head[unsafe_offset=h]) - 1
+            var g = g0 + pos
+            head[unsafe_offset=h] = Int32(g + 1)
+            if cand >= g0 and g - cand < reach and load32(src + (cand - g0)) == load32(at):
+                var limit = min(_MAX_MATCH, n - pos)
+                var l = _MIN_MATCH + _match_len(src + (cand - g0) + _MIN_MATCH, at + _MIN_MATCH, limit - _MIN_MATCH)
+                var dist = g - cand
+                var c = len_code[unsafe_offset=l]
+                w.put(lc[unsafe_offset=257 + c], ll[unsafe_offset=257 + c])
+                var le = len_extra[unsafe_offset=c]
+                if le > 0:
+                    w.put(l - len_base[unsafe_offset=c], le)
+                var d = self._dist_code(dist)
+                w.put(dc[unsafe_offset=d], 5)
+                var de = dist_extra[unsafe_offset=d]
+                if de > 0:
+                    w.put(dist - dist_base[unsafe_offset=d], de)
+                pos += l
+            else:
+                var b = byte_at(at)
+                w.put(lc[unsafe_offset=b], ll[unsafe_offset=b])
+                pos += 1
+        while pos < n:
+            var b = byte_at(src + pos)
+            w.put(lc[unsafe_offset=b], ll[unsafe_offset=b])
+            pos += 1
+        w.put(lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
+        if not final:
+            _sync_flush(w)
+        w.flush()
+        var size = w.dst - start
+        if size > stored:
+            # Didn't compress: stored blocks instead (written over it).
+            self._stored_only(src, n, out, final)
+            return
+        out.commit(size)
 
     @staticmethod
     def finish_stream(mut out: ByteBuf):
