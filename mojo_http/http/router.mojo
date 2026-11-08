@@ -66,6 +66,10 @@ def _byte(addr: Int, i: Int) -> UInt8:
     return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[unsafe_offset=i]
 
 
+comptime _HIT_MAX = 96
+"""The longest method and path `Router` remembers the answer for."""
+
+
 def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
     if an != bn:
         return False
@@ -87,6 +91,12 @@ struct Router(App):
     var last_match: Int
     """The index of the route `endpoint` last matched, or -1 (for
     mojo_http.api, which keeps per-route data by it)."""
+    var _hit: List[UInt8]
+    """The last request's method, a space and path (up to _HIT_MAX bytes),
+    whose answer is `_hit_k`: requests repeat their path, and a repeat
+    skips the scan (the routes don't change once a worker serves)."""
+    var _hit_k: Int
+    """The route it matched, -1 for the fallback, -2 for none cached."""
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
@@ -95,6 +105,8 @@ struct Router(App):
         self._fallback = Endpoint.call(_not_found)
         self._not_allowed = _method_not_allowed
         self.last_match = -1
+        self._hit = List[UInt8](capacity=_HIT_MAX)
+        self._hit_k = -2
 
     # ---------------------------------------------------------- building
 
@@ -139,9 +151,11 @@ struct Router(App):
     def fallback(mut self, h: Handler):
         """Requests no route matches (instead of 404)."""
         self._fallback = Endpoint.call(h)
+        self._hit_k = -2
 
     def fallback[h: AsyncHandler](mut self):
         self._fallback = Endpoint.task[h]()
+        self._hit_k = -2
 
     def method_not_allowed(mut self, h: Handler):
         """Requests for a path that only other methods have (instead of the
@@ -156,6 +170,7 @@ struct Router(App):
         return off
 
     def _add(mut self, method: StringSpan, pattern: StringSpan, ep: Endpoint):
+        self._hit_k = -2
         var m = self._keep(method)
         var p = self._keep(pattern)
         var n = pattern.byte_length()
@@ -274,6 +289,14 @@ struct Router(App):
         var method = req.method()
         var mp = Int(method.unsafe_ptr())
         var mn = method.byte_length()
+        if self._hit_k != -2 and len(self._hit) == mn + 1 + n and self._hit_same(mp, mn, p, n):
+            var hk = self._hit_k
+            self.last_match = hk
+            if hk < 0:
+                return self._fallback
+            if self._has_params(hk):
+                _ = self._match(hk, p, n, req, True)
+            return self._routes[hk].endpoint
         var head = _same(mp, mn, Int("HEAD".ptr()), 4)
         # The path's first segment's length, found once: a route whose
         # pattern starts with a literal of another length can't match, and
@@ -293,6 +316,7 @@ struct Router(App):
             if self._method_ok(k, mp, mn, head):
                 _ = self._match(k, p, n, req, True)
                 self.last_match = k
+                self._remember(mp, mn, p, n, k)
                 return self._routes[k].endpoint
             if other < 0:
                 other = k
@@ -301,7 +325,35 @@ struct Router(App):
             var r = self._routes[other]
             req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))
             return Endpoint.call(self._not_allowed)
+        self._remember(mp, mn, p, n, -1)
         return self._fallback
+
+    def _hit_same(self, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
+        var h = Int(self._hit.unsafe_ptr())
+        return _same(h, mn, mp, mn) and _byte(h, mn) == byte[" "]() and _same(h + mn + 1, n, p, n)
+
+    def _remember(mut self, mp: Int, mn: Int, p: Int, n: Int, k: Int):
+        """`_hit` := this request's method and path, answered by route `k`
+        (-1: the fallback); a long one isn't kept."""
+        if mn + 1 + n > _HIT_MAX:
+            self._hit_k = -2
+            return
+        self._hit.resize(mn + 1 + n, 0)
+        var h = Int(self._hit.unsafe_ptr())
+        for i in range(mn):
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + i)[] = UInt8(_byte(mp, i))
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn)[] = byte[" "]()
+        for i in range(n):
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = UInt8(_byte(p, i))
+        self._hit_k = k
+
+    def _has_params(self, k: Int) -> Bool:
+        """Route `k` records parameters (a `:name` or `*rest` segment)."""
+        ref r = self._routes[k]
+        for s in range(r.seg_count):
+            if self._segs[3 * (r.seg_first + s)] != _LIT:
+                return True
+        return False
 
 
 @always_inline
