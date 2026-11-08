@@ -27,7 +27,10 @@ location (`["body", "tags", 2]`), Pydantic's type and message, and the
 input; malformed JSON is one `json_invalid` error at the byte offset.
 
 Encoding is compact (`{"a":1}`), keeps non-ASCII text as UTF-8, and writes
-a non-finite float as `null`, so the output is always valid JSON.
+a non-finite float as `null`, so the output is always valid JSON. It
+writes bytes (`encode_bytes`, into a `ByteBuf`), not a String: `send_json`
+puts a value straight into a response's body, `to_json` copies the bytes
+into a String once.
 
 Decoding recurses once per level of the type, and Mojo 1.2 refuses a
 model that contains itself (`List[Self]`), so the input can't drive the
@@ -38,6 +41,9 @@ fields) are skipped without recursion.
 
 from std.memory.alloc import unsafe_alloc
 from std.bit import count_trailing_zeros
+
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.server import Response
 from std.math import floor, log10
 from std.os import abort
 
@@ -89,6 +95,7 @@ comptime K_MAP = 12
 comptime K_DATE = 13
 comptime K_DATETIME = 14
 comptime K_UUID = 15
+comptime K_WRITABLE = 16
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -110,6 +117,8 @@ def kind[T: AnyType]() -> Int:
         return K_BOOL
     elif name == "std.builtin.none.NoneType":
         return K_NONE
+    elif conforms_to(T, JsonWritable):
+        return K_WRITABLE
     elif base == "List" and conforms_to(T, Iterable):
         return K_LIST
     elif base == "Optional" and conforms_to(T, Iterable):
@@ -259,6 +268,151 @@ def quote(s: StringSpan) -> String:
     return out^
 
 
+trait JsonWritable:
+    """A type that writes its own JSON (encoding only), as serde's custom
+    `Serialize` or Pydantic's model serializer: for output built from data
+    held elsewhere, without copying it into a model first. `encode_bytes`
+    and `encode_fields_bytes` help write it."""
+
+    def write_json(self, mut out: ByteBuf):
+        ...
+
+
+def write_string_bytes(s: StringSpan, mut out: ByteBuf):
+    """`write_string`, into bytes: the runs that need no escape copied
+    whole."""
+    var p = Int(s.unsafe_ptr())
+    var n = s.byte_length()
+    out.reserve(n + 2)
+    out.append_byte(0x22)  # "
+    var run = 0
+    for i in range(n):
+        var c = _b(p, i)
+        if c >= 0x20 and c != 0x22 and c != 0x5C:
+            continue
+        out.append(p + run, i - run)
+        if c == 0x22:
+            out.append_str('\\"')
+        elif c == 0x5C:
+            out.append_str("\\\\")
+        elif c == 0x0A:
+            out.append_str("\\n")
+        elif c == 0x0D:
+            out.append_str("\\r")
+        elif c == 0x09:
+            out.append_str("\\t")
+        elif c == 0x08:
+            out.append_str("\\b")
+        elif c == 0x0C:
+            out.append_str("\\f")
+        else:
+            out.append_str("\\u00")
+            out.append_byte(UInt8((c >> 4) + 0x30))
+            out.append_byte(UInt8((c & 15) + (0x30 if (c & 15) < 10 else 0x57)))
+        run = i + 1
+    out.append(p + run, n - run)
+    out.append_byte(0x22)
+
+
+def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
+    """Append `v` as JSON to `out`: `encode`'s output, as bytes."""
+    comptime K = kind[T]()
+    var a = Int(Pointer(to=v))
+    comptime if K == K_STRING:
+        write_string_bytes(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_INT:
+        out.append_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=a)[])
+    elif K == K_FLOAT:
+        var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=a)[]
+        if f == f and f - f == 0:
+            if f == floor(f) and f > -1e15 and f < 1e15 and (f != 0.0 or 1.0 / f > 0.0):
+                # Integral: Python's repr is the integer and ".0".
+                out.append_int(Int(f))
+                out.append_str(".0")
+            else:
+                var t = String()
+                write_float(f, t)
+                out.append_str(t)
+        else:
+            out.append_str("null")  # NaN and the infinities have no JSON form
+    elif K == K_BOOL:
+        out.append_str("true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=a)[] else "false")
+    elif K == K_NONE:
+        out.append_str("null")
+    elif K == K_LIST and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var lst = Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=a)
+            out.append_byte(0x5B)  # [
+            for i in range(len(lst[])):
+                if i > 0:
+                    out.append_byte(0x2C)  # ,
+                encode_bytes(lst[][i], out)
+            out.append_byte(0x5D)  # ]
+    elif K == K_OPTIONAL and conforms_to(T, Iterable):
+        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=a)
+            if o[]:
+                encode_bytes(o[].value(), out)
+            else:
+                out.append_str("null")
+    elif K == K_WRITABLE and conforms_to(T, JsonWritable):
+        v.write_json(out)
+    elif K == K_FIELD and conforms_to(T, ModelField):
+        encode_bytes(reflect[T].field_ref[0](v), out)
+    elif K == K_CHOICE and conforms_to(T, Choice):
+        encode_bytes(reflect[T].field_ref[0](v), out)
+    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
+        encode_bytes(reflect[T].field_ref[0](v), out)
+    elif K == K_DATE or K == K_DATETIME or K == K_UUID or K == K_MAP:
+        var t = String()
+        encode(v, t)
+        out.append_str(t)
+    elif K == K_MODEL:
+        comptime names = reflect[T].field_names()
+        out.append_byte(0x7B)  # {
+        comptime for f in range(reflect[T].field_count()):
+            comptime if f > 0:
+                out.append_str(',"')
+            else:
+                out.append_byte(0x22)
+            out.append_str(materialize[names[f]]())
+            out.append_str('":')
+            encode_bytes(reflect[T].field_ref[f](v), out)
+        out.append_byte(0x7D)  # }
+    else:
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+
+
+def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
+    """A model's fields as `encode_bytes` writes them, without the braces
+    (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
+    comptime assert kind[T]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
+    comptime names = reflect[T].field_names()
+    comptime for f in range(reflect[T].field_count()):
+        comptime if f > 0:
+            out.append_str(',"')
+        else:
+            out.append_byte(0x22)
+        out.append_str(materialize[names[f]]())
+        out.append_str('":')
+        encode_bytes(reflect[T].field_ref[f](v), out)
+
+
+def send_json[T: AnyType](res: Response, ref v: T):
+    """Answer with `v` as JSON (Content-Type application/json), encoded
+    straight into the response's body: no String, no copy."""
+    res.header("Content-Type", "application/json")
+    var b = res._body_buffer()
+    if b == 0:
+        return
+    var body = Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=b)
+    body[].clear()
+    encode_bytes(v, body[])
+    res._body_written()
+
+
 def encode[T: AnyType](ref v: T, mut out: String):
     """Append `v` as JSON to `out`."""
     comptime K = kind[T]()
@@ -295,6 +449,11 @@ def encode[T: AnyType](ref v: T, mut out: String):
                 encode(o[].value(), out)
             else:
                 out += "null"
+    elif K == K_WRITABLE and conforms_to(T, JsonWritable):
+        var b = ByteBuf(256)
+        v.write_json(b)
+        out += span(b.read_ptr(), b.readable())
+        _ = b^  # alive until copied (rule 8)
     elif K == K_FIELD and conforms_to(T, ModelField):
         encode(reflect[T].field_ref[0](v), out)
     elif K == K_CHOICE and conforms_to(T, Choice):
@@ -511,8 +670,10 @@ def _write_digits(negative: Bool, digits: String, x: Int, mut out: String):
 
 
 def to_json[T: AnyType](ref v: T) -> String:
-    var out = String()
-    encode(v, out)
+    var b = ByteBuf(256)
+    encode_bytes(v, b)
+    var out = String(span(b.read_ptr(), b.readable()))
+    _ = b^  # alive until copied: its address is all the String had (rule 8)
     return out^
 
 

@@ -1507,6 +1507,22 @@ struct Response(TrivialRegisterPassable):
         """Append to the buffered body."""
         self.write_bytes(Int(s.unsafe_ptr()), s.byte_length())
 
+    def _body_buffer(self) -> Int:
+        """The buffered body (its ByteBuf's address), for a writer that
+        fills it in place (mojo_http.api.json's `send_json`); 0 once the
+        response can't change. Then `_body_written`."""
+        var a = self._open()
+        if a == 0:
+            return 0
+        return Int(Pointer(to=_conn(a)[].resp_body))
+
+    def _body_written(self):
+        """After `_body_buffer`'s writer: the body limit, as `write` keeps
+        it."""
+        var a = self._open()
+        if a != 0 and _conn(a)[].resp_body.readable() > _MAX_RESPONSE_BODY:
+            _conn(a)[].resp_overflow = True
+
     def write_bytes(self, b: Span[UInt8, _]):
         self.write_bytes(Int(b.unsafe_ptr()), len(b))
 

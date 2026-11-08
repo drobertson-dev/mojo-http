@@ -20,8 +20,9 @@ from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
 from std.sys import argv
 
-from mojo_http.api import from_json, to_json
-from mojo_http.api.json import write_string
+from mojo_http.api import from_json
+from mojo_http.api.json import JsonWritable, encode_fields_bytes, send_json, write_string
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.cache import MemoryCache
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, ProtoWriter
@@ -133,24 +134,31 @@ struct Item(Copyable, Movable):
     var rating: Rating
 
 
-@fieldwise_init
-struct Priced(Copyable, Movable):
-    """An item as /json answers it: with its total."""
+struct PricedRef(Copyable, JsonWritable, Movable):
+    """A dataset item as /json answers it, with its total, written from the
+    item where it is (no copy of its strings and tags): its fields by the
+    JSON writer's reflection, then `total`."""
 
-    var id: Int
-    var name: String
-    var category: String
-    var price: Int
-    var quantity: Int
-    var active: Bool
-    var tags: List[String]
-    var rating: Rating
-    var total: Int
+    var item: Int
+    """The dataset's `Item` (its address; the dataset outlives the request)."""
+    var m: Int
+
+    def __init__(out self, item: Int, m: Int):
+        self.item = item
+        self.m = m
+
+    def write_json(self, mut out: ByteBuf):
+        ref d = Pointer[Item, ImmUntrackedOrigin](unsafe_from_address=self.item)[]
+        out.append_byte(0x7B)  # {
+        encode_fields_bytes(d, out)
+        out.append_str(',"total":')
+        out.append_int(d.price * d.quantity * self.m)
+        out.append_byte(0x7D)  # }
 
 
 @fieldwise_init
 struct JsonItems(Copyable, Movable):
-    var items: List[Priced]
+    var items: List[PricedRef]
     var count: Int
 
 
@@ -206,12 +214,10 @@ def json_items(req: Request, res: Response):
     try:
         ref data = _DATASET.get_or_create_ptr()[]
         count = min(count, len(data))
-        var items = List[Priced](capacity=count)
+        var items = List[PricedRef](capacity=count)
         for i in range(count):
-            ref d = data[i]
-            items.append(Priced(d.id, d.name, d.category, d.price, d.quantity, d.active, d.tags.copy(), d.rating.copy(), d.price * d.quantity * m))
-        res.header("Content-Type", "application/json")
-        res.text(to_json(JsonItems(items^, count)))
+            items.append(PricedRef(Int(Pointer(to=data[i])), m))
+        send_json(res, JsonItems(items^, count))
     except:
         res.status(500)
         res.text("no dataset\n")

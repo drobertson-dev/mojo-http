@@ -79,6 +79,7 @@ func main() {
 	caFile := flag.String("tls", "", "connect over TLS 1.3, trusting this CA certificate (server name example.test)")
 	resume := flag.Bool("resume", false, "with -tls: resume sessions from tickets (shared client session cache)")
 	rate := flag.Float64("rate", 0, "requests a second in all, each sent at a fixed time (open load; not with -p or -close)")
+	header := flag.String("H", "", "an extra request field, as \"Name: value\" (Accept-Encoding: gzip, say)")
 	flag.Parse()
 	if *rate > 0 && (*depth != 1 || *closeEach) {
 		fmt.Println("-rate works with -p 1, without -close")
@@ -114,6 +115,9 @@ func main() {
 		}
 	}
 	head := *method + " " + *path + " HTTP/1.1\r\nHost: bench\r\nUser-Agent: httpload\r\n"
+	if *header != "" {
+		head += *header + "\r\n"
+	}
 	if *body != "" {
 		head += "Content-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(*body)) + "\r\n"
 	}

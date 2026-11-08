@@ -110,6 +110,7 @@ from .json import (
     detail_json,
     drop,
     encode,
+    send_json,
     error_json,
     kind,
     length_error,
@@ -2702,9 +2703,7 @@ def _finish_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, var
     comptime if R.status == 204 or R.status == 304:
         _ = out^
     else:
-        var body = String(capacity_bytes=256)
-        encode(out, body)
-        _send_json(res, body)
+        send_json(res, out)
     return 0
 
 

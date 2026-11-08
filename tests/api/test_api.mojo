@@ -73,6 +73,15 @@ def test_encode_models() raises:
 
 
 def test_encode_floats() raises:
+    # Integral values take a short path (the integer and ".0"): its edges,
+    # against Python's repr of each.
+    for pair in [
+        ("3.0", "3.0"), ("-2.0", "-2.0"), ("0.0", "0.0"), ("-0.0", "-0.0"),
+        ("1e14", "100000000000000.0"), ("999999999999999.0", "999999999999999.0"),
+        ("1e15", "1000000000000000.0"), ("-999999999999999.0", "-999999999999999.0"),
+        ("-1e15", "-1000000000000000.0"), ("123456789012345.0", "123456789012345.0"),
+    ]:
+        assert_equal(to_json(atof(pair[0])), pair[1])
     assert_equal(to_json(Float64(1)), "1.0")
     assert_equal(to_json(Float64(0.1)), "0.1")
     assert_equal(to_json(Float64(1e16)), "1e+16")
