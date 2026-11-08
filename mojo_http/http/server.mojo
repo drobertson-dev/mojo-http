@@ -218,6 +218,14 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     handshake (nor three times its bytes) out of the server. It costs a new
     client a round trip; one back with a token from its last connection
     (NEW_TOKEN) skips it. Off by default, as in nginx's `quic_retry`."""
+    var io_uring: Bool
+    """Linux: accepted connections' reads and writes go through each
+    worker's io_uring (runtime/io.mojo), batched into one system call per
+    turn of its loop rather than two per request. On by default; a kernel
+    before 5.19 (provided-buffer rings) or a container that refuses
+    io_uring (Docker's default seccomp profile) gets epoll as before. The
+    environment's MOJO_HTTP_IO_URING (0 or 1) overrides it. Elsewhere it
+    does nothing."""
 
     @staticmethod
     def default() -> Self:
@@ -238,6 +246,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             False,
             False,
             False,
+            True,
         )
 
 
@@ -2029,7 +2038,14 @@ def _client_left(c: ConnPtr) -> Bool:
     plaintext is a further request's, kept in the input buffer (in the room
     reserved before the handler started, so its views stay put)."""
     var s = src_at(c[].src)
-    if not s[].readable and not s[].hup:
+    if s[].uring and c[].tx_state == 0:
+        # io_uring (runtime/io.mojo): what's been received is queued on the
+        # source, and a receive stays armed to wake the watch.
+        var q = current_executor()[].io.uring_peek(c[].src)
+        if q == 1:
+            c[].watch_off = True
+        return q == 0
+    if not s[].readable and not s[].hup and not s[].uring:
         return False
     if c[].tx_state != 0:
         var room = c[].inbuf.writable()
@@ -3112,6 +3128,14 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     var cap = a[].config.max_connections
     if cap > 0:
         cx[].conn_cap = max(1, (cap + a[].workers - 1) // a[].workers)
+    # io_uring for this worker's connections (Linux; runtime/io.mojo).
+    var uring = a[].config.io_uring
+    var env = getenv("MOJO_HTTP_IO_URING")
+    if env == "0":
+        uring = False
+    elif env == "1":
+        uring = True
+    current_executor()[].io.uring_wanted = uring
     return Int(mem^.unsafe_leak())
 
 

@@ -11,8 +11,8 @@ map. Several choices here follow from the compiler limits described in
 > platform-provided operating-system libraries (libc/libSystem) through FFI,
 > plus AWS-LC for cryptographic primitives only.
 
-Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `pthread_*`, `clock_gettime`
-via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
+Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `io_uring_*` (as raw
+system calls), `pthread_*`, `clock_gettime` via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
 the bundled allocator) is part of the toolchain, not an added dependency.
 
 Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
@@ -96,6 +96,16 @@ yet.
   connection's task is created on its worker and never leaves it. The I/O
   driver uses edge-triggered kqueue (macOS) or epoll (Linux) behind one
   `Poller`, with an eventfd or user event for cross-thread wakes.
+- **io_uring for connections (Linux).** A server's accepted connections
+  read and write through their worker's ring (`platform/uring.mojo`,
+  written by hand: no liburing), handed to the kernel in one
+  `io_uring_enter` per turn of the loop; the ring's own fd sits in epoll
+  with everything else. Receives are multishot into a provided-buffer
+  ring; sends are write-behind (taken at once, sent from the driver's own
+  copy, one at a time per connection), and a connection closed with bytes
+  still going lingers until they're sent. `runtime/io.mojo` has the
+  details; `ServerConfig.io_uring` (on by default) or
+  `MOJO_HTTP_IO_URING=0` turns it off.
 
 ## Serving a connection
 

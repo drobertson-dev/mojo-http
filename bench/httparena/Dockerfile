@@ -13,10 +13,12 @@ RUN curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VER
 WORKDIR /src
 COPY mojo-http.tar /tmp/mojo-http.tar
 RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install --locked
-COPY server.mojo entrypoint.sh fortunes.html /src/arena/
+COPY server.mojo fortunes.html /src/arena/
 RUN pixi run mojo build -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
+# After the build, so changing how it's started doesn't rebuild it.
+COPY entrypoint.sh /src/arena/
 EXPOSE 8080 8081 8443
 CMD ["sh", "/src/arena/entrypoint.sh"]

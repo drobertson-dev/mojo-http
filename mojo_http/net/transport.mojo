@@ -15,6 +15,7 @@ calls of about half a microsecond.
 """
 
 from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
+from mojo_http.runtime.executor import exec_at
 from mojo_http.runtime.io import ERR_CLOSED, errno_code, src_at
 
 from .tcp import TcpStream
@@ -109,6 +110,9 @@ struct TcpTransport(Transport):
         var s = src_at(src)
         if s[].gen != gen or not s[].open:
             return ERR_CLOSED
+        if s[].uring:
+            var r = exec_at(s[].executor)[].io.uring_recv(src, dst, room)
+            return WANT_READ if r == -1 else r
         while True:
             if not s[].readable:
                 return WANT_READ
@@ -130,6 +134,9 @@ struct TcpTransport(Transport):
         var s = src_at(src)
         if s[].gen != gen or not s[].open:
             return ERR_CLOSED
+        if s[].uring:
+            var r = exec_at(s[].executor)[].io.uring_send(src, data, n)
+            return WANT_WRITE if r == -1 else r
         while True:
             if not s[].writable:
                 return WANT_WRITE

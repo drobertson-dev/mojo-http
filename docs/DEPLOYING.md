@@ -123,7 +123,12 @@ written out when the workers stop.
 
 - **Linux:** glibc 2.35 or later (Ubuntu 22.04, Debian 12 or later), for
   Mojo's runtime library. A kernel from 5.11 on is preferred
-  (`epoll_pwait2`); older ones work through `epoll_wait`.
+  (`epoll_pwait2`); older ones work through `epoll_wait`. From 5.19 on
+  connections use io_uring (multishot receives from 6.0); before that, or
+  where io_uring is refused, epoll. Docker's default seccomp profile
+  refuses it: run with `--security-opt seccomp=unconfined` (or a profile
+  allowing `io_uring_setup`, `io_uring_enter` and `io_uring_register`) to
+  have it. `MOJO_HTTP_IO_URING=0` turns it off.
 - **Copying binaries:** a binary built with Pixi loads the Mojo runtime
   libraries (and AWS-LC, for TLS) from the Pixi environment it was built in.
   To run it elsewhere, copy those libraries along (`ldd` lists them) and set

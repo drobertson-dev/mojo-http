@@ -71,7 +71,7 @@ from mojo_http.platform.socket import (
     sys_socket,
 )
 from mojo_http.runtime import Runtime, Status, now_ns, sleep_ms
-from mojo_http.runtime.io import ERR_TIMED_OUT
+from mojo_http.runtime.io import ERR_TIMED_OUT, URING_TX_SLACK
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
 
@@ -1000,7 +1000,9 @@ def test_h2_unflushed_then_close() raises:
     server's listener gets the measurement's SNDBUF, which its accepted
     sockets inherit: autotuned, the send buffer grew during the connection,
     under load past the margin, and the whole response was written."""
-    var n = socket_capacity() + 32 * 1024
+    # Plus what io_uring's write-behind takes beyond the socket (Linux, by
+    # default); more than the socket takes either way.
+    var n = socket_capacity() + 32 * 1024 + URING_TX_SLACK
     _ = take_log()
     var server = start(h2=True)
     _ = sys_setsockopt_int(Int32(server.listener.fd), SOL_SOCKET, SO_SNDBUF, SNDBUF)

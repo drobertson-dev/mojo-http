@@ -173,9 +173,14 @@ struct TcpStream(TrivialRegisterPassable):
         return WriteAll(self.src, self.gen, buf, len, deadline_ns)
 
     def shutdown_write(self):
-        """Send FIN: the peer reads EOF; we can still read."""
+        """Send FIN: the peer reads EOF; we can still read. (Through io_uring,
+        after the sends still queued: runtime/io.mojo.)"""
         if self.is_valid():
-            _ = sys_shutdown(Int32(src_at(self.src)[].fd), SHUT_WR)
+            var s = src_at(self.src)
+            if s[].uring:
+                exec_at(s[].executor)[].io.uring_shutdown(self.src)
+            else:
+                _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
 
     def close(self):
         """Close the socket. Tasks blocked on it wake with ERR_CLOSED."""
@@ -344,12 +349,13 @@ struct AcceptResult(TrivialRegisterPassable):
         return self.err == 0
 
 
-def _adopt_socket(fd: c_int, executor: Int) -> TcpStream:
-    """Make an accepted/connected fd nonblocking and register it."""
+def _adopt_socket(fd: c_int, executor: Int, uring: Bool = False) -> TcpStream:
+    """Make an accepted/connected fd nonblocking and register it (its I/O
+    through the worker's io_uring if `uring`: runtime/io.mojo)."""
     if not prepare_stream_socket(fd):
         _ = sys_close(fd)
         return TcpStream(0, 0)
-    var src = exec_at(executor)[].io.open(Int(fd), executor)
+    var src = exec_at(executor)[].io.open_uring(Int(fd), executor) if uring else exec_at(executor)[].io.open(Int(fd), executor)
     if src == 0:
         _ = sys_close(fd)
         return TcpStream(0, 0)
@@ -584,7 +590,7 @@ def _accept_step(src: Int, gen: Int, resumed: Bool) -> Int:
         var peer = SockAddrIn6(0, 0, 0, 0, 0, 0)
         var fd = sys_accept(Int32(s[].fd), peer)
         if fd >= 0:
-            var st = _adopt_socket(fd, s[].executor)
+            var st = _adopt_socket(fd, s[].executor, exec_at(s[].executor)[].io.uring_wanted)
             if st.src == 0:
                 return ERR_CLOSED
             var a = src_at(st.src)

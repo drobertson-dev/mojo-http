@@ -14,14 +14,60 @@ Readiness protocol (edge-triggered backend):
 Because events are only applied between task resumptions, "saw EAGAIN ->
 cleared flag -> registered waiter" cannot interleave with an incoming edge:
 the edge is applied afterwards and finds the waiter. No readiness is lost.
+
+io_uring (Linux, a server's accepted connections when enabled:
+`IoDriver.uring_wanted`): such a source isn't in epoll. Its recv and send
+are operations on the worker's ring (`uring_recv`, `uring_send`, used by
+`TcpTransport`), queued as tasks ask and handed to
+the kernel together in one io_uring_enter before the executor polls
+(`uring_before_poll`); the ring's own fd is in epoll, so a completion
+ends a wait, and completions set the flags and wake the waiters as events
+do. The kernel only touches
+the worker's memory. A receive is multishot (kernel 6.0; single-shot
+before): armed once, it fills a buffer from the provided-buffer ring each
+time data arrives, queued on the source until `uring_recv` copies it out;
+past _RX_QMAX unread it's cancelled, and armed again once they're read. A
+completion without F_MORE ends it (not end of input: that's a 0). A send is
+write-behind: `uring_send` copies the bytes to the source's queue and
+reports them taken at once (as send(2) does when the socket buffer has
+room); one send at a time goes to the kernel per source, from the
+operation's own buffer (MSG_WAITALL: all of it, or an error), the next
+from what queued meanwhile. Past _TX_HIGH queued, `uring_send` says not
+yet and the writer waits. A failed send fails the ones after. Every
+operation is an entry in the driver's table (`ops`), its user data that
+entry's index and a sequence number, and a completion for a source since
+closed (its generation moved on) only frees the entry. A close cancels
+the source's receive in flight, which would otherwise hold the socket;
+with a send still in flight it lingers: the ring keeps the fd, sends what
+was queued and then closes it, for _LINGER_NS at most. A shutdown's FIN
+waits for the queue the same way (`uring_shutdown`).
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 
+from std.memory import unsafe_memcpy
+from std.sys.info import CompilationTarget
+
+from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
-from mojo_http.platform.socket import Ipv6, sys_close
+from mojo_http.platform.socket import SHUT_WR, Ipv6, sys_close, sys_shutdown
+from mojo_http.platform.uring import (
+    OP_ASYNC_CANCEL,
+    OP_RECV,
+    OP_SEND,
+    RECV_MULTISHOT,
+    SQE_BUFFER_SELECT,
+    CQE_F_BUFFER,
+    CQE_F_MORE,
+    Uring,
+    sqe_buf_group,
+    sqe_flags,
+    sqe_ioprio,
+    sqe_op_flags,
+    sqe_set,
+)
 from .task import WaitToken, WAKE_NOTIFY
 
 
@@ -58,6 +104,30 @@ struct IoSource(Movable):
     | its port; 0 if unknown. An IPv6 peer has only its port here, and its
     address in `peer6` (an IPv4-mapped one is IPv4)."""
     var peer6: Ipv6
+    var uring: Bool
+    """Its recv and send go through the worker's io_uring (module docs)."""
+    var is_ring: Bool
+    """The ring's own fd, in epoll: its events mean completions to reap."""
+    var rx_op: Int
+    """The receive armed (multishot: until a completion without F_MORE),
+    its op index + 1; or 0."""
+    var rx_q: List[Int]
+    """Ring buffers holding bytes received and not yet read out, oldest
+    first: buffer id << 32 | length."""
+    var rx_off: Int
+    """How much of the oldest has been read."""
+    var rx_stop: Bool
+    """The receive was cancelled (too much queued); it ends on its own."""
+    var rx_end: Int
+    """1 while the stream goes on; 0 at end of input; an error code."""
+    var tx_op: Int
+    """The send in flight (its op index + 1), or 0."""
+    var tx_pend: List[UInt8]
+    """Bytes taken by `uring_send`, for the send after the one in flight."""
+    var tx_err: Int
+    """0, or the error a send failed with (every later send reports it)."""
+    var tx_fin: Bool
+    """A shutdown waits for the queue to be sent (the FIN goes after)."""
 
     def __init__(out self):
         self.gen = 1
@@ -81,6 +151,17 @@ struct IoSource(Movable):
         self.w_done = 0
         self.peer = 0
         self.peer6 = Ipv6(0, 0)
+        self.uring = False
+        self.is_ring = False
+        self.rx_op = 0
+        self.rx_q = List[Int]()
+        self.rx_off = 0
+        self.rx_stop = False
+        self.rx_end = 1
+        self.tx_op = 0
+        self.tx_pend = List[UInt8]()
+        self.tx_err = 0
+        self.tx_fin = False
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -108,6 +189,12 @@ struct IoSource(Movable):
 
 
 comptime SrcPtr = Pointer[IoSource, MutUntrackedOrigin]
+comptime _RingPtr = Pointer[Uring, MutUntrackedOrigin]
+
+
+@always_inline
+def _ring_at(addr: Int) -> _RingPtr:
+    return _RingPtr(unsafe_from_address=addr)
 
 
 @always_inline
@@ -115,11 +202,70 @@ def src_at(addr: Int) -> SrcPtr:
     return SrcPtr(unsafe_from_address=addr)
 
 
+comptime _OP_RECV = 1
+comptime _OP_SEND = 2
+comptime _OP_CANCEL = 3
+comptime _OP_LINGER = 4
+"""A send for a source closed meanwhile: its record holds the fd."""
+comptime _OP_INTS = 4
+"""An op's record: kind, source (a lingering send's: the fd), source
+generation, sequence."""
+comptime _TX_HIGH = 256 * 1024
+"""Queued bytes past which `uring_send` says not yet."""
+comptime URING_TX_SLACK = 2 * _TX_HIGH
+"""How many bytes an io_uring source may take beyond what its socket has:
+the send in flight and the queue behind it (write-behind: module docs)."""
+comptime _LINGER_NS = 10_000_000_000
+"""How long a closed source's sends may go on before they're cancelled."""
+comptime _RING_ENTRIES = 4096
+comptime _RING_CQ = 16384
+comptime _RING_BUFFERS = 2048
+comptime _RING_BUFFER = 4096
+comptime _RX_QMAX = 16
+"""Buffers queued unread on one source past which its receive is
+cancelled (armed again when they're read)."""
+comptime _ECANCELED = 125
+comptime _EINVAL = 22
+comptime _BUF_GROUP = 1
+comptime _ENOBUFS = 105
+comptime _MSG_NOSIGNAL = 0x4000
+comptime _MSG_WAITALL = 0x100
+comptime _CANCEL_ALL = 1 << 0
+comptime _CANCEL_FD = 1 << 1
+comptime _CANCEL_ANY = 1 << 2
+
+
 struct IoDriver(Movable):
     var poller: Poller
     var _sources: List[Int]
     var _free: Int
     var open_sources: Int
+    var uring_wanted: Bool
+    """Accepted connections should use io_uring (Linux; a server's choice)."""
+    var ring: Int
+    """The worker's `Uring` (its address), made at the first such source;
+    0 before, or -1 if the kernel won't."""
+    var ring_src: Int
+    var ops: List[Int]
+    var op_bufs: List[List[UInt8]]
+    var op_free: List[Int]
+    var op_seq: Int
+    var ops_live: Int
+    var rx_retry: List[Int]
+    """Sources whose receive the buffer ring couldn't serve (ENOBUFS):
+    queued again before the next submission."""
+    var op_next: List[List[UInt8]]
+    """A lingering send's queue: what goes after it (by op index)."""
+    var lingers: List[Int]
+    """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
+    var tx_kick: List[Int]
+    """Sources whose next send found the submission queue full."""
+    var turns: Int
+    var tearing: Bool
+    """`teardown` is cancelling everything: no more sends start."""
+    var multishot: Bool
+    """Receives are multishot (one armed per source, many completions);
+    False once the kernel refused one (before 6.0): single-shot then."""
 
     def __init__(out self):
         try:
@@ -129,6 +275,21 @@ struct IoDriver(Movable):
         self._sources = List[Int](capacity=64)
         self._free = 0
         self.open_sources = 0
+        self.uring_wanted = False
+        self.ring = 0
+        self.ring_src = 0
+        self.ops = List[Int]()
+        self.op_bufs = List[List[UInt8]]()
+        self.op_free = List[Int]()
+        self.op_seq = 0
+        self.ops_live = 0
+        self.rx_retry = List[Int]()
+        self.op_next = List[List[UInt8]]()
+        self.lingers = List[Int]()
+        self.tx_kick = List[Int]()
+        self.turns = 0
+        self.multishot = True
+        self.tearing = False
 
     def open(
         mut self,
@@ -165,11 +326,100 @@ struct IoDriver(Movable):
         s[].peer = 0
         s[].peer6 = Ipv6(0, 0)
         s[].executor = executor
+        s[].uring = False
+        s[].is_ring = False
+        s[].rx_op = 0
+        s[].rx_q.clear()
+        s[].rx_off = 0
+        s[].rx_stop = False
+        s[].rx_end = 1
+        s[].tx_op = 0
+        s[].tx_err = 0
+        s[].tx_fin = False
         if not self.poller.register(fd, addr, want_write):
             self._recycle(addr)
             return 0
         self.open_sources += 1
         return addr
+
+    def open_uring(mut self, fd: Int, executor: Int) -> Int:
+        """`open`, for a connection whose I/O goes through the worker's
+        io_uring (module docs), made here the first time; falls back to
+        `open` (epoll) if the kernel won't."""
+        if not self._ring_ready(executor):
+            return self.open(fd, executor)
+        var addr = self._free
+        if addr != 0:
+            self._free = src_at(addr)[].next_free
+        else:
+            var a = alloc(Layout[IoSource].single())
+            a.unsafe_ptr().unsafe_write(IoSource())
+            addr = Int(a^.unsafe_leak())
+            self._sources.append(addr)
+        var s = src_at(addr)
+        s[].fd = fd
+        s[].open = True
+        s[].readable = True
+        s[].writable = True
+        s[].hup = False
+        s[].err = False
+        s[].r_rec = 0
+        s[].w_rec = 0
+        s[].connecting = False
+        s[].borrowed = False
+        s[].has_write = False
+        s[].w_done = 0
+        s[].peer = 0
+        s[].peer6 = Ipv6(0, 0)
+        s[].executor = executor
+        s[].uring = True
+        s[].is_ring = False
+        s[].rx_op = 0
+        s[].rx_q.clear()
+        s[].rx_off = 0
+        s[].rx_stop = False
+        s[].rx_end = 1
+        s[].tx_op = 0
+        s[].tx_err = 0
+        s[].tx_fin = False
+        self.open_sources += 1
+        return addr
+
+    def _ring_ready(mut self, executor: Int) -> Bool:
+        """The ring, made (on this worker's thread) the first time."""
+        if self.ring > 0:
+            return True
+        if self.ring < 0:
+            return False
+        comptime if not CompilationTarget.is_linux():
+            self.ring = -1
+            return False
+        try:
+            var made = Uring(_RING_ENTRIES, _RING_CQ)
+            var mem = alloc(Layout[Uring].single())
+            mem.unsafe_ptr().unsafe_write(made^)
+            var addr = Int(mem^.unsafe_leak())
+            var r = _ring_at(addr)
+            try:
+                r[].setup_buffers(_RING_BUFFERS, _RING_BUFFER, _BUF_GROUP)
+            except e:
+                r.unsafe_deinit_pointee()
+                dealloc(ThinAllocation(unsafe_owned_ptr=r).unsafe_with_layout(Layout[Uring].single()))
+                raise e^
+            var src = self.open(r[].fd, executor, want_write=False, borrowed=True)
+            if src == 0:
+                r.unsafe_deinit_pointee()
+                dealloc(ThinAllocation(unsafe_owned_ptr=r).unsafe_with_layout(Layout[Uring].single()))
+                self.ring = -1
+                return False
+            src_at(src)[].is_ring = True
+            self.open_sources -= 1  # not a source anything waits on
+            self.ring_src = src
+            self.ring = addr
+            return True
+        except:
+            self.ring = -1
+            return False
 
     def close(mut self, addr: Int) -> List[WaitToken]:
         """Close the fd and recycle the source. Returns the tokens of tasks
@@ -183,6 +433,11 @@ struct IoDriver(Movable):
             woken.append(s[].take_reader())
         if s[].w_rec != 0:
             woken.append(s[].take_writer())
+        if s[].uring and self._uring_forget(addr):
+            # Lingering: the ring closes the fd once the queue is sent.
+            self._recycle(addr)
+            self.open_sources -= 1
+            return woken^
         if s[].borrowed:
             self.poller.deregister(s[].fd, s[].has_write)
         else:
@@ -191,6 +446,448 @@ struct IoDriver(Movable):
         self._recycle(addr)
         self.open_sources -= 1
         return woken^
+
+    # ---------------------------------------------------------------- io_uring
+
+    def _op_new(mut self, kind: Int, src: Int) -> Int:
+        """An op record for `src`: its index."""
+        var i: Int
+        if len(self.op_free) > 0:
+            i = self.op_free.pop()
+        else:
+            i = len(self.ops) // _OP_INTS
+            for _ in range(_OP_INTS):
+                self.ops.append(0)
+            self.op_bufs.append(List[UInt8]())
+            self.op_next.append(List[UInt8]())
+        self.op_seq += 1
+        self.ops[i * _OP_INTS] = kind
+        self.ops[i * _OP_INTS + 1] = src
+        self.ops[i * _OP_INTS + 2] = src_at(src)[].gen if src != 0 else 0
+        self.ops[i * _OP_INTS + 3] = self.op_seq & 0xFFFFFFFF
+        self.ops_live += 1
+        return i
+
+    @always_inline
+    def _op_data(self, i: Int) -> UInt64:
+        """The user data an op's entry carries: its sequence and index."""
+        return (UInt64(self.ops[i * _OP_INTS + 3]) << 32) | UInt64(i)
+
+    def _op_free(mut self, i: Int):
+        self.ops[i * _OP_INTS] = 0
+        self.op_free.append(i)
+        self.ops_live -= 1
+
+    def _sqe(mut self) -> Int:
+        """A submission entry, submitting what's queued first if the queue
+        is full."""
+        var r = _ring_at(self.ring)
+        var e = r[].sqe()
+        if e == 0:
+            _ = r[].submit()
+            e = r[].sqe()
+        return e
+
+    def _arm_recv(mut self, src: Int):
+        """A receive for `src`, into a buffer the kernel picks when data
+        comes."""
+        var s = src_at(src)
+        var e = self._sqe()
+        if e == 0:
+            self.rx_retry.append(src)
+            return
+        var i = self._op_new(_OP_RECV, src)
+        sqe_set(e, OP_RECV, s[].fd, 0, 0, self._op_data(i))
+        sqe_flags(e, SQE_BUFFER_SELECT)
+        sqe_buf_group(e, _BUF_GROUP)
+        if self.multishot:
+            sqe_ioprio(e, RECV_MULTISHOT)
+        s[].rx_op = i + 1
+        s[].rx_stop = False
+
+    def uring_recv(mut self, src: Int, dst: Int, room: Int) -> Int:
+        """`TcpTransport.recv` for an io_uring source: bytes received, 0 at
+        end of input, an error code, or -1 meaning nothing yet (a receive is
+        then armed, unless one is)."""
+        var s = src_at(src)
+        if len(s[].rx_q) > 0:
+            var r = _ring_at(self.ring)
+            var n = 0
+            var k = 0
+            while k < len(s[].rx_q) and n < room:
+                var q = s[].rx_q[k]
+                var bid = q >> 32
+                var left = (q & 0xFFFFFFFF) - s[].rx_off
+                var c = min(left, room - n)
+                unsafe_memcpy(
+                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst + n),
+                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=r[].buffer(bid) + s[].rx_off),
+                    count=c,
+                )
+                n += c
+                if c == left:
+                    r[].give_back(bid)
+                    s[].rx_off = 0
+                    k += 1
+                else:
+                    s[].rx_off += c
+            if k > 0:
+                if k == len(s[].rx_q):
+                    s[].rx_q.clear()
+                else:
+                    var rest = List[Int](capacity=len(s[].rx_q) - k)
+                    for j in range(k, len(s[].rx_q)):
+                        rest.append(s[].rx_q[j])
+                    s[].rx_q = rest^
+            return n
+        if s[].rx_end != 1:
+            return s[].rx_end
+        if s[].rx_op == 0:
+            self._arm_recv(src)
+        s[].readable = False
+        return -1
+
+    def uring_send(mut self, src: Int, data: Int, n: Int) -> Int:
+        """`TcpTransport.send` for an io_uring source: how many bytes it took
+        (queued, write-behind: module docs), an error code (a send failed),
+        or -1 meaning not yet (the queue is full; the writer is woken as
+        sends finish)."""
+        var s = src_at(src)
+        if s[].tx_err != 0:
+            return s[].tx_err
+        var room = _TX_HIGH - len(s[].tx_pend)
+        if room <= 0:
+            s[].writable = False
+            return -1
+        var k = min(n, room)
+        var at = len(s[].tx_pend)
+        s[].tx_pend.resize(at + k, 0)
+        unsafe_memcpy(
+            dest=s[].tx_pend.unsafe_ptr().unsafe_offset(at),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data),
+            count=k,
+        )
+        if s[].tx_op == 0:
+            self._tx_issue(src)
+        return k
+
+    def _tx_issue(mut self, src: Int):
+        """The source's queue handed to a send (none in flight)."""
+        var s = src_at(src)
+        if len(s[].tx_pend) == 0:
+            return
+        var e = self._sqe()
+        if e == 0:
+            self.tx_kick.append(src)  # issued before the next submission
+            return
+        var i = self._op_new(_OP_SEND, src)
+        swap(self.op_bufs[i], s[].tx_pend)
+        s[].tx_pend.resize(0, 0)
+        ref b = self.op_bufs[i]
+        sqe_set(e, OP_SEND, s[].fd, Int(b.unsafe_ptr()), len(b), self._op_data(i))
+        sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
+        s[].tx_op = i + 1
+
+    def _cancel_op(mut self, target: Int):
+        """Cancel the operation `target` (an op index); its last completion
+        says when it's over."""
+        var e = self._sqe()
+        if e == 0:
+            return
+        var i = self._op_new(_OP_CANCEL, 0)
+        # The target's user data goes in addr (liburing's prep_cancel64).
+        sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, self._op_data(i))
+        Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=e + 16)[] = self._op_data(target)
+
+    def _linger_send(mut self, fd: Int, mut bytes: List[UInt8]) -> Bool:
+        """A send of `bytes` on a closed source's lingering fd; False if no
+        entry was free."""
+        var e = self._sqe()
+        if e == 0:
+            return False
+        var i = self._op_new(_OP_LINGER, 0)
+        self.ops[i * _OP_INTS + 1] = fd
+        swap(self.op_bufs[i], bytes)
+        ref b = self.op_bufs[i]
+        sqe_set(e, OP_SEND, fd, Int(b.unsafe_ptr()), len(b), self._op_data(i))
+        sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
+        return True
+
+    def _linger_end(mut self, fd: Int):
+        """A lingering fd's queue is sent (or failed, or timed out)."""
+        _ = sys_close(Int32(fd))
+        var k = 0
+        while k < len(self.lingers):
+            if self.lingers[k] == fd:
+                self.lingers[k] = self.lingers[len(self.lingers) - 2]
+                self.lingers[k + 1] = self.lingers[len(self.lingers) - 1]
+                _ = self.lingers.pop()
+                _ = self.lingers.pop()
+                return
+            k += 2
+
+    def _linger_live(self, fd: Int) -> Bool:
+        """The lingering fd's deadline hasn't passed (it wasn't cancelled)."""
+        var k = 0
+        while k < len(self.lingers):
+            if self.lingers[k] == fd:
+                return self.lingers[k + 1] >= 0
+            k += 2
+        return False
+
+    def uring_peek(mut self, src: Int) -> Int:
+        """What a read would find, without taking it (`sys_peek`'s answer for
+        an io_uring source): PEEK_DATA-like 1 (bytes queued), 0 (end of
+        input or an error), -1 (nothing yet: a receive is armed, so its
+        completion wakes the reader)."""
+        var s = src_at(src)
+        if len(s[].rx_q) > 0:
+            return 1
+        if s[].rx_end != 1:
+            return 0
+        if s[].rx_op == 0:
+            self._arm_recv(src)
+        return -1
+
+    def uring_shutdown(mut self, src: Int):
+        """`TcpStream.shutdown_write` for an io_uring source: the FIN now, or
+        once what's queued is sent (as the kernel queues it behind a socket's
+        buffered bytes)."""
+        var s = src_at(src)
+        if s[].tx_op == 0 and len(s[].tx_pend) == 0:
+            _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
+        else:
+            s[].tx_fin = True
+
+    def _uring_forget(mut self, src: Int) -> Bool:
+        """`src` is closing: its receive in flight is cancelled (else it holds
+        the socket), its buffered bytes go back to the ring. With a send in
+        flight the fd lingers (True: the caller doesn't close it); otherwise
+        what's queued is submitted now, before the fd (and its number, which
+        an entry names) can be reused."""
+        var s = src_at(src)
+        if self.ring <= 0:
+            return False
+        var r = _ring_at(self.ring)
+        for k in range(len(s[].rx_q)):
+            r[].give_back(s[].rx_q[k] >> 32)
+        s[].rx_q.clear()
+        s[].rx_off = 0
+        if s[].rx_op != 0:
+            self._cancel_op(s[].rx_op - 1)
+            s[].rx_op = 0
+            s[].rx_stop = False
+        var lingering = False
+        if s[].tx_op != 0 and s[].tx_err == 0:
+            # The send in flight becomes the fd's: it closes the fd when the
+            # queue behind it is sent.
+            var i = s[].tx_op - 1
+            self.ops[i * _OP_INTS] = _OP_LINGER
+            self.ops[i * _OP_INTS + 1] = s[].fd
+            self.ops[i * _OP_INTS + 2] = 0
+            swap(self.op_next[i], s[].tx_pend)
+            self.lingers.append(s[].fd)
+            self.lingers.append(monotonic_ns() + _LINGER_NS)
+            lingering = True
+        s[].tx_op = 0
+        s[].tx_pend.resize(0, 0)
+        if s[].tx_pend.capacity() > 65536:
+            s[].tx_pend = List[UInt8]()
+        s[].tx_err = 0
+        s[].tx_fin = False  # a lingering fd's close sends it
+        if not lingering and r[].queued > 0:
+            _ = r[].submit()
+        return lingering
+
+    def uring_settle(mut self):
+        """What's queued goes, and closed sources' sends finish (a GOAWAY, a
+        close_notify): for a second at most, as the kernel sends a closed
+        socket's buffered bytes on its own. For when the executor stops
+        polling (its run ends: the kernel cancels a thread's operations
+        when it exits) and for `teardown`."""
+        if self.ring <= 0:
+            return
+        var r = _ring_at(self.ring)
+        var drained = List[WaitToken]()
+        var until = monotonic_ns() + 1_000_000_000
+        while (len(self.lingers) > 0 or r[].queued > 0) and monotonic_ns() < until:
+            r[].publish_buffers()
+            _ = r[].submit()
+            self.uring_reap(drained)
+            if len(self.lingers) > 0 or r[].queued > 0:
+                _ = r[].wait_events(1, 1_000_000)
+
+    def uring_before_poll(mut self, mut woken: List[WaitToken]) -> Bool:
+        """Before the executor polls: completions reaped (their waiters added
+        to `woken`), the receives ENOBUFS put off queued again, and every
+        queued entry handed to the kernel in one io_uring_enter. True if
+        something was woken or is still queued (the poll then mustn't
+        block)."""
+        if self.ring <= 0:
+            return False
+        var before = len(woken)
+        self.uring_reap(woken)
+        if len(self.rx_retry) > 0:
+            var retry = List[Int]()
+            swap(retry, self.rx_retry)
+            for k in range(len(retry)):
+                var src = retry[k]
+                var s = src_at(src)
+                if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_end == 1:
+                    self._arm_recv(src)
+        if len(self.tx_kick) > 0:
+            var kick = List[Int]()
+            swap(kick, self.tx_kick)
+            for k in range(len(kick)):
+                var s = src_at(kick[k])
+                if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
+                    self._tx_issue(kick[k])
+        self.turns += 1
+        if len(self.lingers) > 0 and (self.turns & 63) == 0:
+            self._linger_check()
+        var r = _ring_at(self.ring)
+        # Nothing may stay queued while the executor sleeps: a completion
+        # reaped here can queue more (a lingering fd's next send), so
+        # submit and reap until the queue is empty (a few rounds at most;
+        # past that the poll doesn't block either).
+        var rounds = 0
+        while True:
+            r[].publish_buffers()
+            _ = r[].submit()
+            self.uring_reap(woken)
+            if r[].cq_overflowed():
+                # Completions the full queue couldn't take wait in the kernel.
+                _ = r[].wait_events(0, 0)
+                self.uring_reap(woken)
+            rounds += 1
+            if r[].queued == 0 or rounds == 4:
+                break
+        return len(woken) > before or r[].queued > 0
+
+    def _linger_check(mut self):
+        """Cancel the sends of lingering fds past their deadline (a peer not
+        reading); their completions close the fds."""
+        var now = monotonic_ns()
+        var k = 0
+        while k < len(self.lingers):
+            if self.lingers[k + 1] >= 0 and self.lingers[k + 1] <= now:
+                var e = self._sqe()
+                if e == 0:
+                    return
+                var i = self._op_new(_OP_CANCEL, 0)
+                sqe_set(e, OP_ASYNC_CANCEL, self.lingers[k], 0, 0, self._op_data(i))
+                sqe_op_flags(e, _CANCEL_FD | _CANCEL_ALL)
+                self.lingers[k + 1] = -1
+            k += 2
+
+    def uring_reap(mut self, mut woken: List[WaitToken]):
+        """Apply every completion waiting: a receive's bytes (or end, or
+        error) to its source, a send's count; waiters woken."""
+        if self.ring <= 0:
+            return
+        var r = _ring_at(self.ring)
+        while True:
+            var n = r[].cq_ready()
+            if n == 0:
+                break
+            for k in range(n):
+                var ud = r[].cqe_user_data(k)
+                var res = r[].cqe_res(k)
+                var flags = r[].cqe_flags(k)
+                var i = Int(ud & 0xFFFFFFFF)
+                if i * _OP_INTS >= len(self.ops) or UInt64(self.ops[i * _OP_INTS + 3]) != (ud >> 32) or self.ops[i * _OP_INTS] == 0:
+                    if (flags & CQE_F_BUFFER) != 0:
+                        r[].give_back(flags >> 16)
+                    continue
+                var kind = self.ops[i * _OP_INTS]
+                var src = self.ops[i * _OP_INTS + 1]
+                var gen = self.ops[i * _OP_INTS + 2]
+                var more = kind == _OP_RECV and (flags & CQE_F_MORE) != 0
+                if not more:
+                    self._op_free(i)  # a multishot receive's lasts until its last
+                # (A lingering send's record holds an fd, not a source.)
+                var live = kind != _OP_LINGER and src != 0 and src_at(src)[].gen == gen and src_at(src)[].open
+                if kind == _OP_RECV:
+                    if not live:
+                        if (flags & CQE_F_BUFFER) != 0:
+                            r[].give_back(flags >> 16)
+                        continue
+                    var s = src_at(src)
+                    if not more and s[].rx_op == i + 1:
+                        s[].rx_op = 0
+                        s[].rx_stop = False
+                    if res > 0 and (flags & CQE_F_BUFFER) != 0:
+                        s[].rx_q.append(((flags >> 16) << 32) | res)
+                        if more and len(s[].rx_q) > _RX_QMAX and not s[].rx_stop:
+                            # The reader is behind: stop receiving until it
+                            # catches up (it arms a receive again when empty).
+                            self._cancel_op(i)
+                            s[].rx_stop = True
+                    elif res == 0:
+                        s[].rx_end = 0
+                        s[].hup = True
+                    elif res == -_ENOBUFS or res == -_ECANCELED:
+                        # Out of buffers, or stopped for a reader behind:
+                        # armed again before the next submission if nothing
+                        # is queued (else the reader arms it when it's read).
+                        if len(s[].rx_q) == 0 and s[].rx_op == 0:
+                            self.rx_retry.append(src)
+                        continue
+                    elif res == -_EINVAL and self.multishot:
+                        self.multishot = False  # a kernel without multishot receives
+                        self.rx_retry.append(src)
+                        continue
+                    else:
+                        if (flags & CQE_F_BUFFER) != 0:
+                            r[].give_back(flags >> 16)
+                        s[].rx_end = errno_code(-res)
+                        s[].err = True
+                    s[].readable = True
+                    if s[].r_rec != 0:
+                        woken.append(s[].take_reader())
+                elif kind == _OP_SEND:
+                    if not live:
+                        continue
+                    var s = src_at(src)
+                    s[].tx_op = 0
+                    ref b = self.op_bufs[i]
+                    if res < 0:
+                        s[].tx_err = errno_code(-res)
+                        s[].err = True
+                        s[].tx_pend.resize(0, 0)
+                    elif res < len(b):
+                        # Short (a signal, despite MSG_WAITALL): the rest first.
+                        var rest = List[UInt8](capacity=len(b) - res + len(s[].tx_pend))
+                        rest.extend(Span(b)[res:])
+                        rest.extend(Span(s[].tx_pend))
+                        s[].tx_pend = rest^
+                    b.resize(0, 0)
+                    if b.capacity() > 65536:
+                        b = List[UInt8]()
+                    if s[].tx_err == 0:
+                        self._tx_issue(src)
+                    if s[].tx_fin and s[].tx_op == 0:
+                        s[].tx_fin = False
+                        _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
+                    s[].writable = True
+                    if s[].w_rec != 0:
+                        woken.append(s[].take_writer())
+                elif kind == _OP_LINGER:
+                    var fd = src
+                    var queued = List[UInt8]()
+                    swap(queued, self.op_next[i])
+                    if res >= 0 and res < len(self.op_bufs[i]):
+                        var rest = List[UInt8](capacity=len(self.op_bufs[i]) - res + len(queued))
+                        rest.extend(Span(self.op_bufs[i])[res:])
+                        rest.extend(Span(queued))
+                        queued = rest^
+                    self.op_bufs[i].resize(0, 0)
+                    var go_on = res >= 0 and len(queued) > 0 and self._linger_live(fd) and not self.tearing
+                    if go_on:
+                        go_on = self._linger_send(fd, queued)
+                    if not go_on:
+                        self._linger_end(fd)
+            r[].cq_advance(n)
 
     def _recycle(mut self, addr: Int):
         var s = src_at(addr)
@@ -201,6 +898,30 @@ struct IoDriver(Movable):
         self._free = addr
 
     def teardown(mut self):
+        if self.ring > 0:
+            var r = _ring_at(self.ring)
+            var drained = List[WaitToken]()
+            self.uring_settle()
+            # Then cancel what's in flight and let it finish before the
+            # memory it reads or fills goes.
+            self.tearing = True
+            var e = self._sqe()
+            if e != 0:
+                sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, 0)
+                sqe_op_flags(e, _CANCEL_ANY | _CANCEL_ALL)
+            _ = r[].submit()
+            var tries = 0
+            while self.ops_live > 0 and tries < 1000:
+                self.uring_reap(drained)
+                _ = r[].submit()
+                if self.ops_live > 0:
+                    _ = r[].wait_events(1, 10_000_000)
+                tries += 1
+            while len(self.lingers) > 0:
+                self._linger_end(self.lingers[0])
+            r.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=r).unsafe_with_layout(Layout[Uring].single()))
+            self.ring = 0
         for addr in self._sources:
             var p = src_at(addr)
             if p[].open and not p[].borrowed:
@@ -222,7 +943,9 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
     var i = 0
     while i < n:
         var token = io[].poller.token(i)
-        if token != 0:
+        if token != 0 and src_at(token)[].is_ring:
+            io[].uring_reap(woken)
+        elif token != 0:
             var s = src_at(token)
             if s[].open:
                 var r = io[].poller.readiness(i)

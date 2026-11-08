@@ -10,6 +10,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Tasks with join, yield and cooperative cancellation.
 - Timers and bounded channels.
 - Nonblocking TCP over kqueue (macOS) and epoll (Linux).
+- io_uring for a server's connections on Linux (5.19 or later; epoll
+  where it's refused): one system call per turn of a worker's loop instead
+  of two per request, with multishot receives, write-behind sends and a
+  lingering close for bytes still going. On by default
+  (`ServerConfig.io_uring`, `MOJO_HTTP_IO_URING=0` to turn it off). On a
+  32-core x86-64 box under HttpArena's driver: baseline +9%, WebSocket
+  echo +6 to 9%, pipelined +4%, connection churn (limited-conn) -2%.
 - IPv4 and IPv6 (`::` takes both families). The peer's address of
   either family reaches `Request.peer_host`, the access log, the proxy
   trust lists (`fd00::/8`) and the ASGI `client`.

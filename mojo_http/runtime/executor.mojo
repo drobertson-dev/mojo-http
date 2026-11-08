@@ -596,6 +596,8 @@ def run_executor(ex: ExecPtr) -> Bool:
         if not _poll_io(ex, timeout, woken):
             ex[].stalled = True
             break
+    if ex[].io.ring > 0:
+        ex[].io.uring_settle()  # closed connections' last bytes, on this thread
     set_current_executor(prev)
     return not ex[].stalled
 
@@ -674,7 +676,16 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     (errno recorded in `io_error`)."""
     if len(ex[].pre_poll) > 0:
         _run_pre_poll(ex)
-    var n = ex[].io.poller.wait(timeout_ns)
+    var timeout = timeout_ns
+    if ex[].io.ring > 0:
+        # io_uring: completions reaped and everything queued submitted in one
+        # call; a completion that woke a task means the poll mustn't block.
+        woken.clear()
+        if ex[].io.uring_before_poll(woken):
+            timeout = 0
+            for tok in woken:
+                _ = ex[].wake(tok, WAKE_NOTIFY)
+    var n = ex[].io.poller.wait(timeout)
     if n < 0:
         ex[].io_error = ex[].io.poller.last_error()
         return False
