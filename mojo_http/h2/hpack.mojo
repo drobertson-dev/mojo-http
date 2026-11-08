@@ -580,6 +580,15 @@ struct HpackEncoder(Movable):
     encoded without changing it encodes the same fields to the same bytes
     while it stays unchanged, so it can be reused (the server's response
     block cache)."""
+    var inserted: Int
+    """Entries ever inserted: the k-th (from 0) sits in slot k % slots, and
+    the live ones are the last `count`."""
+    var hashes: List[UInt64]
+    """Each slot's entry's hash (lowercased name, value)."""
+    var index: List[Int]
+    """Open addressing by that hash: an entry's insertion number + 1, or 0.
+    An entry evicted since stays (stale, skipped) until `_reindex`."""
+    var stale: Int
 
     def __init__(out self, cap: Int = DEFAULT_TABLE_SIZE):
         self.cap = cap
@@ -595,6 +604,13 @@ struct HpackEncoder(Movable):
         self.update_low = -1
         self.update_to = -1
         self.version = 0
+        self.inserted = 0
+        self.hashes = List[UInt64](length=self.slots, fill=0)
+        var n = 16
+        while n < 4 * self.slots:
+            n *= 2
+        self.index = List[Int](length=n, fill=0)
+        self.stale = 0
 
     def set_peer_limit(mut self, peer: Int):
         """The peer's SETTINGS_HEADER_TABLE_SIZE changed."""
@@ -639,22 +655,19 @@ struct HpackEncoder(Movable):
                 _append_string(out, t, name, name_len, True)
             _append_string(out, t, value, value_len, False)
             return
+        # Sent before? The index finds the entry by (name, value) without
+        # scanning the table (most fields a response repeats, and most it
+        # doesn't, like a file's ETag, decided in one probe or a few).
+        var h = _field_hash(name, name_len, value, value_len)
+        var found = self._lookup(h, name, name_len, value, value_len)
+        if found > 0:
+            _append_int(out, STATIC_ENTRIES + found, 7, 0x80)  # indexed
+            return
         var dynamic_name = 0
-        var r = self.ring.unsafe_ptr()
-        var base = Int(self.data.unsafe_ptr())
-        for i in range(1, self.count + 1):
-            var s = (self.oldest + self.count - i) % self.slots
-            var nl = r[unsafe_offset=3 * s + 1]
-            if nl != name_len:
-                continue
-            var at = base + r[unsafe_offset=3 * s]
-            if not _same_lower(name, at, nl):
-                continue
-            if r[unsafe_offset=3 * s + 2] == value_len and _same(value, at + nl, value_len):
-                _append_int(out, STATIC_ENTRIES + i, 7, 0x80)  # indexed
-                return
-            if dynamic_name == 0:
-                dynamic_name = STATIC_ENTRIES + i
+        if static_name == 0 or (static_name < 0 and t.static_name_index(name, name_len) == 0):
+            var k = self._name_only(name, name_len)
+            if k > 0:
+                dynamic_name = STATIC_ENTRIES + k
         # Not sent before: a literal, its name by index if there is one.
         var name_index = t.static_name_index(name, name_len) if static_name < 0 else static_name
         if name_index == 0:
@@ -672,7 +685,7 @@ struct HpackEncoder(Movable):
         if name_index == 0:
             _append_string(out, t, name, name_len, True)
         _append_string(out, t, value, value_len, False)
-        self._insert(name, name_len, value, value_len)
+        self._insert(name, name_len, value, value_len, h)
 
     def _evict_to(mut self, limit: Int):
         var r = self.ring.unsafe_ptr()
@@ -683,11 +696,56 @@ struct HpackEncoder(Movable):
             self.start = r[unsafe_offset=3 * s] + n
             self.oldest = (self.oldest + 1) % self.slots
             self.count -= 1
+            self.stale += 1
         if self.count == 0:
             self.start = 0
             self.end = 0
 
-    def _insert(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+    def _lookup(self, h: UInt64, name: Int, name_len: Int, value: Int, value_len: Int) -> Int:
+        """The live entry with this name and value: its dynamic index (1:
+        the newest), else 0."""
+        var mask = len(self.index) - 1
+        var i = Int(h) & mask
+        var first_live = self.inserted - self.count
+        var r = self.ring.unsafe_ptr()
+        var base = Int(self.data.unsafe_ptr())
+        while True:
+            var e = self.index[i]
+            if e == 0:
+                return 0
+            var id = e - 1
+            if id >= first_live:
+                var sl = id % self.slots
+                if self.hashes[sl] == h and r[unsafe_offset=3 * sl + 1] == name_len and r[unsafe_offset=3 * sl + 2] == value_len:
+                    var at = base + r[unsafe_offset=3 * sl]
+                    if _same_lower(name, at, name_len) and _same(value, at + name_len, value_len):
+                        return self.inserted - id
+            i = (i + 1) & mask
+
+    def _name_only(self, name: Int, name_len: Int) -> Int:
+        """A live entry with this name (any value): its dynamic index, else
+        0. A scan, for names the static table hasn't (rare in responses)."""
+        var r = self.ring.unsafe_ptr()
+        var base = Int(self.data.unsafe_ptr())
+        for i in range(1, self.count + 1):
+            var sl = (self.inserted - i) % self.slots
+            if r[unsafe_offset=3 * sl + 1] == name_len and _same_lower(name, base + r[unsafe_offset=3 * sl], name_len):
+                return i
+        return 0
+
+    def _reindex(mut self):
+        """The index rebuilt from the live entries (stale ones dropped)."""
+        for i in range(len(self.index)):
+            self.index[i] = 0
+        var mask = len(self.index) - 1
+        for id in range(self.inserted - self.count, self.inserted):
+            var j = Int(self.hashes[id % self.slots]) & mask
+            while self.index[j] != 0:
+                j = (j + 1) & mask
+            self.index[j] = id + 1
+        self.stale = 0
+
+    def _insert(mut self, name: Int, name_len: Int, value: Int, value_len: Int, h: UInt64):
         self.version += 1
         var n = name_len + value_len
         self._evict_to(self.limit - n - ENTRY_OVERHEAD)
@@ -719,6 +777,36 @@ struct HpackEncoder(Movable):
         r[unsafe_offset=3 * s + 2] = value_len
         self.count += 1
         self.used += n + ENTRY_OVERHEAD
+        # (s is self.inserted % slots: insertions fill the slots in order.)
+        self.hashes[s] = h
+        if self.stale + self.count >= len(self.index) // 2:
+            self._reindex()  # before this one goes in
+        var mask = len(self.index) - 1
+        var j = Int(h) & mask
+        while self.index[j] != 0:
+            j = (j + 1) & mask
+        self.index[j] = self.inserted + 1
+        self.inserted += 1
+
+
+@always_inline
+def _field_hash(name: Int, name_len: Int, value: Int, value_len: Int) -> UInt64:
+    """A field's hash for the encoder's index: the name lowercased (as the
+    table keeps it), then the value eight bytes at a time."""
+    var h: UInt64 = 0xCBF29CE484222325
+    for k in range(name_len):
+        h = (h ^ UInt64(_lower(_b(name + k)))) * 0x100000001B3
+    h = (h ^ 0x3A) * 0x100000001B3  # between name and value
+    var k = 0
+    while k + 8 <= value_len:
+        var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=value + k)[]
+        h = (h ^ w) * 0x9E3779B97F4A7C15
+        h ^= h >> 29
+        k += 8
+    while k < value_len:
+        h = (h ^ UInt64(_b(value + k))) * 0x100000001B3
+        k += 1
+    return h ^ (h >> 32)
 
 
 def _same_lower(a: Int, lowered: Int, n: Int) -> Bool:
