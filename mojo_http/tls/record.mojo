@@ -57,6 +57,18 @@ def append_header(mut buf: ByteBuf, content_type: Int, length: Int):
     buf.append_byte(UInt8(length & 0xFF))
 
 
+@always_inline
+def _write_header(dst: Int, length: Int):
+    """The header of a protected record (application data on the wire) with
+    `length` bytes after it, at `dst`."""
+    var h = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+    h[unsafe_offset=0] = UInt8(CT_APPLICATION_DATA)
+    h[unsafe_offset=1] = 0x03
+    h[unsafe_offset=2] = 0x03
+    h[unsafe_offset=3] = UInt8((length >> 8) & 0xFF)
+    h[unsafe_offset=4] = UInt8(length & 0xFF)
+
+
 def append_plaintext(mut buf: ByteBuf, content_type: Int, data: Int, n: Int, max_fragment: Int = MAX_PLAINTEXT):
     """Plaintext records (before keys), split at `max_fragment`."""
     var done = 0
@@ -157,12 +169,7 @@ struct RecordKeys(Movable):
         if n > MAX_PLAINTEXT or self.seq == ~UInt64(0):
             return False
         var length = n + 1 + AEAD_TAG_LEN
-        var h = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-        h[unsafe_offset=0] = UInt8(CT_APPLICATION_DATA)
-        h[unsafe_offset=1] = 0x03
-        h[unsafe_offset=2] = 0x03
-        h[unsafe_offset=3] = UInt8((length >> 8) & 0xFF)
-        h[unsafe_offset=4] = UInt8(length & 0xFF)
+        _write_header(dst, length)
         var nonce = Array[UInt8, IV_LEN + 1](fill=0)
         self._nonce(Int(nonce.unsafe_ptr()))
         nonce[IV_LEN] = UInt8(content_type)  # the extra plaintext byte
@@ -210,12 +217,7 @@ struct RecordKeys(Movable):
             if self._cctx == 0:
                 return False
         var length = n + 1 + AEAD_TAG_LEN
-        var h = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-        h[unsafe_offset=0] = UInt8(CT_APPLICATION_DATA)
-        h[unsafe_offset=1] = 0x03
-        h[unsafe_offset=2] = 0x03
-        h[unsafe_offset=3] = UInt8((length >> 8) & 0xFF)
-        h[unsafe_offset=4] = UInt8(length & 0xFF)
+        _write_header(dst, length)
         var nonce = Array[UInt8, IV_LEN + 1](fill=0)
         self._nonce(Int(nonce.unsafe_ptr()))
         nonce[IV_LEN] = UInt8(content_type)

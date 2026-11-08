@@ -69,6 +69,7 @@ from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     Conn,
     ConnPtr,
+    conn_send,
     Request,
     Response,
     Stream,
@@ -249,8 +250,8 @@ struct _Slot(ImplicitlyCopyable, Movable):
     (`resp_body`) go after them."""
     var mem_block: Int
     """Or a shared block the body continues from (`Response.send_shared`):
-    the stream holds a reference, and DATA is copied from it, from
-    `file_off`; 0 if none."""
+    the stream holds a reference, and DATA comes from it, from `file_off`
+    (copied into `out`, or over TLS sealed where it is: `ext`); 0 if none."""
     var ws_rec: Int
     """A WebSocket's sender waiting for room (its reader waits in
     `waiter_*`: the two may be different tasks)."""
@@ -1999,20 +2000,11 @@ def _flush(h: H2Ptr) -> Int:
         if r != 1:
             return r
     while c[].out.readable() > 0:
-        var n: Int
-        if c[].tls == 0:
-            # Plain TCP: on io_uring the buffer itself becomes the send
-            # queue when that's empty (no copy), and `out` gets the
-            # queue's old storage.
-            n = TcpTransport.send_buf(c[].src, c[].gen, c[].out)
-        else:
-            n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].out.read_ptr(), c[].out.readable())
-            if n > 0:
-                c[].out.consume(n)
-                h[].out_gone += n
+        var n = conn_send(c, c[].out)
         if n < 0:
             _written(h)
             return n
+        h[].out_gone += n
         h[].sent += n
         h[].write_since = -1
     _written(h)
@@ -2236,8 +2228,7 @@ def _h2_send_head(ca: Int, n: Int, compress: Bool = True) -> Int:
             s[].end_pending = False
             sc[].head_out = True
             sc[].resp_bytes = sc[].resp_body.readable()  # the buffered prefix
-            if h[].notify_rec != 0:
-                _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+            _notify(h)
     return 1 if sc[].stream_quiet else 0
 
 
@@ -2293,8 +2284,7 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
         else:
             sc[].resp_body.append(data, n)
             sc[].resp_bytes += n
-        if h[].notify_rec != 0:
-            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        _notify(h)
     if sc[].resp_body.readable() < _STREAM_BUF:
         return 0
     return _h2_wait_room(ca)
@@ -2342,8 +2332,7 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
             return ERR_FILE
         sc[].resp_body.append(coded, size)
         sc[].resp_bytes += size
-        if h[].notify_rec != 0:
-            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        _notify(h)
         return got
     if s[].file_left > 0 or sc[].resp_body.readable() > 0:
         return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
@@ -2354,8 +2343,7 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     s[].file_off = offset
     s[].file_left = n
     sc[].resp_bytes += n
-    if h[].notify_rec != 0:
-        _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    _notify(h)
     return n
 
 
@@ -2392,8 +2380,7 @@ def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> I
         var coded = compress_piece(sc, shared_bytes(block) + offset, m, size)
         sc[].resp_body.append(coded, size)
         sc[].resp_bytes += size
-        if h[].notify_rec != 0:
-            _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+        _notify(h)
         return m
     if s[].file_left > 0 or sc[].resp_body.readable() > 0:
         return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
@@ -2402,8 +2389,7 @@ def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> I
     s[].file_off = offset
     s[].file_left = n
     sc[].resp_bytes += n
-    if h[].notify_rec != 0:
-        _ = ex[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    _notify(h)
     return n
 
 
@@ -2490,8 +2476,7 @@ def _credit(h: H2Ptr, s: SlotPtr, sc: ConnPtr, all: Bool):
         return
     _window_update(h, s[].id, inc)
     s[].recv_window += inc
-    if h[].notify_rec != 0:
-        _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    _notify(h)
 
 
 # --------------------------------------------------------------------------
@@ -2656,8 +2641,7 @@ def h2_drain(addr: Int):
         var s = _slot(h, h[].active[k])
         if s[].producing and s[].ctx != 0 and _conn(s[].ctx)[].ws != 0:
             _wake_waiter(h, s)  # a WebSocket's receive closes with 1001
-    if h[].notify_rec != 0:
-        _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
+    _notify(h)
 
 
 # --------------------------------------------------------------------------

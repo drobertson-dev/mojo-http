@@ -1,6 +1,6 @@
 """The outbound client's HTTP/1.1 messages: absolute URLs, requests and
 their encoding, and responses as they are read (the head, then the body's
-framing). The surface is mojo-native-http's (`http_client`, handoff 55);
+framing). The surface is mojo-native-http's (`http_client`);
 the code is this core's, on the server parser's checks
 (`mojo_http/http/parser.mojo`).
 

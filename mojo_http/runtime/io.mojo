@@ -562,8 +562,8 @@ struct IoDriver(Movable):
 
     def uring_recv(mut self, src: Int, dst: Int, room: Int) -> Int:
         """`TcpTransport.recv` for an io_uring source: bytes received, 0 at
-        end of input, an error code, or -1 meaning nothing yet (a receive is
-        then armed, unless one is)."""
+        end of input, an error code, or URING_NOT_YET (a receive is then armed,
+        unless one is)."""
         var s = src_at(src)
         if len(s[].rx_q) > 0:
             var r = _ring_at(self.ring)
@@ -600,12 +600,12 @@ struct IoDriver(Movable):
         if s[].rx_op == 0:
             self._arm_recv(src)
         s[].readable = False
-        return -1
+        return URING_NOT_YET
 
     def uring_send(mut self, src: Int, data: Int, n: Int) -> Int:
         """`TcpTransport.send` for an io_uring source: how many bytes it took
         (queued, write-behind: module docs), an error code (a send failed),
-        or -1 meaning not yet (the queue is full; the writer is woken as
+        or URING_NOT_YET (the queue is full; the writer is woken as
         sends finish)."""
         var s = src_at(src)
         if s[].tx_err != 0:
@@ -614,7 +614,7 @@ struct IoDriver(Movable):
         if room <= 0:
             s[].writable = False
             s[].tx_full = True
-            return -1
+            return URING_NOT_YET
         var k = min(n, room)
         s[].tx_pend.append(data, k)
         if s[].tx_op == 0:
@@ -627,7 +627,7 @@ struct IoDriver(Movable):
         copy; `buf` comes back empty, with that queue's storage), else as
         `uring_send` (`buf` consumed by what was taken; always for less
         than _SWAP_MIN or more than _TX_HIGH). How many bytes, an error
-        code, or -1 meaning not yet."""
+        code, or URING_NOT_YET."""
         var s = src_at(src)
         if s[].tx_err != 0:
             return s[].tx_err
@@ -651,7 +651,7 @@ struct IoDriver(Movable):
         """Room for `n` bytes at the end of the source's send queue, for a
         writer that fills them in place (TLS seals its records there, rather
         than sealing them in a buffer of its own and then copying): their
-        address, an error code (a send failed), or -1 meaning not yet (the
+        address, an error code (a send failed), or URING_NOT_YET (the
         queue is full; the writer is woken as sends finish). The queue may
         pass _TX_HIGH by one such piece. `uring_tx_commit` says how many of
         the `n` were used and sends them."""
@@ -661,7 +661,7 @@ struct IoDriver(Movable):
         if s[].tx_pend.readable() >= _TX_HIGH:
             s[].writable = False
             s[].tx_full = True
-            return -1
+            return URING_NOT_YET
         s[].tx_pend.reserve(n)
         return s[].tx_pend.write_ptr()
 
@@ -765,7 +765,7 @@ struct IoDriver(Movable):
     def uring_peek(mut self, src: Int) -> Int:
         """What a read would find, without taking it (`sys_peek`'s answer for
         an io_uring source): PEEK_DATA-like 1 (bytes queued), 0 (end of
-        input or an error), -1 (nothing yet: a receive is armed, so its
+        input or an error), URING_NOT_YET (a receive is armed, so its
         completion wakes the reader)."""
         var s = src_at(src)
         if len(s[].rx_q) > 0:
@@ -774,7 +774,7 @@ struct IoDriver(Movable):
             return 0
         if s[].rx_op == 0:
             self._arm_recv(src)
-        return -1
+        return URING_NOT_YET
 
     def uring_shutdown(mut self, src: Int):
         """`TcpStream.shutdown_write` for an io_uring source: the FIN now, or
@@ -1130,6 +1130,9 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
 
 comptime IO_PENDING = -(1 << 60)
 """Step result: the task registered a wait and must suspend."""
+
+comptime URING_NOT_YET = -(1 << 59)
+"""A `uring_*` operation can't go on yet (a value no error code has)."""
 
 comptime ERR_CANCELLED = -1
 """The waiting task was cancelled."""

@@ -664,7 +664,7 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
         append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
         t[].tx.append_str(_CCS_RECORD)
         t[].ccs_sent = True
-    _ = hrr^  # keep alive past the copy (R3)
+    _ = hrr^  # keep alive past the copy (envelope rule 8)
     t[].hello1_psk = ch.psk_identities_len > 0
     if not hello_retry_digest(msg, msg_len, Int(t[].hello1.unsafe_ptr())):
         return ALERT_INTERNAL_ERROR
@@ -880,7 +880,7 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         t[].quic_out[QUIC_INITIAL].append(sh.read_ptr(), sh.readable())
     else:
         append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable(), cfg[].max_fragment)
-    _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (R3)
+    _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (envelope rule 8)
     if not t[].ccs_sent and not t[].quic:
         # Always, as BoringSSL does: every TLS 1.3 client must drop it
         # (RFC 8446 5), and middleboxes expect it.
@@ -1414,6 +1414,35 @@ def _flush(src: Int, gen: Int, t: TlsPtr) -> Int:
     return 1
 
 
+comptime _SEND_NOW = 0
+"""`_send_ready`: a new record may be sealed."""
+
+
+@always_inline
+def _send_ready(src: Int, gen: Int, state: Int, t: TlsPtr) -> Int:
+    """Whether a send may seal a new record: `_SEND_NOW`, or what the send
+    returns instead: how many bytes the record already waiting in `tx` carried
+    (its send is now done), WANT_READ (the handshake isn't done; reading drives
+    it), WANT_WRITE, or an error."""
+    if t[].state == _FAILED:
+        return ERR_TLS
+    if t[].pending > 0:
+        var r = _flush(src, gen, t)
+        if r != 1:
+            return r
+        var k = t[].pending
+        t[].pending = 0
+        return k
+    if t[].state != _OPEN and t[].state != _PEER_CLOSED:
+        return WANT_READ
+    if t[].sent_close:
+        return ERR_TLS
+    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
+    if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
+        return ERR_TLS  # a fresh key before this one is used up
+    return _SEND_NOW
+
+
 # --------------------------------------------------------------------------
 # The transport
 # --------------------------------------------------------------------------
@@ -1471,24 +1500,10 @@ struct TlsTransport(Transport):
     @staticmethod
     def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
         var t = _tls(state)
-        if t[].state == _FAILED:
-            return ERR_TLS
-        if t[].pending > 0:
-            # The record for these bytes is already in tx.
-            var r = _flush(src, gen, t)
-            if r != 1:
-                return r
-            var k = t[].pending
-            t[].pending = 0
-            return k
-        if t[].state != _OPEN and t[].state != _PEER_CLOSED:
-            return WANT_READ  # the handshake isn't done; reading drives it
-        if t[].sent_close:
-            return ERR_TLS
-        var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
-        if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
-            return ERR_TLS  # a fresh key before this one is used up
-        var k = min(n, cfg[].max_fragment)
+        var ready = _send_ready(src, gen, state, t)
+        if ready != _SEND_NOW:
+            return ready
+        var k = min(n, TlsConfigPtr(unsafe_from_address=t[].config)[].max_fragment)
         if t[].tx.readable() == 0:
             # Sealed in place in the connection's send queue, if it has one
             # (io_uring): no copy of the record into `tx`, nor out of it.
@@ -1548,25 +1563,11 @@ def tls_send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: 
     connection's send queue on io_uring. `n` once the record is taken,
     WANT_WRITE (call again with the same pieces), WANT_READ, or an error."""
     var t = _tls(state)
-    if t[].state == _FAILED:
+    if n > TlsConfigPtr(unsafe_from_address=t[].config)[].max_fragment:
         return ERR_TLS
-    if t[].pending > 0:
-        # The record for these bytes is already in tx.
-        var r = _flush(src, gen, t)
-        if r != 1:
-            return r
-        var k = t[].pending
-        t[].pending = 0
-        return k
-    if t[].state != _OPEN and t[].state != _PEER_CLOSED:
-        return WANT_READ  # the handshake isn't done; reading drives it
-    if t[].sent_close:
-        return ERR_TLS
-    var cfg = TlsConfigPtr(unsafe_from_address=t[].config)
-    if n > cfg[].max_fragment:
-        return ERR_TLS
-    if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
-        return ERR_TLS  # a fresh key before this one is used up
+    var ready = _send_ready(src, gen, state, t)
+    if ready != _SEND_NOW:
+        return ready
     if t[].tx.readable() == 0:
         var room = TcpTransport.send_room(src, gen, sealed_len(n))
         if room > 0:

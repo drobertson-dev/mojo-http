@@ -1,6 +1,6 @@
 """Regular expressions for `pattern=`: Pydantic's string regex semantics,
 which are Rust's `regex` crate as pydantic-core 2.50.2 bundles it
-(regex-syntax 0.8.11; handoffs 59-60, tests/regex).
+(regex-syntax 0.8.11; tests/regex).
 
     var r = compile_regex("^[a-z0-9_-]{3,16}$")   # once, when a route is added
     if r.ok:

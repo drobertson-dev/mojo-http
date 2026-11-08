@@ -1,4 +1,4 @@
-"""Byte transports under a connection: plain TCP now, TLS later.
+"""Byte transports under a connection: plain TCP, and TLS over it.
 
 A transport moves bytes between a connection's buffers and its socket. It
 never waits: when it can't make progress it says which way the socket must
@@ -17,7 +17,7 @@ calls of about half a microsecond.
 from mojo_http.platform.socket import EAGAIN, EINTR, errno, sys_recv, sys_send
 from mojo_http.runtime.executor import exec_at
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.runtime.io import ERR_CLOSED, errno_code, src_at
+from mojo_http.runtime.io import ERR_CLOSED, URING_NOT_YET, errno_code, src_at
 
 from .tcp import TcpStream
 
@@ -113,7 +113,7 @@ struct TcpTransport(Transport):
             return ERR_CLOSED
         if s[].uring:
             var r = exec_at(s[].executor)[].io.uring_recv(src, dst, room)
-            return WANT_READ if r == -1 else r
+            return WANT_READ if r == URING_NOT_YET else r
         while True:
             if not s[].readable:
                 return WANT_READ
@@ -142,7 +142,7 @@ struct TcpTransport(Transport):
         if not s[].uring:
             return 0
         var r = exec_at(s[].executor)[].io.uring_tx_room(src, n)
-        return WANT_WRITE if r == -1 else r
+        return WANT_WRITE if r == URING_NOT_YET else r
 
     @staticmethod
     def send_commit(src: Int, gen: Int, used: Int):
@@ -163,7 +163,7 @@ struct TcpTransport(Transport):
             return ERR_CLOSED
         if s[].uring:
             var r = exec_at(s[].executor)[].io.uring_send_buf(src, buf)
-            return WANT_WRITE if r == -1 else r
+            return WANT_WRITE if r == URING_NOT_YET else r
         var k = TcpTransport.send(src, gen, 0, buf.read_ptr(), buf.readable())
         if k > 0:
             buf.consume(k)
@@ -176,7 +176,7 @@ struct TcpTransport(Transport):
             return ERR_CLOSED
         if s[].uring:
             var r = exec_at(s[].executor)[].io.uring_send(src, data, n)
-            return WANT_WRITE if r == -1 else r
+            return WANT_WRITE if r == URING_NOT_YET else r
         while True:
             if not s[].writable:
                 return WANT_WRITE

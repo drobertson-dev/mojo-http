@@ -457,7 +457,7 @@ trait SecurityScheme(_DependencyValue):
 struct Ending(Copyable):
     """How the request ended, for a dependency's cleanup (FastAPI's code after
     `yield`): a snapshot for the hook being called, rebuilt when a cleanup's
-    error replaces the response (handoffs 59-61)."""
+    error replaces the response."""
 
     var failed: Bool
     """The handler, a dependency or a cleanup raised, the request failed
@@ -958,7 +958,7 @@ def _scope_key[FT: _Depending](ctx: Int, scopes: StringSpan) -> String:
     """The scopes' part of the dependency's key: sorted, if it uses them;
     and a function-scope cleanup's lifetime (a separate resolution). With
     overrides, the effective graph's: a replacement's, under its original's
-    name (handoff 60)."""
+    name."""
     var reg = _deps(ctx)[].overrides
     if reg != 0:
         var function_cleanup = FT.lifetime == "function" and _eff_cleans_node[FT](reg)
@@ -1693,7 +1693,7 @@ def _failing(rec: Int) -> Bool:
     """The request failed (not cancelled): an error response is ready, not
     sent. Its request-scope cleanups then run before it, and may replace
     it: FastAPI's order, where an error passes through every dependency's
-    exit before its handler answers (handoff 62)."""
+    exit before its handler answers."""
     var r = _record(rec)
     return r[].ending.failed and not r[].ending.cancelled
 
@@ -1913,8 +1913,8 @@ def _async_cleanup[T: AnyType]() -> Bool:
 
 def _lifetimes_ok[T: AnyType, under_request: Bool]() -> Bool:
     """No request-scope cleanup depends (through any dependency) on a
-    function-scope one: its value would be cleaned up first (handoff 59;
-    FastAPI checks direct uses only)."""
+    function-scope one: its value would be cleaned up first (FastAPI
+    checks direct uses only)."""
     comptime types = reflect[T].field_types()
     comptime for i in range(reflect[T].field_count()):
         comptime if conforms_to(types[i], _Depending):
@@ -2156,8 +2156,8 @@ def _free_route_deps[R: AnyType](ctx: Int):
 
 # --------------------------------------------------------------- overrides
 #
-# `Api.override[T, U]()`, FastAPI's `app.dependency_overrides[t] = u` (the
-# rules of handoffs 59-60): every use of T resolves U instead, looked up
+# `Api.override[T, U]()`, FastAPI's `app.dependency_overrides[t] = u`:
+# every use of T resolves U instead, looked up
 # once per use (U's own dependencies are looked up in turn, but U isn't
 # replaced again), and cached under T's name with the effective graph's
 # key. U's functions are made when it is registered, as `_Override`s on the

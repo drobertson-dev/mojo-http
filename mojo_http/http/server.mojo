@@ -7,17 +7,17 @@
     serve(hello, "0.0.0.0", 8080, workers=4)
 
 Architecture:
-- `WorkerGroup` threads share one listening socket; each worker runs an
-  accept loop and one long-lived task per connection, on the worker that
-  accepted it.
+- `WorkerGroup` threads share one listening socket, or have one each
+  (`reuse_port`); each worker runs an accept loop and one long-lived task
+  per connection, on the worker that accepted it.
 - A connection is driven by a synchronous state machine (`_conn_step`):
   read head -> [100 Continue] -> read body (Content-Length or chunked) ->
   call the handler -> write the response -> next request or close. The
   connection's coroutine only loops `step / suspend` with one Int across the
   suspension, so parsing and connection state never depend on coroutine
   lowering (see docs/ASYNC-ENVELOPE.md).
-- Bytes move through the connection's transport (`mojo_http/net/transport.mojo`;
-  plain TCP today), which never waits: the state machine waits on the socket
+- Bytes move through the connection's transport (`mojo_http/net/transport.mojo`:
+  plain TCP or TLS), which never waits: the state machine waits on the socket
   in whichever direction the transport asks for.
 - Requests are parsed in place: `Request` accessors return views into the
   connection's input buffer, valid until the handler returns.
@@ -1770,6 +1770,20 @@ def _recv(c: ConnPtr, want: Int) -> Int:
     return n  # 0 (end of input) or an error code
 
 
+@always_inline
+def conn_send(c: ConnPtr, mut b: ByteBuf) -> Int:
+    """Send what `b` holds, taking out what went: how many bytes,
+    WANT_READ/WANT_WRITE, or an error code. On io_uring over plain TCP, `b`
+    itself becomes the send queue when that's empty (no copy), and gets the
+    queue's old storage."""
+    if c[].tls == 0:
+        return TcpTransport.send_buf(c[].src, c[].gen, b)
+    var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b.read_ptr(), b.readable())
+    if n > 0:
+        b.consume(n)
+    return n
+
+
 def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
     """Send a buffer's pending bytes: 1 when everything is sent, IO_PENDING,
     or an error code."""
@@ -1777,13 +1791,7 @@ def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
         var left = b[].readable()
         if left == 0:
             return 1
-        var n: Int
-        if c[].tls == 0:
-            n = TcpTransport.send_buf(c[].src, c[].gen, b[])  # takes what it sends out of b
-        else:
-            n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b[].read_ptr(), left)
-            if n > 0:
-                b[].consume(n)
+        var n = conn_send(c, b[])
         if n >= 0:
             pass
         elif n == WANT_WRITE:

@@ -1,6 +1,6 @@
 """The outbound HTTP/1.1 client: requests to absolute URLs from a task, on
 a worker-local pool of connections (mojo-native-http's `http_client.Client`,
-with handoff 55's arguments: the request borrowed, the deadline an `Int`).
+with the request borrowed and the deadline an `Int`).
 
     var client = Client(ClientTlsConfig())            # in a task, on its worker
     var request = Request("http://127.0.0.1:8080/items")

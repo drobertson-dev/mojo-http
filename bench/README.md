@@ -1528,7 +1528,7 @@ together are compared. Zero 4xx/5xx; `validate.sh mojo-http` 122/122.
 
 | Profile | mojo-http | leader | ours as % | 2026-11-07 |
 |---|---|---|---|---|
-| json-comp | **593k** | aegon 512k | 116% | 63% |
+| json-comp | 593k | aegon 512k | see below | 63% |
 | echo-ws-pipeline (512 / 4096 / 16384) | **28.3M** / **26.2M** / 22.8M | viltrum 26.1M / 24.9M / 23.3M | 109 / 105 / 98% | 99% |
 | fortunes | **182k** | dusty 169k | 108% | 54% |
 | static-tls | **570k** | plod 567k | 101% | 83% |
@@ -1549,6 +1549,10 @@ Not re-run here: baseline-h2, baseline-h2c, async-db and limited-conn, which
 we led or tied on 2026-11-07 and which nothing since slowed (interleaved
 A/Bs). pipelined's overall leader, ktron (23.0M), sends no Date header,
 which RFC 9110 requires of an origin server with a clock; we keep it.
+
+json-comp's row is raw requests, at compression level 1. The board scores it
+as rps x (fewest bytes per response / yours)^2, and at level 1 our responses
+were the largest, so that row was not a lead: see below.
 
 **What moved them** (each change measured against its parent, interleaved,
 two rounds; the commit messages have the numbers):
@@ -1576,3 +1580,79 @@ callback) and 3.7 times viltrum's memory per held connection. In
 static-h2 and json-h2c about 15-20% of the server's CPU is the kernel
 zeroing the TCP send path's pages (Ubuntu's init_on_alloc), the same for
 every entry.
+
+### The rest of the board, and each profile's true leader (`b60bc38`)
+
+The table above took its leaders from a shortlist. Reading the board's own
+data gave the real ones, and the seven profiles not yet run came next. Same
+box, one round each, ours against theirs back to back. `validate.sh`:
+`mojo-http` 122/122, `mojo-http_nginx` 39/39.
+
+| Profile | mojo-http | leader | ours as % |
+|---|---|---|---|
+| static-h2 (256 / 1024) | **710k** / **671k** | viltrum 610k / 583k | 116 / 115% |
+| json-h2c (1024 / 4096) | **2.68M** / **2.52M** | viltrum 2.28M / 2.23M | 118 / 113% |
+| baseline-h2c (256 / 1024 / 4096) | **15.5M** / **14.5M** / **12.6M** | viltrum 13.7M / 13.4M / 12.0M | 114 / 108 / 106% |
+| baseline-h2 (256 / 1024) | **14.7M** / **13.1M** | viltrum 13.7M / 12.3M | 108 / 106% |
+| async-db | **227k** | plod 195k | 116% |
+| json-tls | **721k** | viltrum 693k | 104% |
+| baseline-h3 | **3.95M** | plod 3.85M | 103% |
+| static-tls | **571k** | fib 567k | 101% |
+| limited-conn | 1.234M | viltrum 1.238M | 100% |
+| echo-ws-limited (512 / 4096) | 1.21M / 1.18M | viltrum 1.22M / 1.18M | 99 / 100% |
+| echo-ws (512 / 4096 / 16384) | **1.92M** / **1.80M** / 1.56M | viltrum 1.75M / 1.69M / 1.59M | 110 / 107 / 98% |
+| baseline | 1.68M | httparena-io_uring 1.72M | 98% |
+| json-comp | 451k at 1,448 B | viltrum 506k at 1,373 B | 80% (by the board's formula) |
+
+Leading the board's leader isn't leading the box: json-h2c is still 96 / 91%
+of plod here, static-h2 96 / 100% of fib, baseline 94% and baseline-h3 93% of
+aegon. The board ran on another machine, and these ratios only hold within
+this one.
+
+| Fixed-rate or edge profile | mojo-http | best seen |
+|---|---|---|
+| latency-10k (score) | 95 | plod 100 |
+| latency-1m (score) | 91 | httparena-io_uring 99.7 (mean 10.8 us against 11.5; p99 134 us against 485) |
+| latency-500k-8cpu (score) | 86 | plod 90.5 |
+| 8gbit | 49.1k | plod 49.5k |
+| production-stack | **103k** / 94k | plod 101k / 95k |
+| gateway-64, stock nginx at the edge | **142k** / **136k** | plod 137k / 130k |
+| gateway-h3, stock nginx at the edge | **91k** / **90k** | plod 85k / 80k |
+
+Compression level, by the board's formula, at `f835665`: level 1 572k at
+1,835 B, level 2 435k at 1,448 B (+22%), level 4 323k at 1,333 B (+7%). The
+entry now runs at level 2.
+
+**Date on pipelined.** The profile's overall leader, ktron (23.3M), sends no
+Date header. Without ours, in a throwaway build: 14.2M -> 19.2M (+35%), since
+16 responses then fit one 1,448-byte segment; baseline didn't move. That is
+still 82% of ktron, so Date explains about 55% of its lead. RFC 9110 requires
+the header of an origin server with a clock, and it stays.
+
+### Memory, measured properly for the first time
+
+The driver has always printed it and we hadn't read it. We use 3 to 10 times
+the leaders' memory on nearly every profile:
+
+| Profile (connections) | mojo-http | leaders |
+|---|---|---|
+| baseline (4096) | 278 MiB | aegon 179, httparena-io_uring 404 |
+| json-tls (4096) | 729 MiB | plod 112, viltrum 155 |
+| json-h2c (1024 / 4096) | 678 / 2150 MiB | plod 87 / 165, viltrum 83 / 258 |
+| static-h2 (256 / 1024) | 497 / 1331 MiB | viltrum 110 / 143, plod 144 / 195 |
+| async (32000) | 765 MiB | viltrum 206 |
+
+A cgroup breakdown during the runs shows it's nearly all the server's own
+anonymous memory, not the kernel's sockets, and idle is small (14-19 MB per
+process, four processes). `bench/conn_memory.py` measures a held connection
+alone:
+
+| KiB per held connection | h1 | TLS | h2c | h2 over TLS | WebSocket |
+|---|---|---|---|---|---|
+| mojo-http | 15.7 | 42.1 | 72.3 | 104.3 | 14.2 |
+| viltrum | 0.6 | 5.0 | 15.7 | | |
+
+(viltrum serves all of these from one process and its figures were taken in
+this order, so each can reuse what the one before freed: h1 is exact, TLS is a
+lower bound, and its h2-over-TLS and WebSocket figures aren't comparable and
+are left out.)
