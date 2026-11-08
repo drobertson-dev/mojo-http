@@ -144,6 +144,10 @@ struct KqueuePoller(PollerBackend):
         _ = _kevent(self.fd, Int(changes.unsafe_ptr()), n, 0, 0, 0)
         _ = changes^  # keep alive past the call (see _apply)
 
+    def capacity(self) -> Int:
+        """The most events one `wait` returns."""
+        return self._cap
+
     def native_fd(self) -> Int:
         return Int(self.fd)
 

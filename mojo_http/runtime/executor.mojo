@@ -543,6 +543,8 @@ def run_executor(ex: ExecPtr) -> Bool:
     var prev = current_executor_addr()
     set_current_executor(Int(ex))
     ex[].stalled = False
+    ex[].io.main_wait = True  # an io_uring ring, if one is made, is the loop's wait
+
     var woken = List[WaitToken](capacity=64)
     while ex[].live > 0:
         if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
@@ -621,6 +623,8 @@ def drive_executor(ex: ExecPtr) -> Int:
     set_current_executor(Int(ex))
     var woken = List[WaitToken](capacity=64)
     var turns = 0
+    if ex[].io.ring == 0:
+        ex[].io.main_wait = False  # the host waits on the poller's fd
     while ex[].live > 0 and turns < 64:
         turns += 1
         if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
@@ -676,6 +680,8 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     (errno recorded in `io_error`)."""
     if len(ex[].pre_poll) > 0:
         _run_pre_poll(ex)
+    if ex[].io.ring_waits():
+        return _poll_ring(ex, timeout_ns, woken)
     var timeout = timeout_ns
     if ex[].io.ring > 0:
         # io_uring: completions reaped and everything queued submitted in one
@@ -691,6 +697,38 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
         return False
     if n == 0:
         return True
+    woken.clear()
+    dispatch_events(Int(Pointer(to=ex[].io)), n, woken)
+    for tok in woken:
+        _ = ex[].wake(tok, WAKE_NOTIFY)
+    return True
+
+
+def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
+    """`_poll_io` when the loop waits in the worker's io_uring ring
+    (DEFER_TASKRUN): what's queued is submitted and what has completed
+    applied; with nothing woken and time to wait, it sleeps in the ring,
+    whose multishot poll of the epoll fd wakes it for everything else too;
+    epoll itself is read only when that poll has fired."""
+    woken.clear()
+    var busy = ex[].io.uring_before_poll(woken)
+    # Not when the epoll poll already fired (reaped just now): its events
+    # are waiting, and nothing would wake the sleep for them.
+    if not busy and timeout_ns != 0 and not ex[].io.epoll_ready:
+        ex[].io.uring_wait(timeout_ns, woken)
+    for tok in woken:
+        _ = ex[].wake(tok, WAKE_NOTIFY)
+    if not ex[].io.epoll_ready:
+        return True
+    ex[].io.epoll_ready = False
+    var n = ex[].io.poller.wait(0)
+    if n < 0:
+        ex[].io_error = ex[].io.poller.last_error()
+        return False
+    if n == 0:
+        return True
+    if n >= ex[].io.poller.capacity():
+        ex[].io.epoll_ready = True  # maybe more than one wait's worth
     woken.clear()
     dispatch_events(Int(Pointer(to=ex[].io)), n, woken)
     for tok in woken:

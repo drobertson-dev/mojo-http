@@ -20,9 +20,14 @@ io_uring (Linux, a server's accepted connections when enabled:
 are operations on the worker's ring (`uring_recv`, `uring_send`, used by
 `TcpTransport`), queued as tasks ask and handed to
 the kernel together in one io_uring_enter before the executor polls
-(`uring_before_poll`); the ring's own fd is in epoll, so a completion
-ends a wait, and completions set the flags and wake the waiters as events
-do. The kernel only touches
+(`uring_before_poll`), which goes round (reap, arm again, submit) until
+nothing it reaped left work undone. An executor run by `run_executor`
+waits in the ring itself (`main_wait`: the ring is made with
+DEFER_TASKRUN, `uring_wait` is the sleep, and the epoll fd is a multishot
+poll in the ring, read with `poller.wait(0)` when that fires); one a host
+drives keeps the ring's own fd in epoll (COOP_TASKRUN) and waits there.
+Completions set the flags and wake the waiters as events do. The kernel
+only touches
 the worker's memory. A receive is multishot (kernel 6.0; single-shot
 before): armed once, it fills a buffer from the provided-buffer ring each
 time data arrives, queued on the source until `uring_recv` copies it out;
@@ -58,12 +63,14 @@ from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
 from mojo_http.platform.socket import SHUT_WR, Ipv6, sys_close, sys_shutdown
 from mojo_http.platform.uring import (
     OP_ASYNC_CANCEL,
+    OP_POLL_ADD,
     OP_RECV,
     OP_SEND,
     RECV_MULTISHOT,
     SQE_BUFFER_SELECT,
     CQE_F_BUFFER,
     CQE_F_MORE,
+    POLL_ADD_MULTI,
     Uring,
     sqe_buf_group,
     sqe_flags,
@@ -215,6 +222,8 @@ comptime _OP_SEND = 2
 comptime _OP_CANCEL = 3
 comptime _OP_LINGER = 4
 """A send for a source closed meanwhile: its record holds the fd."""
+comptime _OP_EPOLL = 5
+"""The multishot poll of the epoll fd, when the loop waits in the ring."""
 comptime _OP_INTS = 4
 """An op's record: kind, source (a lingering send's: the fd), source
 generation, sequence."""
@@ -269,6 +278,15 @@ struct IoDriver(Movable):
     var tx_kick: List[Int]
     """Sources whose next send found the submission queue full."""
     var turns: Int
+    var main_wait: Bool
+    """The executor waits in the ring (`uring_wait`) rather than in epoll
+    (set by `run_executor`; a host-driven loop leaves it off): the ring is
+    then made with DEFER_TASKRUN, and the epoll fd is a multishot poll in
+    it instead of the ring's fd being in epoll."""
+    var epoll_op: Int
+    """That poll's op index + 1, or 0."""
+    var epoll_ready: Bool
+    """It fired: epoll has events for `poller.wait(0)`."""
     var orphans: Int
     """Sends in flight for sources closed since (their fds closed: the
     kernel holds the sockets until they finish), for `uring_settle`."""
@@ -302,6 +320,9 @@ struct IoDriver(Movable):
         self.multishot = True
         self.tearing = False
         self.orphans = 0
+        self.main_wait = False
+        self.epoll_op = 0
+        self.epoll_ready = False
 
     def open(
         mut self,
@@ -409,7 +430,7 @@ struct IoDriver(Movable):
             self.ring = -1
             return False
         try:
-            var made = Uring(_RING_ENTRIES, _RING_CQ)
+            var made = Uring(_RING_ENTRIES, _RING_CQ, main_wait=self.main_wait)
             var mem = alloc(Layout[Uring].single())
             mem.unsafe_ptr().unsafe_write(made^)
             var addr = Int(mem^.unsafe_leak())
@@ -420,6 +441,11 @@ struct IoDriver(Movable):
                 r.unsafe_deinit_pointee()
                 dealloc(ThinAllocation(unsafe_owned_ptr=r).unsafe_with_layout(Layout[Uring].single()))
                 raise e^
+            if r[].deferred:
+                # The loop waits in the ring: epoll's own fd is polled there.
+                self.ring = addr
+                self._arm_epoll()
+                return True
             var src = self.open(r[].fd, executor, want_write=False, borrowed=True)
             if src == 0:
                 r.unsafe_deinit_pointee()
@@ -603,6 +629,31 @@ struct IoDriver(Movable):
         sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
         s[].tx_op = i + 1
 
+    @always_inline
+    def ring_waits(self) -> Bool:
+        """The executor's wait is the ring's (DEFER_TASKRUN): `uring_wait`."""
+        return self.ring > 0 and _ring_at(self.ring)[].deferred
+
+    def _arm_epoll(mut self):
+        """A multishot poll of the epoll fd: a completion whenever it has
+        events (the listener, other threads' wakes, everything not in the
+        ring), so the loop can sleep in the ring alone."""
+        var e = self._sqe()
+        if e == 0:
+            return
+        var i = self._op_new(_OP_EPOLL, 0)
+        sqe_set(e, OP_POLL_ADD, self.poller.native_fd(), 0, POLL_ADD_MULTI, self._op_data(i))
+        sqe_op_flags(e, 1)  # POLLIN
+        self.epoll_op = i + 1
+
+    def uring_wait(mut self, timeout_ns: Int, mut woken: List[WaitToken]):
+        """Sleep in the ring until a completion (the epoll poll's too) or
+        `timeout_ns` (< 0: no limit), then apply what completed."""
+        var r = _ring_at(self.ring)
+        r[].publish_buffers()
+        _ = r[].wait(1, timeout_ns)
+        self.uring_reap(woken)
+
     def _cancel_op(mut self, target: Int):
         """Cancel the operation `target` (an op index); its last completion
         says when it's over."""
@@ -731,21 +782,47 @@ struct IoDriver(Movable):
         var until = monotonic_ns() + 1_000_000_000
         while (len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0) and monotonic_ns() < until:
             r[].publish_buffers()
-            _ = r[].submit()
+            if r[].submit() < 0:
+                return  # not the ring's thread (SINGLE_ISSUER): nothing to drive
             self.uring_reap(drained)
             if len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0:
                 _ = r[].wait_events(1, 1_000_000)
 
     def uring_before_poll(mut self, mut woken: List[WaitToken]) -> Bool:
         """Before the executor polls: completions reaped (their waiters added
-        to `woken`), the receives ENOBUFS put off queued again, and every
-        queued entry handed to the kernel in one io_uring_enter. True if
-        something was woken or is still queued (the poll then mustn't
-        block)."""
+        to `woken`), receives to arm again armed (ENOBUFS, or stopped for a
+        reader behind), sends put off issued, and every queued entry handed
+        to the kernel. Nothing reaped may leave work undone while the
+        executor sleeps (a lingering fd's next send, a receive to arm
+        again), so this goes round until none is left (a few rounds at most;
+        past that the poll mustn't block either). True if something was
+        woken or work is left (the poll then mustn't block)."""
         if self.ring <= 0:
             return False
         var before = len(woken)
-        self.uring_reap(woken)
+        var r = _ring_at(self.ring)
+        self.turns += 1
+        if len(self.lingers) > 0 and (self.turns & 63) == 0:
+            self._linger_check()
+        var rounds = 0
+        while True:
+            self.uring_reap(woken)
+            if r[].cq_overflowed():
+                # Completions the full queue couldn't take wait in the kernel.
+                _ = r[].wait_events(0, 0)
+                self.uring_reap(woken)
+            self._rearm()
+            r[].publish_buffers()
+            _ = r[].submit()
+            rounds += 1
+            var left = r[].queued > 0 or r[].cq_ready() > 0 or len(self.rx_retry) > 0 or len(self.tx_kick) > 0
+            if not left or rounds == 4:
+                break
+        return len(woken) > before or r[].queued > 0 or r[].cq_ready() > 0 or len(self.rx_retry) > 0 or len(self.tx_kick) > 0
+
+    def _rearm(mut self):
+        """Receives to arm again, and sends that found the submission queue
+        full, armed and issued now."""
         if len(self.rx_retry) > 0:
             var retry = List[Int]()
             swap(retry, self.rx_retry)
@@ -761,27 +838,6 @@ struct IoDriver(Movable):
                 var s = src_at(kick[k])
                 if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
                     self._tx_issue(kick[k])
-        self.turns += 1
-        if len(self.lingers) > 0 and (self.turns & 63) == 0:
-            self._linger_check()
-        var r = _ring_at(self.ring)
-        # Nothing may stay queued while the executor sleeps: a completion
-        # reaped here can queue more (a lingering fd's next send), so
-        # submit and reap until the queue is empty (a few rounds at most;
-        # past that the poll doesn't block either).
-        var rounds = 0
-        while True:
-            r[].publish_buffers()
-            _ = r[].submit()
-            self.uring_reap(woken)
-            if r[].cq_overflowed():
-                # Completions the full queue couldn't take wait in the kernel.
-                _ = r[].wait_events(0, 0)
-                self.uring_reap(woken)
-            rounds += 1
-            if r[].queued == 0 or rounds == 4:
-                break
-        return len(woken) > before or r[].queued > 0
 
     def _linger_check(mut self):
         """Cancel the sends of lingering fds past their deadline (a peer not
@@ -821,9 +877,16 @@ struct IoDriver(Movable):
                 var kind = self.ops[i * _OP_INTS]
                 var src = self.ops[i * _OP_INTS + 1]
                 var gen = self.ops[i * _OP_INTS + 2]
-                var more = kind == _OP_RECV and (flags & CQE_F_MORE) != 0
+                var more = (kind == _OP_RECV or kind == _OP_EPOLL) and (flags & CQE_F_MORE) != 0
                 if not more:
                     self._op_free(i)  # a multishot receive's lasts until its last
+                if kind == _OP_EPOLL:
+                    self.epoll_ready = True
+                    if not more:
+                        self.epoll_op = 0
+                        if not self.tearing:
+                            self._arm_epoll()  # ended (it can): again
+                    continue
                 # (A lingering send's record holds an fd, not a source.)
                 var live = kind != _OP_LINGER and src != 0 and src_at(src)[].gen == gen and src_at(src)[].open
                 if kind == _OP_RECV:
@@ -930,8 +993,11 @@ struct IoDriver(Movable):
             if e != 0:
                 sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, 0)
                 sqe_op_flags(e, _CANCEL_ANY | _CANCEL_ALL)
-            _ = r[].submit()
             var tries = 0
+            if r[].submit() < 0:
+                # Not the ring's thread (SINGLE_ISSUER): that thread has
+                # exited, and the kernel cancelled its operations then.
+                tries = 1000
             while self.ops_live > 0 and tries < 1000:
                 self.uring_reap(drained)
                 _ = r[].submit()

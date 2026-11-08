@@ -1000,9 +1000,10 @@ def test_h2_unflushed_then_close() raises:
     server's listener gets the measurement's SNDBUF, which its accepted
     sockets inherit: autotuned, the send buffer grew during the connection,
     under load past the margin, and the whole response was written."""
-    # Plus what io_uring's write-behind takes beyond the socket (Linux, by
-    # default); more than the socket takes either way.
-    var n = socket_capacity() + 32 * 1024 + URING_TX_SLACK
+    # Plus, with room to spare, what io_uring's write-behind holds beyond
+    # the socket (Linux, by default: the send in flight and the queue, with
+    # HTTP/2's own 64 KiB on top); more than everything takes either way.
+    var n = socket_capacity() + 32 * 1024 + 4 * URING_TX_SLACK
     _ = take_log()
     var server = start(h2=True)
     _ = sys_setsockopt_int(Int32(server.listener.fd), SOL_SOCKET, SO_SNDBUF, SNDBUF)

@@ -99,8 +99,12 @@ yet.
 - **io_uring for connections (Linux).** A server's accepted connections
   read and write through their worker's ring (`platform/uring.mojo`,
   written by hand: no liburing), handed to the kernel in one
-  `io_uring_enter` per turn of the loop; the ring's own fd sits in epoll
-  with everything else. Receives are multishot into a provided-buffer
+  `io_uring_enter` per turn of the loop, and the loop sleeps in the ring
+  (DEFER_TASKRUN: completions run in batches there, never by interrupting
+  the thread); the epoll fd is a multishot poll inside the ring, so the
+  listener, other threads' wakes and every other socket still end the
+  sleep. A host-driven executor (the ASGI bridge's inline mode) keeps the
+  ring's fd in epoll instead. Receives are multishot into a provided-buffer
   ring; sends are write-behind (taken at once, sent from the driver's own
   copy, one at a time per connection), and a connection closed with bytes
   still going lingers until they're sent. `runtime/io.mojo` has the

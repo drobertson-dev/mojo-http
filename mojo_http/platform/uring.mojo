@@ -10,15 +10,17 @@ queues mapped in, and a provided-buffer ring for multishot receives.
     for i in range(n): r.cqe_user_data(i), r.cqe_res(i), r.cqe_flags(i)
     r.cq_advance(n)
 
-Only one thread drives a ring (the worker's), so it's made with
-COOP_TASKRUN where the kernel has it (5.19): a completion doesn't
-interrupt the thread (an IPI, then signal-style task work) but is posted
-at its next kernel entry, which the event loop makes often (this
-submission's, epoll's). DEFER_TASKRUN (posted only when asked) was
-measured too and set aside: driven from epoll rather than from
-io_uring_enter's own wait, its deferred completions were noticed
-milliseconds late. Entries are published in one tail store when
-submitted, not one each. The layouts are the kernel's
+Only one thread drives a ring (the worker's). A ring the event loop waits
+in (`Uring(..., main_wait=True)`: the executor blocks in `wait`, not in
+epoll) is made with SINGLE_ISSUER and DEFER_TASKRUN (6.1): completions
+are run in batches inside io_uring_enter, never by interrupting the
+thread, and SQ_TASKRUN (`work_waiting`) says when some are pending. Any
+other ring (a loop that waits elsewhere, as a host's does for the ASGI
+bridge: DEFER_TASKRUN's completions don't wake an epoll of the ring's fd
+in time) gets COOP_TASKRUN (5.19): posted at the thread's next kernel
+entry. Entries are published in one tail store when submitted, not one
+each. With SINGLE_ISSUER every call fails (EEXIST) from another thread:
+`submit` and `wait` then return that, and callers give up waiting. The layouts are the kernel's
 (include/uapi/linux/io_uring.h): io_uring_params' offsets in u32s, a
 64-byte submission entry, a 16-byte completion, 16-byte provided-buffer
 entries whose ring keeps its tail in the first entry's last u16.
@@ -53,6 +55,16 @@ comptime ENTER_GETEVENTS = 1
 comptime SETUP_CQSIZE = 1 << 3
 comptime SETUP_SUBMIT_ALL = 1 << 7
 comptime SETUP_COOP_TASKRUN = 1 << 8
+comptime SETUP_TASKRUN_FLAG = 1 << 9
+comptime SETUP_SINGLE_ISSUER = 1 << 12
+comptime SETUP_DEFER_TASKRUN = 1 << 13
+comptime SQ_TASKRUN = 1 << 2
+"""In the submission ring's flags: deferred completions wait to be run."""
+comptime ENTER_EXT_ARG = 1 << 3
+comptime OP_POLL_ADD = 6
+comptime POLL_ADD_MULTI = 1 << 0
+"""In a poll's len: multishot (a completion per wakeup, F_MORE while it
+lasts)."""
 comptime SQ_CQ_OVERFLOW = 1 << 1
 """In the submission ring's flags: completions wait in the kernel."""
 comptime FEAT_SINGLE_MMAP = 1 << 0
@@ -184,9 +196,14 @@ struct Uring(Movable):
     var buf_group: Int
     var coop: Bool
     """Made with COOP_TASKRUN."""
+    var deferred: Bool
+    """Made with DEFER_TASKRUN: completions run only in io_uring_enter."""
     var sq_flags: Int
+    var ext: List[UInt64]
+    """`wait`'s io_uring_getevents_arg (sigmask, its size, ts) and the
+    timespec its ts points to."""
 
-    def __init__(out self, entries: Int, cq_entries: Int) raises:
+    def __init__(out self, entries: Int, cq_entries: Int, main_wait: Bool = False) raises:
         self.fd = -1
         self.ring_mem = 0
         self.ring_size = 0
@@ -215,7 +232,9 @@ struct Uring(Movable):
         self.buf_tail = 0
         self.buf_group = 0
         self.coop = False
+        self.deferred = False
         self.sq_flags = 0
+        self.ext = List[UInt64](length=5, fill=0)
         comptime if not CompilationTarget.is_linux():
             raise Error("io_uring: Linux only")
         # io_uring_params, 120 bytes, on the heap (a stack buffer's stores can
@@ -223,6 +242,8 @@ struct Uring(Movable):
         var p = List[UInt32](length=30, fill=0)
         var base = SETUP_CQSIZE | SETUP_SUBMIT_ALL
         var tries = List[Int]()
+        if main_wait:
+            tries.append(base | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN | SETUP_TASKRUN_FLAG)
         tries.append(base | SETUP_COOP_TASKRUN)
         tries.append(base)
         var fd = -1
@@ -242,6 +263,7 @@ struct Uring(Movable):
             raise Error("io_uring_setup failed: errno ", _errno())
         self.fd = fd
         self.coop = (used & SETUP_COOP_TASKRUN) != 0
+        self.deferred = (used & SETUP_DEFER_TASKRUN) != 0
         var sq_n = Int(p[0])
         var cq_n = Int(p[1])
         var features = Int(p[5])
@@ -307,21 +329,57 @@ struct Uring(Movable):
         self.queued += 1
         return e
 
+    @always_inline
+    def work_waiting(self) -> Bool:
+        """Deferred completions wait to be run (by `submit` or `wait`)."""
+        return self.deferred and (Int(_acquire(self.sq_flags)) & SQ_TASKRUN) != 0
+
     def submit(mut self) -> Int:
-        """Hand the kernel everything queued (one syscall): how many it
-        took, or a negative errno."""
-        if self.queued == 0:
+        """Hand the kernel everything queued (one syscall) and, deferred,
+        have it run what has completed: how many entries it took, or a
+        negative errno (EEXIST from a thread not the ring's)."""
+        if self.queued == 0 and not self.work_waiting():
             return 0
         _release(self.sq_tail, self.tail)
         self.enters += 1
+        var flags = ENTER_GETEVENTS if self.deferred else 0
+        var took = 0
         while True:
-            var r = external_call["syscall", Int, num_fixed_args=1](Int(SYS_IO_URING_ENTER), self.fd, self.queued, Int(0), Int(0), Int(0), Int(0))
+            var r = external_call["syscall", Int, num_fixed_args=1](Int(SYS_IO_URING_ENTER), self.fd, self.queued, Int(0), flags, Int(0), Int(0))
             if r >= 0:
                 self.queued -= r
-                return r
+                took = r
+                break
             var e = _errno()
             if e != 4:  # EINTR
                 return -e
+        # A deferred enter runs at most 20 completions (kernels since 6.13)
+        # and leaves SQ_TASKRUN set if more wait: a few more rounds.
+        var rounds = 0
+        while rounds < 8 and self.work_waiting():
+            _ = external_call["syscall", Int, num_fixed_args=1](Int(SYS_IO_URING_ENTER), self.fd, Int(0), Int(0), flags, Int(0), Int(0))
+            self.enters += 1
+            rounds += 1
+        return took
+
+    def wait(mut self, minimum: Int, timeout_ns: Int) -> Int:
+        """Submit what's queued and sleep until `minimum` completions are
+        posted, or `timeout_ns` passes (< 0: no limit): the event loop's
+        wait, when it waits in the ring. Entries taken, or a negative errno
+        (ETIME when the time passed)."""
+        _release(self.sq_tail, self.tail)
+        self.enters += 1
+        var ts = 0
+        if timeout_ns >= 0:
+            self.ext[3] = UInt64(timeout_ns // 1_000_000_000)
+            self.ext[4] = UInt64(timeout_ns % 1_000_000_000)
+            ts = Int(self.ext.unsafe_ptr()) + 24
+        self.ext[2] = UInt64(ts)
+        var r = external_call["syscall", Int, num_fixed_args=1](Int(SYS_IO_URING_ENTER), self.fd, self.queued, minimum, Int(ENTER_GETEVENTS | ENTER_EXT_ARG), Int(self.ext.unsafe_ptr()), Int(24))
+        if r >= 0:
+            self.queued -= r
+            return r
+        return -_errno()
 
     def wait_events(mut self, minimum: Int, nap_ns: Int) -> Int:
         """Flush any completions the kernel kept back (CQ overflow), then

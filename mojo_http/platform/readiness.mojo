@@ -34,6 +34,10 @@ trait PollerBackend(Movable, Deinitable):
         worker)."""
         ...
 
+    def capacity(self) -> Int:
+        """The most events one `wait` returns."""
+        ...
+
     def native_fd(self) -> Int:
         """The epoll or kqueue descriptor: readable while events are
         pending, so another event loop can watch it (a driven executor)."""

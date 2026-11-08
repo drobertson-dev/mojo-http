@@ -132,6 +132,10 @@ struct EpollPoller(PollerBackend):
     def deregister(self, fd: Int, had_write: Bool):
         _ = _ctl(self.fd, EPOLL_CTL_DEL, fd, 0, 0)
 
+    def capacity(self) -> Int:
+        """The most events one `wait` returns."""
+        return self._cap
+
     def native_fd(self) -> Int:
         return Int(self.fd)
 

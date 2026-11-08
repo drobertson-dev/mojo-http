@@ -1274,7 +1274,11 @@ def _grant(h: H2Ptr, i: Int):
     its bytes, so concurrent uploads queue instead of stalling each other
     (memory: the budget, one max_body, a window per stream)."""
     var s = _slot(h, i)
-    if s[].recv_window >= DEFAULT_WINDOW // 2 or s[].body >= h[].max_body:
+    # Half used means a window at half or below: 65535 - 32768 is 32767,
+    # which is DEFAULT_WINDOW // 2 (with >= here, a client that had sent
+    # exactly 32768 and was waiting on the connection's window got nothing
+    # more, and waited for the body timeout).
+    if s[].recv_window > DEFAULT_WINDOW // 2 or s[].body >= h[].max_body:
         return
     if h[].body_bytes >= h[].budget and s[].id != _oldest_receiving(h):
         h[].starved = True
