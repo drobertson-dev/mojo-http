@@ -140,6 +140,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - The outbound client presents a client certificate when a server asks
   (`ClientTlsConfig`'s `cert_file` and `key_file`; PostgreSQL's
   `sslcert`/`sslkey`, Redis's `cert_file`/`key_file`, an upstream's).
+- Over io_uring, records are sealed straight into the connection's send
+  queue (AWS-LC's `seal_scatter`, the content type sealed from its own
+  byte) instead of in a buffer of their own and then copied: static files
+  over HTTP/1.1 and TLS +7.5% on the 32-core box.
 - Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients;
   client certificates and reload with `pixi run mtls-check` (OpenSSL,
   Python's ssl, curl, aioquic).

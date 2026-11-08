@@ -188,6 +188,7 @@ from .record import (
     MAX_PLAINTEXT,
     RecordKeys,
     append_plaintext,
+    sealed_len,
 )
 
 comptime HTTP11_ALPN = "\x08http/1.1"
@@ -1488,6 +1489,17 @@ struct TlsTransport(Transport):
         if t[].write.seq >= UInt64(cfg[].rekey_after) and not tls_key_update(state, False):
             return ERR_TLS  # a fresh key before this one is used up
         var k = min(n, cfg[].max_fragment)
+        if t[].tx.readable() == 0:
+            # Sealed in place in the connection's send queue, if it has one
+            # (io_uring): no copy of the record into `tx`, nor out of it.
+            var room = TcpTransport.send_room(src, gen, sealed_len(k))
+            if room > 0:
+                if t[].write.seal_to(room, CT_APPLICATION_DATA, data, k):
+                    TcpTransport.send_commit(src, gen, 0)
+                    return k
+                TcpTransport.send_commit(src, gen, sealed_len(k))  # unused
+            elif room != 0:
+                return room  # WANT_WRITE (call again with the same bytes) or an error
         if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data, k):
             return ERR_TLS
         t[].pending = k

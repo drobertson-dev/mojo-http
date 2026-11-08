@@ -10,7 +10,7 @@ the connection's own buffers.
 
 from mojo_http.http.buffer import ByteBuf
 
-from .crypto import AEAD_TAG_LEN, aead_free, aead_new, aead_open, aead_seal, wipe
+from .crypto import AEAD_TAG_LEN, aead_free, aead_new, aead_open, aead_seal, aead_seal_scatter, wipe
 from .keys import IV_LEN, MAX_HASH, Suite, traffic_key_iv
 
 comptime CT_CHANGE_CIPHER_SPEC = 20
@@ -41,6 +41,12 @@ def append_plaintext(mut buf: ByteBuf, content_type: Int, data: Int, n: Int, max
         append_header(buf, content_type, k)
         buf.append(data + done, k)
         done += k
+
+
+@always_inline
+def sealed_len(n: Int) -> Int:
+    """The size of a protected record of `n` content bytes."""
+    return HEADER_LEN + n + 1 + AEAD_TAG_LEN
 
 
 struct RecordKeys(Movable):
@@ -105,6 +111,45 @@ struct RecordKeys(Movable):
         if out_len != length:
             return False
         buf.commit(AEAD_TAG_LEN)
+        self.seq += 1
+        return True
+
+    def seal_to(mut self, dst: Int, content_type: Int, data: Int, n: Int) -> Bool:
+        """One protected record of `n` bytes (at most MAX_PLAINTEXT) written
+        at `dst`, which has room for `sealed_len(n)` bytes and doesn't
+        overlap `data`: encrypted straight from `data`, the content type
+        sealed after it from its own byte (`seal` copies the content into
+        the record first). False if the AEAD can't (nothing is consumed)."""
+        if n > MAX_PLAINTEXT or self.seq == ~UInt64(0):
+            return False
+        var length = n + 1 + AEAD_TAG_LEN
+        var h = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+        h[unsafe_offset=0] = UInt8(CT_APPLICATION_DATA)
+        h[unsafe_offset=1] = 0x03
+        h[unsafe_offset=2] = 0x03
+        h[unsafe_offset=3] = UInt8((length >> 8) & 0xFF)
+        h[unsafe_offset=4] = UInt8(length & 0xFF)
+        var nonce = Array[UInt8, IV_LEN + 1](fill=0)
+        self._nonce(Int(nonce.unsafe_ptr()))
+        nonce[IV_LEN] = UInt8(content_type)  # the extra plaintext byte
+        var body = dst + HEADER_LEN
+        var tag_len = aead_seal_scatter(
+            self._ctx,
+            body,
+            body + n,
+            1 + AEAD_TAG_LEN,
+            Int(nonce.unsafe_ptr()),
+            IV_LEN,
+            data,
+            n,
+            Int(nonce.unsafe_ptr()) + IV_LEN,
+            1,
+            dst,
+            HEADER_LEN,
+        )
+        _ = nonce^
+        if tag_len != 1 + AEAD_TAG_LEN:
+            return False
         self.seq += 1
         return True
 

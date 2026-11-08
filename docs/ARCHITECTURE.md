@@ -106,8 +106,9 @@ yet.
   sleep. A host-driven executor (the ASGI bridge's inline mode) keeps the
   ring's fd in epoll instead. Receives are multishot into a provided-buffer
   ring; sends are write-behind (taken at once, sent from the driver's own
-  copy, one at a time per connection), and a connection closed with bytes
-  still going lingers until they're sent. `runtime/io.mojo` has the
+  copy, one at a time per connection; TLS seals its records straight into
+  that copy), and a connection closed with bytes still going lingers until
+  they're sent. `runtime/io.mojo` has the
   details; `ServerConfig.io_uring` (on by default) or
   `MOJO_HTTP_IO_URING=0` turns it off.
 

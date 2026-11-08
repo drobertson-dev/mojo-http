@@ -6,19 +6,21 @@
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, suite
+from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, suite
 from mojo_http.tls.record import (
     CT_APPLICATION_DATA,
     CT_HANDSHAKE,
     HEADER_LEN,
     MAX_PLAINTEXT,
     RecordKeys,
+    sealed_len,
 )
 
 
 def secret() -> List[UInt8]:
+    """48 bytes: a SHA-384 suite's secret is that long (the others read 32)."""
     var s = List[UInt8]()
-    for i in range(32):
+    for i in range(48):
         s.append(UInt8(i + 1))
     return s^
 
@@ -52,6 +54,41 @@ def test_seal_then_open() raises:
         assert_equal(got, msg)
         _ = buf^
         _ = msg^
+
+
+def test_seal_to_matches_seal() raises:
+    # Sealing in place (straight from the content, its type sealed from a
+    # byte of its own) writes the same record as sealing through a buffer,
+    # for every suite, at the edges of the content length, and both advance
+    # the sequence number alike.
+    for id in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]:
+        var a = keys_for(id)
+        var b = keys_for(id)
+        var content = List[UInt8](length=MAX_PLAINTEXT, fill=0)
+        for i in range(MAX_PLAINTEXT):
+            content[i] = UInt8((i * 7 + 3) & 0xFF)
+        for n in [0, 1, 15, 16, 17, 1000, MAX_PLAINTEXT - 1, MAX_PLAINTEXT]:
+            for ct in [CT_APPLICATION_DATA, CT_HANDSHAKE]:
+                var buf = ByteBuf(64)
+                assert_true(a.seal(buf, ct, Int(content.unsafe_ptr()), n))
+                var out = List[UInt8](length=sealed_len(n) + 8, fill=0xEE)
+                assert_true(b.seal_to(Int(out.unsafe_ptr()), ct, Int(content.unsafe_ptr()), n))
+                assert_equal(buf.readable(), sealed_len(n))
+                var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=buf.read_ptr())
+                var same = True
+                for i in range(sealed_len(n)):
+                    if p[unsafe_offset=i] != out[i]:
+                        same = False
+                assert_true(same)
+                for i in range(sealed_len(n), sealed_len(n) + 8):
+                    assert_equal(out[i], UInt8(0xEE))  # nothing past the record
+                _ = buf^
+                _ = out^
+        assert_equal(a.seq, b.seq)
+        var too_big = List[UInt8](length=sealed_len(MAX_PLAINTEXT + 1), fill=0)
+        assert_true(not b.seal_to(Int(too_big.unsafe_ptr()), CT_APPLICATION_DATA, Int(content.unsafe_ptr()), MAX_PLAINTEXT + 1))
+        _ = too_big^
+        _ = content^
 
 
 def test_sequence_numbers_advance() raises:

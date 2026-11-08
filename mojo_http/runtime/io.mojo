@@ -602,7 +602,7 @@ struct IoDriver(Movable):
             return -1
         var k = min(n, room)
         var at = len(s[].tx_pend)
-        s[].tx_pend.resize(at + k, 0)
+        s[].tx_pend.resize(unsafe_uninit_length=at + k)  # written just below
         unsafe_memcpy(
             dest=s[].tx_pend.unsafe_ptr().unsafe_offset(at),
             src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data),
@@ -611,6 +611,34 @@ struct IoDriver(Movable):
         if s[].tx_op == 0:
             self._tx_issue(src)
         return k
+
+    def uring_tx_room(mut self, src: Int, n: Int) -> Int:
+        """Room for `n` bytes at the end of the source's send queue, for a
+        writer that fills them in place (TLS seals its records there, rather
+        than sealing them in a buffer of its own and then copying): their
+        address, an error code (a send failed), or -1 meaning not yet (the
+        queue is full; the writer is woken as sends finish). The queue may
+        pass _TX_HIGH by one such piece. `uring_tx_commit` says how many of
+        the `n` were used and sends them."""
+        var s = src_at(src)
+        if s[].tx_err != 0:
+            return s[].tx_err
+        var at = len(s[].tx_pend)
+        if at >= _TX_HIGH:
+            s[].writable = False
+            s[].tx_full = True
+            return -1
+        s[].tx_pend.resize(unsafe_uninit_length=at + n)  # the caller writes them
+        return Int(s[].tx_pend.unsafe_ptr()) + at
+
+    def uring_tx_commit(mut self, src: Int, unused: Int):
+        """After `uring_tx_room`: the last `unused` bytes of the room weren't
+        written (they're dropped); the rest go out."""
+        var s = src_at(src)
+        if unused > 0:
+            s[].tx_pend.resize(unsafe_uninit_length=len(s[].tx_pend) - unused)
+        if s[].tx_op == 0:
+            self._tx_issue(src)
 
     def _tx_issue(mut self, src: Int):
         """The source's queue handed to a send (none in flight)."""

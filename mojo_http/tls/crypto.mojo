@@ -101,6 +101,34 @@ def aead_seal(
     return result
 
 
+def aead_seal_scatter(
+    ctx: Int,
+    dst: Int,
+    tag_dst: Int,
+    max_tag: Int,
+    nonce: Int,
+    nonce_len: Int,
+    data: Int,
+    n: Int,
+    extra: Int,
+    extra_len: Int,
+    ad: Int,
+    ad_len: Int,
+) -> Int:
+    """Encrypt and authenticate `n` bytes into `dst` (which may be `data`
+    itself) and `extra_len` more plaintext bytes from `extra`, whose
+    ciphertext goes to `tag_dst`, followed by the tag: how many bytes went to
+    `tag_dst`, or -1. TLS 1.3 records seal their content type this way, so
+    the content needn't first be copied next to it."""
+    var tag_len = UInt(0)
+    var ok = external_call["EVP_AEAD_CTX_seal_scatter", c_int](
+        ctx, dst, tag_dst, Int(Pointer(to=tag_len)), max_tag, nonce, nonce_len, data, n, extra, extra_len, ad, ad_len
+    )
+    var result = Int(tag_len) if ok == 1 else -1
+    _ = tag_len
+    return result
+
+
 def aead_open(
     ctx: Int, dst: Int, max_out: Int, nonce: Int, nonce_len: Int, data: Int, n: Int, ad: Int, ad_len: Int
 ) -> Int:

@@ -130,6 +130,27 @@ struct TcpTransport(Transport):
                 return errno_code(e)
 
     @staticmethod
+    def send_room(src: Int, gen: Int, n: Int) -> Int:
+        """Room for `n` bytes to be written in place at the end of the
+        connection's send queue (io_uring's write-behind): their address
+        (> 0), `WANT_WRITE`, or an error code; 0 if the connection has no
+        such queue (then write with `send`). `send_commit` sends them."""
+        var s = src_at(src)
+        if s[].gen != gen or not s[].open:
+            return ERR_CLOSED
+        if not s[].uring:
+            return 0
+        var r = exec_at(s[].executor)[].io.uring_tx_room(src, n)
+        return WANT_WRITE if r == -1 else r
+
+    @staticmethod
+    def send_commit(src: Int, gen: Int, unused: Int):
+        """After `send_room`: all but the last `unused` bytes are written;
+        send them."""
+        var s = src_at(src)
+        exec_at(s[].executor)[].io.uring_tx_commit(src, unused)
+
+    @staticmethod
     def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
         var s = src_at(src)
         if s[].gen != gen or not s[].open:
