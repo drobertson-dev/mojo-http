@@ -1516,3 +1516,63 @@ nginx came below us in every profile it ran (baseline 1.44M, baseline-h3
 
 (The cpu-clock profiles counted the server's cores about 60% idle while
 /proc/stat had them 93-96% busy: read their splits, not their idle share.)
+
+## The same box, a day of hill-climbing later (2026-11-08)
+
+The c7a.8xlarge again, HttpArena at `558df6d`, the same half-scale layout
+(server on cores 0-15, load generator on 16-31, 16 threads). This build:
+`0c8e24f`. Each profile ran us and its leader back to back (best of
+three 5 s runs per connection count, as the driver does); one round, since
+the box's speed drifts by up to 20% over hours and only pairs taken
+together are compared. Zero 4xx/5xx; `validate.sh mojo-http` 122/122.
+
+| Profile | mojo-http | leader | ours as % | 2026-11-07 |
+|---|---|---|---|---|
+| json-comp | **593k** | aegon 512k | 116% | 63% |
+| echo-ws-pipeline (512 / 4096 / 16384) | **28.3M** / **26.2M** / 22.8M | viltrum 26.1M / 24.9M / 23.3M | 109 / 105 / 98% | 99% |
+| fortunes | **182k** | dusty 169k | 108% | 54% |
+| static-tls | **570k** | plod 567k | 101% | 83% |
+| json-tls | **714k** | plod 710k | 101% | 90% |
+| unary-grpc-tls | 5.61M | aegon 5.63M | 100% | 100% |
+| static-h3 | 562k | fib 571k | 99% | 89% |
+| echo-ws (512 / 4096 / 16384) | 1.94M / 1.82M / 1.53M | aegon 1.97M / 1.90M / 1.66M | 99 / 96 / 92% | 90% |
+| static-h2 | 692k | plod 701k | 99% | |
+| unary-grpc | 5.71M | aegon 5.85M | 98% | 96% |
+| json-h2c | 2.67M | plod 2.79M | 96% | 43% |
+| baseline | 1.68M | aegon 1.79M | 94% | 83% |
+| pipelined | 14.31M | plod 15.29M | 94% | 86% of plod |
+| baseline-h3 | 3.94M | aegon 4.26M | 92% | 94% |
+| static-h2 | 675k | fib 739k | 91% | 73% |
+| async (32K connections) | 1.18M | viltrum 1.38M | 85% | 81% |
+
+Not re-run here: baseline-h2, baseline-h2c, async-db and limited-conn, which
+we led or tied on 2026-11-07 and which nothing since slowed (interleaved
+A/Bs). pipelined's overall leader, ktron (23.0M), sends no Date header,
+which RFC 9110 requires of an origin server with a clock; we keep it.
+
+**What moved them** (each change measured against its parent, interleaved,
+two rounds; the commit messages have the numbers):
+- **io_uring as the event loop's wait** (`a9abe30`) and **TLS records
+  sealed in the send queue** (`376c904`): static-tls +8%.
+- **inotify instead of a `stat` per static request** (`c40d4ce`): two path
+  walks per response, with AppArmor's and overlayfs's checks, were 11% of
+  the server's time on static-h2. static-h2 +19 to 29%, static-tls +10%;
+  HttpArena's staleness probe still passes ("served in 0s").
+- **The send path** (`332a1de`): output of 8 KiB or more swapped into the
+  send queue instead of copied (json-h2c +6 to 13%); a cached file's bytes
+  sealed straight from the cache, frame headers and payloads in one record
+  through a streaming AEAD context (static-h2 +13 to 16%).
+- **`TextRef`** (`43a3844`): fortunes made and freed a String per row, and
+  23% of the page's own time was those strings' atomic reference counts.
+  +41%.
+- **The JSON writer** (`0c8e24f`): json-h2c +3 to 5%.
+- Tried and dropped: a Go-style `run_next` scheduler slot (fortunes -9 to
+  -10%: it breaks Postgres query batching).
+
+**What's left:** async is per-request CPU in the task machinery (an async
+handler is a task of its own: frame, spawn, join, wake; about 1.5 us of
+user time more a request than viltrum, which answers from a timer
+callback) and 3.7 times viltrum's memory per held connection. In
+static-h2 and json-h2c about 15-20% of the server's CPU is the kernel
+zeroing the TCP send path's pages (Ubuntu's init_on_alloc), the same for
+every entry.
