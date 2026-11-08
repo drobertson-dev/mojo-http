@@ -18,7 +18,7 @@ from std.ffi import _Global, c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
-from std.sys import argv
+from std.sys import argv, size_of
 
 from mojo_http.api import from_json
 from mojo_http.api.json import JsonWritable, encode_fields_bytes, send_json, write_string
@@ -157,10 +157,29 @@ struct PricedRef(Copyable, JsonWritable, Movable):
         out.append_byte(0x7D)  # }
 
 
-@fieldwise_init
-struct JsonItems(Copyable, Movable):
-    var items: List[PricedRef]
+struct JsonItems(Copyable, JsonWritable, Movable):
+    """/json's answer, `{"items":[...],"count":N}`, written from the dataset
+    where it is: no list of the items made for each request."""
+
+    var data: Int
+    """The dataset's first `Item` (its address)."""
     var count: Int
+    var m: Int
+
+    def __init__(out self, data: Int, count: Int, m: Int):
+        self.data = data
+        self.count = count
+        self.m = m
+
+    def write_json(self, mut out: ByteBuf):
+        out.append_str('{"items":[')
+        for i in range(self.count):
+            if i > 0:
+                out.append_byte(0x2C)  # ,
+            PricedRef(self.data + i * size_of[Item](), self.m).write_json(out)
+        out.append_str('],"count":')
+        out.append_int(self.count)
+        out.append_byte(0x7D)  # }
 
 
 def _load_dataset() -> List[Item]:
@@ -215,10 +234,7 @@ def json_items(req: Request, res: Response):
     try:
         ref data = _DATASET.get_or_create_ptr()[]
         count = min(count, len(data))
-        var items = List[PricedRef](capacity=count)
-        for i in range(count):
-            items.append(PricedRef(Int(Pointer(to=data[i])), m))
-        send_json(res, JsonItems(items^, count))
+        send_json(res, JsonItems(Int(data.unsafe_ptr()), count, m))
     except:
         res.status(500)
         res.text("no dataset\n")

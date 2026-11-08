@@ -308,6 +308,10 @@ def write_string_bytes(s: StringSpan, mut out: ByteBuf):
             clean = False
             break
         k += 8
+    if clean and k < n and n >= 8:
+        # The last eight, overlapping bytes already checked.
+        clean = _clean8(p + n - 8)
+        k = n
     if clean:
         while k < n:
             var c = _b(p, k)
@@ -433,18 +437,35 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
 
 
+@always_inline
+def _append_key[first: Bool](mut out: ByteBuf, name: StaticString):
+    """`"name":`, after a comma unless `first`: one reservation, the name
+    (a constant: its copy is plain moves) between the quotes."""
+    comptime lead = 1 if first else 2
+    var n = name.byte_length()
+    out.reserve(n + lead + 2)
+    var d = out.ptr() + out.end
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d)
+    comptime if not first:
+        p[unsafe_offset=0] = 0x2C  # ,
+    p[unsafe_offset=lead - 1] = 0x22  # "
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + lead),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(name.unsafe_ptr())),
+        count=n,
+    )
+    p[unsafe_offset=lead + n] = 0x22  # "
+    p[unsafe_offset=lead + n + 1] = 0x3A  # :
+    out.end += lead + n + 2
+
+
 def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """A model's fields as `encode_bytes` writes them, without the braces
     (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
     comptime assert kind[T]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
     comptime names = reflect[T].field_names()
     comptime for f in range(reflect[T].field_count()):
-        comptime if f > 0:
-            out.append_str(',"')
-        else:
-            out.append_byte(0x22)
-        out.append_str(materialize[names[f]]())
-        out.append_str('":')
+        _append_key[f == 0](out, materialize[names[f]]())
         encode_bytes(reflect[T].field_ref[f](v), out)
 
 
