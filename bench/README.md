@@ -1449,3 +1449,70 @@ interleaved:
   same size.
 - baseline-h3 holds its rate on 6% less CPU (the router and middleware
   serve HTTP/3 too).
+
+## A 32-core x86-64 box against HttpArena's leaders (2026-11-07)
+
+The first run on real x86-64 hardware, and the first beside the board's
+leaders. An AWS c7a.8xlarge (32 Zen 4 cores, no SMT, Ubuntu 24.04,
+kernel 7.0), HttpArena at `558df6d`, its own driver (`benchmark.sh`: best
+of three 5 s runs per connection count), its profiles' CPU sets cut to
+half of the official machine's: the server on cores 0-15, the load
+generator on 16-31 with 16 threads (the official machine, a Threadripper
+PRO 3995WX, gives each 32 cores and their SMT siblings). So the numbers
+are about a quarter to a half of the board's; the order is what counts.
+First, on this box: `pixi run check` 62/62 and `validate.sh mojo-http`
+122/122.
+
+Beside us, the standard tier's leaders in each profile (the tier our
+entry is in; engine and tuned entries left out): viltrum, plod, aegon,
+fib, ktron, httparena-io_uring, dusty, and nginx for reference. Each ran
+only the profiles it leads in. Zero 4xx/5xx anywhere.
+
+| Profile | mojo-http | place | the best of the others | ours as % |
+|---|---|---|---|---|
+| baseline-h2 | **14.77M** | 1 of 5 | viltrum 13.37M | 110% |
+| baseline-h2c | **15.40M** | 1 of 3 | plod 13.84M | 111% |
+| async-db | **215k** | 1 of 4 | plod 198k | 109% |
+| limited-conn | **1.23M** | 1 of 4 | viltrum 1.23M | 100% |
+| unary-grpc-tls | 5.66M | 2 of 3 | aegon 5.67M | 100% |
+| echo-ws-pipeline | 25.77M | 2 of 2 | viltrum 26.00M | 99% (after `5dc3a69`; 2.34M before) |
+| echo-ws-limited | 1.20M | 3 of 3 | viltrum 1.22M | 98% |
+| unary-grpc | 5.75M | 2 of 3 | aegon 5.98M | 96% |
+| baseline-h3 | 3.96M | 3 of 5 | aegon 4.22M | 94% |
+| json-tls | 638k | 4 of 4 | plod 707k | 90% |
+| echo-ws | 1.74M | 3 of 4 | aegon 1.94M | 90% |
+| static-h3 | 501k | 3 of 5 | fib 562k | 89% |
+| baseline | 1.49M | 6 of 7 | aegon 1.80M | 83% |
+| static-tls | 476k | 4 of 4 | plod 575k | 83% |
+| async (32K connections) | 1.13M | 3 of 5 | viltrum 1.39M | 81% |
+| static-h2 | 549k | 4 of 6 | fib 751k | 73% |
+| json-comp | 319k | 5 of 5 | aegon 507k | 63% |
+| pipelined | 13.05M | 4 of 5 | ktron 22.99M | 57% (86% of plod, 87% of viltrum) |
+| fortunes | 90k | 2 of 2 | dusty 166k | 54% |
+| json-h2c | 1.25M | 3 of 3 | plod 2.90M | 43% |
+
+nginx came below us in every profile it ran (baseline 1.44M, baseline-h3
+3.28M, static-h3 179k, baseline-h2 1.79M).
+
+**Why, from the box:**
+- **HTTP/1.1's per-request cost is syscalls.** At a fixed 1M requests/s
+  (latency-1m) we spend 11.9 us of CPU a request, viltrum 11.6 us: within
+  3%. aegon and plod do better because they use io_uring: on the server's
+  cores during baseline, `perf stat` counted 1.9 syscalls a request for
+  us (one recvfrom, one sendto: the least an epoll server does), 0.008
+  for aegon and 0.025 for plod (io_uring_enter, about a hundred operations
+  each). All three ran their cores 93-96% busy. An io_uring backend is
+  the lever for baseline, pipelined, json-tls and static-tls.
+- **WebSocket pipelining was one write a message**: the profile was nearly
+  all kernel. `5dc3a69` holds a burst's replies for one write before the
+  worker polls: 2.34M -> 25.77M.
+- **json-h2c and json-comp are our JSON writer**: the arena handler copies
+  each item, then `to_json` builds a String append by append
+  (`String.unsafe_ptr_mut` 8.6%, appends, reallocation, integer formatting
+  at the top of the profile), not HTTP/2. json-comp adds our deflate
+  (about 14%).
+- **static-h2**: mostly the kernel (TLS), then HPACK encoding each
+  response's fields.
+
+(The cpu-clock profiles counted the server's cores about 60% idle while
+/proc/stat had them 93-96% busy: read their splits, not their idle share.)
