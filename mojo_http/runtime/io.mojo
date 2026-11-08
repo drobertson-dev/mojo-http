@@ -37,10 +37,13 @@ yet and the writer waits. A failed send fails the ones after. Every
 operation is an entry in the driver's table (`ops`), its user data that
 entry's index and a sequence number, and a completion for a source since
 closed (its generation moved on) only frees the entry. A close cancels
-the source's receive in flight, which would otherwise hold the socket;
-with a send still in flight it lingers: the ring keeps the fd, sends what
-was queued and then closes it, for _LINGER_NS at most. A shutdown's FIN
-waits for the queue the same way (`uring_shutdown`).
+the source's receive in flight, which would otherwise hold the socket.
+Its fd closes at once even with a send in flight (submitted first: the
+kernel keeps the socket for it, then closes it, the FIN after the bytes),
+unless more is queued behind that send: then it lingers, the ring keeping
+the fd to send the rest and closing it after, for _LINGER_NS at most. A
+shutdown's FIN waits for the queue the same way (`uring_shutdown`). A
+finished send wakes the writer only if it found the queue full.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -128,6 +131,10 @@ struct IoSource(Movable):
     """0, or the error a send failed with (every later send reports it)."""
     var tx_fin: Bool
     """A shutdown waits for the queue to be sent (the FIN goes after)."""
+    var tx_full: Bool
+    """`uring_send` said not yet (the queue was full): the writer is woken
+    when there's room again, and only then (a send finishing otherwise
+    wakes no one: write-behind always has room)."""
 
     def __init__(out self):
         self.gen = 1
@@ -162,6 +169,7 @@ struct IoSource(Movable):
         self.tx_pend = List[UInt8]()
         self.tx_err = 0
         self.tx_fin = False
+        self.tx_full = False
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -261,6 +269,9 @@ struct IoDriver(Movable):
     var tx_kick: List[Int]
     """Sources whose next send found the submission queue full."""
     var turns: Int
+    var orphans: Int
+    """Sends in flight for sources closed since (their fds closed: the
+    kernel holds the sockets until they finish), for `uring_settle`."""
     var tearing: Bool
     """`teardown` is cancelling everything: no more sends start."""
     var multishot: Bool
@@ -290,6 +301,7 @@ struct IoDriver(Movable):
         self.turns = 0
         self.multishot = True
         self.tearing = False
+        self.orphans = 0
 
     def open(
         mut self,
@@ -336,6 +348,7 @@ struct IoDriver(Movable):
         s[].tx_op = 0
         s[].tx_err = 0
         s[].tx_fin = False
+        s[].tx_full = False
         if not self.poller.register(fd, addr, want_write):
             self._recycle(addr)
             return 0
@@ -382,6 +395,7 @@ struct IoDriver(Movable):
         s[].tx_op = 0
         s[].tx_err = 0
         s[].tx_fin = False
+        s[].tx_full = False
         self.open_sources += 1
         return addr
 
@@ -558,6 +572,7 @@ struct IoDriver(Movable):
         var room = _TX_HIGH - len(s[].tx_pend)
         if room <= 0:
             s[].writable = False
+            s[].tx_full = True
             return -1
         var k = min(n, room)
         var at = len(s[].tx_pend)
@@ -678,9 +693,11 @@ struct IoDriver(Movable):
             s[].rx_op = 0
             s[].rx_stop = False
         var lingering = False
-        if s[].tx_op != 0 and s[].tx_err == 0:
-            # The send in flight becomes the fd's: it closes the fd when the
-            # queue behind it is sent.
+        if s[].tx_op != 0 and s[].tx_err == 0 and len(s[].tx_pend) > 0:
+            # More queued behind the send in flight: that send becomes the
+            # fd's, and closes the fd once the rest is sent. (With nothing
+            # behind it the fd closes now: the kernel keeps the socket for
+            # the submitted send, then closes it, FIN after the bytes.)
             var i = s[].tx_op - 1
             self.ops[i * _OP_INTS] = _OP_LINGER
             self.ops[i * _OP_INTS + 1] = s[].fd
@@ -689,6 +706,8 @@ struct IoDriver(Movable):
             self.lingers.append(s[].fd)
             self.lingers.append(monotonic_ns() + _LINGER_NS)
             lingering = True
+        if s[].tx_op != 0 and not lingering:
+            self.orphans += 1
         s[].tx_op = 0
         s[].tx_pend.resize(0, 0)
         if s[].tx_pend.capacity() > 65536:
@@ -710,11 +729,11 @@ struct IoDriver(Movable):
         var r = _ring_at(self.ring)
         var drained = List[WaitToken]()
         var until = monotonic_ns() + 1_000_000_000
-        while (len(self.lingers) > 0 or r[].queued > 0) and monotonic_ns() < until:
+        while (len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0) and monotonic_ns() < until:
             r[].publish_buffers()
             _ = r[].submit()
             self.uring_reap(drained)
-            if len(self.lingers) > 0 or r[].queued > 0:
+            if len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0:
                 _ = r[].wait_events(1, 1_000_000)
 
     def uring_before_poll(mut self, mut woken: List[WaitToken]) -> Bool:
@@ -847,6 +866,7 @@ struct IoDriver(Movable):
                         woken.append(s[].take_reader())
                 elif kind == _OP_SEND:
                     if not live:
+                        self.orphans -= 1  # its source closed meanwhile
                         continue
                     var s = src_at(src)
                     s[].tx_op = 0
@@ -870,7 +890,8 @@ struct IoDriver(Movable):
                         s[].tx_fin = False
                         _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
                     s[].writable = True
-                    if s[].w_rec != 0:
+                    if (s[].tx_full or s[].tx_err != 0) and s[].w_rec != 0:
+                        s[].tx_full = False
                         woken.append(s[].take_writer())
                 elif kind == _OP_LINGER:
                     var fd = src
