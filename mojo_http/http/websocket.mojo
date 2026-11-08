@@ -704,6 +704,8 @@ struct _Ws(Movable):
     """The code the core failed the connection with (1002, 1007, 1009)."""
     var broken: Bool
     """The connection itself failed (reset, EOF, a send error or timeout)."""
+    var flush_queued: Bool
+    """A `before_poll` flush is pending for what `stream_out` holds."""
     var ended: Bool
     """`receive` reported the end; later calls return ERR_CLOSED."""
     var send_deadline: Int
@@ -750,6 +752,7 @@ struct _Ws(Movable):
         self.peer_code = 0
         self.failed = 0
         self.broken = False
+        self.flush_queued = False
         self.ended = False
         self.send_deadline = 0
         self.close_deadline = 0
@@ -830,6 +833,50 @@ def _queue_close(c: ConnPtr, w: _WsPtr, code: Int, reason: Int, n: Int):
     if n > 0:
         o[].append(reason, n)
     w[].close_sent = True
+
+
+comptime _DEFER_MAX = 64 * 1024
+"""Over HTTP/1.1, a message sent waits (in `stream_out`) to go out with
+the others its task and the worker's other tasks send before the worker
+next polls (`_defer_flush`), up to this many bytes; past it, the send
+writes and waits for the socket as before."""
+
+
+def _defer_flush(c: ConnPtr, w: _WsPtr, h: Int, g: Int):
+    """Have what `stream_out` holds written once the worker's ready tasks
+    have run, before it polls: a burst's replies (pipelined messages, each
+    answered in turn) go in one write rather than one each."""
+    if w[].flush_queued:
+        return
+    w[].flush_queued = True
+    exec_at(_ctx(c[].ctx)[].executor)[].before_poll(_deferred_flush, h, g)
+
+
+def _deferred_flush(h: Int, g: Int):
+    """`_defer_flush`'s hook: write what the socket takes now. If it takes
+    only part while the handler waits to read, wake it for room as well:
+    its receive writes the rest before it reads."""
+    var ca = _live(h, g)
+    if ca == 0:
+        return
+    var c = _conn(ca)
+    if c[].ws == 0:
+        return
+    var w = _ws(c)
+    w[].flush_queued = False
+    if c[].send_busy or c[].stream_out.readable() == 0:
+        return  # a send under way writes it all
+    _try_flush(c, w)
+    if c[].stream_out.readable() > 0:
+        _wake_for_room(c)
+
+
+def _wake_for_room(c: ConnPtr):
+    """The task waiting to read (if any) is woken when the socket has room
+    too: it then writes what's queued first."""
+    var s = src_at(c[].src)
+    if s[].r_rec != 0 and s[].w_rec == 0:
+        s[].set_writer(WaitToken(s[].r_rec, s[].r_gen, s[].r_seq))
 
 
 def _try_flush(c: ConnPtr, w: _WsPtr):
@@ -1267,14 +1314,14 @@ def _receive_step(h: Int, g: Int, resumed: Bool) -> Int:
             return ERR_BUSY
         if w[].opcode == 0 and not w[].in_frame:
             w[].msg.clear()  # the last message (not a message half joined)
-    var r = _receive(c, w)
+    var r = _receive(c, w, h, g)
     c[].read_busy = r == IO_PENDING
     if r < 0 and r != IO_PENDING and r != ERR_BUSY and r != ERR_CANCELLED:
         w[].ended = True
     return r
 
 
-def _receive(c: ConnPtr, w: _WsPtr) -> Int:
+def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
     while True:
         if w[].ended or w[].failed != 0 or w[].broken or w[].close_received:
             return ERR_CLOSED
@@ -1285,7 +1332,10 @@ def _receive(c: ConnPtr, w: _WsPtr) -> Int:
             return ERR_CLOSED
         var r = _take(c, w, False)
         if c[].stream_out.readable() > 0 and not c[].send_busy:
-            _try_flush(c, w)  # pongs, our close
+            if r == 0 or _tunnel(c):
+                _try_flush(c, w)  # before reading again: replies, pongs, our close
+            else:
+                _defer_flush(c, w, h, g)  # with the rest of the burst's replies
         if r != 0:
             w[].msg_deadline = 0
             return r
@@ -1305,6 +1355,8 @@ def _receive(c: ConnPtr, w: _WsPtr) -> Int:
             got = h3_ws_input(Int(c), w[].msg_deadline)
         else:
             got = _recv(c, 4096)
+            if got == IO_PENDING and c[].stream_out.readable() > 0 and not c[].send_busy:
+                _wake_for_room(c)  # what the socket didn't take goes once it can
         if got == IO_PENDING:
             return IO_PENDING
         if got == ERR_TIMED_OUT:
@@ -1370,6 +1422,9 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
                 _frame(c, op, data, n)
                 if op != _OP_PING:
                     c[].resp_bytes += n
+            if op != _OP_PING and not _tunnel(c) and c[].stream_out.readable() < _DEFER_MAX:
+                _defer_flush(c, w, h, g)  # out with the others, before the worker polls
+                return 0
         w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
     c[].deadline = w[].send_deadline
     var r = _send(c)

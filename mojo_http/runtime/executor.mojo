@@ -57,6 +57,8 @@ comptime COOP_BUDGET = 128
 
 comptime RUN_BATCH = 256
 """Ready tasks resumed per tick before timers (and later I/O) are checked."""
+comptime PrePoll = def(Int, Int) thin -> None
+"""A hook `before_poll` runs once, with its two Ints."""
 
 
 # --------------------------------------------------------------------------
@@ -185,6 +187,10 @@ struct Executor(Movable):
     var resumes: Int
     var spawned: Int
     var completed: Int
+    var pre_poll: List[PrePoll]
+    var pre_poll_args: List[Int]
+    """Hooks to run once before the next I/O poll (`before_poll`), and
+    their arguments, two each."""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -214,10 +220,21 @@ struct Executor(Movable):
         self.resumes = 0
         self.spawned = 0
         self.completed = 0
+        self.pre_poll = List[PrePoll]()
+        self.pre_poll_args = List[Int]()
 
     @always_inline
     def addr(self) -> Int:
         return Int(Pointer(to=self))
+
+    def before_poll(mut self, hook: PrePoll, a: Int, b: Int):
+        """Run `hook(a, b)` once, on this executor's thread, before it next
+        polls for I/O: after the tasks ready now have had their turn. For
+        work that's better done once for many tasks' steps (the WebSocket
+        replies to a burst of messages, written together)."""
+        self.pre_poll.append(hook)
+        self.pre_poll_args.append(a)
+        self.pre_poll_args.append(b)
 
     # ---------------------------------------------------------------- time
 
@@ -639,9 +656,24 @@ def drive_executor(ex: ExecPtr) -> Int:
     return result
 
 
+@no_inline
+def _run_pre_poll(ex: ExecPtr):
+    """Each hook once (one a hook adds runs in this round too)."""
+    var i = 0
+    while i < len(ex[].pre_poll):
+        var hook = ex[].pre_poll[i]
+        hook(ex[].pre_poll_args[2 * i], ex[].pre_poll_args[2 * i + 1])
+        i += 1
+    ex[].pre_poll.clear()
+    ex[].pre_poll_args.clear()
+
+
 def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
-    """Wait for I/O (or just the timeout) and wake tasks whose fd is ready.
-    False when the poll itself failed (errno recorded in `io_error`)."""
+    """Wait for I/O (or just the timeout) and wake tasks whose fd is ready,
+    once the `before_poll` hooks have run. False when the poll itself failed
+    (errno recorded in `io_error`)."""
+    if len(ex[].pre_poll) > 0:
+        _run_pre_poll(ex)
     var n = ex[].io.poller.wait(timeout_ns)
     if n < 0:
         ex[].io_error = ex[].io.poller.last_error()
