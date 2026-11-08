@@ -39,6 +39,7 @@ past it, the input is refused as malformed. Skipped values (unknown
 fields) are skipped without recursion.
 """
 
+from std.memory import unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from std.bit import count_trailing_zeros
 
@@ -278,17 +279,63 @@ trait JsonWritable:
         ...
 
 
+@always_inline
+def _clean8(addr: Int) -> Bool:
+    """None of the eight bytes at `addr` is a control byte, " or \\ (the
+    zero-byte test for the two, the less-than test for the rest; bytes
+    from 0x80 have their top bit set and pass)."""
+    var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+    comptime ONES: UInt64 = 0x0101010101010101
+    comptime HIGH: UInt64 = 0x8080808080808080
+    var q = w ^ (ONES * 0x22)
+    var b = w ^ (ONES * 0x5C)
+    var hit = ((q - ONES) & ~q) | ((b - ONES) & ~b) | ((w - ONES * 0x20) & ~w)
+    return (hit & HIGH) == 0
+
+
 def write_string_bytes(s: StringSpan, mut out: ByteBuf):
     """`write_string`, into bytes: the runs that need no escape copied
     whole."""
     var p = Int(s.unsafe_ptr())
     var n = s.byte_length()
     out.reserve(n + 2)
+    # Most strings need no escape: checked first, then written in one go,
+    # the quotes and the bytes straight into the room just reserved.
+    var clean = True
+    var k = 0
+    while k + 8 <= n:
+        if not _clean8(p + k):
+            clean = False
+            break
+        k += 8
+    if clean:
+        while k < n:
+            var c = _b(p, k)
+            if c < 0x20 or c == 0x22 or c == 0x5C:
+                clean = False
+                break
+            k += 1
+    if clean:
+        var d = out.ptr() + out.end
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d)[] = 0x22
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
+            count=n,
+        )
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1 + n)[] = 0x22
+        out.end += n + 2
+        return
     out.append_byte(0x22)  # "
     var run = 0
-    for i in range(n):
+    var i = 0
+    while i < n:
+        if i + 8 <= n and _clean8(p + i):
+            i += 8  # eight bytes at a time while none needs escaping
+            continue
         var c = _b(p, i)
         if c >= 0x20 and c != 0x22 and c != 0x5C:
+            i += 1
             continue
         out.append(p + run, i - run)
         if c == 0x22:
@@ -309,7 +356,8 @@ def write_string_bytes(s: StringSpan, mut out: ByteBuf):
             out.append_str("\\u00")
             out.append_byte(UInt8((c >> 4) + 0x30))
             out.append_byte(UInt8((c & 15) + (0x30 if (c & 15) < 10 else 0x57)))
-        run = i + 1
+        i += 1
+        run = i
     out.append(p + run, n - run)
     out.append_byte(0x22)
 

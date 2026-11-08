@@ -10,6 +10,35 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, un
 from std.os import abort
 
 
+comptime _PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+"""Every two-digit number's digits, for `append_int`."""
+
+
+@always_inline
+def _put_pair(at: Int, r: Int):
+    """The two digits of `r` (0-99) at `at`."""
+    var src = Int(_PAIRS.unsafe_ptr()) + 2 * r
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)[]
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at + 1)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src + 1)[]
+
+
+@always_inline
+def _digits(x: UInt64) -> Int:
+    """How many decimal digits `x` has (at least 1)."""
+    var n = 1
+    var y = x
+    while y >= 10000:
+        y //= 10000
+        n += 4
+    if y >= 1000:
+        return n + 3
+    if y >= 100:
+        return n + 2
+    if y >= 10:
+        return n + 1
+    return n
+
+
 struct ByteBuf(Movable):
     var _data: ThinAllocation[UInt8]
     var cap: Int
@@ -129,27 +158,32 @@ struct ByteBuf(Movable):
         self.end += 1
 
     def append_int(mut self, v: Int):
-        """Decimal ASCII."""
+        """Decimal ASCII: the digits counted first, then written in place
+        from the end two at a time (unsigned: division by a constant is a
+        multiply)."""
         # Byte values are literal: `ord` on a literal isn't folded on the
         # release compiler (see `parser.byte`), and this runs per response.
-        if v == 0:
-            self.append_byte(0x30)  # "0"
-            return
-        var x = v
-        if x < 0:
+        var x: UInt64
+        if v < 0:
             self.append_byte(0x2D)  # "-"
-            x = -x
-        var digits = Array[UInt8, 20](fill=0)
-        var n = 0
-        while x > 0:
-            digits[n] = UInt8(0x30 + x % 10)
-            x //= 10
-            n += 1
+            x = UInt64(0) - UInt64(v)  # the magnitude, Int.MIN included
+        else:
+            x = UInt64(v)
+        var n = _digits(x)
         self.reserve(n)
-        while n > 0:
-            n -= 1
-            self._data.unsafe_ptr()[unsafe_offset=self.end] = digits[n]
-            self.end += 1
+        var q = Int(self._data.unsafe_ptr()) + self.end + n
+        while x >= 100:
+            var r = x % 100
+            x //= 100
+            q -= 2
+            _put_pair(q, Int(r))
+        if x >= 10:
+            q -= 2
+            _put_pair(q, Int(x))
+        else:
+            q -= 1
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + Int(x))
+        self.end += n
 
     def append_hex(mut self, v: Int):
         """Lowercase hexadecimal ASCII (chunk sizes)."""
