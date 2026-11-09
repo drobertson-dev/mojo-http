@@ -1701,3 +1701,53 @@ reap of the ring: static-h2 about +3 to +4%. Leaving pipelined input in place ra
 than moving it forward after each request measured nothing (+9, -0.5, -0.6%) and was
 dropped.
 
+
+### Compression: kept trees and carry-less CRC
+
+Two changes moved json-comp from behind to ahead. Levels 1 to 3 keep the last dynamic
+Huffman tree while it has codes for every symbol and costs at most 4% above the block's
+entropy, so most blocks skip building one: +9 to +13% at 4,096 connections. CRC-32 uses
+PCLMULQDQ folding where the target has it (x86-64 here; the table elsewhere): +8 to +10%
+in all three rounds.
+
+### Standings at `a05bee3`
+
+20 of the 27 profiles, two rounds, each a back-to-back pair against the rival that led
+them on this box (mean over the connection counts the board scores). The other seven
+weren't rerun, and carry their figures from `b60bc38`.
+
+| Profile | Rival | Round 1 | Round 2 | Mean | At `b60bc38` |
+|---|---|---|---|---|---|
+| async-db | plod | 120.6 | 109.6 | **115.1** | 116.2 |
+| baseline-h2c | viltrum | 112.7 | 106.9 | **109.8** | 109.3 |
+| fortunes | dusty | 109.0 | 108.4 | **108.7** | 107.8 |
+| baseline-h2 | viltrum | 108.5 | 108.5 | **108.5** | 106.9 |
+| echo-ws-pipeline | viltrum | 103.7 | 103.7 | **103.7** | 104.0 |
+| json-comp, raw requests | viltrum | 103.6 | 103.0 | **103.3** | |
+| static-h3 | fib | 96.7 | 106.0 | **101.4** | 98.5 |
+| json-tls | plod | 101.3 | 101.4 | **101.3** | 100.6 |
+| static-tls | fib | 100.8 | 99.9 | **100.4** | 100.6 |
+| limited-conn | viltrum | 99.7 | 99.6 | 99.6 | 99.7 |
+| echo-ws-limited | viltrum | 99.0 | 98.9 | 98.9 | 99.6 |
+| pipelined | plod | 99.7 | 97.9 | 98.8 | 93.6 |
+| unary-grpc-tls | aegon | 99.7 | 97.9 | 98.8 | 97.7 |
+| unary-grpc | aegon | 98.3 | 97.3 | 97.8 | 97.2 |
+| echo-ws | aegon | 98.0 | 95.8 | 96.9 | 95.5 |
+| static-h2 | fib | 95.2 | 96.2 | 95.7 | 93.1 |
+| baseline | aegon | 95.1 | 94.9 | 95.0 | 93.8 |
+| baseline-h3 | aegon | 95.4 | 92.9 | 94.2 | 92.3 |
+| async | viltrum | 89.1 | 87.7 | 88.4 | 85.2 |
+| json-h2c | plod | 87.6 | 86.5 | 87.0 | 94.4 |
+
+By the board's formula (requests times the square of the smallest body over yours, here
+about 1,376 against 1,385 bytes), json-comp is about 102, up from 77.9.
+
+Not rerun: gateway-h3 109.7, gateway-64 104.4, production-stack 100.7, 8gbit 99.2,
+latency-10k 95.0, latency-500k 95.0, latency-1m 91.3. Pipelined's rival above is plod; the
+profile's leader on this box, ktron, sends no Date header (60.9 at `b60bc38`, not rerun).
+
+That makes 12 ahead and 15 behind, four of those within about 1%. These are the frameworks
+league's rivals: the engine league's entries were never run on this box. static-h3 moved 9
+points between its rounds, so it is level, not ahead. json-h2c is the one that went
+backwards, by more than the -2 to -3.5% the memory work cost it in its own pairs; plod
+rose in this window too.
