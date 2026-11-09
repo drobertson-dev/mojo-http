@@ -366,8 +366,13 @@ def write_string_bytes(s: StringSpan, mut out: ByteBuf):
     out.append_byte(0x22)
 
 
+def _append_text[V: Writable](v: V, mut out: ByteBuf):
+    """`v`'s text, in quotes: a date, a time or a UUID has nothing to escape."""
+    out.append_str(String('"', v, '"'))
+
+
 def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
-    """Append `v` as JSON to `out`: `encode`'s output, as bytes."""
+    """Append `v` as JSON to `out`."""
     comptime K = kind[T]()
     var a = Int(Pointer(to=v))
     comptime if K == K_STRING:
@@ -417,10 +422,25 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
         encode_bytes(reflect[T].field_ref[0](v), out)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         encode_bytes(reflect[T].field_ref[0](v), out)
-    elif K == K_DATE or K == K_DATETIME or K == K_UUID or K == K_MAP:
-        var t = String()
-        encode(v, t)
-        out.append_str(t)
+    elif K == K_DATE:
+        _append_text(Pointer[Date, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_DATETIME:
+        _append_text(Pointer[DateTime, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_UUID:
+        _append_text(Pointer[UUID, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_MAP and conforms_to(T, StrMap):
+        # T is Map[T.Value] (`kind` checks it).
+        ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
+        out.append_byte(0x7B)  # {
+        var first = True
+        for entry in m.items.items():
+            if not first:
+                out.append_byte(0x2C)  # ,
+            first = False
+            write_string_bytes(entry.key, out)
+            out.append_byte(0x3A)  # :
+            encode_bytes(entry.value, out)
+        out.append_byte(0x7D)  # }
     elif K == K_MODEL:
         out.append_byte(0x7B)  # {
         encode_fields_bytes(v, out)
@@ -475,84 +495,11 @@ def send_json[T: AnyType](res: Response, ref v: T):
 
 
 def encode[T: AnyType](ref v: T, mut out: String):
-    """Append `v` as JSON to `out`."""
-    comptime K = kind[T]()
-    var a = Int(Pointer(to=v))
-    comptime if K == K_STRING:
-        write_string(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
-    elif K == K_INT:
-        out.write(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=a)[])
-    elif K == K_FLOAT:
-        var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=a)[]
-        if f == f and f - f == 0:
-            write_float(f, out)
-        else:
-            out += "null"  # NaN and the infinities have no JSON form
-    elif K == K_BOOL:
-        out += "true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=a)[] else "false"
-    elif K == K_NONE:
-        out += "null"
-    elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
-        comptime if conforms_to(E, Copyable):
-            var lst = Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=a)
-            out += "["
-            for i in range(len(lst[])):
-                if i > 0:
-                    out += ","
-                encode(lst[][i], out)
-            out += "]"
-    elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
-        comptime if conforms_to(E, Copyable):
-            var o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=a)
-            if o[]:
-                encode(o[].value(), out)
-            else:
-                out += "null"
-    elif K == K_WRITABLE and conforms_to(T, JsonWritable):
-        var b = ByteBuf(256)
-        v.write_json(b)
-        out += span(b.read_ptr(), b.readable())
-        _ = b^  # alive until copied (rule 8)
-    elif K == K_FIELD and conforms_to(T, ModelField):
-        encode(reflect[T].field_ref[0](v), out)
-    elif K == K_CHOICE and conforms_to(T, Choice):
-        encode(reflect[T].field_ref[0](v), out)
-    elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
-        encode(reflect[T].field_ref[0](v), out)
-    elif K == K_DATE:
-        out.write('"', Pointer[Date, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
-    elif K == K_DATETIME:
-        out.write('"', Pointer[DateTime, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
-    elif K == K_UUID:
-        out.write('"', Pointer[UUID, ImmUntrackedOrigin](unsafe_from_address=a)[], '"')
-    elif K == K_MAP and conforms_to(T, StrMap):
-        # T is Map[T.Value] (`kind` checks it).
-        ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
-        out += "{"
-        var first = True
-        for entry in m.items.items():
-            if not first:
-                out += ","
-            first = False
-            write_string(entry.key, out)
-            out += ":"
-            encode(entry.value, out)
-        out += "}"
-    elif K == K_MODEL:
-        comptime names = reflect[T].field_names()
-        out += "{"
-        comptime for f in range(reflect[T].field_count()):
-            comptime if f > 0:
-                out += ","
-            out += '"'
-            out += materialize[names[f]]()
-            out += '":'
-            encode(reflect[T].field_ref[f](v), out)
-        out += "}"
-    else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+    """Append `v` as JSON to `out`: `encode_bytes`, as text."""
+    var b = ByteBuf(256)
+    encode_bytes(v, b)
+    out += span(b.read_ptr(), b.readable())
+    _ = b^  # alive until copied (rule 8)
 
 
 def write_float(f: Float64, mut out: String):
