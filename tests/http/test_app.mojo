@@ -26,6 +26,8 @@ from mojo_http.http import (
 )
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
+from mojo_http.http.lifecycle import connection_share
+from mojo_http.http.server import _buf, _conn
 from mojo_http.net import connect
 from mojo_http.platform.socket import format_ipv4
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
@@ -1740,6 +1742,84 @@ def test_max_connections() raises:
     # The second connection waited in the backlog until the first closed.
     assert_true(resp.startswith("HTTP/1.1 200 OK") and resp.endswith("index"), resp)
     assert_true(ms >= 200, String(ms))
+
+
+def test_max_connections_shared_exactly() raises:
+    for pair in [(1, 1), (2, 2), (5, 2), (100, 32), (32, 32), (33, 32), (1000, 7)]:
+        var cap = pair[0]
+        var workers = pair[1]
+        var total = 0
+        for w in range(workers):
+            var share = connection_share(cap, workers, w)
+            assert_true(share == cap // workers or share == cap // workers + 1)
+            assert_true(share >= 1)
+            total += share
+        assert_equal(total, cap)
+
+
+def test_max_connections_fewer_than_workers_refused() raises:
+    var cfg = ServerConfig.default()
+    cfg.max_connections = 1
+    var refused = False
+    try:
+        var server = HttpServer.start(build_app(), "127.0.0.1", 0, workers=2, config=cfg)
+        server.stop()
+        _ = server.join()
+    except e:
+        refused = String(e).find("max_connections") != -1
+    assert_true(refused)
+
+
+def body_capacity(req: Request, res: Response):
+    var c = _conn(req._c())
+    res.text(String(_buf(c[].body_buf)[].cap if c[].body_buf != 0 else -1))
+
+
+__async def large_post_then_ask(port: Int, post: String) -> String:
+    """A large body read by an async handler, the answer read in full, a pause in which the
+    connection is idle, then a small request on the same connection."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(Int(post.unsafe_ptr()), post.byte_length())
+    var buf = alloc_buf()
+    var deadline = now_ns() + 3_000_000_000
+    while not buf_contains(buf, "the end"):
+        var w = buf_room(buf, 65536)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        buf_commit(buf, r.n)
+    _ = take_buf(buf)
+    _ = __await sleep_ms(50)
+    var ask = String("GET /capacity HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    _ = __await c.stream.write_all(Int(ask.unsafe_ptr()), ask.byte_length())
+    var got = alloc_buf()
+    while True:
+        var w = buf_room(got, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(got), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        buf_commit(got, r.n)
+    c.stream.close()
+    _ = ask^
+    _ = post
+    return take_buf(got)
+
+
+def test_a_large_body_read_doesnt_stay_with_an_idle_connection() raises:
+    var r = Router()
+    r.post[echo_all]("/echo")
+    r.get("/capacity", body_capacity)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var body = String("x") * 300_000 + "the end"
+    var post = String("POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: ", body.byte_length(), "\r\n\r\n", body)
+    var rt = Runtime()
+    var resp = rt.block_on(large_post_then_ask(server.port(), post))
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 200 OK"), resp)
+    assert_true(resp.endswith("\r\n\r\n0"), resp)
 
 
 def test_declared_content_length() raises:

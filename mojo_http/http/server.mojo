@@ -219,7 +219,9 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     var max_connections: Int
     """If nonzero, at most this many open connections, shared out evenly
     between the workers (a worker at its share stops accepting; further
-    clients wait in the listen backlog)."""
+    clients wait in the listen backlog). It can't be fewer than the workers:
+    each has its own listening socket on Linux, and the kernel would go on
+    sending clients to a worker with no share."""
     var ws_max_message: Int
     """Largest WebSocket message, bytes: one received (fragments joined;
     beyond it the connection closes with 1009) or sent (`ERR_TOO_LARGE`).
@@ -866,6 +868,8 @@ def conn_return_buffers(c: ConnPtr):
     pool.give(c[].resp_trailers)
     pool.give(c[].resp_body)
     pool.give(c[].stream_out)
+    if c[].body_buf != 0:
+        pool.give(_buf(c[].body_buf)[])
 
 
 def _recv(c: ConnPtr, want: Int) -> Int:
@@ -1279,8 +1283,9 @@ def _collect_begin(c: ConnPtr):
     """`read_body` starts: the rest of the body goes into `body_buf`."""
     if c[].body_buf == 0:
         var mem = alloc(Layout[ByteBuf].single())
-        mem.unsafe_ptr().unsafe_write(ByteBuf(4096))
+        mem.unsafe_ptr().unsafe_write(ByteBuf(0))
         c[].body_buf = Int(mem^.unsafe_leak())
+    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take(_buf(c[].body_buf)[], 4096)
     _buf(c[].body_buf)[].clear()
     c[].body_collected = True
     c[].body_len = 0

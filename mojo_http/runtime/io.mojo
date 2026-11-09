@@ -1007,10 +1007,17 @@ struct IoDriver(Movable):
         if s[].r_rec != 0:
             woken.append(s[].take_reader())
 
+    def _op_buf_back(mut self, i: Int):
+        """An operation's finished: its slot, kept for the next, holds no storage."""
+        var done = ByteBuf(0)
+        swap(done, self.op_bufs[i])
+        self.bufs.give(done)
+
     @always_inline
     def _reap_send(mut self, i: Int, op: _Op, res: Int, mut woken: List[WaitToken]):
         if not self._live(op):
             self.orphans -= 1  # its source closed meanwhile
+            self._op_buf_back(i)
             return
         var s = src_at(op.src)
         s[].tx_op = 0
@@ -1024,9 +1031,7 @@ struct IoDriver(Movable):
             b.consume(res)
             b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
             swap(b, s[].tx_pend)
-        var sent = ByteBuf(0)
-        swap(sent, b)
-        self.bufs.give(sent)
+        self._op_buf_back(i)
         if s[].tx_pend.readable() == 0:
             self.bufs.give(s[].tx_pend)
         if s[].tx_err == 0:
@@ -1046,7 +1051,7 @@ struct IoDriver(Movable):
             self.op_bufs[i].consume(res)
             self.op_bufs[i].append(queued.read_ptr(), queued.readable())
             swap(queued, self.op_bufs[i])
-        self.op_bufs[i].clear()
+        self._op_buf_back(i)
         var go_on = res >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
         if go_on:
             go_on = self._linger_send(fd, queued)

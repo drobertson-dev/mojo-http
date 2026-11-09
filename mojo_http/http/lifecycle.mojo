@@ -249,6 +249,11 @@ def _stop_accepting(args: Int, worker: Int):
             unbind_unix(a[].unix_path)
 
 @no_inline
+def connection_share(cap: Int, workers: Int, worker: Int) -> Int:
+    """`worker`'s part of `max_connections`: `cap` in all, no two more than one apart."""
+    return cap // workers + (1 if worker < cap % workers else 0)
+
+
 def _ctx_new(args: Int, worker: Int) -> Int:
     """The worker's context, with its own copy of the application."""
     var a = _ArgsPtr(unsafe_from_address=args)
@@ -266,7 +271,7 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     cx[].client_cert = a[].client_cert
     var cap = a[].config.max_connections
     if cap > 0:
-        cx[].conn_cap = max(1, (cap + a[].workers - 1) // a[].workers)
+        cx[].conn_cap = connection_share(cap, a[].workers, worker)
     # io_uring for this worker's connections (Linux; runtime/io.mojo).
     var uring = a[].config.io_uring
     var env = getenv("MOJO_HTTP_IO_URING")
@@ -780,6 +785,8 @@ struct HttpServer(Movable):
         h3_token_key: List[UInt8] = List[UInt8](),
         client_cert: def(Int) thin -> ClientCertificate = no_client_certificate,
     ) raises -> HttpServer:
+        if config.max_connections > 0 and config.max_connections < workers:
+            raise Error("max_connections is shared out between the workers, so it can't be fewer than them")
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
         # A Unix-domain socket is one, shared.

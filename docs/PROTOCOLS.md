@@ -69,7 +69,7 @@ with it.
 | `body_idle_timeout_ms` (async read waiting with no bytes) | 10 s | `ERR_TIMED_OUT` |
 | `body_deadline_ms` (whole async body) | off | `ERR_TIMED_OUT` |
 | `max_requests_per_conn` | unlimited | close after the response |
-| `max_connections` (whole server) | unlimited | wait in the listen backlog |
+| `max_connections` (whole server, at least one per worker) | unlimited | wait in the listen backlog |
 | Buffered response body / fields | 64 MiB / 64 KiB | 500 |
 
 **Compression** (`Compress`, [mojo_http/http/compress.mojo](../mojo_http/http/compress.mojo)):
