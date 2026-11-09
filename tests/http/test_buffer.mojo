@@ -89,14 +89,40 @@ def test_give_without_storage_keeps_nothing() raises:
 
 def test_sizes_stay_apart() raises:
     var pool = BufPool()
-    var big = ByteBuf(32768)
+    var big = ByteBuf(64 * 1024)
     pool.give(big)
     var a = ByteBuf(0)
     pool.take(a, 4096)
-    assert_equal(a.cap, 4096)  # not the large one, though it's the only one kept
+    assert_equal(a.cap, 4096)  # more than three sizes up: not that one
     var b = ByteBuf(0)
     pool.take(b, 16393)
-    assert_equal(b.cap, 32768)  # that one
+    assert_equal(b.cap, 64 * 1024)  # one size up from what it asks for
+
+
+def test_exact_size_comes_first() raises:
+    var pool = BufPool()
+    var big = ByteBuf(8192)
+    var exact = ByteBuf(4096)
+    pool.give(big)
+    pool.give(exact)
+    var a = ByteBuf(0)
+    pool.take(a, 4096)
+    assert_equal(a.cap, 4096)
+
+
+def test_a_small_need_reuses_one_that_grew() raises:
+    """A response larger than its buffer doesn't make every later request
+    allocate and grow again."""
+    var pool = BufPool()
+    var at = 0
+    for round in range(3):
+        var b = ByteBuf(0)
+        pool.take(b, 4096)
+        if round > 0:
+            assert_equal(b.ptr(), at)  # the same storage every time
+        b.reserve(20000)
+        at = b.ptr()
+        pool.give(b)
 
 
 def test_a_buffer_that_grew_goes_to_its_new_size() raises:
@@ -129,14 +155,24 @@ def test_pool_is_bounded() raises:
         var b = ByteBuf(256)
         pool.give(b)
     assert_equal(len(pool.free[0]), 4096)  # by count
+    var more = BufPool()
     for _ in range(5000):
         var b = ByteBuf(4096)
-        pool.give(b)
-    assert_equal(len(pool.free[4]), 2048)  # by capacity: 8 MiB
+        more.give(b)
+    assert_equal(len(more.free[4]), 2048)  # by capacity: 8 MiB
+    var mixed = BufPool()
+    for _ in range(1000):
+        var b = ByteBuf(32768)
+        mixed.give(b)
+    assert_equal(len(mixed.free[7]), 256)  # the same budget, across sizes
+    var c = ByteBuf(16384)
+    mixed.give(c)
+    assert_equal(len(mixed.free[6]), 0)
+    # The larger sizes have a budget of their own.
     for _ in range(100):
         var b = ByteBuf(256 * 1024)
-        pool.give(b)
-    assert_equal(len(pool.free[10]), 32)
+        mixed.give(b)
+    assert_equal(len(mixed.free[10]), 32)
 
 
 def main() raises:

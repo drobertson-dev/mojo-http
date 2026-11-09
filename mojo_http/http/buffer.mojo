@@ -243,13 +243,23 @@ sends in flight in those would evict each other; these stay close together."""
 comptime _CLASSES = 11
 """So the largest holds 256 KiB, the send queue's limit. Past it a buffer goes
 back to the allocator."""
+comptime _CLASS_REACH = 3
+"""How many sizes up `take` looks before allocating. A buffer that grew while
+it was used comes back at its new size, and the next request asks for the small
+one again: without this, each would allocate and grow all over, for every
+response larger than what it starts with. Three, so a 4 KiB need may take up to
+32 KiB, of which it touches only the start; not further, so small needs don't
+use up the large buffers a large batch wants."""
+comptime _LARGE_CLASS = 8
+"""Sizes from here (64 KiB) count against the large budget."""
 comptime _POOL_COUNT = 4096
 """Buffers a worker keeps of a size, at most. It's this many only if that many
 were in use at once; below it, a worker with thousands of requests waiting on
 handlers isn't allocating and freeing per request."""
 comptime _POOL_BYTES = 8 * 1024 * 1024
-"""And their capacity at most. A large buffer in the pool has usually been
-reused only from its start, so most of it stays untouched."""
+"""The capacity a worker keeps of the smaller sizes in all, and of the larger
+ones in all. Separate, so a burst of large buffers can't leave small ones with
+nowhere to go."""
 
 
 @always_inline
@@ -267,11 +277,15 @@ struct BufPool(Movable):
     large need grows another."""
 
     var free: List[List[ByteBuf]]
+    var small_bytes: Int
+    var large_bytes: Int
 
     def __init__(out self):
         self.free = List[List[ByteBuf]](capacity=_CLASSES)
         for _ in range(_CLASSES):
             self.free.append(List[ByteBuf]())
+        self.small_bytes = 0
+        self.large_bytes = 0
 
     @always_inline
     def take(mut self, mut buf: ByteBuf, n: Int):
@@ -279,11 +293,26 @@ struct BufPool(Movable):
         if buf.cap > 0:
             return
         var c = _class_for(n)
-        if c >= 0 and len(self.free[c]) > 0:
-            var b = self.free[c].pop()
-            swap(buf, b)
+        if c < 0:
+            buf = ByteBuf(n)
+            return
+        var k = c
+        var last = min(c + _CLASS_REACH, _CLASSES - 1)
+        while k <= last:
+            if len(self.free[k]) > 0:
+                var b = self.free[k].pop()
+                self._count(k, -b.cap)
+                swap(buf, b)
+                return
+            k += 1
+        buf = ByteBuf(1 << (c + _CLASS_MIN))
+
+    @always_inline
+    def _count(mut self, k: Int, bytes: Int):
+        if k >= _LARGE_CLASS:
+            self.large_bytes += bytes
         else:
-            buf = ByteBuf(1 << (c + _CLASS_MIN) if c >= 0 else n)
+            self.small_bytes += bytes
 
     @always_inline
     def give(mut self, mut buf: ByteBuf):
@@ -293,11 +322,14 @@ struct BufPool(Movable):
             return
         var b = ByteBuf(0)
         swap(buf, b)
-        # The class it fills: one that grew by doubling is exactly a power of
+        # The size it fills: one that grew by doubling is exactly a power of
         # two; anything else counts as the size below.
-        var c = max(bit_width(b.cap) - 1, _CLASS_MIN) - _CLASS_MIN
-        if b.cap >= (1 << _CLASS_MIN) and c < _CLASSES:
-            var held = len(self.free[c])
-            if held < _POOL_COUNT and (held + 1) << (c + _CLASS_MIN) <= _POOL_BYTES:
-                b.clear()
-                self.free[c].append(b^)
+        var k = max(bit_width(b.cap) - 1, _CLASS_MIN) - _CLASS_MIN
+        if b.cap < (1 << _CLASS_MIN) or k >= _CLASSES or len(self.free[k]) >= _POOL_COUNT:
+            return
+        var held = self.large_bytes if k >= _LARGE_CLASS else self.small_bytes
+        if held + b.cap > _POOL_BYTES:
+            return
+        self._count(k, b.cap)
+        b.clear()
+        self.free[k].append(b^)

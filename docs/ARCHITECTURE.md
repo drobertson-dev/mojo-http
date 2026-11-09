@@ -127,13 +127,14 @@ The rules that keep this simple:
 
 - **Last in, first out, one worker's.** No locks, and the next request reuses
   what the last one warmed.
-- **By size.** Powers of two from 256 bytes to 256 KiB, each size its own list, so
-  a small need never takes a large buffer while a large need grows another. Small
-  sends and response heads stay in the small sizes: buffers on 4 KiB boundaries all
-  begin in the same cache sets, so a thousand small sends in flight in those would
-  evict each other.
-- **Bounded.** A worker keeps at most 8 MiB, or 4096 buffers, of each size, and
-  anything larger goes back to the allocator.
+- **By size.** Powers of two from 256 bytes to 256 KiB, each size its own list.
+  A need takes its own size first, then up to three sizes larger, so a buffer that
+  grew serves the next request rather than leaving it to allocate and grow again,
+  and small needs don't use up what large batches want. Small sends and response
+  heads stay in the small sizes: buffers on 4 KiB boundaries all begin in the same
+  cache sets, so a thousand small sends in flight in those would evict each other.
+- **Bounded.** A worker keeps at most 8 MiB of the sizes below 64 KiB and 8 MiB of
+  the rest, and anything larger goes back to the allocator.
 - **`ByteBuf(0)` is always safe.** It reads as empty, and writing to it grows it,
   so code that writes without having borrowed still works.
 
