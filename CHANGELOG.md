@@ -21,7 +21,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   swapped for the queue's empty storage, rather than copied into it:
   json-h2c +6 to 13%.
 - A connection holds buffers only while it has bytes in them, borrowing from a
-  per-worker pool by size. Memory per idle connection: HTTP/1.1 15.7 to 4.2 KiB,
+  per-worker pool by size; its response's when the response starts, so an async
+  handler's wait holds none (async at 32,000 connections: 701 to 566 MiB). Memory per idle connection: HTTP/1.1 15.7 to 4.2 KiB,
   TLS 42 to 9, HTTP/2 72 to 23, over TLS 104 to 29. Under HttpArena's load, baseline
   278 to 132 MiB, json-tls 758 to 303. The io_uring receive ring starts small and
   grows when it runs out.

@@ -839,13 +839,17 @@ def _ctx(addr: Int) -> CtxPtr:
     return CtxPtr(unsafe_from_address=addr)
 
 
-def conn_borrow_buffers(c: ConnPtr):
-    """The buffers a request needs, from the worker's pool (`http/buffer.mojo`).
-    `resp_trailers` and `stream_out`, which most requests never touch, grow
-    from nothing if used."""
+def conn_borrow_input(c: ConnPtr):
+    """What reading a request needs, from the worker's pool (`http/buffer.mojo`). A response's
+    buffers come when it starts (`conn_borrow_response`, `_begin_response`), since a handler
+    that waits on something first has no use for them meanwhile. `resp_trailers` and
+    `stream_out`, which most requests never touch, grow from nothing if used."""
+    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take(c[].inbuf, 4096)
+
+
+def conn_borrow_response(c: ConnPtr):
+    """A handler has started on its response."""
     ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
-    pool.take(c[].inbuf, 4096)
-    pool.take(c[].out, 4096)
     pool.take(c[].resp_headers, 256)
     pool.take(c[].resp_body, 256)
 
@@ -879,7 +883,7 @@ def _recv(c: ConnPtr, want: Int) -> Int:
     waiting for input while responses to pipelined requests are still
     pending: those go out before any read wait."""
     if c[].inbuf.cap == 0:
-        conn_borrow_buffers(c)
+        conn_borrow_input(c)
     c[].inbuf.reserve(want)
     var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
@@ -1444,6 +1448,8 @@ def _begin_response(c: ConnPtr, code: Int):
     pending there."""
     c[].head_made = True
     var ctx = _ctx(c[].ctx)
+    if c[].out.cap == 0:
+        exec_at(ctx[].executor)[].io.bufs.take(c[].out, 4096)
     ctx[].date.update(exec_at(ctx[].executor)[].now())
     if code == 200:
         c[].out.append(ctx[].date.ok_head.read_ptr(), ctx[].date.ok_head.readable())

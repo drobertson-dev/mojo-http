@@ -102,6 +102,7 @@ from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
 from .server import (
     ConnPtr,
+    conn_borrow_response,
     fresh_response,
     Streamer,
     _StatsPtr,
@@ -824,6 +825,8 @@ struct Response(TrivialRegisterPassable):
         var a = _live(self._h, self._g)
         if a == 0 or _conn(a)[].head_out:
             return 0
+        if _conn(a)[].resp_body.cap == 0:
+            conn_borrow_response(_conn(a))
         return a
 
     def committed(self) -> Bool:

@@ -1838,7 +1838,7 @@ and 5 to 6% more cycles. A buffer from the pool's warm end beats one the connect
 held while it waited.
 
 
-## The HTTP/1 request path (2026-11-09)
+## The HTTP/1 request path, and buffers borrowed when a response starts (2026-11-09)
 
 A profile of baseline's application instructions put the router, the target's path and
 query, and writing the sum in the top fifteen. Three changes:
@@ -1862,3 +1862,15 @@ The same back-to-back runs as above, two rounds each:
 
 The kernel's share doesn't move, and it is most of an HTTP/1 request: about 18,700
 instructions of a baseline request's 25,600 are the kernel's.
+
+A connection also borrowed its three response buffers (4 KiB of output, a head and a
+body) the moment its request arrived, so an async handler's wait held them. They're now
+borrowed when the response starts: the head and body by the first write to the response,
+the output when it's assembled.
+
+| Profile | Rate | Peak memory |
+|---|---|---|
+| async, 32,000 connections | +2.3, +0.4% | 701 to 566 MiB; 694 to 566 |
+| baseline | +0.7, +0.1% | no change |
+| pipelined | +1.1, +0.3% | no change |
+| limited-conn | -0.1, 0.0% | no change |
