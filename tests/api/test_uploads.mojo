@@ -10,7 +10,7 @@ from std.tempfile import gettempdir
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.api import Api, File, Form, Route, State, UploadFile
-from mojo_http.api.api import (
+from mojo_http.api.multipart import (
     ERR_FORM,
     _MAX_PART,
     _Spool,
