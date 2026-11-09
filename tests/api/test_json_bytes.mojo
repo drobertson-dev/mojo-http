@@ -6,7 +6,7 @@
 
 from std.testing import assert_equal, TestSuite
 
-from mojo_http.api.json import encode, encode_bytes, encode_fields_bytes, write_string, write_string_bytes
+from mojo_http.api.json import Flatten, RawJson, encode, encode_bytes, encode_fields_bytes, write_string, write_string_bytes
 from mojo_http.http.buffer import ByteBuf
 
 
@@ -69,6 +69,45 @@ def test_model_fields() raises:
     encode_fields_bytes(r, fields)
     fields.append_byte(0x7D)
     assert_equal(_bytes(fields), want)
+
+
+@fieldwise_init
+struct Priced(Copyable):
+    var item: Flatten[Inner]
+    var total: Int
+
+
+@fieldwise_init
+struct PricedLast(Copyable):
+    var total: Int
+    var item: Flatten[Inner]
+
+
+@fieldwise_init
+struct Fragment(Copyable):
+    var tags: RawJson
+    var n: Int
+
+
+def test_flatten_writes_a_models_fields_among_the_holders() raises:
+    var inner = Inner(2.5, 12)
+    var first = ByteBuf(4)
+    encode_bytes(Priced(Flatten(inner), 30), first)
+    assert_equal(_bytes(first), '{"score":2.5,"count":12,"total":30}')
+    var last = ByteBuf(4)
+    encode_bytes(PricedLast(30, Flatten(inner)), last)
+    assert_equal(_bytes(last), '{"total":30,"score":2.5,"count":12}')
+    var alone = ByteBuf(4)
+    encode_bytes(Flatten(inner), alone)
+    assert_equal(_bytes(alone), '{"score":2.5,"count":12}')
+
+
+def test_raw_json_is_written_as_it_is() raises:
+    var tags = String('["a","b\\"c"]')
+    var got = ByteBuf(4)
+    encode_bytes(Fragment(RawJson(tags), 2), got)
+    assert_equal(_bytes(got), String('{"tags":', tags, ',"n":2}'))
+    _ = tags^
 
 
 def main() raises:

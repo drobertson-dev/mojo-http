@@ -97,6 +97,7 @@ comptime K_DATE = 13
 comptime K_DATETIME = 14
 comptime K_UUID = 15
 comptime K_WRITABLE = 16
+comptime K_FLATTEN = 17
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -120,6 +121,8 @@ def kind[T: AnyType]() -> Int:
         return K_NONE
     elif conforms_to(T, JsonWritable):
         return K_WRITABLE
+    elif conforms_to(T, Flattened):
+        return K_FLATTEN
     elif base == "List" and conforms_to(T, Iterable):
         return K_LIST
     elif base == "Optional" and conforms_to(T, Iterable):
@@ -279,6 +282,48 @@ trait JsonWritable:
         ...
 
 
+trait Flattened:
+    """What `encode_fields_bytes` looks for in a model's fields: `Flatten`."""
+
+    comptime Fields: AnyType
+
+    def fields_addr(self) -> Int:
+        ...
+
+
+struct Flatten[T: AnyType](Flattened, ImplicitlyCopyable, Movable):
+    """A model's fields written in among those of the model holding this, under no name
+    of their own (serde's `#[serde(flatten)]`), from where the model is: a response that
+    is an item and a computed field copies nothing of the item. It refers to the model by
+    address, so the model must outlive the encoding. Encoding only."""
+
+    comptime Fields = Self.T
+
+    var addr: Int
+
+    def __init__(out self, ref model: Self.T):
+        self.addr = Int(Pointer(to=model))
+
+    def fields_addr(self) -> Int:
+        return self.addr
+
+
+struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
+    """Text that is already JSON, written as it is: a Postgres `jsonb` or `numeric` column
+    as the server sent it, say. Refers to the text by address, so the text must outlive the
+    encoding. Nothing checks it: it isn't for text a client sent."""
+
+    var addr: Int
+    var len: Int
+
+    def __init__(out self, text: StringSpan):
+        self.addr = Int(text.unsafe_ptr())
+        self.len = text.byte_length()
+
+    def write_json(self, mut out: ByteBuf):
+        out.append(self.addr, self.len)
+
+
 @always_inline
 def _clean8(addr: Int) -> Bool:
     """None of the eight bytes at `addr` is a control byte, " or \\ (the
@@ -416,6 +461,10 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
                 out.append_str("null")
     elif K == K_WRITABLE and conforms_to(T, JsonWritable):
         v.write_json(out)
+    elif K == K_FLATTEN and conforms_to(T, Flattened):
+        out.append_byte(0x7B)  # {
+        encode_fields_bytes(Pointer[T.Fields, ImmUntrackedOrigin](unsafe_from_address=v.fields_addr())[], out)
+        out.append_byte(0x7D)  # }
     elif K == K_FIELD and conforms_to(T, ModelField):
         encode_bytes(reflect[T].field_ref[0](v), out)
     elif K == K_CHOICE and conforms_to(T, Choice):
@@ -476,9 +525,17 @@ def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
     comptime assert kind[T]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
     comptime names = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
     comptime for f in range(reflect[T].field_count()):
-        _append_key[f == 0](out, materialize[names[f]]())
-        encode_bytes(reflect[T].field_ref[f](v), out)
+        comptime FT = types[f]
+        comptime if conforms_to(FT, Flattened):
+            comptime if f > 0:
+                out.append_byte(0x2C)  # ,
+            ref field = reflect[T].field_ref[f](v)
+            encode_fields_bytes(Pointer[FT.Fields, ImmUntrackedOrigin](unsafe_from_address=field.fields_addr())[], out)
+        else:
+            _append_key[f == 0](out, materialize[names[f]]())
+            encode_bytes(reflect[T].field_ref[f](v), out)
 
 
 def send_json[T: AnyType](res: Response, ref v: T):

@@ -18,10 +18,10 @@ from std.ffi import _Global, c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
-from std.sys import argv, size_of
+from std.sys import argv
 
 from mojo_http.api import from_json
-from mojo_http.api.json import JsonWritable, encode_fields_bytes, send_json, write_string
+from mojo_http.api.json import Flatten, RawJson, parse_int, send_json, to_json
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.cache import MemoryCache
 from mojo_http.client.outcome import TaskOutcome
@@ -32,74 +32,14 @@ from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.redis import Cmd, Redis, Reply
 from mojo_http.runtime import sleep_ms
 from mojo_http.template import Template, TextRef
-from std.bit import byte_swap
-
-comptime _AMP = UInt8(38)  # &
-comptime _EQ = UInt8(61)  # =
-comptime _MINUS = UInt8(45)  # -
-comptime _ZERO = UInt8(48)
-comptime _NINE = UInt8(57)
-
-
-def _is_space(b: UInt8) -> Bool:
-    return b == 32 or b == 9 or b == 13 or b == 10
-
-
-def _int_at(b: Span[UInt8, _], start: Int, end: Int, mut ok: Bool) -> Int:
-    """The decimal integer in b[start:end], spaces around it allowed; `ok`
-    false if there is none."""
-    var i = start
-    var j = end
-    while i < j and _is_space(b[i]):
-        i += 1
-    while j > i and _is_space(b[j - 1]):
-        j -= 1
-    var negative = False
-    if i < j and b[i] == _MINUS:
-        negative = True
-        i += 1
-    ok = i < j
-    var value = 0
-    while i < j:
-        if b[i] < _ZERO or b[i] > _NINE:
-            ok = False
-            return 0
-        value = value * 10 + Int(b[i] - _ZERO)
-        i += 1
-    return -value if negative else value
-
-
-def _query_sum(q: StringSpan) -> Int:
-    """The sum of the query's integer values (`a=13&b=42` is 55)."""
-    var b = q.as_bytes()
-    var n = len(b)
-    var total = 0
-    var i = 0
-    while i < n:
-        var eq = -1
-        while i < n and b[i] != _AMP:
-            if eq < 0 and b[i] == _EQ:
-                eq = i
-            i += 1
-        if eq >= 0:
-            var ok = False
-            var v = _int_at(b, eq + 1, i, ok)
-            if ok:
-                total += v
-        i += 1
-    return total
-
+from std.builtin.sort import sort
 
 def baseline(req: Request, res: Response):
     """GET or POST /baseline11, GET /baseline2: the query's values, plus the
     body's (Content-Length or chunked) for a POST."""
-    var total = _query_sum(req.query())
+    var total = req.query_int("a") + req.query_int("b")
     if req.method() == "POST":
-        var body = req.body_bytes()
-        var ok = False
-        var v = _int_at(body, 0, len(body), ok)
-        if ok:
-            total += v
+        total += req.body_int()
     res.header("Content-Type", "text/plain")
     res.text(String(total))
 
@@ -135,51 +75,21 @@ struct Item(Copyable, Movable):
     var rating: Rating
 
 
-struct PricedRef(Copyable, JsonWritable, Movable):
-    """A dataset item as /json answers it, with its total, written from the
-    item where it is (no copy of its strings and tags): its fields by the
-    JSON writer's reflection, then `total`."""
+@fieldwise_init
+struct PricedRef(Copyable, Movable):
+    """A dataset item as /json answers it: its fields from where it is (no copy of its
+    strings and tags), then its total."""
 
-    var item: Int
-    """The dataset's `Item` (its address; the dataset outlives the request)."""
-    var m: Int
-
-    def __init__(out self, item: Int, m: Int):
-        self.item = item
-        self.m = m
-
-    def write_json(self, mut out: ByteBuf):
-        ref d = Pointer[Item, ImmUntrackedOrigin](unsafe_from_address=self.item)[]
-        out.append_byte(0x7B)  # {
-        encode_fields_bytes(d, out)
-        out.append_str(',"total":')
-        out.append_int(d.price * d.quantity * self.m)
-        out.append_byte(0x7D)  # }
+    var item: Flatten[Item]
+    var total: Int
 
 
-struct JsonItems(Copyable, JsonWritable, Movable):
-    """/json's answer, `{"items":[...],"count":N}`, written from the dataset
-    where it is: no list of the items made for each request."""
+@fieldwise_init
+struct JsonItems(Copyable, Movable):
+    """/json's answer."""
 
-    var data: Int
-    """The dataset's first `Item` (its address)."""
+    var items: List[PricedRef]
     var count: Int
-    var m: Int
-
-    def __init__(out self, data: Int, count: Int, m: Int):
-        self.data = data
-        self.count = count
-        self.m = m
-
-    def write_json(self, mut out: ByteBuf):
-        out.append_str('{"items":[')
-        for i in range(self.count):
-            if i > 0:
-                out.append_byte(0x2C)  # ,
-            PricedRef(self.data + i * size_of[Item](), self.m).write_json(out)
-        out.append_str('],"count":')
-        out.append_int(self.count)
-        out.append_byte(0x7D)  # }
 
 
 def _load_dataset() -> List[Item]:
@@ -194,47 +104,21 @@ def _load_dataset() -> List[Item]:
 comptime _DATASET = _Global["httparena.dataset", _load_dataset]
 
 
-def _query_int(q: StringSpan, name: StringSpan, default: Int) -> Int:
-    """The integer value of `name` in the query, or `default`."""
-    var b = q.as_bytes()
-    var n = len(b)
-    var key = name.as_bytes()
-    var i = 0
-    while i < n:
-        var start = i
-        while i < n and b[i] != _AMP:
-            i += 1
-        var k = len(key)
-        if i - start > k and b[start + k] == _EQ:
-            var same = True
-            for j in range(k):
-                if b[start + j] != key[j]:
-                    same = False
-                    break
-            if same:
-                var ok = False
-                var v = _int_at(b, start + k + 1, i, ok)
-                return v if ok else default
-        i += 1
-    return default
-
-
 def json_items(req: Request, res: Response):
     """GET /json/{count}?m={multiplier}: the dataset's first `count` items
     with total = price x quantity x m, through the API layer's JSON writer
     (and, for a client that accepts it, `Compress`'s gzip)."""
-    var text = req.param("count")
-    var ok = False
-    var count = _int_at(text.as_bytes(), 0, text.byte_length(), ok)
-    if not ok or count < 0:
-        count = 0
-    var m = _query_int(req.query(), "m", 1)
+    var count = max(req.param_int("count"), 0)
+    var m = req.query_int("m", 1)
     if m == 0:
         m = 1
     try:
         ref data = _DATASET.get_or_create_ptr()[]
         count = min(count, len(data))
-        send_json(res, JsonItems(Int(data.unsafe_ptr()), count, m))
+        var items = List[PricedRef](capacity=count)
+        for i in range(count):
+            items.append(PricedRef(Flatten(data[i]), data[i].price * data[i].quantity * m))
+        send_json(res, JsonItems(items^, count))
     except:
         res.status(500)
         res.text("no dataset\n")
@@ -242,10 +126,8 @@ def json_items(req: Request, res: Response):
 
 __async def delay(req: Request, res: Response) -> Int:
     """GET /delay/{ms}: waits that long without holding up the worker."""
-    var text = req.param("ms")
-    var ok = False
-    var ms = _int_at(text.as_bytes(), 0, text.byte_length(), ok)
-    if not ok or ms < 0:
+    var ms = req.param_int("ms", -1)
+    if ms < 0:
         res.status(400)
         res.text("bad delay\n")
         return 0
@@ -311,49 +193,63 @@ comptime _NO_ITEMS = "{\"items\":[],\"count\":0}"
 
 @no_inline
 def _items_params(req: Request) -> Params:
-    var q = req.query()
     var p = Params()
-    p.add_int(_query_int(q, "min", 10))
-    p.add_int(_query_int(q, "max", 50))
-    p.add_int(min(max(_query_int(q, "limit", 50), 1), 50))
+    p.add_int(req.query_int("min", 10))
+    p.add_int(req.query_int("max", 50))
+    p.add_int(min(max(req.query_int("limit", 50), 1), 50))
     return p^
+
+
+@fieldwise_init
+struct RowRating(Copyable, Movable):
+    var score: RawJson
+    var count: Int
+
+
+@fieldwise_init
+struct ItemRow(Copyable, Movable):
+    """An item as /async-db answers it: text where the query's result holds it, and the
+    tags (jsonb) and the score as the server wrote them."""
+
+    var id: Int
+    var name: TextRef
+    var category: TextRef
+    var price: Int
+    var quantity: Int
+    var active: Bool
+    var tags: RawJson
+    var rating: RowRating
+
+
+@fieldwise_init
+struct ItemRows(Copyable, Movable):
+    var items: List[ItemRow]
+    var count: Int
 
 
 @no_inline
 def _items_json(res: Response, var o: TaskOutcome[Rows]):
-    """The rows as /async-db answers them: integers and the tags (jsonb)
-    as the server wrote them, text JSON-escaped, `active` a boolean."""
-    res.header("Content-Type", "application/json")
+    """The rows as /async-db answers them."""
     if not o.is_success():
+        res.header("Content-Type", "application/json")
         res.text(_NO_ITEMS)
         return
     var rows = o.take_value()
-    var out = String()
-    out.reserve_bytes(256 * len(rows) + 32)
-    out += "{\"items\":["
+    var items = List[ItemRow](capacity=len(rows))
     for r in range(len(rows)):
-        out += "{\"id\":" if r == 0 else ",{\"id\":"
-        out += rows.text(r, 0)
-        out += ",\"name\":"
-        write_string(rows.text(r, 1), out)
-        out += ",\"category\":"
-        write_string(rows.text(r, 2), out)
-        out += ",\"price\":"
-        out += rows.text(r, 3)
-        out += ",\"quantity\":"
-        out += rows.text(r, 4)
-        out += ",\"active\":true" if rows.bool(r, 5) else ",\"active\":false"
-        out += ",\"tags\":"
-        out += rows.text(r, 6)
-        out += ",\"rating\":{\"score\":"
-        out += rows.text(r, 7)
-        out += ",\"count\":"
-        out += rows.text(r, 8)
-        out += "}}"
-    out += "],\"count\":"
-    out += String(len(rows))
-    out += "}"
-    res.text(out)
+        items.append(
+            ItemRow(
+                rows.int(r, 0),
+                TextRef(rows.text(r, 1)),
+                TextRef(rows.text(r, 2)),
+                rows.int(r, 3),
+                rows.int(r, 4),
+                rows.bool(r, 5),
+                RawJson(rows.text(r, 6)),
+                RowRating(RawJson(rows.text(r, 7)), rows.int(r, 8)),
+            )
+        )
+    send_json(res, ItemRows(items^, len(rows)))
 
 
 __async def async_db(req: Request, res: Response) -> Int:
@@ -442,103 +338,10 @@ def _fortunes_addr() -> Int:
 
 
 @always_inline
-def _key8(p: Int, n: Int, at: Int) -> UInt64:
-    """Bytes [at, at + 8) of the n at `p`, big-endian, zero past the end:
-    keys that order as the bytes do. One load and a byte swap when all
-    eight are there."""
-    if at + 8 <= n:
-        return byte_swap(Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=p + at)[])
-    var k: UInt64 = 0
-    for i in range(8):
-        k <<= 8
-        if at + i < n:
-            k |= UInt64(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + at + i)[])
-    return k
-
-
-def _sorted(var fs: List[Fortune]) -> List[Fortune]:
-    """By message, byte for byte: a merge sort of indices on each message's
-    first 16 bytes as two integers (most comparisons end there), memcmp for
-    the rest, then the rows moved into that order in place (no copies).
-    The table's 12 rows and 188 more, and the request's own."""
-    var n = len(fs)
-    var k1 = List[UInt64](capacity=n)
-    var k2 = List[UInt64](capacity=n)
-    var ptr = List[Int](capacity=n)
-    var len_ = List[Int](capacity=n)
-    for i in range(n):
-        var p = fs[i].message.addr
-        var m = fs[i].message.len
-        k1.append(_key8(p, m, 0))
-        k2.append(_key8(p, m, 8))
-        ptr.append(p)
-        len_.append(m)
-    var idx = List[Int](capacity=n)
-    for i in range(n):
-        idx.append(i)
-    var tmp = List[Int](length=n, fill=0)
-    # The merge reads and writes through raw pointers: no bounds checks in
-    # the loop that runs about n log n times.
-    var K1 = k1.unsafe_ptr()
-    var K2 = k2.unsafe_ptr()
-    var P = ptr.unsafe_ptr()
-    var L = len_.unsafe_ptr()
-    var width = 1
-    while width < n:
-        var src = idx.unsafe_ptr()
-        var dst = tmp.unsafe_ptr()
-        var lo = 0
-        while lo < n:
-            var mid = min(lo + width, n)
-            var hi = min(lo + 2 * width, n)
-            var a = lo
-            var b = mid
-            var k = lo
-            while a < mid and b < hi:
-                var ia = src[unsafe_offset=a]
-                var ib = src[unsafe_offset=b]
-                var b_first: Bool
-                if K1[unsafe_offset=ib] != K1[unsafe_offset=ia]:
-                    b_first = K1[unsafe_offset=ib] < K1[unsafe_offset=ia]
-                elif K2[unsafe_offset=ib] != K2[unsafe_offset=ia]:
-                    b_first = K2[unsafe_offset=ib] < K2[unsafe_offset=ia]
-                else:
-                    var la = L[unsafe_offset=ia]
-                    var lb = L[unsafe_offset=ib]
-                    var r = 0
-                    if la > 16 and lb > 16:
-                        r = Int(external_call["memcmp", c_int](P[unsafe_offset=ib] + 16, P[unsafe_offset=ia] + 16, min(la, lb) - 16))
-                    b_first = r < 0 or (r == 0 and lb < la)
-                if b_first:
-                    dst[unsafe_offset=k] = ib
-                    b += 1
-                else:
-                    dst[unsafe_offset=k] = ia
-                    a += 1
-                k += 1
-            while a < mid:
-                dst[unsafe_offset=k] = src[unsafe_offset=a]
-                a += 1
-                k += 1
-            while b < hi:
-                dst[unsafe_offset=k] = src[unsafe_offset=b]
-                b += 1
-                k += 1
-            lo = hi
-        swap(idx, tmp)
-        width *= 2
-    # Position i takes row idx[i]: follow each cycle with swaps.
-    for i in range(n):
-        var j = idx[i]
-        while j < i:
-            j = idx[j]  # moved already: where it went
-        if j != i:
-            fs.swap_elements(i, j)
-    _ = k1^
-    _ = k2^
-    _ = ptr^
-    _ = len_^
-    return fs^
+def _by_message(a: Fortune, b: Fortune) -> Bool:
+    """Byte for byte, as the page wants them."""
+    var r = external_call["memcmp", c_int](a.message.addr, b.message.addr, min(a.message.len, b.message.len))
+    return r < 0 or (r == 0 and a.message.len < b.message.len)
 
 
 comptime _EXTRA_FORTUNE = "Additional fortune added at request time."
@@ -557,7 +360,8 @@ def _fortunes_page(res: Response, var o: TaskOutcome[Rows]):
     for r in range(len(rows)):
         fs.append(Fortune(rows.int(r, 0), TextRef(rows.text(r, 1))))
     fs.append(Fortune(0, TextRef(_EXTRA_FORTUNE)))
-    var data = FortunesPage(_sorted(fs^))
+    sort(fs, cmp_fn=_by_message)
+    var data = FortunesPage(fs^)
     res.header("Content-Type", "text/html; charset=utf-8")
     # Into a buffer of about the page's size (24 KB), then the body: no
     # growing, and no String between.
@@ -665,10 +469,6 @@ struct _Lookup(Movable):
 comptime _LookupPtr = Pointer[_Lookup, MutUntrackedOrigin]
 
 
-def _int_text(t: StringSpan, mut ok: Bool) -> Int:
-    return _int_at(t.as_bytes(), 0, t.byte_length(), ok)
-
-
 @no_inline
 def _lookup_new(req: Request, user: Bool) -> Int:
     var mem = unsafe_alloc[_Lookup](1)
@@ -676,11 +476,11 @@ def _lookup_new(req: Request, user: Bool) -> Int:
     var lk = _LookupPtr(unsafe_from_address=Int(mem))
     lk[].user = user
     lk[].ttl_ms = 30000 if user else 1000
-    var ok = False
-    var id = _int_text(req.header("x-user-id") if user else req.param("id"), ok)
-    if not ok:
+    var parsed = parse_int(req.header("x-user-id") if user else req.param("id"))
+    if not parsed:
         lk[].status = 401 if user else 404
         return Int(mem)
+    var id = parsed.value()
     lk[].key = String("user:" if user else "item:", id)
     lk[].params.add_int(id)
     if _caches()[].l1.get(lk[].key, lk[].value):
@@ -732,35 +532,45 @@ def _lookup_redis(lk_addr: Int, var o: TaskOutcome[Reply]):
     _caches()[].l1.set(lk[].key, Span(lk[].value), lk[].ttl_ms)
 
 
-def _item_json(rows: Rows, mut out: String):
-    out += "{\"id\":"
-    out += rows.text(0, 0)
-    out += ",\"name\":"
-    write_string(rows.text(0, 1), out)
-    out += ",\"category\":"
-    write_string(rows.text(0, 2), out)
-    out += ",\"price\":"
-    out += rows.text(0, 3)
-    out += ",\"quantity\":"
-    out += rows.text(0, 4)
-    out += ",\"active\":true" if rows.bool(0, 5) else ",\"active\":false"
-    out += ",\"rating\":{\"score\":"
-    out += rows.text(0, 6)
-    out += ",\"count\":"
-    out += rows.text(0, 7)
-    out += "}}"
+@fieldwise_init
+struct ApiItem(Copyable, Movable):
+    """An item as /api/items/{id} answers it."""
+
+    var id: Int
+    var name: TextRef
+    var category: TextRef
+    var price: Int
+    var quantity: Int
+    var active: Bool
+    var rating: RowRating
 
 
-def _user_json(rows: Rows, mut out: String):
-    out += "{\"id\":"
-    out += rows.text(0, 0)
-    out += ",\"name\":"
-    write_string(rows.text(0, 1), out)
-    out += ",\"email\":"
-    write_string(rows.text(0, 2), out)
-    out += ",\"plan\":"
-    write_string(rows.text(0, 3), out)
-    out += "}"
+@fieldwise_init
+struct ApiUser(Copyable, Movable):
+    """A user as /api/users/{id} answers it."""
+
+    var id: Int
+    var name: TextRef
+    var email: TextRef
+    var plan: TextRef
+
+
+def _item_json(rows: Rows) -> String:
+    return to_json(
+        ApiItem(
+            rows.int(0, 0),
+            TextRef(rows.text(0, 1)),
+            TextRef(rows.text(0, 2)),
+            rows.int(0, 3),
+            rows.int(0, 4),
+            rows.bool(0, 5),
+            RowRating(RawJson(rows.text(0, 6)), rows.int(0, 7)),
+        )
+    )
+
+
+def _user_json(rows: Rows) -> String:
+    return to_json(ApiUser(rows.int(0, 0), TextRef(rows.text(0, 1)), TextRef(rows.text(0, 2)), TextRef(rows.text(0, 3))))
 
 
 @no_inline
@@ -776,11 +586,7 @@ def _lookup_db(lk_addr: Int, var o: TaskOutcome[Rows]):
     if len(rows) == 0:
         lk[].status = 404
         return
-    var json = String()
-    if lk[].user:
-        _user_json(rows, json)
-    else:
-        _item_json(rows, json)
+    var json = _user_json(rows) if lk[].user else _item_json(rows)
     lk[].value = List[UInt8](json.as_bytes())
     lk[].status = 200
     _caches()[].l1.set(lk[].key, Span(lk[].value), lk[].ttl_ms)
@@ -861,11 +667,11 @@ def _update_new(req: Request, got: Int) -> Int:
     var mem = unsafe_alloc[_Update](1)
     mem.unsafe_write(_Update())
     var up = _UpdatePtr(unsafe_from_address=Int(mem))
-    var ok = False
-    var id = _int_text(req.param("id"), ok)
-    if not ok:
+    var parsed = parse_int(req.param("id"))
+    if not parsed:
         up[].status = 404
         return Int(mem)
+    var id = parsed.value()
     if got != 0:
         up[].status = 400
         return Int(mem)
@@ -1068,17 +874,8 @@ def main() raises:
     var static_dir = getenv("ARENA_STATIC")
     if static_dir.byte_length() == 0:
         static_dir = "/data/static"
-    # Level 2: json-comp is scored on rps / bytes^2 (bytes a response, against
-    # the league's smallest). Measured on the 32-core box before level 2 took its
-    # lazy step: level 1, 572k at 1,835 B; level 2, 435k at 1,448 B, the best of the
-    # three by that score (22% over level 1; level 4, 323k at 1,333 B, was 7% over
-    # level 1 and 12% under level 2). MOJO_COMPRESS_LEVEL overrides it.
-    var app = Compress(
-        Static(router^, static_dir, prefix="/static/", precompressed=True),
-        level=_env_int("MOJO_COMPRESS_LEVEL", 2),
-    )
+    var app = Compress(Static(router^, static_dir, prefix="/static/", precompressed=True))
     var config = ServerConfig.default()
-    config.pin_workers = _env_int("MOJO_PIN_WORKERS", 0) != 0
     if mode == "gateway":
         _ = setenv("MOJO_UPSTREAM", String(args[6]) if len(args) > 6 else String("http://127.0.0.1:8080"))
         var edge = Router()

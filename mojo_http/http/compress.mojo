@@ -42,9 +42,11 @@ from .buffer import ByteBuf
 from .parser import eq_ignore_case
 from .server import ConnPtr, Request, _ctx
 
-comptime DEFAULT_LEVEL = 1
-"""The fastest, as nginx's default: about a fifth larger than level 4 on
-JSON, at 1.6 times the speed."""
+comptime DEFAULT_LEVEL = 2
+"""A quick lazy match, the measured trade on JSON: level 1 is about a quarter
+larger (1,835 B a response against 1,448) for a third more speed, level 4 only
+8% smaller (1,333 B) at much less. A bandwidth bill or a slow link may want more:
+`Compress(app, level=...)`."""
 comptime DEFAULT_MIN_SIZE = 1024
 
 
@@ -476,8 +478,9 @@ def compress_buffered(c: ConnPtr):
 # ------------------------------------- WebSockets' permessage-deflate
 
 
-comptime WS_LEVEL = DEFAULT_LEVEL
-"""The level WebSocket messages are coded at."""
+comptime WS_LEVEL = 1
+"""The level WebSocket messages are coded at: a message is small and answers
+are expected at once, so the fastest."""
 
 
 def ws_deflate(c: ConnPtr, src: Int, n: Int, window_bits: Int, mut size: Int) -> Int:

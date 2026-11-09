@@ -486,10 +486,10 @@ struct Request(TrivialRegisterPassable):
             i += 1
         return _bytes(Int("".ptr()), 0)
 
-    def compress_response(self, level: Int = 1, min_size: Int = 1024):
+    def compress_response(self, level: Int = 2, min_size: Int = 1024):
         """Let the server gzip this request's response, if it's buffered and
         the client and the response allow it (`mojo_http.http.Compress`,
-        which calls this, has the rules). `level` 1 (fastest) to 9."""
+        which calls this, has the rules, and why 2). `level` 1 (fastest) to 9."""
         var a = self._c()
         if a != 0:
             var c = _conn(a)

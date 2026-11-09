@@ -202,6 +202,29 @@ the infinities as `null`.
 `to_json(value)` and `from_json[T](text)` are available on their own too.
 `from_json` raises with the 422 body when the input doesn't match.
 
+A response is often a model and something computed. `Flatten` writes a model's fields in
+among the others, under no name of their own (serde's `#[serde(flatten)]`), from where the
+model is, so nothing of it is copied; it refers to the model by address, so the model must
+outlive the response:
+
+```mojo
+@fieldwise_init
+struct Priced(Copyable, Movable):
+    var item: Flatten[Item]
+    var total: Int
+
+
+send_json(res, Priced(Flatten(item), item.price * item.quantity * m))
+# {"id":1,"name":"Widget",...,"total":300}
+```
+
+`RawJson(text)` writes text that's already JSON as it is: a Postgres `jsonb` column as the
+server sent it, say. Nothing checks it, so it isn't for text a client sent.
+
+For anything else a type can write itself, as with Pydantic's `@model_serializer` or a
+custom `Serialize` in serde: one that is `JsonWritable` has a `write_json(self, mut out:
+ByteBuf)`, with `encode_bytes` and `encode_fields_bytes` to help.
+
 ## Endpoints
 
 ```mojo

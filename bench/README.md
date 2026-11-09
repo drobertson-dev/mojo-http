@@ -1623,8 +1623,8 @@ this one.
 | gateway-h3, stock nginx at the edge | **91k** / **90k** | plod 85k / 80k |
 
 Compression level, by the board's formula, at `f835665`: level 1 572k at
-1,835 B, level 2 435k at 1,448 B (+22%), level 4 323k at 1,333 B (+7%). The
-entry now runs at level 2.
+1,835 B, level 2 435k at 1,448 B (+22%), level 4 323k at 1,333 B (+7%). Level 2
+is now `Compress`'s default, so the entry sets nothing.
 
 **Date on pipelined.** The profile's overall leader, ktron (23.3M), sends no
 Date header. Without ours, in a throwaway build: 14.2M -> 19.2M (+35%), since

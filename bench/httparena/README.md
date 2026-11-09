@@ -36,7 +36,8 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
   - 8081: TLS 1.3, ALPN `http/1.1` only;
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 
-  It sets `MOJO_PIN_WORKERS=1`, which keeps each worker on its own CPU.
+  Each has a worker per CPU, so each worker stays on its own, by default. Only one
+  listener is busy in a profile.
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
 - `meta.json` subscribes to the profiles that pass validation.
