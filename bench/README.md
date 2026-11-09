@@ -1822,3 +1822,18 @@ same question, though: a copy done with `rep movs` counts as one instruction, an
 miss as none. Cycles see those, and move with the rate. So the counters screen an idea and
 the back-to-back rate still decides it.
 
+The counters also settled one idea quickly. Connections that keep their buffers, rather
+than returning them to the worker's pool while waiting, might have traded memory for speed
+and made a setting worth having. They don't:
+
+| Profile | Rate, two rounds | Peak memory |
+|---|---|---|
+| baseline | -0.4, +1.1% | 131 to 165 MiB |
+| echo-ws | -0.8, -0.4% | no change |
+| json-h2c, 1,024 connections | -0.5, -1.0% | 304 to 483 MiB |
+| json-tls | -1.1, -1.0% | 296 to 474 MiB |
+
+json-tls shows why the counters only screen: 6% fewer application instructions a request,
+and 5 to 6% more cycles. A buffer from the pool's warm end beats one the connection has
+held while it waited.
+
