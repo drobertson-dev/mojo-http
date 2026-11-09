@@ -184,7 +184,9 @@ struct ProtoWriter(Movable, Sized):
     var buf: List[UInt8]
 
     def __init__(out self):
-        self.buf = List[UInt8]()
+        # Room for a small message at once: growing from nothing was two more
+        # allocations for a two-byte one.
+        self.buf = List[UInt8](capacity=64)
 
     def __len__(self) -> Int:
         return len(self.buf)

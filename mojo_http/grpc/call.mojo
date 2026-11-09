@@ -409,13 +409,11 @@ struct GrpcCall:
         var n = len(m)
         self._head()
         if self._reply_enc == _IDENTITY or n < COMPRESS_MIN:
-            var prefix = List[UInt8](capacity=5)
-            prefix.append(0)
-            prefix.append(UInt8((n >> 24) & 0xFF))
-            prefix.append(UInt8((n >> 16) & 0xFF))
-            prefix.append(UInt8((n >> 8) & 0xFF))
-            prefix.append(UInt8(n & 0xFF))
-            self.res.write_bytes(Span(prefix))
+            self.res.write_byte(0)  # not compressed
+            self.res.write_byte(UInt8((n >> 24) & 0xFF))
+            self.res.write_byte(UInt8((n >> 16) & 0xFF))
+            self.res.write_byte(UInt8((n >> 8) & 0xFF))
+            self.res.write_byte(UInt8(n & 0xFF))
             self.res.write_bytes(m)
         else:
             var out = ByteBuf(n // 2 + 64)
