@@ -13,15 +13,13 @@ from .server import (
     ERR_TOO_LARGE,
     Context,
     Handler,
-    HttpServer,
     Request,
     Response,
     ServerConfig,
     ServerStats,
     Stream,
-    serve,
-    serve_tls,
 )
+from .lifecycle import HttpServer, serve, serve_tls
 from .websocket import WS_BINARY, WS_TEXT, WebSocket
 from mojo_http.tls.identity import (
     CLIENT_AUTH_NONE,

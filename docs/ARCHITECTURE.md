@@ -253,7 +253,10 @@ the entries in it.
 | Worker threads | `mojo_http/runtime/workers.mojo` |
 | TCP and transports | `mojo_http/net/tcp.mojo`, `transport.mojo` |
 | HTTP/1.1 parsing | `mojo_http/http/parser.mojo` |
-| Connections, handles, shutdown | `mojo_http/http/server.mojo` |
+| A connection: its state, sending, response assembly, the state machine | `mojo_http/http/server.mojo` |
+| What a handler holds: `Request`, `Response`, `Context`, `Stream` | `mojo_http/http/handles.mojo` |
+| A server from start to stop: `HttpServer`, workers, draining | `mojo_http/http/lifecycle.mojo` |
+| The buffers connections borrow | `mojo_http/http/buffer.mojo` |
 | Applications, router | `mojo_http/http/app.mojo`, `router.mojo` |
 | Static files, access log, proxy headers | `mojo_http/http/static.mojo`, `access_log.mojo`, `proxy.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |

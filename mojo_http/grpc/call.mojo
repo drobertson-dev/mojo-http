@@ -59,10 +59,10 @@ from mojo_http.http.compress import code_message
 from mojo_http.http.server import (
     Request,
     Response,
-    StreamSend,
     _body_step,
     _ctl,
 )
+from mojo_http.http.handles import StreamSend
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.io import IO_PENDING
 from mojo_http.runtime.io_wait import io_slot

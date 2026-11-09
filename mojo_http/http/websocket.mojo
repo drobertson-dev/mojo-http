@@ -146,7 +146,6 @@ from .server import (
     S_CLOSE,
     S_WS_CLOSE,
     _begin_response,
-    _bytes,
     _conn,
     _ctl,
     _ctx,
@@ -154,8 +153,8 @@ from .server import (
     _now_ns,
     _recv,
     _send_buf,
-    _text,
 )
+from .handles import _bytes, _text
 
 comptime WS_TEXT = 1
 """`WebSocket.receive`: a text message (valid UTF-8)."""
