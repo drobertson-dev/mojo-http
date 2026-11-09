@@ -1604,6 +1604,420 @@ def _by_field(mut r: JsonReader, first: Int, owner: List[Int]):
         r.errors[first + k] = sorted[k].copy()
 
 
+@always_inline
+def _decode_string[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    if c == 0x22:
+        put(addr, r.string())
+        return
+    r.skip()
+    r.error("string_type", "Input should be a valid string", start)
+    put(addr, String())
+
+
+@always_inline
+def _decode_int[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    var v = Optional[Int](None)
+    var type: StaticString = "int_type"
+    var msg: StaticString = "Input should be a valid integer"
+    if c == 0x2D or (c >= 0x30 and c <= 0x39):
+        var form = r.number()
+        if form == 1:
+            v = parse_int(r.raw(start))
+            if not v:
+                type = "int_parsing_size"
+                msg = "Unable to parse input string as an integer, exceeded maximum size"
+        elif form == 2:
+            var f = parse_float(r.raw(start))
+            var n = 0
+            var how = int_of_float(f.or_else(0), n)
+            if f and how == 0:
+                v = n
+            elif how == 2:
+                type = "int_parsing_size"
+                msg = "Unable to parse input string as an integer, exceeded maximum size"
+            elif how == 3:
+                type = "finite_number"
+                msg = "Input should be a finite number"
+            else:
+                type = "int_from_float"
+                msg = "Input should be a valid integer, got a number with a fractional part"
+    elif c == 0x22:
+        var s = r.string()
+        var n = 0
+        var how = int_text(s, n)
+        if how == INT_OK:
+            v = n
+        elif how == INT_SIZE:
+            type = "int_parsing_size"
+            msg = "Unable to parse input string as an integer, exceeded maximum size"
+        else:
+            type = "int_parsing"
+            msg = "Input should be a valid integer, unable to parse string as an integer"
+    elif r.word("true"):
+        v = 1
+    elif r.word("false"):
+        v = 0
+    else:
+        r.skip()
+    if not v:
+        r.error(type, msg, start)
+    put(addr, v.or_else(0))
+
+
+@always_inline
+def _decode_float[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    var v = Optional[Float64](None)
+    var type: StaticString = "float_type"
+    var msg: StaticString = "Input should be a valid number"
+    if c == 0x2D or (c >= 0x30 and c <= 0x39):
+        if r.number() > 0:
+            v = parse_float(r.raw(start))
+    elif c == 0x22:
+        var s = r.string()
+        v = float_text(s)
+        type = "float_parsing"
+        msg = "Input should be a valid number, unable to parse string as a number"
+    elif r.word("true"):
+        v = Float64(1)
+    elif r.word("false"):
+        v = Float64(0)
+    else:
+        r.skip()
+    if not v:
+        r.error(type, msg, start)
+    put(addr, v.or_else(0))
+
+
+@always_inline
+def _decode_bool[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    var v = Optional[Bool](None)
+    var type: StaticString = "bool_type"
+    var msg: StaticString = "Input should be a valid boolean"
+    if r.word("true"):
+        v = True
+    elif r.word("false"):
+        v = False
+    elif c == 0x22:
+        v = parse_bool(r.string())
+        type = "bool_parsing"
+        msg = "Input should be a valid boolean, unable to interpret input"
+    elif c == 0x2D or (c >= 0x30 and c <= 0x39):
+        var form = r.number()
+        type = "bool_parsing"
+        msg = "Input should be a valid boolean, unable to interpret input"
+        if form == 1:
+            var n = parse_int(r.raw(start))
+            if n and (n.value() == 0 or n.value() == 1):
+                v = n.value() == 1
+            elif not n:
+                type = "bool_type"  # past 64 bits: not a boolean's type
+                msg = "Input should be a valid boolean"
+        elif form == 2:
+            # A float: 0.0 or 1.0 as an int is; another integral one
+            # can't be interpreted, and any other isn't a boolean.
+            var f = parse_float(r.raw(start)).or_else(0.5)
+            var n = 0
+            if int_of_float(f, n) == 0:
+                if n == 0 or n == 1:
+                    v = n == 1
+            else:
+                type = "bool_type"
+                msg = "Input should be a valid boolean"
+    else:
+        r.skip()
+    if not v:
+        r.error(type, msg, start)
+    put(addr, v.or_else(False))
+
+
+@always_inline
+def _decode_date[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime K = kind[T]()
+    # A string; a date or datetime also a number (a Unix timestamp).
+    var why = Invalid()
+    var ok = False
+    var d = Date(1970, 1, 1)
+    var dt = DateTime(1970, 1, 1)
+    var u = UUID(0, 0)
+    comptime T_TYPE: StaticString = "date_type" if K == K_DATE else ("datetime_type" if K == K_DATETIME else "uuid_type")
+    why.set(T_TYPE, "")
+    if c == 0x22:
+        var text = r.string()
+        comptime if K == K_DATE:
+            ok = date_from_text(text, d, why)
+        elif K == K_DATETIME:
+            ok = datetime_from_text(text, dt, why)
+        else:
+            ok = uuid_from_text(text, u, why)
+    elif (c == 0x2D or (c >= 0x30 and c <= 0x39)) and K != K_UUID:
+        var form = r.number()
+        if form == 1:
+            var n = parse_int(r.raw(start))
+            if n:
+                comptime if K == K_DATE:
+                    ok = date_from_int(n.value(), d, why)
+                else:
+                    ok = datetime_from_int(n.value(), dt, why)
+            else:
+                comptime if K == K_DATE:
+                    date_past_64_bits(c == 0x2D, why)
+                else:
+                    datetime_past_64_bits(c == 0x2D, why)
+        elif form == 2:
+            var f = parse_float(r.raw(start))
+            if f:
+                comptime if K == K_DATE:
+                    ok = date_from_float(f.value(), d, why)
+                else:
+                    ok = datetime_from_float(f.value(), dt, why)
+    else:
+        r.skip()
+    if not ok and not r.fatal:
+        r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
+    comptime if K == K_DATE:
+        put(addr, d)
+    elif K == K_DATETIME:
+        put(addr, dt)
+    else:
+        put(addr, u)
+
+
+@always_inline
+def _decode_none[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    if not r.word("null"):
+        r.skip()
+        r.error("none_required", "Input should be None", start)
+    put(addr, None)
+
+
+@always_inline
+def _decode_list[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime E = T.IteratorType[ImmutAnyOrigin].Element
+    comptime if conforms_to(E, Copyable):
+        var lst = List[E]()
+        if c != 0x5B:
+            r.skip()
+            r.error("list_type", "Input should be a valid list", start)
+            put(addr, lst^)
+            return
+        r.i += 1
+        r.ws()
+        if r.peek() == 0x5D:
+            r.i += 1
+            put(addr, lst^)
+            return
+        var slot = unsafe_alloc[E](1)
+        var k = 0
+        r.depth += 1
+        while True:
+            r.push(k)
+            decode[E](r, Int(slot))
+            r.pop()
+            lst.append(slot.unsafe_take_pointee())
+            if r.fatal or r.next_item(0x5D) != 1:
+                break
+            k += 1
+        r.depth -= 1
+        slot.unsafe_free()
+        put(addr, lst^)
+
+
+@always_inline
+def _decode_optional[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime E = T.IteratorType[ImmutAnyOrigin].Element
+    comptime if conforms_to(E, Copyable):
+        if r.word("null"):
+            put(addr, Optional[E](None))
+            return
+        var slot = unsafe_alloc[E](1)
+        decode[E](r, Int(slot))
+        put(addr, Optional[E](slot.unsafe_take_pointee()))
+        slot.unsafe_free()
+
+
+@always_inline
+def _decode_int_choice[T: IntChoice](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    # Read as an Int is (lax), then one of the values; one error either way.
+    var before = len(r.errors)
+    var slot = unsafe_alloc[Int](1)
+    decode[Int](r, Int(slot))
+    var v = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    # An integer past 64 bits: Pydantic's own error (int_parsing_size)
+    # stands. A float that large is just not one of the values.
+    var raw = r.raw(start)
+    var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"') and raw.find(".") < 0 and raw.find("e") < 0 and raw.find("E") < 0
+    if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
+        while len(r.errors) > before:
+            _ = r.errors.pop()
+        r.errors.append(int_choice_error[T](r.loc(), r.raw(start)))
+    put(addr, T(v))
+
+
+@always_inline
+def _decode_map[T: StrMap](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime V = T.Value
+    var m = Map[V]()  # (T is Map[V]: `kind` checks it)
+    if c != 0x7B:
+        r.skip()
+        if not r.fatal:
+            r.errors.append(error_json("dict_type", r.loc(), "Input should be a valid dictionary", r.raw(start)))
+        put(addr, m^)
+        return
+    r.i += 1
+    r.ws()
+    if r.peek() == 0x7D:
+        r.i += 1
+        put(addr, m^)
+        return
+    var slot = unsafe_alloc[V](1)
+    var by_key = Dict[String, List[String]]()
+    r.depth += 1
+    while True:
+        r.ws()
+        if r.peek() != 0x22:
+            r.fail("Expecting property name enclosed in double quotes")
+            break
+        var key = r.string()
+        if r.fatal:
+            break
+        r.ws()
+        if r.peek() != 0x3A:
+            r.fail("Expecting ':' delimiter")
+            break
+        r.i += 1
+        r.push_key(Int(key.unsafe_ptr()), key.byte_length())
+        var first = len(r.errors)
+        decode[V](r, Int(slot))
+        r.pop()
+        # FastAPI validates the object json.loads makes: a repeated
+        # key's last value, in its first place. So a key's errors are
+        # kept aside, a later value's replacing them.
+        if len(r.errors) > first:
+            var errs = List[String]()
+            while len(r.errors) > first:
+                errs.append(r.errors.pop())  # (reversed)
+            by_key[key.copy()] = errs^
+        elif len(by_key) > 0:
+            _ = by_key.pop(key, List[String]())
+        m.items[key^] = slot.unsafe_take_pointee()
+        if r.fatal or r.next_item(0x7D) != 1:
+            break
+    r.depth -= 1
+    slot.unsafe_free()
+    if not r.fatal and len(by_key) > 0:
+        for entry in m.items.items():
+            var errs = by_key.pop(entry.key, List[String]())
+            while len(errs) > 0:
+                r.errors.append(errs.pop())
+    put(addr, m^)
+
+
+@always_inline
+def _decode_choice[T: Choice](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    if c == 0x22:
+        var s = r.string()
+        if not r.fatal and is_choice[T](s):
+            put(addr, T(String(s)))
+            return
+    else:
+        r.skip()
+    if not r.fatal:
+        r.errors.append(choice_error[T](r.loc(), r.raw(start)))
+    put(addr, T(String()))
+
+
+@always_inline
+def _decode_field[T: ModelField](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    var va = addr + reflect[T].field_offset[index=0]()
+    var before = len(r.errors)
+    decode[T.Value](r, va)
+    if not r.fatal and len(r.errors) == before:
+        _check_field[T, T.Value](r, va, start)
+
+
+@always_inline
+def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime N = reflect[T].field_count()
+    comptime assert N <= 64, "mojo_http.api: a model has at most 64 fields"
+    comptime names = reflect[T].field_names()
+    comptime types = reflect[T].field_types()
+    if c != 0x7B:
+        r.skip()
+        r.error(
+            "model_attributes_type",
+            "Input should be a valid dictionary or object to extract fields from",
+            start,
+        )
+        zero[T](addr)
+        return
+    var seen = 0
+    r.depth += 1
+    # Errors are reported in field order, as Pydantic reports them:
+    # `owner` has the field of each error since `first`.
+    var first = len(r.errors)
+    var owner = List[Int]()
+    r.i += 1
+    r.ws()
+    if r.peek() == 0x7D:
+        r.i += 1
+    else:
+        while True:
+            r.ws()
+            if r.peek() != 0x22:
+                r.fail("Expecting property name enclosed in double quotes")
+                break
+            var key = r.string()
+            if r.fatal:
+                break
+            r.ws()
+            if r.peek() != 0x3A:
+                r.fail("Expecting ':' delimiter")
+                break
+            r.i += 1
+            var matched = False
+            comptime for f in range(N):
+                if not matched and key == materialize[names[f]]():
+                    matched = True
+                    var fa = addr + reflect[T].field_offset[index=f]()
+                    if seen & (1 << f) != 0:
+                        # A repeated field: the last one wins.
+                        drop[types[f]](fa)
+                        _forget(r, first, owner, f)
+                    r.push(materialize[names[f]]())
+                    decode[types[f]](r, fa)
+                    r.pop()
+                    while len(owner) < len(r.errors) - first:
+                        owner.append(f)
+                    seen |= 1 << f
+            if not matched:
+                r.skip()
+            if r.fatal or r.next_item(0x7D) != 1:
+                break
+    comptime for f in range(N):
+        if seen & (1 << f) == 0:
+            comptime FT = types[f]
+            var fa = addr + reflect[T].field_offset[index=f]()
+            comptime if kind[FT]() == K_FIELD and conforms_to(FT, ModelField):
+                comptime if FT.fallback != NO_DEFAULT:
+                    _field_default[FT](fa)
+                else:
+                    comptime if kind[FT.Value]() != K_OPTIONAL:
+                        r.missing(materialize[names[f]](), start)
+                        while len(owner) < len(r.errors) - first:
+                            owner.append(f)
+                    zero[FT](fa)
+            else:
+                comptime if kind[FT]() != K_OPTIONAL:
+                    r.missing(materialize[names[f]](), start)
+                    while len(owner) < len(r.errors) - first:
+                        owner.append(f)
+                zero[FT](fa)
+    r.depth -= 1
+    if len(owner) > 1:
+        _by_field(r, first, owner)
+
+
 def decode[T: AnyType](mut r: JsonReader, addr: Int):
     """Decode the next value into the uninitialized T at `addr`. Always
     initializes it: with what the input says, else with `zero`, recording
@@ -1619,379 +2033,31 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
     var start = r.i
     var c = r.peek()
     comptime if K == K_STRING:
-        if c == 0x22:
-            put(addr, r.string())
-            return
-        r.skip()
-        r.error("string_type", "Input should be a valid string", start)
-        put(addr, String())
+        _decode_string[T](r, addr, start, c)
     elif K == K_INT:
-        var v = Optional[Int](None)
-        var type: StaticString = "int_type"
-        var msg: StaticString = "Input should be a valid integer"
-        if c == 0x2D or (c >= 0x30 and c <= 0x39):
-            var form = r.number()
-            if form == 1:
-                v = parse_int(r.raw(start))
-                if not v:
-                    type = "int_parsing_size"
-                    msg = "Unable to parse input string as an integer, exceeded maximum size"
-            elif form == 2:
-                var f = parse_float(r.raw(start))
-                var n = 0
-                var how = int_of_float(f.or_else(0), n)
-                if f and how == 0:
-                    v = n
-                elif how == 2:
-                    type = "int_parsing_size"
-                    msg = "Unable to parse input string as an integer, exceeded maximum size"
-                elif how == 3:
-                    type = "finite_number"
-                    msg = "Input should be a finite number"
-                else:
-                    type = "int_from_float"
-                    msg = "Input should be a valid integer, got a number with a fractional part"
-        elif c == 0x22:
-            var s = r.string()
-            var n = 0
-            var how = int_text(s, n)
-            if how == INT_OK:
-                v = n
-            elif how == INT_SIZE:
-                type = "int_parsing_size"
-                msg = "Unable to parse input string as an integer, exceeded maximum size"
-            else:
-                type = "int_parsing"
-                msg = "Input should be a valid integer, unable to parse string as an integer"
-        elif r.word("true"):
-            v = 1
-        elif r.word("false"):
-            v = 0
-        else:
-            r.skip()
-        if not v:
-            r.error(type, msg, start)
-        put(addr, v.or_else(0))
+        _decode_int[T](r, addr, start, c)
     elif K == K_FLOAT:
-        var v = Optional[Float64](None)
-        var type: StaticString = "float_type"
-        var msg: StaticString = "Input should be a valid number"
-        if c == 0x2D or (c >= 0x30 and c <= 0x39):
-            if r.number() > 0:
-                v = parse_float(r.raw(start))
-        elif c == 0x22:
-            var s = r.string()
-            v = float_text(s)
-            type = "float_parsing"
-            msg = "Input should be a valid number, unable to parse string as a number"
-        elif r.word("true"):
-            v = Float64(1)
-        elif r.word("false"):
-            v = Float64(0)
-        else:
-            r.skip()
-        if not v:
-            r.error(type, msg, start)
-        put(addr, v.or_else(0))
+        _decode_float[T](r, addr, start, c)
     elif K == K_BOOL:
-        var v = Optional[Bool](None)
-        var type: StaticString = "bool_type"
-        var msg: StaticString = "Input should be a valid boolean"
-        if r.word("true"):
-            v = True
-        elif r.word("false"):
-            v = False
-        elif c == 0x22:
-            v = parse_bool(r.string())
-            type = "bool_parsing"
-            msg = "Input should be a valid boolean, unable to interpret input"
-        elif c == 0x2D or (c >= 0x30 and c <= 0x39):
-            var form = r.number()
-            type = "bool_parsing"
-            msg = "Input should be a valid boolean, unable to interpret input"
-            if form == 1:
-                var n = parse_int(r.raw(start))
-                if n and (n.value() == 0 or n.value() == 1):
-                    v = n.value() == 1
-                elif not n:
-                    type = "bool_type"  # past 64 bits: not a boolean's type
-                    msg = "Input should be a valid boolean"
-            elif form == 2:
-                # A float: 0.0 or 1.0 as an int is; another integral one
-                # can't be interpreted, and any other isn't a boolean.
-                var f = parse_float(r.raw(start)).or_else(0.5)
-                var n = 0
-                if int_of_float(f, n) == 0:
-                    if n == 0 or n == 1:
-                        v = n == 1
-                else:
-                    type = "bool_type"
-                    msg = "Input should be a valid boolean"
-        else:
-            r.skip()
-        if not v:
-            r.error(type, msg, start)
-        put(addr, v.or_else(False))
+        _decode_bool[T](r, addr, start, c)
     elif K == K_DATE or K == K_DATETIME or K == K_UUID:
-        # A string; a date or datetime also a number (a Unix timestamp).
-        var why = Invalid()
-        var ok = False
-        var d = Date(1970, 1, 1)
-        var dt = DateTime(1970, 1, 1)
-        var u = UUID(0, 0)
-        comptime T_TYPE: StaticString = "date_type" if K == K_DATE else ("datetime_type" if K == K_DATETIME else "uuid_type")
-        why.set(T_TYPE, "")
-        if c == 0x22:
-            var text = r.string()
-            comptime if K == K_DATE:
-                ok = date_from_text(text, d, why)
-            elif K == K_DATETIME:
-                ok = datetime_from_text(text, dt, why)
-            else:
-                ok = uuid_from_text(text, u, why)
-        elif (c == 0x2D or (c >= 0x30 and c <= 0x39)) and K != K_UUID:
-            var form = r.number()
-            if form == 1:
-                var n = parse_int(r.raw(start))
-                if n:
-                    comptime if K == K_DATE:
-                        ok = date_from_int(n.value(), d, why)
-                    else:
-                        ok = datetime_from_int(n.value(), dt, why)
-                else:
-                    comptime if K == K_DATE:
-                        date_past_64_bits(c == 0x2D, why)
-                    else:
-                        datetime_past_64_bits(c == 0x2D, why)
-            elif form == 2:
-                var f = parse_float(r.raw(start))
-                if f:
-                    comptime if K == K_DATE:
-                        ok = date_from_float(f.value(), d, why)
-                    else:
-                        ok = datetime_from_float(f.value(), dt, why)
-        else:
-            r.skip()
-        if not ok and not r.fatal:
-            r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
-        comptime if K == K_DATE:
-            put(addr, d)
-        elif K == K_DATETIME:
-            put(addr, dt)
-        else:
-            put(addr, u)
+        _decode_date[T](r, addr, start, c)
     elif K == K_NONE:
-        if not r.word("null"):
-            r.skip()
-            r.error("none_required", "Input should be None", start)
-        put(addr, None)
+        _decode_none[T](r, addr, start, c)
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
-        comptime if conforms_to(E, Copyable):
-            var lst = List[E]()
-            if c != 0x5B:
-                r.skip()
-                r.error("list_type", "Input should be a valid list", start)
-                put(addr, lst^)
-                return
-            r.i += 1
-            r.ws()
-            if r.peek() == 0x5D:
-                r.i += 1
-                put(addr, lst^)
-                return
-            var slot = unsafe_alloc[E](1)
-            var k = 0
-            r.depth += 1
-            while True:
-                r.push(k)
-                decode[E](r, Int(slot))
-                r.pop()
-                lst.append(slot.unsafe_take_pointee())
-                if r.fatal or r.next_item(0x5D) != 1:
-                    break
-                k += 1
-            r.depth -= 1
-            slot.unsafe_free()
-            put(addr, lst^)
+        _decode_list[T](r, addr, start, c)
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
-        comptime if conforms_to(E, Copyable):
-            if r.word("null"):
-                put(addr, Optional[E](None))
-                return
-            var slot = unsafe_alloc[E](1)
-            decode[E](r, Int(slot))
-            put(addr, Optional[E](slot.unsafe_take_pointee()))
-            slot.unsafe_free()
+        _decode_optional[T](r, addr, start, c)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
-        # Read as an Int is (lax), then one of the values; one error either way.
-        var before = len(r.errors)
-        var slot = unsafe_alloc[Int](1)
-        decode[Int](r, Int(slot))
-        var v = slot.unsafe_take_pointee()
-        slot.unsafe_free()
-        # An integer past 64 bits: Pydantic's own error (int_parsing_size)
-        # stands. A float that large is just not one of the values.
-        var raw = r.raw(start)
-        var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"') and raw.find(".") < 0 and raw.find("e") < 0 and raw.find("E") < 0
-        if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
-            while len(r.errors) > before:
-                _ = r.errors.pop()
-            r.errors.append(int_choice_error[T](r.loc(), r.raw(start)))
-        put(addr, T(v))
+        _decode_int_choice[T](r, addr, start, c)
     elif K == K_MAP and conforms_to(T, StrMap):
-        comptime V = T.Value
-        var m = Map[V]()  # (T is Map[V]: `kind` checks it)
-        if c != 0x7B:
-            r.skip()
-            if not r.fatal:
-                r.errors.append(error_json("dict_type", r.loc(), "Input should be a valid dictionary", r.raw(start)))
-            put(addr, m^)
-            return
-        r.i += 1
-        r.ws()
-        if r.peek() == 0x7D:
-            r.i += 1
-            put(addr, m^)
-            return
-        var slot = unsafe_alloc[V](1)
-        var by_key = Dict[String, List[String]]()
-        r.depth += 1
-        while True:
-            r.ws()
-            if r.peek() != 0x22:
-                r.fail("Expecting property name enclosed in double quotes")
-                break
-            var key = r.string()
-            if r.fatal:
-                break
-            r.ws()
-            if r.peek() != 0x3A:
-                r.fail("Expecting ':' delimiter")
-                break
-            r.i += 1
-            r.push_key(Int(key.unsafe_ptr()), key.byte_length())
-            var first = len(r.errors)
-            decode[V](r, Int(slot))
-            r.pop()
-            # FastAPI validates the object json.loads makes: a repeated
-            # key's last value, in its first place. So a key's errors are
-            # kept aside, a later value's replacing them.
-            if len(r.errors) > first:
-                var errs = List[String]()
-                while len(r.errors) > first:
-                    errs.append(r.errors.pop())  # (reversed)
-                by_key[key.copy()] = errs^
-            elif len(by_key) > 0:
-                _ = by_key.pop(key, List[String]())
-            m.items[key^] = slot.unsafe_take_pointee()
-            if r.fatal or r.next_item(0x7D) != 1:
-                break
-        r.depth -= 1
-        slot.unsafe_free()
-        if not r.fatal and len(by_key) > 0:
-            for entry in m.items.items():
-                var errs = by_key.pop(entry.key, List[String]())
-                while len(errs) > 0:
-                    r.errors.append(errs.pop())
-        put(addr, m^)
+        _decode_map[T](r, addr, start, c)
     elif K == K_CHOICE and conforms_to(T, Choice):
-        if c == 0x22:
-            var s = r.string()
-            if not r.fatal and is_choice[T](s):
-                put(addr, T(String(s)))
-                return
-        else:
-            r.skip()
-        if not r.fatal:
-            r.errors.append(choice_error[T](r.loc(), r.raw(start)))
-        put(addr, T(String()))
+        _decode_choice[T](r, addr, start, c)
     elif K == K_FIELD and conforms_to(T, ModelField):
-        var va = addr + reflect[T].field_offset[index=0]()
-        var before = len(r.errors)
-        decode[T.Value](r, va)
-        if not r.fatal and len(r.errors) == before:
-            _check_field[T, T.Value](r, va, start)
+        _decode_field[T](r, addr, start, c)
     elif K == K_MODEL:
-        comptime N = reflect[T].field_count()
-        comptime assert N <= 64, "mojo_http.api: a model has at most 64 fields"
-        comptime names = reflect[T].field_names()
-        comptime types = reflect[T].field_types()
-        if c != 0x7B:
-            r.skip()
-            r.error(
-                "model_attributes_type",
-                "Input should be a valid dictionary or object to extract fields from",
-                start,
-            )
-            zero[T](addr)
-            return
-        var seen = 0
-        r.depth += 1
-        # Errors are reported in field order, as Pydantic reports them:
-        # `owner` has the field of each error since `first`.
-        var first = len(r.errors)
-        var owner = List[Int]()
-        r.i += 1
-        r.ws()
-        if r.peek() == 0x7D:
-            r.i += 1
-        else:
-            while True:
-                r.ws()
-                if r.peek() != 0x22:
-                    r.fail("Expecting property name enclosed in double quotes")
-                    break
-                var key = r.string()
-                if r.fatal:
-                    break
-                r.ws()
-                if r.peek() != 0x3A:
-                    r.fail("Expecting ':' delimiter")
-                    break
-                r.i += 1
-                var matched = False
-                comptime for f in range(N):
-                    if not matched and key == materialize[names[f]]():
-                        matched = True
-                        var fa = addr + reflect[T].field_offset[index=f]()
-                        if seen & (1 << f) != 0:
-                            # A repeated field: the last one wins.
-                            drop[types[f]](fa)
-                            _forget(r, first, owner, f)
-                        r.push(materialize[names[f]]())
-                        decode[types[f]](r, fa)
-                        r.pop()
-                        while len(owner) < len(r.errors) - first:
-                            owner.append(f)
-                        seen |= 1 << f
-                if not matched:
-                    r.skip()
-                if r.fatal or r.next_item(0x7D) != 1:
-                    break
-        comptime for f in range(N):
-            if seen & (1 << f) == 0:
-                comptime FT = types[f]
-                var fa = addr + reflect[T].field_offset[index=f]()
-                comptime if kind[FT]() == K_FIELD and conforms_to(FT, ModelField):
-                    comptime if FT.fallback != NO_DEFAULT:
-                        _field_default[FT](fa)
-                    else:
-                        comptime if kind[FT.Value]() != K_OPTIONAL:
-                            r.missing(materialize[names[f]](), start)
-                            while len(owner) < len(r.errors) - first:
-                                owner.append(f)
-                        zero[FT](fa)
-                else:
-                    comptime if kind[FT]() != K_OPTIONAL:
-                        r.missing(materialize[names[f]](), start)
-                        while len(owner) < len(r.errors) - first:
-                            owner.append(f)
-                    zero[FT](fa)
-        r.depth -= 1
-        if len(owner) > 1:
-            _by_field(r, first, owner)
+        _decode_model[T](r, addr, start, c)
     else:
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
 
