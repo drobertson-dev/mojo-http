@@ -432,6 +432,25 @@ def test_h2c_get() raises:
     free_buf(resp)
 
 
+def test_h2c_without_the_date_header() raises:
+    var config = ServerConfig.default()
+    config.h2 = True
+    config.date_header = False
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=1, config=config)
+    var c = Client()
+    c.request(1, "GET", "/info?x=1")
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var r = parse(resp, 1, goaway)
+    assert_equal(r.status, "200")
+    assert_true(r.fields.find("content-length: 34\n") != -1, r.fields)
+    assert_true(r.fields.find("date") == -1, r.fields)
+    free_buf(c.addr)
+    free_buf(resp)
+
+
 def test_h2c_repeated_responses() raises:
     """The response block cache (`_send_headers`): a repeat of the last
     response reuses its block; one that changes the table (a new field)

@@ -403,7 +403,8 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
     qpack_status(hb[], t[], code)
     cx[].date.update(exec_at(cx[].executor)[].now())
     # The cached line is "Date: <29 characters>\r\n".
-    qpack_field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
+    if cx[].date.enabled:
+        qpack_field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
     if length >= 0:
         h[].num.clear()
         h[].num.append_int(length)

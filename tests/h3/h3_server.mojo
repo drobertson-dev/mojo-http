@@ -145,6 +145,7 @@ def main() raises:
     var config = ServerConfig.default()
     config.h3 = True
     config.h3_retry = len(args) > 4 and String(args[4]) == "retry"
+    config.date_header = not (len(args) > 4 and String(args[4]) == "nodate")
     # /s/ from Static's cache, /u/ (no cache) read from the files.
     var files = Static(Static(app(), "tests/h3/data", prefix="/u/", cache_bytes=0), "tests/h3/data", prefix="/s/")
     var server = HttpServer.start_tls(

@@ -138,21 +138,26 @@ struct DateCache(Movable):
     var ok_head: ByteBuf
     var second: Int
     var next_check: Int
+    var enabled: Bool
+    """`ServerConfig.date_header`. Without it `line` stays empty: HTTP/1.1's two uses of
+    it append nothing, with no test of their own."""
 
-    def __init__(out self):
+    def __init__(out self, enabled: Bool = True):
         self.line = ByteBuf(64)
         self.ok_head = ByteBuf(64)
         self.second = -1
         self.next_check = 0
+        self.enabled = enabled
 
     def refresh(mut self, now_seconds: Int):
         if now_seconds == self.second:
             return
         self.second = now_seconds
         self.line.clear()
-        self.line.append_str("Date: ")
-        append_http_date(self.line, now_seconds)
-        self.line.append_str("\r\n")
+        if self.enabled:
+            self.line.append_str("Date: ")
+            append_http_date(self.line, now_seconds)
+            self.line.append_str("\r\n")
         self.ok_head.clear()
         self.ok_head.append_str("HTTP/1.1 200 OK\r\n")
         self.ok_head.append(self.line.read_ptr(), self.line.readable())

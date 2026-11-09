@@ -1444,8 +1444,9 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         num[].clear()
         num[].append_int(code)
         enc[].field(hb[], t[], Int(":status".ptr()), 7, num[].read_ptr(), num[].readable(), 8)
-    # The cached line is "Date: <29 characters>\r\n".
-    enc[].field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, 33)
+    if cx[].date.enabled:
+        # The cached line is "Date: <29 characters>\r\n".
+        enc[].field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, 33)
     if length >= 0:
         num[].clear()
         num[].append_int(length)

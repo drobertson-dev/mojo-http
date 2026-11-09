@@ -28,6 +28,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - With a worker for each CPU the process may use, each stays on its own, on Linux
   (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
   p99 latency 398 to 140 us.
+- A settings file: `ServerConfig.load("mojo-http.toml")`, a line for each field to change
+  and the defaults for the rest. A name it doesn't know stops the server starting.
+  `docs/DEPLOYING.md` has what's worth changing and what it costs.
+- `ServerConfig.date_header`, on by default, for a server behind a proxy that adds its own.
 - A lingering send's deadline wakes a quiet worker, and a backlog of QUIC datagrams
   no longer keeps a worker from its other tasks.
 - IPv4 and IPv6 (`::` takes both families). The peer's address of

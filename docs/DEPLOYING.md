@@ -16,6 +16,34 @@ If the machine runs other busy work on the same CPUs, set
 that's busy. So too for several server processes sharing the CPUs: give each its own
 `cpuset`, or turn it off.
 
+## Settings
+
+What a deployment changes without a rebuild can go in a file:
+
+```mojo
+serve(app, "0.0.0.0", 8080, workers=16, config=ServerConfig.load("mojo-http.toml"))
+```
+
+It has a line for each field of `ServerConfig` to change, and the rest keep their
+defaults:
+
+```toml
+# Behind Caddy, which adds its own.
+date_header = false
+max_body = 10_485_760
+```
+
+A name that isn't a field, or a value of the wrong kind, stops the server at startup, so
+that a typo can't leave a setting at its default without a word.
+
+The defaults are what to run unless there's a reason. These are the reasons:
+
+| Setting | When | What it does |
+|---|---|---|
+| `date_header = false` | Behind a proxy that adds its own (nginx and Caddy do). Leave it on if clients reach the server directly: RFC 9110 asks for it. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
+| `pin_workers = false` | Other busy work shares the CPUs. | See above. |
+| `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
+
 ## Stopping
 
 `serve` (and `serve_tls`) answer SIGTERM and SIGINT with a graceful

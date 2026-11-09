@@ -133,6 +133,7 @@ from .parser import (
     utf8_valid,
 )
 from .response import DateCache, reason_phrase
+from .settings import load_settings
 from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 from .handles import (
@@ -258,6 +259,10 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     io_uring (Docker's default seccomp profile) gets epoll as before. The
     environment's MOJO_HTTP_IO_URING (0 or 1) overrides it. Elsewhere it
     does nothing."""
+    var date_header: Bool
+    """Send a `Date` header (on by default; RFC 9110 asks it of a server with a clock).
+    Turn it off behind a proxy that adds its own (nginx and Caddy do), where it's bytes the
+    proxy replaces: with many pipelined requests, fewer packets a batch."""
 
     @staticmethod
     def default() -> Self:
@@ -280,7 +285,13 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             False,
             False,
             True,
+            True,
         )
+
+    @staticmethod
+    def load(path: StringSpan) raises -> Self:
+        """The defaults with a settings file's on top of them: see `http/settings.mojo`."""
+        return load_settings(path)
 
 
 # --------------------------------------------------------------------------
@@ -434,7 +445,7 @@ struct ServerCtx(Movable):
         self.app = app
         self.resolve = resolve
         self.config = config
-        self.date = DateCache()
+        self.date = DateCache(config.date_header)
         self.alt_svc = ByteBuf(48)
         self.executor = executor
         self.connections = 0

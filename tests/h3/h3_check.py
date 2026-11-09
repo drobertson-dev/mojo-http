@@ -644,8 +644,20 @@ async def main(port):
     print("== all passed")
 
 
+async def nodate_lane(port):
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        r = await c.request(b"GET", b"/hello")
+        check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "date_header off: GET /hello")
+        check("date" not in r["headers"], "date_header off: no date field")
+    print("== all passed")
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["retry"]:
         asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
+    elif sys.argv[2:] == ["nodate"]:
+        asyncio.run(asyncio.wait_for(nodate_lane(int(sys.argv[1])), 60))
     else:
         asyncio.run(main(int(sys.argv[1])))

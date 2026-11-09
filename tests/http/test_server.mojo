@@ -276,6 +276,25 @@ def test_workers_move_freely_when_asked_or_not_one_per_cpu() raises:
     assert_equal(body_of(resp), String(cpus))
 
 
+def test_the_date_header_can_be_turned_off() raises:
+    var config = ServerConfig.default()
+    var on = start_server(config)
+    var with_date = run_exchange(on.port(), "GET /query?x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    on.stop()
+    _ = on.join()
+    assert_true(with_date.find("\r\nDate: ") != -1, with_date)
+    config.date_header = False
+    var off = start_server(config)
+    var ok = run_exchange(off.port(), "GET /query?x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var missing = run_exchange(off.port(), "GET /no-such-path HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    off.stop()
+    _ = off.join()
+    assert_true(ok.startswith("HTTP/1.1 200 OK\r\n"), ok)
+    assert_true(ok.find("Date: ") == -1, ok)
+    assert_true(missing.startswith("HTTP/1.1 404 "), missing)
+    assert_true(missing.find("Date: ") == -1, missing)
+
+
 def test_query_path_and_body_integers() raises:
     var server = start_server()
     assert_equal(body_of(run_exchange(server.port(), "GET /ints/7?a=13&b=-42&c=x&a=20&d HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")), "20,-42,9,9,7,9,20,")
