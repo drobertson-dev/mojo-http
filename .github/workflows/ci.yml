@@ -1,8 +1,8 @@
 name: CI
 
+# Manual only for now: every check here runs locally before a commit, and these
+# jobs cost private-repo minutes. To turn it back on, add `push:` or `pull_request:`.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
