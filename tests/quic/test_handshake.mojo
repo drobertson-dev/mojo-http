@@ -1,14 +1,15 @@
 # The handshake under loss and version choice (mojo_http/quic/conn.mojo): a timeout
-# probe during the handshake sends the lost flight again rather than a PING; a 1-RTT
-# packet before the client's Finished goes unread and unacknowledged; and a client that
-# lists v1 before v2 gets v1.
+# probe during the handshake sends the lost flight again, in two datagrams, rather than
+# a PING; so does a client's packet that shows it's still waiting, twice at most; a
+# 1-RTT packet before the client's Finished goes unread and unacknowledged; and a client
+# that lists v1 before v2 gets v1.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
 from mojo_http.quic.conn import _ITEM_CRYPTO, _chosen_version, QuicConn
 from mojo_http.quic.packet import QUIC_V2
-from mojo_http.quic.protection import QUIC_V1, PacketKeys
+from mojo_http.quic.protection import INITIAL_SECRET_LEN, QUIC_V1, PacketKeys, initial_secrets
 from mojo_http.quic.recovery import APP_SPACE, HANDSHAKE_SPACE, INITIAL_SPACE
 from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256
 from mojo_http.tls.session import QUIC_APP, QUIC_HANDSHAKE, QUIC_INITIAL, TlsConfig
@@ -48,6 +49,79 @@ def test_a_probe_sends_the_lost_flight_again() raises:
     assert_true(c.probe_ping)
     assert_true(c.crypto_tx[QUIC_INITIAL].has_data())
     assert_true(c.crypto_tx[QUIC_HANDSHAKE].has_data())
+    _ = config^
+
+
+def _drain(mut c: QuicConn, now: Int) raises -> Int:
+    """Datagrams the connection sends now, until it has none."""
+    var buf = List[UInt8](length=1500, fill=0)
+    var count = 0
+    while c.next_datagram(Int(buf.unsafe_ptr()), len(buf), now) > 0:
+        count += 1
+        assert_true(count < 10)
+    _ = buf^
+    return count
+
+
+def test_a_probe_goes_out_twice() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    c.validated = True
+    _sent(c, QUIC_INITIAL, INITIAL_SPACE, 90)
+    var now = c.recovery.timer_deadline()
+    c.on_timer(now)
+    # One lost datagram costs no doubled timeout: the flight goes in two.
+    assert_equal(_drain(c, now), 2)
+    _ = config^
+
+
+def _client_ping(dcid: List[UInt8], pn: Int) raises -> List[UInt8]:
+    """A client's Initial carrying a PING, padded to 1200 bytes, sealed with the client's
+    Initial keys for `dcid`."""
+    var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
+    assert_true(initial_secrets(Int(dcid.unsafe_ptr()), len(dcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32))
+    var keys = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
+    var p = List[UInt8]()
+    for b in [0xC0, 0, 0, 0, 1, len(dcid)]:  # Initial, v1, a one-byte packet number
+        p.append(UInt8(b))
+    for b in dcid:
+        p.append(b)
+    p.append(UInt8(len(dcid)))  # its own ID: the same bytes will do
+    for b in dcid:
+        p.append(b)
+    p.append(0)  # no token
+    var payload_len = 1200 - (len(p) + 2 + 1) - 16
+    var length = 1 + payload_len + 16
+    p.append(UInt8(0x40 | (length >> 8)))
+    p.append(UInt8(length & 0xFF))
+    p.append(UInt8(pn))
+    var header_len = len(p)
+    p.append(0x01)  # PING, then PADDING
+    for _ in range(payload_len - 1):
+        p.append(0)
+    for _ in range(16):
+        p.append(0)
+    assert_true(keys.seal(Int(p.unsafe_ptr()), header_len, 1, pn, payload_len) > 0)
+    _ = secrets^
+    return p^
+
+
+def test_a_waiting_client_gets_the_flight_again_twice_at_most() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var peer = List[UInt8](length=PEER_SIZE, fill=0)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, peer.copy(), 0)
+    c.validated = True
+    _sent(c, QUIC_INITIAL, INITIAL_SPACE, 90)
+    for pn in range(3):
+        var ping = _client_ping(id, pn)
+        c.on_datagram(Int(ping.unsafe_ptr()), len(ping), Int(peer.unsafe_ptr()), 1000 + pn)
+        _ = ping^
+        # The first two: our flight again at once. The third: only an ACK.
+        assert_equal(c.crypto_tx[QUIC_INITIAL].has_data(), pn < 2)
+        assert_true(_drain(c, 1000 + pn) > 0)
+    _ = peer^
     _ = config^
 
 

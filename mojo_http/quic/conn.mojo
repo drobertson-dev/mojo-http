@@ -182,6 +182,9 @@ comptime STATE_DRAINING = 3
 comptime STATE_CLOSED = 4
 
 # What a sent packet carried that matters if it's lost (four Ints each).
+comptime _EARLY_RESENDS = 2
+"""How many times a connection's flight goes again because the client showed it was
+still waiting (`QuicConn._client_waiting`)."""
 comptime _ITEM_CRYPTO = 1
 """level, offset, length"""
 comptime _ITEM_STREAM = 2
@@ -544,6 +547,14 @@ struct QuicConn(Movable):
     after _KEY_UPDATE_PACKETS."""
     var payload: ByteBuf
     var probe_ping: Bool
+    var probe_again: Int
+    """Datagrams still to carry a handshake probe's flight again: a lost one then costs
+    no doubled timeout (RFC 9002 6.2.4 allows two)."""
+    var early_resends: Int
+    """How many times the flight has gone again because the client showed it hadn't
+    arrived (`_EARLY_RESENDS` at most)."""
+    var crypto_progress: Bool
+    """The packet being read brought handshake bytes we hadn't had."""
     var local_cids: List[_LocalCid]
     var next_local_seq: Int
     var cids_gone: List[_LocalCid]
@@ -704,6 +715,9 @@ struct QuicConn(Movable):
         self.tx_phase_packets = 0
         self.payload = ByteBuf(PMTU_MAX)
         self.probe_ping = False
+        self.probe_again = 0
+        self.early_resends = 0
+        self.crypto_progress = False
         self.local_cids = List[_LocalCid]()
         self.local_cids.append(_LocalCid(0, scid.copy(), reset_token.copy(), False))
         self.next_local_seq = 1
@@ -863,10 +877,13 @@ struct QuicConn(Movable):
             self.rx_cid = packet + h.dcid
             var eliciting = False
             var moving = False
+            self.crypto_progress = False
             var code = self._frames(packet + header_len, plen, h.type, level, now, eliciting, moving)
             if code != 0:
                 self.close(code)
                 return
+            if eliciting and level != QUIC_APP and not self.crypto_progress:
+                self._client_waiting()
             if change != SAME_ADDRESS and moving and level == QUIC_APP and pn > largest:
                 self._migrate(peer, change, n, now)
                 change = SAME_ADDRESS
@@ -1117,6 +1134,7 @@ struct QuicConn(Movable):
         if code != REASSEMBLY_OK:
             return CRYPTO_ERROR + 80  # CRYPTO_BUFFER_EXCEEDED is the closest
         while self.crypto_rx[level].readable() > 0:
+            self.crypto_progress = True
             var r = self.crypto_rx[level].readable()
             var alert = quic_crypto(self.tls, level, self.crypto_rx[level].read_ptr(), r)
             self.crypto_rx[level].consume(r)
@@ -1461,6 +1479,20 @@ struct QuicConn(Movable):
                 self.probe_ping = True
                 if self.recovery.probe_space != APP_SPACE:
                     self._crypto_again()
+                    self.probe_again = 1
+
+    def _client_waiting(mut self):
+        """The client sent an Initial or Handshake packet that brought nothing new: its
+        own probe, or its first flight again. Either way it's waiting for ours, so ours
+        goes again now rather than at our timeout (RFC 9002 6.2.3), a limited number of
+        times so that two peers can't keep each other at it."""
+        if self.early_resends >= _EARLY_RESENDS:
+            return
+        for space in [INITIAL_SPACE, HANDSHAKE_SPACE]:
+            if self.recovery.spaces[space].eliciting_in_flight > 0 and not self.recovery.spaces[space].discarded:
+                self.early_resends += 1
+                self._crypto_again()
+                return
 
     def _crypto_again(mut self):
         """A probe during the handshake carries every CRYPTO byte not yet acknowledged,
@@ -1923,6 +1955,9 @@ struct QuicConn(Movable):
             self.close_pending = False
             self.state = STATE_DRAINING  # one close, then quiet
             self.drain_deadline = now + 3 * self._pto()
+        if self.probe_again > 0 and total > 0:
+            self.probe_again -= 1
+            self._crypto_again()  # the next datagram carries the flight once more
         self.bytes_sent += total
         return total
 

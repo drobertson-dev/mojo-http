@@ -114,7 +114,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   loss outlasted quic-go's five seconds); 1-RTT packets were read and acknowledged
   before the client's Finished, so a client whose Finished was lost could take the
   handshake as confirmed and never send it again (RFC 9001 5.7, 4.1.2); and v2 was
-  chosen for clients that list v1 first.
+  chosen for clients that list v1 first. Under heavy loss a handshake also recovers
+  sooner: a probe carries the flight in two datagrams, and a client's packet that shows
+  it is still waiting brings the flight again at once, twice at most (RFC 9002 6.2.3,
+  6.2.4).
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per
