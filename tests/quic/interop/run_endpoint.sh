@@ -7,7 +7,7 @@ if [ "$ROLE" != server ]; then
 fi
 WORKERS=${INTEROP_WORKERS:-1}
 case "$TESTCASE" in
-    handshake | transfer | chacha20 | resumption | multiconnect) MODE=hq ;;
+    handshake | transfer | chacha20 | resumption | multiconnect | v2) MODE=hq ;;
     retry) MODE=retry ;;
     http3) MODE=h3 ;;
     *) exit 127 ;;

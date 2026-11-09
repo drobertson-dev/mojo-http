@@ -30,6 +30,8 @@ comptime TP_PREFERRED_ADDRESS = 0x0D
 comptime TP_ACTIVE_CID_LIMIT = 0x0E
 comptime TP_INITIAL_SCID = 0x0F
 comptime TP_RETRY_SCID = 0x10
+comptime TP_VERSION_INFORMATION = 0x11
+"""RFC 9368: the version in use, then those its sender would use."""
 
 comptime _SEEN_WORDS = 0x11
 
@@ -68,6 +70,8 @@ struct TransportParams(Copyable, Movable):
     var has_retry_scid: Bool
     var reset_token: List[UInt8]
     var has_preferred_address: Bool
+    var version_information: List[UInt8]
+    """Its value as it came, a multiple of four bytes (empty: not sent)."""
 
     def __init__(out self):
         """RFC 9000's defaults: what a peer gets for a parameter it leaves
@@ -92,6 +96,7 @@ struct TransportParams(Copyable, Movable):
         self.has_retry_scid = False
         self.reset_token = List[UInt8]()
         self.has_preferred_address = False
+        self.version_information = List[UInt8]()
 
 
 def _bytes(src: Int, n: Int) -> List[UInt8]:
@@ -122,6 +127,11 @@ def read_params(src: Int, n: Int, from_client: Bool, mut p: TransportParams) -> 
         at += k
         var v = src + at
         at += length
+        if id == TP_VERSION_INFORMATION:
+            if length == 0 or length % 4 != 0:
+                return TRANSPORT_PARAMETER_ERROR
+            p.version_information = _bytes(v, length)
+            continue
         if id >= _SEEN_WORDS:
             continue
         if seen[id]:
@@ -259,3 +269,5 @@ def write_params(p: TransportParams, mut out: List[UInt8]):
         _put_bytes(out, TP_INITIAL_SCID, p.initial_scid)
     if p.has_retry_scid:
         _put_bytes(out, TP_RETRY_SCID, p.retry_scid)
+    if len(p.version_information) > 0:
+        _put_bytes(out, TP_VERSION_INFORMATION, p.version_information)  # last: see `_choose_version`

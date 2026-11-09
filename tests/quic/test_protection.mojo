@@ -7,6 +7,7 @@
 
 from std.testing import assert_equal, assert_true, TestSuite
 
+from mojo_http.quic.packet import QUIC_V2
 from mojo_http.quic.protection import (
     INITIAL_SECRET_LEN,
     TAG_LEN,
@@ -232,6 +233,62 @@ def tag_of(odcid: List[UInt8], retry: List[UInt8]) -> String:
 def test_retry_integrity_tag() raises:
     var retry = unhex("ff000000010008f067a5502a4262b5746f6b656e")
     assert_equal(tag_of(unhex(DCID), retry), "04a265ba2eff4d829058fb3f0f2496ba")
+
+
+comptime V2_CLIENT_SECRET = "14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"
+comptime V2_SERVER_SECRET = "0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1"
+comptime V2_SERVER_HEADER = "d16b3343cf0008f067a5502a4262b50040750001"
+comptime V2_SERVER_PAYLOAD = (
+    "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"
+    "88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"
+    "0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00"
+    "020304"
+)
+comptime V2_SERVER_PACKET = (
+    "dc6b3343cf0008f067a5502a4262b5004075d92faaf16f05d8a4398c47089698"
+    "baeea26b91eb761d9b89237bbf87263017915358230035f7fd3945d88965cf17"
+    "f9af6e16886c61bfc703106fbaf3cb4cfa52382dd16a393e42757507698075b2"
+    "c984c707f0a0812d8cd5a6881eaf21ceda98f4bd23f6fe1a3e2c43edd9ce7ca8"
+    "4bed8521e2e140"
+)
+
+
+def test_v2_initial_keys() raises:
+    """RFC 9369's Appendix A."""
+    var dcid = unhex(DCID)
+    var out = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
+    assert_true(initial_secrets(addr(dcid), len(dcid), addr(out), addr(out) + INITIAL_SECRET_LEN, QUIC_V2))
+    _ = dcid^
+    assert_equal(hex(out, 0, 32), V2_CLIENT_SECRET)
+    assert_equal(hex(out, 32, 64), V2_SERVER_SECRET)
+    var c = unhex(V2_CLIENT_SECRET)
+    var client = PacketKeys(TLS_AES_128_GCM_SHA256, addr(c), QUIC_V2)
+    var v = unhex(V2_SERVER_SECRET)
+    var server = PacketKeys(TLS_AES_128_GCM_SHA256, addr(v), QUIC_V2)
+    assert_equal(iv_of(client), "91f73e2351d8fa91660e909f")
+    assert_equal(iv_of(server), "dd13c276499c0249d3310652")
+    assert_equal(mask_of(client, "ffe67b6abcdb4298b485dd04de806071"), "94a0c95e80")
+    assert_equal(mask_of(server, "6f05d8a4398c47089698baeea26b91eb"), "4dd92e91ea")
+    var packet = unhex(V2_SERVER_HEADER)
+    var payload = unhex(V2_SERVER_PAYLOAD)
+    for b in payload:
+        packet.append(b)
+    for _ in range(TAG_LEN):
+        packet.append(0)
+    assert_equal(seal_packet(server, packet, 20, 2, 1, len(payload)), len(packet))
+    assert_equal(hex(packet), String(V2_SERVER_PACKET))
+    _ = c^
+    _ = v^
+
+
+def test_v2_retry_integrity_tag() raises:
+    var odcid = unhex(DCID)
+    var retry = unhex("cf6b3343cf0008f067a5502a4262b5746f6b656e")
+    var tag = List[UInt8](length=16, fill=0)
+    assert_true(retry_tag(addr(odcid), len(odcid), addr(retry), len(retry), addr(tag), QUIC_V2))
+    assert_equal(hex(tag), "c8646ce8bfe33952d955543665dcc7b6")
+    _ = odcid^
+    _ = retry^
 
 
 def updated(secret: List[UInt8]) -> String:

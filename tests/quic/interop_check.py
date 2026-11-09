@@ -15,6 +15,7 @@ from aioquic.asyncio import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import StreamDataReceived, StreamReset
+from aioquic.quic.packet import QuicProtocolVersion
 
 
 class Files(QuicConnectionProtocol):
@@ -53,8 +54,8 @@ def make_files(www):
     return want
 
 
-def config(tickets=None):
-    c = QuicConfiguration(is_client=True, alpn_protocols=["hq-interop"], server_name="localhost")
+def config(tickets=None, **kwargs):
+    c = QuicConfiguration(is_client=True, alpn_protocols=["hq-interop"], server_name="localhost", **kwargs)
     c.verify_mode = ssl.CERT_NONE
     return c
 
@@ -94,6 +95,25 @@ async def main(port, www, retry):
         assert got == want["small"], len(got)
         assert client._quic.tls.session_resumed, "not resumed"
         print("ok   resumed with it")
+    v1, v2 = QuicProtocolVersion.VERSION_1, QuicProtocolVersion.VERSION_2
+    direct = config(supported_versions=[v2])
+    async with connect("127.0.0.1", port, configuration=direct, create_protocol=Files) as client:
+        got = await asyncio.wait_for(client.get("/large"), 30)
+        assert got == want["large"], len(got)
+        assert client._quic._version == v2, client._quic._version
+        print("ok   QUIC v2 from the start")
+    switched = config(supported_versions=[v2, v1], original_version=v1)
+    async with connect("127.0.0.1", port, configuration=switched, create_protocol=Files) as client:
+        got = await asyncio.wait_for(client.get("/large"), 30)
+        assert got == want["large"], len(got)
+        assert client._quic._version == v2, client._quic._version
+        print("ok   started in v1, and v2 chosen for it")
+    only_v1 = config(supported_versions=[v1])
+    async with connect("127.0.0.1", port, configuration=only_v1, create_protocol=Files) as client:
+        got = await asyncio.wait_for(client.get("/small"), 5)
+        assert got == want["small"], len(got)
+        assert client._quic._version == v1, client._quic._version
+        print("ok   a client that only speaks v1 stays there")
     print("== all passed")
 
 

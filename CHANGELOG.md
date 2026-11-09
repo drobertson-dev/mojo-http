@@ -79,6 +79,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   and ours), and stateless reset.
 - ECN (RFC 9000 13.4), on Linux: marks counted and reported, ours sent ECT(0) once they're
   shown to get through, and reports of CE treated as congestion.
+- QUIC v2 (RFC 9369), chosen for any client that says it would take it (RFC 9368).
 - HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
   `App`s: synchronous and async handlers, streamed bodies both ways,
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by

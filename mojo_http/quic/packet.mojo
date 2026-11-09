@@ -18,6 +18,9 @@ comptime MAX_CID_LEN = 20
 comptime FORM_LONG = 0x80
 comptime FIXED_BIT = 0x40
 
+comptime QUIC_V2 = 0x6B3343CF
+"""RFC 9369: QUIC v1 under another version number, salt and labels, its long header
+types rotated."""
 comptime INITIAL = 0
 comptime ZERO_RTT = 1
 comptime HANDSHAKE = 2
@@ -163,6 +166,8 @@ def parse_header(packet: Int, n: Int, short_dcid_len: Int, mut h: Header) -> Int
     if (first & FIXED_BIT) == 0:
         return HEADER_INVALID
     h.type = (first >> 4) & 0x03
+    if version == QUIC_V2:
+        h.type = (h.type + 3) & 0x03  # Retry 0, Initial 1, 0-RTT 2, Handshake 3
     if h.type == RETRY:
         if n - at < 16:
             return HEADER_SHORT

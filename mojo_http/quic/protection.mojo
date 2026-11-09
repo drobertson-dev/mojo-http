@@ -36,6 +36,7 @@ from mojo_http.tls.crypto import (
     sha256,
     wipe,
 )
+from .packet import QUIC_V2
 from mojo_http.tls.keys import (
     IV_LEN,
     MAX_HASH,
@@ -58,6 +59,9 @@ TLS_AES_128_GCM_SHA256)."""
 comptime _INITIAL_SALT_V1 = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
 comptime _RETRY_KEY_V1 = "be0c690b9f66575a1d766b54e368c84e"
 comptime _RETRY_NONCE_V1 = "461599d35d632bf2239825bb"
+comptime _INITIAL_SALT_V2 = "0dede3def700a6db819381be6e269dcbf9bd2ed9"
+comptime _RETRY_KEY_V2 = "8fb4b01b56ac48e260fbcbcead7ccc92"
+comptime _RETRY_NONCE_V2 = "d86969bc2d7c6d9990efb04a"
 
 
 @always_inline
@@ -85,14 +89,14 @@ def _unhex(hex: StringSpan, dst: Int):
         _set(dst + i, _nibble(b[2 * i]) * 16 + _nibble(b[2 * i + 1]))
 
 
-def initial_secrets(dcid: Int, dcid_len: Int, client_dst: Int, server_dst: Int) -> Bool:
+def initial_secrets(dcid: Int, dcid_len: Int, client_dst: Int, server_dst: Int, version: Int = QUIC_V1) -> Bool:
     """The client's and the server's Initial secrets (32 bytes each), from
     the Destination Connection ID of the client's first Initial (RFC 9001
-    5.2): HKDF-Extract with QUIC v1's salt, then "client in" and "server
+    5.2): HKDF-Extract with the version's salt, then "client in" and "server
     in"."""
     var salt = Array[UInt8, 20](fill=0)
     var initial = List[UInt8](length=INITIAL_SECRET_LEN, fill=0)  # heap, not stack (C16)
-    _unhex(_INITIAL_SALT_V1, Int(salt.unsafe_ptr()))
+    _unhex(_INITIAL_SALT_V2 if version == QUIC_V2 else _INITIAL_SALT_V1, Int(salt.unsafe_ptr()))
     var ok = hkdf_extract(Int(initial.unsafe_ptr()), sha256(), dcid, dcid_len, Int(salt.unsafe_ptr()), 20) == 32
     var s = suite(TLS_AES_128_GCM_SHA256)
     ok = ok and hkdf_expand_label(client_dst, 32, s, Int(initial.unsafe_ptr()), "client in", 0, 0)
@@ -103,10 +107,10 @@ def initial_secrets(dcid: Int, dcid_len: Int, client_dst: Int, server_dst: Int) 
     return ok
 
 
-def next_secret(cipher: Int, secret: Int, dst: Int) -> Bool:
-    """The secret after a key update (RFC 9001 6.1): "quic ku"."""
+def next_secret(cipher: Int, secret: Int, dst: Int, version: Int = QUIC_V1) -> Bool:
+    """The secret after a key update (RFC 9001 6.1): "quic ku", or v2's "quicv2 ku"."""
     var s = suite(cipher)
-    return s.id != 0 and hkdf_expand_label(dst, s.hash_len, s, secret, "quic ku", 0, 0)
+    return s.id != 0 and hkdf_expand_label(dst, s.hash_len, s, secret, "quicv2 ku" if version == QUIC_V2 else "quic ku", 0, 0)
 
 
 def decode_packet_number(largest: Int, truncated: Int, pn_len: Int) -> Int:
@@ -143,9 +147,9 @@ struct PacketKeys(Movable):
         self.hp_chacha = Array[UInt8, 32](fill=0)
         self.chacha = False
 
-    def __init__(out self, cipher: Int, secret: Int) raises:
-        """Expand "quic key", "quic iv" and "quic hp" from a traffic secret
-        of the TLS cipher suite `cipher` (its hash's length)."""
+    def __init__(out self, cipher: Int, secret: Int, version: Int = QUIC_V1) raises:
+        """Expand "quic key", "quic iv" and "quic hp" (v2: "quicv2 key" and so on) from
+        a traffic secret of the TLS cipher suite `cipher` (its hash's length)."""
         self = PacketKeys()
         var s = suite(cipher)
         var algorithm: Int
@@ -159,9 +163,10 @@ struct PacketKeys(Movable):
             raise Error("QUIC: unsupported cipher suite")
         var key = List[UInt8](length=32, fill=0)  # heap, not stack (C16)
         var hp = List[UInt8](length=32, fill=0)
-        var ok = hkdf_expand_label(Int(key.unsafe_ptr()), s.key_len, s, secret, "quic key", 0, 0)
-        ok = ok and hkdf_expand_label(Int(self.iv.unsafe_ptr()), IV_LEN, s, secret, "quic iv", 0, 0)
-        ok = ok and hkdf_expand_label(Int(hp.unsafe_ptr()), s.key_len, s, secret, "quic hp", 0, 0)
+        var two = version == QUIC_V2
+        var ok = hkdf_expand_label(Int(key.unsafe_ptr()), s.key_len, s, secret, "quicv2 key" if two else "quic key", 0, 0)
+        ok = ok and hkdf_expand_label(Int(self.iv.unsafe_ptr()), IV_LEN, s, secret, "quicv2 iv" if two else "quic iv", 0, 0)
+        ok = ok and hkdf_expand_label(Int(hp.unsafe_ptr()), s.key_len, s, secret, "quicv2 hp" if two else "quic hp", 0, 0)
         if ok:
             self.aead = aead_new(algorithm, Int(key.unsafe_ptr()), s.key_len)
             self.chacha = cipher == TLS_CHACHA20_POLY1305_SHA256
@@ -177,11 +182,11 @@ struct PacketKeys(Movable):
         if not ok or self.aead == 0:
             raise Error("QUIC: key derivation failed")
 
-    def updated(self, cipher: Int, secret: Int) raises -> PacketKeys:
+    def updated(self, cipher: Int, secret: Int, version: Int = QUIC_V1) raises -> PacketKeys:
         """The next key phase's keys (RFC 9001 6): the AEAD key and IV from
         `secret` (`next_secret` of this phase's), the header protection key
         kept, as a key update keeps it."""
-        var k = PacketKeys(cipher, secret)
+        var k = PacketKeys(cipher, secret, version)
         k.hp_aes = self.hp_aes.copy()
         k.hp_chacha = self.hp_chacha.copy()
         return k^
@@ -293,7 +298,7 @@ struct PacketKeys(Movable):
         return n
 
 
-def retry_tag(odcid: Int, odcid_len: Int, retry: Int, retry_len: Int, dst: Int) -> Bool:
+def retry_tag(odcid: Int, odcid_len: Int, retry: Int, retry_len: Int, dst: Int, version: Int = QUIC_V1) -> Bool:
     """The 16-byte Retry Integrity Tag (RFC 9001 5.8) for the Retry packet
     at `retry` (`retry_len` bytes, without its tag), answering a client
     whose first Destination Connection ID was `odcid`."""
@@ -305,8 +310,8 @@ def retry_tag(odcid: Int, odcid_len: Int, retry: Int, retry_len: Int, dst: Int) 
         pseudo.append(UInt8(_byte(retry + i)))
     var key = Array[UInt8, 16](fill=0)
     var nonce = Array[UInt8, IV_LEN](fill=0)
-    _unhex(_RETRY_KEY_V1, Int(key.unsafe_ptr()))
-    _unhex(_RETRY_NONCE_V1, Int(nonce.unsafe_ptr()))
+    _unhex(_RETRY_KEY_V2 if version == QUIC_V2 else _RETRY_KEY_V1, Int(key.unsafe_ptr()))
+    _unhex(_RETRY_NONCE_V2 if version == QUIC_V2 else _RETRY_NONCE_V1, Int(nonce.unsafe_ptr()))
     var ctx = aead_new(aead_aes_128_gcm(), Int(key.unsafe_ptr()), 16)
     var n = -1
     if ctx != 0:

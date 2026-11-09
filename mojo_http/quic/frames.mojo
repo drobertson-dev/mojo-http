@@ -76,6 +76,8 @@ comptime CRYPTO_BUFFER_EXCEEDED = 0x0D
 comptime KEY_UPDATE_ERROR = 0x0E
 comptime AEAD_LIMIT_REACHED = 0x0F
 comptime NO_VIABLE_PATH = 0x10
+comptime VERSION_NEGOTIATION_ERROR = 0x11
+"""RFC 9368."""
 comptime CRYPTO_ERROR = 0x0100
 """Plus the TLS alert (0x0100-0x01ff)."""
 

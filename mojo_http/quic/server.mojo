@@ -11,7 +11,7 @@ for a datagram, the next deadline, the application's tasks returning
 (`joining`), or a `wake` (a handler wrote to a stream).
 
 A client's first Initial must come in a datagram of at least 1200 bytes
-(RFC 9000 14.1), and only QUIC v1 is spoken: a datagram that large in another
+(RFC 9000 14.1), and QUIC v1 and v2 are spoken: a datagram that large in another
 version gets a Version Negotiation packet.
 
 Several workers share the port (SO_REUSEPORT), and the first two bytes of every
@@ -61,7 +61,7 @@ from mojo_http.tls.crypto import hmac, random_bytes, sha256
 
 from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, QuicConn
 from .frames import RESET_TOKEN_LEN
-from .packet import FORM_LONG, HEADER_OK, INITIAL, Header, parse_header
+from .packet import FORM_LONG, HEADER_OK, INITIAL, QUIC_V2, Header, parse_header
 from .protection import QUIC_V1, TAG_LEN, retry_tag
 from .token import TOKEN_BAD_RETRY, TOKEN_KEY_LEN, TOKEN_NEW, TOKEN_RETRY, TokenKey, make_token, open_token
 
@@ -258,7 +258,7 @@ struct QuicServer(Movable):
         var first = _byte(data)
         if (first & FORM_LONG) != 0 and n >= 6:
             var version = (_byte(data + 1) << 24) | (_byte(data + 2) << 16) | (_byte(data + 3) << 8) | _byte(data + 4)
-            if version != QUIC_V1:
+            if version != QUIC_V1 and version != QUIC_V2:
                 if version != 0 and n >= MIN_INITIAL_DATAGRAM and not self.draining:
                     self._version_negotiation(data, n, peer)
                 return
@@ -318,7 +318,7 @@ struct QuicServer(Movable):
         for i in range(dcid_len):
             out[unsafe_offset=at + i] = UInt8(_byte(data + 6 + i))
         at += dcid_len
-        for version in [QUIC_V1, _GREASE_VERSION]:
+        for version in [QUIC_V1, QUIC_V2, _GREASE_VERSION]:
             for shift in [24, 16, 8, 0]:
                 out[unsafe_offset=at] = UInt8((version >> shift) & 0xFF)
                 at += 1
@@ -396,11 +396,10 @@ struct QuicServer(Movable):
             return
         var out = self.send_buf.unsafe_ptr()
         var at = 0
-        out[unsafe_offset=at] = 0xF0  # long header, fixed bit, Retry; the four unused bits 0
-        out[unsafe_offset=at + 1] = 0
-        out[unsafe_offset=at + 2] = 0
-        out[unsafe_offset=at + 3] = 0
-        out[unsafe_offset=at + 4] = 1  # QUIC v1
+        # Long header, fixed bit, Retry (v2's type is 0); the four unused bits 0.
+        out[unsafe_offset=at] = 0xC0 if h.version == QUIC_V2 else 0xF0
+        for i in range(4):
+            out[unsafe_offset=at + 1 + i] = UInt8((h.version >> (24 - 8 * i)) & 0xFF)
         at += 5
         out[unsafe_offset=at] = UInt8(h.scid_len)  # to the client's Source Connection ID
         at += 1
@@ -416,7 +415,7 @@ struct QuicServer(Movable):
             out[unsafe_offset=at + i] = self.token[i]
         at += len(self.token)
         var base = Int(out)
-        if not retry_tag(Int(odcid.unsafe_ptr()), len(odcid), base, at, base + at):
+        if not retry_tag(Int(odcid.unsafe_ptr()), len(odcid), base, at, base + at, h.version):
             return
         _ = self.sock.send_to(base, at + TAG_LEN, peer)
         _ = odcid^
@@ -437,7 +436,7 @@ struct QuicServer(Movable):
         var from_ = List[UInt8](capacity=PEER_SIZE)
         for i in range(PEER_SIZE):
             from_.append(UInt8(_byte(peer + i)))
-        var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated, token)
+        var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated, token, h.version)
         if conn == 0:
             return 0
         var c = ConnPtr(unsafe_from_address=conn)
@@ -626,10 +625,11 @@ def _new_conn(
     retry_odcid: List[UInt8],
     validated: Bool,
     reset_token: List[UInt8],
+    version: Int,
 ) -> Int:
     """A connection on the heap: its address, or 0."""
     try:
-        var c = QuicConn(config, scid, odcid, client, peer, now, retry_odcid, validated, reset_token)
+        var c = QuicConn(config, scid, odcid, client, peer, now, retry_odcid, validated, reset_token, version)
         var mem = alloc(Layout[QuicConn].single())
         mem.unsafe_ptr().unsafe_write(c^)
         return Int(mem^.unsafe_leak())

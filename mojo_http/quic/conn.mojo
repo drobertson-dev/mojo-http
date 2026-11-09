@@ -62,6 +62,10 @@ ECT(0), 1-RTT only: the first ten until an acknowledgment shows the marks gettin
 all from then on; a client that doesn't report them, or reports fewer than it should,
 gets no more (`_ecn_feedback`). Its reports of CE count as congestion.
 
+QUIC v2 (RFC 9369), and choosing it (RFC 9368): a client that says it would take v2 gets
+it, whichever it started in; it may go on sending Initials in the version it started in
+until it sees ours (`_settle_version`).
+
 Not yet: 0-RTT.
 """
 
@@ -124,6 +128,7 @@ from .frames import (
     STREAMS_BLOCKED_BIDI,
     STREAMS_BLOCKED_UNI,
     TRANSPORT_PARAMETER_ERROR,
+    VERSION_NEGOTIATION_ERROR,
     frame_allowed,
     next_ack_range,
     read_frame,
@@ -139,6 +144,7 @@ from .packet import (
     put_varint,
     varint_size,
 )
+from .packet import QUIC_V2
 from .params import TransportParams, read_params, write_params
 from std.sys import get_defined_int
 
@@ -287,6 +293,37 @@ def _level_of(packet_type: Int) -> Int:
     return -1
 
 
+def _version_at(addr: Int) -> Int:
+    return (_byte(addr) << 24) | (_byte(addr + 1) << 16) | (_byte(addr + 2) << 8) | _byte(addr + 3)
+
+
+def _set_version(addr: Int, version: Int):
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
+    for i in range(4):
+        p[unsafe_offset=i] = UInt8((version >> (24 - 8 * i)) & 0xFF)
+
+
+def _chosen_version(info: List[UInt8], current: Int) -> Int:
+    """The version to use with a client whose version_information is `info` (empty if
+    it sent none), in `current` now: v2 if it says it would take it."""
+    var i = 4
+    while i + 4 <= len(info):
+        if _version_at(Int(info.unsafe_ptr()) + i) == QUIC_V2:
+            return QUIC_V2
+        i += 4
+    return current
+
+
+def _choose_version(peer: Int, peer_len: Int, ours: Int, ours_len: Int):
+    """`quic_session`'s hook: our version_information names the version chosen, and it's
+    the last of our parameters, whose last eight bytes are the versions we'd use."""
+    var theirs = TransportParams()
+    if read_params(peer, peer_len, True, theirs) != 0:
+        return  # `_settle_version` closes the connection
+    var at = ours + ours_len - 12
+    _set_version(at, _chosen_version(theirs.version_information, _version_at(at)))
+
+
 def _put_var(mut b: ByteBuf, v: Int):
     b.reserve(8)
     b.commit(put_varint(b.write_ptr(), v))
@@ -418,6 +455,12 @@ struct QuicConn(Movable):
     """The Destination Connection ID of the client's first Initial."""
     var peer: List[UInt8]
     """The client's address (a SockAddrIn6)."""
+    var version: Int
+    """The version we send in: the client's first Initial's, until `_settle_version`."""
+    var first_version: Int
+    var rx_first: PacketKeys
+    """Receive keys for Initials in the client's first version, if we chose another."""
+    var version_settled: Bool
     var rx: List[PacketKeys]
     var tx: List[PacketKeys]
     var recovery: Recovery
@@ -576,6 +619,7 @@ struct QuicConn(Movable):
         retry_odcid: List[UInt8] = List[UInt8](),
         validated: Bool = False,
         reset_token: List[UInt8] = List[UInt8](),
+        version: Int = QUIC_V1,
     ) raises:
         """`odcid` is the Destination Connection ID of the client's Initial
         (its keys come from it); after a Retry (`retry_odcid` not empty,
@@ -584,6 +628,10 @@ struct QuicConn(Movable):
         client's address (RFC 9000 8.1), so no amplification limit.
         `reset_token`: the stateless reset token of `scid`."""
         self.state = STATE_HANDSHAKE
+        self.version = version
+        self.first_version = version
+        self.rx_first = PacketKeys()
+        self.version_settled = False
         self.scid = scid.copy()
         self.dcid = client_scid.copy()
         self.odcid = odcid.copy()
@@ -694,10 +742,10 @@ struct QuicConn(Movable):
         self.pmtu_sending = False
         # Initial keys, and the TLS session with our transport parameters.
         var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
-        if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32):
+        if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32, version):
             raise Error("QUIC: Initial secrets")
-        self.rx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
-        self.tx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()) + 32)
+        self.rx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()), version)
+        self.tx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()) + 32, version)
         _ = secrets^
         var ours = TransportParams()
         if len(retry_odcid) > 0:
@@ -718,9 +766,13 @@ struct QuicConn(Movable):
         ours.initial_max_streams_uni = MAX_UNI_STREAMS
         ours.active_connection_id_limit = _PEER_CIDS
         ours.reset_token = reset_token.copy()
+        ours.version_information = List[UInt8](length=12, fill=0)
+        _set_version(Int(ours.version_information.unsafe_ptr()), version)
+        _set_version(Int(ours.version_information.unsafe_ptr()) + 4, QUIC_V2)
+        _set_version(Int(ours.version_information.unsafe_ptr()) + 8, QUIC_V1)
         var wire = List[UInt8]()
         write_params(ours, wire)
-        self.tls = quic_session(config, Int(wire.unsafe_ptr()), len(wire))
+        self.tls = quic_session(config, Int(wire.unsafe_ptr()), len(wire), _choose_version)
         _ = wire^
         if self.tls == 0:
             raise Error("QUIC: no TLS configuration")
@@ -770,7 +822,9 @@ struct QuicConn(Movable):
             var level = _level_of(h.type)
             if level < 0:
                 continue  # 0-RTT (not accepted), Retry, Version Negotiation
-            if h.version != 0 and h.version != QUIC_V1 and h.type != ONE_RTT:
+            # An Initial may still be in the version the client started in.
+            var first = level == QUIC_INITIAL and h.version != self.version
+            if h.type != ONE_RTT and h.version != self.version and not (first and self.rx_first.ready()):
                 continue
             if not self.rx[level].ready():
                 continue  # keys not there yet, or already dropped
@@ -782,6 +836,8 @@ struct QuicConn(Movable):
             var plen: Int
             if level == QUIC_APP:
                 plen = self._open_app(packet, h.end, h.pn_offset, largest, pn, header_len, now)
+            elif first:
+                plen = self.rx_first.open(packet, h.end, h.pn_offset, largest, pn, header_len)
             else:
                 plen = self.rx[level].open(packet, h.end, h.pn_offset, largest, pn, header_len)
             if plen < 0:
@@ -853,10 +909,10 @@ struct QuicConn(Movable):
         self.phase_first_pn = pn
         for i in range(MAX_HASH):
             self.secret_c[i] = self.secret_c_next[i]
-        if not next_secret(self.app_cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr())):
+        if not next_secret(self.app_cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr()), self.version):
             return False
         try:
-            self.rx_next = self.rx[QUIC_APP].updated(self.app_cipher, Int(self.secret_c_next.unsafe_ptr()))
+            self.rx_next = self.rx[QUIC_APP].updated(self.app_cipher, Int(self.secret_c_next.unsafe_ptr()), self.version)
         except:
             return False
         if self.tx_phase != self.rx_phase:
@@ -866,10 +922,10 @@ struct QuicConn(Movable):
     def _tx_advance(mut self) -> Bool:
         """Our send keys to the next phase (answering the client's update,
         or starting one: `_maybe_update`)."""
-        if not next_secret(self.app_cipher, Int(self.secret_s.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())):
+        if not next_secret(self.app_cipher, Int(self.secret_s.unsafe_ptr()), Int(self.secret_s.unsafe_ptr()), self.version):
             return False
         try:
-            self.tx[QUIC_APP] = self.tx[QUIC_APP].updated(self.app_cipher, Int(self.secret_s.unsafe_ptr()))
+            self.tx[QUIC_APP] = self.tx[QUIC_APP].updated(self.app_cipher, Int(self.secret_s.unsafe_ptr()), self.version)
         except:
             return False
         self.tx_phase ^= 1
@@ -1059,25 +1115,28 @@ struct QuicConn(Movable):
     def _after_tls(mut self, now: Int) -> Int:
         """Take what the TLS session made: keys, our handshake bytes, the
         client's transport parameters, the handshake's end."""
+        var settled = self._settle_version()
+        if settled != 0:
+            return settled
         var cipher = quic_cipher(self.tls)
         if not self.tx[QUIC_HANDSHAKE].ready() and not self.handshake_done:
             if quic_secrets(self.tls, QUIC_HANDSHAKE, Int(self.secret_c.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())) > 0:
                 try:
-                    self.rx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()))
-                    self.tx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()))
+                    self.rx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()), self.version)
+                    self.tx[QUIC_HANDSHAKE] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()), self.version)
                 except:
                     return CRYPTO_ERROR + 80
         if not self.tx[QUIC_APP].ready():
             if quic_secrets(self.tls, QUIC_APP, Int(self.secret_c.unsafe_ptr()), Int(self.secret_s.unsafe_ptr())) > 0:
                 try:
-                    self.rx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()))
-                    self.tx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()))
+                    self.rx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_c.unsafe_ptr()), self.version)
+                    self.tx[QUIC_APP] = PacketKeys(cipher, Int(self.secret_s.unsafe_ptr()), self.version)
                     # The next phase's receive keys, ready for the client's
                     # first update (RFC 9001 6.3).
                     self.app_cipher = cipher
-                    if not next_secret(cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr())):
+                    if not next_secret(cipher, Int(self.secret_c.unsafe_ptr()), Int(self.secret_c_next.unsafe_ptr()), self.version):
                         return CRYPTO_ERROR + 80
-                    self.rx_next = self.rx[QUIC_APP].updated(cipher, Int(self.secret_c_next.unsafe_ptr()))
+                    self.rx_next = self.rx[QUIC_APP].updated(cipher, Int(self.secret_c_next.unsafe_ptr()), self.version)
                 except:
                     return CRYPTO_ERROR + 80
         for level in range(3):
@@ -1113,7 +1172,44 @@ struct QuicConn(Movable):
             self._drop_keys(QUIC_HANDSHAKE)
         return 0
 
+    def _settle_version(mut self) -> Int:
+        """Once the client's transport parameters are in, before anything of ours goes
+        out: the version we'll use, as `_choose_version` told it. 0, or the error to
+        close with."""
+        if self.version_settled:
+            return 0
+        var wire = quic_peer_params(self.tls)
+        if len(wire) == 0:
+            return 0
+        self.version_settled = True
+        var theirs = TransportParams()
+        var code = read_params(Int(wire.unsafe_ptr()), len(wire), True, theirs)
+        _ = wire^
+        if code != 0:
+            return code
+        var info = theirs.version_information.copy()
+        if len(info) > 0 and _version_at(Int(info.unsafe_ptr())) != self.first_version:
+            return VERSION_NEGOTIATION_ERROR  # not the version it's using
+        var chosen = _chosen_version(info, self.version)
+        if chosen == self.version:
+            return 0
+        var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
+        if not initial_secrets(Int(self.odcid.unsafe_ptr()), len(self.odcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32, chosen):
+            return CRYPTO_ERROR + 80
+        try:
+            var rx_new = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()), chosen)
+            swap(rx_new, self.rx[QUIC_INITIAL])
+            self.rx_first = rx_new^
+            self.tx[QUIC_INITIAL] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()) + 32, chosen)
+        except:
+            return CRYPTO_ERROR + 80
+        _ = secrets^
+        self.version = chosen
+        return 0
+
     def _drop_keys(mut self, level: Int):
+        if level == QUIC_INITIAL:
+            self.rx_first = PacketKeys()
         self.rx[level] = PacketKeys()
         self.tx[level] = PacketKeys()
         self.recovery.discard_space(_space(level))
@@ -1847,11 +1943,10 @@ struct QuicConn(Movable):
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
         if long:
             var kind = 0 if level == QUIC_INITIAL else 2
+            if self.version == QUIC_V2:
+                kind += 1  # Initial 1, Handshake 3
             p[unsafe_offset=0] = UInt8(0xC0 | (kind << 4) | (pn_len - 1))
-            p[unsafe_offset=1] = 0
-            p[unsafe_offset=2] = 0
-            p[unsafe_offset=3] = 0
-            p[unsafe_offset=4] = 1
+            _set_version(dst + 1, self.version)
             p[unsafe_offset=5] = UInt8(len(self.dcid))
             _copy(dst + 6, Int(self.dcid.unsafe_ptr()), len(self.dcid))
             var at = 6 + len(self.dcid)

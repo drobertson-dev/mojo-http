@@ -484,6 +484,10 @@ struct TlsConn(Movable):
     Handshake, 1-RTT (QUIC_INITIAL...)."""
     var quic_params: List[UInt8]
     """Over QUIC, our transport parameters (EncryptedExtensions)."""
+    var quic_params_hook: def(Int, Int, Int, Int) thin -> None
+    """Over QUIC, called with the client's transport parameters and ours once the
+    former are known and before the latter are sent (the address and length of each),
+    for what ours say that depends on theirs."""
     var peer_params: List[UInt8]
     """Over QUIC, the client's transport parameters, as sent."""
     var server_hs: Array[UInt8, MAX_HASH]
@@ -545,6 +549,7 @@ struct TlsConn(Movable):
         self.quic = False
         self.quic_out = List[ByteBuf]()
         self.quic_params = List[UInt8]()
+        self.quic_params_hook = _no_params_hook
         self.peer_params = List[UInt8]()
         self.server_hs = Array[UInt8, MAX_HASH](fill=0)
         self.cert = 0
@@ -854,6 +859,9 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         t[].peer_params.clear()
         for i in range(ch.quic_params_len):
             t[].peer_params.append(UInt8(_byte(msg + ch.quic_params_off + i)))
+        t[].quic_params_hook(
+            Int(t[].peer_params.unsafe_ptr()), len(t[].peer_params), Int(t[].quic_params.unsafe_ptr()), len(t[].quic_params)
+        )
 
     # Key exchange and ServerHello (plaintext, then compatibility CCS).
     var share = Int(sc[].share.unsafe_ptr())
@@ -1742,10 +1750,16 @@ comptime QUIC_APP = 2
 (QUIC's 0-RTT level carries no handshake data)."""
 
 
-def quic_session(config: Int, params: Int, params_len: Int) -> Int:
+def _no_params_hook(peer: Int, peer_len: Int, ours: Int, ours_len: Int):
+    pass
+
+
+def quic_session(
+    config: Int, params: Int, params_len: Int, hook: def(Int, Int, Int, Int) thin -> None = _no_params_hook
+) -> Int:
     """A server session for one QUIC connection, sending our transport
-    parameters (the `params_len` bytes at `params`): its address, for the
-    `quic_*` and `tls_*` functions and `quic_free`; or 0."""
+    parameters (the `params_len` bytes at `params`, which `hook` may change): its
+    address, for the `quic_*` and `tls_*` functions and `quic_free`; or 0."""
     if config == 0:
         return 0
     var mem = alloc(Layout[TlsConn].single())
@@ -1753,6 +1767,7 @@ def quic_session(config: Int, params: Int, params_len: Int) -> Int:
     var state = Int(mem^.unsafe_leak())
     var t = _tls(state)
     t[].quic = True
+    t[].quic_params_hook = hook
     for _ in range(3):
         t[].quic_out.append(ByteBuf(1024))
     for i in range(params_len):

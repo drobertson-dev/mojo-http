@@ -197,8 +197,9 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
 - **Packets:** protection and header protection on AWS-LC (checked byte for
   byte against RFC 9001's Appendix A), coalesced packets, packet numbers in
   their spaces, duplicates dropped, a client's first Initial only in a
-  datagram of 1200 bytes or more, QUIC v1 only; a datagram that large in
-  another version gets a Version Negotiation packet.
+  datagram of 1200 bytes or more. QUIC v1 and v2 (RFC 9369); a datagram that large
+  in another version gets a Version Negotiation packet. A client that says it would
+  take v2 (RFC 9368's `version_information`) gets it, whichever it started in.
 - **The handshake:** this server's TLS 1.3 over QUIC (no records, no
   ChangeCipherSpec or KeyUpdate; ALPN and the client's transport parameters
   required), its keys installed level by level, HANDSHAKE_DONE; Initial
@@ -277,7 +278,7 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
   marks getting through; a client that doesn't report them, or reports too few, gets no
   more. More packets reported CE count as a congestion event. A new address tests again.
 
-**Not implemented:** 0-RTT, QUIC v2, a preferred address, GSO-like batching on macOS.
+**Not implemented:** 0-RTT, a preferred address, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
 stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
@@ -292,7 +293,8 @@ raise); a graceful shutdown with a request in flight; then a
 server with `h3_retry`: a Retry before the first connection, none with a
 token back, one for a forged token, and no connection for a forged Retry
 token; then the QUIC Interop Runner's server (`tests/quic/interop`) over HTTP/0.9:
-files, Retry, a resumed session; through a relay playing a NAT, a client rebound to
+files, Retry, a resumed session, QUIC v2 from the start and chosen for a client that
+started in v1; through a relay playing a NAT, a client rebound to
 new ports during a transfer, with one worker and with four on one port, one that moves
 with a new connection ID, Version Negotiation, stateless reset and ECN marks both ways),
 and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
