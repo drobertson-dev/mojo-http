@@ -272,6 +272,18 @@ struct _Slot(ImplicitlyCopyable, Movable):
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
 
 
+@fieldwise_init
+struct _Payload(ImplicitlyCopyable, TrivialRegisterPassable):
+    """A DATA payload that stays in its cached file (`H2.ext`)."""
+
+    var at: Int
+    """Its position in `out`'s byte stream (`out_gone` counts)."""
+    var addr: Int
+    var n: Int
+    var block: Int
+    """The block it holds a reference to."""
+
+
 struct H2(Movable):
     var conn: Int
     var ex: Int
@@ -364,14 +376,12 @@ struct H2(Movable):
     """The size of the output buffer's last batch when it was sent."""
     var sent: Int
     """Bytes of output written to the transport so far."""
-    var ext: List[Int]
+    var ext: List[_Payload]
     """Over TLS: DATA payloads that stay in their cached file rather than
-    being copied into `out` (`_schedule`), in output order, four Ints each:
-    the payload's position in `out`'s byte stream (`out_gone` counts),
-    address, length, and the block it holds a reference to. `_flush`
-    seals records from `out` and these together (`send_pieces`)."""
+    being copied into `out` (`_schedule`), in output order. `_flush` seals
+    records from `out` and these together (`send_pieces`)."""
     var ext_head: Int
-    """The first of `ext` still to go (4 Ints each), and how much of it has."""
+    """The first of `ext` still to go, and how much of it has."""
     var ext_off: Int
     var ext_bytes: Int
     """Bytes in `ext` still to go."""
@@ -399,7 +409,7 @@ struct H2(Movable):
         self.free_slots = List[Int]()
         self.out_batch = 0
         self.sent = 0
-        self.ext = List[Int]()
+        self.ext = List[_Payload]()
         self.ext_head = 0
         self.ext_off = 0
         self.ext_bytes = 0
@@ -1921,18 +1931,15 @@ def _ext_add(h: H2Ptr, addr: Int, n: Int, block: Int):
     """A DATA payload of `n` bytes at `addr` (in `block`, retained) goes
     after what's in `out` now, from where it is."""
     shared_retain(block)
-    h[].ext.append(h[].out_gone + _c(h)[].out.readable())
-    h[].ext.append(addr)
-    h[].ext.append(n)
-    h[].ext.append(block)
+    h[].ext.append(_Payload(h[].out_gone + _c(h)[].out.readable(), addr, n, block))
     h[].ext_bytes += n
 
 
 def _ext_clear(h: H2Ptr):
     var k = h[].ext_head
     while k < len(h[].ext):
-        shared_release(h[].ext[k + 3])
-        k += 4
+        shared_release(h[].ext[k].block)
+        k += 1
     h[].ext.clear()
     h[].ext_head = 0
     h[].ext_off = 0
@@ -1941,6 +1948,65 @@ def _ext_clear(h: H2Ptr):
 
 comptime _MAX_PIECES = 32
 """Pieces in one record at most (`_flush_pieces`)."""
+
+
+@always_inline
+def _piece(h: H2Ptr, addr: Int, n: Int):
+    h[].pieces.append(addr)
+    h[].pieces.append(n)
+
+
+@always_inline
+def _gather_record(h: H2Ptr, room: Int, mut used: Int, mut k: Int, mut eo: Int) -> Int:
+    """List one record's pieces, up to `room` bytes, in output order: `out`'s
+    bytes up to the next payload, then the payload. Its length; `used` of
+    `out`'s bytes went in, and the payloads up to `k`, plus `eo` of that one."""
+    var c = _c(h)
+    var total = 0
+    var avail = c[].out.readable()
+    while total < room and len(h[].pieces) < 2 * _MAX_PIECES:
+        var before: Int
+        if k < len(h[].ext):
+            before = h[].ext[k].at - (h[].out_gone + used)
+        else:
+            before = avail - used
+            if before == 0:
+                break
+        if before > 0:
+            var take = min(before, room - total)
+            _piece(h, c[].out.read_ptr() + used, take)
+            used += take
+            total += take
+            continue
+        var left = h[].ext[k].n - eo
+        var take = min(left, room - total)
+        _piece(h, h[].ext[k].addr + eo, take)
+        total += take
+        if take == left:
+            k += 1
+            eo = 0
+        else:
+            eo += take
+    return total
+
+
+@always_inline
+def _record_taken(h: H2Ptr, used: Int, k: Int, eo: Int, total: Int):
+    """The transport has the record: what went into it is gone."""
+    var c = _c(h)
+    c[].out.consume(used)
+    h[].out_gone += used
+    var j = h[].ext_head
+    while j < k:
+        h[].ext_bytes -= h[].ext[j].n - (h[].ext_off if j == h[].ext_head else 0)
+        shared_release(h[].ext[j].block)
+        j += 1
+    if k < len(h[].ext):
+        h[].ext_bytes -= eo - (h[].ext_off if k == h[].ext_head else 0)
+    h[].ext_head = k
+    h[].ext_off = eo
+    h[].sent += total
+    h[].write_since = -1
 
 
 def _flush_pieces(h: H2Ptr) -> Int:
@@ -1953,54 +2019,15 @@ def _flush_pieces(h: H2Ptr) -> Int:
     var room = c[].tx.record_room(c[].tx_state)
     while h[].ext_head < len(h[].ext):
         h[].pieces.clear()
-        var total = 0
-        var used = 0  # of `out`'s bytes, into this record
+        var used = 0
         var k = h[].ext_head
         var eo = h[].ext_off
-        var avail = c[].out.readable()
-        while total < room and len(h[].pieces) < 2 * _MAX_PIECES:
-            var before: Int
-            if k < len(h[].ext):
-                before = h[].ext[k] - (h[].out_gone + used)
-            else:
-                before = avail - used
-                if before == 0:
-                    break
-            if before > 0:
-                var take = min(before, room - total)
-                h[].pieces.append(c[].out.read_ptr() + used)
-                h[].pieces.append(take)
-                used += take
-                total += take
-                continue
-            var left = h[].ext[k + 2] - eo
-            var take = min(left, room - total)
-            h[].pieces.append(h[].ext[k + 1] + eo)
-            h[].pieces.append(take)
-            total += take
-            if take == left:
-                k += 4
-                eo = 0
-            else:
-                eo += take
+        var total = _gather_record(h, room, used, k, eo)
         var r = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
         if r < 0:
             _written(h)
             return r
-        # The record is taken: what went into it is gone.
-        c[].out.consume(used)
-        h[].out_gone += used
-        var j = h[].ext_head
-        while j < k:
-            h[].ext_bytes -= h[].ext[j + 2] - (h[].ext_off if j == h[].ext_head else 0)
-            shared_release(h[].ext[j + 3])
-            j += 4
-        if k < len(h[].ext):
-            h[].ext_bytes -= eo - (h[].ext_off if k == h[].ext_head else 0)
-        h[].ext_head = k
-        h[].ext_off = eo
-        h[].sent += total
-        h[].write_since = -1
+        _record_taken(h, used, k, eo, total)
     h[].ext.clear()
     h[].ext_head = 0
     h[].ext_off = 0
@@ -2112,6 +2139,111 @@ def _reap(h: H2Ptr) -> Bool:
     return progress
 
 
+@always_inline
+def _ends_stream(s: SlotPtr, sc: ConnPtr, m: Int, pending: Int) -> Bool:
+    """Whether `m` of a file body's `pending` bytes are all the stream has left."""
+    return s[].end_pending and m == pending and sc[].resp_body.readable() == 0
+
+
+@always_inline
+def _data_flags(s: SlotPtr, sc: ConnPtr, last: Bool) -> Int:
+    return FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0
+
+
+@always_inline
+def _file_frame(h: H2Ptr, s: SlotPtr, sc: ConnPtr, buf: Pointer[ByteBuf, MutUntrackedOrigin], var m: Int, pending: Int) -> Int:
+    """A DATA frame of up to `m` bytes of a file body: the bytes it took, or
+    0 or less when the file ended early or failed."""
+    if s[].mem_block != 0 and _c(h)[].tls != 0 and m >= _EXT_MIN:
+        # Over TLS: the header here, the payload left where it is
+        # (`ext`), sealed straight from the cached file at `_flush`.
+        append_frame_header(buf[], m, DATA, _data_flags(s, sc, _ends_stream(s, sc, m, pending)), s[].id)
+        _ext_add(h, shared_bytes(s[].mem_block) + s[].file_off, m, s[].mem_block)
+    else:
+        # Read the frame's payload straight into the output, after
+        # room for its header, then write the header for what came.
+        buf[].reserve(9 + m)
+        if s[].mem_block != 0:
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=buf[].write_ptr() + 9),
+                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=shared_bytes(s[].mem_block) + s[].file_off),
+                count=m,
+            )
+        else:
+            m = pread(s[].file_fd, buf[].write_ptr() + 9, m, s[].file_off)
+            if m <= 0:
+                return m
+        append_frame_header(buf[], m, DATA, _data_flags(s, sc, _ends_stream(s, sc, m, pending)), s[].id)
+        buf[].commit(m)
+    s[].file_off += m
+    s[].file_left -= m
+    if s[].file_left == 0:
+        _drop_file(s)
+    return m
+
+
+@always_inline
+def _frame_sent(h: H2Ptr, i: Int, s: SlotPtr, sc: ConnPtr, last: Bool):
+    """After a stream's DATA frame: its end, or wake whoever waits for room."""
+    if last:
+        if _has_trailers(s, sc):
+            _send_trailers(h, s[].id, sc)
+        _close_slot(h, i)
+    elif sc[].ws != 0:
+        # A WebSocket's sender waits for room, its reader (maybe)
+        # for the window held back while its output was full.
+        if sc[].resp_body.readable() < _STREAM_BUF // 2:
+            _wake_ws_sender(h, s)
+            _ws_grant(h, s, sc)
+    elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
+        _wake_waiter(h, s)
+
+
+@always_inline
+def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]) -> Bool:
+    """One stream's turn: a DATA frame within the windows, or its end.
+    Whether anything went out."""
+    var s = _slot(h, i)
+    if s[].state == _FREE or s[].state == _ZOMBIE or not s[].head_sent:
+        return False
+    var sc = _conn(s[].ctx)
+    # A file body (`h2_file_send`) goes before the queued bytes,
+    # which were all queued after it.
+    var from_file = s[].file_left > 0
+    var pending = s[].file_left if from_file else sc[].resp_body.readable()
+    if pending == 0:
+        if not s[].end_pending:
+            return False
+        if _has_trailers(s, sc):
+            _send_trailers(h, s[].id, sc)
+        else:
+            append_frame_header(buf[], 0, DATA, FLAG_END_STREAM, s[].id)
+        _close_slot(h, i)
+        return True
+    var m = min(pending, h[].peer_max_frame, s[].send_window, h[].send_window)
+    if m <= 0:
+        if s[].deadline < 0:
+            s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
+        return False
+    var last: Bool
+    if from_file:
+        m = _file_frame(h, s, sc, buf, m, pending)
+        if m <= 0:
+            _abort(h, i, INTERNAL_ERROR)  # the file ended early or failed
+            return True
+        last = _ends_stream(s, sc, m, pending)
+    else:
+        last = s[].end_pending and m == pending
+        append_frame_header(buf[], m, DATA, _data_flags(s, sc, last), s[].id)
+        buf[].append(sc[].resp_body.read_ptr(), m)
+        sc[].resp_body.consume(m)
+    s[].send_window -= m
+    h[].send_window -= m
+    s[].deadline = -1
+    _frame_sent(h, i, s, sc, last)
+    return True
+
+
 def _schedule(h: H2Ptr) -> Bool:
     """Move pending bodies into DATA frames, a frame per stream per round,
     within the flow-control windows, until the output buffer fills."""
@@ -2127,86 +2259,8 @@ def _schedule(h: H2Ptr) -> Bool:
             if out[].readable() + h[].ext_bytes >= _COALESCE:
                 full = True
                 break
-            var i = h[].active[(h[].rr + k) % n]
-            var s = _slot(h, i)
-            if s[].state == _FREE or s[].state == _ZOMBIE or not s[].head_sent:
-                continue
-            var sc = _conn(s[].ctx)
-            # A file body (`h2_file_send`) goes before the queued bytes,
-            # which were all queued after it.
-            var from_file = s[].file_left > 0
-            var pending = s[].file_left if from_file else sc[].resp_body.readable()
-            if pending == 0:
-                if s[].end_pending:
-                    if _has_trailers(s, sc):
-                        _send_trailers(h, s[].id, sc)
-                    else:
-                        append_frame_header(out[], 0, DATA, FLAG_END_STREAM, s[].id)
-                    _close_slot(h, i)
-                    sent = True
-                continue
-            var m = min(pending, h[].peer_max_frame, s[].send_window, h[].send_window)
-            if m <= 0:
-                if s[].deadline < 0:
-                    s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
-                continue
-            var last: Bool
-            if from_file and s[].mem_block != 0 and _c(h)[].tls != 0 and m >= _EXT_MIN:
-                # Over TLS: the header here, the payload left where it is
-                # (`ext`), sealed straight from the cached file at `_flush`.
-                last = s[].end_pending and m == pending and sc[].resp_body.readable() == 0
-                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
-                _ext_add(h, shared_bytes(s[].mem_block) + s[].file_off, m, s[].mem_block)
-                s[].file_off += m
-                s[].file_left -= m
-                if s[].file_left == 0:
-                    _drop_file(s)
-            elif from_file:
-                # Read the frame's payload straight into the output, after
-                # room for its header, then write the header for what came.
-                out[].reserve(9 + m)
-                var got = m
-                if s[].mem_block != 0:
-                    unsafe_memcpy(
-                        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=out[].write_ptr() + 9),
-                        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=shared_bytes(s[].mem_block) + s[].file_off),
-                        count=m,
-                    )
-                else:
-                    got = pread(s[].file_fd, out[].write_ptr() + 9, m, s[].file_off)
-                if got <= 0:
-                    _abort(h, i, INTERNAL_ERROR)  # the file ended early or failed
-                    sent = True
-                    continue
-                m = got
-                last = s[].end_pending and m == pending and sc[].resp_body.readable() == 0
-                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
-                out[].commit(m)
-                s[].file_off += m
-                s[].file_left -= m
-                if s[].file_left == 0:
-                    _drop_file(s)
-            else:
-                last = s[].end_pending and m == pending
-                append_frame_header(out[], m, DATA, FLAG_END_STREAM if last and not _has_trailers(s, sc) else 0, s[].id)
-                out[].append(sc[].resp_body.read_ptr(), m)
-                sc[].resp_body.consume(m)
-            s[].send_window -= m
-            h[].send_window -= m
-            s[].deadline = -1
-            sent = True
-            if last:
-                if _has_trailers(s, sc):
-                    _send_trailers(h, s[].id, sc)
-                _close_slot(h, i)
-            elif sc[].ws != 0:
-                # A WebSocket's sender waits for room, its reader (maybe)
-                # for the window held back while its output was full.
-                if sc[].resp_body.readable() < _STREAM_BUF // 2:
-                    _wake_ws_sender(h, s)
-                    _ws_grant(h, s, sc)
-            elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
-                _wake_waiter(h, s)
+            if _schedule_stream(h, h[].active[(h[].rr + k) % n], out):
+                sent = True
         if not sent:
             break
         progress = True
