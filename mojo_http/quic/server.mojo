@@ -507,7 +507,12 @@ def _wait_step(server: Int, resumed: Bool) -> Int:
     if s[].gen != q[].sock.gen or not s[].open:
         return ERR_CLOSED
     if s[].readable:
-        return 0  # the last read didn't drain the socket
+        # The last read didn't drain the socket: another turn, but after the
+        # worker's other tasks have had theirs. (With a sender that never stops,
+        # this task would otherwise never suspend: a turn takes 512 datagrams,
+        # and only an empty socket clears the flag.)
+        ex[].requeue_current()
+        return IO_PENDING
     for k in range(len(q[].joining)):
         if raw_done(q[].joining[k]):
             return 0  # a task returned already: its turn now
