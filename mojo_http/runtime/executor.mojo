@@ -654,10 +654,12 @@ def drive_executor(ex: ExecPtr) -> Int:
         result = DRIVE_DONE
     elif not ex[].ready.is_empty():
         result = 0
-    elif not ex[].timers.is_empty():
-        result = max(0, ex[].timers.next_deadline() - monotonic_ns())
     else:
-        result = DRIVE_IDLE
+        var due = -1
+        if not ex[].timers.is_empty():
+            due = max(0, ex[].timers.next_deadline() - monotonic_ns())
+        due = ex[].io.poll_timeout(due)
+        result = due if due >= 0 else DRIVE_IDLE
     set_current_executor(prev)
     return result
 
@@ -680,9 +682,9 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     (errno recorded in `io_error`)."""
     if len(ex[].pre_poll) > 0:
         _run_pre_poll(ex)
+    var timeout = ex[].io.poll_timeout(timeout_ns)
     if ex[].io.ring_waits():
-        return _poll_ring(ex, timeout_ns, woken)
-    var timeout = timeout_ns
+        return _poll_ring(ex, timeout, woken)
     if ex[].io.ring > 0:
         # io_uring: completions reaped and everything queued submitted in one
         # call; a completion that woke a task means the poll mustn't block.

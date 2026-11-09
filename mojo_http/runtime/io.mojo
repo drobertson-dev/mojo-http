@@ -239,6 +239,8 @@ comptime _SWAP_MIN = 8192
 keep the copy, which is cheap (pipelined, h2c's baseline and WebSocket echo
 measured the same either way); large ones skip it, which is what costs there
 (json-h2c's batches, about 100 KB: +6 to 13%)."""
+comptime _NO_LINGER = Int.MAX
+"""`linger_next` with none due."""
 comptime _LINGER_NS = 10_000_000_000
 """How long a closed source's sends may go on before they're cancelled."""
 comptime _RING_ENTRIES = 4096
@@ -289,7 +291,8 @@ struct IoDriver(Movable):
     """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
     var tx_kick: List[Int]
     """Sources whose next send found the submission queue full."""
-    var turns: Int
+    var linger_next: Int
+    """When the next lingering send is due to be cancelled."""
     var main_wait: Bool
     """The executor waits in the ring (`uring_wait`) rather than in epoll
     (set by `run_executor`; a host-driven loop leaves it off): the ring is
@@ -329,7 +332,7 @@ struct IoDriver(Movable):
         self.op_next = List[ByteBuf]()
         self.lingers = List[Int]()
         self.tx_kick = List[Int]()
-        self.turns = 0
+        self.linger_next = _NO_LINGER
         self.multishot = True
         self.tearing = False
         self.orphans = 0
@@ -818,8 +821,10 @@ struct IoDriver(Movable):
             self.ops[i * _OP_INTS + 1] = s[].fd
             self.ops[i * _OP_INTS + 2] = 0
             swap(self.op_next[i], s[].tx_pend)
+            var due = monotonic_ns() + _LINGER_NS
             self.lingers.append(s[].fd)
-            self.lingers.append(monotonic_ns() + _LINGER_NS)
+            self.lingers.append(due)
+            self.linger_next = min(self.linger_next, due)
             lingering = True
         if s[].tx_op != 0 and not lingering:
             self.orphans += 1
@@ -863,8 +868,7 @@ struct IoDriver(Movable):
             return False
         var before = len(woken)
         var r = _ring_at(self.ring)
-        self.turns += 1
-        if len(self.lingers) > 0 and (self.turns & 63) == 0:
+        if len(self.lingers) > 0 and monotonic_ns() >= self.linger_next:
             self._linger_check()
         var rounds = 0
         while True:
@@ -905,17 +909,29 @@ struct IoDriver(Movable):
         """Cancel the sends of lingering fds past their deadline (a peer not
         reading); their completions close the fds."""
         var now = monotonic_ns()
+        var next = _NO_LINGER
         var k = 0
         while k < len(self.lingers):
             if self.lingers[k + 1] >= 0 and self.lingers[k + 1] <= now:
                 var e = self._sqe()
                 if e == 0:
-                    return
+                    return  # the queue's full: `linger_next` stays, so next turn
                 var i = self._op_new(_OP_CANCEL, 0)
                 sqe_set(e, OP_ASYNC_CANCEL, self.lingers[k], 0, 0, self._op_data(i))
                 sqe_op_flags(e, _CANCEL_FD | _CANCEL_ALL)
                 self.lingers[k + 1] = -1
+            elif self.lingers[k + 1] >= 0:
+                next = min(next, self.lingers[k + 1])
             k += 2
+        self.linger_next = next
+
+    def poll_timeout(self, timeout_ns: Int) -> Int:
+        """A wait's `timeout_ns` (< 0: none), cut short if a lingering send
+        comes due first: nothing else need wake a quiet worker to cancel it."""
+        if len(self.lingers) == 0 or self.linger_next == _NO_LINGER:
+            return timeout_ns
+        var left = max(self.linger_next - monotonic_ns(), 0)
+        return left if timeout_ns < 0 else min(timeout_ns, left)
 
     def uring_reap(mut self, mut woken: List[WaitToken]):
         """Apply every completion waiting: a receive's bytes (or end, or

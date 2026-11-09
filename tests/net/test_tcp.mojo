@@ -511,6 +511,74 @@ def test_unsent_bytes_stay_with_their_connection() raises:
     assert_equal(rt.block_on(unsent_bytes_case()), 0)
 
 
+@no_inline
+def _queue_behind(s: TcpStream, buf: Int, n: Int) -> Int:
+    return TcpTransport.send(s.src, s.gen, 0, buf, n)
+
+
+@no_inline
+def _poll_timeout(ns: Int) -> Int:
+    return current_executor()[].io.poll_timeout(ns)
+
+
+__async def linger_due_case() -> Int:
+    """A closed connection with bytes queued behind a stuck send lingers, and a
+    quiet worker's wait must end in time to cancel it. 0, or which check failed;
+    -100 if the case wasn't reached (no ring, or the send never stuck)."""
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var closed = Channel[Int].create(1)
+    var client = spawn(silent_client(l.local_port(), closed))
+    var a = __await l.accept()
+    if not a.ok():
+        return -2
+    var s = a.stream
+    var code = -100
+    if _uring_of(s):
+        comptime CHUNK = 64 * 1024
+        var buf = unsafe_alloc[UInt8](CHUNK)
+        fill_pattern(buf, CHUNK, 0, 7)
+        var tries = 0
+        while tries < 4096 and not _send_in_flight(s):
+            if TcpTransport.send(s.src, s.gen, 0, Int(buf), CHUNK) != CHUNK:
+                break
+            _ = __await sleep_ms(2)
+            tries += 1
+        if _send_in_flight(s) and _queue_behind(s, Int(buf), CHUNK) == CHUNK:
+            if _poll_timeout(-1) != -1:
+                code = 1  # nothing lingers yet: no limit from it
+            else:
+                s.close()  # with bytes behind the stuck send: it lingers
+                var limit = _poll_timeout(-1)
+                if limit < 0 or limit > 10_000_000_000:
+                    code = 2  # no wait limit, or past the linger's deadline
+                elif _poll_timeout(5) != 5:
+                    code = 3  # a sooner timeout stays
+                else:
+                    code = 0
+        buf.unsafe_free()
+    if code != 0:
+        s.close()
+    _ = closed.try_send(1)
+    _ = __await client^.join()
+    closed.free()
+    _ = __await sleep_ms(20)  # the reset ends the send; the fd closes
+    l.close()
+    return code
+
+
+def test_a_lingering_send_limits_a_quiet_workers_wait() raises:
+    var rt = Runtime()
+    var code = rt.block_on(linger_due_case())
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
 def test_connect_refused() raises:
     var rt = Runtime()
     assert_equal(rt.block_on(refused()), ECONNREFUSED)
