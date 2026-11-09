@@ -262,5 +262,5 @@ the entries in it.
 | WebSockets | `mojo_http/http/websocket.mojo` |
 | HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
 | The ASGI bridge | `mojo_http/asgi/bridge.mojo` (records, the worker endpoint, the host), `bridge_py.mojo` (the Python side), `mojo_http/runtime/notice.mojo` (wakes from other threads) |
-| The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `multipart.mojo` (forms and uploads), `json.mojo`, `schema.mojo` and `openapi.mojo` (OpenAPI) |
+| The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `cleanup.mojo` (dependencies with cleanup), `multipart.mojo` (forms and uploads), `json.mojo`, `schema.mojo` and `openapi.mojo` (OpenAPI) |
 | TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |
