@@ -71,6 +71,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - QUIC (RFC 9000, 9001, 9002) in Mojo on AWS-LC's primitives: packet
   protection, the TLS 1.3 handshake without records, loss recovery and
   NewReno, flow control, a UDP socket and endpoint per worker.
+- A client that moves keeps its connection (RFC 9000 9), whether a NAT rebound it or it
+  chose to: path validation, an amplification limit on the new address, and going back
+  to the last one proven. Several workers share a port and the kernel still finds the
+  right one, routing each packet by its connection ID (a small classic BPF program, no
+  privileges). Also Version Negotiation, several connection IDs a connection (the client's
+  and ours), and stateless reset.
 - HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
   `App`s: synchronous and async handlers, streamed bodies both ways,
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by

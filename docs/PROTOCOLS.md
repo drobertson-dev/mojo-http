@@ -197,7 +197,8 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
 - **Packets:** protection and header protection on AWS-LC (checked byte for
   byte against RFC 9001's Appendix A), coalesced packets, packet numbers in
   their spaces, duplicates dropped, a client's first Initial only in a
-  datagram of 1200 bytes or more, QUIC v1 only.
+  datagram of 1200 bytes or more, QUIC v1 only; a datagram that large in
+  another version gets a Version Negotiation packet.
 - **The handshake:** this server's TLS 1.3 over QUIC (no records, no
   ChangeCipherSpec or KeyUpdate; ALPN and the client's transport parameters
   required), its keys installed level by level, HANDSHAKE_DONE; Initial
@@ -244,13 +245,34 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
   NEW_TOKEN's a day, neither past a restart. An Initial with a Retry token
   that doesn't open is dropped (RFC 9000 8.1.2 allows that instead of
   INVALID_TOKEN, and it builds nothing for a forged source).
+- **Connection IDs (RFC 9000 5.1):** a client gets up to four of ours, as many as its
+  `active_connection_id_limit` lets it hold, and a new one for each it retires; we hold
+  up to four of its, retiring what its Retire Prior To says.
+- **A client that moves (RFC 9000 9):** a packet from a new address that is the client's
+  newest and isn't only probing moves the connection there, whether the client chose to
+  or a NAT rebound it. Until a PATH_CHALLENGE comes back answered, the address gets at
+  most three times what it sent; three unanswered, a second apart, and the connection
+  goes back to the last address it had proven. More than a new port starts congestion
+  control, RTT and the path MTU search over, and a client that moved with a new
+  connection ID of ours gets one of its own used in return. PATH_CHALLENGE and
+  PATH_RESPONSE go in datagrams of their own, filled to 1200 bytes where the limit
+  allows, an answer to where its challenge came from.
+- **Several workers on one port:** each has its own socket (SO_REUSEPORT), and the first
+  two bytes of its connection IDs name it. A classic BPF program on the group
+  (`route_by_connection_id`, `SO_ATTACH_REUSEPORT_CBPF`) gives each packet to the socket
+  its ID names, so a client that moved reaches its connection, not the worker its new
+  address hashes to; a client's first Initial goes by the hash. It needs no privileges.
+- **Stateless reset (RFC 9000 10.3):** a short header packet for no connection here gets
+  one, smaller than the packet (at most 43 bytes, at least 21), with a token derived
+  from the connection ID under a key the workers share; every ID we give out comes with
+  its token. A client's own reset ends the connection. Without the BPF program (macOS,
+  or a kernel that refuses) several workers send none, since the packet may be another's.
+  The key doesn't outlive the process, so clients of a restarted server aren't told.
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
 
-**Not implemented:** 0-RTT,
-connection migration (refused: `disable_active_migration`), more
-than one connection ID, ECN, Version Negotiation,
-stateless reset, GSO-like batching on macOS.
+**Not implemented:** 0-RTT, ECN, QUIC v2, a preferred address, GSO-like batching on
+macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
 stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
@@ -264,7 +286,10 @@ path (datagrams of 1472), one of 1400 (1395) and one of 1350 (no
 raise); a graceful shutdown with a request in flight; then a
 server with `h3_retry`: a Retry before the first connection, none with a
 token back, one for a forged token, and no connection for a forged Retry
-token), and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
+token; then the QUIC Interop Runner's server (`tests/quic/interop`) over HTTP/0.9:
+files, Retry, a resumed session; through a relay playing a NAT, a client rebound to
+new ports during a transfer, with one worker and with four on one port, one that moves
+with a new connection ID, and Version Negotiation and stateless reset), and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
 tokens).
 
 ## TLS 1.3 (RFC 8446), server side

@@ -74,12 +74,84 @@ comptime MMSG_SIZE = 64
 """Bytes of a `struct mmsghdr` (Linux, 64-bit)."""
 comptime IOV_SIZE = 16
 comptime _SOL_UDP = 17
+comptime _SO_ATTACH_REUSEPORT_CBPF = 51
 comptime _UDP_SEGMENT = 103
 comptime _EIO = 5
 comptime _EINVAL = 22
 comptime SOCKET_BUFFER = 4 * 1024 * 1024
 """Receive and send buffer sizes asked for: a burst of datagrams waits in
 the kernel rather than being dropped (the kernel may cap it)."""
+
+
+@no_inline
+def udp_bound_fd(host: StringSpan, port: Int, reuse_port: Bool = False) raises -> Int:
+    """A nonblocking datagram socket on `host:port`, not yet on any executor
+    (`UdpSocket.adopt`). Its place in a SO_REUSEPORT group is the order of these
+    calls (`route_by_connection_id`)."""
+    var v6 = Ipv6(0, 0)
+    var bare = host
+    if host.byte_length() >= 2 and host.startswith("[") and host.endswith("]"):
+        bare = host[byte = 1 : host.byte_length() - 1]
+    var six = parse_ipv6(bare, v6)
+    var ip = -1 if six else parse_ipv4(host)
+    if not six and ip < 0:
+        raise Error("invalid IP address: ", host)
+    var fd = sys_udp_socket(AF_INET6 if six else AF_INET)
+    if fd < 0:
+        raise Error("socket(SOCK_DGRAM) failed: errno ", errno())
+    _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+    if reuse_port:
+        _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1)
+    if six:
+        _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0)
+    _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_RCVBUF, SOCKET_BUFFER)
+    _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_SNDBUF, SOCKET_BUFFER)
+    _dont_fragment(fd, six)
+    var bound = sys_bind6(fd, SockAddrIn6.ipv6(v6, port)) if six else sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port))
+    if bound != 0:
+        var e = errno()
+        _ = sys_close(fd)
+        raise Error("bind(", host, ":", port, ") failed: errno ", e)
+    if not set_nonblocking(fd):
+        _ = sys_close(fd)
+        raise Error("fcntl(O_NONBLOCK) failed")
+    return Int(fd)
+
+
+@always_inline
+def _bpf(code: Int, jump_true: Int, jump_false: Int, k: Int) -> UInt64:
+    """One classic BPF instruction, `struct sock_filter` as a little-endian word."""
+    return UInt64(code | (jump_true << 16) | (jump_false << 24) | (k << 32))
+
+
+def route_by_connection_id(fd: Int) -> Bool:
+    """Have the kernel give each QUIC packet to the SO_REUSEPORT socket its
+    connection ID names: the first two bytes of a server's IDs say its place in the
+    group (`fd` is any socket of it, all bound). Hashing the addresses alone would
+    send a client whose address changed to another worker, which wouldn't know the
+    connection. A client's first Initial and 0-RTT packets carry an ID the client chose,
+    and go by the hash as before (an index no socket has means that). False where
+    it can't be done: Linux only."""
+    comptime if CompilationTarget.is_linux():
+        var program = List[UInt64](capacity=9)
+        program.append(_bpf(0x30, 0, 0, 0))  # ldb [0]: the first byte
+        program.append(_bpf(0x45, 2, 0, 0x80))  # jset 0x80: a long header, 2 on
+        program.append(_bpf(0x28, 0, 0, 1))  # ldh [1]: a short header's ID comes next
+        program.append(_bpf(0x16, 0, 0, 0))  # ret a
+        program.append(_bpf(0x54, 0, 0, 0x30))  # and 0x30: the long header's type
+        program.append(_bpf(0x15, 0, 2, 0x20))  # jeq Handshake, else 2 on
+        program.append(_bpf(0x28, 0, 0, 6))  # ldh [6]: the first byte, version, length, ID
+        program.append(_bpf(0x16, 0, 0, 0))  # ret a
+        program.append(_bpf(0x06, 0, 0, 0xFFFFFFFF))  # ret: no socket has it, so the hash
+        var fprog = List[Int](capacity=2)
+        fprog.append(len(program))
+        fprog.append(Int(program.unsafe_ptr()))
+        var r = external_call["setsockopt", c_int](c_int(fd), SOL_SOCKET, c_int(_SO_ATTACH_REUSEPORT_CBPF), fprog.unsafe_ptr(), c_int(16))
+        _ = program^  # alive through the call (rule 8)
+        _ = fprog^
+        return r == 0
+    else:
+        return False
 
 
 @fieldwise_init
@@ -99,39 +171,17 @@ struct UdpSocket(TrivialRegisterPassable):
     @staticmethod
     @no_inline
     def bind_on(ex: ExecPtr, host: StringSpan, port: Int, reuse_port: Bool = False) raises -> UdpSocket:
-        var v6 = Ipv6(0, 0)
-        var bare = host
-        if host.byte_length() >= 2 and host.startswith("[") and host.endswith("]"):
-            bare = host[byte = 1 : host.byte_length() - 1]
-        var six = parse_ipv6(bare, v6)
-        var ip = -1 if six else parse_ipv4(host)
-        if not six and ip < 0:
-            raise Error("invalid IP address: ", host)
-        var fd = sys_udp_socket(AF_INET6 if six else AF_INET)
-        if fd < 0:
-            raise Error("socket(SOCK_DGRAM) failed: errno ", errno())
-        _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)
-        if reuse_port:
-            _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1)
-        if six:
-            _ = sys_setsockopt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0)
-        _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_RCVBUF, SOCKET_BUFFER)
-        _ = sys_setsockopt_int(fd, SOL_SOCKET, SO_SNDBUF, SOCKET_BUFFER)
-        _dont_fragment(fd, six)
-        var bound = sys_bind6(fd, SockAddrIn6.ipv6(v6, port)) if six else sys_bind(fd, SockAddrIn.ipv4(UInt32(ip), port))
-        if bound != 0:
-            var e = errno()
-            _ = sys_close(fd)
-            raise Error("bind(", host, ":", port, ") failed: errno ", e)
-        if not set_nonblocking(fd):
-            _ = sys_close(fd)
-            raise Error("fcntl(O_NONBLOCK) failed")
-        var src = ex[].io.open(Int(fd), Int(ex), want_write=False)
+        return UdpSocket.adopt(ex, udp_bound_fd(host, port, reuse_port))
+
+    @staticmethod
+    @no_inline
+    def adopt(ex: ExecPtr, fd: Int) raises -> UdpSocket:
+        """A socket `udp_bound_fd` made, registered on `ex`."""
+        var src = ex[].io.open(fd, Int(ex), want_write=False)
         if src == 0:
-            _ = sys_close(fd)
+            _ = sys_close(c_int(fd))
             raise Error("poller registration failed")
         return UdpSocket(src, src_at(src)[].gen)
-
     def local_port(self) -> Int:
         return sys_getsockname(Int32(src_at(self.src)[].fd)).port()
 

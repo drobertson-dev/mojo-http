@@ -11,8 +11,15 @@ for a datagram, the next deadline, the application's tasks returning
 (`joining`), or a `wake` (a handler wrote to a stream).
 
 A client's first Initial must come in a datagram of at least 1200 bytes
-(RFC 9000 14.1), and only QUIC v1 is spoken: other versions are dropped
-(no Version Negotiation yet).
+(RFC 9000 14.1), and only QUIC v1 is spoken: a datagram that large in another
+version gets a Version Negotiation packet.
+
+Several workers share the port (SO_REUSEPORT), and the first two bytes of every
+connection ID of ours say whose it is (`worker`), which is how the kernel gives each
+packet to the right one whatever address it came from (`route_by_connection_id`). If
+that's set up (`routed`), a short header packet for no connection we know is one we've lost,
+and gets a stateless reset (RFC 9000 10.3), its token derived from the ID and a key
+every worker shares. If not, it may just be another worker's, and is dropped.
 
 Address validation (RFC 9000 8.1, token.mojo): with `retry`, a client's
 first Initial without a token of ours gets a Retry (stateless: a token
@@ -47,9 +54,10 @@ from mojo_http.runtime.executor import RawTask, exec_at, raw_done, raw_set_joine
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
-from mojo_http.tls.crypto import random_bytes
+from mojo_http.tls.crypto import hmac, random_bytes, sha256
 
 from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, QuicConn
+from .frames import RESET_TOKEN_LEN
 from .packet import FORM_LONG, HEADER_OK, INITIAL, Header, parse_header
 from .protection import QUIC_V1, TAG_LEN, retry_tag
 from .token import TOKEN_BAD_RETRY, TOKEN_KEY_LEN, TOKEN_NEW, TOKEN_RETRY, TokenKey, make_token, open_token
@@ -78,6 +86,14 @@ comptime _MAX_PER_STEP = 512
 other tasks on the worker get their turn)."""
 
 comptime STEP_STOPPED = -1
+
+comptime _RESET_MIN = 21
+"""The smallest a stateless reset can be: it must look like a short header packet."""
+comptime _RESET_SIZE = 43
+"""About a short header packet carrying little, so it doesn't stand out, unless what
+it answers is smaller (RFC 9000 10.3.3: it must be, or two endpoints could go on for ever)."""
+comptime _GREASE_VERSION = 0x1A2A3A4A
+"""A reserved version offered with ours, keeping clients ready for more (RFC 9000 15)."""
 
 
 @always_inline
@@ -147,6 +163,11 @@ struct QuicServer(Movable):
     var gso_sizes: List[Int]
     var retry: Bool
     """Validate every new client's address with a Retry first."""
+    var worker: Int
+    """This endpoint's place in its SO_REUSEPORT group."""
+    var routed: Bool
+    """Every packet of a connection of ours reaches its endpoint."""
+    var reset_key: List[UInt8]
     var token_key: TokenKey
     var token: List[UInt8]
     var token_odcid: List[UInt8]
@@ -162,11 +183,16 @@ struct QuicServer(Movable):
         app_free: QuicAppFree = _no_app_free,
         retry: Bool = False,
         token_key: Int = 0,
+        worker: Int = 0,
+        routed: Bool = True,
     ):
         """`token_key`: TOKEN_KEY_LEN bytes every endpoint of the process
-        shares (so a token works on any worker's); 0 for one of its own."""
+        shares (so a token works on any worker's); 0 for one of its own.
+        `worker`, `routed`: see the module docs; alone on its socket, the defaults."""
         self.sock = sock
         self.retry = retry
+        self.worker = worker
+        self.routed = routed
         var key = List[UInt8](length=TOKEN_KEY_LEN, fill=0)
         if token_key != 0:
             for i in range(TOKEN_KEY_LEN):
@@ -174,6 +200,10 @@ struct QuicServer(Movable):
         else:
             _ = random_bytes(Int(key.unsafe_ptr()), TOKEN_KEY_LEN)
         self.token_key = TokenKey(Int(key.unsafe_ptr()))
+        self.reset_key = List[UInt8](length=32, fill=0)
+        var label = String("mojo-http stateless reset")
+        _ = hmac(Int(self.reset_key.unsafe_ptr()), sha256(), Int(key.unsafe_ptr()), TOKEN_KEY_LEN, Int(label.unsafe_ptr()), label.byte_length())
+        _ = label^
         _ = key^
         self.token = List[UInt8]()
         self.token_odcid = List[UInt8]()
@@ -217,16 +247,27 @@ struct QuicServer(Movable):
         return found.value() if found else 0
 
     def _datagram(mut self, data: Int, n: Int, peer: Int, now: Int):
+        if n < 1:
+            return
+        var first = _byte(data)
+        if (first & FORM_LONG) != 0 and n >= 6:
+            var version = (_byte(data + 1) << 24) | (_byte(data + 2) << 16) | (_byte(data + 3) << 8) | _byte(data + 4)
+            if version != QUIC_V1:
+                if version != 0 and n >= MIN_INITIAL_DATAGRAM and not self.draining:
+                    self._version_negotiation(data, n, peer)
+                return
         var h = Header.empty()
         if parse_header(data, n, CID_LEN, h) != HEADER_OK:
             return
         var conn = self._lookup(_cid_key(data + h.dcid, h.dcid_len))
         if conn == 0:
+            if (first & FORM_LONG) == 0:
+                self._stateless_reset(data + h.dcid, n, peer)
+                return
             if self.draining:
                 return  # shutting down: no new connections
             # Only a client's first Initial opens a connection.
-            var first = _byte(data)
-            if (first & FORM_LONG) == 0 or h.type != INITIAL or h.version != QUIC_V1:
+            if h.type != INITIAL:
                 return
             if n < MIN_INITIAL_DATAGRAM or h.dcid_len < 8:
                 return
@@ -245,7 +286,96 @@ struct QuicServer(Movable):
             conn = self._accept(data, h, peer, now, kind == TOKEN_RETRY or kind == TOKEN_NEW)
             if conn == 0:
                 return
-        ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, now)
+        ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, peer, now)
+
+    def _version_negotiation(mut self, data: Int, n: Int, peer: Int):
+        """The versions we speak (RFC 9000 17.2.1), to a long header packet in one we
+        don't, whose connection IDs may be of any length: they're sent back swapped."""
+        var dcid_len = _byte(data + 5)
+        if 6 + dcid_len >= n:
+            return
+        var scid_len = _byte(data + 6 + dcid_len)
+        if 7 + dcid_len + scid_len > n:
+            return
+        var out = self.send_buf.unsafe_ptr()
+        out[unsafe_offset=0] = UInt8(0xC0 | (_byte(data) & 0x3F))
+        for i in range(1, 5):
+            out[unsafe_offset=i] = 0
+        var at = 5
+        out[unsafe_offset=at] = UInt8(scid_len)
+        at += 1
+        for i in range(scid_len):
+            out[unsafe_offset=at + i] = UInt8(_byte(data + 7 + dcid_len + i))
+        at += scid_len
+        out[unsafe_offset=at] = UInt8(dcid_len)
+        at += 1
+        for i in range(dcid_len):
+            out[unsafe_offset=at + i] = UInt8(_byte(data + 6 + i))
+        at += dcid_len
+        for version in [QUIC_V1, _GREASE_VERSION]:
+            for shift in [24, 16, 8, 0]:
+                out[unsafe_offset=at] = UInt8((version >> shift) & 0xFF)
+                at += 1
+        _ = self.sock.send_to(Int(out), at, peer)
+
+    def _reset_token(self, cid: Int, mut token: List[UInt8]):
+        """A connection ID of ours' stateless reset token: only this server can tell
+        it from the ID."""
+        var mac = List[UInt8](length=32, fill=0)
+        _ = hmac(Int(mac.unsafe_ptr()), sha256(), Int(self.reset_key.unsafe_ptr()), len(self.reset_key), cid, CID_LEN)
+        token.clear()
+        for i in range(RESET_TOKEN_LEN):
+            token.append(mac[i])
+        _ = mac^
+
+    def _stateless_reset(mut self, cid: Int, n: Int, peer: Int):
+        """A short header packet of `n` bytes for no connection here, at the address
+        `cid` of its ID: `the connection's gone`, smaller than it was."""
+        if not self.routed:
+            return  # it may be another worker's
+        var size = min(n - 1, _RESET_SIZE)
+        if size < _RESET_MIN:
+            return
+        var token = List[UInt8]()
+        self._reset_token(cid, token)
+        var out = self.send_buf.unsafe_ptr()
+        if not random_bytes(Int(out), size):
+            return
+        out[unsafe_offset=0] = (out[unsafe_offset=0] & 0x3F) | 0x40
+        for i in range(RESET_TOKEN_LEN):
+            out[unsafe_offset=size - RESET_TOKEN_LEN + i] = token[i]
+        _ = self.sock.send_to(Int(out), size, peer)
+        _ = token^
+
+    def _fresh_cid(self, mut cid: List[UInt8]) -> Bool:
+        """A new connection ID of ours: whose it is (the module docs), then random."""
+        cid.resize(CID_LEN, 0)
+        if not random_bytes(Int(cid.unsafe_ptr()), CID_LEN):
+            return False
+        cid[0] = UInt8((self.worker >> 8) & 0xFF)
+        cid[1] = UInt8(self.worker & 0xFF)
+        return True
+
+    def _sync_cids(mut self, c: ConnPtr, conn: Int):
+        """Connection IDs the connection wants made, and those it's done with."""
+        while c[].wants_cid():
+            var cid = List[UInt8]()
+            var token = List[UInt8]()
+            if not self._fresh_cid(cid):
+                break
+            self._reset_token(Int(cid.unsafe_ptr()), token)
+            self.by_cid[_list_key(cid)] = conn
+            c[].add_cid(cid^, token^)
+        if len(c[].cids_gone) > 0:
+            for i in range(len(c[].cids_gone)):
+                self._forget_cid(c[].cids_gone[i].cid)
+            c[].cids_gone.clear()
+
+    def _forget_cid(mut self, cid: List[UInt8]):
+        try:
+            _ = self.by_cid.pop(_list_key(cid))
+        except:
+            pass
 
     def _send_retry(mut self, data: Int, h: Header, peer: Int, now: Int):
         """A Retry (RFC 9000 17.2.5) to the client's first Initial: a new
@@ -287,9 +417,11 @@ struct QuicServer(Movable):
         _ = rscid^
 
     def _accept(mut self, data: Int, h: Header, peer: Int, now: Int, validated: Bool) -> Int:
-        var scid = List[UInt8](length=CID_LEN, fill=0)
-        if not random_bytes(Int(scid.unsafe_ptr()), CID_LEN):
+        var scid = List[UInt8]()
+        if not self._fresh_cid(scid):
             return 0
+        var token = List[UInt8]()
+        self._reset_token(Int(scid.unsafe_ptr()), token)
         var odcid = List[UInt8](capacity=h.dcid_len)
         for i in range(h.dcid_len):
             odcid.append(UInt8(_byte(data + h.dcid + i)))
@@ -299,7 +431,7 @@ struct QuicServer(Movable):
         var from_ = List[UInt8](capacity=PEER_SIZE)
         for i in range(PEER_SIZE):
             from_.append(UInt8(_byte(peer + i)))
-        var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated)
+        var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated, token)
         if conn == 0:
             return 0
         var c = ConnPtr(unsafe_from_address=conn)
@@ -352,6 +484,7 @@ struct QuicServer(Movable):
             if not c[].is_closed():
                 self.app(self.app_ctx, self.conns[i])
                 c[].retire_done_streams()
+                self._sync_cids(c, self.conns[i])
                 self._flush(c, now)
             if self.stopping:
                 c[].state = STATE_CLOSED  # its close is sent: no drain when stopping
@@ -382,6 +515,13 @@ struct QuicServer(Movable):
             self.notify = WaitToken(0, 0, 0)
 
     def _flush(mut self, c: ConnPtr, now: Int):
+        # Path validation first, so the first thing a new address gets is the
+        # challenge; an answer and a challenge are two datagrams.
+        for _ in range(2):
+            var n = c[].path_datagram(Int(self.send_buf.unsafe_ptr()), _SEND_BUF, now)
+            if n <= 0:
+                break
+            _ = self.sock.send_to(Int(self.send_buf.unsafe_ptr()), n, Int(c[].path_to.unsafe_ptr()))
         # A path MTU probe goes alone, at its own size.
         var probe = c[].probe_datagram(Int(self.send_buf.unsafe_ptr()), _SEND_BUF, now)
         if probe > 0:
@@ -449,11 +589,12 @@ struct QuicServer(Movable):
     def _remove(mut self, i: Int):
         var conn = self.conns[i]
         var c = ConnPtr(unsafe_from_address=conn)
-        try:
-            _ = self.by_cid.pop(_list_key(c[].scid))
-            _ = self.by_cid.pop(_list_key(c[].odcid))
-        except:
-            pass
+        self._forget_cid(c[].scid)
+        self._forget_cid(c[].odcid)
+        for k in range(len(c[].local_cids)):
+            self._forget_cid(c[].local_cids[k].cid)
+        for k in range(len(c[].cids_gone)):
+            self._forget_cid(c[].cids_gone[k].cid)
         _ = self.conns.pop(i)
         if c[].app_state != 0:
             self.app_free(self.app_ctx, conn)
@@ -469,10 +610,11 @@ def _new_conn(
     now: Int,
     retry_odcid: List[UInt8],
     validated: Bool,
+    reset_token: List[UInt8],
 ) -> Int:
     """A connection on the heap: its address, or 0."""
     try:
-        var c = QuicConn(config, scid, odcid, client, peer, now, retry_odcid, validated)
+        var c = QuicConn(config, scid, odcid, client, peer, now, retry_odcid, validated, reset_token)
         var mem = alloc(Layout[QuicConn].single())
         mem.unsafe_ptr().unsafe_write(c^)
         return Int(mem^.unsafe_leak())

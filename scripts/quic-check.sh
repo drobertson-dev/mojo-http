@@ -4,7 +4,11 @@
 # build/conformance) drives tests/quic/quic_echo_server.mojo through
 # tests/quic/quic_check.py (the handshake, small and large streams, many at
 # once), then tests/h3/h3_server.mojo through tests/h3/h3_check.py (HTTP/3
-# requests to synchronous and async handlers and Static).
+# requests to synchronous and async handlers and Static), then
+# tests/quic/interop_server.mojo through tests/quic/interop_check.py (what
+# the QUIC Interop Runner's image serves: tests/quic/interop), and through
+# tests/quic/path_check.py (a client whose address changes, with one worker and
+# with four, Version Negotiation, connection IDs and stateless reset).
 #
 #   pixi run quic-check
 #   ASAN=1 pixi run quic-check     # server built with AddressSanitizer
@@ -80,6 +84,16 @@ mojo build -I . $FLAGS $KU $LINK tests/h3/h3_server.mojo -o "$CONF/h3_server" >"
     echo "build failed (see $LOGS/h3-build.log)"
     exit 1
 }
+# shellcheck disable=SC2086
+mojo build -I . $FLAGS $KU $LINK tests/quic/interop_server.mojo -o "$CONF/interop_server" >"$LOGS/interop-build.log" 2>&1 || {
+    echo "build failed (see $LOGS/interop-build.log)"
+    exit 1
+}
+WWW=$CONF/interop-www
+rm -rf "$WWW"
+mkdir -p "$WWW"
+CERT=tests/tls/data/test_ecdsa_cert.pem
+PRIV=tests/tls/data/test_ecdsa_key.pem
 STATUS=0
 echo "== QUIC"
 MODE="" run_check quic_echo tests/quic/quic_check.py 0 || STATUS=1
@@ -88,4 +102,16 @@ MODE="" run_check h3_server tests/h3/h3_check.py || STATUS=1
 echo "== HTTP/3 with Retry (h3_retry)"
 MODE=retry run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 retry ||
     STATUS=1
+echo "== The Interop Runner's server, HTTP/0.9"
+MODE="$WWW" run_check interop_server tests/quic/interop_check.py hq 0 "$WWW" $CERT $PRIV || STATUS=1
+echo "== The same, with Retry"
+MODE="$WWW retry" run_check interop_server tests/quic/interop_check.py retry 0 "$WWW" $CERT $PRIV || STATUS=1
+echo "== Around a connection: one worker"
+MODE="$WWW" run_check interop_server tests/quic/path_check.py hq 0 "$WWW" $CERT $PRIV || STATUS=1
+echo "== Around a connection: four workers on one port"
+if [ "$(uname -s)" = Linux ]; then
+    MODE="$WWW h3" run_check interop_server tests/quic/path_check.py h3 0 "$WWW" $CERT $PRIV 4 || STATUS=1
+else
+    echo "skipped: the kernel routes by connection ID only on Linux"
+fi
 exit $STATUS

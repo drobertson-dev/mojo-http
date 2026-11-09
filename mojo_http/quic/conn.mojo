@@ -44,14 +44,26 @@ A lost probe isn't congestion; persistent congestion at a raised size
 goes back to 1350 and stops probing (a black hole). The socket sets
 Don't Fragment (net/udp.mojo), so a probe too big is lost, not cut up.
 
-Not yet: connection migration (refused: disable_active_migration), more
-connection IDs than the one, 0-RTT, ECN, stateless reset.
+Connection IDs (RFC 9000 5.1): the client gets as many of ours as it will hold, up
+to _LOCAL_CIDS (the server makes them: `wants_cid`, `add_cid`), and ours it retires
+go (`cids_gone`); we hold up to _PEER_CIDS of its, and retire what it asks.
+
+A client that moves (RFC 9000 9): a packet from a new address that is its newest and
+not just a probe moves the connection there (`_migrate`), whether the client chose to or
+a NAT rebound it. Until a PATH_CHALLENGE comes back answered, the new address gets at most
+three times what it sent; three unanswered and the connection goes back to the last
+address it had proven, or ends. More than a new port starts congestion control, RTT and
+path MTU over. Path validation's frames go in datagrams of their own (`path_datagram`),
+filled to 1200 bytes where the limit allows, a response to where its challenge came from.
+
+Not yet: 0-RTT, ECN.
 """
 
 from std.memory import unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.platform.socket import AF_INET6, SockAddrIn6
+from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.keys import MAX_HASH
 from mojo_http.tls.session import (
     QUIC_APP,
@@ -74,6 +86,7 @@ from .frames import (
     ACK_ECN,
     CONNECTION_CLOSE,
     CONNECTION_CLOSE_APP,
+    CONNECTION_ID_LIMIT_ERROR,
     CRYPTO,
     CRYPTO_ERROR,
     INTERNAL_ERROR,
@@ -95,6 +108,7 @@ from .frames import (
     PING,
     PROTOCOL_VIOLATION,
     RESET_STREAM,
+    RESET_TOKEN_LEN,
     RETIRE_CONNECTION_ID,
     STOP_SENDING,
     STREAM,
@@ -173,12 +187,39 @@ comptime _ITEM_RESET = 8
 comptime _ITEM_NEW_TOKEN = 9
 comptime _ITEM_PMTU = 10
 """the probe's size"""
+comptime _ITEM_NEW_CID = 11
+"""the connection ID's sequence number"""
+comptime _ITEM_RETIRE_CID = 12
+"""the connection ID's sequence number"""
 
 comptime PMTU_MAX = 1500
 """The largest datagram path MTU discovery tries: a 1500-byte link's, less
 the IP and UDP headers (`_path_max`)."""
 comptime _PMTU_TRIES = 3
 comptime _PMTU_STEP = 16
+
+comptime _LOCAL_CIDS = 4
+"""Connection IDs of ours a client may hold at once, if it'll hold that many."""
+comptime _ISSUED_CIDS_MAX = 64
+"""How many a connection is ever given: a client retiring them can't have us making
+them for ever."""
+comptime _PEER_CIDS = 4
+"""Connection IDs of the client's we hold (our active_connection_id_limit)."""
+comptime _RETIRING_CIDS_MAX = 2 * _PEER_CIDS
+"""Its IDs we've retired and not had acknowledged, before we say it's too many
+(RFC 9000 5.1.2)."""
+comptime _PATH_TRIES = 3
+comptime _PATH_RETRY_NS = 1_000_000_000
+"""PATH_CHALLENGEs sent, and how long the longest wait is for each: about three PTOs in
+all, on a new path whose RTT isn't known (RFC 9000 8.2.4)."""
+
+comptime _PATH_DATAGRAM_MIN = 56
+"""The least a packet holding a path validation frame needs, with a connection ID of
+the longest length and its tag."""
+
+comptime SAME_ADDRESS = 0
+comptime NEW_PORT = 1
+comptime NEW_ADDRESS = 2
 
 
 comptime _SPARE_STREAMS = MAX_STREAMS
@@ -234,6 +275,50 @@ def _level_of(packet_type: Int) -> Int:
 def _put_var(mut b: ByteBuf, v: Int):
     b.reserve(8)
     b.commit(put_varint(b.write_ptr(), v))
+
+
+def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
+    for i in range(n):
+        if _byte(a + i) != _byte(b + i):
+            return False
+    return True
+
+
+def _address_change(a: Int, b: Int) -> Int:
+    """How the sockaddr at `b` differs from the one at `a`: SAME_ADDRESS, NEW_PORT
+    or NEW_ADDRESS (a family or an IP address of its own)."""
+    var x = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=a)
+    var y = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=b)
+    if x[].family() != y[].family():
+        return NEW_ADDRESS
+    if x[].family() == Int(AF_INET6):
+        if x[].hi_be != y[].hi_be or x[].lo_be != y[].lo_be:
+            return NEW_ADDRESS
+    elif x[].flowinfo != y[].flowinfo:
+        return NEW_ADDRESS  # an IPv4 sockaddr's address is where the flow label would be
+    return SAME_ADDRESS if x[].port_be == y[].port_be else NEW_PORT
+
+
+@fieldwise_init
+struct _LocalCid(Copyable):
+    """A connection ID of ours the client may use."""
+
+    var seq: Int
+    var cid: List[UInt8]
+    var token: List[UInt8]
+    """Its stateless reset token."""
+    var pending: Bool
+    """NEW_CONNECTION_ID is yet to go."""
+
+
+@fieldwise_init
+struct _PeerCid(Copyable):
+    """A connection ID of the client's we may use."""
+
+    var seq: Int
+    var cid: List[UInt8]
+    var token: List[UInt8]
+    """Its stateless reset token (the first has none: a client can't say)."""
 
 
 struct QStream(Movable):
@@ -397,6 +482,40 @@ struct QuicConn(Movable):
     after _KEY_UPDATE_PACKETS."""
     var payload: ByteBuf
     var probe_ping: Bool
+    var local_cids: List[_LocalCid]
+    var next_local_seq: Int
+    var cids_gone: List[_LocalCid]
+    """Retired by the client: the server's table lets go of them."""
+    var peer_cids: List[_PeerCid]
+    """The client's, the one in use (`dcid`) among them."""
+    var dcid_seq: Int
+    var retire_prior: Int
+    """The largest Retire Prior To it has sent."""
+    var retiring: List[Int]
+    """Its IDs we've stopped using, to say so with RETIRE_CONNECTION_ID."""
+    var rx_peer: Int
+    var rx_size: Int
+    var rx_cid: Int
+    """Where the datagram being read came from, its size, and where the ID it
+    was sent to is."""
+    var last_rx_cid: List[UInt8]
+    """The ID of ours the client last used."""
+    var response_to: List[UInt8]
+    var response_limit: Int
+    """Where `path_response` goes, and the most we may send there."""
+    var path_to: List[UInt8]
+    """Where `path_datagram`'s datagram goes."""
+    var old_peer: List[UInt8]
+    """The last address proven, while the current one isn't."""
+    var challenge: List[UInt8]
+    var challenge_pending: Bool
+    var challenge_deadline: Int
+    var challenge_tries: Int
+    var path_sending: Int
+    """`_fill` is building a path validation frame: which."""
+    var pmtu_restart: Bool
+    """The path changed: once proven, find its MTU."""
+    var idle_ns: Int
     var app_state: Int
     """The application's state for the connection (HTTP/3's), or 0; the
     server's `app_free` lets go of it."""
@@ -432,12 +551,14 @@ struct QuicConn(Movable):
         now: Int,
         retry_odcid: List[UInt8] = List[UInt8](),
         validated: Bool = False,
+        reset_token: List[UInt8] = List[UInt8](),
     ) raises:
         """`odcid` is the Destination Connection ID of the client's Initial
         (its keys come from it); after a Retry (`retry_odcid` not empty,
         from its token) it's the Retry's Source Connection ID, and
         `retry_odcid` the client's first. `validated`: a token proved the
-        client's address (RFC 9000 8.1), so no amplification limit."""
+        client's address (RFC 9000 8.1), so no amplification limit.
+        `reset_token`: the stateless reset token of `scid`."""
         self.state = STATE_HANDSHAKE
         self.scid = scid.copy()
         self.dcid = client_scid.copy()
@@ -484,7 +605,8 @@ struct QuicConn(Movable):
         self.validated = validated
         self.bytes_received = 0
         self.bytes_sent = 0
-        self.idle_deadline = now + IDLE_TIMEOUT_MS * 1_000_000
+        self.idle_ns = IDLE_TIMEOUT_MS * 1_000_000
+        self.idle_deadline = now + self.idle_ns
         self.ack_deadline = 0
         self.drain_deadline = 0
         self.close_code = 0
@@ -506,6 +628,29 @@ struct QuicConn(Movable):
         self.tx_phase_packets = 0
         self.payload = ByteBuf(PMTU_MAX)
         self.probe_ping = False
+        self.local_cids = List[_LocalCid]()
+        self.local_cids.append(_LocalCid(0, scid.copy(), reset_token.copy(), False))
+        self.next_local_seq = 1
+        self.cids_gone = List[_LocalCid]()
+        self.peer_cids = List[_PeerCid]()
+        self.peer_cids.append(_PeerCid(0, client_scid.copy(), List[UInt8]()))
+        self.dcid_seq = 0
+        self.retire_prior = 0
+        self.retiring = List[Int]()
+        self.rx_peer = 0
+        self.rx_size = 0
+        self.rx_cid = 0
+        self.last_rx_cid = scid.copy()
+        self.response_to = List[UInt8]()
+        self.response_limit = 0
+        self.path_to = List[UInt8]()
+        self.old_peer = List[UInt8]()
+        self.challenge = List[UInt8](length=8, fill=0)
+        self.challenge_pending = False
+        self.challenge_deadline = 0
+        self.challenge_tries = 0
+        self.path_sending = 0
+        self.pmtu_restart = False
         self.app_state = 0
         self.fill = False
         self.new_token = List[UInt8]()
@@ -541,7 +686,8 @@ struct QuicConn(Movable):
         ours.initial_max_stream_data_uni = STREAM_WINDOW
         ours.initial_max_streams_bidi = MAX_STREAMS
         ours.initial_max_streams_uni = MAX_UNI_STREAMS
-        ours.disable_active_migration = True
+        ours.active_connection_id_limit = _PEER_CIDS
+        ours.reset_token = reset_token.copy()
         var wire = List[UInt8]()
         write_params(ours, wire)
         self.tls = quic_session(config, Int(wire.unsafe_ptr()), len(wire))
@@ -569,14 +715,21 @@ struct QuicConn(Movable):
 
     # ------------------------------------------------------------ receiving
 
-    def on_datagram(mut self, data: Int, n: Int, now: Int):
-        """A datagram from the client: each coalesced packet in it."""
+    def on_datagram(mut self, data: Int, n: Int, peer: Int, now: Int):
+        """A datagram from the client, at the address `peer` (a sockaddr's
+        address): each coalesced packet in it."""
         if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
             return
+        var change = _address_change(Int(self.peer.unsafe_ptr()), peer)
+        if change != SAME_ADDRESS and not self.handshake_done:
+            return  # a client may not move before the handshake is over (RFC 9000 9)
         if self.state == STATE_CLOSING:
             self.close_pending = True  # answer with the close again
             return
-        self.bytes_received += n
+        if change == SAME_ADDRESS:
+            self.bytes_received += n
+        self.rx_peer = peer
+        self.rx_size = n
         var at = 0
         while at < n:
             var h = Header.empty()
@@ -602,16 +755,25 @@ struct QuicConn(Movable):
             else:
                 plen = self.rx[level].open(packet, h.end, h.pn_offset, largest, pn, header_len)
             if plen < 0:
+                if level == QUIC_APP and self._is_stateless_reset(data, n):
+                    self.state = STATE_DRAINING
+                    self.drain_deadline = now + 3 * self._pto()
+                    return
                 continue  # not authentic: dropped (RFC 9001 5.5)
             if level == QUIC_HANDSHAKE and not self.validated:
                 self.validated = True  # its address is proven (RFC 9000 8.1)
                 self._drop_keys(QUIC_INITIAL)
-            self.idle_deadline = now + IDLE_TIMEOUT_MS * 1_000_000
+            self.idle_deadline = now + self.idle_ns
+            self.rx_cid = packet + h.dcid
             var eliciting = False
-            var code = self._frames(packet + header_len, plen, h.type, level, now, eliciting)
+            var moving = False
+            var code = self._frames(packet + header_len, plen, h.type, level, now, eliciting, moving)
             if code != 0:
                 self.close(code)
                 return
+            if change != SAME_ADDRESS and moving and level == QUIC_APP and pn > largest:
+                self._migrate(peer, change, n, now)
+                change = SAME_ADDRESS
             if not self.recovery.on_packet_received(_space(level), pn, eliciting, now):
                 continue
             if eliciting and level == QUIC_APP and self.ack_deadline == 0:
@@ -698,9 +860,9 @@ struct QuicConn(Movable):
         if not self._tx_advance():
             self.close(INTERNAL_ERROR)
 
-    def _frames(mut self, payload: Int, n: Int, packet_type: Int, level: Int, now: Int, mut eliciting: Bool) -> Int:
-        """Handle a packet's frames: 0, or the transport error to close
-        with."""
+    def _frames(mut self, payload: Int, n: Int, packet_type: Int, level: Int, now: Int, mut eliciting: Bool, mut moving: Bool) -> Int:
+        """Handle a packet's frames: 0, or the transport error to close with.
+        `moving`: it isn't only probing a path (RFC 9000 9.1)."""
         var at = 0
         while at < n:
             var f = Frame.empty()
@@ -713,6 +875,8 @@ struct QuicConn(Movable):
             var t = f.type
             if t != PADDING and t != ACK and t != ACK_ECN and t != CONNECTION_CLOSE and t != CONNECTION_CLOSE_APP:
                 eliciting = True
+            if t != PADDING and t != PATH_CHALLENGE and t != PATH_RESPONSE and t != NEW_CONNECTION_ID:
+                moving = True
             var code = 0
             if t == ACK or t == ACK_ECN:
                 code = self._on_ack(payload, n, f, level, now)
@@ -737,15 +901,18 @@ struct QuicConn(Movable):
                     if not self.streams[i].send.all_acked():
                         self.stream_reset(i, f.b)
             elif t == PATH_CHALLENGE:
-                self.path_response.clear()
-                for k in range(8):
-                    self.path_response.append(UInt8(_byte(payload + f.data + k)))
+                self._on_challenge(payload + f.data)
+            elif t == PATH_RESPONSE:
+                self._on_path_response(payload + f.data)
+            elif t == NEW_CONNECTION_ID:
+                code = self._on_new_cid(payload, f)
+            elif t == RETIRE_CONNECTION_ID:
+                code = self._on_retire_cid(f.a)
             elif t == CONNECTION_CLOSE or t == CONNECTION_CLOSE_APP:
                 self.state = STATE_DRAINING
                 self.drain_deadline = now + 3 * self._pto()
                 return 0
-            # PING, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, PATH_RESPONSE,
-            # the BLOCKED frames and MAX_STREAMS need nothing more here.
+            # PING, the BLOCKED frames and MAX_STREAMS need nothing more here.
             if code != 0:
                 return code
         return 0
@@ -829,6 +996,12 @@ struct QuicConn(Movable):
                     self.new_token_pending = True
             elif kind == _ITEM_PMTU:
                 self._pmtu_result(a, acked)
+            elif kind == _ITEM_NEW_CID and not acked:
+                for i in range(len(self.local_cids)):
+                    if self.local_cids[i].seq == a:
+                        self.local_cids[i].pending = True
+            elif kind == _ITEM_RETIRE_CID and not acked:
+                self.retiring.append(a)
             elif kind == _ITEM_RESET:
                 var i = self.find_stream(a)
                 if i >= 0:
@@ -894,7 +1067,8 @@ struct QuicConn(Movable):
             self.max_data_peer = self.peer_params.initial_max_data
             self.recovery.max_ack_delay = self.peer_params.max_ack_delay_ms * 1_000_000
             if self.peer_params.max_idle_timeout_ms > 0:
-                self.idle_deadline = now + min(self.peer_params.max_idle_timeout_ms, IDLE_TIMEOUT_MS) * 1_000_000
+                self.idle_ns = min(self.peer_params.max_idle_timeout_ms, IDLE_TIMEOUT_MS) * 1_000_000
+                self.idle_deadline = now + self.idle_ns
         if quic_handshake_done(self.tls) and not self.handshake_done:
             self.handshake_done = True
             self.handshake_done_pending = True
@@ -1115,6 +1289,8 @@ struct QuicConn(Movable):
             t = min(t, loss)
         if self.ack_deadline != 0:
             t = min(t, self.ack_deadline)
+        if self.challenge_deadline != 0:
+            t = min(t, self.challenge_deadline)
         return t
 
     def on_timer(mut self, now: Int):
@@ -1125,6 +1301,10 @@ struct QuicConn(Movable):
         if now >= self.idle_deadline:
             self.state = STATE_CLOSED  # silently (RFC 9000 10.1)
             return
+        if self.challenge_deadline != 0 and now >= self.challenge_deadline:
+            self._challenge_unanswered(now)
+            if self.state == STATE_CLOSED:
+                return
         var loss = self.recovery.timer_deadline()
         if loss != 0 and now >= loss:
             var lost = List[SentPacket]()
@@ -1137,6 +1317,246 @@ struct QuicConn(Movable):
             self._black_hole()
             if what == TIMEOUT_PROBE:
                 self.probe_ping = True
+
+    # ------------------------------------------------------------ connection IDs
+
+    def wants_cid(self) -> Bool:
+        """Whether the client should be given another connection ID (`add_cid`)."""
+        if not self.handshake_done or self.state != STATE_OPEN or not self.have_peer_params:
+            return False
+        if self.next_local_seq >= _ISSUED_CIDS_MAX:
+            return False
+        return len(self.local_cids) < min(self.peer_params.active_connection_id_limit, _LOCAL_CIDS)
+
+    def add_cid(mut self, var cid: List[UInt8], var token: List[UInt8]):
+        self.local_cids.append(_LocalCid(self.next_local_seq, cid^, token^, True))
+        self.next_local_seq += 1
+
+    def _on_new_cid(mut self, payload: Int, f: Frame) -> Int:
+        """A connection ID from the client (RFC 9000 19.15): `a` its sequence number,
+        `b` the Retire Prior To."""
+        if len(self.dcid) == 0:
+            return PROTOCOL_VIOLATION  # it said it wouldn't have any
+        for i in range(len(self.peer_cids)):
+            var same = len(self.peer_cids[i].cid) == f.data_len and _same_bytes(
+                Int(self.peer_cids[i].cid.unsafe_ptr()), payload + f.data, f.data_len
+            )
+            if self.peer_cids[i].seq == f.a:
+                return 0 if same else PROTOCOL_VIOLATION  # a resend, or a contradiction
+            if same:
+                return PROTOCOL_VIOLATION  # one ID, two sequence numbers
+        if f.a < self.retire_prior:
+            self.retiring.append(f.a)  # already out of date
+        else:
+            var cid = List[UInt8](capacity=f.data_len)
+            for i in range(f.data_len):
+                cid.append(UInt8(_byte(payload + f.data + i)))
+            var token = List[UInt8](capacity=RESET_TOKEN_LEN)
+            for i in range(RESET_TOKEN_LEN):
+                token.append(UInt8(_byte(payload + f.token + i)))
+            self.peer_cids.append(_PeerCid(f.a, cid^, token^))
+        if f.b > self.retire_prior:
+            self.retire_prior = f.b
+            self._retire_peer_cids()
+        if len(self.peer_cids) > _PEER_CIDS or len(self.retiring) > _RETIRING_CIDS_MAX:
+            return CONNECTION_ID_LIMIT_ERROR
+        return 0
+
+    def _retire_peer_cids(mut self):
+        """Stop using the client's IDs before `retire_prior`, moving on from the
+        one in use if it's among them."""
+        var i = 0
+        while i < len(self.peer_cids):
+            if self.peer_cids[i].seq < self.retire_prior:
+                self.retiring.append(self.peer_cids[i].seq)
+                _ = self.peer_cids.pop(i)
+            else:
+                i += 1
+        if self.dcid_seq < self.retire_prior:
+            self._use_next_peer_cid()
+
+    def _use_next_peer_cid(mut self):
+        """The client's lowest ID not yet used becomes the one we send to."""
+        var best = -1
+        for i in range(len(self.peer_cids)):
+            if self.peer_cids[i].seq > self.dcid_seq and (best < 0 or self.peer_cids[i].seq < self.peer_cids[best].seq):
+                best = i
+        if best >= 0:
+            self.dcid = self.peer_cids[best].cid.copy()
+            self.dcid_seq = self.peer_cids[best].seq
+
+    def _on_retire_cid(mut self, seq: Int) -> Int:
+        """The client is done with one of ours (RFC 9000 19.16)."""
+        if seq >= self.next_local_seq:
+            return PROTOCOL_VIOLATION
+        for i in range(len(self.local_cids)):
+            if self.local_cids[i].seq == seq:
+                if _same_bytes(Int(self.local_cids[i].cid.unsafe_ptr()), self.rx_cid, CID_LEN):
+                    return PROTOCOL_VIOLATION  # retired in a packet sent to it
+                self.cids_gone.append(self.local_cids.pop(i))
+                break
+        return 0
+
+    def _cid_frames_due(self) -> Bool:
+        if len(self.retiring) > 0:
+            return True
+        for i in range(len(self.local_cids)):
+            if self.local_cids[i].pending:
+                return True
+        return False
+
+    def _cid_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool):
+        for i in range(len(self.local_cids)):
+            if self.local_cids[i].pending and budget - self.payload.readable() > 24 + CID_LEN + RESET_TOKEN_LEN:
+                _put_var(self.payload, NEW_CONNECTION_ID)
+                _put_var(self.payload, self.local_cids[i].seq)
+                _put_var(self.payload, 0)
+                self.payload.append_byte(UInt8(CID_LEN))
+                self.payload.append(Int(self.local_cids[i].cid.unsafe_ptr()), CID_LEN)
+                self.payload.append(Int(self.local_cids[i].token.unsafe_ptr()), RESET_TOKEN_LEN)
+                self.local_cids[i].pending = False
+                items.append(_ITEM_NEW_CID)
+                items.append(self.local_cids[i].seq)
+                items.append(0)
+                items.append(0)
+                eliciting = True
+        while len(self.retiring) > 0 and budget - self.payload.readable() > 16:
+            var seq = self.retiring.pop()
+            _put_var(self.payload, RETIRE_CONNECTION_ID)
+            _put_var(self.payload, seq)
+            items.append(_ITEM_RETIRE_CID)
+            items.append(seq)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+
+    def _is_stateless_reset(self, data: Int, n: Int) -> Bool:
+        """A datagram that doesn't open: is it ending in a token the client gave
+        us (RFC 9000 10.3.1)?"""
+        if n < 21:
+            return False
+        for i in range(len(self.peer_cids)):
+            if len(self.peer_cids[i].token) == RESET_TOKEN_LEN and _same_bytes(
+                Int(self.peer_cids[i].token.unsafe_ptr()), data + n - RESET_TOKEN_LEN, RESET_TOKEN_LEN
+            ):
+                return True
+        return False
+
+    # ------------------------------------------------------------ paths
+
+    def _migrate(mut self, peer: Int, change: Int, n: Int, now: Int):
+        """The client has moved to `peer` (RFC 9000 9.3): what we send goes there
+        from now on, as far as that address has earned, until it proves itself."""
+        var back = len(self.old_peer) > 0 and _address_change(Int(self.old_peer.unsafe_ptr()), peer) == SAME_ADDRESS
+        if self.validated:
+            self.old_peer = self.peer.copy()
+        _copy(Int(self.peer.unsafe_ptr()), peer, len(self.peer))
+        if change == NEW_ADDRESS:
+            self.recovery.new_path()
+            self.pmtu = MAX_DATAGRAM
+            self.pmtu_probe = 0
+            self.pmtu_pending = False
+            self.pmtu_restart = True
+        # A client that moved by itself uses a new ID, so as not to be followed
+        # (9.5), and we use a new one of its too. A NAT's rebinding changes neither.
+        if not _same_bytes(Int(self.last_rx_cid.unsafe_ptr()), self.rx_cid, CID_LEN):
+            var was = self.dcid_seq
+            self._use_next_peer_cid()
+            if self.dcid_seq != was:
+                self.retiring.append(was)
+                for i in range(len(self.peer_cids)):
+                    if self.peer_cids[i].seq == was:
+                        _ = self.peer_cids.pop(i)
+                        break
+            for i in range(CID_LEN):
+                self.last_rx_cid[i] = UInt8(_byte(self.rx_cid + i))
+        if back:
+            self.validated = True  # it proved this one before
+            self.challenge_pending = False
+            self.challenge_deadline = 0
+            self.old_peer.clear()
+            self._path_proven()
+            return
+        self.validated = False
+        self.bytes_received = n
+        self.bytes_sent = 0
+        if random_bytes(Int(self.challenge.unsafe_ptr()), 8):
+            self.challenge_pending = True
+            self.challenge_tries = 1
+            self.challenge_deadline = now + self._challenge_wait()
+
+    def _challenge_wait(self) -> Int:
+        return max(self._pto(), _PATH_RETRY_NS)
+
+    def _challenge_unanswered(mut self, now: Int):
+        if self.challenge_tries < _PATH_TRIES:
+            self.challenge_tries += 1
+            self.challenge_pending = True
+            self.challenge_deadline = now + self._challenge_wait()
+            return
+        self.challenge_pending = False
+        self.challenge_deadline = 0
+        if len(self.old_peer) == 0:
+            self.state = STATE_CLOSED  # nowhere proven to go (RFC 9000 9.3.2): silently
+            return
+        self.peer = self.old_peer.copy()
+        self.old_peer.clear()
+        self.validated = True
+
+    def _on_challenge(mut self, data: Int):
+        """Answered to where it came from, and only as much as it's earned there."""
+        self.path_response.clear()
+        for k in range(8):
+            self.path_response.append(UInt8(_byte(data + k)))
+        self.response_to.clear()
+        for k in range(len(self.peer)):
+            self.response_to.append(UInt8(_byte(self.rx_peer + k)))
+        var here = _address_change(Int(self.peer.unsafe_ptr()), self.rx_peer) == SAME_ADDRESS
+        self.response_limit = MIN_INITIAL_DATAGRAM if here and self.validated else min(3 * self.rx_size, MIN_INITIAL_DATAGRAM)
+
+    def _on_path_response(mut self, data: Int):
+        """It may come by any path (RFC 9000 8.2.3); one we didn't ask for means nothing."""
+        if self.challenge_deadline == 0 or not _same_bytes(Int(self.challenge.unsafe_ptr()), data, 8):
+            return
+        self.validated = True
+        self.challenge_pending = False
+        self.challenge_deadline = 0
+        self.old_peer.clear()
+        self._path_proven()
+
+    def _path_proven(mut self):
+        if self.pmtu_restart:
+            self.pmtu_restart = False
+            self._pmtu_start()
+
+    def path_datagram(mut self, buf: Int, room: Int, now: Int) -> Int:
+        """A datagram of path validation, if one is due, into `buf`, to go alone to
+        `path_to`: its length, or 0. An answer first, then a challenge of ours."""
+        if self.state != STATE_OPEN or not self.tx[QUIC_APP].ready():
+            return 0
+        var size = min(room, MIN_INITIAL_DATAGRAM)
+        if len(self.path_response) > 0:
+            size = min(size, self.response_limit)
+            if size < _PATH_DATAGRAM_MIN:
+                self.path_response.clear()  # too little earned: it can ask again
+                return 0
+            self.path_to = self.response_to.copy()
+            self.path_sending = PATH_RESPONSE
+        elif self.challenge_pending:
+            if not self.validated:
+                size = min(size, 3 * self.bytes_received - self.bytes_sent)
+            if size < _PATH_DATAGRAM_MIN:
+                return 0
+            self.path_to = self.peer.copy()
+            self.path_sending = PATH_CHALLENGE
+        else:
+            return 0
+        var ours = self.path_sending == PATH_CHALLENGE  # it counts on this path
+        var n = self._packet(QUIC_APP, buf, size, size, now)
+        self.path_sending = 0
+        if ours:
+            self.bytes_sent += n
+        return n
 
     # ------------------------------------------------------------ path MTU
 
@@ -1194,7 +1614,7 @@ struct QuicConn(Movable):
     def probe_datagram(mut self, buf: Int, room: Int, now: Int) -> Int:
         """A path MTU probe, if one is due, into `buf`: its length (sent
         on its own, at its size), or 0."""
-        if not self.pmtu_pending or self.state != STATE_OPEN or not self.tx[QUIC_APP].ready():
+        if not self.pmtu_pending or self.state != STATE_OPEN or not self.tx[QUIC_APP].ready() or not self.validated:
             return 0
         var size = self.pmtu_probe
         if size > room or self.recovery.window() < size:
@@ -1228,7 +1648,7 @@ struct QuicConn(Movable):
         if level == QUIC_APP:
             if self.handshake_done_pending or self.max_data_pending or self.max_streams_pending or self.new_token_pending:
                 return True
-            if len(self.path_response) > 0:
+            if self._cid_frames_due():
                 return True
             for i in range(len(self.streams)):
                 if not self.streams[i].recv_limit_sent or self.streams[i].reset_pending:
@@ -1388,6 +1808,16 @@ struct QuicConn(Movable):
         var eliciting = False
         if self.close_pending:
             self._close_frame(level)
+        elif self.path_sending != 0:
+            # Lost, a new one goes: `_challenge_unanswered`, or the client asks again.
+            _put_var(self.payload, self.path_sending)
+            if self.path_sending == PATH_RESPONSE:
+                self.payload.append(Int(self.path_response.unsafe_ptr()), 8)
+                self.path_response.clear()
+            else:
+                self.payload.append(Int(self.challenge.unsafe_ptr()), 8)
+                self.challenge_pending = False
+            eliciting = True
         elif self.pmtu_sending:
             # A probe: PING alone (and padding), so that its loss costs
             # nothing to send again.
@@ -1424,7 +1854,7 @@ struct QuicConn(Movable):
                 eliciting = True
         if self.payload.readable() == 0:
             return 0
-        if eliciting and self.recovery.probe_space == space and not self.pmtu_sending:
+        if eliciting and self.recovery.probe_space == space and not self.pmtu_sending and self.path_sending == 0:
             self.probe_ping = False
         # Padding: room for the header protection sample, and the 1200
         # bytes an ack-eliciting Initial's datagram needs.
@@ -1489,11 +1919,7 @@ struct QuicConn(Movable):
             items.append(0)
             items.append(0)
             eliciting = True
-        if len(self.path_response) > 0:
-            _put_var(self.payload, PATH_RESPONSE)
-            self.payload.append(Int(self.path_response.unsafe_ptr()), 8)
-            self.path_response.clear()
-            eliciting = True
+        self._cid_frames(budget, items, eliciting)
         if self.max_data_pending:
             _put_var(self.payload, MAX_DATA)
             _put_var(self.payload, self.max_data_local)

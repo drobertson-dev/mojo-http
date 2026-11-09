@@ -24,3 +24,4 @@ __pycache__/
 # The launcher package (python/), installed editable
 *.egg-info/
 /python/build/
+tests/quic/interop/mojo-http.tar

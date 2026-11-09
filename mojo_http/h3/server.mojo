@@ -83,6 +83,7 @@ from mojo_http.platform.socket import AF_INET, Ipv6, SockAddrIn6
 from mojo_http.quic.conn import STATE_CLOSING, QuicConn
 from mojo_http.quic.packet import get_varint, put_varint, varint_size
 from mojo_http.net.udp import UdpSocket
+from mojo_http.runtime.executor import current_executor
 from mojo_http.quic.server import QuicServer
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING
@@ -1401,18 +1402,17 @@ def h3_ws_input(ca: Int, deadline: Int) -> Int:
 # --------------------------------------------------------------------------
 
 
-def h3_endpoint(ctx: Int, tls: Int, host: String, port: Int, retry: Bool = False, token_key: Int = 0) -> Int:
-    """A worker's HTTP/3 endpoint on `host:port` over UDP (its own socket,
-    SO_REUSEPORT): its H3Env's address (with the QuicServer), or 0 if the
-    socket can't be had. `retry` and `token_key` are the QuicServer's
-    (address validation)."""
+def h3_endpoint(ctx: Int, tls: Int, fd: Int, retry: Bool, token_key: Int, worker: Int, routed: Bool) -> Int:
+    """A worker's HTTP/3 endpoint on its own bound UDP socket `fd`: its
+    H3Env's address (with the QuicServer), or 0 if it can't be registered. The rest
+    are the QuicServer's."""
     try:
-        var sock = UdpSocket.bind(host, port, reuse_port=True)
+        var sock = UdpSocket.adopt(current_executor(), fd)
         var em = alloc(Layout[H3Env].single())
         em.unsafe_ptr().unsafe_write(H3Env(ctx))
         var env = Int(em^.unsafe_leak())
         var sm = alloc(Layout[QuicServer].single())
-        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free, retry, token_key))
+        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free, retry, token_key, worker, routed))
         EnvPtr(unsafe_from_address=env)[].server = Int(sm^.unsafe_leak())
         return env
     except:

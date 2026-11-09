@@ -148,6 +148,26 @@ struct Recovery(Movable):
         self.max_datagram = MAX_DATAGRAM
         self.persistent = False
 
+    def new_path(mut self):
+        """The peer's address changed, more than its port: what we know of the
+        old path says nothing of this one, and what went there no longer counts
+        against it (RFC 9000 9.4)."""
+        self.latest_rtt = 0
+        self.smoothed_rtt = INITIAL_RTT_NS
+        self.rttvar = INITIAL_RTT_NS // 2
+        self.min_rtt = 0
+        self.has_rtt_sample = False
+        self.pto_count = 0
+        self.cwnd = INITIAL_WINDOW
+        self.ssthresh = 1 << 62
+        self.recovery_start = -1
+        self.max_datagram = MAX_DATAGRAM
+        for s in range(len(self.spaces)):
+            for i in range(len(self.spaces[s].sent)):
+                self.spaces[s].sent[i].in_flight = False
+            self.spaces[s].eliciting_in_flight = 0
+        self.bytes_in_flight = 0
+
     # ------------------------------------------------------------ sending
 
     def take_pn(mut self, space: Int) -> Int:

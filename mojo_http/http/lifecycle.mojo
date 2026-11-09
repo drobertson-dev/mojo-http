@@ -1,5 +1,6 @@
 """A server from start to stop: `HttpServer`, its supervisor and workers, connection admission, draining, and the TLS and HTTP/3 parts that start with it."""
 
+from std.ffi import c_int
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.os import getenv
@@ -30,6 +31,7 @@ from mojo_http.quic.server import serve_quic
 from .shared import shared_bytes
 from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
+from mojo_http.net.udp import route_by_connection_id, udp_bound_fd
 from mojo_http.net.transport import (
     LINGER_BYTES,
     LINGER_NS,
@@ -43,7 +45,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.fs import pread
-from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
+from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN
@@ -164,9 +166,12 @@ struct _ServeArgs(Movable):
     removed when it stops listening; else empty."""
     var h3_tls: Int
     """HTTP/3's TlsConfig (ALPN h3), or 0."""
-    var h3_host: String
+    var h3_fds: List[Int]
+    """Each worker's UDP socket, bound in order (their places in the SO_REUSEPORT
+    group); none if they couldn't be had: HTTP/1.1 and HTTP/2 go on."""
+    var h3_routed: Bool
     var h3_port: Int
-    var h3_start: def(Int, Int) thin -> None
+    var h3_start: def(Int, Int, Int) thin -> None
     """Starts a worker's HTTP/3 endpoint (only `start_tls` sets a real one,
     so a plain server doesn't link QUIC's TLS)."""
     var h3_token_key: List[UInt8]
@@ -213,7 +218,8 @@ struct _ServeArgs(Movable):
         self.drain_deadline = Atomic[Int](_NO_LIMIT)
         self.unix_path = String()
         self.h3_tls = 0
-        self.h3_host = String()
+        self.h3_fds = List[Int]()
+        self.h3_routed = False
         self.h3_port = 0
         self.h3_start = _no_h3_start
         self.h3_token_key = List[UInt8]()
@@ -455,7 +461,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
         _ctx_release(ctx)
         return 1
     _ctx_start(ctx)
-    _h3_begin(ctx, args)
+    _h3_begin(ctx, args, worker)
     spawn(_http_supervisor(ctx)).detach()
     while True:
         if __await _ConnSlot(ctx) != 0:
@@ -503,20 +509,35 @@ def _app_drop[A: App](addr: Int):
 def _no_app_drop(addr: Int):
     pass
 
-def _no_h3_start(ctx: Int, args: Int):
+def _no_h3_start(ctx: Int, args: Int, worker: Int):
     pass
 
-@no_inline
-def _h3_begin(ctx: Int, args: Int):
-    var a = _ArgsPtr(unsafe_from_address=args)
-    a[].h3_start(ctx, args)
 
-def _h3_start(ctx: Int, args: Int):
+def _h3_sockets(host: StringSpan, port: Int, workers: Int) -> List[Int]:
+    """A UDP socket for each worker, in order, or none."""
+    var fds = List[Int](capacity=workers)
+    try:
+        for _ in range(workers):
+            fds.append(udp_bound_fd(host, port, reuse_port=True))
+    except:
+        for fd in fds:
+            _ = sys_close(c_int(fd))
+        fds.clear()
+    return fds^
+
+@no_inline
+def _h3_begin(ctx: Int, args: Int, worker: Int):
+    var a = _ArgsPtr(unsafe_from_address=args)
+    a[].h3_start(ctx, args, worker)
+
+def _h3_start(ctx: Int, args: Int, worker: Int):
     """A worker's HTTP/3 endpoint: its UDP socket and task (`start_tls`
     sets this with `config.h3`)."""
     var a = _ArgsPtr(unsafe_from_address=args)
+    if worker >= len(a[].h3_fds):
+        return
     var env = h3_endpoint(
-        ctx, a[].h3_tls, a[].h3_host, a[].h3_port, a[].config.h3_retry, Int(a[].h3_token_key.unsafe_ptr())
+        ctx, a[].h3_tls, a[].h3_fds[worker], a[].config.h3_retry, Int(a[].h3_token_key.unsafe_ptr()), worker, a[].h3_routed
     )
     if env == 0:
         return  # no UDP socket: HTTP/1.1 and HTTP/2 go on
@@ -754,7 +775,7 @@ struct HttpServer(Movable):
         tls: Int,
         driven: Bool = False,
         h3_tls: Int = 0,
-        h3_start: def(Int, Int) thin -> None = _no_h3_start,
+        h3_start: def(Int, Int, Int) thin -> None = _no_h3_start,
         h3_token_key: List[UInt8] = List[UInt8](),
         client_cert: def(Int) thin -> ClientCertificate = no_client_certificate,
     ) raises -> HttpServer:
@@ -786,7 +807,10 @@ struct HttpServer(Movable):
             a.unsafe_ptr()[].unix_path = String(unix)
         if h3_tls != 0:
             a.unsafe_ptr()[].h3_tls = h3_tls
-            a.unsafe_ptr()[].h3_host = String(host)
+            a.unsafe_ptr()[].h3_fds = _h3_sockets(host, listener.local_port(), workers)
+            a.unsafe_ptr()[].h3_routed = workers == 1 or (
+                len(a.unsafe_ptr()[].h3_fds) > 0 and route_by_connection_id(a.unsafe_ptr()[].h3_fds[0])
+            )
             a.unsafe_ptr()[].h3_port = listener.local_port()
             a.unsafe_ptr()[].h3_start = h3_start
             a.unsafe_ptr()[].h3_token_key = h3_token_key.copy()
