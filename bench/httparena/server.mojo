@@ -1078,6 +1078,7 @@ def main() raises:
         level=_env_int("MOJO_COMPRESS_LEVEL", 2),
     )
     var config = ServerConfig.default()
+    config.pin_workers = _env_int("MOJO_PIN_WORKERS", 0) != 0
     if mode == "gateway":
         _ = setenv("MOJO_UPSTREAM", String(args[6]) if len(args) > 6 else String("http://127.0.0.1:8080"))
         var edge = Router()

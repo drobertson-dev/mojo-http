@@ -272,7 +272,10 @@ same A/B on a heavily loaded host (load average ~13; unpipelined fell to
 ~90k for both builds), so ratios only: depth 8 went from 167-202k to
 612-621k on one worker and from 286-288k to 582-826k on four.
 
-## Per-worker SO_REUSEPORT listeners (M6.2, 2026-10-26, not adopted)
+## Per-worker SO_REUSEPORT listeners (M6.2, 2026-10-26, on a shared VM)
+
+Not adopted on this evidence. Linux has since gone to a socket per worker, by
+default with several workers.
 
 Linux VM as above, 4 workers, hello world, 3 s runs, interleaved builds
 (all including M6.1): **shared** (one listener for every worker, the
@@ -1751,3 +1754,36 @@ league's rivals: the engine league's entries were never run on this box. static-
 points between its rounds, so it is level, not ahead. json-h2c is the one that went
 backwards, by more than the -2 to -3.5% the memory work cost it in its own pairs; plod
 rose in this window too.
+
+## Workers pinned to CPUs (2026-11-09)
+
+The same box, `MOJO_PIN_WORKERS` off against on, otherwise the same tree (`0eec3b5`), two
+back-to-back rounds. Change in requests per second, and per connection count where a
+profile has several:
+
+| Profile | Round 1 | Round 2 |
+|---|---|---|
+| baseline-h3 | +3.6% | +2.3% |
+| pipelined | +1.4% | +0.9% |
+| latency-500k-8cpu | +0.4% | +1.4% |
+| baseline | +1.1% | -0.3% |
+| echo-ws | -0.1, +0.5, +0.1% | +1.0, +0.5, +0.4% |
+| async | +2.1% | -0.9% |
+| json-h2c | -0.7, +0.3% | +1.3, +1.7% |
+| static-h2 | +1.1, +0.7% | -0.8, -1.1% |
+
+The gain is in tail latency, on the profile that holds a high fixed rate:
+
+| latency-1m | CPU per request | p99 | p99.9 |
+|---|---|---|---|
+| free, round 1 | 11.78 us | 398 us | 4,550 us |
+| pinned, round 1 | 11.57 us | 140 us | 2,731 us |
+| free, round 2 | 11.64 us | 371 us | 1,278 us |
+| pinned, round 2 | 11.56 us | 121 us | 2,159 us |
+
+p99 is about three times lower, level with the 134 us of `httparena-io_uring`, which also
+pins. p99.9 stays noisy. At the gentler latency-10k, nothing moved (p99 78 and 79 us
+either way).
+
+The entry turns it on. The default stays off: on a machine shared with other work, a
+pinned worker can't move away from a CPU that's busy.

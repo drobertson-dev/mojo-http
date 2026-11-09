@@ -88,6 +88,7 @@ from .parser import (
 from .response import DateCache, reason_phrase
 from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
+from mojo_http.platform.thread import pin_thread
 from .handles import (
     Context,
     ERR_BUSY,
@@ -445,6 +446,8 @@ __async def _http_supervisor(ctx: Int) -> Int:
     return 0
 
 __async def _http_worker(worker: Int, args: Int) -> Int:
+    if _ArgsPtr(unsafe_from_address=args)[].config.pin_workers:
+        pin_thread(worker)
     var ctx = _ctx_new(args, worker)
     var l = SharedListener(_listen_fd(args, worker)).attach()
     if l.src == 0:

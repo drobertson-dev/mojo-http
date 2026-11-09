@@ -5,10 +5,12 @@ Probe p11 verified that coroutines created and resumed on such threads work,
 including frames allocated on one thread and resumed on another.
 """
 
+from std.bit import pop_count
 from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import num_logical_cores
+from std.sys.info import CompilationTarget
 
 from .signal import block_stop_signals
 
@@ -80,3 +82,35 @@ def spawn_thread(entry: ThreadEntry, arg: Int) -> Thread:
 def cpu_count() -> Int:
     """Logical CPUs available to the process."""
     return num_logical_cores()
+
+
+comptime _CPU_WORDS = 16
+"""The affinity mask's 64-bit words: room for 1,024 CPUs."""
+
+
+def pin_thread(index: Int):
+    """Keep this thread on the `index`th of the CPUs it may run on (wrapping
+    round): a worker per CPU then stays on its own, with what it had in cache.
+    Linux only; elsewhere, and if the kernel refuses, it stays free to move."""
+    comptime if CompilationTarget.is_linux():
+        var mask = List[UInt64](length=_CPU_WORDS, fill=0)
+        var bytes = _CPU_WORDS * 8
+        if external_call["sched_getaffinity", c_int](0, bytes, mask.unsafe_ptr()) != 0:
+            return
+        var allowed = 0
+        for w in mask:
+            allowed += Int(pop_count(w))
+        if allowed == 0:
+            return
+        var left = index % allowed
+        for i in range(_CPU_WORDS):
+            var w = mask[i]
+            mask[i] = 0
+            for bit in range(64):
+                if (w >> UInt64(bit)) & 1 == 0:
+                    continue
+                if left == 0:
+                    mask[i] = UInt64(1) << UInt64(bit)
+                left -= 1
+        _ = external_call["sched_setaffinity", c_int](0, bytes, mask.unsafe_ptr())
+        _ = mask^  # alive through the calls (rule 8)

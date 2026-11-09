@@ -1,6 +1,9 @@
 # HTTP/1.1 server behaviour over real sockets (Milestone 4).
 # Clients are raw TCP so tests control exactly what goes on the wire.
 
+from std.bit import pop_count
+from std.ffi import external_call, c_int
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep
 
@@ -32,11 +35,28 @@ __async def endless(s: Stream) -> Int:
         _ = __await sleep_ms(5)
 
 
+def cpus_allowed() -> Int:
+    """The CPUs this thread may run on; 1 where the kernel has no such mask."""
+    comptime if CompilationTarget.is_linux():
+        var mask = List[UInt64](length=16, fill=0)
+        if external_call["sched_getaffinity", c_int](0, 128, mask.unsafe_ptr()) != 0:
+            return -1
+        var n = 0
+        for w in mask:
+            n += Int(pop_count(w))
+        _ = mask^  # alive through the call (rule 8)
+        return n
+    else:
+        return 1
+
+
 def handler(req: Request, res: Response):
     var path = req.path()
     if path == "/":
         res.header("Content-Type", "text/plain")
         res.text("Hello")
+    elif path == "/cpus":
+        res.text(String(cpus_allowed()))
     elif path == "/echo":
         res.write_bytes(req.body_bytes())
     elif path == "/query":
@@ -221,6 +241,16 @@ def test_get_and_close() raises:
     assert_true(resp.find("Connection: close\r\n") != -1, resp)
     assert_true(resp.find("\r\nDate: ") != -1, resp)
     assert_equal(body_of(resp), "Hello")
+
+
+def test_pinned_workers_keep_to_one_cpu() raises:
+    var config = ServerConfig.default()
+    config.pin_workers = True
+    var server = start_server(config)
+    var resp = run_exchange(server.port(), "GET /cpus HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), "1")
 
 
 def test_pipelined_requests_in_order() raises:

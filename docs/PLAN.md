@@ -14,7 +14,7 @@ each milestone's notes, measurements and decisions, in order.
 | 3: multicore | Done: worker threads, a shared listener, cross-thread stop. Cross-worker messages are pending |
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streamed responses |
 | 5: measured optimization | Ongoing ([bench/README.md](../bench/README.md)) |
-| 6: Linux performance | Partly done: pipelined responses coalesced into one write. Per-worker `SO_REUSEPORT` listeners measured (no win on a shared VM; kept on a branch for bare metal); io_uring left to a spike; numbers from a separate client on bare metal still to do |
+| 6: Linux performance | Done: pipelined responses coalesced into one write, a `SO_REUSEPORT` listener per worker, io_uring, optional pinning, measured on a 32-core box with the client on its own cores |
 | 7: transport seam | Done: TCP and TLS behind one transport interface. HTTP/1.1 and HTTP/2 keep their own connection drivers |
 | 8: TLS 1.3 | Done: the protocol in Mojo on AWS-LC primitives; X25519MLKEM768, X25519, P-256; tickets and resumption; tlsfuzzer and BoGo lanes |
 | 9: HTTP/2 | Done, on by default: ALPN h2 and h2c, HPACK with indexed responses, flow control, streamed responses, abuse limits; h2spec 146/146 over TLS |
@@ -153,8 +153,6 @@ After 1.0:
 - **Protocol additions:**
   - RFC 9218 priorities.
 - **Runtime:**
-  - channels between workers (the wake side is done: `remote_wake`);
-  - the io_uring spike;
-  - the `SO_REUSEPORT` re-test on bare metal.
+  - channels between workers (the wake side is done: `remote_wake`).
 - **The shared contract:** WebSockets as v1.2, with one shared checker
   for the behaviour cases.
