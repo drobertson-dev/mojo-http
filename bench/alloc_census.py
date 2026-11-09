@@ -19,6 +19,8 @@ steady state, the connection's setup excluded. Workloads, GET
     h2c-32      HTTP/2, 32 streams at a time
     h2-tls      HTTP/2 over TLS, one stream at a time
     h2-tls-32   HTTP/2 over TLS, 32 streams at a time
+    grpc        unary gRPC (GetSum) over HTTP/2, one call at a time
+    grpc-32     the same, 32 at a time
     h3          HTTP/3, one request at a time (aioquic, the pinned copy
                 `pixi run quic-check` installs in build/conformance)
     h3-32       HTTP/3, 32 at a time
@@ -55,6 +57,9 @@ PATH = b"/baseline2?a=1&b=1"
 WARMUP = 300
 STATIC = os.path.join(OUT, "static")
 ACCEPT = b"br;q=1, gzip;q=0.8"
+GRPC_FIELDS = [(b"content-type", b"application/grpc"), (b"te", b"trailers")]
+GRPC_REQUEST = bytes([0, 0, 0, 0, 4, 0x08, 1, 0x10, 2])  # SumRequest{a: 1, b: 2}
+GRPC_REPLY = bytes([0, 0, 0, 0, 2, 0x08, 3])  # SumReply{result: 3}
 
 
 def make_static():
@@ -87,6 +92,8 @@ def requests_for(kind):
         return [(PATH, [], b"2")]
     if kind == "delay":
         return [(b"/delay/1", [], b"1")]
+    if kind == "grpc":
+        return [(b"/benchmark.BenchmarkService/GetSum", GRPC_FIELDS, GRPC_REPLY)]
     out = []
     for name, twin in (("style.css", "style.css.br"), ("logo.webp", "logo.webp"), ("app.js", "app.js.br")):
         with open(os.path.join(STATIC, twin), "rb") as f:
@@ -233,17 +240,20 @@ class H2:
         self.s = s
         self.buf = b""
         self.sid = 1
+        self.grpc = kind == "grpc"
         # Each request's block, as a client that indexes nothing sends it:
         # :method GET, :scheme, then :path, :authority and the rest as
         # literals (accept-encoding by its static index, 16).
         authority = b"example.test"
         self.reqs = []
         for path, fields, body in requests_for(kind):
-            block = bytes([0x82, 0x87 if tls else 0x86, 0x04, len(path)]) + path
+            block = bytes([0x83 if self.grpc else 0x82, 0x87 if tls else 0x86, 0x04, len(path)]) + path
             block += bytes([0x01, len(authority)]) + authority
             for name, value in fields:
-                assert name == b"accept-encoding"
-                block += bytes([0x0F, 0x01, len(value)]) + value
+                if name == b"accept-encoding":
+                    block += bytes([0x0F, 0x01, len(value)]) + value
+                else:
+                    block += bytes([0x00, len(name)]) + name + bytes([len(value)]) + value
             self.reqs.append((block, body))
         self.turn = 0
         s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(SETTINGS, 0, 0)
@@ -258,7 +268,11 @@ class H2:
             for _ in range(k):
                 block, expect = self.reqs[self.turn % len(self.reqs)]
                 self.turn += 1
-                out += frame(HEADERS, 0x5, self.sid, block)  # END_STREAM | END_HEADERS
+                if self.grpc:
+                    out += frame(HEADERS, 0x4, self.sid, block)  # END_HEADERS
+                    out += frame(DATA, 0x1, self.sid, GRPC_REQUEST)  # END_STREAM
+                else:
+                    out += frame(HEADERS, 0x5, self.sid, block)  # END_STREAM | END_HEADERS
                 want[self.sid] = expect
                 self.sid += 2
             self.s.sendall(out)
@@ -385,6 +399,8 @@ WORKLOADS = {  # name: server mode, client, requests in flight, request set
     "h1-async": ("plain", lambda port, kind: H1(port, kind), 1, "delay"),
     "h2c": ("plain", lambda port, kind: H2(port, False, kind), 1, "baseline"),
     "h2c-32": ("plain", lambda port, kind: H2(port, False, kind), 32, "baseline"),
+    "grpc": ("plain", lambda port, kind: H2(port, False, kind), 1, "grpc"),
+    "grpc-32": ("plain", lambda port, kind: H2(port, False, kind), 32, "grpc"),
     "h2-tls": ("h2", lambda port, kind: H2(port, True, kind), 1, "baseline"),
     "h2-tls-32": ("h2", lambda port, kind: H2(port, True, kind), 32, "baseline"),
     "h3": ("h2", lambda port, kind: H3(port, kind), 1, "baseline"),
