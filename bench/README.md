@@ -1656,3 +1656,48 @@ alone:
 this order, so each can reuse what the one before freed: h1 is exact, TLS is a
 lower bound, and its h2-over-TLS and WebSocket figures aren't comparable and
 are left out.)
+
+**After the work on it** (`603d0a9` and `3aef60d`: buffers held only while they
+have bytes, by size from a per-worker pool; the receive ring starting small). Each
+pair interleaved against the commit before it:
+
+| KiB per held connection | h1 | TLS | h2c | h2 over TLS | WebSocket |
+|---|---|---|---|---|---|
+| before | 15.7 | 42.1 | 72.3 | 104.3 | 14.2 |
+| after | 4.2 | 9.0 | 23.3 | 28.5 | 14.2 |
+
+| Profile (connections) | Memory, MiB | Requests, against before |
+|---|---|---|
+| baseline (4096) | 278 -> 132 | +1 to +2% |
+| pipelined (4096) | 296 -> 146 | +4.6% (one round) |
+| limited-conn (4096) | 320 -> 162 | even |
+| json-tls (4096) | 758 -> 303 | -0.3, +3.5% |
+| json-h2c (1024 / 4096) | 667 / 2100 -> 294 / 1100 | -3.5 / -2.1% over three rounds |
+| baseline-h2c (256 / 1024 / 4096) | 245 / 316 / 555 -> 110 / 141 / 288 | +7 / +11 / +13% (one round) |
+| static-h2 (256 / 1024) | 494 / 984 -> 404 / 700 | varies by round, from +5 to -10% |
+| static-tls (1024) | 481 -> 340 | even |
+| unary-grpc (256 / 1024) | 260 / 316 -> 116 / 136 | -0.4 / -0.5% over three rounds |
+| echo-ws (512 / 4096 / 16384) | 210 / 290 / 610 -> 89 / 190 / 600 | -2.7 / +0.4 / +7.5% over three rounds |
+| async (32000) | 742 -> 695 | +1 to +2.5% |
+| baseline-h3 (64) | 71 -> 70 | -0.2% over three rounds |
+
+An async request holds its buffers while its handler runs, and nearly all of async's
+32,000 connections are in a request, so that profile gains least. WebSockets hold
+theirs for the connection's life.
+
+Three wrong turns, for whoever reads this next: all large buffers in one list (a small
+need took a large one while a large need grew another: peak memory grew); exact size
+classes alone (a buffer that grew came back at its new size, and the next request
+allocated and grew all over: static-h2 -4%); and sizing Deflater's hash table to the
+body (no effect on this CPU, though the M1's numbers suggested one).
+
+**From an outside review** of `b1f86f2`, each checked against the code first:
+HTTP/3's `events` list grew without limit and nothing read it (removed); a backlog of
+datagrams kept a worker from its other tasks (it now requeues itself between turns);
+a lingering send's deadline didn't wake a quiet worker; GSO sends allocated three
+lists each; plain applications no longer linked without AWS-LC. Nested JSON models
+now share the fast key writer. Static's inotify read went from per request to per
+reap of the ring: static-h2 about +3 to +4%. Leaving pipelined input in place rather
+than moving it forward after each request measured nothing (+9, -0.5, -0.6%) and was
+dropped.
+

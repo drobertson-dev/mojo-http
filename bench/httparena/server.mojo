@@ -1069,9 +1069,10 @@ def main() raises:
     if static_dir.byte_length() == 0:
         static_dir = "/data/static"
     # Level 2: json-comp is scored on rps / bytes^2 (bytes a response, against
-    # the league's smallest). On the 32-core box: level 1, 572k at 1,835 B;
-    # level 2, 435k at 1,448 B (+22% on that score); level 4, 323k at 1,333 B
-    # (+7%). MOJO_COMPRESS_LEVEL overrides it.
+    # the league's smallest). Measured on the 32-core box before level 2 took its
+    # lazy step: level 1, 572k at 1,835 B; level 2, 435k at 1,448 B, the best of the
+    # three by that score (22% over level 1; level 4, 323k at 1,333 B, was 7% over
+    # level 1 and 12% under level 2). MOJO_COMPRESS_LEVEL overrides it.
     var app = Compress(
         Static(router^, static_dir, prefix="/static/", precompressed=True),
         level=_env_int("MOJO_COMPRESS_LEVEL", 2),
