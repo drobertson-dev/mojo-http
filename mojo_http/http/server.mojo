@@ -1818,6 +1818,288 @@ def _on_wait_failure(c: ConnPtr, code: Int):
         c[].state = S_CLOSE  # idle timeout, cancellation, reset, write timeout
 
 
+comptime _RUN_ON = 0
+"""What a state's function returns to go round again, in the state it left the
+connection in. The other answer is IO_PENDING: suspend."""
+
+
+@always_inline
+def _send_failed(c: ConnPtr, r: Int) -> Int:
+    """After `_send_out` answered below zero: suspend, or close on a failure."""
+    if r == IO_PENDING:
+        return IO_PENDING
+    c[].state = S_CLOSE
+    return _RUN_ON
+
+
+@always_inline
+def _head_wait(c: ConnPtr, cfg: ServerConfig, avail: Int, undecided: Bool) -> Int:
+    """S_HEAD without a whole head buffered: read more."""
+    if avail >= cfg.max_head:
+        _head_error(c, 431)
+        return _RUN_ON
+    c[].scan = 0 if undecided else (avail - 3 if avail > 3 else 0)
+    var r = _recv(c, 4096)
+    if r == IO_PENDING:
+        if _ctx(c[].ctx)[].draining and not c[].request_started and avail == 0:
+            c[].state = S_CLOSE  # shutting down: no request here
+            return _RUN_ON
+        if avail == 0 and c[].out.readable() == 0:
+            conn_return_buffers(c)  # nothing to hold while waiting
+        return IO_PENDING
+    if r == _NEED_FLUSH:
+        _begin_flush(c)
+        return _RUN_ON
+    if r > 0 and not c[].request_started:
+        c[].request_started = True
+        c[].head_since = _now_ns(c)
+        c[].deadline = c[].head_since + cfg.request_timeout_ms * 1_000_000
+    if r == 0:
+        _on_eof(c)  # clean between requests
+    elif r < 0:
+        _on_wait_failure(c, r)
+    return _RUN_ON
+
+
+@always_inline
+def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, end: Int, avail: Int):
+    """S_HEAD with a whole head buffered: parse it and pick what comes next."""
+    if end > cfg.max_head:
+        _head_error(c, 431)  # whole head arrived in one read
+        return
+    var code = parse_complete_head(p, end, c[].head)
+    if code < 0:
+        _head_error(c, -code)
+        return
+    var h = Pointer(to=c[].head)
+    c[].keep_alive = h[].keep_alive
+    c[].is_head = eq_ignore_case(p + h[].method_off, h[].method_len, "HEAD")
+    c[].req_end = end
+    _resolve_endpoint(ca)
+    if c[].endpoint.is_task():
+        c[].watch_off = is_upgrade(_req(ca))  # its handler reads the socket
+        _begin_task(c, end, avail)
+        return
+    if h[].content_length > cfg.max_body:
+        _error_response(c, 413)
+        return
+    if not h[].has_body():
+        c[].body_len = 0
+        c[].state = S_DISPATCH
+        return
+    c[].body_pos = end
+    if h[].expect_continue and avail <= end:
+        # Queued behind any pending pipelined responses.
+        c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
+        c[].state = S_CONTINUE
+    else:
+        c[].state = S_BODY
+
+
+@always_inline
+def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
+    var p = c[].inbuf.read_ptr()
+    var avail = c[].inbuf.readable()
+    var undecided = False
+    if c[].h2_probe:
+        var proto = _h2_probe(c)
+        if proto > 0:
+            c[].h2_probe = False
+            c[].state = S_H2
+            return _RUN_ON
+        undecided = proto == 0
+        c[].h2_probe = undecided
+    var end = -1 if undecided else find_head_end(p, avail, c[].scan)
+    if end < 0:
+        return _head_wait(c, cfg, avail, undecided)
+    _head_arrived(ca, c, cfg, p, end, avail)
+    return _RUN_ON
+
+
+@always_inline
+def _body_arrived(c: ConnPtr, cfg: ServerConfig) -> Bool:
+    """S_BODY: whether the whole body is buffered, or an error replaced it."""
+    var hl = c[].head.head_len
+    if not c[].head.chunked:
+        var cl = c[].head.content_length
+        if c[].inbuf.readable() - hl < cl:
+            return False
+        c[].body_len = cl
+        c[].req_end = hl + cl
+        c[].state = S_DISPATCH
+        return True
+    var total = c[].inbuf.readable()
+    var r = c[].dec.feed(c[].inbuf.read_ptr(), hl, c[].body_pos, total, cfg.max_body)
+    if r < 0:
+        _error_response(c, -r)
+        return True
+    c[].body_pos = r
+    if r - hl > 2 * cfg.max_body + 65536:
+        # Framing overhead (tiny chunks, long extensions) also
+        # occupies the buffer until the request completes.
+        _error_response(c, 413)
+        return True
+    if not c[].dec.done():
+        return False
+    c[].body_len = c[].dec.body_len
+    c[].req_end = r
+    c[].state = S_DISPATCH
+    return True
+
+
+@always_inline
+def _in_body(c: ConnPtr, cfg: ServerConfig) -> Int:
+    if _body_arrived(c, cfg):
+        return _RUN_ON
+    # Need more body bytes (the head stays at offset 0: reserve only
+    # grows, it never compacts a buffer whose read cursor is 0).
+    var want = 16384
+    if not c[].head.chunked:
+        want = c[].head.content_length - (c[].inbuf.readable() - c[].head.head_len)
+    var r = _recv(c, want)
+    if r == IO_PENDING:
+        return IO_PENDING
+    if r == _NEED_FLUSH:
+        _begin_flush(c)
+    elif r == 0:
+        _on_eof(c)  # peer gave up mid-body; earlier answers still go out
+    elif r < 0:
+        _on_wait_failure(c, r)
+    return _RUN_ON
+
+
+@always_inline
+def _in_continue(c: ConnPtr) -> Int:
+    var r = _send_out(c)
+    if r < 0:
+        return _send_failed(c, r)
+    c[].out.clear()
+    c[].state = S_BODY
+    return _RUN_ON
+
+
+@always_inline
+def _in_stream_head(c: ConnPtr) -> Int:
+    var r = _send_out(c)
+    if r < 0:
+        return _send_failed(c, r)
+    c[].out.clear()
+    c[].head_out = True
+    c[].stream_task = c[].streamer(Stream(c[].ctl, c[].ctl_gen))
+    c[].state = S_STREAM_WAIT
+    return _RUN_ON
+
+
+@always_inline
+def _in_stream_wait(c: ConnPtr, cfg: ServerConfig) -> Int:
+    if not raw_join_step(c[].stream_task):
+        return IO_PENDING
+    var ok = _stream_result(c[].stream_task)
+    raw_release[Int](c[].stream_task)
+    c[].stream_task = RawTask(0, 0)
+    c[].streaming = False
+    if not ok:
+        c[].keep_alive = False
+    if ok and c[].zstream and not c[].stream_quiet:
+        _append_stream_end(c)
+    if c[].stream_chunked and ok:
+        _append_last_chunk(c)
+    else:
+        c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
+    c[].resp_done = ok
+    c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
+    c[].state = S_WRITE
+    return _RUN_ON
+
+
+@always_inline
+def _in_write(c: ConnPtr, ex: Int) -> Int:
+    if (
+        c[].keep_alive
+        and c[].inbuf.readable() > c[].req_end
+        and c[].out.readable() < _COALESCE_MAX
+        and not c[].after_write
+    ):
+        # The next pipelined request is already buffered: answer it
+        # first and send the responses together. They go out before
+        # any wait for input (_recv) or at EOF.
+        _start_next_request(c)
+    else:
+        var r = _send_out(c)
+        if r < 0:
+            if r != IO_PENDING:
+                c[].resp_done = False  # known to have failed before the hook runs
+            return _send_failed(c, r)
+        if not c[].keep_alive or _ctx(c[].ctx)[].draining:
+            _begin_linger(c)
+            return _RUN_ON
+        c[].out.clear()
+        _start_next_request(c)
+    # Pipelined or back-to-back requests still let others run.
+    return IO_PENDING if io_budget_yield(ex) else _RUN_ON
+
+
+@always_inline
+def _in_flush(c: ConnPtr) -> Int:
+    var r = _send_out(c)
+    if r < 0:
+        return _send_failed(c, r)
+    c[].out.clear()
+    _set_read_deadline(c)
+    c[].state = c[].flush_return
+    return _RUN_ON
+
+
+@always_inline
+def _in_task_wait(c: ConnPtr, ex: Int) -> Int:
+    if not raw_done(c[].stream_task):
+        # Wait for the handler, and for the client: one that leaves
+        # cancels it (its Context, and the ASGI bridge, see that).
+        if _watching(c) and _client_left(c):
+            c[].peer_eof = True
+            c[].keep_alive = False
+            raw_cancel(c[].stream_task)
+        var tok = exec_at(ex)[].begin_wait()
+        raw_set_joiner(c[].stream_task, tok)
+        if _watching(c):
+            src_at(c[].src)[].set_reader(tok)
+        return IO_PENDING
+    var ok = _stream_result(c[].stream_task)
+    raw_release[Int](c[].stream_task)
+    c[].stream_task = RawTask(0, 0)
+    _task_done(c, ok)
+    return _RUN_ON
+
+
+@always_inline
+def _in_linger(c: ConnPtr) -> Int:
+    if not c[].shut:
+        var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
+        if r == WANT_READ or r == WANT_WRITE:
+            var w: Int
+            if r == WANT_READ:
+                w = io_begin_wait[False](c[].src, c[].deadline)
+            else:
+                w = io_begin_wait[True](c[].src, c[].deadline)
+            if w == IO_PENDING:
+                return IO_PENDING
+            c[].state = S_CLOSE
+            return _RUN_ON
+        if r != 1:
+            c[].state = S_CLOSE
+            return _RUN_ON
+        c[].shut = True
+    c[].inbuf.clear()
+    var r = _recv(c, 16384)
+    if r == IO_PENDING:
+        return IO_PENDING
+    if r > 0 and r < c[].linger_left:
+        c[].linger_left -= r
+        return _RUN_ON
+    c[].state = S_CLOSE  # the peer closed, the budget ran out, or an error
+    return _RUN_ON
+
+
 @no_inline
 def _conn_step(ca: Int, resumed: Bool) -> Int:
     """Advance the connection. IO_PENDING to suspend; 0 when finished."""
@@ -1832,244 +2114,41 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
     var cfg = _ctx(c[].ctx)[].config
     while True:
         var st = c[].state
+        var r = _RUN_ON
         if st == S_HEAD:
-            var p = c[].inbuf.read_ptr()
-            var avail = c[].inbuf.readable()
-            var undecided = False
-            if c[].h2_probe:
-                var proto = _h2_probe(c)
-                if proto > 0:
-                    c[].h2_probe = False
-                    c[].state = S_H2
-                    return h2_step(ca, False)
-                undecided = proto == 0
-                c[].h2_probe = undecided
-            var end = -1 if undecided else find_head_end(p, avail, c[].scan)
-            if end < 0:
-                if avail >= cfg.max_head:
-                    _head_error(c, 431)
-                    continue
-                c[].scan = 0 if undecided else (avail - 3 if avail > 3 else 0)
-                var r = _recv(c, 4096)
-                if r == IO_PENDING:
-                    if _ctx(c[].ctx)[].draining and not c[].request_started and avail == 0:
-                        c[].state = S_CLOSE  # shutting down: no request here
-                        continue
-                    if avail == 0 and c[].out.readable() == 0:
-                        conn_return_buffers(c)  # nothing to hold while waiting
-                    return IO_PENDING
-                if r == _NEED_FLUSH:
-                    _begin_flush(c)
-                    continue
-                if r > 0 and not c[].request_started:
-                    c[].request_started = True
-                    c[].head_since = _now_ns(c)
-                    c[].deadline = c[].head_since + cfg.request_timeout_ms * 1_000_000
-                if r == 0:
-                    _on_eof(c)  # clean between requests
-                elif r < 0:
-                    _on_wait_failure(c, r)
-                continue
-            if end > cfg.max_head:
-                _head_error(c, 431)  # whole head arrived in one read
-                continue
-            var code = parse_complete_head(p, end, c[].head)
-            if code < 0:
-                _head_error(c, -code)
-                continue
-            var h = Pointer(to=c[].head)
-            c[].keep_alive = h[].keep_alive
-            c[].is_head = eq_ignore_case(p + h[].method_off, h[].method_len, "HEAD")
-            c[].req_end = end
-            _resolve_endpoint(ca)
-            if c[].endpoint.is_task():
-                c[].watch_off = is_upgrade(_req(ca))  # its handler reads the socket
-                _begin_task(c, end, avail)
-                continue
-            if h[].content_length > cfg.max_body:
-                _error_response(c, 413)
-                continue
-            if h[].has_body():
-                c[].body_pos = end
-                var have_body = avail > end
-                if h[].expect_continue and not have_body:
-                    # Queued behind any pending pipelined responses.
-                    c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
-                    c[].state = S_CONTINUE
-                else:
-                    c[].state = S_BODY
-            else:
-                c[].body_len = 0
-                c[].state = S_DISPATCH
+            r = _in_head(ca, c, cfg)
         elif st == S_CONTINUE:
-            var r = _send_out(c)
-            if r == IO_PENDING:
-                return IO_PENDING
-            if r < 0:
-                c[].state = S_CLOSE
-            else:
-                c[].out.clear()
-                c[].state = S_BODY
+            r = _in_continue(c)
         elif st == S_BODY:
-            var hl = c[].head.head_len
-            if c[].head.chunked:
-                var total = c[].inbuf.readable()
-                var r = c[].dec.feed(c[].inbuf.read_ptr(), hl, c[].body_pos, total, cfg.max_body)
-                if r < 0:
-                    _error_response(c, -r)
-                    continue
-                c[].body_pos = r
-                if r - hl > 2 * cfg.max_body + 65536:
-                    # Framing overhead (tiny chunks, long extensions) also
-                    # occupies the buffer until the request completes.
-                    _error_response(c, 413)
-                    continue
-                if c[].dec.done():
-                    c[].body_len = c[].dec.body_len
-                    c[].req_end = r
-                    c[].state = S_DISPATCH
-                    continue
-            else:
-                var cl = c[].head.content_length
-                if c[].inbuf.readable() - hl >= cl:
-                    c[].body_len = cl
-                    c[].req_end = hl + cl
-                    c[].state = S_DISPATCH
-                    continue
-            # Need more body bytes (the head stays at offset 0: reserve only
-            # grows, it never compacts a buffer whose read cursor is 0).
-            var want = 16384
-            if not c[].head.chunked:
-                want = c[].head.content_length - (c[].inbuf.readable() - hl)
-            var r = _recv(c, want)
-            if r == IO_PENDING:
-                return IO_PENDING
-            if r == _NEED_FLUSH:
-                _begin_flush(c)
-            elif r == 0:
-                _on_eof(c)  # peer gave up mid-body; earlier answers still go out
-            elif r < 0:
-                _on_wait_failure(c, r)
+            r = _in_body(c, cfg)
         elif st == S_DISPATCH:
             _dispatch(ca)
         elif st == S_STREAM_HEAD:
-            var r = _send_out(c)
-            if r == IO_PENDING:
-                return IO_PENDING
-            if r < 0:
-                c[].state = S_CLOSE
-                continue
-            c[].out.clear()
-            c[].head_out = True
-            c[].stream_task = c[].streamer(Stream(c[].ctl, c[].ctl_gen))
-            c[].state = S_STREAM_WAIT
+            r = _in_stream_head(c)
         elif st == S_STREAM_WAIT:
-            if not raw_join_step(c[].stream_task):
-                return IO_PENDING
-            var ok = _stream_result(c[].stream_task)
-            raw_release[Int](c[].stream_task)
-            c[].stream_task = RawTask(0, 0)
-            c[].streaming = False
-            if not ok:
-                c[].keep_alive = False
-            if ok and c[].zstream and not c[].stream_quiet:
-                _append_stream_end(c)
-            if c[].stream_chunked and ok:
-                _append_last_chunk(c)
-            else:
-                c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
-            c[].resp_done = ok
-            c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
-            c[].state = S_WRITE
+            r = _in_stream_wait(c, cfg)
         elif st == S_WRITE:
-            if (
-                c[].keep_alive
-                and c[].inbuf.readable() > c[].req_end
-                and c[].out.readable() < _COALESCE_MAX
-                and not c[].after_write
-            ):
-                # The next pipelined request is already buffered: answer it
-                # first and send the responses together. They go out before
-                # any wait for input (_recv) or at EOF.
-                _start_next_request(c)
-            else:
-                var r = _send_out(c)
-                if r == IO_PENDING:
-                    return IO_PENDING
-                if r < 0:
-                    c[].resp_done = False  # known to have failed before the hook runs
-                    c[].state = S_CLOSE
-                    continue
-                if not c[].keep_alive or _ctx(c[].ctx)[].draining:
-                    _begin_linger(c)
-                    continue
-                c[].out.clear()
-                _start_next_request(c)
-            # Pipelined or back-to-back requests still let others run.
-            if io_budget_yield(ex):
-                return IO_PENDING
+            r = _in_write(c, ex)
         elif st == S_FLUSH:
-            var r = _send_out(c)
-            if r == IO_PENDING:
-                return IO_PENDING
-            if r < 0:
-                c[].state = S_CLOSE
-                continue
-            c[].out.clear()
-            _set_read_deadline(c)
-            c[].state = c[].flush_return
+            r = _in_flush(c)
         elif st == S_SPAWN:
             c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
-            if not raw_done(c[].stream_task):
-                # Wait for the handler, and for the client: one that leaves
-                # cancels it (its Context, and the ASGI bridge, see that).
-                if _watching(c) and _client_left(c):
-                    c[].peer_eof = True
-                    c[].keep_alive = False
-                    raw_cancel(c[].stream_task)
-                var tok = exec_at(ex)[].begin_wait()
-                raw_set_joiner(c[].stream_task, tok)
-                if _watching(c):
-                    src_at(c[].src)[].set_reader(tok)
-                return IO_PENDING
-            var ok = _stream_result(c[].stream_task)
-            raw_release[Int](c[].stream_task)
-            c[].stream_task = RawTask(0, 0)
-            _task_done(c, ok)
+            r = _in_task_wait(c, ex)
         elif st == S_LINGER:
-            if not c[].shut:
-                var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
-                if r == WANT_READ or r == WANT_WRITE:
-                    var w: Int
-                    if r == WANT_READ:
-                        w = io_begin_wait[False](c[].src, c[].deadline)
-                    else:
-                        w = io_begin_wait[True](c[].src, c[].deadline)
-                    if w == IO_PENDING:
-                        return IO_PENDING
-                    c[].state = S_CLOSE
-                    continue
-                if r != 1:
-                    c[].state = S_CLOSE
-                    continue
-                c[].shut = True
-            c[].inbuf.clear()
-            var r = _recv(c, 16384)
-            if r == IO_PENDING:
-                return IO_PENDING
-            if r > 0 and r < c[].linger_left:
-                c[].linger_left -= r
-                continue
-            c[].state = S_CLOSE  # the peer closed, the budget ran out, or an error
+            r = _in_linger(c)
         elif st == S_WS_CLOSE:
             if ws_closing_step(c) == IO_PENDING:
                 return IO_PENDING
             c[].state = S_CLOSE
+        elif st == S_H2:
+            return h2_step(ca, False)  # the preface just arrived
         else:
             c[].tx.close(c[].src, c[].gen, c[].tx_state)
             return 0
+        if r == IO_PENDING:
+            return IO_PENDING
 
 
 # --------------------------------------------------------------------------
