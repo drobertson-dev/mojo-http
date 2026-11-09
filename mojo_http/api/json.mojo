@@ -294,8 +294,9 @@ trait Flattened:
 struct Flatten[T: AnyType](Flattened, ImplicitlyCopyable, Movable):
     """A model's fields written in among those of the model holding this, under no name
     of their own (serde's `#[serde(flatten)]`), from where the model is: a response that
-    is an item and a computed field copies nothing of the item. It refers to the model by
-    address, so the model must outlive the encoding. Encoding only."""
+    is an item and a computed field copies nothing of the item. Encoding only. It refers to
+    the model by address, which keeps nothing alive: Mojo destroys a local after its last
+    use, so one needs a use after the encoding (`_ = model^`)."""
 
     comptime Fields = Self.T
 
@@ -310,8 +311,9 @@ struct Flatten[T: AnyType](Flattened, ImplicitlyCopyable, Movable):
 
 struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
     """Text that is already JSON, written as it is: a Postgres `jsonb` or `numeric` column
-    as the server sent it, say. Refers to the text by address, so the text must outlive the
-    encoding. Nothing checks it: it isn't for text a client sent."""
+    as the server sent it, say. Nothing checks it, so it isn't for text a client sent. It
+    refers to the text by address, which keeps nothing alive: what holds the text needs a
+    use after the encoding (`_ = rows^`)."""
 
     var addr: Int
     var len: Int
@@ -529,6 +531,7 @@ def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     comptime for f in range(reflect[T].field_count()):
         comptime FT = types[f]
         comptime if conforms_to(FT, Flattened):
+            comptime assert reflect[FT.Fields].field_count() > 0, "mojo_http.api: Flatten of a model with no fields"
             comptime if f > 0:
                 out.append_byte(0x2C)  # ,
             ref field = reflect[T].field_ref[f](v)

@@ -204,8 +204,7 @@ the infinities as `null`.
 
 A response is often a model and something computed. `Flatten` writes a model's fields in
 among the others, under no name of their own (serde's `#[serde(flatten)]`), from where the
-model is, so nothing of it is copied; it refers to the model by address, so the model must
-outlive the response:
+model is, so nothing of it is copied:
 
 ```mojo
 @fieldwise_init
@@ -215,11 +214,17 @@ struct Priced(Copyable, Movable):
 
 
 send_json(res, Priced(Flatten(item), item.price * item.quantity * m))
+_ = item^  # see below
 # {"id":1,"name":"Widget",...,"total":300}
 ```
 
 `RawJson(text)` writes text that's already JSON as it is: a Postgres `jsonb` column as the
 server sent it, say. Nothing checks it, so it isn't for text a client sent.
+
+Both refer to their data by address, as `TextRef` does, and an address keeps nothing alive:
+Mojo destroys a value after its last use, which here comes before `send_json` has read it.
+So data in a local variable needs a use after the call, like the `_ = item^` above. Data in
+a global, or in something the caller still uses afterwards, doesn't.
 
 For anything else a type can write itself, as with Pydantic's `@model_serializer` or a
 custom `Serialize` in serde: one that is `JsonWritable` has a `write_json(self, mut out:

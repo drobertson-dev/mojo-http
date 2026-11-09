@@ -71,6 +71,16 @@ def test_model_fields() raises:
     assert_equal(_bytes(fields), want)
 
 
+def test_a_model_as_it_should_read() raises:
+    # encode and encode_bytes share their code, so neither checks the other.
+    var tags = List[String]()
+    tags.append("x")
+    tags.append('y"z')
+    var got = ByteBuf(4)
+    encode_bytes(Row(7, "na\\me", tags^, True, Inner(2.5, 12)), got)
+    assert_equal(_bytes(got), '{"id":7,"name":"na\\\\me","tags":["x","y\\"z"],"active":true,"inner":{"score":2.5,"count":12}}')
+
+
 @fieldwise_init
 struct Priced(Copyable):
     var item: Flatten[Inner]
@@ -100,6 +110,24 @@ def test_flatten_writes_a_models_fields_among_the_holders() raises:
     var alone = ByteBuf(4)
     encode_bytes(Flatten(inner), alone)
     assert_equal(_bytes(alone), '{"score":2.5,"count":12}')
+    _ = inner^  # an address keeps nothing alive
+
+
+@fieldwise_init
+struct Nested(Copyable):
+    var a: Int
+    var priced: Flatten[Priced]
+    var b: Int
+
+
+def test_flatten_within_flatten() raises:
+    var inner = Inner(2.5, 12)
+    var priced = Priced(Flatten(inner), 30)
+    var got = ByteBuf(4)
+    encode_bytes(Nested(1, Flatten(priced), 2), got)
+    assert_equal(_bytes(got), '{"a":1,"score":2.5,"count":12,"total":30,"b":2}')
+    _ = priced^  # an address keeps nothing alive
+    _ = inner^
 
 
 def test_raw_json_is_written_as_it_is() raises:

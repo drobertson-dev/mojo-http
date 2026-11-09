@@ -250,6 +250,7 @@ def _items_json(res: Response, var o: TaskOutcome[Rows]):
             )
         )
     send_json(res, ItemRows(items^, len(rows)))
+    _ = rows^  # the text the items refer to: an address keeps nothing alive
 
 
 __async def async_db(req: Request, res: Response) -> Int:
