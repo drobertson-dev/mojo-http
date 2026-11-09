@@ -77,6 +77,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   right one, routing each packet by its connection ID (a small classic BPF program, no
   privileges). Also Version Negotiation, several connection IDs a connection (the client's
   and ours), and stateless reset.
+- ECN (RFC 9000 13.4), on Linux: marks counted and reported, ours sent ECT(0) once they're
+  shown to get through, and reports of CE treated as congestion.
 - HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
   `App`s: synchronous and async handlers, streamed bodies both ways,
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by

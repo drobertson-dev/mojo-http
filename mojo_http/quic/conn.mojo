@@ -56,7 +56,13 @@ address it had proven, or ends. More than a new port starts congestion control, 
 path MTU over. Path validation's frames go in datagrams of their own (`path_datagram`),
 filled to 1200 bytes where the limit allows, a response to where its challenge came from.
 
-Not yet: 0-RTT, ECN.
+ECN (RFC 9000 13.4): how each packet came marked is counted, per packet number space,
+and reported in ACK_ECN frames; a packet marked CE is acknowledged at once. Ours go out
+ECT(0), 1-RTT only: the first ten until an acknowledgment shows the marks getting through,
+all from then on; a client that doesn't report them, or reports fewer than it should,
+gets no more (`_ecn_feedback`). Its reports of CE count as congestion.
+
+Not yet: 0-RTT.
 """
 
 from std.memory import unsafe_memcpy
@@ -216,6 +222,15 @@ all, on a new path whose RTT isn't known (RFC 9000 8.2.4)."""
 comptime _PATH_DATAGRAM_MIN = 56
 """The least a packet holding a path validation frame needs, with a connection ID of
 the longest length and its tag."""
+
+comptime _ECT1 = 1
+comptime _ECT0 = 2
+comptime _CE = 3
+comptime _ECN_TESTING = 0
+comptime _ECN_CAPABLE = 1
+comptime _ECN_FAILED = 2
+comptime _ECN_TESTING_PACKETS = 10
+"""Marked packets sent before an acknowledgment must show they're getting through."""
 
 comptime SAME_ADDRESS = 0
 comptime NEW_PORT = 1
@@ -516,6 +531,15 @@ struct QuicConn(Movable):
     var pmtu_restart: Bool
     """The path changed: once proven, find its MTU."""
     var idle_ns: Int
+    var ecn: Int
+    """_ECN_TESTING, _ECN_CAPABLE or _ECN_FAILED, for the current path."""
+    var ecn_testing_sent: Int
+    var tx_marked: Bool
+    """What's being sent is going out ECT(0) (`ecn_begin_send`)."""
+    var peer_ect0: Int
+    var peer_ect1: Int
+    var peer_ce: Int
+    """The client's last report, in the application data space."""
     var app_state: Int
     """The application's state for the connection (HTTP/3's), or 0; the
     server's `app_free` lets go of it."""
@@ -651,6 +675,12 @@ struct QuicConn(Movable):
         self.challenge_tries = 0
         self.path_sending = 0
         self.pmtu_restart = False
+        self.ecn = _ECN_TESTING
+        self.ecn_testing_sent = 0
+        self.tx_marked = False
+        self.peer_ect0 = 0
+        self.peer_ect1 = 0
+        self.peer_ce = 0
         self.app_state = 0
         self.fill = False
         self.new_token = List[UInt8]()
@@ -715,9 +745,9 @@ struct QuicConn(Movable):
 
     # ------------------------------------------------------------ receiving
 
-    def on_datagram(mut self, data: Int, n: Int, peer: Int, now: Int):
+    def on_datagram(mut self, data: Int, n: Int, peer: Int, now: Int, ecn: Int = 0):
         """A datagram from the client, at the address `peer` (a sockaddr's
-        address): each coalesced packet in it."""
+        address), with these ECN bits: each coalesced packet in it."""
         if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
             return
         var change = _address_change(Int(self.peer.unsafe_ptr()), peer)
@@ -776,8 +806,10 @@ struct QuicConn(Movable):
                 change = SAME_ADDRESS
             if not self.recovery.on_packet_received(_space(level), pn, eliciting, now):
                 continue
+            if ecn != 0:
+                self._count_ecn(_space(level), ecn)
             if eliciting and level == QUIC_APP and self.ack_deadline == 0:
-                self.ack_deadline = now + ACK_DELAY_NS
+                self.ack_deadline = now + (0 if ecn == _CE else ACK_DELAY_NS)
             if self.state >= STATE_CLOSING:
                 return
 
@@ -954,6 +986,8 @@ struct QuicConn(Movable):
             for i in range(len(lost)):
                 self._items(lost[i], False)
             self._black_hole()
+            if level == QUIC_APP:
+                self._ecn_feedback(f, acked, now)
         swap(acked, self.acked)
         swap(lost, self.lost)
         return 0 if ok else PROTOCOL_VIOLATION
@@ -1318,6 +1352,52 @@ struct QuicConn(Movable):
             if what == TIMEOUT_PROBE:
                 self.probe_ping = True
 
+    # ------------------------------------------------------------ ECN
+
+    def _count_ecn(mut self, space: Int, ecn: Int):
+        if ecn == _ECT0:
+            self.recovery.spaces[space].ect0 += 1
+        elif ecn == _ECT1:
+            self.recovery.spaces[space].ect1 += 1
+        elif ecn == _CE:
+            self.recovery.spaces[space].ce += 1
+
+    def ecn_begin_send(mut self) -> Bool:
+        """Whether what's built from now until the next call goes out ECT(0)."""
+        self.tx_marked = self.handshake_done and (
+            self.ecn == _ECN_CAPABLE or (self.ecn == _ECN_TESTING and self.ecn_testing_sent < _ECN_TESTING_PACKETS)
+        )
+        return self.tx_marked
+
+    def _ecn_feedback(mut self, f: Frame, acked: List[SentPacket], now: Int):
+        """What an ACK frame says of our marks (RFC 9000 13.4.2.1): it must count at
+        least every marked packet it newly acknowledges, and its counts never go down.
+        If not, something on the path is clearing them, or the client isn't counting."""
+        var newly = 0
+        var largest_sent = -1
+        for i in range(len(acked)):
+            if acked[i].marked:
+                newly += 1
+            if acked[i].pn == f.a:
+                largest_sent = acked[i].time_sent
+        if f.type != ACK_ECN:
+            if newly > 0:
+                self.ecn = _ECN_FAILED
+            return
+        if f.ect0 < self.peer_ect0 or f.ect1 < self.peer_ect1 or f.ce < self.peer_ce:
+            self.ecn = _ECN_FAILED
+            return
+        var more_ce = f.ce > self.peer_ce
+        if f.ect0 - self.peer_ect0 + f.ce - self.peer_ce < newly:
+            self.ecn = _ECN_FAILED
+        elif newly > 0 and self.ecn == _ECN_TESTING:
+            self.ecn = _ECN_CAPABLE
+        self.peer_ect0 = f.ect0
+        self.peer_ect1 = f.ect1
+        self.peer_ce = f.ce
+        if more_ce and largest_sent >= 0:
+            self.recovery.on_ce(largest_sent, now)
+
     # ------------------------------------------------------------ connection IDs
 
     def wants_cid(self) -> Bool:
@@ -1457,6 +1537,8 @@ struct QuicConn(Movable):
             self.pmtu_probe = 0
             self.pmtu_pending = False
             self.pmtu_restart = True
+            self.ecn = _ECN_TESTING
+            self.ecn_testing_sent = 0
         # A client that moved by itself uses a new ID, so as not to be followed
         # (9.5), and we use a new one of its too. A NAT's rebinding changes neither.
         if not _same_bytes(Int(self.last_rx_cid.unsafe_ptr()), self.rx_cid, CID_LEN):
@@ -1723,7 +1805,8 @@ struct QuicConn(Movable):
             return
         var largest = r[].highest()
         var delay = (now - self.recovery.spaces[space].largest_received_time) // 1000 >> 3
-        _put_var(self.payload, ACK)
+        var counts = self.recovery.spaces[space].ect0 + self.recovery.spaces[space].ect1 + self.recovery.spaces[space].ce > 0
+        _put_var(self.payload, ACK_ECN if counts else ACK)
         _put_var(self.payload, largest)
         _put_var(self.payload, max(delay, 0))
         _put_var(self.payload, count - 1)
@@ -1737,6 +1820,10 @@ struct QuicConn(Movable):
             _put_var(self.payload, hi - lo)
             prev_smallest = lo
             i -= 1
+        if counts:
+            _put_var(self.payload, self.recovery.spaces[space].ect0)
+            _put_var(self.payload, self.recovery.spaces[space].ect1)
+            _put_var(self.payload, self.recovery.spaces[space].ce)
         self.recovery.spaces[space].ack_pending = False
         self.recovery.spaces[space].eliciting_unacked = 0
         if space == APP_SPACE:
@@ -1883,7 +1970,10 @@ struct QuicConn(Movable):
         if size < 0:
             return 0
         _ = self.recovery.take_pn(space)
-        self.recovery.on_packet_sent(space, pn, now, size, eliciting, items)
+        var marked = level == QUIC_APP and self.tx_marked and self.path_sending == 0 and not self.pmtu_sending
+        if marked:
+            self.ecn_testing_sent += 1
+        self.recovery.on_packet_sent(space, pn, now, size, eliciting, items, marked)
         if level == QUIC_APP:
             self.tx_phase_packets += 1
         return size

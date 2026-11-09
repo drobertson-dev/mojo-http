@@ -68,8 +68,18 @@ comptime GSO_UNSUPPORTED = -3
 """`send_segments`: the kernel won't segment (no UDP GSO): send one by one."""
 comptime GSO_MAX = 64
 """Datagrams one `send_segments` may carry (Linux's UDP_MAX_SEGMENTS)."""
-comptime GSO_SCRATCH_WORDS = 12
+comptime GSO_SCRATCH_WORDS = 15
 """Ints of memory `send_segments` needs from its caller."""
+comptime CONTROL_SIZE = 64
+"""Room for one datagram's ancillary data in a `recv_batch`."""
+comptime ECT0 = 2
+"""ECN's ECT(0) codepoint, in the IP header's two low traffic class bits."""
+comptime _IP_TOS = 1
+comptime _IP_RECVTOS = 13
+comptime _IPV6_RECVTCLASS = 66
+comptime _IPV6_TCLASS = 67
+comptime _IPPROTO_IP = 0
+comptime _IPPROTO_IPV6 = 41
 comptime MMSG_SIZE = 64
 """Bytes of a `struct mmsghdr` (Linux, 64-bit)."""
 comptime IOV_SIZE = 16
@@ -122,6 +132,14 @@ def udp_bound_fd(host: StringSpan, port: Int, reuse_port: Bool = False) raises -
 def _bpf(code: Int, jump_true: Int, jump_false: Int, k: Int) -> UInt64:
     """One classic BPF instruction, `struct sock_filter` as a little-endian word."""
     return UInt64(code | (jump_true << 16) | (jump_false << 24) | (k << 32))
+
+
+def report_ecn(fd: Int):
+    """Have `recv_batch` say how each datagram was marked for ECN (Linux; best effort:
+    a socket that refuses reads as if nothing were marked)."""
+    comptime if CompilationTarget.is_linux():
+        _ = sys_setsockopt_int(c_int(fd), c_int(_IPPROTO_IP), c_int(_IP_RECVTOS), 1)
+        _ = sys_setsockopt_int(c_int(fd), c_int(_IPPROTO_IPV6), c_int(_IPV6_RECVTCLASS), 1)
 
 
 def route_by_connection_id(fd: Int) -> Bool:
@@ -203,6 +221,14 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
+    def send_marked(self, data: Int, n: Int, peer: Int, scratch: Int) -> Int:
+        """`send_to`, marked ECT(0): `n`, SEND_DROPPED, or an error code (< 0). Off Linux,
+        unmarked. `scratch`: as `send_segments`'s."""
+        comptime if not CompilationTarget.is_linux():
+            return self.send_to(data, n, peer)
+        var r = self._sendmsg(data, n, 0, True, peer, scratch)
+        return r if r != GSO_UNSUPPORTED else self.send_to(data, n, peer)
+
     def send_to(self, data: Int, n: Int, peer: Int) -> Int:
         """Send one datagram: `n`, SEND_DROPPED, or an error code (< 0)."""
         var s = src_at(self.src)
@@ -218,10 +244,10 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
-    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int, scratch: Int) -> Int:
+    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int, scratch: Int, marked: Bool = False) -> Int:
         """Send the `total` bytes at `data` as datagrams of `segment` bytes
         (the last may be shorter), to one peer, in one `sendmsg` with
-        UDP_SEGMENT (Linux's GSO): the bytes sent, SEND_DROPPED,
+        UDP_SEGMENT (Linux's GSO), ECT(0) if `marked`: the bytes sent, SEND_DROPPED,
         GSO_UNSUPPORTED (send them one by one), or an error code. Elsewhere
         always GSO_UNSUPPORTED. `scratch` is the caller's memory for the call,
         GSO_SCRATCH_WORDS Ints on the heap and kept between calls: a stack
@@ -229,25 +255,41 @@ struct UdpSocket(TrivialRegisterPassable):
         (finding C16)."""
         comptime if not CompilationTarget.is_linux():
             return GSO_UNSUPPORTED
+        return self._sendmsg(data, total, segment, marked, peer, scratch)
+
+    def _sendmsg(self, data: Int, total: Int, segment: Int, marked: Bool, peer: Int, scratch: Int) -> Int:
+        """`sendmsg` with whichever of UDP_SEGMENT (`segment` not 0) and an ECN mark
+        apply, each a cmsghdr of three words."""
         var s = src_at(self.src)
         if s[].gen != self.gen or not s[].open:
             return ERR_CLOSED
-        # struct msghdr, struct iovec and one cmsghdr carrying a u16.
+        # struct msghdr, struct iovec, then the cmsghdrs.
         var hdr = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch)
         var iov = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 7 * 8)
         var cmsg = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 9 * 8)
-        var family = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=peer)[].family()
+        var sa = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=peer)
+        var family = sa[].family()
         iov[unsafe_offset=0] = data
         iov[unsafe_offset=1] = total
-        cmsg[unsafe_offset=0] = 18  # CMSG_LEN(2)
-        cmsg[unsafe_offset=1] = _SOL_UDP | (_UDP_SEGMENT << 32)
-        cmsg[unsafe_offset=2] = segment
+        var words = 0
+        if segment != 0:
+            cmsg[unsafe_offset=0] = 18  # CMSG_LEN(2)
+            cmsg[unsafe_offset=1] = _SOL_UDP | (_UDP_SEGMENT << 32)
+            cmsg[unsafe_offset=2] = segment
+            words = 3
+        if marked:
+            # An IPv4-mapped address goes out as IPv4, under IPv4's option.
+            var six = family == Int(AF_INET6) and sa[].address().mapped_ipv4() < 0
+            cmsg[unsafe_offset=words] = 20  # CMSG_LEN(4)
+            cmsg[unsafe_offset=words + 1] = (_IPPROTO_IPV6 | (_IPV6_TCLASS << 32)) if six else (_IPPROTO_IP | (_IP_TOS << 32))
+            cmsg[unsafe_offset=words + 2] = ECT0
+            words += 3
         hdr[unsafe_offset=0] = peer
         hdr[unsafe_offset=1] = 28 if family == Int(AF_INET6) else 16
         hdr[unsafe_offset=2] = Int(iov)
         hdr[unsafe_offset=3] = 1
         hdr[unsafe_offset=4] = Int(cmsg)
-        hdr[unsafe_offset=5] = 24  # CMSG_SPACE(2)
+        hdr[unsafe_offset=5] = words * 8  # CMSG_SPACE of each is three words
         hdr[unsafe_offset=6] = 0  # the flags
         var r: Int
         while True:
@@ -267,11 +309,12 @@ struct UdpSocket(TrivialRegisterPassable):
             break
         return r
 
-    def recv_batch(self, hdrs: Int, iovs: Int, bufs: Int, slot: Int, peers: Int, count: Int) -> Int:
+    def recv_batch(self, hdrs: Int, iovs: Int, bufs: Int, slot: Int, peers: Int, count: Int, controls: Int = 0) -> Int:
         """Up to `count` datagrams in one `recvmmsg` (Linux): datagram i into
         `bufs + i * slot` (cut to `slot`), its sender at `peers + i *
         PEER_SIZE`, its length at `batch_length(hdrs, i)`; `hdrs` and `iovs`
-        are scratch for `count` mmsghdrs and iovecs. How many came,
+        are scratch for `count` mmsghdrs and iovecs, `controls` (if not 0)
+        for CONTROL_SIZE bytes each, for `batch_ecn`. How many came,
         NO_DATAGRAM, or an error code. Elsewhere: one, by `recv_from`."""
         comptime if not CompilationTarget.is_linux():
             var n = self.recv_from(bufs, slot, peers)
@@ -291,8 +334,8 @@ struct UdpSocket(TrivialRegisterPassable):
             Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 8)[] = 28
             Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 16)[] = iovs + i * IOV_SIZE
             Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 24)[] = 1
-            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 32)[] = 0
-            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 40)[] = 0
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 32)[] = controls + i * CONTROL_SIZE if controls != 0 else 0
+            Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 40)[] = CONTROL_SIZE if controls != 0 else 0
             Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 48)[] = 0
             Pointer[Int, MutUntrackedOrigin](unsafe_from_address=h + 56)[] = 0
         while True:
@@ -375,6 +418,26 @@ def _dont_fragment(fd: c_int, six: Bool):
         if six:
             _ = sys_setsockopt_int(fd, IPPROTO_IPV6, c_int(62), 1)  # IPV6_DONTFRAG
         _ = sys_setsockopt_int(fd, c_int(0), c_int(28), 1)  # IPPROTO_IP, IP_DONTFRAG
+
+
+def batch_ecn(hdrs: Int, i: Int) -> Int:
+    """How datagram `i` of a `recv_batch` was marked: its IP header's ECN bits, 0 if
+    it says nothing (`report_ecn`)."""
+    var h = hdrs + i * MMSG_SIZE
+    var at = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=h + 32)[]
+    var left = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=h + 40)[]
+    while at != 0 and left >= 16:
+        var length = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=at)[]
+        if length < 16 or length > left:
+            return 0
+        var level = Int(Pointer[Int32, ImmUntrackedOrigin](unsafe_from_address=at + 8)[])
+        var kind = Int(Pointer[Int32, ImmUntrackedOrigin](unsafe_from_address=at + 12)[])
+        if (level == _IPPROTO_IP and kind == _IP_TOS) or (level == _IPPROTO_IPV6 and kind == _IPV6_TCLASS):
+            return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at + 16)[]) & 3
+        var step = (length + 7) & ~7
+        at += step
+        left -= step
+    return 0
 
 
 def batch_length(hdrs: Int, i: Int) -> Int:

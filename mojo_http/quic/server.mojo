@@ -38,6 +38,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.sys.info import CompilationTarget
 
 from mojo_http.net.udp import (
+    CONTROL_SIZE,
     GSO_MAX,
     GSO_SCRATCH_WORDS,
     GSO_UNSUPPORTED,
@@ -46,7 +47,9 @@ from mojo_http.net.udp import (
     NO_DATAGRAM,
     PEER_SIZE,
     UdpSocket,
+    batch_ecn,
     batch_length,
+    report_ecn,
 )
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.runtime._coro import suspend_into
@@ -159,6 +162,7 @@ struct QuicServer(Movable):
     var gso_scratch: List[Int]
     var rx_hdrs: List[UInt8]
     var rx_iovs: List[UInt8]
+    var rx_controls: List[UInt8]
     var gso_buf: List[UInt8]
     var gso_sizes: List[Int]
     var retry: Bool
@@ -222,6 +226,8 @@ struct QuicServer(Movable):
         self.gso_scratch = List[Int](length=GSO_SCRATCH_WORDS, fill=0)
         self.rx_hdrs = List[UInt8](length=batch * MMSG_SIZE, fill=0)
         self.rx_iovs = List[UInt8](length=batch * IOV_SIZE, fill=0)
+        self.rx_controls = List[UInt8](length=batch * CONTROL_SIZE, fill=0)
+        report_ecn(src_at(sock.src)[].fd)
         self.gso_buf = List[UInt8](length=_GSO_BYTES + _SEND_BUF if CompilationTarget.is_linux() else 0, fill=0)
         self.gso_sizes = List[Int]()
         self.app = app
@@ -246,7 +252,7 @@ struct QuicServer(Movable):
         var found = self.by_cid.get(key)
         return found.value() if found else 0
 
-    def _datagram(mut self, data: Int, n: Int, peer: Int, now: Int):
+    def _datagram(mut self, data: Int, n: Int, peer: Int, now: Int, ecn: Int = 0):
         if n < 1:
             return
         var first = _byte(data)
@@ -286,7 +292,7 @@ struct QuicServer(Movable):
             conn = self._accept(data, h, peer, now, kind == TOKEN_RETRY or kind == TOKEN_NEW)
             if conn == 0:
                 return
-        ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, peer, now)
+        ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, peer, now, ecn)
 
     def _version_negotiation(mut self, data: Int, n: Int, peer: Int):
         """The versions we speak (RFC 9000 17.2.1), to a long header packet in one we
@@ -455,6 +461,7 @@ struct QuicServer(Movable):
                     _SLOT,
                     Int(self.rx_peers.unsafe_ptr()),
                     _BATCH,
+                    Int(self.rx_controls.unsafe_ptr()),
                 )
                 if got <= 0:
                     break  # NO_DATAGRAM, or an error the next wait reports
@@ -464,6 +471,7 @@ struct QuicServer(Movable):
                         min(batch_length(Int(self.rx_hdrs.unsafe_ptr()), k), _SLOT),
                         Int(self.rx_peers.unsafe_ptr()) + k * PEER_SIZE,
                         now,
+                        batch_ecn(Int(self.rx_hdrs.unsafe_ptr()), k),
                     )
                 count += got
             else:
@@ -526,9 +534,10 @@ struct QuicServer(Movable):
         var probe = c[].probe_datagram(Int(self.send_buf.unsafe_ptr()), _SEND_BUF, now)
         if probe > 0:
             _ = self.sock.send_to(Int(self.send_buf.unsafe_ptr()), probe, Int(c[].peer.unsafe_ptr()))
+        var marked = c[].ecn_begin_send()
         comptime if CompilationTarget.is_linux():
             if self.gso:
-                self._flush_gso(c, now)
+                self._flush_gso(c, now, marked)
                 return
         var out = Int(self.send_buf.unsafe_ptr())
         var sent = 0
@@ -536,10 +545,16 @@ struct QuicServer(Movable):
             var n = c[].next_datagram(out, _SEND_BUF, now)
             if n <= 0:
                 break
-            _ = self.sock.send_to(out, n, Int(c[].peer.unsafe_ptr()))
+            self._send_one(out, n, Int(c[].peer.unsafe_ptr()), marked)
             sent += 1
 
-    def _flush_gso(mut self, c: ConnPtr, now: Int):
+    def _send_one(mut self, data: Int, n: Int, peer: Int, marked: Bool):
+        if marked:
+            _ = self.sock.send_marked(data, n, peer, Int(self.gso_scratch.unsafe_ptr()))
+        else:
+            _ = self.sock.send_to(data, n, peer)
+
+    def _flush_gso(mut self, c: ConnPtr, now: Int, marked: Bool):
         """Bursts of same-size datagrams (the last may be shorter), each in
         one `sendmsg` (UDP GSO); one by one if the kernel refuses."""
         var base = Int(self.gso_buf.unsafe_ptr())
@@ -559,7 +574,7 @@ struct QuicServer(Movable):
                     seg = n
                 elif n > seg:
                     # Larger than the burst's: it starts the next one.
-                    self._send_burst(base, total, seg, peer)
+                    self._send_burst(base, total, seg, peer, marked)
                     for k in range(n):
                         Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + k)[] = UInt8(_byte(base + total + k))
                     total = 0
@@ -571,19 +586,19 @@ struct QuicServer(Movable):
                     break  # a shorter one ends the burst
             if total == 0:
                 return
-            self._send_burst(base, total, seg, peer)
+            self._send_burst(base, total, seg, peer, marked)
 
-    def _send_burst(mut self, base: Int, total: Int, seg: Int, peer: Int):
+    def _send_burst(mut self, base: Int, total: Int, seg: Int, peer: Int, marked: Bool):
         if total == 0:
             return
         if len(self.gso_sizes) > 1 and self.gso:
-            var r = self.sock.send_segments(base, total, seg, peer, Int(self.gso_scratch.unsafe_ptr()))
+            var r = self.sock.send_segments(base, total, seg, peer, Int(self.gso_scratch.unsafe_ptr()), marked)
             if r != GSO_UNSUPPORTED:
                 return
             self.gso = False  # this kernel won't: one by one from now on
         var at = 0
         for k in range(len(self.gso_sizes)):
-            _ = self.sock.send_to(base + at, self.gso_sizes[k], peer)
+            self._send_one(base + at, self.gso_sizes[k], peer, marked)
             at += self.gso_sizes[k]
 
     def _remove(mut self, i: Int):

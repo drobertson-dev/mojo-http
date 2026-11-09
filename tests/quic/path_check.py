@@ -1,7 +1,7 @@
 """What happens around a QUIC connection rather than in it, against
 tests/quic/interop_server.mojo, with aioquic as the client and a relay between them
-playing a NAT: a client whose address changes, Version Negotiation, connection IDs and
-stateless reset.
+playing a NAT: a client whose address changes, Version Negotiation, connection IDs,
+stateless reset and ECN.
 
     python path_check.py <port> <www> [h3]
 
@@ -24,6 +24,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import StreamDataReceived
+from aioquic.quic.packet import QuicFrameType
 
 MIB = 1024 * 1024
 challenges = 0
@@ -37,6 +38,19 @@ def _count_challenge(self, context, frame_type, buf):
 
 
 QuicConnection._handle_path_challenge_frame = _count_challenge
+
+ack_ecn_frames = 0
+_handle_ack = QuicConnection._handle_ack_frame
+
+
+def _count_ack_ecn(self, context, frame_type, buf):
+    global ack_ecn_frames
+    if frame_type == QuicFrameType.ACK_ECN:
+        ack_ecn_frames += 1
+    return _handle_ack(self, context, frame_type, buf)
+
+
+QuicConnection._handle_ack_frame = _count_ack_ecn
 
 
 class Relay(asyncio.DatagramProtocol):
@@ -191,6 +205,65 @@ async def moved_with_new_id(port, want, h3):
     relay.close()
 
 
+class EcnRelay(asyncio.DatagramProtocol):
+    """Marks what the client sends ECT(0), and sees how the server's datagrams are marked."""
+
+    def __init__(self, target):
+        self.target = target
+        self.client = None
+        self.marked = 0
+        self.unmarked = 0
+        self.up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.up.setblocking(False)
+        self.up.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 2)
+        self.up.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+        self.up.bind(("127.0.0.1", 0))
+        asyncio.get_running_loop().add_reader(self.up.fileno(), self.from_server)
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        self.client = addr
+        self.up.sendto(data, self.target)
+
+    def from_server(self):
+        data, ancillary, _, _ = self.up.recvmsg(2048, 64)
+        tos = 0
+        for level, kind, value in ancillary:
+            if level == socket.IPPROTO_IP and kind == socket.IP_TOS:
+                tos = value[0]
+        if tos & 3 == 2:
+            self.marked += 1
+        else:
+            self.unmarked += 1
+        self.transport.sendto(data, self.client)
+
+    def close(self):
+        asyncio.get_running_loop().remove_reader(self.up.fileno())
+        self.up.close()
+        self.transport.close()
+
+
+async def ecn(port, want, h3):
+    """aioquic doesn't report ECN, so the server's marks stop at its first ACK, and it
+    doesn't mark, so the relay does: the server's ACKs must count them."""
+    global ack_ecn_frames
+    ack_ecn_frames = 0
+    loop = asyncio.get_running_loop()
+    _, relay = await loop.create_datagram_endpoint(lambda: EcnRelay(("127.0.0.1", port)), local_addr=("127.0.0.1", 0))
+    front = relay.transport.get_extra_info("sockname")[1]
+    async with connect("127.0.0.1", front, configuration=config(h3), create_protocol=H3 if h3 else Hq) as client:
+        got = await asyncio.wait_for(client.get("/large"), 60)
+        assert got == want["large"], len(got)
+    relay.close()
+    assert ack_ecn_frames > 0, "no ACK_ECN for marked packets"
+    assert relay.marked > 0, "no ECT(0) from the server"
+    assert relay.marked <= 64, f"{relay.marked} marked after a client that doesn't report them"
+    assert relay.unmarked > 1000, relay.unmarked
+    return relay.marked, ack_ecn_frames
+
+
 def exchange(port, datagram):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(2)
@@ -259,6 +332,8 @@ async def main(port, www, h3):
     print("ok   moved by itself, with a new connection ID")
     await stateless_reset(port, want, h3)
     print("ok   stateless reset")
+    marked, frames = await ecn(port, want, h3)
+    print(f"ok   ECN: {marked} marked, then none for a client that doesn't report; {frames} ACK_ECN frames for what it sent marked")
     print("== all passed")
 
 

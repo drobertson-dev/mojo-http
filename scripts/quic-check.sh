@@ -8,7 +8,7 @@
 # tests/quic/interop_server.mojo through tests/quic/interop_check.py (what
 # the QUIC Interop Runner's image serves: tests/quic/interop), and through
 # tests/quic/path_check.py (a client whose address changes, with one worker and
-# with four, Version Negotiation, connection IDs and stateless reset).
+# with four, Version Negotiation, connection IDs, stateless reset and ECN).
 #
 #   pixi run quic-check
 #   ASAN=1 pixi run quic-check     # server built with AddressSanitizer

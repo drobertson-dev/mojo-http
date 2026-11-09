@@ -271,8 +271,13 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
 
-**Not implemented:** 0-RTT, ECN, QUIC v2, a preferred address, GSO-like batching on
-macOS.
+- **ECN (RFC 9000 13.4):** on Linux, how each datagram came marked is counted per packet
+  number space and reported in ACK_ECN, and a packet marked CE is acknowledged at once.
+  Our 1-RTT packets go out ECT(0): ten, then the rest once an acknowledgment shows the
+  marks getting through; a client that doesn't report them, or reports too few, gets no
+  more. More packets reported CE count as a congestion event. A new address tests again.
+
+**Not implemented:** 0-RTT, QUIC v2, a preferred address, GSO-like batching on macOS.
 
 **Checked by:** `pixi run quic-check` (aioquic: the handshake, a 200 KB
 stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
@@ -289,7 +294,8 @@ token back, one for a forged token, and no connection for a forged Retry
 token; then the QUIC Interop Runner's server (`tests/quic/interop`) over HTTP/0.9:
 files, Retry, a resumed session; through a relay playing a NAT, a client rebound to
 new ports during a transfer, with one worker and with four on one port, one that moves
-with a new connection ID, and Version Negotiation and stateless reset), and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
+with a new connection ID, Version Negotiation, stateless reset and ECN marks both ways),
+and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
 tokens).
 
 ## TLS 1.3 (RFC 8446), server side

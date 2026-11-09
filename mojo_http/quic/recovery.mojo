@@ -60,6 +60,8 @@ struct SentPacket(ImplicitlyCopyable, TrivialRegisterPassable):
     records, four Ints each): `item_n` Ints from `item_at` in its space's
     records (`Recovery.item`), valid until the next packet is sent there."""
     var item_n: Int
+    var marked: Bool
+    """It went out ECT(0)."""
 
 
 struct Space(Movable):
@@ -83,6 +85,10 @@ struct Space(Movable):
     """Something ack-eliciting arrived since our last ACK in this space."""
     var eliciting_unacked: Int
     var discarded: Bool
+    var ect0: Int
+    var ect1: Int
+    var ce: Int
+    """Packets received in this space by how they were marked: what ACK_ECN reports."""
 
     def __init__(out self):
         self.next_pn = 0
@@ -98,6 +104,9 @@ struct Space(Movable):
         self.ack_pending = False
         self.eliciting_unacked = 0
         self.discarded = False
+        self.ect0 = 0
+        self.ect1 = 0
+        self.ce = 0
 
 
 struct Recovery(Movable):
@@ -175,7 +184,7 @@ struct Recovery(Movable):
         self.spaces[space].next_pn += 1
         return pn
 
-    def on_packet_sent(mut self, space: Int, pn: Int, now: Int, size: Int, ack_eliciting: Bool, items: List[Int]):
+    def on_packet_sent(mut self, space: Int, pn: Int, now: Int, size: Int, ack_eliciting: Bool, items: List[Int], marked: Bool = False):
         """Ack-eliciting packets count in flight; ACK-only ones don't.
         `items` (what it carried) is copied: the caller may reuse it."""
         var in_flight = ack_eliciting
@@ -187,7 +196,7 @@ struct Recovery(Movable):
         var at = self.spaces[space].items_base + len(self.spaces[space].items)
         for k in range(len(items)):
             self.spaces[space].items.append(items[k])
-        self.spaces[space].sent.append(SentPacket(pn, space, now, size, ack_eliciting, in_flight, at, len(items)))
+        self.spaces[space].sent.append(SentPacket(pn, space, now, size, ack_eliciting, in_flight, at, len(items), marked))
         if self.probes > 0 and ack_eliciting:
             self.probes -= 1
 
@@ -333,6 +342,15 @@ struct Recovery(Movable):
         self._keep_first(space, kept)
         if len(lost) > first_lost:
             self._on_lost_cc(lost, first_lost, now)
+
+    def on_ce(mut self, time_sent: Int, now: Int):
+        """The peer reported more packets marked CE, the newest acknowledged sent at
+        `time_sent`: a congestion event as a loss is, unless the window has answered it
+        already (RFC 9002 7.1, B.7)."""
+        if time_sent > self.recovery_start:
+            self.recovery_start = now
+            self.ssthresh = max(self.cwnd // 2, 2 * self.max_datagram)
+            self.cwnd = self.ssthresh
 
     def _on_lost_cc(mut self, lost: List[SentPacket], first: Int, now: Int):
         var newest = -1
