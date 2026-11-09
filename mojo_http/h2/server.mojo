@@ -171,7 +171,9 @@ comptime _CONN_WINDOW = 1 << 24
 """Connection receive window; replenished as DATA arrives (memory is bounded
 per stream and by the body budget instead)."""
 comptime _OUT_HIGH = 256 * 1024
-comptime _COALESCE = 64 * 1024
+comptime _COALESCE = 128 * 1024
+"""Output gathered before it's sent: room for a batch of 32 streams' answers of a few KiB
+each in one send, which 64 KiB split in two (json-h2c +5 to +10%, and less memory)."""
 comptime _OUT_RESERVE_MIN = 8 * 1024
 """A batch of output at least this large has its successor's room reserved up
 front (`out_batch`). Smaller ones fit what the buffer pool hands out."""

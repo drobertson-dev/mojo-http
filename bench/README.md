@@ -1788,3 +1788,37 @@ either way).
 So it's the default, when there's a worker for each CPU the process may use. A program
 sharing its CPUs with other busy work can turn it off (`docs/DEPLOYING.md`): a pinned
 worker can't move away from a busy CPU.
+
+## HTTP/2 output batches, and what the hardware counters add (2026-11-09)
+
+A connection's output now waits for 128 KiB before it's sent, where it waited for 64: at
+32 streams a connection, a batch of `/json` answers no longer goes out as two sends. Each
+pair is back to back, one figure per connection count:
+
+| Profile | Round 1 | Round 2 |
+|---|---|---|
+| json-h2c | +6.2, +5.3% | +10.1, +5.3% |
+| static-h2 | +2.8, 0.0% | +2.0, 0.0% |
+| baseline-h2c | -1.6, +1.0, -0.2% | +6.2, -1.1, 0.0% |
+| unary-grpc | +0.3, 0.0% | -1.0, -0.3% |
+
+json-h2c's peak memory at 4,096 connections went down with it, from about 1 GiB to 800-900
+MiB: the output buffers stop growing in two steps.
+
+The rate's noise hides anything small, and some things that aren't. `perf stat` reads the
+hardware counters on this box under sudo, so a run can also report what a request cost.
+Here is baseline-h2c at 256 connections, the same HTTP/2 path on both sides:
+
+| Run | Rate | App instructions/req | Kernel instructions/req | Cycles/req |
+|---|---:|---:|---:|---:|
+| before, round 1 | 14.43M | 7,133 | 304 | 4,099 |
+| after, round 1 | 15.44M | 7,140 | 310 | 3,759 |
+| before, round 2 | 14.75M | 7,098 | 304 | 4,007 |
+| after, round 2 | 13.93M | 7,111 | 304 | 4,240 |
+
+The rate moves 11% between runs while the instructions stay within 0.6%, so a change's
+effect on them shows in one run where the rate needs several. The two don't answer the
+same question, though: a copy done with `rep movs` counts as one instruction, and a cache
+miss as none. Cycles see those, and move with the rate. So the counters screen an idea and
+the back-to-back rate still decides it.
+
