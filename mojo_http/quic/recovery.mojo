@@ -123,6 +123,8 @@ struct Recovery(Movable):
     var handshake_confirmed: Bool
     var cwnd: Int
     var bytes_in_flight: Int
+    var path_start: Int
+    """When the current path began: what was sent before went elsewhere."""
     var ssthresh: Int
     var recovery_start: Int
     var probe_space: Int
@@ -150,6 +152,7 @@ struct Recovery(Movable):
         self.handshake_confirmed = False
         self.cwnd = INITIAL_WINDOW
         self.bytes_in_flight = 0
+        self.path_start = 0
         self.ssthresh = 1 << 62
         self.recovery_start = -1  # no recovery period yet
         self.probe_space = INITIAL_SPACE
@@ -157,10 +160,12 @@ struct Recovery(Movable):
         self.max_datagram = MAX_DATAGRAM
         self.persistent = False
 
-    def new_path(mut self):
+    def new_path(mut self, now: Int):
         """The peer's address changed, more than its port: what we know of the
         old path says nothing of this one, and what went there no longer counts
-        against it (RFC 9000 9.4)."""
+        against it, nor gives it an RTT or a congestion event when it's acknowledged
+        (RFC 9000 9.4)."""
+        self.path_start = now
         self.latest_rtt = 0
         self.smoothed_rtt = INITIAL_RTT_NS
         self.rttvar = INITIAL_RTT_NS // 2
@@ -290,7 +295,7 @@ struct Recovery(Movable):
         self._keep_first(space, kept)
         if len(acked) == first:
             return True
-        if largest_newly_time >= 0 and any_eliciting:
+        if largest_newly_time >= self.path_start and any_eliciting:
             self._update_rtt(now - largest_newly_time, ack_delay, space)
         for i in range(first, len(acked)):
             if acked[i].in_flight:
@@ -347,7 +352,7 @@ struct Recovery(Movable):
         """The peer reported more packets marked CE, the newest acknowledged sent at
         `time_sent`: a congestion event as a loss is, unless the window has answered it
         already (RFC 9002 7.1, B.7)."""
-        if time_sent > self.recovery_start:
+        if time_sent > self.recovery_start and time_sent >= self.path_start:
             self.recovery_start = now
             self.ssthresh = max(self.cwnd // 2, 2 * self.max_datagram)
             self.cwnd = self.ssthresh

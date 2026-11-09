@@ -1036,6 +1036,7 @@ struct QuicConn(Movable):
         swap(lost, self.lost)
         acked.clear()
         lost.clear()
+        var largest_before = self.recovery.spaces[_space(level)].largest_acked
         var ok = self.recovery.on_ack(_space(level), ranges, delay, now, acked, lost)
         if ok:
             # Their records stay in the recovery's lists until the next
@@ -1045,7 +1046,8 @@ struct QuicConn(Movable):
             for i in range(len(lost)):
                 self._items(lost[i], False)
             self._black_hole()
-            if level == QUIC_APP:
+            # One arriving after a newer one has smaller counts, and that's no failure.
+            if level == QUIC_APP and self.recovery.spaces[_space(level)].largest_acked > largest_before:
                 self._ecn_feedback(f, acked, now)
         swap(acked, self.acked)
         swap(lost, self.lost)
@@ -1469,8 +1471,9 @@ struct QuicConn(Movable):
         return self.tx_marked
 
     def _ecn_feedback(mut self, f: Frame, acked: List[SentPacket], now: Int):
-        """What an ACK frame says of our marks (RFC 9000 13.4.2.1): it must count at
-        least every marked packet it newly acknowledges, and its counts never go down.
+        """What an ACK frame that advances the largest acknowledged says of our marks (RFC
+        9000 13.4.2.1): it must count at least every marked packet it newly acknowledges,
+        and its counts never go down.
         If not, something on the path is clearing them, or the client isn't counting."""
         var newly = 0
         var largest_sent = -1
@@ -1631,7 +1634,7 @@ struct QuicConn(Movable):
             self.old_peer = self.peer.copy()
         _copy(Int(self.peer.unsafe_ptr()), peer, len(self.peer))
         if change == NEW_ADDRESS:
-            self.recovery.new_path()
+            self.recovery.new_path(now)
             self.pmtu = MAX_DATAGRAM
             self.pmtu_probe = 0
             self.pmtu_pending = False

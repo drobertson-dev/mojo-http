@@ -52,6 +52,30 @@ def test_rtt_and_packet_threshold() raises:
     assert_equal(r.cwnd, (INITIAL_WINDOW + 7 * MAX_DATAGRAM) // 2)
 
 
+def test_what_went_on_the_old_path_says_nothing_of_the_new() raises:
+    var r = Recovery()
+    r.handshake_confirmed = True
+    send(r, APP_SPACE, 0, 2)  # pn 0 and 1, on the old path
+    r.new_path(100 * MS)
+    assert_equal(r.bytes_in_flight, 0)
+    send(r, APP_SPACE, 100 * MS)  # pn 2, on the new one
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    var old = RangeSet()
+    old.add(0, 2)
+    assert_true(ack(r, APP_SPACE, old, 110 * MS, acked, lost))
+    assert_equal(len(acked), 2)
+    assert_false(r.has_rtt_sample)  # 110 ms from the old path's send isn't this path's RTT
+    var cwnd = r.cwnd
+    r.on_ce(0, 110 * MS)
+    assert_equal(r.cwnd, cwnd)  # nor is its congestion this path's
+    var new = RangeSet()
+    new.add(2, 3)
+    assert_true(ack(r, APP_SPACE, new, 115 * MS, acked, lost))
+    assert_true(r.has_rtt_sample)
+    assert_equal(r.latest_rtt, 15 * MS)
+
+
 def test_time_threshold() raises:
     var r = Recovery()
     r.handshake_confirmed = True
