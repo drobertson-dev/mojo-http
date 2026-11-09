@@ -474,6 +474,12 @@ struct QuicConn(Movable):
     var crypto_rx: List[Reassembly]
     var crypto_tx: List[SendBuffer]
     var streams: List[QStream]
+    var stream_ids: List[Int]
+    """Each stream's ID, in `streams`' order: a lookup walks these, eight bytes each,
+    not the streams themselves, a few hundred bytes and a cache line or more each."""
+    var stream_frames_due: Bool
+    """Some stream owes a MAX_STREAM_DATA or a RESET_STREAM: without one, no packet
+    needs to look through the streams for them."""
     var spare: List[QStream]
     var spare_bytes: Int
     """Streams over and retired, kept (at most _SPARE_STREAMS, their
@@ -663,6 +669,8 @@ struct QuicConn(Movable):
             self.crypto_rx.append(Reassembly())
             self.crypto_tx.append(SendBuffer())
         self.streams = List[QStream]()
+        self.stream_ids = List[Int]()
+        self.stream_frames_due = False
         self.spare = List[QStream]()
         self.spare_bytes = 0
         self.pkt_items = List[Int]()
@@ -1106,6 +1114,7 @@ struct QuicConn(Movable):
                 var i = self.find_stream(a)
                 if i >= 0:
                     self.streams[i].recv_limit_sent = False
+                    self.stream_frames_due = True
             elif kind == _ITEM_MAX_STREAMS and not acked:
                 self.max_streams_pending = True
             elif kind == _ITEM_NEW_TOKEN:
@@ -1128,6 +1137,7 @@ struct QuicConn(Movable):
                         self.streams[i].reset_acked = True
                     else:
                         self.streams[i].reset_pending = True
+                        self.stream_frames_due = True
 
     def _on_crypto(mut self, payload: Int, f: Frame, level: Int, now: Int) -> Int:
         var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, f.a + f.data_len + 65536)
@@ -1245,8 +1255,9 @@ struct QuicConn(Movable):
         self.recovery.discard_space(_space(level))
 
     def find_stream(self, id: Int) -> Int:
-        for i in range(len(self.streams)):
-            if self.streams[i].id == id:
+        var ids = self.stream_ids.unsafe_ptr()
+        for i in range(len(self.stream_ids)):
+            if ids[i] == id:
                 return i
         return -1
 
@@ -1291,6 +1302,7 @@ struct QuicConn(Movable):
             self.streams.append(s^)
         else:
             self.streams.append(QStream(id, recv_limit, send_limit))
+        self.stream_ids.append(id)
 
     def _on_stream(mut self, payload: Int, f: Frame) -> Int:
         var i = -1
@@ -1339,6 +1351,7 @@ struct QuicConn(Movable):
         if s[].recv.final_size < 0 and s[].recv_limit - s[].recv.read_offset < STREAM_WINDOW // 2:
             s[].recv_limit = s[].recv.read_offset + STREAM_WINDOW
             s[].recv_limit_sent = False
+            self.stream_frames_due = True
         if self.max_data_local - self.consumed_data < CONN_WINDOW // 2:
             self.max_data_local = self.consumed_data + CONN_WINDOW
             self.max_data_pending = True
@@ -1388,6 +1401,7 @@ struct QuicConn(Movable):
             return
         self.streams[i].reset_code = code
         self.streams[i].reset_pending = True
+        self.stream_frames_due = True
 
     def open_uni_stream(mut self) -> Int:
         """A server-initiated unidirectional stream (HTTP/3's control
@@ -1405,32 +1419,38 @@ struct QuicConn(Movable):
         application let go of (`app` 0, or -1: released), opening room for more
         (MAX_STREAMS). Stream indexes move: the application looks streams
         up by ID afterwards."""
-        var removed = False
-        var j = 0
-        while j < len(self.streams):
+        # The streams that stay move down over those that go, in one pass (removing each
+        # in place would move every stream after it, once per stream gone).
+        var kept = 0
+        for j in range(len(self.streams)):
             if self.streams[j].is_done() and self.streams[j].app <= 0:
-                if (self.streams[j].id & 1) == 0:  # the client's
-                    var number = self.streams[j].id >> 2
-                    if (self.streams[j].id & 2) == 0:
-                        self.closed_bidi += 1
-                        self.retired_bidi.add(number, number + 1)
-                    else:
-                        self.closed_uni += 1
-                        self.retired_uni.add(number, number + 1)
-                    self.max_streams_pending = True
-                var s = self.streams.pop(j)
-                var held = s.recv.buf.cap + s.send.buf.cap
-                if (
-                    len(self.spare) < _SPARE_STREAMS
-                    and s.recv.buf.cap <= _SPARE_BUF
-                    and s.send.buf.cap <= _SPARE_BUF
-                    and self.spare_bytes + held <= _SPARE_BYTES
-                ):
-                    self.spare_bytes += held
-                    self.spare.append(s^)
-                removed = True
                 continue
-            j += 1
+            if kept != j:
+                self.streams.swap_elements(kept, j)
+                self.stream_ids.swap_elements(kept, j)
+            kept += 1
+        var removed = kept < len(self.streams)
+        while len(self.streams) > kept:
+            var s = self.streams.pop()
+            _ = self.stream_ids.pop()
+            if (s.id & 1) == 0:  # the client's
+                var number = s.id >> 2
+                if (s.id & 2) == 0:
+                    self.closed_bidi += 1
+                    self.retired_bidi.add(number, number + 1)
+                else:
+                    self.closed_uni += 1
+                    self.retired_uni.add(number, number + 1)
+                self.max_streams_pending = True
+            var held = s.recv.buf.cap + s.send.buf.cap
+            if (
+                len(self.spare) < _SPARE_STREAMS
+                and s.recv.buf.cap <= _SPARE_BUF
+                and s.send.buf.cap <= _SPARE_BUF
+                and self.spare_bytes + held <= _SPARE_BYTES
+            ):
+                self.spare_bytes += held
+                self.spare.append(s^)
         if removed:
             self.max_bidi_local = self.closed_bidi + MAX_STREAMS
             self.max_uni_local = self.closed_uni + MAX_UNI_STREAMS
@@ -1892,9 +1912,9 @@ struct QuicConn(Movable):
                 return True
             if self._cid_frames_due():
                 return True
+            if self.stream_frames_due:
+                return True
             for i in range(len(self.streams)):
-                if not self.streams[i].recv_limit_sent or self.streams[i].reset_pending:
-                    return True
                 if self._stream_can_send(i):
                     return True
         return False
@@ -2152,6 +2172,43 @@ struct QuicConn(Movable):
             _put_var(self.payload, self.close_frame)
         _put_var(self.payload, 0)  # no reason phrase
 
+    def _stream_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool):
+        """The MAX_STREAM_DATA and RESET_STREAM frames streams owe, as many as fit:
+        `stream_frames_due` stays set while any is left."""
+        var left = False
+        for i in range(len(self.streams)):
+            if self.streams[i].recv_limit_sent:
+                continue
+            if budget - self.payload.readable() <= 24:
+                left = True
+                continue
+            _put_var(self.payload, MAX_STREAM_DATA)
+            _put_var(self.payload, self.streams[i].id)
+            _put_var(self.payload, self.streams[i].recv_limit)
+            self.streams[i].recv_limit_sent = True
+            items.append(_ITEM_MAX_STREAM_DATA)
+            items.append(self.streams[i].id)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        for i in range(len(self.streams)):
+            if not self.streams[i].reset_pending:
+                continue
+            if budget - self.payload.readable() <= 32:
+                left = True
+                continue
+            _put_var(self.payload, RESET_STREAM)
+            _put_var(self.payload, self.streams[i].id)
+            _put_var(self.payload, self.streams[i].reset_code)
+            _put_var(self.payload, self.streams[i].send.next_new)
+            self.streams[i].reset_pending = False
+            items.append(_ITEM_RESET)
+            items.append(self.streams[i].id)
+            items.append(0)
+            items.append(0)
+            eliciting = True
+        self.stream_frames_due = left
+
     def _app_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool):
         if self.handshake_done_pending:
             _put_var(self.payload, HANDSHAKE_DONE)
@@ -2192,29 +2249,8 @@ struct QuicConn(Movable):
             items.append(0)
             items.append(0)
             eliciting = True
-        for i in range(len(self.streams)):
-            if not self.streams[i].recv_limit_sent and budget - self.payload.readable() > 24:
-                _put_var(self.payload, MAX_STREAM_DATA)
-                _put_var(self.payload, self.streams[i].id)
-                _put_var(self.payload, self.streams[i].recv_limit)
-                self.streams[i].recv_limit_sent = True
-                items.append(_ITEM_MAX_STREAM_DATA)
-                items.append(self.streams[i].id)
-                items.append(0)
-                items.append(0)
-                eliciting = True
-        for i in range(len(self.streams)):
-            if self.streams[i].reset_pending and budget - self.payload.readable() > 32:
-                _put_var(self.payload, RESET_STREAM)
-                _put_var(self.payload, self.streams[i].id)
-                _put_var(self.payload, self.streams[i].reset_code)
-                _put_var(self.payload, self.streams[i].send.next_new)
-                self.streams[i].reset_pending = False
-                items.append(_ITEM_RESET)
-                items.append(self.streams[i].id)
-                items.append(0)
-                items.append(0)
-                eliciting = True
+        if self.stream_frames_due:
+            self._stream_frames(budget, items, eliciting)
         # STREAM frames: each stream's lost bytes, then new ones, within
         # the client's limits for it and for the connection.
         for i in range(len(self.streams)):

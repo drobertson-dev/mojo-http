@@ -110,6 +110,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   datagrams and HTTP/3 streams fuzzed against an ASAN server
   (`pixi run net-fuzz`), which found a worker crash on a QPACK failure,
   fixed.
+- A connection's streams found through a list of their IDs, retired in one pass, and
+  looked through for MAX_STREAM_DATA and RESET_STREAM only when one is owed:
+  baseline-h3 +4 to 5%, static-h3 +6 to 10%, 16 to 18% fewer instructions a request.
 - Run through the QUIC Interop Runner against quic-go, ngtcp2, quiche, neqo,
   picoquic and aioquic, which found three faults, fixed: a timeout probe during the
   handshake was a PING where the lost flight should go again (handshakes under 30%

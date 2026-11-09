@@ -1897,3 +1897,20 @@ went from 0.1 to 28 on async and 11 on baseline, and every profile lost 1 to 3%.
 provided-buffer ring, suspected of holding async's memory, holds little: its buffers'
 resident size stays under a megabyte, so a bound on completions run per poll had nothing
 to save.
+
+## HTTP/3: the connection's streams (2026-11-09)
+
+A profile of baseline-h3 put the QUIC stream table among the costs: each stream lookup
+walked the connection's streams (368 bytes each, so a cache line or more per stream),
+each finished stream was removed by moving every one after it, and every packet built
+looked through all streams for MAX_STREAM_DATA and RESET_STREAM frames that are almost
+never owed. Lookups now walk a list of the streams' IDs, retirement moves each stream at
+most once, and the two loops run only when a frame is owed:
+
+| Profile | Rate | App instructions/req | Cycles/req |
+|---|---|---|---|
+| baseline-h3 | +4.3, +4.8% | 31,041 to 25,911; 30,890 to 25,602 | -20, -21% |
+| static-h3 | +9.6, +6.5% | 178,651 to 146,864; 174,811 to 147,075 | -10, -4% |
+
+baseline-h3's server cores went from 45 to 37 Gcycles/s: the load generator now leaves
+them room.
