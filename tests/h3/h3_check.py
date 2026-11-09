@@ -505,6 +505,19 @@ async def connected(port, token=b"", label=""):
         return c._quic._retry_count, tokens
 
 
+async def keeps_answering(port, label, token=b""):
+    """Packets of a key level the client has left must not go on being sent, whatever
+    proved its address: they're never acknowledged, and fill a congestion window this
+    connection hasn't grown."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, token=token)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        for i in range(6):
+            r = await asyncio.wait_for(c.request(b"GET", b"/baseline2?a=13&b=42"), 3)
+            check(r["body"] == b"55", f"{label}: request {i} on a quiet connection")
+            await asyncio.sleep(0.3)
+
+
 class Watch(QuicConnectionProtocol):
     """QUIC alone (the check writes its own HTTP/3 bytes): how it ended."""
 
@@ -548,6 +561,7 @@ async def new_tokens(port):
     check(retries == 0 and len(tokens) == 1 and tokens[0][0] == 1, f"NEW_TOKEN: a token for the next connection ({len(tokens)})")
     retries, _ = await connected(port, tokens[0], "NEW_TOKEN, presented")
     check(retries == 0, "NEW_TOKEN, presented: no Retry")
+    await keeps_answering(port, "NEW_TOKEN, presented", tokens[0])
 
 
 async def retry_lane(port):
@@ -558,6 +572,8 @@ async def retry_lane(port):
     check(len(tokens) == 1, "Retry: then a NEW_TOKEN token")
     retries, _ = await connected(port, tokens[0], "Retry, token back")
     check(retries == 0, "Retry, token back: none")
+    await keeps_answering(port, "Retry")
+    await keeps_answering(port, "Retry, token back", tokens[0])
     forged = bytes([1]) + bytes(random.randrange(256) for _ in range(60))
     retries, _ = await connected(port, forged, "Retry, a forged token")
     check(retries == 1, "Retry, a forged token: taken as none, so one Retry")

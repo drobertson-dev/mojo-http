@@ -846,8 +846,11 @@ struct QuicConn(Movable):
                     self.drain_deadline = now + 3 * self._pto()
                     return
                 continue  # not authentic: dropped (RFC 9001 5.5)
-            if level == QUIC_HANDSHAKE and not self.validated:
-                self.validated = True  # its address is proven (RFC 9000 8.1)
+            if level == QUIC_HANDSHAKE and self.rx[QUIC_INITIAL].ready():
+                # Its address is proven, if a token hadn't already (RFC 9000 8.1), and
+                # the client has left Initial (RFC 9001 4.9.1): what we sent there may
+                # never be acknowledged, and would go on being sent.
+                self.validated = True
                 self._drop_keys(QUIC_INITIAL)
             self.idle_deadline = now + self.idle_ns
             self.rx_cid = packet + h.dcid
