@@ -422,16 +422,8 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
         encode(v, t)
         out.append_str(t)
     elif K == K_MODEL:
-        comptime names = reflect[T].field_names()
         out.append_byte(0x7B)  # {
-        comptime for f in range(reflect[T].field_count()):
-            comptime if f > 0:
-                out.append_str(',"')
-            else:
-                out.append_byte(0x22)
-            out.append_str(materialize[names[f]]())
-            out.append_str('":')
-            encode_bytes(reflect[T].field_ref[f](v), out)
+        encode_fields_bytes(v, out)
         out.append_byte(0x7D)  # }
     else:
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
