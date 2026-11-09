@@ -1914,3 +1914,38 @@ most once, and the two loops run only when a frame is owed:
 
 baseline-h3's server cores went from 45 to 37 Gcycles/s: the load generator now leaves
 them room.
+
+The same profile's next item was QPACK: each response field looked for its name and value
+by walking all 99 entries of the static table. The table is now grouped by name length,
+each distinct name once with its entries chained, so a field compares the few names of
+its length and then that name's values (tests/h3/test_qpack.mojo checks every entry
+against the walk it replaced):
+
+| Profile | Rate | App instructions/req | Cycles/req |
+|---|---|---|---|
+| baseline-h3 | -0.5, -0.8% | 25,792 to 19,865; 25,899 to 19,876 | -10, -10% |
+| static-h3 | +2.2, +0.5% | 147,912 to 130,763; 138,764 to 125,736 | -1.4, -2.8% |
+
+baseline-h3's rate doesn't move because the load generator is its limit now: the server
+cores ran at 34 Gcycles/s of about 59.
+
+## HTTP/1: exact counts, and two of their findings (2026-11-09)
+
+The box's perf has no precise sampling (no IBS under EC2), and its skid had overstated
+some costs and hidden others. Callgrind gives exact counts: built for AVX2 (valgrind has
+no AVX-512) in the toolchain image, one worker, 20,000 baseline-shaped requests (valgrind
+refuses io_uring, so this is the epoll path): 5,707 instructions a request in our code,
+of which `_assemble` 593, the Static and Router layers 502, `Response.header_bytes` 482
+for one field, `target_valid` 426 for a 21-byte target, two `query_int`s 420, and the
+timer heap 223 (its push, and a list that grew again by doubling after every compaction).
+
+Token, path and host bytes are now classified by one 256-entry table generated from the
+masks they used (tests/http/test_parser.mojo checks every byte): `target_valid` 12.4 to
+7 ns on the M1. And the timer heap compacts in place, keeping its capacity:
+
+| Profile | Rate | App instructions/req |
+|---|---|---|
+| baseline | +0.9, +0.9% | 6,890 to 6,465; 7,057 to 6,497 |
+| pipelined | +2.3, 0.0% | 3,296 to 3,058; 3,280 to 3,048 |
+| limited-conn | +0.1, 0.0% | 7,687 to 7,231; 7,680 to 7,230 |
+| latency-1m | CPU a request 11.56 to 11.56, 11.72 to 11.60 us | 8,057 to 7,575; 8,060 to 7,564 |

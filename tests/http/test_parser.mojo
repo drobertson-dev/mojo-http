@@ -264,5 +264,33 @@ def test_head_end_at_every_offset() raises:
     _ = miss.byte_length()
 
 
+def _in(lo: UInt64, hi: UInt64, c: Int) -> Bool:
+    if c >= 128:
+        return False
+    var bits = lo if c < 64 else hi
+    return (bits >> UInt64(c & 63)) & 1 != 0
+
+
+def test_the_byte_class_table_matches_the_masks() raises:
+    from mojo_http.http.parser import (
+        _AUTH_HI,
+        _AUTH_LO,
+        _HOST,
+        _PATH,
+        _PQ_HI,
+        _PQ_LO,
+        _TCHAR_HI,
+        _TCHAR_LO,
+        _TOKEN,
+        byte_class,
+    )
+
+    for c in range(256):
+        var k = byte_class(UInt8(c))
+        assert_equal((k & _TOKEN) != 0, _in(_TCHAR_LO, _TCHAR_HI, c), String("token ", c))
+        assert_equal((k & _PATH) != 0, _in(_PQ_LO, _PQ_HI, c), String("path ", c))
+        assert_equal((k & _HOST) != 0, _in(_AUTH_LO, _AUTH_HI, c), String("host ", c))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

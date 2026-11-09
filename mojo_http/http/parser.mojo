@@ -95,13 +95,32 @@ comptime _TCHAR_HI = UInt64(0x57FFFFFFC7FFFFFE)
 """Token characters from 64 to 127: letters, ^ _ ` | ~."""
 
 
+comptime _CLASS = (
+    "0000000000000000000000000000000007017177667767727777777777660602"
+    "2777777777777777777777777774041717777777777777777777777777701070"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+)
+"""Each byte's classes, one character each ('0' plus bits): _TOKEN, _PATH, _HOST. The
+same sets as the masks here (tests/http/test_parser.mojo checks every byte): one load
+a byte instead of a mask chosen and shifted."""
+comptime _TOKEN = 1
+comptime _PATH = 2
+"""Path and query bytes, "%" aside (_PQ_LO, _PQ_HI)."""
+comptime _HOST = 4
+"""Authority bytes, "%" aside (_AUTH_LO, _AUTH_HI)."""
+
+
+@always_inline
+def byte_class(c: UInt8) -> Int:
+    """The classes of byte `c` (`_CLASS`)."""
+    return Int(_byte(Int(_CLASS.unsafe_ptr()), Int(c))) - 48
+
+
 @always_inline
 def _is_tchar(c: UInt8) -> Bool:
     """RFC 9110 token character."""
-    if c >= 128:
-        return False
-    var bits = _TCHAR_LO if c < 64 else _TCHAR_HI
-    return (bits >> UInt64(c & 63)) & 1 != 0
+    return (byte_class(c) & _TOKEN) != 0
 
 
 comptime _PQ_LO = UInt64(0xAFFFFFD200000000)
@@ -117,24 +136,19 @@ comptime _AUTH_HI = UInt64(0x47FFFFFEAFFFFFFE)
 
 
 @always_inline
-def _uri_bytes(p: Int, n: Int, lo: UInt64, hi: UInt64) -> Bool:
-    """Whether the `n` bytes at `p` are all in the class (lo, hi), each "%"
+def _uri_bytes(p: Int, n: Int, cls: Int) -> Bool:
+    """Whether the `n` bytes at `p` are all in the class `cls` (_PATH, _HOST), each "%"
     starting a triplet with two hex digits. Escapes are only checked, never
     decoded: "%2F" stays three bytes and not a separator."""
     var i = 0
     while i < n:
         var c = _byte(p, i)
-        if c == byte["%"]():
-            if i + 2 >= n or _hex_value(_byte(p, i + 1)) < 0 or _hex_value(_byte(p, i + 2)) < 0:
-                return False
-            i += 3
+        if (byte_class(c) & cls) != 0:
+            i += 1
             continue
-        if c >= 128:
+        if c != byte["%"]() or i + 2 >= n or _hex_value(_byte(p, i + 1)) < 0 or _hex_value(_byte(p, i + 2)) < 0:
             return False
-        var bits = lo if c < 64 else hi
-        if (bits >> UInt64(c & 63)) & 1 == 0:
-            return False
-        i += 1
+        i += 3
     return True
 
 
@@ -178,7 +192,7 @@ def path_query_valid(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p` are a URI path and query (RFC 3986):
     ASCII, with anything else percent-encoded. Raw UTF-8, a fragment, a
     backslash or a malformed escape fails, over HTTP/1.1 and HTTP/2 alike."""
-    return _uri_bytes(p, n, _PQ_LO, _PQ_HI)
+    return _uri_bytes(p, n, _PATH)
 
 
 @always_inline
@@ -201,7 +215,7 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     if n == 0:
         return False
     if _same(method_p, method_n, "CONNECT"):
-        return _byte(p, 0) != byte["/"]() and _uri_bytes(p, n, _AUTH_LO, _AUTH_HI)
+        return _byte(p, 0) != byte["/"]() and _uri_bytes(p, n, _HOST)
     var c = _byte(p, 0)
     if c == byte["/"]():
         return path_query_valid(p, n)
@@ -217,7 +231,7 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     var a = skip
     while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
         a += 1
-    if a == skip or not _uri_bytes(p + skip, a - skip, _AUTH_LO, _AUTH_HI):
+    if a == skip or not _uri_bytes(p + skip, a - skip, _HOST):
         return False
     return path_query_valid(p + a, n - a)
 

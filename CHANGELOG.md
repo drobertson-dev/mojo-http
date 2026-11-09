@@ -56,6 +56,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   ways; `Response.header_bytes` sends bytes (the ASGI bridge's
   `asgi.header_bytes`).
 - Keep-alive, and pipelined responses coalesced into one write.
+- Token, path and host bytes classified by one table: with the timer heap compacted in
+  place, baseline 6 to 8% fewer instructions a request, +0.9%.
 - A large piece of a response (`Response.send` of 2 KiB or more,
   unchunked; a cached file's bytes) goes out from where it is, after the
   head, rather than through a copy: over TLS and io_uring its records are
@@ -110,6 +112,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   datagrams and HTTP/3 streams fuzzed against an ASAN server
   (`pixi run net-fuzz`), which found a worker crash on a QPACK failure,
   fixed.
+- QPACK's static table indexed by name length and name: baseline-h3 23% fewer
+  instructions a request.
 - A connection's streams found through a list of their IDs, retired in one pass, and
   looked through for MAX_STREAM_DATA and RESET_STREAM only when one is owed:
   baseline-h3 +4 to 5%, static-h3 +6 to 10%, 16 to 18% fewer instructions a request.
