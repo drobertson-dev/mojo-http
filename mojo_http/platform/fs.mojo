@@ -111,6 +111,7 @@ def open_read(path: StringSpan) -> Int:
     return Int(fd)
 
 
+@always_inline
 def _info_at(p: Int) -> FileInfo:
     """The fields of the `struct stat` at `p`."""
     var mode: Int
