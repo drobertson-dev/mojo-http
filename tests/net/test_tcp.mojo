@@ -5,6 +5,7 @@
 # across awaits, results collected through a Channel.
 
 from std.memory.alloc import unsafe_alloc
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.net import (
@@ -15,7 +16,10 @@ from mojo_http.net import (
     TcpStream,
     connect,
 )
+from mojo_http.net.transport import TcpTransport
 from mojo_http.platform.socket import ECONNREFUSED
+from mojo_http.runtime.executor import current_executor
+from mojo_http.runtime.io import src_at
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn, yield_now
 
 comptime Buf = Pointer[UInt8, MutUntrackedOrigin]
@@ -357,6 +361,154 @@ __async def refused() -> Int:
     l.close()  # nothing listens there now
     var c = __await connect("127.0.0.1", port)
     return c.err
+
+
+@no_inline
+def _uring_of(s: TcpStream) -> Bool:
+    return src_at(s.src)[].uring
+
+
+@no_inline
+def _send_in_flight(s: TcpStream) -> Bool:
+    return src_at(s.src)[].tx_op != 0
+
+
+__async def silent_client(port: Int, closed: Channel[Int]) -> Int:
+    """Connect, read nothing, and leave once the server side has closed."""
+    var c = __await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    _ = __await closed.ready()
+    _ = closed.pop()
+    c.stream.close()  # the reset ends the send stuck on us
+    return 0
+
+
+__async def stuck_send_then_close(l: TcpListener, closed: Channel[Int]) -> Int:
+    """A send the kernel can't finish (the peer isn't reading), with nothing
+    queued behind it, when this side closes: its buffer stays in the ring's
+    table until the send ends. 1 if that was reached, 0 if not on io_uring or
+    the send never stuck, negative on failure."""
+    var a = __await l.accept()
+    if not a.ok():
+        _ = closed.try_send(1)
+        return -1
+    var s = a.stream
+    var reached = 0
+    if _uring_of(s):
+        comptime CHUNK = 64 * 1024
+        var buf = unsafe_alloc[UInt8](CHUNK)
+        fill_pattern(buf, CHUNK, 0, 7)
+        var tries = 0
+        while tries < 4096 and not _send_in_flight(s):
+            # Only when the last send has finished, so none queues behind.
+            if TcpTransport.send(s.src, s.gen, 0, Int(buf), CHUNK) != CHUNK:
+                break
+            _ = __await sleep_ms(2)
+            tries += 1
+        reached = 1 if _send_in_flight(s) else 0
+        buf.unsafe_free()
+    s.close()
+    _ = closed.try_send(1)
+    return reached
+
+
+comptime _FIRST = "first"
+comptime _SECOND = "second"
+
+
+__async def two_sends(s: TcpStream) -> Int:
+    """Send two small pieces through the transport's queue, then the end."""
+    _ = TcpTransport.send(s.src, s.gen, 0, Int(_FIRST.ptr()), 5)
+    _ = __await sleep_ms(2)
+    _ = TcpTransport.send(s.src, s.gen, 0, Int(_SECOND.ptr()), 6)
+    s.shutdown_write()
+    _ = __await sleep_ms(50)
+    s.close()
+    return 0
+
+
+__async def accept_two_sends(l: TcpListener, count: Int) -> Int:
+    var accepted = 0
+    while accepted < count:
+        var a = __await l.accept()
+        if not a.ok():
+            return accepted
+        spawn(two_sends(a.stream)).detach()
+        accepted += 1
+    return accepted
+
+
+__async def expects_two_sends(port: Int, results: Channel[Int]) -> Int:
+    """Connect and read to the end: 1 in `results` if it's those bytes and
+    no others."""
+    var c = __await connect("127.0.0.1", port)
+    if not c.ok():
+        _ = results.try_send(-1)
+        return 0
+    var s = c.stream
+    var buf = unsafe_alloc[UInt8](4096)
+    var total = 0
+    while total < 4096:
+        var r = __await s.read(Int(buf) + total, 4096 - total)
+        if not r.ok() or r.n == 0:
+            break
+        total += r.n
+    var good = total == 11 and buf[unsafe_offset=0] == 0x66 and buf[unsafe_offset=5] == 0x73  # f, s
+    buf.unsafe_free()
+    s.close()
+    _ = results.try_send(1 if good else -total - 2)
+    return 0
+
+
+__async def unsent_bytes_case() -> Int:
+    # Accepted sockets on this worker's ring, with the ring as its wait, as
+    # the server's workers have it.
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var port = l.local_port()
+    var closed = Channel[Int].create(1)
+    var client = spawn(silent_client(port, closed))
+    var server = spawn(stuck_send_then_close(l, closed))
+    var stuck = __await server^.join()
+    _ = __await client^.join()
+    closed.free()
+    if stuck < 0:
+        l.close()
+        return stuck
+    _ = __await sleep_ms(20)  # the send's completion reaped: its entry is free
+    # That entry is somewhere in the table: sends at once on several
+    # connections reach further into it than one would.
+    comptime CONNS = 16
+    var results = Channel[Int].create(CONNS)
+    var acceptor = spawn(accept_two_sends(l, CONNS))
+    var i = 0
+    while i < CONNS:
+        spawn(expects_two_sends(port, results)).detach()
+        i += 1
+    var failed = 0
+    var k = 0
+    while k < CONNS:
+        _ = __await results.ready()
+        if results.pop() != 1:
+            failed += 1
+        k += 1
+    _ = __await acceptor^.join()
+    _ = __await sleep_ms(60)  # the servers' closes
+    l.close()
+    results.free()
+    return failed
+
+
+def test_unsent_bytes_stay_with_their_connection() raises:
+    """A closed connection's unfinished send must not go out on the next
+    connection to use the same table entry."""
+    var rt = Runtime()
+    assert_equal(rt.block_on(unsent_bytes_case()), 0)
 
 
 def test_connect_refused() raises:

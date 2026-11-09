@@ -112,6 +112,40 @@ yet.
   details; `ServerConfig.io_uring` (on by default) or
   `MOJO_HTTP_IO_URING=0` turns it off.
 
+## What a connection holds
+
+A connection holds buffers only while it has bytes in them. Its input and
+output, its response's head and body, TLS's record buffers, HTTP/2's input and
+output and the io_uring send queue all start with no storage (`ByteBuf(0)`).
+They borrow from their worker's `BufPool` (`http/buffer.mojo`) when bytes
+arrive and give it back when a wait begins with nothing held, so an idle
+connection costs its structures and nothing more. A busy worker gets the same
+from the other side: it serves requests one at a time, so a few buffers circulate
+through thousands of connections and stay in cache.
+
+The rules that keep this simple:
+
+- **Last in, first out, one worker's.** No locks, and the next request reuses
+  what the last one warmed.
+- **By size.** Powers of two from 256 bytes to 256 KiB, each size its own list, so
+  a small need never takes a large buffer while a large need grows another. Small
+  sends and response heads stay in the small sizes: buffers on 4 KiB boundaries all
+  begin in the same cache sets, so a thousand small sends in flight in those would
+  evict each other.
+- **Bounded.** A worker keeps at most 8 MiB, or 4096 buffers, of each size, and
+  anything larger goes back to the allocator.
+- **`ByteBuf(0)` is always safe.** It reads as empty, and writing to it grows it,
+  so code that writes without having borrowed still works.
+
+Three more things stay cheap by not being touched. The provided-buffer ring
+starts with 128 buffers and doubles only when receives run out, because the
+kernel takes buffers in ring order and so writes every one in the ring, however
+few are in use. HTTP/2's 128 stream slots aren't initialized until first used.
+HPACK's tables aren't zeroed, and the encoder's index starts small and grows with
+the entries in it.
+
+`bench/conn_memory.py` measures the result on a running server.
+
 ## Serving a connection
 
 1. **Accepting.** The worker that accepts a connection owns it, and runs it

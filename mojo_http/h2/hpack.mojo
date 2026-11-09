@@ -277,11 +277,11 @@ struct HpackDecoder(Movable):
         self.max_size = max_size
         self.size = max_size
         self.used = 0
-        self.data = List[UInt8](length=2 * max_size + 64, fill=0)
+        self.data = List[UInt8](unsafe_uninit_length=2 * max_size + 64)
         self.start = 0
         self.end = 0
         self.slots = max_size // ENTRY_OVERHEAD + 1
-        self.ring = List[Int](length=3 * self.slots, fill=0)
+        self.ring = List[Int](unsafe_uninit_length=3 * self.slots)
         self.oldest = 0
         self.count = 0
 
@@ -587,29 +587,28 @@ struct HpackEncoder(Movable):
     """Each slot's entry's hash (lowercased name, value)."""
     var index: List[Int]
     """Open addressing by that hash: an entry's insertion number + 1, or 0.
-    An entry evicted since stays (stale, skipped) until `_reindex`."""
+    An entry evicted since stays (stale, skipped) until `_reindex`, which
+    also doubles it when the live entries need that (most connections send
+    a few fields, so this stays small)."""
     var stale: Int
 
     def __init__(out self, cap: Int = DEFAULT_TABLE_SIZE):
         self.cap = cap
         self.limit = min(cap, DEFAULT_TABLE_SIZE)
         self.used = 0
-        self.data = List[UInt8](length=2 * cap + 64, fill=0)
+        self.data = List[UInt8](unsafe_uninit_length=2 * cap + 64)
         self.start = 0
         self.end = 0
         self.slots = cap // ENTRY_OVERHEAD + 1
-        self.ring = List[Int](length=3 * self.slots, fill=0)
+        self.ring = List[Int](unsafe_uninit_length=3 * self.slots)
         self.oldest = 0
         self.count = 0
         self.update_low = -1
         self.update_to = -1
         self.version = 0
         self.inserted = 0
-        self.hashes = List[UInt64](length=self.slots, fill=0)
-        var n = 16
-        while n < 4 * self.slots:
-            n *= 2
-        self.index = List[Int](length=n, fill=0)
+        self.hashes = List[UInt64](unsafe_uninit_length=self.slots)
+        self.index = List[Int](length=32, fill=0)
         self.stale = 0
 
     def set_peer_limit(mut self, peer: Int):
@@ -734,10 +733,17 @@ struct HpackEncoder(Movable):
         return 0
 
     def _reindex(mut self):
-        """The index rebuilt from the live entries (stale ones dropped)."""
-        for i in range(len(self.index)):
-            self.index[i] = 0
-        var mask = len(self.index) - 1
+        """The index rebuilt from the live entries (stale ones dropped),
+        larger if one more would leave it over a quarter full."""
+        var n = len(self.index)
+        while n < 4 * (self.count + 1):
+            n *= 2
+        if n != len(self.index):
+            self.index = List[Int](length=n, fill=0)
+        else:
+            for i in range(n):
+                self.index[i] = 0
+        var mask = n - 1
         for id in range(self.inserted - self.count, self.inserted):
             var j = Int(self.hashes[id % self.slots]) & mask
             while self.index[j] != 0:
@@ -749,6 +755,8 @@ struct HpackEncoder(Movable):
         self.version += 1
         var n = name_len + value_len
         self._evict_to(self.limit - n - ENTRY_OVERHEAD)
+        if self.stale + self.count + 1 >= len(self.index) // 2:
+            self._reindex()  # before this one goes in
         var r = self.ring.unsafe_ptr()
         if self.end + n > len(self.data):
             # Compact: live bytes to the front, offsets with them.
@@ -779,8 +787,6 @@ struct HpackEncoder(Movable):
         self.used += n + ENTRY_OVERHEAD
         # (s is self.inserted % slots: insertions fill the slots in order.)
         self.hashes[s] = h
-        if self.stale + self.count >= len(self.index) // 2:
-            self._reindex()  # before this one goes in
         var mask = len(self.index) - 1
         var j = Int(h) & mask
         while self.index[j] != 0:

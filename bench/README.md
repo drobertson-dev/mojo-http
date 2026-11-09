@@ -1602,11 +1602,11 @@ box, one round each, ours against theirs back to back. `validate.sh`:
 | echo-ws-limited (512 / 4096) | 1.21M / 1.18M | viltrum 1.22M / 1.18M | 99 / 100% |
 | echo-ws (512 / 4096 / 16384) | **1.92M** / **1.80M** / 1.56M | viltrum 1.75M / 1.69M / 1.59M | 110 / 107 / 98% |
 | baseline | 1.68M | httparena-io_uring 1.72M | 98% |
-| json-comp | 451k at 1,448 B | viltrum 506k at 1,373 B | 80% (by the board's formula) |
+| json-comp (4096 / 16384) | 452k / 422k at 1,448 B | viltrum 506k / 502k at 1,373 B | 78% (by the board's formula) |
 
-Leading the board's leader isn't leading the box: json-h2c is still 96 / 91%
-of plod here, static-h2 96 / 100% of fib, baseline 94% and baseline-h3 93% of
-aegon. The board ran on another machine, and these ratios only hold within
+Leading the board's leader isn't leading the box: json-h2c is still 96 / 93%
+of plod here, static-h2 91 / 95% of fib, baseline 94% and baseline-h3 92% of
+aegon (each from its own back-to-back pair above). The board ran on another machine, and these ratios only hold within
 this one.
 
 | Fixed-rate or edge profile | mojo-http | best seen |

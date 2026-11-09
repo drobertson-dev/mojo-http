@@ -57,7 +57,7 @@ from std.os import abort
 from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import BufPool, ByteBuf
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
@@ -175,7 +175,7 @@ struct IoSource(Movable):
         self.rx_stop = False
         self.rx_end = 1
         self.tx_op = 0
-        self.tx_pend = ByteBuf(64)
+        self.tx_pend = ByteBuf(0)
         self.tx_err = 0
         self.tx_fin = False
         self.tx_full = False
@@ -235,23 +235,18 @@ comptime URING_TX_SLACK = 2 * _TX_HIGH
 """How many bytes an io_uring source may take beyond what its socket has:
 the send in flight and the queue behind it (write-behind: module docs)."""
 comptime _SWAP_MIN = 8192
-"""The least `uring_send_buf` swaps in rather than copies. Swapped buffers
-travel (through the send slots, which every connection shares), so the
-writer's next buffer is one another connection last wrote, likely cold.
-Small batches keep the copy, which is cheap, and their own warm buffer
-(pipelined, h2c's baseline and WebSocket echo measured the same either
-way); large ones skip the copy, which is what costs there (json-h2c's
-batches, about 100 KB: +6 to 13%)."""
-comptime _TX_KEEP = _TX_HIGH + 64 * 1024
-"""A send buffer larger than this is let go once sent, not kept for the
-next. Buffers circulate (`uring_send_buf` swaps a connection's output in,
-and gets the queue's old storage back), so a smaller bound would make the
-writer grow a fresh one, copying as it goes, for every batch above it."""
+"""The least `uring_send_buf` hands over rather than copies. Small batches
+keep the copy, which is cheap (pipelined, h2c's baseline and WebSocket echo
+measured the same either way); large ones skip it, which is what costs there
+(json-h2c's batches, about 100 KB: +6 to 13%)."""
 comptime _LINGER_NS = 10_000_000_000
 """How long a closed source's sends may go on before they're cancelled."""
 comptime _RING_ENTRIES = 4096
 comptime _RING_CQ = 16384
 comptime _RING_BUFFERS = 2048
+comptime _RING_START = 128
+"""Buffers in the ring to begin with (half a megabyte a worker), doubled each
+time receives run out (a reap that saw ENOBUFS)."""
 comptime _RING_BUFFER = 4096
 comptime _RX_QMAX = 16
 """Buffers queued unread on one source past which its receive is
@@ -279,6 +274,8 @@ struct IoDriver(Movable):
     0 before, or -1 if the kernel won't."""
     var ring_src: Int
     var ops: List[Int]
+    var bufs: BufPool
+    """The buffers this worker's connections borrow (`http/buffer.mojo`)."""
     var op_bufs: List[ByteBuf]
     var op_free: List[Int]
     var op_seq: Int
@@ -323,6 +320,7 @@ struct IoDriver(Movable):
         self.ring = 0
         self.ring_src = 0
         self.ops = List[Int]()
+        self.bufs = BufPool()
         self.op_bufs = List[ByteBuf]()
         self.op_free = List[Int]()
         self.op_seq = 0
@@ -451,7 +449,7 @@ struct IoDriver(Movable):
             var addr = Int(mem^.unsafe_leak())
             var r = _ring_at(addr)
             try:
-                r[].setup_buffers(_RING_BUFFERS, _RING_BUFFER, _BUF_GROUP)
+                r[].setup_buffers(_RING_BUFFERS, _RING_BUFFER, _BUF_GROUP, _RING_START)
             except e:
                 r.unsafe_deinit_pointee()
                 dealloc(ThinAllocation(unsafe_owned_ptr=r).unsafe_with_layout(Layout[Uring].single()))
@@ -513,8 +511,8 @@ struct IoDriver(Movable):
             i = len(self.ops) // _OP_INTS
             for _ in range(_OP_INTS):
                 self.ops.append(0)
-            self.op_bufs.append(ByteBuf(64))
-            self.op_next.append(ByteBuf(64))
+            self.op_bufs.append(ByteBuf(0))
+            self.op_next.append(ByteBuf(0))
         self.op_seq += 1
         self.ops[i * _OP_INTS] = kind
         self.ops[i * _OP_INTS + 1] = src
@@ -616,6 +614,7 @@ struct IoDriver(Movable):
             s[].tx_full = True
             return URING_NOT_YET
         var k = min(n, room)
+        self.bufs.take(s[].tx_pend, k)
         s[].tx_pend.append(data, k)
         if s[].tx_op == 0:
             self._tx_issue(src)
@@ -623,8 +622,8 @@ struct IoDriver(Movable):
 
     def uring_send_buf(mut self, src: Int, mut buf: ByteBuf) -> Int:
         """`uring_send` of a whole buffer's unread bytes, taking them out of
-        it: by swapping it for the empty queue when nothing is queued (no
-        copy; `buf` comes back empty, with that queue's storage), else as
+        it: by making it the queue when nothing is queued (no copy; `buf`
+        comes back empty, with storage from the pool), else as
         `uring_send` (`buf` consumed by what was taken; always for less
         than _SWAP_MIN or more than _TX_HIGH). How many bytes, an error
         code, or URING_NOT_YET."""
@@ -638,6 +637,7 @@ struct IoDriver(Movable):
             # (A larger buffer goes through the copy, which takes what fits:
             # the queue stays within _TX_HIGH, as URING_TX_SLACK promises.)
             swap(s[].tx_pend, buf)
+            self.bufs.take(buf, 4096)
             buf.clear()
             if s[].tx_op == 0:
                 self._tx_issue(src)
@@ -662,6 +662,7 @@ struct IoDriver(Movable):
             s[].writable = False
             s[].tx_full = True
             return URING_NOT_YET
+        self.bufs.take(s[].tx_pend, n)
         s[].tx_pend.reserve(n)
         return s[].tx_pend.write_ptr()
 
@@ -684,7 +685,9 @@ struct IoDriver(Movable):
             return
         var i = self._op_new(_OP_SEND, src)
         swap(self.op_bufs[i], s[].tx_pend)
-        s[].tx_pend.clear()
+        # What the slot held before: nothing, or the unsent remains of a send
+        # whose source closed. Those are another connection's bytes, gone here.
+        self.bufs.give(s[].tx_pend)
         ref b = self.op_bufs[i]
         sqe_set(e, OP_SEND, s[].fd, b.read_ptr(), b.readable(), self._op_data(i))
         sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
@@ -821,9 +824,7 @@ struct IoDriver(Movable):
         if s[].tx_op != 0 and not lingering:
             self.orphans += 1
         s[].tx_op = 0
-        s[].tx_pend.clear()
-        if s[].tx_pend.cap > _TX_KEEP:
-            s[].tx_pend = ByteBuf(64)
+        self.bufs.give(s[].tx_pend)
         s[].tx_err = 0
         s[].tx_fin = False  # a lingering fd's close sends it
         if not lingering and r[].queued > 0:
@@ -922,6 +923,7 @@ struct IoDriver(Movable):
         if self.ring <= 0:
             return
         var r = _ring_at(self.ring)
+        var out_of_buffers = False
         while True:
             var n = r[].cq_ready()
             if n == 0:
@@ -973,6 +975,7 @@ struct IoDriver(Movable):
                         # Out of buffers, or stopped for a reader behind:
                         # armed again before the next submission if nothing
                         # is queued (else the reader arms it when it's read).
+                        out_of_buffers = out_of_buffers or res == -_ENOBUFS
                         if len(s[].rx_q) == 0 and s[].rx_op == 0:
                             self.rx_retry.append(src)
                         continue
@@ -1004,9 +1007,11 @@ struct IoDriver(Movable):
                         b.consume(res)
                         b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
                         swap(b, s[].tx_pend)
-                    b.clear()
-                    if b.cap > _TX_KEEP:
-                        b = ByteBuf(64)
+                    var sent = ByteBuf(0)
+                    swap(sent, b)
+                    self.bufs.give(sent)
+                    if s[].tx_pend.readable() == 0:
+                        self.bufs.give(s[].tx_pend)
                     if s[].tx_err == 0:
                         self._tx_issue(src)
                     if s[].tx_fin and s[].tx_op == 0:
@@ -1031,6 +1036,8 @@ struct IoDriver(Movable):
                     if not go_on:
                         self._linger_end(fd)
             r[].cq_advance(n)
+        if out_of_buffers:
+            r[].grow_buffers()
 
     def _recycle(mut self, addr: Int):
         var s = src_at(addr)

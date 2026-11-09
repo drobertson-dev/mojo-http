@@ -70,6 +70,7 @@ from mojo_http.http.server import (
     Conn,
     ConnPtr,
     conn_send,
+    stream_borrow_buffers,
     Request,
     Response,
     Stream,
@@ -170,6 +171,9 @@ comptime _CONN_WINDOW = 1 << 24
 per stream and by the body budget instead)."""
 comptime _OUT_HIGH = 256 * 1024
 comptime _COALESCE = 64 * 1024
+comptime _OUT_RESERVE_MIN = 8 * 1024
+"""A batch of output at least this large has its successor's room reserved up
+front (`out_batch`). Smaller ones fit what the buffer pool hands out."""
 comptime _EXT_MIN = 1024
 """A cached file's DATA payload of at least this much goes out from the
 file over TLS (`ext`); a smaller one is copied (fewer pieces a record)."""
@@ -275,10 +279,15 @@ struct H2(Movable):
     var tables: Int
     var dec: HpackDecoder
     var slots: List[_Slot]
+    """Room for _SLOTS, reached by address (`_slot`). A connection with few
+    streams never touches most of it, so that memory stays unmapped until
+    `_open_slot` first uses a slot: `fresh` counts how far that has got."""
+    var fresh: Int
     var active: List[Int]
     """Slot indices in use, in arrival order; freed slots are swept out."""
     var dirty: Bool
     var free_slots: List[Int]
+    """Slots freed (slots from `fresh` on are free too)."""
     var fields: List[Int]
     var scratch: ByteBuf
     """Decoded fields that are discarded (trailers, refused streams)."""
@@ -352,6 +361,8 @@ struct H2(Movable):
     var request_ns: Int
     var idle_ns: Int
     var write_ns: Int
+    var out_batch: Int
+    """The size of the output buffer's last batch when it was sent."""
     var sent: Int
     """Bytes of output written to the transport so far."""
     var ext: List[Int]
@@ -382,12 +393,12 @@ struct H2(Movable):
         self.ex = ex
         self.tables = tables
         self.dec = HpackDecoder()
-        self.slots = List[_Slot](length=_SLOTS, fill=_Slot.empty())
-        self.active = List[Int](capacity=_SLOTS)
+        self.slots = List[_Slot](unsafe_uninit_length=_SLOTS)
+        self.fresh = 0
+        self.active = List[Int]()
         self.dirty = False
-        self.free_slots = List[Int](capacity=_SLOTS)
-        for i in range(_SLOTS - 1, -1, -1):
-            self.free_slots.append(i)
+        self.free_slots = List[Int]()
+        self.out_batch = 0
         self.sent = 0
         self.ext = List[Int]()
         self.ext_head = 0
@@ -396,23 +407,23 @@ struct H2(Movable):
         self.out_gone = 0
         self.pieces = List[Int]()
         self.flushing = List[Int]()
-        self.fields = List[Int](capacity=4 * 32)
-        self.scratch = ByteBuf(1024)
-        self.hblock = ByteBuf(1024)
+        self.fields = List[Int]()
+        self.scratch = ByteBuf(0)
+        self.hblock = ByteBuf(0)
         self.hb_stream = 0
         self.hb_flags = 0
         self.hb_frames = 0
         self.hb_bad_dep = False
-        self.hbuf = ByteBuf(512)
+        self.hbuf = ByteBuf(0)
         self.enc = HpackEncoder()
         self.alt_svc_sent = False
         self.rc_version = -1
         self.rc_code = 0
         self.rc_length = 0
         self.rc_second = 0
-        self.rc_fields = ByteBuf(256)
-        self.rc_block = ByteBuf(64)
-        self.num = ByteBuf(32)
+        self.rc_fields = ByteBuf(0)
+        self.rc_block = ByteBuf(0)
+        self.num = ByteBuf(0)
         self.resets = List[Int]()
         self.reset_pos = 0
         self.last_id = 0
@@ -550,7 +561,7 @@ def _h2_new(ca: Int) -> Int:
 def _h2_free(h: H2Ptr):
     _unflushed(h)
     _ext_clear(h)
-    for i in range(_SLOTS):
+    for i in range(h[].fresh):
         var s = _slot(h, i)
         if s[].state != _FREE:
             _drop_file(s)
@@ -587,6 +598,7 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
         addr = Int(mem^.unsafe_leak())
         _conn(addr)[].peer = c[].peer
         _conn(addr)[].peer6 = c[].peer6
+        stream_borrow_buffers(_conn(addr))
     var sc = _conn(addr)
     sc[].h2 = Int(h)
     sc[].h2_slot = slot
@@ -679,11 +691,16 @@ def _sweep(h: H2Ptr):
 def _open_slot(h: H2Ptr, sid: Int) -> Int:
     """A slot and context for a new stream (counted as open), or -1."""
     _sweep(h)
-    if h[].open_count >= MAX_STREAMS or len(h[].free_slots) == 0:
+    if h[].open_count >= MAX_STREAMS or (len(h[].free_slots) == 0 and h[].fresh == _SLOTS):
         return -1
-    var i = h[].free_slots.pop()
+    var i: Int
+    if len(h[].free_slots) > 0:
+        i = h[].free_slots.pop()
+    else:
+        i = h[].fresh
+        h[].fresh += 1
     var s = _slot(h, i)
-    s[] = _Slot.empty()
+    s.unsafe_write(_Slot.empty())
     s[].id = sid
     s[].state = _OPEN
     s[].ctx = _ctx_get(h, i)
@@ -1999,6 +2016,7 @@ def _flush(h: H2Ptr) -> Int:
         var r = _flush_pieces(h)
         if r != 1:
             return r
+    h[].out_batch = c[].out.readable()
     while c[].out.readable() > 0:
         var n = conn_send(c, c[].out)
         if n < 0:
@@ -2008,6 +2026,7 @@ def _flush(h: H2Ptr) -> Int:
         h[].sent += n
         h[].write_since = -1
     _written(h)
+    _ready_output(h)
     return 1
 
 
@@ -2726,6 +2745,39 @@ def _wait(h: H2Ptr) -> Int:
     return IO_PENDING
 
 
+@always_inline
+def _ready_output(h: H2Ptr):
+    """Room for a batch like the last one, when that was large and the output
+    buffer is empty: reserved at once, rather than doubled and copied up to
+    it as it's written."""
+    var c = _c(h)
+    if h[].out_batch >= _OUT_RESERVE_MIN and c[].out.readable() == 0 and c[].out.cap < h[].out_batch:
+        ref pool = exec_at(h[].ex)[].io.bufs
+        pool.give(c[].out)
+        pool.take(c[].out, h[].out_batch)
+
+
+@always_inline
+def _borrow_buffers(h: H2Ptr):
+    """The connection's input and output, while its task runs."""
+    var c = _c(h)
+    ref pool = exec_at(h[].ex)[].io.bufs
+    pool.take(c[].inbuf, FRAME_HEADER + DEFAULT_MAX_FRAME)
+    pool.take(c[].out, 4096)
+    _ready_output(h)
+
+
+@always_inline
+def _return_buffers(h: H2Ptr):
+    """Back to the worker's pool, if nothing's in them, while it waits."""
+    var c = _c(h)
+    ref pool = exec_at(h[].ex)[].io.bufs
+    if c[].inbuf.readable() == 0:
+        pool.give(c[].inbuf)
+    if _pending(h) == 0:
+        pool.give(c[].out)
+
+
 @no_inline
 def h2_step(ca: Int, resumed: Bool) -> Int:
     """Advance an HTTP/2 connection (`ca`: its Conn). IO_PENDING to suspend;
@@ -2733,9 +2785,13 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
     var c = _conn(ca)
     if c[].h2 == 0:
         c[].h2 = _h2_new(ca)
+        ref pool = exec_at(_h2(c[].h2)[].ex)[].io.bufs
+        pool.give(c[].resp_headers)  # HTTP/1.1's, borrowed before the preface was seen
+        pool.give(c[].resp_body)
         if _ctx(c[].ctx)[].draining:
             _drain(_h2(c[].h2))  # the server is shutting down
     var h = _h2(c[].h2)
+    _borrow_buffers(h)
     if resumed:
         var w = io_wake_check(h[].ex)
         if w == ERR_CANCELLED:
@@ -2795,6 +2851,7 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
                 return IO_PENDING
             continue
         if _wait(h) == IO_PENDING:
+            _return_buffers(h)
             return IO_PENDING
     c[].tx.close(c[].src, c[].gen, c[].tx_state)
     _h2_free(h)

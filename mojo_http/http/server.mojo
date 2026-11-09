@@ -605,6 +605,9 @@ struct Conn(Movable):
     var ext_left: Int
     """A send's bytes still to go straight from the caller's memory, after
     `stream_out` (`_h1_send_step`): a large piece isn't copied there."""
+    var ext_pieces: Array[Int, 4]
+    """(address, length) pairs for a TLS record sealed from `stream_out` and
+    `ext_data`. In the connection's memory, not the stack (C16)."""
     var compress_level: Int
     """`Request.compress_response`'s level for this response (0: none)."""
     var compress_min: Int
@@ -635,11 +638,11 @@ struct Conn(Movable):
         self.ctx = ctx
         self.tx = tx
         self.tx_state = tx_state
-        self.inbuf = ByteBuf(4096)
-        self.out = ByteBuf(4096)
-        self.resp_headers = ByteBuf(256)
-        self.resp_trailers = ByteBuf(64)
-        self.resp_body = ByteBuf(1024)
+        self.inbuf = ByteBuf(0)
+        self.out = ByteBuf(0)
+        self.resp_headers = ByteBuf(0)
+        self.resp_trailers = ByteBuf(0)
+        self.resp_body = ByteBuf(0)
         self.head = RequestHead()
         self.dec = ChunkedDecoder()
         self.state = S_HEAD
@@ -658,7 +661,7 @@ struct Conn(Movable):
         self.streamer = _no_stream
         self.stream_chunked = True
         self.stream_task = RawTask(0, 0)
-        self.stream_out = ByteBuf(256)
+        self.stream_out = ByteBuf(0)
         self.flush_return = S_HEAD
         self.h2_probe = False
         self.h2 = 0
@@ -702,6 +705,7 @@ struct Conn(Movable):
         self.file_got = 0
         self.ext_data = 0
         self.ext_left = 0
+        self.ext_pieces = Array[Int, 4](fill=0)
         self.compress_level = 0
         self.compress_min = 0
         self.zstream = False
@@ -1750,12 +1754,45 @@ def _buf(addr: Int) -> _BufPtr:
 # --------------------------------------------------------------------------
 
 
+def conn_borrow_buffers(c: ConnPtr):
+    """The buffers a request needs, from the worker's pool (`http/buffer.mojo`).
+    `resp_trailers` and `stream_out`, which most requests never touch, grow
+    from nothing if used."""
+    ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    pool.take(c[].inbuf, 4096)
+    pool.take(c[].out, 4096)
+    pool.take(c[].resp_headers, 256)
+    pool.take(c[].resp_body, 256)
+
+
+def stream_borrow_buffers(c: ConnPtr):
+    """A stream context's (HTTP/2, HTTP/3): its connection has the output."""
+    ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    pool.take(c[].inbuf, 4096)
+    pool.take(c[].resp_headers, 256)
+    pool.take(c[].resp_body, 256)
+
+
+def conn_return_buffers(c: ConnPtr):
+    """Every buffer back to the worker's pool, what's in them dropped: the
+    connection is idle, or done."""
+    ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    pool.give(c[].inbuf)
+    pool.give(c[].out)
+    pool.give(c[].resp_headers)
+    pool.give(c[].resp_trailers)
+    pool.give(c[].resp_body)
+    pool.give(c[].stream_out)
+
+
 def _recv(c: ConnPtr, want: Int) -> Int:
     """Read into the input buffer: bytes read, 0 at EOF, IO_PENDING, or an
     error code. Waits (with the connection's deadline) when the transport
     needs the socket ready, except that it returns _NEED_FLUSH instead of
     waiting for input while responses to pipelined requests are still
     pending: those go out before any read wait."""
+    if c[].inbuf.cap == 0:
+        conn_borrow_buffers(c)
     c[].inbuf.reserve(want)
     var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
@@ -1938,31 +1975,26 @@ def _send_ext(c: ConnPtr) -> Int:
     body in one record as when they were copied together: a record of its
     own for the head costs the client a record more a response."""
     if c[].tls != 0:
-        var pieces = Array[Int, 4](fill=0)
         while c[].stream_out.readable() > 0 or c[].ext_left > 0:
             var room = tls_record_room(c[].tx_state)
             var a = min(c[].stream_out.readable(), room)
             var b = min(c[].ext_left, room - a)
-            pieces[0] = c[].stream_out.read_ptr()
-            pieces[1] = a
-            pieces[2] = c[].ext_data
-            pieces[3] = b
-            var n = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(pieces.unsafe_ptr()), 2, a + b)
+            c[].ext_pieces[0] = c[].stream_out.read_ptr()
+            c[].ext_pieces[1] = a
+            c[].ext_pieces[2] = c[].ext_data
+            c[].ext_pieces[3] = b
+            var n = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(c[].ext_pieces.unsafe_ptr()), 2, a + b)
             if n >= 0:
                 c[].stream_out.consume(a)
                 c[].ext_data += b
                 c[].ext_left -= b
             elif n == WANT_WRITE:
-                _ = pieces^
                 return io_begin_wait[True](c[].src, c[].deadline)
             elif n == WANT_READ:
-                _ = pieces^
                 return io_begin_wait[False](c[].src, c[].deadline)
             else:
                 c[].ext_left = 0
-                _ = pieces^
                 return n
-        _ = pieces^
         return 0
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
     if r != 1:
@@ -2812,6 +2844,8 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                     if _ctx(c[].ctx)[].draining and not c[].request_started and avail == 0:
                         c[].state = S_CLOSE  # shutting down: no request here
                         continue
+                    if avail == 0 and c[].out.readable() == 0:
+                        conn_return_buffers(c)  # nothing to hold while waiting
                     return IO_PENDING
                 if r == _NEED_FLUSH:
                     _begin_flush(c)
@@ -3067,6 +3101,7 @@ def _conn_free(addr: Int):
     if last != addr:
         cx[].conns[c[].reg] = last
         _conn(last)[].reg = c[].reg
+    conn_return_buffers(c)
     c.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
     if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:

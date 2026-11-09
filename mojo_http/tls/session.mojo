@@ -74,7 +74,8 @@ from mojo_http.net.transport import (
     TcpTransport,
     Transport,
 )
-from mojo_http.runtime.io import ERR_TLS
+from mojo_http.runtime.executor import exec_at
+from mojo_http.runtime.io import ERR_TLS, src_at
 
 from .crypto import (
     KEY_EC,
@@ -506,10 +507,10 @@ struct TlsConn(Movable):
     def __init__(out self, config: Int):
         self.config = config
         self.state = _WAIT_HELLO
-        self.rx = ByteBuf(4096)
+        self.rx = ByteBuf(0)
         self.hs = ByteBuf(2048)
-        self.plain = ByteBuf(4096)
-        self.tx = ByteBuf(4096)
+        self.plain = ByteBuf(0)
+        self.tx = ByteBuf(0)
         self.pending = 0
         self.read = RecordKeys()
         self.write = RecordKeys()
@@ -1270,6 +1271,8 @@ def _handshake_bytes(t: TlsPtr, data: Int, n: Int) -> Int:
         var key_change = kind == HS_CLIENT_HELLO or kind == HS_FINISHED or kind == HS_KEY_UPDATE
         if key_change and t[].hs.readable() > 0:
             return ALERT_UNEXPECTED_MESSAGE  # a key change ends its record (RFC 8446 5.1)
+    if t[].state == _OPEN and t[].hs.readable() == 0:
+        t[].hs = ByteBuf(0)  # the handshake's over; a KeyUpdate (rare) grows it again
     return 0
 
 
@@ -1490,11 +1493,19 @@ struct TlsTransport(Transport):
                 var r = _flush(src, gen, t)  # before waiting for the peer
                 if r != 1:
                     return r
+            ref pool = exec_at(src_at(src)[].executor)[].io.bufs
+            pool.take(t[].rx, HEADER_LEN + MAX_CIPHERTEXT)
+            pool.take(t[].plain, 4096)
             t[].rx.reserve(HEADER_LEN + MAX_CIPHERTEXT)
             var n = TcpTransport.recv(src, gen, 0, t[].rx.write_ptr(), t[].rx.writable())
             if n > 0:
                 t[].rx.commit(n)
                 continue
+            if n == WANT_READ and t[].rx.readable() == 0:
+                # Nothing to hold while waiting (`plain` and `tx` are empty here).
+                pool.give(t[].rx)
+                pool.give(t[].plain)
+                pool.give(t[].tx)
             return n  # 0 (end of input), WANT_READ or an error
 
     @staticmethod

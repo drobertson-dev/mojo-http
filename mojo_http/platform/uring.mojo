@@ -2,7 +2,7 @@
 queues mapped in, and a provided-buffer ring for multishot receives.
 
     var r = Uring(4096, 16384)                 # raises if the kernel won't
-    r.setup_buffers(4096, 2048, group=1)       # what multishot recvs fill
+    r.setup_buffers(2048, 4096, group=1, start=128)  # what multishot recvs fill
     var e = r.sqe()                            # a zeroed entry, or 0: full
     sqe_set(e, OP_RECV, fd, 0, 0, user_data)   # ...flags, group, ioprio
     r.submit()                                 # all queued, one syscall
@@ -191,6 +191,8 @@ struct Uring(Movable):
     var buf_mem: Int
     var buf_mem_size: Int
     var buf_count: Int
+    var buf_live: Int
+    """How many of the buffers are in the ring (`grow_buffers`)."""
     var buf_size: Int
     var buf_tail: UInt16
     var buf_group: Int
@@ -223,6 +225,7 @@ struct Uring(Movable):
         self.tail = 0
         self.queued = 0
         self.enters = 0
+        self.buf_live = 0
         self.buf_ring = 0
         self.buf_ring_size = 0
         self.buf_mem = 0
@@ -422,9 +425,13 @@ struct Uring(Movable):
 
     # ------------------------------------------------------------ buffers
 
-    def setup_buffers(mut self, count: Int, size: Int, group: Int) raises:
-        """A provided-buffer ring of `count` (a power of two) buffers of
-        `size` bytes, as group `group`, every buffer in it."""
+    def setup_buffers(mut self, count: Int, size: Int, group: Int, start: Int) raises:
+        """A provided-buffer ring with room for `count` (a power of two)
+        buffers of `size` bytes, as group `group`, `start` of them in it for
+        now. The kernel takes buffers in ring order, so every buffer in the
+        ring gets written however few are in use at once: one too many is
+        memory held and cache spent. `grow_buffers` adds more when they run
+        out; the rest are never touched."""
         self.buf_count = count
         self.buf_size = size
         self.buf_group = group
@@ -445,8 +452,17 @@ struct Uring(Movable):
         if r < 0:
             raise Error("io_uring: buffer ring registration failed: errno ", _errno())
         self.buf_tail = 0
-        for b in range(count):
+        self.buf_live = min(start, count)
+        for b in range(self.buf_live):
             self._put_buffer(b)
+        self.publish_buffers()
+
+    def grow_buffers(mut self):
+        """Twice as many buffers in the ring, up to `buf_count`."""
+        var more = min(self.buf_live, self.buf_count - self.buf_live)
+        for b in range(self.buf_live, self.buf_live + more):
+            self._put_buffer(b)
+        self.buf_live += more
         self.publish_buffers()
 
     @always_inline

@@ -52,6 +52,7 @@ from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_unaccepted
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
+    stream_borrow_buffers,
     Conn,
     ConnPtr,
     CtxPtr,
@@ -319,6 +320,7 @@ def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
         var mem = alloc(Layout[Conn].single())
         mem.unsafe_ptr().unsafe_write(Conn(0, 0, env[].cx, cx[].tx, 0))
         addr = Int(mem^.unsafe_leak())
+        stream_borrow_buffers(_conn(addr))
     var sc = _conn(addr)
     sc[].h3 = hs
     sc[].tls = QuicPtr(unsafe_from_address=H3StreamPtr(unsafe_from_address=hs)[].quic)[].tls  # its TLS session
