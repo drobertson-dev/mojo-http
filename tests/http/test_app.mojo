@@ -1744,6 +1744,86 @@ def test_max_connections() raises:
     assert_true(ms >= 200, String(ms))
 
 
+def _get_a(req: Request, res: Response):
+    res.text("get a")
+
+
+def _post_a(req: Request, res: Response):
+    res.text("post a")
+
+
+def _put_a(req: Request, res: Response):
+    res.text("put a")
+
+
+def _item(req: Request, res: Response):
+    res.text(req.param("id"))
+
+
+def _number(req: Request, res: Response):
+    res.text(req.param_int("n") * 2)
+
+
+def _where(req: Request, res: Response):
+    res.text(String(req.path(), "|", req.query(), "|", req.query(), "|", req.query_param("a"), "|", req.path()))
+
+
+def _answers(resp: String) raises -> List[String]:
+    """The bodies of pipelined responses (each has a Content-Length)."""
+    var out = List[String]()
+    var at = 0
+    while True:
+        var h = resp.find("Content-Length: ", at)
+        if h < 0:
+            return out^
+        var e = resp.find("\r\n", h)
+        var n = Int(String(resp[byte = h + 16 : e]))
+        var b = resp.find("\r\n\r\n", e) + 4
+        out.append(String(resp[byte = b : b + n]))
+        at = b + n
+
+
+def test_a_router_remembers_without_mixing_answers_up() raises:
+    var r = Router()
+    r.get("/a", _get_a)
+    r.post("/a", _post_a)
+    r.put("/a", _put_a)
+    r.get("/items/:id", _item)
+    r.get("/twice/:n", _number)
+    r.get("/where", _where)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var req = String()
+    var want = List[String]()
+    # Twice over, so that the second time round comes from what it remembers.
+    for _ in range(2):
+        for i in range(6):
+            req += "GET /a HTTP/1.1\r\nHost: t\r\n\r\n"
+            want.append("get a")
+            req += "POST /a HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n"
+            want.append("post a")
+            req += "PUT /a HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n"
+            want.append("put a")
+            req += String("GET /items/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
+            want.append(String(i))
+        # More paths than it has room for: each answer is still its own.
+        for i in range(40):
+            req += String("GET /twice/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
+            want.append(String(i * 2))
+    req += "GET /where?a=1&b=2&a=3 HTTP/1.1\r\nHost: t\r\n\r\n"
+    want.append("/where|a=1&b=2&a=3|a=1&b=2&a=3|3|/where")
+    req += "GET http://t/where?a=4 HTTP/1.1\r\nHost: t\r\n\r\n"
+    want.append("/where|a=4|a=4|4|/where")
+    req += "GET /where HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    want.append("/where||||/where")
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    var got = _answers(resp)
+    assert_equal(len(got), len(want))
+    for i in range(len(want)):
+        assert_equal(got[i], want[i])
+
+
 def test_max_connections_shared_exactly() raises:
     for pair in [(1, 1), (2, 2), (5, 2), (100, 32), (32, 32), (33, 32), (1000, 7)]:
         var cap = pair[0]

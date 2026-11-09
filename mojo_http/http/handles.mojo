@@ -101,6 +101,7 @@ from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_fini
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
 from .server import (
+    ConnPtr,
     fresh_response,
     Streamer,
     _StatsPtr,
@@ -321,35 +322,48 @@ struct Request(TrivialRegisterPassable):
         var c = _conn(a)
         return _view(c[].inbuf.ptr() + c[].head.target_off, c[].head.target_len)
 
+    def _query_mark(self, c: ConnPtr) -> Int:
+        """Where the target's `?` is, or its length if it has none: found once a request."""
+        if c[].head.query_mark < 0:
+            var n = c[].head.target_len
+            var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=c[].inbuf.ptr() + c[].head.target_off)
+            var i = 0
+            while i < n and bp[unsafe_offset=i] != byte["?"]():
+                i += 1
+            c[].head.query_mark = i
+        return c[].head.query_mark
+
     def path(self) -> StringSpan[ImmUntrackedOrigin]:
         """The target's path, undecoded. In absolute-form it follows the
         authority, and is "/" when there is none; CONNECT's authority-form
         has none."""
-        var t = self.target()
-        var p = Int(t.unsafe_ptr())
-        var n = t.byte_length()
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        var p = c[].inbuf.ptr() + c[].head.target_off
+        var n = c[].head.target_len
         if n == 0:
             return _view(p, 0)
-        var m = self.method()
-        var s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
-        if s < 0:
-            return _view(p, 0)
-        var i = s
-        var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-        while i < n and bp[unsafe_offset=i] != byte["?"]():
-            i += 1
+        var s = 0
+        if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+            var m = self.method()
+            s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
+            if s < 0:
+                return _view(p, 0)
+        var i = self._query_mark(c)
         if i == s:
             return _view(Int("/".ptr()), 1)
         return _view(p + s, i - s)
 
     def query(self) -> StringSpan[ImmUntrackedOrigin]:
-        var t = self.target()
-        var p = Int(t.unsafe_ptr())
-        var n = t.byte_length()
-        var i = 0
-        var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-        while i < n and bp[unsafe_offset=i] != byte["?"]():
-            i += 1
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        var p = c[].inbuf.ptr() + c[].head.target_off
+        var n = c[].head.target_len
+        var i = self._query_mark(c)
         if i >= n:
             return _view(p, 0)
         return _view(p + i + 1, n - i - 1)
@@ -909,6 +923,14 @@ struct Response(TrivialRegisterPassable):
         if a != 0:
             _conn(a)[].resp_body.clear()
             self.write_bytes(Int(s.unsafe_ptr()), s.byte_length())
+
+    def text(self, value: Int):
+        """Replace the buffered body with a number's digits."""
+        var a = self._open()
+        if a != 0:
+            var c = _conn(a)
+            c[].resp_body.clear()
+            c[].resp_body.append_int(value)
 
     def write(self, s: StringSpan):
         """Append to the buffered body."""

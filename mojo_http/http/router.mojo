@@ -68,6 +68,10 @@ def _byte(addr: Int, i: Int) -> UInt8:
 
 comptime _HIT_MAX = 96
 """The longest method and path `Router` remembers the answer for."""
+comptime _HIT_SLOTS = 8
+"""How many answers it remembers (a power of two), each method and path in the one slot
+the method's first byte and length and the path's length and last byte choose: GET,
+POST, PUT, PATCH and DELETE on one path each have their own."""
 
 
 def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
@@ -92,11 +96,13 @@ struct Router(App):
     """The index of the route `endpoint` last matched, or -1 (for
     mojo_http.api, which keeps per-route data by it)."""
     var _hit: List[UInt8]
-    """The last request's method, a space and path (up to _HIT_MAX bytes),
-    whose answer is `_hit_k`: requests repeat their path, and a repeat
-    skips the scan (the routes don't change once a worker serves)."""
-    var _hit_k: Int
-    """The route it matched, -1 for the fallback, -2 for none cached."""
+    """A recent request's method, a space and path in each slot (up to _HIT_MAX bytes),
+    whose answer is in `_hit_k`: requests repeat their paths, and a repeat skips the scan
+    (the routes don't change once a worker serves)."""
+    var _hit_len: List[Int]
+    """How many of each slot's bytes are in use."""
+    var _hit_k: List[Int]
+    """The route each slot's matched, -1 for the fallback, -2 for nothing remembered."""
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
@@ -105,8 +111,9 @@ struct Router(App):
         self._fallback = Endpoint.call(_not_found)
         self._not_allowed = _method_not_allowed
         self.last_match = -1
-        self._hit = List[UInt8](capacity=_HIT_MAX)
-        self._hit_k = -2
+        self._hit = List[UInt8](length=_HIT_SLOTS * _HIT_MAX, fill=0)
+        self._hit_len = List[Int](length=_HIT_SLOTS, fill=0)
+        self._hit_k = List[Int](length=_HIT_SLOTS, fill=-2)
 
     # ---------------------------------------------------------- building
 
@@ -151,11 +158,11 @@ struct Router(App):
     def fallback(mut self, h: Handler):
         """Requests no route matches (instead of 404)."""
         self._fallback = Endpoint.call(h)
-        self._hit_k = -2
+        self._forget_hits()
 
     def fallback[h: AsyncHandler](mut self):
         self._fallback = Endpoint.task[h]()
-        self._hit_k = -2
+        self._forget_hits()
 
     def method_not_allowed(mut self, h: Handler):
         """Requests for a path that only other methods have (instead of the
@@ -170,7 +177,7 @@ struct Router(App):
         return off
 
     def _add(mut self, method: StringSpan, pattern: StringSpan, ep: Endpoint):
-        self._hit_k = -2
+        self._forget_hits()
         var m = self._keep(method)
         var p = self._keep(pattern)
         var n = pattern.byte_length()
@@ -289,8 +296,14 @@ struct Router(App):
         var method = req.method()
         var mp = Int(method.unsafe_ptr())
         var mn = method.byte_length()
-        if self._hit_k != -2 and len(self._hit) == mn + 1 + n and self._hit_same(mp, mn, p, n):
-            var hk = self._hit_k
+        var slot = 3 * mn + n
+        if mn > 0:
+            slot += Int(_byte(mp, 0))
+        if n > 0:
+            slot += Int(_byte(p, n - 1))
+        slot &= _HIT_SLOTS - 1
+        var hk = self._hit_k[slot]
+        if hk != -2 and self._hit_len[slot] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
             self.last_match = hk
             if hk < 0:
                 return self._fallback
@@ -316,7 +329,7 @@ struct Router(App):
             if self._method_ok(k, mp, mn, head):
                 _ = self._match(k, p, n, req, True)
                 self.last_match = k
-                self._remember(mp, mn, p, n, k)
+                self._remember(slot, mp, mn, p, n, k)
                 return self._routes[k].endpoint
             if other < 0:
                 other = k
@@ -325,27 +338,31 @@ struct Router(App):
             var r = self._routes[other]
             req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))
             return Endpoint.call(self._not_allowed)
-        self._remember(mp, mn, p, n, -1)
+        self._remember(slot, mp, mn, p, n, -1)
         return self._fallback
 
-    def _hit_same(self, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
-        var h = Int(self._hit.unsafe_ptr())
+    def _forget_hits(mut self):
+        for s in range(_HIT_SLOTS):
+            self._hit_k[s] = -2
+
+    def _hit_same(self, slot: Int, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
+        var h = Int(self._hit.unsafe_ptr()) + slot * _HIT_MAX
         return _same(h, mn, mp, mn) and _byte(h, mn) == byte[" "]() and _same(h + mn + 1, n, p, n)
 
-    def _remember(mut self, mp: Int, mn: Int, p: Int, n: Int, k: Int):
-        """`_hit` := this request's method and path, answered by route `k`
+    def _remember(mut self, slot: Int, mp: Int, mn: Int, p: Int, n: Int, k: Int):
+        """Slot `slot` := this request's method and path, answered by route `k`
         (-1: the fallback); a long one isn't kept."""
         if mn + 1 + n > _HIT_MAX:
-            self._hit_k = -2
+            self._hit_k[slot] = -2
             return
-        self._hit.resize(mn + 1 + n, 0)
-        var h = Int(self._hit.unsafe_ptr())
+        var h = Int(self._hit.unsafe_ptr()) + slot * _HIT_MAX
         for i in range(mn):
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + i)[] = UInt8(_byte(mp, i))
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + i)[] = _byte(mp, i)
         Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn)[] = byte[" "]()
         for i in range(n):
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = UInt8(_byte(p, i))
-        self._hit_k = k
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = _byte(p, i)
+        self._hit_len[slot] = mn + 1 + n
+        self._hit_k[slot] = k
 
     def _has_params(self, k: Int) -> Bool:
         """Route `k` records parameters (a `:name` or `*rest` segment)."""

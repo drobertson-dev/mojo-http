@@ -316,6 +316,9 @@ struct RequestHead(Movable):
     var method_len: Int
     var target_off: Int
     var target_len: Int
+    var query_mark: Int
+    """Where the target's `?` is, or its length if it has none; -1 until `Request` first
+    needs it, since a path and each query parameter would otherwise look for it again."""
     var version_minor: Int
     var head_len: Int
     var headers: List[Int]
@@ -331,6 +334,7 @@ struct RequestHead(Movable):
         self.method_len = 0
         self.target_off = 0
         self.target_len = 0
+        self.query_mark = -1
         self.version_minor = 1
         self.head_len = 0
         self.headers = List[Int](capacity=4 * 16)
@@ -344,6 +348,7 @@ struct RequestHead(Movable):
         self.method_len = 0
         self.target_off = 0
         self.target_len = 0
+        self.query_mark = -1
         self.version_minor = 1
         self.head_len = 0
         self.headers.clear()
@@ -465,6 +470,7 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     if not target_valid(p + t0, i - t0, p, h.method_len):
         return -400
     h.target_off = t0
+    h.query_mark = -1
     h.target_len = i - t0
     i += 1
     # "HTTP/" DIGIT "." DIGIT CRLF

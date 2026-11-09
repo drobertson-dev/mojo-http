@@ -41,7 +41,7 @@ def baseline(req: Request, res: Response):
     if req.method() == "POST":
         total += req.body_int()
     res.header("Content-Type", "text/plain")
-    res.text(String(total))
+    res.text(total)
 
 
 def pipeline(req: Request, res: Response):
@@ -134,7 +134,7 @@ __async def delay(req: Request, res: Response) -> Int:
     if ms > 0:
         _ = __await sleep_ms(ms)
     res.header("Content-Type", "text/plain")
-    res.text(String(ms))
+    res.text(ms)
     return 0
 
 

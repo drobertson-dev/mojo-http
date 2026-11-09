@@ -1105,6 +1105,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
             sc[].inbuf.append_str("GET")
         else:
             sc[].ext_connect = EXT_OTHER
+    hd[].query_mark = -1
     hd[].target_off = f[unsafe_offset=4 * path + 2]
     hd[].target_len = f[unsafe_offset=4 * path + 3]
     hd[].content_length = expect

@@ -1837,3 +1837,28 @@ json-tls shows why the counters only screen: 6% fewer application instructions a
 and 5 to 6% more cycles. A buffer from the pool's warm end beats one the connection has
 held while it waited.
 
+
+## The HTTP/1 request path (2026-11-09)
+
+A profile of baseline's application instructions put the router, the target's path and
+query, and writing the sum in the top fifteen. Three changes:
+
+- The router remembered one request's method and path, and baseline alternates a GET and
+  a POST on one path, so every request scanned the routes again. It now remembers eight,
+  each in a slot chosen by the method and the path, so GET, POST, PUT, PATCH and DELETE on
+  one path keep their own.
+- `Request.path` and `query` each looked for the target's `?`, and every query parameter
+  read asks for the query: the request now finds it once.
+- `Response.text` takes an integer and writes its digits straight into the body.
+
+The same back-to-back runs as above, two rounds each:
+
+| Profile | Rate | App instructions/req | Cycles/req |
+|---|---|---|---|
+| baseline, 4,096 connections | +1.3, +0.9% | 7,693 to 6,855; 7,636 to 6,849 | -1.4, -0.9% |
+| latency-1m, 1,024 | CPU a request -1.0, -0.8% | 8,339 to 7,915; 8,342 to 7,924 | -1.9, 0.0% |
+| limited-conn, 4,096 | -0.4, -0.3% | 8,449 to 7,593; 8,456 to 7,621 | +0.2, -0.2% |
+| baseline-h2c, 1,024 | +1.2, +0.6% | 7,210 to 6,758; 7,158 to 6,790 | -10.4, -3.4% |
+
+The kernel's share doesn't move, and it is most of an HTTP/1 request: about 18,700
+instructions of a baseline request's 25,600 are the kernel's.
