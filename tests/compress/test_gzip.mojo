@@ -133,6 +133,39 @@ def test_crc32() raises:
     assert_equal(crc_of(c, fox, start=part, skip=10), UInt32(0x414FA339))
 
 
+def _crc_by_the_bit(state: UInt32, data: Int, n: Int) -> UInt32:
+    """The definition, a bit at a time: nothing shared with `Crc32`'s paths."""
+    var c = ~state
+    for i in range(n):
+        c ^= UInt32(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data + i)[])
+        for _ in range(8):
+            c = (c >> 1) ^ (UInt32(0xEDB88320) if (c & 1) != 0 else UInt32(0))
+    return ~c
+
+
+def test_crc32_at_every_length_and_alignment() raises:
+    """Lengths around where each path takes over (the instructions fold 64 bytes at
+    a time, then 16, then finish by the byte), from every offset in 16."""
+    var data = lcg_bytes(4096, 21)
+    var c = Crc32()
+    var p = Int(data.unsafe_ptr())
+    var lengths = List[Int]()
+    for n in range(0, 300):
+        lengths.append(n)
+    for n in [511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4000]:
+        lengths.append(n)
+    for k in range(len(lengths)):
+        var n = lengths[k]
+        for off in range(16):
+            if off + n <= len(data):
+                assert_equal(c.update(0, p + off, n), _crc_by_the_bit(0, p + off, n), String("length ", n, " offset ", off))
+        # Carried on from another CRC.
+        if n <= 2048:
+            var head = c.update(0, p, 37)
+            assert_equal(c.update(head, p + 37, n), _crc_by_the_bit(head, p + 37, n), String("carried, length ", n))
+    _ = data^
+
+
 def test_inflate_zlib_streams() raises:
     """Streams Python's zlib wrote (raw deflate, wbits -15)."""
     var inf = Inflater()
@@ -203,6 +236,62 @@ def test_deflate_round_trips() raises:
                 assert_true(packed.readable() < 1000, String("a run: ", packed.readable(), " bytes"))
             if k == 5:
                 assert_true(packed.readable() <= len(data) + 32, "incompressible: stored")
+
+
+def test_a_kept_tree_is_only_used_when_it_fits() raises:
+    """One compressor, bodies of different kinds in turn: at the levels that keep a
+    dynamic tree, some reuse it, some have symbols it has no code for, and some go
+    stored or fixed in between. Each must decode to itself."""
+    var bodies = List[List[UInt8]]()
+    bodies.append(json_like(50))
+    bodies.append(json_like(25))  # most of the last one's tree: reused
+    bodies.append(json_like(40))
+    bodies.append(words(4000, 3))  # another alphabet
+    bodies.append(json_like(25))  # symbols the words' tree has no code for
+    bodies.append(lcg_bytes(3000, 9))  # random: stored
+    bodies.append(json_like(50))
+    bodies.append(bytes_of("a"))  # short: fixed
+    bodies.append(json_like(10))
+    bodies.append(lcg_bytes(40000, 11))  # more than one block
+    bodies.append(words(90000, 5))
+    bodies.append(json_like(50))
+    for level in [2, 3]:
+        var d = Deflater(level)
+        var inf = Inflater()
+        for _ in range(3):
+            for b in range(len(bodies)):
+                var out = ByteBuf(1024)
+                d.compress(Int(bodies[b].unsafe_ptr()), len(bodies[b]), out)
+                var back = ByteBuf(1024)
+                var coded = contents(out)
+                assert_equal(inflate_all(inf, coded, 1 << 24, back), INFLATE_OK, String("level ", level, " body ", b))
+                assert_true(same(contents(back), bodies[b]), String("level ", level, " body ", b))
+
+
+def test_a_kept_tree_costs_little_and_saves_rebuilding() raises:
+    """Similar bodies in turn come out about as small as with a tree each."""
+    var a = json_like(50)
+    var b = json_like(25)
+    var fresh = Deflater(4)  # builds one for every block
+    var kept = Deflater(2)
+    # Level 4 matches harder, so compare the same matching: level 2's parameters.
+    fresh.max_chain = kept.max_chain
+    fresh.nice = kept.nice
+    fresh.good = kept.good
+    fresh.max_insert = kept.max_insert
+    var total_fresh = 0
+    var total_kept = 0
+    for _ in range(4):
+        for k in range(2):
+            var addr = Int(a.unsafe_ptr()) if k == 0 else Int(b.unsafe_ptr())
+            var n = len(a) if k == 0 else len(b)
+            var o1 = ByteBuf(1024)
+            fresh.compress(addr, n, o1)
+            total_fresh += o1.readable()
+            var o2 = ByteBuf(1024)
+            kept.compress(addr, n, o2)
+            total_kept += o2.readable()
+    assert_true(total_kept * 100 <= total_fresh * 103, String(total_kept, " against ", total_fresh))
 
 
 def test_length_limits_keep_codes_complete() raises:

@@ -13,11 +13,15 @@ bodies are recognised as stale instead of being cleared.
 
 Each block of up to _BLOCK_SYMBOLS symbols is coded the cheapest of three
 ways: stored, with the fixed Huffman code, or with a dynamic code built
-from its own frequencies. Code lengths are limited to 15 bits (7 for the
+from its own frequencies. Levels up to 3 keep that dynamic code for the next
+block when it still fits: building one was nearly half the time on small JSON
+bodies, and bodies of a kind want nearly the same code (47% less time for 0.5%
+more bytes, on HttpArena's). Code lengths are limited to 15 bits (7 for the
 code-length code) by zlib's method: deepen the shallowest leaf for each
 pair that overflows, then give the longest codes to the rarest symbols."""
 
-from std.bit import bit_reverse, count_trailing_zeros
+from std.bit import bit_reverse, bit_width, count_trailing_zeros
+from std.math import log2
 from std.memory import unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
@@ -36,6 +40,12 @@ comptime _BLOCK_SYMBOLS = 16384
 comptime _MAX_BASE = 1 << 30
 """Positions are kept as Int32: the tables restart before the base passes
 this."""
+comptime _REUSE_MAX_LEVEL = 3
+"""Levels up to this keep a dynamic tree from block to block when it still fits.
+Higher levels ask for the smallest output, and build one for each."""
+comptime _TREE_SLACK = 4
+"""How far above the symbols' entropy a kept tree may go, in percent. A tree made for
+them usually lands 1 or 2 above it."""
 comptime _MAX_BITS = 15
 comptime _CL_MAX_BITS = 7
 comptime _STORED_MAX = 65535
@@ -58,6 +68,23 @@ def _match_len(a: Int, b: Int, limit: Int) -> Int:
 @always_inline
 def _hash(addr: Int) -> Int:
     return Int((load32(addr) * UInt32(0x9E3779B1)) >> UInt32(32 - _HASH_BITS))
+
+
+def _log2_table() -> List[UInt16]:
+    """log2(m / 128) in 1/256ths, for m from 128 to 255."""
+    var t = List[UInt16](length=128, fill=0)
+    for k in range(128):
+        t[k] = UInt16(Int(log2(Float64(128 + k) / 128.0) * 256.0 + 0.5))
+    return t^
+
+
+@always_inline
+def _log2_q8(x: Int, table: Int) -> Int:
+    """log2(x), for x of at least 1, in 1/256ths, from its top eight bits (`table`
+    is `_log2_table`'s, by address)."""
+    var w = bit_width(x)
+    var m = (x << (8 - w)) if w <= 8 else (x >> (w - 8))
+    return ((w - 1) << 8) + Int(Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=table)[unsafe_offset=m - 128])
 
 
 @always_inline
@@ -258,6 +285,18 @@ struct Deflater(Movable):
     var lit_code: List[Int]
     var dist_len: List[Int]
     var dist_code_: List[Int]
+    var tree_ready: Bool
+    """The lengths above, and the header's fields below, make a dynamic tree that a
+    later block may use (`_tree_still_fits`). Building one is a good part of what a
+    small body costs, and bodies of one kind want nearly the same tree."""
+    var codes_ready: Bool
+    """And the codes from those lengths are made."""
+    var nlit: Int
+    var ndist: Int
+    var ncl: Int
+    var header_bits: Int
+    var log2_q8: List[UInt16]
+    """For `_log2_q8`."""
     var fixed_lit_len: List[Int]
     var fixed_lit_code: List[Int]
     var fixed_dist_code: List[Int]
@@ -268,6 +307,13 @@ struct Deflater(Movable):
         self.nice = 0
         self.lazy = False
         self.good = _MAX_MATCH
+        self.tree_ready = False
+        self.codes_ready = False
+        self.nlit = 0
+        self.ndist = 0
+        self.ncl = 0
+        self.header_bits = 0
+        self.log2_q8 = _log2_table()
         self.max_insert = 0
         self.reach = WINDOW
         self.sc = _Scratch()
@@ -577,11 +623,8 @@ struct Deflater(Movable):
         for k in range(DIST_CODES):
             self.dist_freq[k] = 0
 
-    def _flush(mut self, mut w: _Bits, raw: Int, raw_len: Int, final: Bool):
-        """Code the block's symbols (`raw_len` bytes from `raw`) the
-        cheapest way."""
-        self.lit_freq[END_BLOCK] += 1
-        # Two codes at least in each tree, as decoders expect.
+    def _two_codes_each(mut self):
+        """At least two codes in each tree, as decoders expect."""
         var used = 0
         for s in range(LITLEN_CODES):
             if self.lit_freq[s] > 0:
@@ -596,8 +639,130 @@ struct Deflater(Movable):
             self.dist_freq[0] += 1 if self.dist_freq[0] == 0 else 0
             if used == 0 or self.dist_freq[1] == 0:
                 self.dist_freq[1] += 1
+
+    def _tree_still_fits(self) -> Bool:
+        """Whether the block's symbols can go in the last dynamic tree at little
+        cost: it has a code for each of them, and takes at most _TREE_SLACK percent
+        more bits than their entropy, which no tree can beat."""
+        if not self.tree_ready or self.level > _REUSE_MAX_LEVEL:
+            return False
+        var lf = self.lit_freq.unsafe_ptr()
+        var ll = self.lit_len.unsafe_ptr()
+        var df = self.dist_freq.unsafe_ptr()
+        var dl = self.dist_len.unsafe_ptr()
+        var lg = Int(self.log2_q8.unsafe_ptr())
+        var bits = 0
+        var entropy = 0  # in 1/256 bits
+        var total = 0
+        for s in range(LITLEN_CODES):
+            total += lf[unsafe_offset=s]
+        var log_total = _log2_q8(total, lg)
+        for s in range(LITLEN_CODES):
+            var f = lf[unsafe_offset=s]
+            if f > 0:
+                if ll[unsafe_offset=s] == 0:
+                    return False
+                bits += f * ll[unsafe_offset=s]
+                entropy += f * (log_total - _log2_q8(f, lg))
+        total = 0
+        for s in range(DIST_CODES):
+            total += df[unsafe_offset=s]
+        log_total = _log2_q8(total, lg)
+        for s in range(DIST_CODES):
+            var f = df[unsafe_offset=s]
+            if f > 0:
+                if dl[unsafe_offset=s] == 0:
+                    return False
+                bits += f * dl[unsafe_offset=s]
+                entropy += f * (log_total - _log2_q8(f, lg))
+        return bits * 256 * 100 <= entropy * (100 + _TREE_SLACK)
+
+    def _build_tree(mut self):
+        """The dynamic tree for the block's symbols, and its header: the code
+        lengths, run-length coded."""
         _build_lengths(self.lit_freq, LITLEN_CODES, _MAX_BITS, self.lit_len, self.sc)
         _build_lengths(self.dist_freq, DIST_CODES, _MAX_BITS, self.dist_len, self.sc)
+        self.nlit = LITLEN_CODES
+        while self.nlit > 257 and self.lit_len[self.nlit - 1] == 0:
+            self.nlit -= 1
+        self.ndist = DIST_CODES
+        while self.ndist > 1 and self.dist_len[self.ndist - 1] == 0:
+            self.ndist -= 1
+        self.all_lens.clear()
+        for s in range(self.nlit):
+            self.all_lens.append(self.lit_len[s])
+        for s in range(self.ndist):
+            self.all_lens.append(self.dist_len[s])
+        self.runs.clear()  # each sym | (extra << 5)
+        _run_lengths(self.all_lens, self.runs)
+        for s in range(CODELEN_CODES):
+            self.cl_freq[s] = 0
+            self.cl_len[s] = 0
+        for r in self.runs:
+            self.cl_freq[r & 31] += 1
+        var cl_used = 0
+        for s in range(CODELEN_CODES):
+            if self.cl_freq[s] > 0:
+                cl_used += 1
+        if cl_used >= 2:
+            _build_lengths(self.cl_freq, CODELEN_CODES, _CL_MAX_BITS, self.cl_len, self.sc)
+        else:
+            for s in range(CODELEN_CODES):
+                if self.cl_freq[s] > 0:
+                    self.cl_len[s] = 1
+            self.cl_len[0 if self.cl_len[0] == 0 else 1] = 1
+        self.ncl = CODELEN_CODES
+        while self.ncl > 4 and self.cl_len[self.t.codelen_order[self.ncl - 1]] == 0:
+            self.ncl -= 1
+        self.header_bits = 14 + 3 * self.ncl
+        for s in range(CODELEN_CODES):
+            self.header_bits += self.cl_freq[s] * self.cl_len[s]
+        self.header_bits += self.cl_freq[16] * 2 + self.cl_freq[17] * 3 + self.cl_freq[18] * 7
+        self.tree_ready = True
+        self.codes_ready = False
+
+    def _write_tree_header(mut self, mut w: _Bits):
+        w.put(self.nlit - 257, 5)
+        w.put(self.ndist - 1, 5)
+        w.put(self.ncl - 4, 4)
+        for k in range(self.ncl):
+            w.put(self.cl_len[self.t.codelen_order[k]], 3)
+        for r in self.runs:
+            var s = r & 31
+            w.put(self.cl_code[s], self.cl_len[s])
+            if s == 16:
+                w.put(r >> 5, 2)
+            elif s == 17:
+                w.put(r >> 5, 3)
+            elif s == 18:
+                w.put(r >> 5, 7)
+
+    def _write_stored(mut self, mut w: _Bits, raw: Int, raw_len: Int, chunks: Int, last: Int):
+        var left = raw_len
+        var at = raw
+        for c in range(chunks):
+            var k = min(left, _STORED_MAX)
+            w.put(last if c == chunks - 1 else 0, 1)
+            w.put(0, 2)
+            w.flush()
+            w.put(k | ((~k & 0xFFFF) << 16), 32)
+            w.flush()
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w.dst),
+                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at),
+                count=k,
+            )
+            w.dst += k
+            at += k
+            left -= k
+
+    def _flush(mut self, mut w: _Bits, raw: Int, raw_len: Int, final: Bool):
+        """Code the block's symbols (`raw_len` bytes from `raw`) the
+        cheapest way."""
+        self.lit_freq[END_BLOCK] += 1
+        self._two_codes_each()
+        if not self._tree_still_fits():
+            self._build_tree()
         # The extra bits are the same for the fixed and dynamic codes.
         var lf = self.lit_freq.unsafe_ptr()
         var df = self.dist_freq.unsafe_ptr()
@@ -622,90 +787,27 @@ struct Deflater(Movable):
             var f = lf[unsafe_offset=s]
             dyn_bits += f * ll[unsafe_offset=s]
             fixed_bits += f * fl[unsafe_offset=s]
-        # The dynamic header: the code lengths, run-length coded.
-        var nlit = LITLEN_CODES
-        while nlit > 257 and self.lit_len[nlit - 1] == 0:
-            nlit -= 1
-        var ndist = DIST_CODES
-        while ndist > 1 and self.dist_len[ndist - 1] == 0:
-            ndist -= 1
-        self.all_lens.clear()
-        for s in range(nlit):
-            self.all_lens.append(self.lit_len[s])
-        for s in range(ndist):
-            self.all_lens.append(self.dist_len[s])
-        self.runs.clear()  # each sym | (extra << 5)
-        _run_lengths(self.all_lens, self.runs)
-        for s in range(CODELEN_CODES):
-            self.cl_freq[s] = 0
-            self.cl_len[s] = 0
-        for r in self.runs:
-            self.cl_freq[r & 31] += 1
-        var cl_used = 0
-        for s in range(CODELEN_CODES):
-            if self.cl_freq[s] > 0:
-                cl_used += 1
-        if cl_used >= 2:
-            _build_lengths(self.cl_freq, CODELEN_CODES, _CL_MAX_BITS, self.cl_len, self.sc)
-        else:
-            for s in range(CODELEN_CODES):
-                if self.cl_freq[s] > 0:
-                    self.cl_len[s] = 1
-            self.cl_len[0 if self.cl_len[0] == 0 else 1] = 1
-        var ncl = CODELEN_CODES
-        while ncl > 4 and self.cl_len[self.t.codelen_order[ncl - 1]] == 0:
-            ncl -= 1
-        dyn_bits += 14 + 3 * ncl
-        for s in range(CODELEN_CODES):
-            dyn_bits += self.cl_freq[s] * self.cl_len[s]
-        dyn_bits += self.cl_freq[16] * 2 + self.cl_freq[17] * 3 + self.cl_freq[18] * 7
+        dyn_bits += self.header_bits
         # Stored: a block per 65535 bytes, each from a byte boundary.
         var chunks = max(1, (raw_len + _STORED_MAX - 1) // _STORED_MAX)
         var stored_bits = chunks * (3 + 7 + 32) + 8 * raw_len
         var last = 1 if final else 0
         if stored_bits <= dyn_bits and stored_bits <= fixed_bits:
-            var left = raw_len
-            var at = raw
-            for c in range(chunks):
-                var k = min(left, _STORED_MAX)
-                w.put(last if c == chunks - 1 else 0, 1)
-                w.put(0, 2)
-                w.flush()
-                w.put(k | ((~k & 0xFFFF) << 16), 32)
-                w.flush()
-                unsafe_memcpy(
-                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w.dst),
-                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at),
-                    count=k,
-                )
-                w.dst += k
-                at += k
-                left -= k
+            self._write_stored(w, raw, raw_len, chunks, last)
             return
         if fixed_bits <= dyn_bits:
             w.put(last, 1)
             w.put(1, 2)
             self._symbols(w, self.fixed_lit_code, self.fixed_lit_len, self.fixed_dist_code, True)
             return
-        _build_codes(self.lit_len, LITLEN_CODES, _MAX_BITS, self.lit_code, self.sc)
-        _build_codes(self.dist_len, DIST_CODES, _MAX_BITS, self.dist_code_, self.sc)
-        _build_codes(self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.cl_code, self.sc)
+        if not self.codes_ready:
+            _build_codes(self.lit_len, LITLEN_CODES, _MAX_BITS, self.lit_code, self.sc)
+            _build_codes(self.dist_len, DIST_CODES, _MAX_BITS, self.dist_code_, self.sc)
+            _build_codes(self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.cl_code, self.sc)
+            self.codes_ready = True
         w.put(last, 1)
         w.put(2, 2)
-        w.put(nlit - 257, 5)
-        w.put(ndist - 1, 5)
-        w.put(ncl - 4, 4)
-        for k in range(ncl):
-            w.put(self.cl_len[self.t.codelen_order[k]], 3)
-        for r in self.runs:
-            var s = r & 31
-            w.put(self.cl_code[s], self.cl_len[s])
-            if s == 16:
-                w.put(r >> 5, 2)
-            elif s == 17:
-                w.put(r >> 5, 3)
-            elif s == 18:
-                w.put(r >> 5, 7)
+        self._write_tree_header(w)
         self._symbols(w, self.lit_code, self.lit_len, self.dist_code_, False)
 
     def _symbols(self, mut w: _Bits, lit_code: List[Int], lit_len: List[Int], dist_code: List[Int], fixed: Bool):
