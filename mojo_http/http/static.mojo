@@ -328,6 +328,8 @@ struct _Cache(Movable):
     var gen: Int
     """How many times something that matters has happened in `dirs`
     (`sync`)."""
+    var synced_reap: Int
+    """The `ring_reap` of the last read of the watch, or -1."""
 
     def __init__(out self, budget: Int, file_max: Int, precompressed: Bool):
         self.keys = List[String]()
@@ -345,6 +347,7 @@ struct _Cache(Movable):
         self.root = String()
         self.events = List[UInt8]()
         self.gen = 0
+        self.synced_reap = -1
 
     def watch_start(mut self, root: StringSpan):
         self.watch = watch_open()
@@ -375,9 +378,12 @@ struct _Cache(Movable):
                 return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
         return False  # a directory no longer on any cached path
 
-    def sync(mut self) -> Int:
+    def sync(mut self, reap: Int) -> Int:
         """The generation a check made now belongs to, or -1 (no watch:
-        check with `stat`). Anything that matters since the last call (a
+        check with `stat`). `reap` is the request's `ring_reap`: having read
+        since that many reaps, another read can't find anything sent before the
+        request, so a turn's many requests make one system call, not one each.
+        Anything that matters since the last call (a
         change in a directory at or under the root, or to the entry on the
         way to it in one above) starts a new one; if a watched directory
         itself went (moved, deleted), every directory is watched again
@@ -386,6 +392,9 @@ struct _Cache(Movable):
         its event queued by the time the request is read, so this sees it."""
         if self.watch < 0:
             return -1
+        if reap >= 0 and reap == self.synced_reap:
+            return self.gen
+        self.synced_reap = reap
         var changed = False
         var rewatch = False
         var buf = Int(self.events.unsafe_ptr())
@@ -620,7 +629,7 @@ struct _Cache(Movable):
         if not _under(path, prefix):
             return 0
         var i = self.find(path)
-        var gen = self.sync()
+        var gen = self.sync(req.ring_reap())
         if i >= 0:
             var r = 3 * i
             # Checked in this generation: nothing has happened along its

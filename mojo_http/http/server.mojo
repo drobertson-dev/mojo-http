@@ -1219,6 +1219,18 @@ struct Request(TrivialRegisterPassable):
             k += 4
         return _empty()
 
+    def ring_reap(self) -> Int:
+        """If this request's bytes came through its worker's io_uring ring, how
+        many times that ring's completions have been applied; else -1. Whatever
+        a task reads from the ring arrived by the latest of these, so anything
+        that happened before a request with this count was sent had happened by
+        then too."""
+        var a = self._c()
+        if a == 0 or _conn(a)[].src == 0:
+            return -1
+        var s = src_at(_conn(a)[].src)
+        return exec_at(s[].executor)[].io.reaps if s[].uring else -1
+
     def add_param(self, name: StringSpan, value: StringSpan):
         """Record a path parameter for `param` (at most 32). `name` must stay
         valid as long as the application does (its own strings); `value` is

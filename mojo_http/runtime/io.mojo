@@ -291,6 +291,8 @@ struct IoDriver(Movable):
     """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
     var tx_kick: List[Int]
     """Sources whose next send found the submission queue full."""
+    var reaps: Int
+    """Times completions have been applied (`Request.ring_reap`)."""
     var linger_next: Int
     """When the next lingering send is due to be cancelled."""
     var main_wait: Bool
@@ -332,6 +334,7 @@ struct IoDriver(Movable):
         self.op_next = List[ByteBuf]()
         self.lingers = List[Int]()
         self.tx_kick = List[Int]()
+        self.reaps = 0
         self.linger_next = _NO_LINGER
         self.multishot = True
         self.tearing = False
@@ -1052,6 +1055,7 @@ struct IoDriver(Movable):
                     if not go_on:
                         self._linger_end(fd)
             r[].cq_advance(n)
+            self.reaps += 1
         if out_of_buffers:
             r[].grow_buffers()
 
