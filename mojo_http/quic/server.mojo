@@ -32,6 +32,7 @@ from std.sys.info import CompilationTarget
 
 from mojo_http.net.udp import (
     GSO_MAX,
+    GSO_SCRATCH_WORDS,
     GSO_UNSUPPORTED,
     IOV_SIZE,
     MMSG_SIZE,
@@ -139,6 +140,7 @@ struct QuicServer(Movable):
     """Linux's UDP GSO works here (until the kernel says otherwise)."""
     var rx_bufs: List[UInt8]
     var rx_peers: List[UInt8]
+    var gso_scratch: List[Int]
     var rx_hdrs: List[UInt8]
     var rx_iovs: List[UInt8]
     var gso_buf: List[UInt8]
@@ -187,6 +189,7 @@ struct QuicServer(Movable):
         var batch = _BATCH if CompilationTarget.is_linux() else 1
         self.rx_bufs = List[UInt8](length=batch * _SLOT, fill=0)
         self.rx_peers = List[UInt8](length=batch * PEER_SIZE, fill=0)
+        self.gso_scratch = List[Int](length=GSO_SCRATCH_WORDS, fill=0)
         self.rx_hdrs = List[UInt8](length=batch * MMSG_SIZE, fill=0)
         self.rx_iovs = List[UInt8](length=batch * IOV_SIZE, fill=0)
         self.gso_buf = List[UInt8](length=_GSO_BYTES + _SEND_BUF if CompilationTarget.is_linux() else 0, fill=0)
@@ -434,7 +437,7 @@ struct QuicServer(Movable):
         if total == 0:
             return
         if len(self.gso_sizes) > 1 and self.gso:
-            var r = self.sock.send_segments(base, total, seg, peer)
+            var r = self.sock.send_segments(base, total, seg, peer, Int(self.gso_scratch.unsafe_ptr()))
             if r != GSO_UNSUPPORTED:
                 return
             self.gso = False  # this kernel won't: one by one from now on

@@ -68,6 +68,8 @@ comptime GSO_UNSUPPORTED = -3
 """`send_segments`: the kernel won't segment (no UDP GSO): send one by one."""
 comptime GSO_MAX = 64
 """Datagrams one `send_segments` may carry (Linux's UDP_MAX_SEGMENTS)."""
+comptime GSO_SCRATCH_WORDS = 12
+"""Ints of memory `send_segments` needs from its caller."""
 comptime MMSG_SIZE = 64
 """Bytes of a `struct mmsghdr` (Linux, 64-bit)."""
 comptime IOV_SIZE = 16
@@ -166,38 +168,40 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
-    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int) -> Int:
+    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int, scratch: Int) -> Int:
         """Send the `total` bytes at `data` as datagrams of `segment` bytes
         (the last may be shorter), to one peer, in one `sendmsg` with
         UDP_SEGMENT (Linux's GSO): the bytes sent, SEND_DROPPED,
         GSO_UNSUPPORTED (send them one by one), or an error code. Elsewhere
-        always GSO_UNSUPPORTED."""
+        always GSO_UNSUPPORTED. `scratch` is the caller's memory for the call,
+        GSO_SCRATCH_WORDS Ints on the heap and kept between calls: a stack
+        buffer's address handed to a call loses its stores on this compiler
+        (finding C16)."""
         comptime if not CompilationTarget.is_linux():
             return GSO_UNSUPPORTED
         var s = src_at(self.src)
         if s[].gen != self.gen or not s[].open:
             return ERR_CLOSED
-        # struct msghdr, struct iovec and one cmsghdr carrying a u16, on the
-        # heap (Lists): a stack buffer's address handed to a call loses its
-        # stores on this compiler (finding C16).
-        var hdr = List[Int](length=7, fill=0)
-        var iov = List[Int](length=2, fill=0)
-        var cmsg = List[Int](length=3, fill=0)
+        # struct msghdr, struct iovec and one cmsghdr carrying a u16.
+        var hdr = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch)
+        var iov = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 7 * 8)
+        var cmsg = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 9 * 8)
         var family = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=peer)[].family()
-        iov[0] = data
-        iov[1] = total
-        cmsg[0] = 18  # CMSG_LEN(2)
-        cmsg[1] = _SOL_UDP | (_UDP_SEGMENT << 32)
-        cmsg[2] = segment
-        hdr[0] = peer
-        hdr[1] = 28 if family == Int(AF_INET6) else 16
-        hdr[2] = Int(iov.unsafe_ptr())
-        hdr[3] = 1
-        hdr[4] = Int(cmsg.unsafe_ptr())
-        hdr[5] = 24  # CMSG_SPACE(2)
+        iov[unsafe_offset=0] = data
+        iov[unsafe_offset=1] = total
+        cmsg[unsafe_offset=0] = 18  # CMSG_LEN(2)
+        cmsg[unsafe_offset=1] = _SOL_UDP | (_UDP_SEGMENT << 32)
+        cmsg[unsafe_offset=2] = segment
+        hdr[unsafe_offset=0] = peer
+        hdr[unsafe_offset=1] = 28 if family == Int(AF_INET6) else 16
+        hdr[unsafe_offset=2] = Int(iov)
+        hdr[unsafe_offset=3] = 1
+        hdr[unsafe_offset=4] = Int(cmsg)
+        hdr[unsafe_offset=5] = 24  # CMSG_SPACE(2)
+        hdr[unsafe_offset=6] = 0  # the flags
         var r: Int
         while True:
-            var n = external_call["sendmsg", Int](c_int(s[].fd), Int(hdr.unsafe_ptr()), c_int(0))
+            var n = external_call["sendmsg", Int](c_int(s[].fd), scratch, c_int(0))
             if n >= 0:
                 r = n
                 break
@@ -211,9 +215,6 @@ struct UdpSocket(TrivialRegisterPassable):
             else:
                 r = errno_code(e)
             break
-        _ = hdr^
-        _ = iov^
-        _ = cmsg^
         return r
 
     def recv_batch(self, hdrs: Int, iovs: Int, bufs: Int, slot: Int, peers: Int, count: Int) -> Int:
