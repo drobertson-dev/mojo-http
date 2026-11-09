@@ -496,43 +496,29 @@ comptime _COALESCE_MAX = 64 * 1024
 
 
 struct Conn(Movable):
+    # The connection, as long as its socket is open.
     var src: Int
     var gen: Int
     var ctx: Int
-    var inbuf: ByteBuf
-    var out: ByteBuf
-    var resp_headers: ByteBuf
-    var resp_trailers: ByteBuf
-    """Fields to send after the body (`Response.trailer`), as "name: value\r\n"."""
-    var resp_body: ByteBuf
-    var head: RequestHead
-    var dec: ChunkedDecoder
-    var state: Int
-    var scan: Int
-    """find_head_end resume position (bytes are scanned once)."""
-    var body_len: Int
-    var body_pos: Int
-    """Chunked: next undecoded byte (offset from the buffer start)."""
-    var req_end: Int
-    """Bytes of the current request (head + encoded body) at the buffer start."""
-    var status: Int
-    var keep_alive: Bool
-    var is_head: Bool
-    var deadline: Int
-    var request_started: Bool
-    var head_since: Int
-    """When the current head's first byte was seen: `ResponseInfo.duration_ns`
-    starts there for a head the core rejects (400, 408, 431)."""
-    var requests: Int
-    var streaming: Bool
-    var streamer: _StreamSpawner
-    var stream_chunked: Bool
-    var stream_task: RawTask
-    var stream_out: ByteBuf
-    var flush_return: Int
-    """State to resume after S_FLUSH."""
     var tx: TransportOps
     var tx_state: Int
+    var task: RawTask
+    """This connection's own task (cancelled to close it while draining)."""
+    var reg: Int
+    """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
+    var peer: Int
+    """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
+    here because the socket's record is recycled when it closes, which can
+    be before the request is over (`App.on_response`). An IPv6 peer: its
+    port, and its address in `peer6`."""
+    var peer6: Ipv6
+    var tls: Int
+    """The TLS session the request came over (its address: the
+    connection's `tx_state` over TCP, the QUIC connection's over HTTP/3),
+    or 0 without TLS."""
+    var requests: Int
+    var alt_svc_sent: Bool
+    """This connection's first response went out (with Alt-Svc, if any)."""
     var h2_probe: Bool
     """Still deciding whether the connection is HTTP/2 (before its first
     request)."""
@@ -544,30 +530,54 @@ struct Conn(Movable):
     var h3: Int
     """For an HTTP/3 request's context, its stream's state (mojo_http/h3);
     0 otherwise."""
+    var state: Int
+    var flush_return: Int
+    """State to resume after S_FLUSH."""
+    var deadline: Int
     var peer_eof: Bool
     """The peer ended its sending side."""
-    var watch_off: Bool
-    """Don't watch the socket for the client leaving while this request's
-    async handler runs: an upgrade (the handler reads the socket), or a
-    further request was already sent (it's answered in turn)."""
-    var peer: Int
-    """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
-    here because the socket's record is recycled when it closes, which can
-    be before the request is over (`App.on_response`). An IPv6 peer: its
-    port, and its address in `peer6`."""
-    var peer6: Ipv6
-    var unread: Bool
-    """An error was answered before the request was read completely."""
     var shut: Bool
     """Our sending side is ended (lingering close)."""
     var linger_left: Int
+    var inbuf: ByteBuf
+    var out: ByteBuf
+
+    # The request being read, from its first byte until its response has gone.
+    var scan: Int
+    """find_head_end resume position (bytes are scanned once)."""
+    var head: RequestHead
+    var dec: ChunkedDecoder
+    var body_len: Int
+    var body_pos: Int
+    """Chunked: next undecoded byte (offset from the buffer start)."""
+    var req_end: Int
+    """Bytes of the current request (head + encoded body) at the buffer start."""
+    var keep_alive: Bool
+    var is_head: Bool
+    var request_started: Bool
+    var head_since: Int
+    """When the current head's first byte was seen: `ResponseInfo.duration_ns`
+    starts there for a head the core rejects (400, 408, 431)."""
     var endpoint: Endpoint
     """What runs the current request (resolved once its head is here)."""
-    var head_out: Bool
-    """The response head was sent by a `send` (streaming)."""
-    var stream_quiet: Bool
-    """A streamed response that may not have a body (HEAD, 204, 304):
-    `send` sends the head and drops the rest."""
+    var params: List[Int]
+    """Path parameters (`Request.add_param`): name address, name length,
+    value address, value length; a value inside the input buffer is kept
+    as an offset (flagged by a negative length) as the buffer can move."""
+    var ext_connect: Int
+    """An HTTP/2 or HTTP/3 request's extended CONNECT (RFC 8441, RFC 9220):
+    EXT_WEBSOCKET for `:protocol websocket` (presented as the GET it stands
+    for), EXT_OTHER for another protocol (answered 501), else 0."""
+    var unread: Bool
+    """An error was answered before the request was read completely."""
+    var ctl: Int
+    """The current request's control record (see "Request / Response
+    handles"), or 0 between requests."""
+    var ctl_gen: Int
+    var req_start: Int
+    """When the request's head was parsed (`ResponseInfo.duration_ns`)."""
+
+    # A body the handler reads (`Request.read`), and an async handler's waits.
     var body_streamed: Bool
     """The body is read by the handler (`Request.read`), not buffered
     before it runs."""
@@ -583,25 +593,15 @@ struct Conn(Movable):
     """`Request.read_body` of a chunked body: the decoder's output base."""
     var continue_due: Bool
     """`Expect: 100-continue` to answer when the handler first reads."""
-    var params: List[Int]
-    """Path parameters (`Request.add_param`): name address, name length,
-    value address, value length; a value inside the input buffer is kept
-    as an offset (flagged by a negative length) as the buffer can move."""
-    var task: RawTask
-    """This connection's own task (cancelled to close it while draining)."""
-    var reg: Int
-    """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
-    var ctl: Int
-    """The current request's control record (see "Request / Response
-    handles"), or 0 between requests."""
-    var ctl_gen: Int
     var body_buf: Int
     """A heap ByteBuf for `read_body` (0 until first needed), so collecting
     a body never moves the head that views point into."""
     var body_collected: Bool
     """`body_bytes()` is in `body_buf`."""
-    var resp_overflow: Bool
-    """The buffered response outgrew its bounds: it becomes a 500."""
+    var watch_off: Bool
+    """Don't watch the socket for the client leaving while this request's
+    async handler runs: an upgrade (the handler reads the socket), or a
+    further request was already sent (it's answered in turn)."""
     var read_busy: Bool
     var send_busy: Bool
     """A task is waiting in a read (send) on this request."""
@@ -610,8 +610,15 @@ struct Conn(Movable):
     waiting)."""
     var body_start: Int
     """When an async handler's request head arrived (for body_deadline_ms)."""
-    var req_start: Int
-    """When the request's head was parsed (`ResponseInfo.duration_ns`)."""
+
+    # The response being built.
+    var status: Int
+    var resp_headers: ByteBuf
+    var resp_trailers: ByteBuf
+    """Fields to send after the body (`Response.trailer`), as "name: value\r\n"."""
+    var resp_body: ByteBuf
+    var resp_overflow: Bool
+    """The buffered response outgrew its bounds: it becomes a 500."""
     var resp_bytes: Int
     """Response body bytes handed to the connection so far."""
     var resp_done: Bool
@@ -626,6 +633,23 @@ struct Conn(Movable):
     successor's, whose request would end it first."""
     var declared_len: Int
     """`Response.content_length` (-1: not declared)."""
+    var head_made: Bool
+    """A response head was produced (else `ResponseInfo.status` is 0)."""
+    var compress_level: Int
+    """`Request.compress_response`'s level for this response (0: none)."""
+    var compress_min: Int
+
+    # A response going out piece by piece (`Response.send`, a stream, a file, a WebSocket).
+    var streaming: Bool
+    var streamer: _StreamSpawner
+    var stream_chunked: Bool
+    var stream_task: RawTask
+    var stream_out: ByteBuf
+    var head_out: Bool
+    """The response head was sent by a `send` (streaming)."""
+    var stream_quiet: Bool
+    """A streamed response that may not have a body (HEAD, 204, 304):
+    `send` sends the head and drops the rest."""
     var file_got: Int
     """The bytes `Response.send_file` read for the write in progress."""
     var ext_data: Int
@@ -635,29 +659,14 @@ struct Conn(Movable):
     var ext_pieces: Array[Int, 4]
     """(address, length) pairs for a TLS record sealed from `stream_out` and
     `ext_data`. In the connection's memory, not the stack (C16)."""
-    var compress_level: Int
-    """`Request.compress_response`'s level for this response (0: none)."""
-    var compress_min: Int
     var zstream: Bool
     """This streamed response is gzip-coded as it goes (`compress.mojo`)."""
     var zlevel: Int
     var zcrc: UInt32
     var zsize: Int
-    var head_made: Bool
-    """A response head was produced (else `ResponseInfo.status` is 0)."""
-    var alt_svc_sent: Bool
-    """This connection's first response went out (with Alt-Svc, if any)."""
     var ws: Int
     """The request's WebSocket state once its handler accepted one, else 0
     (`websocket.mojo`)."""
-    var tls: Int
-    """The TLS session the request came over (its address: the
-    connection's `tx_state` over TCP, the QUIC connection's over HTTP/3),
-    or 0 without TLS."""
-    var ext_connect: Int
-    """An HTTP/2 or HTTP/3 request's extended CONNECT (RFC 8441, RFC 9220):
-    EXT_WEBSOCKET for `:protocol websocket` (presented as the GET it stands
-    for), EXT_OTHER for another protocol (answered 501), else 0."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -665,45 +674,42 @@ struct Conn(Movable):
         self.ctx = ctx
         self.tx = tx
         self.tx_state = tx_state
-        self.inbuf = ByteBuf(0)
-        self.out = ByteBuf(0)
-        self.resp_headers = ByteBuf(0)
-        self.resp_trailers = ByteBuf(0)
-        self.resp_body = ByteBuf(0)
-        self.head = RequestHead()
-        self.dec = ChunkedDecoder()
-        self.state = S_HEAD
-        self.scan = 0
-        self.body_len = 0
-        self.body_pos = 0
-        self.req_end = 0
-        self.status = 200
-        self.keep_alive = True
-        self.is_head = False
-        self.deadline = -1
-        self.request_started = False
-        self.head_since = 0
+        self.task = RawTask(0, 0)
+        self.reg = -1
+        self.peer = src_at(src)[].peer if src != 0 else 0
+        self.peer6 = src_at(src)[].peer6 if src != 0 else Ipv6(0, 0)
+        self.tls = tx_state
         self.requests = 0
-        self.streaming = False
-        self.streamer = _no_stream
-        self.stream_chunked = True
-        self.stream_task = RawTask(0, 0)
-        self.stream_out = ByteBuf(0)
-        self.flush_return = S_HEAD
+        self.alt_svc_sent = False
         self.h2_probe = False
         self.h2 = 0
         self.h2_slot = -1
         self.h3 = 0
+        self.state = S_HEAD
+        self.flush_return = S_HEAD
+        self.deadline = -1
         self.peer_eof = False
-        self.watch_off = False
-        self.peer = src_at(src)[].peer if src != 0 else 0
-        self.peer6 = src_at(src)[].peer6 if src != 0 else Ipv6(0, 0)
-        self.unread = False
         self.shut = False
         self.linger_left = 0
+        self.inbuf = ByteBuf(0)
+        self.out = ByteBuf(0)
+        self.scan = 0
+        self.head = RequestHead()
+        self.dec = ChunkedDecoder()
+        self.body_len = 0
+        self.body_pos = 0
+        self.req_end = 0
+        self.keep_alive = True
+        self.is_head = False
+        self.request_started = False
+        self.head_since = 0
         self.endpoint = Endpoint.call(_no_handler)
-        self.head_out = False
-        self.stream_quiet = False
+        self.params = List[Int]()
+        self.ext_connect = 0
+        self.unread = False
+        self.ctl = 0
+        self.ctl_gen = 0
+        self.req_start = 0
         self.body_streamed = False
         self.body_done = False
         self.cl_left = 0
@@ -711,39 +717,42 @@ struct Conn(Movable):
         self.chunk_len = 0
         self.dec_base = 0
         self.continue_due = False
-        self.params = List[Int]()
-        self.task = RawTask(0, 0)
-        self.reg = -1
-        self.ctl = 0
-        self.ctl_gen = 0
         self.body_buf = 0
         self.body_collected = False
-        self.resp_overflow = False
+        self.watch_off = False
         self.read_busy = False
         self.send_busy = False
         self.wait_since = -1
         self.body_start = 0
-        self.req_start = 0
+        self.status = 200
+        self.resp_headers = ByteBuf(0)
+        self.resp_trailers = ByteBuf(0)
+        self.resp_body = ByteBuf(0)
+        self.resp_overflow = False
         self.resp_bytes = 0
         self.resp_done = False
         self.aborted = False
         self.after_write = False
         self.declared_len = -1
+        self.head_made = False
+        self.compress_level = 0
+        self.compress_min = 0
+        self.streaming = False
+        self.streamer = _no_stream
+        self.stream_chunked = True
+        self.stream_task = RawTask(0, 0)
+        self.stream_out = ByteBuf(0)
+        self.head_out = False
+        self.stream_quiet = False
         self.file_got = 0
         self.ext_data = 0
         self.ext_left = 0
         self.ext_pieces = Array[Int, 4](fill=0)
-        self.compress_level = 0
-        self.compress_min = 0
         self.zstream = False
         self.zlevel = 0
         self.zcrc = 0
         self.zsize = 0
-        self.head_made = False
-        self.alt_svc_sent = False
         self.ws = 0
-        self.tls = tx_state
-        self.ext_connect = 0
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -758,6 +767,52 @@ comptime ConnPtr = Pointer[Conn, MutUntrackedOrigin]
 @always_inline
 def _conn(addr: Int) -> ConnPtr:
     return ConnPtr(unsafe_from_address=addr)
+
+
+def reset_request(c: ConnPtr):
+    """Forget the last request and how its response went: for the next on this
+    connection, or a stream context from the pool."""
+    c[].head.reset()
+    c[].dec.reset()
+    c[].scan = 0
+    c[].body_len = 0
+    c[].body_pos = 0
+    c[].req_end = 0
+    c[].is_head = False
+    c[].streaming = False
+    c[].streamer = _no_stream
+    c[].stream_task = RawTask(0, 0)
+    c[].head_out = False
+    c[].stream_quiet = False
+    c[].body_streamed = False
+    c[].body_done = False
+    c[].chunk_len = 0
+    c[].cl_left = 0
+    c[].continue_due = False
+    c[].body_collected = False
+    c[].resp_overflow = False
+    c[].read_busy = False
+    c[].send_busy = False
+    c[].watch_off = False
+    c[].wait_since = -1
+
+
+def stream_context_ready(c: ConnPtr):
+    """A stream context, new or from the pool, ready for its request."""
+    c[].inbuf.clear()
+    reset_request(c)
+    fresh_response(c)
+    c[].keep_alive = True
+    c[].params.clear()
+
+
+@always_inline
+def fresh_response(c: ConnPtr):
+    """A response not begun: a 200 with nothing in it."""
+    c[].status = 200
+    c[].resp_headers.clear()
+    c[].resp_trailers.clear()
+    c[].resp_body.clear()
 
 
 @always_inline
@@ -1559,10 +1614,7 @@ def _error_response(c: ConnPtr, code: Int):
 def _dispatch(ca: Int):
     var c = _conn(ca)
     var ctx = _ctx(c[].ctx)
-    c[].status = 200
-    c[].resp_headers.clear()
-    c[].resp_trailers.clear()
-    c[].resp_body.clear()
+    fresh_response(c)
     c[].endpoint._call(_req(ca), _res(ca))
     _count_request(c)
     if c[].resp_overflow or (not c[].streaming and _declared_mismatch(c)):
@@ -1639,10 +1691,7 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         if not h[].chunked:
             c[].cl_left = h[].content_length
         c[].continue_due = h[].expect_continue and avail <= end
-    c[].status = 200
-    c[].resp_headers.clear()
-    c[].resp_trailers.clear()
-    c[].resp_body.clear()
+    fresh_response(c)
     c[].head_out = False
     c[].stream_quiet = False
     c[].streaming = False
@@ -1701,29 +1750,7 @@ def _start_next_request(c: ConnPtr):
     _req_end(Int(c))
     c[].inbuf.consume(c[].req_end)
     c[].inbuf.compact()
-    c[].head.reset()
-    c[].dec.reset()
-    c[].scan = 0
-    c[].body_len = 0
-    c[].body_pos = 0
-    c[].req_end = 0
-    c[].is_head = False
-    c[].streaming = False
-    c[].streamer = _no_stream
-    c[].stream_task = RawTask(0, 0)
-    c[].head_out = False
-    c[].stream_quiet = False
-    c[].body_streamed = False
-    c[].body_done = False
-    c[].chunk_len = 0
-    c[].cl_left = 0
-    c[].continue_due = False
-    c[].body_collected = False
-    c[].resp_overflow = False
-    c[].read_busy = False
-    c[].send_busy = False
-    c[].watch_off = False
-    c[].wait_since = -1
+    reset_request(c)
     c[].request_started = c[].inbuf.readable() > 0
     c[].head_since = _now_ns(c)
     _set_read_deadline(c)

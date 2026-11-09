@@ -52,6 +52,8 @@ from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_unaccepted
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
+    fresh_response,
+    stream_context_ready,
     stream_borrow_buffers,
     Conn,
     ConnPtr,
@@ -324,29 +326,7 @@ def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
     var sc = _conn(addr)
     sc[].h3 = hs
     sc[].tls = QuicPtr(unsafe_from_address=H3StreamPtr(unsafe_from_address=hs)[].quic)[].tls  # its TLS session
-    sc[].inbuf.clear()
-    sc[].head.reset()
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
-    sc[].body_len = 0
-    sc[].status = 200
-    sc[].keep_alive = True
-    sc[].is_head = False
-    sc[].streaming = False
-    sc[].streamer = _no_stream
-    sc[].stream_task = RawTask(0, 0)
-    sc[].head_out = False
-    sc[].stream_quiet = False
-    sc[].body_streamed = False
-    sc[].body_done = False
-    sc[].body_collected = False
-    sc[].resp_overflow = False
-    sc[].read_busy = False
-    sc[].send_busy = False
-    sc[].wait_since = -1
-    sc[].chunk_len = 0
-    sc[].params.clear()
+    stream_context_ready(sc)
     # The client's address, as accept gives a TCP peer's.
     var a = Pointer[SockAddrIn6, ImmUntrackedOrigin](unsafe_from_address=Int(peer.unsafe_ptr()))[]
     if a.family() == Int(AF_INET):
@@ -602,10 +582,7 @@ def _dispatch(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
         return  # no request to run (never begun, or over)
     var sc = _conn(hs[].ctx)
     var cx = _ctx(sc[].ctx)
-    sc[].status = 200
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
+    fresh_response(sc)
     sc[].streaming = False
     sc[].streamer = _no_stream
     sc[].keep_alive = True
@@ -626,10 +603,7 @@ def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     sc[].body_done = hs[].fin
     sc[].body_len = 0
     sc[].chunk_len = 0
-    sc[].status = 200
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
+    fresh_response(sc)
     sc[].keep_alive = True
     # The body is appended behind the head while the handler may hold
     # views of it: room enough keeps the buffer from moving. Not when the

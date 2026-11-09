@@ -67,6 +67,8 @@ from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import byte, eq_ignore_case, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
+    fresh_response,
+    stream_context_ready,
     Conn,
     ConnPtr,
     conn_send,
@@ -611,29 +613,7 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
     var sc = _conn(addr)
     sc[].h2 = Int(h)
     sc[].h2_slot = slot
-    sc[].inbuf.clear()
-    sc[].head.reset()
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
-    sc[].body_len = 0
-    sc[].status = 200
-    sc[].keep_alive = True
-    sc[].is_head = False
-    sc[].streaming = False
-    sc[].streamer = _no_stream
-    sc[].stream_task = RawTask(0, 0)
-    sc[].head_out = False
-    sc[].stream_quiet = False
-    sc[].body_streamed = False
-    sc[].body_done = False
-    sc[].body_collected = False
-    sc[].resp_overflow = False
-    sc[].read_busy = False
-    sc[].send_busy = False
-    sc[].wait_since = -1
-    sc[].chunk_len = 0
-    sc[].params.clear()
+    stream_context_ready(sc)
     return addr
 
 
@@ -1277,10 +1257,7 @@ def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
     sc[].body_done = end_stream
     sc[].body_len = 0
     sc[].chunk_len = 0
-    sc[].status = 200
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
+    fresh_response(sc)
     sc[].keep_alive = True
     # DATA is appended behind the head while the handler may hold views of
     # it: room for a whole window keeps the buffer from moving. Not for a
@@ -1370,10 +1347,7 @@ def _dispatch(h: H2Ptr, i: Int):
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
     var cx = _ctx(sc[].ctx)
-    sc[].status = 200
-    sc[].resp_headers.clear()
-    sc[].resp_trailers.clear()
-    sc[].resp_body.clear()
+    fresh_response(sc)
     sc[].streaming = False
     sc[].streamer = _no_stream
     sc[].keep_alive = True

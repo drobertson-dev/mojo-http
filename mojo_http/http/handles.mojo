@@ -99,6 +99,7 @@ from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_fini
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
 from .server import (
+    fresh_response,
     Streamer,
     _StatsPtr,
     _body_step,
@@ -787,10 +788,7 @@ struct Response(TrivialRegisterPassable):
         if a == 0:
             return
         var c = _conn(a)
-        c[].status = 200
-        c[].resp_headers.clear()
-        c[].resp_trailers.clear()
-        c[].resp_body.clear()
+        fresh_response(c)
         c[].resp_overflow = False
         c[].declared_len = -1
 
