@@ -5,6 +5,7 @@
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.h3.qpack import (
+    STATIC_ENTRIES,
     QPACK_DECOMPRESSION_FAILED,
     QPACK_OK,
     QPACK_TOO_LARGE,
@@ -107,6 +108,83 @@ def test_refused() raises:
     assert_equal(decoded(t, unhex("0000510b2f696e")), failed)  # cut short
     assert_equal(decoded(t, unhex("00")), failed)  # no Base
     assert_equal(decoded(t, unhex("0000510b2f696e6465782e68746d6c"), 40), String("ERR ", QPACK_TOO_LARGE))
+
+
+def _linear_find(t: QpackTables, name: List[UInt8], value: List[UInt8], mut name_index: Int) -> Int:
+    """The lookup `QpackTables.find` replaced: every entry in turn, the name lowercased."""
+    name_index = -1
+    for i in range(STATIC_ENTRIES):
+        var np = 0
+        var nn = 0
+        var vp = 0
+        var vn = 0
+        t.entry(i, np, nn, vp, vn)
+        if nn != len(name):
+            continue
+        var same = True
+        for k in range(nn):
+            var c = Int(name[k])
+            if c >= 65 and c <= 90:
+                c |= 32
+            if Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=np + k)[]) != c:
+                same = False
+                break
+        if not same:
+            continue
+        if name_index < 0:
+            name_index = i
+        if vn == len(value):
+            var eq = True
+            for k in range(vn):
+                if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=vp + k)[] != value[k]:
+                    eq = False
+                    break
+            if eq:
+                return i
+    return -1
+
+
+def _bytes_at(p: Int, n: Int, upper: Bool = False) -> List[UInt8]:
+    var out = List[UInt8]()
+    for k in range(n):
+        var c = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + k)[]
+        if upper and c >= 97 and c <= 122:
+            c -= 32
+        out.append(c)
+    return out^
+
+
+def _check_find(t: QpackTables, name: List[UInt8], value: List[UInt8]) raises:
+    var want_name = -1
+    var want = _linear_find(t, name, value, want_name)
+    var got_name = -1
+    var got = t.find(Int(name.unsafe_ptr()), len(name), Int(value.unsafe_ptr()), len(value), got_name)
+    assert_equal(got, want)
+    assert_equal(got_name, want_name)
+
+
+def test_find_agrees_with_every_entry_in_turn() raises:
+    var t = QpackTables()
+    var other = List[UInt8]()
+    for b in "no-such-value".as_bytes():
+        other.append(b)
+    for i in range(STATIC_ENTRIES):
+        var np = 0
+        var nn = 0
+        var vp = 0
+        var vn = 0
+        t.entry(i, np, nn, vp, vn)
+        var name = _bytes_at(np, nn)
+        var value = _bytes_at(vp, vn)
+        _check_find(t, name, value)
+        _check_find(t, name, other)
+        _check_find(t, _bytes_at(np, nn, upper=True), value)
+    for missing in ["x-missing", "content-typf", "", "a-name-longer-than-any-in-the-table"]:
+        var name = List[UInt8]()
+        for b in missing.as_bytes():
+            name.append(b)
+        _check_find(t, name, other)
+    _ = other^
 
 
 def main() raises:

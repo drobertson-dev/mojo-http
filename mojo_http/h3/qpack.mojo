@@ -88,6 +88,12 @@ struct QpackTables(Movable):
     var info: List[Int]
     """3 per entry: name offset from `base`, name length, value length (the
     value follows the name and a NUL)."""
+    var by_length: List[Int]
+    """For `find`: each distinct name's first entry, by name length, from
+    `length_start[n]` to `length_start[n + 1]`."""
+    var length_start: List[Int]
+    var same_name: List[Int]
+    """Each entry's next with the same name, or -1."""
     var huff: HpackTables
 
     def __init__(out self):
@@ -107,7 +113,43 @@ struct QpackTables(Movable):
             self.info.append(name_len)
             self.info.append(at - value)
             at += 1
+        # Each distinct name once, by its length, and its entries chained.
+        self.same_name = List[Int](length=STATIC_ENTRIES, fill=-1)
+        self.by_length = List[Int]()
+        self.length_start = List[Int]()
         self.huff = HpackTables()
+        var heads = List[Int]()
+        var longest = 0
+        for i in range(STATIC_ENTRIES):
+            longest = max(longest, self.info[3 * i + 1])
+            var known = False
+            for k in range(len(heads)):
+                if self._same_name(heads[k], i):
+                    var e = heads[k]
+                    while self.same_name[e] >= 0:
+                        e = self.same_name[e]
+                    self.same_name[e] = i
+                    known = True
+                    break
+            if not known:
+                heads.append(i)
+        self.length_start = List[Int](length=longest + 2, fill=0)
+        self.by_length = List[Int](capacity=len(heads))
+        for n in range(longest + 1):
+            self.length_start[n] = len(self.by_length)
+            for k in range(len(heads)):
+                if self.info[3 * heads[k] + 1] == n:
+                    self.by_length.append(heads[k])
+        self.length_start[longest + 1] = len(self.by_length)
+
+    def _same_name(self, a: Int, b: Int) -> Bool:
+        var n = self.info[3 * a + 1]
+        if self.info[3 * b + 1] != n:
+            return False
+        for k in range(n):
+            if _b(self.base + self.info[3 * a] + k) != _b(self.base + self.info[3 * b] + k):
+                return False
+        return True
 
     def entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
         name = self.base + self.info[3 * index]
@@ -117,12 +159,14 @@ struct QpackTables(Movable):
 
     def find(self, name: Int, n: Int, value: Int, vn: Int, mut name_index: Int) -> Int:
         """The static entry with this name (lowercase) and value, or -1;
-        `name_index` gets the first entry with the name (or -1)."""
+        `name_index` gets the first entry with the name (or -1). Only the
+        distinct names of this length are compared, then that name's values."""
         name_index = -1
-        for i in range(STATIC_ENTRIES):
-            if self.info[3 * i + 1] != n:
-                continue
-            var s = self.base + self.info[3 * i]
+        if n + 1 >= len(self.length_start):
+            return -1
+        for h in range(self.length_start[n], self.length_start[n + 1]):
+            var head = self.by_length[h]
+            var s = self.base + self.info[3 * head]
             var same = True
             for k in range(n):
                 if _b(s + k) != _lower(_b(name + k)):
@@ -130,17 +174,20 @@ struct QpackTables(Movable):
                     break
             if not same:
                 continue
-            if name_index < 0:
-                name_index = i
-            if self.info[3 * i + 2] == vn:
-                var v = s + n + 1
-                var eq = True
-                for k in range(vn):
-                    if _b(v + k) != _b(value + k):
-                        eq = False
-                        break
-                if eq:
-                    return i
+            name_index = head
+            var i = head
+            while i >= 0:
+                if self.info[3 * i + 2] == vn:
+                    var v = self.base + self.info[3 * i] + n + 1
+                    var eq = True
+                    for k in range(vn):
+                        if _b(v + k) != _b(value + k):
+                            eq = False
+                            break
+                    if eq:
+                        return i
+                i = self.same_name[i]
+            return -1
         return -1
 
 
