@@ -1874,3 +1874,26 @@ the output when it's assembled.
 | baseline | +0.7, +0.1% | no change |
 | pipelined | +1.1, +0.3% | no change |
 | limited-conn | -0.1, 0.0% | no change |
+
+The input buffer was still borrowed at 4 KiB, and an async handler holds its request's
+input for its whole wait (the request's views point into it). It's now borrowed at the
+size of what io_uring has already received (`Transport.queued`), at least 512 bytes, and
+from the pool at exactly that size: with reach-up, while 4 KiB buffers sat in the pool
+the small size was never kept and every request took one of those. A connection held in
+its handler on its second request: 4.5 to 1.1 KiB (`bench/conn_memory.py wait`). Three
+rounds against the commit before:
+
+| Profile | Rate | Peak memory |
+|---|---|---|
+| async, 32,000 connections | -0.4, +0.3, +1.3% | 566 to 457, 571 to 455, 568 to 452 MiB |
+| baseline | -0.7, +1.0, -0.5% | no change |
+| pipelined | +0.2, -2.0, -0.8% | no change |
+| limited-conn | -0.1, -0.6% | no change |
+
+Two things measured and dropped on the way. Asking a deferred io_uring enter for 256
+completions with a zero timeout (a deferred enter otherwise runs at most 20 since kernel
+6.13) sends the thread through the kernel's wait: context switches per thousand requests
+went from 0.1 to 28 on async and 11 on baseline, and every profile lost 1 to 3%. And the
+provided-buffer ring, suspected of holding async's memory, holds little: its buffers'
+resident size stays under a megabyte, so a bound on completions run per poll had nothing
+to save.

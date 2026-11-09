@@ -549,6 +549,14 @@ struct IoDriver(Movable):
         s[].rx_op = i + 1
         s[].rx_stop = False
 
+    def uring_queued(self, src: Int) -> Int:
+        """The bytes an io_uring source has received and not yet given to `uring_recv`."""
+        var s = src_at(src)
+        var n = -s[].rx_off
+        for k in range(len(s[].rx_q)):
+            n += s[].rx_q[k] & 0xFFFFFFFF
+        return n
+
     def uring_recv(mut self, src: Int, dst: Int, room: Int) -> Int:
         """`TcpTransport.recv` for an io_uring source: bytes received, 0 at
         end of input, an error code, or URING_NOT_YET (a receive is then armed,

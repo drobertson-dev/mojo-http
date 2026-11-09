@@ -1472,6 +1472,10 @@ struct TlsTransport(Transport):
         return Int(mem^.unsafe_leak())
 
     @staticmethod
+    def queued(src: Int, gen: Int, state: Int) -> Int:
+        return -1  # what the records hold isn't known until they're opened
+
+    @staticmethod
     def recv(src: Int, gen: Int, state: Int, dst: Int, room: Int) -> Int:
         var t = _tls(state)
         while True:

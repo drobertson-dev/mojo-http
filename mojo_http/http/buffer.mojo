@@ -288,8 +288,11 @@ struct BufPool(Movable):
         self.large_bytes = 0
 
     @always_inline
-    def take(mut self, mut buf: ByteBuf, n: Int):
-        """Give `buf` storage if it has none: at least `n` bytes, empty."""
+    def take(mut self, mut buf: ByteBuf, n: Int, reach: Int = _CLASS_REACH):
+        """Give `buf` storage if it has none: at least `n` bytes, empty, from at most
+        `reach` sizes up. A need that's known exactly (input sized to what arrived) asks
+        for no reach: else, while larger buffers sit in the pool, its own size is never
+        kept and it always takes one of those."""
         if buf.cap > 0:
             return
         var c = _class_for(n)
@@ -297,7 +300,7 @@ struct BufPool(Movable):
             buf = ByteBuf(n)
             return
         var k = c
-        var last = min(c + _CLASS_REACH, _CLASSES - 1)
+        var last = min(c + reach, _CLASSES - 1)
         while k <= last:
             if len(self.free[k]) > 0:
                 var b = self.free[k].pop()

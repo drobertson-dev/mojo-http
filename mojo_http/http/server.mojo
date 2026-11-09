@@ -839,12 +839,16 @@ def _ctx(addr: Int) -> CtxPtr:
     return CtxPtr(unsafe_from_address=addr)
 
 
-def conn_borrow_input(c: ConnPtr):
-    """What reading a request needs, from the worker's pool (`http/buffer.mojo`). A response's
+comptime _MIN_INPUT = 512
+"""The smallest input buffer `_recv` borrows: a request's head with a few fields fits."""
+
+
+def conn_borrow_input(c: ConnPtr, n: Int):
+    """Room for `n` bytes of input, from the worker's pool (`http/buffer.mojo`). A response's
     buffers come when it starts (`conn_borrow_response`, `_begin_response`), since a handler
     that waits on something first has no use for them meanwhile. `resp_trailers` and
     `stream_out`, which most requests never touch, grow from nothing if used."""
-    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take(c[].inbuf, 4096)
+    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take(c[].inbuf, n, reach=0)
 
 
 def conn_borrow_response(c: ConnPtr):
@@ -882,9 +886,17 @@ def _recv(c: ConnPtr, want: Int) -> Int:
     needs the socket ready, except that it returns _NEED_FLUSH instead of
     waiting for input while responses to pipelined requests are still
     pending: those go out before any read wait."""
+    var room = want
+    if c[].inbuf.readable() == 0:
+        # With nothing unread, the room asked for is what the transport has in hand, when
+        # it can say (io_uring): a request held in its handler keeps a buffer its size, and
+        # the read that finds the next request not there yet grows nothing.
+        var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+        if queued >= 0:
+            room = min(want, max(queued, _MIN_INPUT))  # never 0: a read of 0 is the end
     if c[].inbuf.cap == 0:
-        conn_borrow_input(c)
-    c[].inbuf.reserve(want)
+        conn_borrow_input(c, room)
+    c[].inbuf.reserve(room)
     var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
         c[].inbuf.commit(n)

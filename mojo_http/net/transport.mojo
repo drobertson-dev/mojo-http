@@ -59,6 +59,12 @@ trait Transport:
         ...
 
     @staticmethod
+    def queued(src: Int, gen: Int, state: Int) -> Int:
+        """How many bytes `recv` would give now, if the transport has them in hand
+        (io_uring's receives land before they're read); -1 if it can't say."""
+        ...
+
+    @staticmethod
     def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
         """Write up to `n` bytes from `data`: how many were taken (>= 0),
         `WANT_WRITE`/`WANT_READ`, or an error code."""
@@ -102,6 +108,7 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
 
     var open: def(Int, Int, Int) thin -> Int
     var recv: def(Int, Int, Int, Int, Int) thin -> Int
+    var queued: def(Int, Int, Int) thin -> Int
     var send: def(Int, Int, Int, Int, Int) thin -> Int
     var record_room: def(Int) thin -> Int
     var send_pieces: def(Int, Int, Int, Int, Int, Int) thin -> Int
@@ -111,7 +118,7 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 def transport_ops[T: Transport]() -> TransportOps:
-    return TransportOps(T.open, T.recv, T.send, T.record_room, T.send_pieces, T.shutdown, T.close, T.protocol)
+    return TransportOps(T.open, T.recv, T.queued, T.send, T.record_room, T.send_pieces, T.shutdown, T.close, T.protocol)
 
 
 struct TcpTransport(Transport):
@@ -144,6 +151,13 @@ struct TcpTransport(Transport):
                 s[].readable = False
             elif e != EINTR:
                 return errno_code(e)
+
+    @staticmethod
+    def queued(src: Int, gen: Int, state: Int) -> Int:
+        var s = src_at(src)
+        if s[].gen != gen or not s[].open or not s[].uring:
+            return -1
+        return exec_at(s[].executor)[].io.uring_queued(src)
 
     @staticmethod
     def send_room(src: Int, gen: Int, n: Int) -> Int:

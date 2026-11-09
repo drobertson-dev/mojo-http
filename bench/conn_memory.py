@@ -20,6 +20,8 @@ Workloads, all against HttpArena's routes (`GET /baseline2?a=1&b=1`, `/ws`):
     h2c      HTTP/2 by prior knowledge
     h2-tls   HTTP/2 over TLS (ALPN h2)
     ws       a WebSocket, one message echoed
+    wait     HTTP/1.1, a request held in its handler: `GET /delay/30000`, an async
+             handler sleeping (the async profile's shape; warmed up with h1)
 
 Reading another process's memory takes root when it runs in a container.
 """
@@ -124,12 +126,20 @@ def ws_exchange(s):
     recv_exact(s, 4)
 
 
+def wait_exchange(s):
+    """A whole request first (so what the connection keeps between requests shows),
+    then one whose answer is 30 s away: the connection is held mid-request."""
+    h1_exchange(s)
+    s.sendall(b"GET /delay/30000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+
 WORKLOADS = {
     "h1": (h1_exchange, None),
     "tls": (h1_exchange, "http/1.1"),
     "h2c": (h2_exchange, None),
     "h2-tls": (h2_exchange, "h2"),
     "ws": (ws_exchange, None),
+    "wait": (wait_exchange, None),
 }
 
 
@@ -162,7 +172,8 @@ def close_all(held):
 def measure(pid, port, name, conns):
     exchange, alpn = WORKLOADS[name]
     ctx = tls_context(alpn) if alpn else None
-    close_all(open_conns(port, exchange, ctx, WARMUP))
+    # A held request's warm-up would hold on in the server: warm up with whole ones.
+    close_all(open_conns(port, h1_exchange if name == "wait" else exchange, ctx, WARMUP))
     before = anon_kib(pid)
     held = open_conns(port, exchange, ctx, conns)
     time.sleep(1.0)  # let any pending work on the server finish
