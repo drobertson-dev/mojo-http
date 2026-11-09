@@ -547,6 +547,27 @@ def chunked(body: String, piece: Int) -> String:
 # ------------------------------------------------------------------ tests
 
 
+def test_pipelined_params_and_async_handlers() raises:
+    """Route parameters and async handlers on requests that arrive behind others,
+    with the read cursor away from the buffer's start."""
+    var server = start_app()
+    var req = String("GET /users/7 HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "GET /users/8/posts/9 HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /later HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /users/10 HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 6\r\n\r\npayloa"
+    req += "GET /users/11 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    assert_equal(count(resp, "HTTP/1.1 200 OK"), 6, resp)
+    var at = 0
+    for want in ["user 7", "user 8 post 9", "later /later", "user 10", "payloa", "user 11"]:
+        var i = resp.find(want, at)
+        assert_true(i >= 0, String("missing ", want, " in ", resp))
+        at = i + want.byte_length()
+
+
 def test_async_response_after_await() raises:
     var server = start_app()
     var req = String("GET /later HTTP/1.1\r\nHost: t\r\n\r\n")

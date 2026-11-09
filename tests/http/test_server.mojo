@@ -613,6 +613,40 @@ def test_response_splitting_blocked_and_404() raises:
     assert_true(missing.startswith("HTTP/1.1 404 Not Found"), missing)
 
 
+def test_pipelined_mix_of_requests_in_any_pieces() raises:
+    """Requests behind one another stay where they arrived (the read cursor moves,
+    the bytes don't) until one needs more of the buffer. Each must still see its
+    own head and body, however the batch arrives."""
+    var batch = String(
+        "GET /query?a=1 HTTP/1.1\r\nHost: t\r\n\r\n"
+        "GET /header HTTP/1.1\r\nHost: t\r\nX-Test: second\r\n\r\n"
+        "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello"
+        "GET /query?b=22 HTTP/1.1\r\nHost: t\r\n\r\n"
+        "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        "GET /method HTTP/1.1\r\nHost: t\r\n\r\n"
+        "GET /query?c=333 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    )
+    var server = start_server()
+    var p = server.port()
+    var results = List[String]()
+    for chunk in [1 << 30, 200, 61, 7, 1]:
+        results.append(run_exchange(p, batch, chunk=chunk))
+    server.stop()
+    _ = server.join()
+    for r in results:
+        var at = 0
+        for want in ["a=1", "second", "hello", "b=22", "abc", "GET", "c=333"]:
+            var head_end = r.find("\r\n\r\n", at)
+            assert_true(head_end >= 0, r)
+            var n_at = r.find("Content-Length: ", at)
+            assert_true(n_at >= 0 and n_at < head_end, r)
+            var n_end = r.find("\r\n", n_at)
+            var n = atol(r[byte = n_at + 16 : n_end])
+            assert_equal(String(r[byte = head_end + 4 : head_end + 4 + n]), want)
+            at = head_end + 4 + n
+        assert_equal(at, r.byte_length())
+
+
 def test_large_response() raises:
     var server = start_server()
     var resp = run_exchange(server.port(), "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
