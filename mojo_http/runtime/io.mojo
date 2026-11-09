@@ -226,9 +226,21 @@ comptime _OP_LINGER = 4
 """A send for a source closed meanwhile: its record holds the fd."""
 comptime _OP_EPOLL = 5
 """The multishot poll of the epoll fd, when the loop waits in the ring."""
-comptime _OP_INTS = 4
-"""An op's record: kind, source (a lingering send's: the fd), source
-generation, sequence."""
+
+
+@fieldwise_init
+struct _Op(ImplicitlyCopyable):
+    """An operation in flight: an entry's user data is its index and `seq`."""
+
+    var kind: Int
+    """_OP_*, or 0 when the entry is free."""
+    var src: Int
+    """Its source. A lingering send's holds the fd instead."""
+    var gen: Int
+    """The source's generation when it began."""
+    var seq: Int
+
+
 comptime _TX_HIGH = 256 * 1024
 """Queued bytes past which `uring_send` says not yet."""
 comptime URING_TX_SLACK = 2 * _TX_HIGH
@@ -275,9 +287,11 @@ struct IoDriver(Movable):
     """The worker's `Uring` (its address), made at the first such source;
     0 before, or -1 if the kernel won't."""
     var ring_src: Int
-    var ops: List[Int]
+    var ops: List[_Op]
     var bufs: BufPool
     """The buffers this worker's connections borrow (`http/buffer.mojo`)."""
+    var out_of_buffers: Bool
+    """This reap saw a receive find the provided-buffer ring empty."""
     var op_bufs: List[ByteBuf]
     var op_free: List[Int]
     var op_seq: Int
@@ -324,8 +338,9 @@ struct IoDriver(Movable):
         self.uring_wanted = False
         self.ring = 0
         self.ring_src = 0
-        self.ops = List[Int]()
+        self.ops = List[_Op]()
         self.bufs = BufPool()
+        self.out_of_buffers = False
         self.op_bufs = List[ByteBuf]()
         self.op_free = List[Int]()
         self.op_seq = 0
@@ -354,53 +369,18 @@ struct IoDriver(Movable):
 
         A `borrowed` fd is not closed when the source is closed, only
         deregistered from this executor's poller."""
-        var addr = self._free
-        if addr != 0:
-            self._free = src_at(addr)[].next_free
-        else:
-            var a = alloc(Layout[IoSource].single())
-            a.unsafe_ptr().unsafe_write(IoSource())
-            addr = Int(a^.unsafe_leak())
-            self._sources.append(addr)
+        var addr = self._new_source(fd, executor, False)
         var s = src_at(addr)
-        s[].fd = fd
-        s[].open = True
-        s[].readable = True
-        s[].writable = True
-        s[].hup = False
-        s[].err = False
-        s[].r_rec = 0
-        s[].w_rec = 0
-        s[].connecting = False
         s[].borrowed = borrowed
         s[].has_write = want_write
-        s[].w_done = 0
-        s[].peer = 0
-        s[].peer6 = Ipv6(0, 0)
-        s[].executor = executor
-        s[].uring = False
-        s[].is_ring = False
-        s[].rx_op = 0
-        s[].rx_q.clear()
-        s[].rx_off = 0
-        s[].rx_stop = False
-        s[].rx_end = 1
-        s[].tx_op = 0
-        s[].tx_err = 0
-        s[].tx_fin = False
-        s[].tx_full = False
         if not self.poller.register(fd, addr, want_write):
             self._recycle(addr)
             return 0
         self.open_sources += 1
         return addr
 
-    def open_uring(mut self, fd: Int, executor: Int) -> Int:
-        """`open`, for a connection whose I/O goes through the worker's
-        io_uring (module docs), made here the first time; falls back to
-        `open` (epoll) if the kernel won't."""
-        if not self._ring_ready(executor):
-            return self.open(fd, executor)
+    def _new_source(mut self, fd: Int, executor: Int, uring: Bool) -> Int:
+        """A source for `fd`, reused or new, in its starting state."""
         var addr = self._free
         if addr != 0:
             self._free = src_at(addr)[].next_free
@@ -425,7 +405,7 @@ struct IoDriver(Movable):
         s[].peer = 0
         s[].peer6 = Ipv6(0, 0)
         s[].executor = executor
-        s[].uring = True
+        s[].uring = uring
         s[].is_ring = False
         s[].rx_op = 0
         s[].rx_q.clear()
@@ -436,6 +416,15 @@ struct IoDriver(Movable):
         s[].tx_err = 0
         s[].tx_fin = False
         s[].tx_full = False
+        return addr
+
+    def open_uring(mut self, fd: Int, executor: Int) -> Int:
+        """`open`, for a connection whose I/O goes through the worker's
+        io_uring (module docs), made here the first time; falls back to
+        `open` (epoll) if the kernel won't."""
+        if not self._ring_ready(executor):
+            return self.open(fd, executor)
+        var addr = self._new_source(fd, executor, True)
         self.open_sources += 1
         return addr
 
@@ -514,26 +503,22 @@ struct IoDriver(Movable):
         if len(self.op_free) > 0:
             i = self.op_free.pop()
         else:
-            i = len(self.ops) // _OP_INTS
-            for _ in range(_OP_INTS):
-                self.ops.append(0)
+            i = len(self.ops)
+            self.ops.append(_Op(0, 0, 0, 0))
             self.op_bufs.append(ByteBuf(0))
             self.op_next.append(ByteBuf(0))
         self.op_seq += 1
-        self.ops[i * _OP_INTS] = kind
-        self.ops[i * _OP_INTS + 1] = src
-        self.ops[i * _OP_INTS + 2] = src_at(src)[].gen if src != 0 else 0
-        self.ops[i * _OP_INTS + 3] = self.op_seq & 0xFFFFFFFF
+        self.ops[i] = _Op(kind, src, src_at(src)[].gen if src != 0 else 0, self.op_seq & 0xFFFFFFFF)
         self.ops_live += 1
         return i
 
     @always_inline
     def _op_data(self, i: Int) -> UInt64:
         """The user data an op's entry carries: its sequence and index."""
-        return (UInt64(self.ops[i * _OP_INTS + 3]) << 32) | UInt64(i)
+        return (UInt64(self.ops[i].seq) << 32) | UInt64(i)
 
     def _op_free(mut self, i: Int):
-        self.ops[i * _OP_INTS] = 0
+        self.ops[i].kind = 0
         self.op_free.append(i)
         self.ops_live -= 1
 
@@ -742,7 +727,7 @@ struct IoDriver(Movable):
         if e == 0:
             return False
         var i = self._op_new(_OP_LINGER, 0)
-        self.ops[i * _OP_INTS + 1] = fd
+        self.ops[i].src = fd
         swap(self.op_bufs[i], bytes)
         ref b = self.op_bufs[i]
         sqe_set(e, OP_SEND, fd, b.read_ptr(), b.readable(), self._op_data(i))
@@ -820,9 +805,9 @@ struct IoDriver(Movable):
             # behind it the fd closes now: the kernel keeps the socket for
             # the submitted send, then closes it, FIN after the bytes.)
             var i = s[].tx_op - 1
-            self.ops[i * _OP_INTS] = _OP_LINGER
-            self.ops[i * _OP_INTS + 1] = s[].fd
-            self.ops[i * _OP_INTS + 2] = 0
+            self.ops[i].kind = _OP_LINGER
+            self.ops[i].src = s[].fd
+            self.ops[i].gen = 0
             swap(self.op_next[i], s[].tx_pend)
             var due = monotonic_ns() + _LINGER_NS
             self.lingers.append(s[].fd)
@@ -942,7 +927,7 @@ struct IoDriver(Movable):
         if self.ring <= 0:
             return
         var r = _ring_at(self.ring)
-        var out_of_buffers = False
+        self.out_of_buffers = False
         while True:
             var n = r[].cq_ready()
             if n == 0:
@@ -952,112 +937,128 @@ struct IoDriver(Movable):
                 var res = r[].cqe_res(k)
                 var flags = r[].cqe_flags(k)
                 var i = Int(ud & 0xFFFFFFFF)
-                if i * _OP_INTS >= len(self.ops) or UInt64(self.ops[i * _OP_INTS + 3]) != (ud >> 32) or self.ops[i * _OP_INTS] == 0:
-                    if (flags & CQE_F_BUFFER) != 0:
-                        r[].give_back(flags >> 16)
+                if i >= len(self.ops) or UInt64(self.ops[i].seq) != (ud >> 32) or self.ops[i].kind == 0:
+                    self._give_back(flags)
                     continue
-                var kind = self.ops[i * _OP_INTS]
-                var src = self.ops[i * _OP_INTS + 1]
-                var gen = self.ops[i * _OP_INTS + 2]
-                var more = (kind == _OP_RECV or kind == _OP_EPOLL) and (flags & CQE_F_MORE) != 0
+                var op = self.ops[i]
+                var more = (op.kind == _OP_RECV or op.kind == _OP_EPOLL) and (flags & CQE_F_MORE) != 0
                 if not more:
                     self._op_free(i)  # a multishot receive's lasts until its last
-                if kind == _OP_EPOLL:
-                    self.epoll_ready = True
-                    if not more:
-                        self.epoll_op = 0
-                        if not self.tearing:
-                            self._arm_epoll()  # ended (it can): again
-                    continue
-                # (A lingering send's record holds an fd, not a source.)
-                var live = kind != _OP_LINGER and src != 0 and src_at(src)[].gen == gen and src_at(src)[].open
-                if kind == _OP_RECV:
-                    if not live:
-                        if (flags & CQE_F_BUFFER) != 0:
-                            r[].give_back(flags >> 16)
-                        continue
-                    var s = src_at(src)
-                    if not more and s[].rx_op == i + 1:
-                        s[].rx_op = 0
-                        s[].rx_stop = False
-                    if res > 0 and (flags & CQE_F_BUFFER) != 0:
-                        s[].rx_q.append(((flags >> 16) << 32) | res)
-                        if more and len(s[].rx_q) > _RX_QMAX and not s[].rx_stop:
-                            # The reader is behind: stop receiving until it
-                            # catches up (it arms a receive again when empty).
-                            self._cancel_op(i)
-                            s[].rx_stop = True
-                    elif res == 0:
-                        s[].rx_end = 0
-                        s[].hup = True
-                    elif res == -_ENOBUFS or res == -_ECANCELED:
-                        # Out of buffers, or stopped for a reader behind:
-                        # armed again before the next submission if nothing
-                        # is queued (else the reader arms it when it's read).
-                        out_of_buffers = out_of_buffers or res == -_ENOBUFS
-                        if len(s[].rx_q) == 0 and s[].rx_op == 0:
-                            self.rx_retry.append(src)
-                        continue
-                    elif res == -_EINVAL and self.multishot:
-                        self.multishot = False  # a kernel without multishot receives
-                        self.rx_retry.append(src)
-                        continue
-                    else:
-                        if (flags & CQE_F_BUFFER) != 0:
-                            r[].give_back(flags >> 16)
-                        s[].rx_end = errno_code(-res)
-                        s[].err = True
-                    s[].readable = True
-                    if s[].r_rec != 0:
-                        woken.append(s[].take_reader())
-                elif kind == _OP_SEND:
-                    if not live:
-                        self.orphans -= 1  # its source closed meanwhile
-                        continue
-                    var s = src_at(src)
-                    s[].tx_op = 0
-                    ref b = self.op_bufs[i]
-                    if res < 0:
-                        s[].tx_err = errno_code(-res)
-                        s[].err = True
-                        s[].tx_pend.clear()
-                    elif res < b.readable():
-                        # Short (a signal, despite MSG_WAITALL): the rest first.
-                        b.consume(res)
-                        b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
-                        swap(b, s[].tx_pend)
-                    var sent = ByteBuf(0)
-                    swap(sent, b)
-                    self.bufs.give(sent)
-                    if s[].tx_pend.readable() == 0:
-                        self.bufs.give(s[].tx_pend)
-                    if s[].tx_err == 0:
-                        self._tx_issue(src)
-                    if s[].tx_fin and s[].tx_op == 0:
-                        s[].tx_fin = False
-                        _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
-                    s[].writable = True
-                    if (s[].tx_full or s[].tx_err != 0) and s[].w_rec != 0:
-                        s[].tx_full = False
-                        woken.append(s[].take_writer())
-                elif kind == _OP_LINGER:
-                    var fd = src
-                    var queued = ByteBuf(64)
-                    swap(queued, self.op_next[i])
-                    if res >= 0 and res < self.op_bufs[i].readable():
-                        self.op_bufs[i].consume(res)
-                        self.op_bufs[i].append(queued.read_ptr(), queued.readable())
-                        swap(queued, self.op_bufs[i])
-                    self.op_bufs[i].clear()
-                    var go_on = res >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
-                    if go_on:
-                        go_on = self._linger_send(fd, queued)
-                    if not go_on:
-                        self._linger_end(fd)
+                if op.kind == _OP_RECV:
+                    self._reap_recv(i, op, res, flags, more, woken)
+                elif op.kind == _OP_SEND:
+                    self._reap_send(i, op, res, woken)
+                elif op.kind == _OP_LINGER:
+                    self._reap_linger(i, op.src, res)
+                elif op.kind == _OP_EPOLL:
+                    self._reap_epoll(more)
             r[].cq_advance(n)
             self.reaps += 1
-        if out_of_buffers:
+        if self.out_of_buffers:
             r[].grow_buffers()
+
+    @always_inline
+    def _give_back(mut self, flags: Int):
+        """The provided buffer a completion carries, if it does, to the ring."""
+        if (flags & CQE_F_BUFFER) != 0:
+            _ring_at(self.ring)[].give_back(flags >> 16)
+
+    @always_inline
+    def _live(self, op: _Op) -> Bool:
+        """The operation's source hasn't closed since it began."""
+        return op.src != 0 and src_at(op.src)[].gen == op.gen and src_at(op.src)[].open
+
+    @always_inline
+    def _reap_recv(mut self, i: Int, op: _Op, res: Int, flags: Int, more: Bool, mut woken: List[WaitToken]):
+        if not self._live(op):
+            self._give_back(flags)
+            return
+        var s = src_at(op.src)
+        if not more and s[].rx_op == i + 1:
+            s[].rx_op = 0
+            s[].rx_stop = False
+        if res > 0 and (flags & CQE_F_BUFFER) != 0:
+            s[].rx_q.append(((flags >> 16) << 32) | res)
+            if more and len(s[].rx_q) > _RX_QMAX and not s[].rx_stop:
+                # The reader is behind: stop receiving until it
+                # catches up (it arms a receive again when empty).
+                self._cancel_op(i)
+                s[].rx_stop = True
+        elif res == 0:
+            s[].rx_end = 0
+            s[].hup = True
+        elif res == -_ENOBUFS or res == -_ECANCELED:
+            # Out of buffers, or stopped for a reader behind:
+            # armed again before the next submission if nothing
+            # is queued (else the reader arms it when it's read).
+            self.out_of_buffers = self.out_of_buffers or res == -_ENOBUFS
+            if len(s[].rx_q) == 0 and s[].rx_op == 0:
+                self.rx_retry.append(op.src)
+            return
+        elif res == -_EINVAL and self.multishot:
+            self.multishot = False  # a kernel without multishot receives
+            self.rx_retry.append(op.src)
+            return
+        else:
+            self._give_back(flags)
+            s[].rx_end = errno_code(-res)
+            s[].err = True
+        s[].readable = True
+        if s[].r_rec != 0:
+            woken.append(s[].take_reader())
+
+    @always_inline
+    def _reap_send(mut self, i: Int, op: _Op, res: Int, mut woken: List[WaitToken]):
+        if not self._live(op):
+            self.orphans -= 1  # its source closed meanwhile
+            return
+        var s = src_at(op.src)
+        s[].tx_op = 0
+        ref b = self.op_bufs[i]
+        if res < 0:
+            s[].tx_err = errno_code(-res)
+            s[].err = True
+            s[].tx_pend.clear()
+        elif res < b.readable():
+            # Short (a signal, despite MSG_WAITALL): the rest first.
+            b.consume(res)
+            b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
+            swap(b, s[].tx_pend)
+        var sent = ByteBuf(0)
+        swap(sent, b)
+        self.bufs.give(sent)
+        if s[].tx_pend.readable() == 0:
+            self.bufs.give(s[].tx_pend)
+        if s[].tx_err == 0:
+            self._tx_issue(op.src)
+        if s[].tx_fin and s[].tx_op == 0:
+            s[].tx_fin = False
+            _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
+        s[].writable = True
+        if (s[].tx_full or s[].tx_err != 0) and s[].w_rec != 0:
+            s[].tx_full = False
+            woken.append(s[].take_writer())
+
+    def _reap_linger(mut self, i: Int, fd: Int, res: Int):
+        var queued = ByteBuf(64)
+        swap(queued, self.op_next[i])
+        if res >= 0 and res < self.op_bufs[i].readable():
+            self.op_bufs[i].consume(res)
+            self.op_bufs[i].append(queued.read_ptr(), queued.readable())
+            swap(queued, self.op_bufs[i])
+        self.op_bufs[i].clear()
+        var go_on = res >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
+        if go_on:
+            go_on = self._linger_send(fd, queued)
+        if not go_on:
+            self._linger_end(fd)
+
+    def _reap_epoll(mut self, more: Bool):
+        self.epoll_ready = True
+        if not more:
+            self.epoll_op = 0
+            if not self.tearing:
+                self._arm_epoll()  # ended (it can): again
 
     def _recycle(mut self, addr: Int):
         var s = src_at(addr)
