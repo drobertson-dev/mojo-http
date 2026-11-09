@@ -329,8 +329,6 @@ struct QuicConn(Movable):
     """Streams over and retired, kept (at most _SPARE_STREAMS, their
     buffers small enough) for the next ones to reuse: each request is a
     new stream, and building one cost several allocations."""
-    var events: List[Int]
-    """Stream indexes with something new for the application."""
     var pkt_items: List[Int]
     var ack_ranges: RangeSet
     var acked: List[SentPacket]
@@ -457,7 +455,6 @@ struct QuicConn(Movable):
             self.crypto_rx.append(Reassembly())
             self.crypto_tx.append(SendBuffer())
         self.streams = List[QStream]()
-        self.events = List[Int]()
         self.spare = List[QStream]()
         self.spare_bytes = 0
         self.pkt_items = List[Int]()
@@ -739,7 +736,6 @@ struct QuicConn(Movable):
                     # 3.5), unless all we sent is acknowledged already.
                     if not self.streams[i].send.all_acked():
                         self.stream_reset(i, f.b)
-                    self.events.append(i)
             elif t == PATH_CHALLENGE:
                 self.path_response.clear()
                 for k in range(8):
@@ -814,7 +810,6 @@ struct QuicConn(Movable):
                 if i >= 0:
                     if acked:
                         self.streams[i].send.on_acked(b, c, kind == _ITEM_STREAM_FIN)
-                        self.events.append(i)
                     else:
                         self.streams[i].send.on_lost(b, c, kind == _ITEM_STREAM_FIN)
             elif kind == _ITEM_HANDSHAKE_DONE and not acked:
@@ -977,7 +972,6 @@ struct QuicConn(Movable):
         self.recv_data += max(self.streams[i].recv.highest - before, 0)
         if self.recv_data > self.max_data_local:
             return FLOW_CONTROL_ERROR
-        self.events.append(i)
         return 0
 
     def _on_reset(mut self, f: Frame) -> Int:
@@ -993,7 +987,6 @@ struct QuicConn(Movable):
         self.streams[i].recv.highest = f.c
         self.streams[i].recv.final_size = f.c
         self.streams[i].reset = True
-        self.events.append(i)
         return 0
 
     # ------------------------------------------------------------ the application
@@ -1107,7 +1100,6 @@ struct QuicConn(Movable):
         if removed:
             self.max_bidi_local = self.closed_bidi + MAX_STREAMS
             self.max_uni_local = self.closed_uni + MAX_UNI_STREAMS
-            self.events.clear()
 
     # ------------------------------------------------------------ timers
 

@@ -15,7 +15,6 @@ from mojo_http.tls.session import TlsConfig
 
 def echo(app_ctx: Int, conn: Int):
     var c = ConnPtr(unsafe_from_address=conn)
-    c[].events.clear()
     for i in range(len(c[].streams)):
         if (c[].streams[i].id & 3) != 0:
             continue  # only the client's bidirectional streams
