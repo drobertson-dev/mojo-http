@@ -65,6 +65,19 @@ trait Transport:
         ...
 
     @staticmethod
+    def record_room(state: Int) -> Int:
+        """The most one `send_pieces` carries; 0 if this transport has no
+        records."""
+        ...
+
+    @staticmethod
+    def send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: Int) -> Int:
+        """Send `count` pieces, (address, length) Int pairs at `pieces`, `n`
+        bytes in all (at most `record_room`), as one record, from where they
+        are: `n` once taken, `WANT_WRITE`/`WANT_READ`, or an error code."""
+        ...
+
+    @staticmethod
     def shutdown(src: Int, gen: Int, state: Int) -> Int:
         """End our sending side for a lingering close: what the transport
         owes first (TLS: close_notify), then the FIN; `recv` keeps working
@@ -90,13 +103,15 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
     var open: def(Int, Int, Int) thin -> Int
     var recv: def(Int, Int, Int, Int, Int) thin -> Int
     var send: def(Int, Int, Int, Int, Int) thin -> Int
+    var record_room: def(Int) thin -> Int
+    var send_pieces: def(Int, Int, Int, Int, Int, Int) thin -> Int
     var shutdown: def(Int, Int, Int) thin -> Int
     var close: def(Int, Int, Int) thin -> None
     var protocol: def(Int) thin -> Int
 
 
 def transport_ops[T: Transport]() -> TransportOps:
-    return TransportOps(T.open, T.recv, T.send, T.shutdown, T.close, T.protocol)
+    return TransportOps(T.open, T.recv, T.send, T.record_room, T.send_pieces, T.shutdown, T.close, T.protocol)
 
 
 struct TcpTransport(Transport):
@@ -190,6 +205,14 @@ struct TcpTransport(Transport):
                 s[].writable = False
             elif e != EINTR:
                 return errno_code(e)
+
+    @staticmethod
+    def record_room(state: Int) -> Int:
+        return 0
+
+    @staticmethod
+    def send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: Int) -> Int:
+        return ERR_CLOSED  # no records: `record_room` said so
 
     @staticmethod
     def shutdown(src: Int, gen: Int, state: Int) -> Int:

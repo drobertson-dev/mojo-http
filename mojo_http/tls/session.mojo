@@ -1536,6 +1536,14 @@ struct TlsTransport(Transport):
         return k
 
     @staticmethod
+    def record_room(state: Int) -> Int:
+        return tls_record_room(state)
+
+    @staticmethod
+    def send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: Int) -> Int:
+        return tls_send_pieces(src, gen, state, pieces, count, n)
+
+    @staticmethod
     def shutdown(src: Int, gen: Int, state: Int) -> Int:
         var r = tls_shutdown(src, gen, state)
         if r == 1:

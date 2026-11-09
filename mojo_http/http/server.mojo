@@ -93,9 +93,8 @@ from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN
 from mojo_http.tls.crypto import random_bytes
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport
 from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_record_room, tls_reload, tls_send_pieces
+from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -1542,6 +1541,16 @@ struct Response(TrivialRegisterPassable):
         if a != 0 and _conn(a)[].resp_body.readable() > _MAX_RESPONSE_BODY:
             _conn(a)[].resp_overflow = True
 
+    def write_byte(self, b: UInt8):
+        var a = self._open()
+        if a == 0:
+            return
+        var c = _conn(a)
+        if c[].resp_body.readable() + 1 > _MAX_RESPONSE_BODY:
+            c[].resp_overflow = True
+            return
+        c[].resp_body.append_byte(b)
+
     def write_bytes(self, b: Span[UInt8, _]):
         self.write_bytes(Int(b.unsafe_ptr()), len(b))
 
@@ -1971,19 +1980,19 @@ the head and the bytes is worth the copy."""
 def _send_ext(c: ConnPtr) -> Int:
     """`stream_out`, then the caller's bytes (`ext_data`): 0 when all are
     sent, IO_PENDING, or an error code. Over TLS the records are sealed
-    from both together (`tls_send_pieces`), the head and the start of the
+    from both together (`send_pieces`), the head and the start of the
     body in one record as when they were copied together: a record of its
     own for the head costs the client a record more a response."""
     if c[].tls != 0:
         while c[].stream_out.readable() > 0 or c[].ext_left > 0:
-            var room = tls_record_room(c[].tx_state)
+            var room = c[].tx.record_room(c[].tx_state)
             var a = min(c[].stream_out.readable(), room)
             var b = min(c[].ext_left, room - a)
             c[].ext_pieces[0] = c[].stream_out.read_ptr()
             c[].ext_pieces[1] = a
             c[].ext_pieces[2] = c[].ext_data
             c[].ext_pieces[3] = b
-            var n = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(c[].ext_pieces.unsafe_ptr()), 2, a + b)
+            var n = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(c[].ext_pieces.unsafe_ptr()), 2, a + b)
             if n >= 0:
                 c[].stream_out.consume(a)
                 c[].ext_data += b

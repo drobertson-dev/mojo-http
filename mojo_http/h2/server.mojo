@@ -95,7 +95,6 @@ from mojo_http.http.server import (
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws_unaccepted
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE, TcpTransport
-from mojo_http.tls.session import tls_record_room, tls_send_pieces
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
@@ -370,7 +369,7 @@ struct H2(Movable):
     being copied into `out` (`_schedule`), in output order, four Ints each:
     the payload's position in `out`'s byte stream (`out_gone` counts),
     address, length, and the block it holds a reference to. `_flush`
-    seals records from `out` and these together (`tls_send_pieces`)."""
+    seals records from `out` and these together (`send_pieces`)."""
     var ext_head: Int
     """The first of `ext` still to go (4 Ints each), and how much of it has."""
     var ext_off: Int
@@ -1951,7 +1950,7 @@ def _flush_pieces(h: H2Ptr) -> Int:
     bytes are encrypted straight from it. 1 once `ext` is empty (what's
     left in `out` then goes as usual), WANT_READ/WANT_WRITE, or an error."""
     var c = _c(h)
-    var room = tls_record_room(c[].tx_state)
+    var room = c[].tx.record_room(c[].tx_state)
     while h[].ext_head < len(h[].ext):
         h[].pieces.clear()
         var total = 0
@@ -1984,7 +1983,7 @@ def _flush_pieces(h: H2Ptr) -> Int:
                 eo = 0
             else:
                 eo += take
-        var r = tls_send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
+        var r = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
         if r < 0:
             _written(h)
             return r
@@ -2224,7 +2223,6 @@ def _h2_send_head(ca: Int, n: Int, compress: Bool = True) -> Int:
     (HEAD, 204, 304: HEADERS only, when the handler returns)."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
-    var ex = exec_at(h[].ex)
     var s = _slot(h, sc[].h2_slot)
     if s[].task and not s[].head_sent and not sc[].stream_quiet:
         ws_unaccepted(sc)
@@ -2320,7 +2318,6 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     must go first. Errors as `h2_stream_send`'s, or ERR_FILE."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
-    var ex = exec_at(h[].ex)
     if resumed:
         var w = io_wake_check(h[].ex)
         if w != 0:
@@ -2372,7 +2369,6 @@ def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> I
     the block as the body's source (the stream takes a reference)."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
-    var ex = exec_at(h[].ex)
     if resumed:
         var w = io_wake_check(h[].ex)
         if w != 0:
