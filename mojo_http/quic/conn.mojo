@@ -79,7 +79,6 @@ from mojo_http.tls.session import (
     QUIC_APP,
     QUIC_HANDSHAKE,
     QUIC_INITIAL,
-    quic_app_input_ok,
     quic_cipher,
     quic_crypto,
     quic_free,
@@ -305,11 +304,16 @@ def _set_version(addr: Int, version: Int):
 
 def _chosen_version(info: List[UInt8], current: Int) -> Int:
     """The version to use with a client whose version_information is `info` (empty if
-    it sent none), in `current` now: v2 if it says it would take it."""
+    it sent none), in `current` now: v2 if it would rather have v2 than v1. A client
+    lists its versions in its order of preference (RFC 9368 5), and though a server may
+    choose by its own, one that puts v1 first is asking for v1."""
     var i = 4
     while i + 4 <= len(info):
-        if _version_at(Int(info.unsafe_ptr()) + i) == QUIC_V2:
+        var version = _version_at(Int(info.unsafe_ptr()) + i)
+        if version == QUIC_V2:
             return QUIC_V2
+        if version == QUIC_V1:
+            return current
         i += 4
     return current
 
@@ -828,8 +832,11 @@ struct QuicConn(Movable):
                 continue
             if not self.rx[level].ready():
                 continue  # keys not there yet, or already dropped
-            if level == QUIC_APP and not self.handshake_done and not quic_app_input_ok(self.tls):
-                continue  # a client asked for a certificate isn't authenticated yet (RFC 9001 5.7)
+            if level == QUIC_APP and not self.handshake_done:
+                # Not before the client's Finished (RFC 9001 5.7). Acknowledged, a 1-RTT
+                # packet tells the client the handshake is confirmed (4.1.2): if its
+                # Finished was lost, it would never send it again. It sends these again.
+                continue
             var pn = 0
             var header_len = 0
             var largest = self.recovery.spaces[_space(level)].received.highest()
@@ -1452,6 +1459,25 @@ struct QuicConn(Movable):
             self._black_hole()
             if what == TIMEOUT_PROBE:
                 self.probe_ping = True
+                if self.recovery.probe_space != APP_SPACE:
+                    self._crypto_again()
+
+    def _crypto_again(mut self):
+        """A probe during the handshake carries every CRYPTO byte not yet acknowledged,
+        at both levels (RFC 9002 6.2.4), not a PING: after a PING, a lost flight waits for
+        the PING's acknowledgment and then loss detection, and under loss either can be
+        lost too, past a client's patience for the handshake."""
+        for level in [QUIC_INITIAL, QUIC_HANDSHAKE]:
+            var space = _space(level)
+            for i in range(len(self.recovery.spaces[space].sent)):
+                var p = self.recovery.spaces[space].sent[i]
+                var k = 0
+                while k + 3 < p.item_n:
+                    if self.recovery.item(space, p.item_at + k) == _ITEM_CRYPTO:
+                        var off = self.recovery.item(space, p.item_at + k + 2)
+                        var n = self.recovery.item(space, p.item_at + k + 3)
+                        self.crypto_tx[level].on_lost(off, n, False)
+                    k += 4
 
     # ------------------------------------------------------------ ECN
 

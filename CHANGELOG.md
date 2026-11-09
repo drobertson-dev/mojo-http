@@ -83,7 +83,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   and ours), and stateless reset.
 - ECN (RFC 9000 13.4), on Linux: marks counted and reported, ours sent ECT(0) once they're
   shown to get through, and reports of CE treated as congestion.
-- QUIC v2 (RFC 9369), chosen for any client that says it would take it (RFC 9368).
+- QUIC v2 (RFC 9369), chosen for a client that would rather have it than v1 (RFC 9368:
+  the order of its versions).
 - HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
   `App`s: synchronous and async handlers, streamed bodies both ways,
   `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by
@@ -106,6 +107,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   datagrams and HTTP/3 streams fuzzed against an ASAN server
   (`pixi run net-fuzz`), which found a worker crash on a QPACK failure,
   fixed.
+- Run through the QUIC Interop Runner against quic-go, ngtcp2, quiche, neqo,
+  picoquic and aioquic, which found three faults, fixed: a timeout probe during the
+  handshake was a PING where the lost flight should go again (handshakes under 30%
+  loss outlasted quic-go's five seconds); 1-RTT packets were read and acknowledged
+  before the client's Finished, so a client whose Finished was lost could take the
+  handshake as confirmed and never send it again (RFC 9001 5.7, 4.1.2); and v2 was
+  chosen for clients that list v1 first.
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per

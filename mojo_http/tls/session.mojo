@@ -1861,15 +1861,6 @@ def quic_handshake_done(state: Int) -> Bool:
     return _tls(state)[].state == _OPEN
 
 
-def quic_app_input_ok(state: Int) -> Bool:
-    """Whether the client's 1-RTT packets may be processed yet. Not before
-    the handshake is done when the client was asked for a certificate:
-    until its CertificateVerify and Finished have checked out, it is not
-    authenticated (RFC 9001 5.7)."""
-    var t = _tls(state)
-    return t[].state == _OPEN or not t[].cert_requested
-
-
 def quic_peer_params(state: Int) -> List[UInt8]:
     """The client's transport parameters, as it sent them."""
     return _tls(state)[].peer_params.copy()

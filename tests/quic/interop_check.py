@@ -108,6 +108,12 @@ async def main(port, www, retry):
         assert got == want["large"], len(got)
         assert client._quic._version == v2, client._quic._version
         print("ok   started in v1, and v2 chosen for it")
+    prefers_v1 = config(supported_versions=[v1, v2])
+    async with connect("127.0.0.1", port, configuration=prefers_v1, create_protocol=Files) as client:
+        got = await asyncio.wait_for(client.get("/small"), 5)
+        assert got == want["small"], len(got)
+        assert client._quic._version == v1, client._quic._version
+        print("ok   a client that would take v2 but lists v1 first gets v1")
     only_v1 = config(supported_versions=[v1])
     async with connect("127.0.0.1", port, configuration=only_v1, create_protocol=Files) as client:
         got = await asyncio.wait_for(client.get("/small"), 5)
