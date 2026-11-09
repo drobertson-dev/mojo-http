@@ -3,8 +3,11 @@
 LZ77 over a 32 KiB window. Each position's next four bytes are hashed;
 earlier positions with the same hash are chained, and the longest match
 within `max_chain` probes is taken, compared eight bytes at a time.
-Levels 4 and up also try the next position before taking a match (lazy
-matching), as zlib's do. The tables are kept between bodies: positions
+Levels 2 and up also try the next position before taking a match (lazy
+matching). Levels 2 and 3 keep that cheap, with few probes, a shorter search after
+a good match, and few positions entered from inside a match: swept against
+HttpArena's JSON bodies, level 2 is as fast as a greedy search for 5% fewer bytes.
+The tables are kept between bodies: positions
 are offset by a base that grows with each one, so entries from earlier
 bodies are recognised as stale instead of being cleared.
 
@@ -223,9 +226,11 @@ struct Deflater(Movable):
     var max_chain: Int
     var nice: Int
     var lazy: Bool
+    var good: Int
+    """A match this long has the lazy step search a quarter as deep."""
     var max_insert: Int
-    """Below the lazy levels, the positions inside a match are chained only
-    when it is at most this long (zlib's max_insert_length)."""
+    """The positions inside a match are chained only when it is at most this
+    long (zlib's max_insert_length)."""
     var reach: Int
     """Matches are closer than this: the window `compress` was given."""
     var sc: _Scratch
@@ -262,6 +267,7 @@ struct Deflater(Movable):
         self.max_chain = 0
         self.nice = 0
         self.lazy = False
+        self.good = _MAX_MATCH
         self.max_insert = 0
         self.reach = WINDOW
         self.sc = _Scratch()
@@ -315,12 +321,13 @@ struct Deflater(Movable):
         if l == self.level:
             return
         self.level = l
-        var chains = [4, 8, 16, 16, 32, 64, 128, 512, 2048]
-        var nices = [16, 32, 32, 64, 128, 128, 258, 258, 258]
+        var chains = [4, 4, 8, 16, 32, 64, 128, 512, 2048]
+        var nices = [16, 16, 32, 64, 128, 128, 258, 258, 258]
         self.max_chain = chains[l - 1]
         self.nice = nices[l - 1]
-        self.lazy = l >= 4
-        self.max_insert = [4, 5, 6][l - 1] if l <= 3 else _MAX_MATCH
+        self.lazy = l >= 2
+        self.good = 8 if l <= 3 else _MAX_MATCH
+        self.max_insert = [4, 6, 8][l - 1] if l <= 3 else _MAX_MATCH
 
     @always_inline
     def _dist_code(self, dist: Int) -> Int:
@@ -354,14 +361,24 @@ struct Deflater(Movable):
         return cand
 
     @always_inline
-    def _longest(self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int) -> Int:
+    def _take_match(mut self, src: Int, g0: Int, pos: Int, n: Int, len: Int, dist: Int, chained: Int):
+        """A match of `len` at `pos`, the positions inside it (from `chained`
+        on) entered in the chains if it's short enough to be worth it."""
+        self._match(len, dist)
+        if len <= self.max_insert:
+            for k in range(chained, len):
+                if pos + k + _MIN_MATCH <= n:
+                    _ = self._insert(src, g0, pos + k)
+
+    @always_inline
+    def _longest(self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int, max_chain: Int) -> Int:
         """The longest match for `pos` along its chain from `first`, up to
         `max_chain` probes; `dist` gets its distance."""
         var g = g0 + pos
         var limit = min(_MAX_MATCH, n - pos)
         var best = 0
         var cand = first
-        var chain = self.max_chain
+        var chain = max_chain
         while cand >= g0 and g - cand < self.reach and chain > 0:
             var cp = src + (cand - g0)
             if byte_at(cp + best) == byte_at(src + pos + best):
@@ -419,34 +436,24 @@ struct Deflater(Movable):
             else:
                 var first = self._insert(src, g0, pos)
                 var dist = 0
-                var len = self._longest(src, g0, pos, n, first, dist)
+                var len = self._longest(src, g0, pos, n, first, dist, self.max_chain)
                 if len >= _MIN_MATCH and self.lazy and len < self.nice and pos + 1 + _MIN_MATCH <= n:
                     # Lazy: a longer match one byte on wins over this one.
+                    # Past `good`, one is less likely: a shorter search.
                     var first2 = self._insert(src, g0, pos + 1)
                     var dist2 = 0
-                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2)
-                    # The positions a match covers after its first are chained;
-                    # pos + 1 already is.
+                    var chain = self.max_chain if len < self.good else max(self.max_chain >> 2, 1)
+                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2, chain)
                     if len2 > len:
                         self._literal(byte_at(src + pos))
                         pos += 1
-                        self._match(len2, dist2)
-                        for k in range(1, len2):
-                            if pos + k + _MIN_MATCH <= n:
-                                _ = self._insert(src, g0, pos + k)
+                        self._take_match(src, g0, pos, n, len2, dist2, 1)
                         pos += len2
                     else:
-                        self._match(len, dist)
-                        for k in range(2, len):
-                            if pos + k + _MIN_MATCH <= n:
-                                _ = self._insert(src, g0, pos + k)
+                        self._take_match(src, g0, pos, n, len, dist, 2)  # pos + 1 is chained
                         pos += len
                 elif len >= _MIN_MATCH:
-                    self._match(len, dist)
-                    if len <= self.max_insert:
-                        for k in range(1, len):
-                            if pos + k + _MIN_MATCH <= n:
-                                _ = self._insert(src, g0, pos + k)
+                    self._take_match(src, g0, pos, n, len, dist, 1)
                     pos += len
                 else:
                     self._literal(byte_at(src + pos))
