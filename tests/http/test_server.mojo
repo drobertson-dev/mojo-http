@@ -57,6 +57,14 @@ def handler(req: Request, res: Response):
         res.text("Hello")
     elif path == "/cpus":
         res.text(String(cpus_allowed()))
+    elif path.startswith("/ints/"):
+        req.add_param("n", path[byte=6:])
+        res.text(
+            String(
+                req.query_int("a", 9), ",", req.query_int("b", 9), ",", req.query_int("c", 9), ",", req.query_int("d", 9), ",",
+                req.param_int("n", 9), ",", req.body_int(9), ",", req.query_param("a"), ",",
+            )
+        )
     elif path == "/echo":
         res.write_bytes(req.body_bytes())
     elif path == "/query":
@@ -243,14 +251,41 @@ def test_get_and_close() raises:
     assert_equal(body_of(resp), "Hello")
 
 
-def test_pinned_workers_keep_to_one_cpu() raises:
-    var config = ServerConfig.default()
-    config.pin_workers = True
-    var server = start_server(config)
+def test_a_worker_for_each_cpu_keeps_to_one() raises:
+    var cpus = cpus_allowed()
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=cpus)
     var resp = run_exchange(server.port(), "GET /cpus HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
     assert_equal(body_of(resp), "1")
+
+
+def test_workers_move_freely_when_asked_or_not_one_per_cpu() raises:
+    var cpus = cpus_allowed()
+    var config = ServerConfig.default()
+    config.pin_workers = False
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=cpus, config=config)
+    var resp = run_exchange(server.port(), "GET /cpus HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), String(cpus))
+    server = HttpServer.start(handler, "127.0.0.1", 0, workers=cpus + 1)
+    resp = run_exchange(server.port(), "GET /cpus HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(resp), String(cpus))
+
+
+def test_query_path_and_body_integers() raises:
+    var server = start_server()
+    assert_equal(body_of(run_exchange(server.port(), "GET /ints/7?a=13&b=-42&c=x&a=20&d HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")), "20,-42,9,9,7,9,20,")
+    assert_equal(body_of(run_exchange(server.port(), "GET /ints/z?ab=1&b=2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")), "9,2,9,9,9,9,,")
+    assert_equal(
+        body_of(run_exchange(server.port(), "POST /ints/1?a=1234567890123456789 HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\n 37\r\n")),
+        "9,9,9,9,1,37,1234567890123456789,",
+    )
+    server.stop()
+    _ = server.join()
 
 
 def test_pipelined_requests_in_order() raises:

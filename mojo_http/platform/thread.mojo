@@ -88,6 +88,20 @@ comptime _CPU_WORDS = 16
 """The affinity mask's 64-bit words: room for 1,024 CPUs."""
 
 
+def allowed_cpus() -> Int:
+    """How many CPUs this thread may run on; 0 where that can't be told (off Linux)."""
+    comptime if CompilationTarget.is_linux():
+        var mask = List[UInt64](length=_CPU_WORDS, fill=0)
+        if external_call["sched_getaffinity", c_int](0, _CPU_WORDS * 8, mask.unsafe_ptr()) != 0:
+            return 0
+        var allowed = 0
+        for w in mask:
+            allowed += Int(pop_count(w))
+        return allowed
+    else:
+        return 0
+
+
 def pin_thread(index: Int):
     """Keep this thread on the `index`th of the CPUs it may run on (wrapping
     round): a worker per CPU then stays on its own, with what it had in cache.

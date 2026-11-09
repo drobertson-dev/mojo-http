@@ -806,3 +806,61 @@ struct ChunkedDecoder(Movable):
                 self.state = _CH_DONE
                 i += 1
         return i
+
+
+def parse_decimal(p: Int, n: Int, mut ok: Bool) -> Int:
+    """The decimal integer in the `n` bytes at `p`, with an optional minus sign and
+    any spaces around it; `ok` false if that isn't what's there, or it's over 18 digits."""
+    var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+    var i = 0
+    var j = n
+    while i < j and _is_blank(bp[unsafe_offset=i]):
+        i += 1
+    while j > i and _is_blank(bp[unsafe_offset=j - 1]):
+        j -= 1
+    var negative = i < j and bp[unsafe_offset=i] == byte["-"]()
+    if negative:
+        i += 1
+    ok = i < j and j - i <= 18
+    if not ok:
+        return 0
+    var value = 0
+    while i < j:
+        var d = Int(bp[unsafe_offset=i]) - 48
+        if d < 0 or d > 9:
+            ok = False
+            return 0
+        value = value * 10 + d
+        i += 1
+    return -value if negative else value
+
+
+@always_inline
+def _is_blank(b: UInt8) -> Bool:
+    return b == 32 or b == 9 or b == 13 or b == 10
+
+
+def query_value(p: Int, n: Int, name: Int, name_len: Int, mut at: Int, mut length: Int) -> Bool:
+    """The last value of the parameter `name` in the `n`-byte query at `p`, as it came:
+    its offset and length, or False if it isn't there."""
+    var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+    var np = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
+    var found = False
+    var i = 0
+    while i < n:
+        var start = i
+        while i < n and bp[unsafe_offset=i] != byte["&"]():
+            i += 1
+        var value = start + name_len
+        if i >= value and (i == value or bp[unsafe_offset=value] == byte["="]()):
+            var same = True
+            for k in range(name_len):
+                if bp[unsafe_offset=start + k] != np[unsafe_offset=k]:
+                    same = False
+                    break
+            if same:
+                found = True
+                at = value + 1 if i > value else value
+                length = i - at
+        i += 1
+    return found

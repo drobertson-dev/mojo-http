@@ -4,6 +4,18 @@ How to run a mojo-http application on a server: in a container, or as a
 systemd service. Either way, put a mature reverse proxy in front of it if it
 faces a network you don't control ([security](../SECURITY.md)).
 
+## Workers and CPUs
+
+Give the server a worker for each CPU it may use (`workers=` on `serve`; a container's
+`cpuset` counts). With that many, each worker stays on its own CPU (Linux), which keeps
+its caches and, at a high rate, lowers the tail latency a good deal: 398 to 140 us at
+p99 at a million requests a second in [our measurements](../bench/README.md).
+
+If the machine runs other busy work on the same CPUs, set
+`ServerConfig.pin_workers = False`, since a pinned worker can't move away from a CPU
+that's busy. So too for several server processes sharing the CPUs: give each its own
+`cpuset`, or turn it off.
+
 ## Stopping
 
 `serve` (and `serve_tls`) answer SIGTERM and SIGINT with a graceful

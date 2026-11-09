@@ -232,9 +232,10 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     processes can listen on the same port; on Linux the kernel spreads the
     connections between them (one process per core, say)."""
     var pin_workers: Bool
-    """Keep each worker on its own CPU, the first on the first the process
-    may use, and so on (Linux). Off by default: for a machine given over to
-    this server, a worker per CPU."""
+    """With a worker for each CPU the process may use, keep each on its own (Linux):
+    what's in its caches stays there, and at a high rate the tail latency is much lower.
+    Turn it off to share the CPUs with other busy work, which a pinned worker can't
+    move away from. With fewer workers or more, they aren't pinned."""
     var h3: Bool
     """Over TLS (`start_tls`), serve HTTP/3 too: QUIC on the same port
     number over UDP, a socket per worker (mojo_http/h3). Off by default."""
@@ -274,7 +275,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             1024 * 1024,
             30_000,
             False,
-            False,
+            True,
             False,
             False,
             False,

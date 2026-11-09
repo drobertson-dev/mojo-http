@@ -160,8 +160,8 @@ the entries in it.
    - **A connection cap,** if set, is shared out between the workers; a
      worker at its share stops accepting. With its own socket, new clients
      then wait in that socket's backlog.
-   - **Pinning,** if set (`ServerConfig.pin_workers`, Linux), keeps each
-     worker on its own CPU, for a machine given over to the server.
+   - **Pinning:** with a worker for each CPU the process may use, each stays on
+     its own (`ServerConfig.pin_workers`, on by default, Linux).
 2. **Transports.** Each connection holds a table of transport functions
    (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
    TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and

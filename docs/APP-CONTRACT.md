@@ -121,6 +121,11 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   malformed-request RST_STREAM(PROTOCOL_ERROR) on HTTP/2. Facade targets
   preserve the original escapes; validation does not decode them or
   reinterpret escaped delimiters.
+- **A value and no more.** `query_param(name)` is a query parameter's last value as it
+  came. `query_int(name, default)`, `param_int(name, default)` and `body_int(default)`
+  read a decimal integer from the query, a path parameter and the body, with no String
+  between, and give the default for anything else. The API layer's typed inputs are for
+  when a bad value should be answered with a 422.
 - **Field values are bytes.** Visible ASCII, SP, HTAB and obs-text
   (0x80-0xFF, RFC 9110 5.5), over HTTP/1.1 and HTTP/2 alike. A value with
   any other control byte, or DEL, is rejected in the same way; HTTP/1.1

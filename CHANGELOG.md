@@ -25,9 +25,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   TLS 42 to 9, HTTP/2 72 to 23, over TLS 104 to 29. Under HttpArena's load, baseline
   278 to 132 MiB, json-tls 758 to 303. The io_uring receive ring starts small and
   grows when it runs out.
-- `ServerConfig.pin_workers` keeps each worker on its own CPU, on Linux. Off by
-  default: it suits a machine given over to the server. At 1M req/s under
-  HttpArena's driver, p99 latency 398 to 140 us.
+- With a worker for each CPU the process may use, each stays on its own, on Linux
+  (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
+  p99 latency 398 to 140 us.
 - A lingering send's deadline wakes a quiet worker, and a backlog of QUIC datagrams
   no longer keeps a worker from its other tasks.
 - IPv4 and IPv6 (`::` takes both families). The peer's address of

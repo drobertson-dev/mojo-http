@@ -86,6 +86,8 @@ from .parser import (
     byte,
     eq_ignore_case,
     is_token,
+    parse_decimal,
+    query_value,
     sendable_value,
     load8,
     printable8,
@@ -352,6 +354,24 @@ struct Request(TrivialRegisterPassable):
             return _view(p, 0)
         return _view(p + i + 1, n - i - 1)
 
+    def query_param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
+        """The query parameter `name`'s last value as it came, percent-escapes and
+        all, else empty (`api`'s `Query[T]` decodes and checks them)."""
+        var q = self.query()
+        var at = 0
+        var length = 0
+        if not query_value(Int(q.unsafe_ptr()), q.byte_length(), Int(name.unsafe_ptr()), name.byte_length(), at, length):
+            return _empty()
+        return _view(Int(q.unsafe_ptr()) + at, length)
+
+    def query_int(self, name: StringSpan, default: Int = 0) -> Int:
+        """The query parameter `name` as a decimal integer, or `default` if it's
+        missing or isn't one."""
+        var v = self.query_param(name)
+        var ok = False
+        var n = parse_decimal(Int(v.unsafe_ptr()), v.byte_length(), ok)
+        return n if ok else default
+
     def version_minor(self) -> Int:
         """1 for HTTP/1.1 and HTTP/2, 0 for HTTP/1.0."""
         var a = self._c()
@@ -509,6 +529,14 @@ struct Request(TrivialRegisterPassable):
     def body_len(self) -> Int:
         return len(self.body_bytes())
 
+    def body_int(self, default: Int = 0) -> Int:
+        """The body as a decimal integer, spaces around it allowed, or `default` if
+        it isn't one."""
+        var b = self.body_bytes()
+        var ok = False
+        var n = parse_decimal(Int(b.unsafe_ptr()), len(b), ok)
+        return n if ok else default
+
     def body_ptr(self) -> Int:
         return Int(self.body_bytes().unsafe_ptr())
 
@@ -570,6 +598,14 @@ struct Request(TrivialRegisterPassable):
                 return _view(c[].params[k + 2], n)
             k += 4
         return _empty()
+
+    def param_int(self, name: StringSpan, default: Int = 0) -> Int:
+        """The path parameter `name` as a decimal integer, or `default` if it's
+        missing or isn't one."""
+        var v = self.param(name)
+        var ok = False
+        var n = parse_decimal(Int(v.unsafe_ptr()), v.byte_length(), ok)
+        return n if ok else default
 
     def ring_reap(self) -> Int:
         """If this request's bytes came through its worker's io_uring ring, how

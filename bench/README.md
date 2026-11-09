@@ -1785,5 +1785,6 @@ p99 is about three times lower, level with the 134 us of `httparena-io_uring`, w
 pins. p99.9 stays noisy. At the gentler latency-10k, nothing moved (p99 78 and 79 us
 either way).
 
-The entry turns it on. The default stays off: on a machine shared with other work, a
-pinned worker can't move away from a CPU that's busy.
+So it's the default, when there's a worker for each CPU the process may use. A program
+sharing its CPUs with other busy work can turn it off (`docs/DEPLOYING.md`): a pinned
+worker can't move away from a busy CPU.
