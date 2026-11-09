@@ -1,12 +1,13 @@
 # A connection's streams (mojo_http/quic/conn.mojo): looked up by ID through a list of
 # their IDs kept in step as streams come and go; retired in one pass that keeps the rest
-# in order; and the MAX_STREAM_DATA and RESET_STREAM frames they owe sent only while some
-# are owed.
+# in order; the MAX_STREAM_DATA and RESET_STREAM frames they owe sent only while some
+# are owed; and a timeout's probe carrying a response still unacknowledged.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import QuicConn
+from mojo_http.quic.conn import _ITEM_STREAM_FIN, QuicConn
+from mojo_http.quic.recovery import APP_SPACE
 from mojo_http.tls.session import TlsConfig
 
 comptime _CERT = "tests/tls/data/test_ecdsa_cert.pem"
@@ -77,6 +78,32 @@ def test_owed_frames_go_and_stay_owed_until_they_fit() raises:
     assert_false(c.stream_frames_due)
     assert_false(c.streams[i].reset_pending)
     assert_true(eliciting)
+    _ = config^
+
+
+def test_a_probe_carries_the_response_again() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    c.handshake_done = True
+    c.recovery.handshake_confirmed = True
+    var i = _open(c, 0)
+    # A 1,000-byte response, sent whole in one packet and not acknowledged.
+    var body = List[UInt8](length=1000, fill=65)
+    c.stream_write(i, Int(body.unsafe_ptr()), len(body))
+    c.streams[i].send.finish()
+    var off = 0
+    var n = 0
+    assert_true(c.streams[i].send.next_chunk(1200, off, n))
+    c.streams[i].send.sent(off, n)
+    var pn = c.recovery.take_pn(APP_SPACE)
+    c.recovery.on_packet_sent(APP_SPACE, pn, 0, 1100, True, [_ITEM_STREAM_FIN, 0, off, n])
+    assert_false(c.streams[i].send.has_data())
+    # Nothing came back: the timer's probe has the response to send again.
+    c.on_timer(c.recovery.timer_deadline())
+    assert_true(c.probe_ping)
+    assert_true(c.streams[i].send.has_data())
+    _ = body^
     _ = config^
 
 

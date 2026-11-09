@@ -122,7 +122,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   chosen for clients that list v1 first. Under heavy loss a handshake also recovers
   sooner: a probe carries the flight in two datagrams, and a client's packet that shows
   it is still waiting brings the flight again at once, twice at most (RFC 9002 6.2.3,
-  6.2.4).
+  6.2.4); and a probe after the handshake carries the stream data still unacknowledged
+  (the oldest two packets'), not a PING alone, so a lost response goes again at each
+  timeout.
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per

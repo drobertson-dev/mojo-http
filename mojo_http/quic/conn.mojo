@@ -1500,6 +1500,34 @@ struct QuicConn(Movable):
                 if self.recovery.probe_space != APP_SPACE:
                     self._crypto_again()
                     self.probe_again = 1
+                else:
+                    self._streams_again()
+
+    def _streams_again(mut self):
+        """An application probe carries what the oldest two packets still unacknowledged
+        carried of the streams, not a PING alone (RFC 9002 6.2.4). After a PING, a lost
+        response waits for the PING's acknowledgment and then loss detection, and under
+        loss the response's every copy can go while the small PINGs get through, past the
+        client's patience; this way each timeout sends it again."""
+        var packets = 0
+        for i in range(len(self.recovery.spaces[APP_SPACE].sent)):
+            if packets == 2:
+                return
+            var p = self.recovery.spaces[APP_SPACE].sent[i]
+            var carried = False
+            var k = 0
+            while k + 3 < p.item_n:
+                var kind = self.recovery.item(APP_SPACE, p.item_at + k)
+                if kind == _ITEM_STREAM or kind == _ITEM_STREAM_FIN:
+                    var j = self.find_stream(self.recovery.item(APP_SPACE, p.item_at + k + 1))
+                    if j >= 0:
+                        var off = self.recovery.item(APP_SPACE, p.item_at + k + 2)
+                        var n = self.recovery.item(APP_SPACE, p.item_at + k + 3)
+                        self.streams[j].send.on_lost(off, n, kind == _ITEM_STREAM_FIN)
+                        carried = True
+                k += 4
+            if carried:
+                packets += 1
 
     def _client_waiting(mut self):
         """The client sent an Initial or Handshake packet that brought nothing new: its
