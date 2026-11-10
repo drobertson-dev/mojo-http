@@ -128,7 +128,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   it is still waiting brings the flight again at once, twice at most (RFC 9002 6.2.3,
   6.2.4); and a probe after the handshake carries the stream data still unacknowledged
   (the oldest two packets'), not a PING alone, so a lost response goes again at each
-  timeout.
+  timeout. 1-RTT packets that come before the client's Finished are kept, unread and
+  unacknowledged, and read once it comes.
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per

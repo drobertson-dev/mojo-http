@@ -198,13 +198,17 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
   byte against RFC 9001's Appendix A), coalesced packets, packet numbers in
   their spaces, duplicates dropped, a client's first Initial only in a
   datagram of 1200 bytes or more. QUIC v1 and v2 (RFC 9369); a datagram that large
-  in another version gets a Version Negotiation packet. A client that says it would
-  take v2 (RFC 9368's `version_information`) gets it, whichever it started in.
+  in another version gets a Version Negotiation packet. A client that would rather
+  have v2 than v1 (it lists v2 first in RFC 9368's `version_information`) gets it,
+  whichever it started in.
 - **The handshake:** this server's TLS 1.3 over QUIC (no records, no
   ChangeCipherSpec or KeyUpdate; ALPN and the client's transport parameters
   required), its keys installed level by level, HANDSHAKE_DONE; Initial
   keys dropped at the first Handshake packet, Handshake keys once
-  confirmed.
+  confirmed. A client's 1-RTT packets aren't read before its Finished (RFC 9001
+  5.7): acknowledged, they would tell it the handshake was confirmed (4.1.2), and
+  a lost Finished would never come again. Up to four are kept, unacknowledged, and
+  read once the Finished comes, so a request sent with a lost Finished isn't lost too.
 - **Key updates (RFC 9001 6):** a client's are followed (the next phase's
   keys are ready before its first packet in it; the previous phase's open
   packets reordered across the update for three PTOs). The server makes its
@@ -212,7 +216,9 @@ included; unit tests for QPACK (RFC 9204 B.1) and the framing.
   once the client has acknowledged a packet of the current phase.
 - **Recovery (RFC 9002):** RTT estimation, loss by packet and time
   threshold, probe timeouts with backoff, NewReno congestion control with
-  persistent congestion; lost frames are resent, not packets.
+  persistent congestion; lost frames are resent, not packets. A probe during
+  the handshake carries every CRYPTO byte not yet acknowledged, at both levels;
+  after it, a probe with nothing new to carry is a PING.
 - **Streams:** reassembled in order within the flow control limits we set,
   which move on as the application reads; ours kept until acknowledged;
   RESET_STREAM both ways (a stream reset stays until its RESET_STREAM is
@@ -299,6 +305,34 @@ new ports during a transfer, with one worker and with four on one port, one that
 with a new connection ID, Version Negotiation, stateless reset and ECN marks both ways),
 and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
 tokens).
+
+**The QUIC Interop Runner** (quic-interop/quic-interop-runner, run on the bench box with
+the image in `tests/quic/interop`), our server against six clients. The first run
+(2026-11-09) found five faults, all fixed: Initial keys kept when a token had proven the
+address; timeout probes during the handshake that were PINGs where the lost flight
+should go again; 1-RTT packets read and acknowledged before the client's Finished; v2
+chosen for clients that list v1 first; and, after the handshake, probes that were PINGs
+where an unacknowledged response should go again. At `806d10b`:
+
+| Client | Passed | Unsupported by the client | Failed |
+|---|---|---|---|
+| ngtcp2, neqo, aioquic | H DC LR C20 M S R 3 B U A L1 L2 C1 C2 6 V2 BP BA | Z E CM | none |
+| quiche | H DC LR M S R 3 B A L1 L2 C1 C2 6 BP BA | C20 Z U E V2 CM | none |
+| picoquic | H DC LR C20 M S R 3 B U A L2 C1 C2 6 V2 BP BA | Z E CM | L1 |
+| quic-go | H DC LR C20 M S R 3 B U A L2 C2 6 BP BA | Z E V2 CM | L1 C1 |
+
+(The runner's names: H handshake, DC transfer, LR longrtt, C20 chacha20, M multiplexing,
+S retry, R resumption, 3 http3, B blackhole, U keyupdate, A amplificationlimit, L1/L2
+handshake/transfer loss, C1/C2 handshake/transfer corruption, 6 ipv6, V2 QUIC v2, BP/BA
+rebind-port/rebind-addr, Z 0-RTT, E ECN, CM connectionmigration.) The remaining failures
+were the response lost every time at 30% loss while PINGs got through, fixed in `26da02b`.
+The four loss and corruption tests again with that (50 connections each, 30% of packets
+lost or corrupted, so a run can differ from the next): neqo, picoquic and aioquic passed
+all four; quic-go, ngtcp2 and quiche one connection short in one test each (quic-go L1,
+ngtcp2 L1, quiche C1). One of those showed a request sent with a lost Finished, read by
+nobody: such packets are now kept until the Finished comes.
+quiche's client keeps a file open per request: its container needs more than 1,024
+descriptors for multiplexing.
 
 ## TLS 1.3 (RFC 8446), server side
 

@@ -182,6 +182,8 @@ comptime STATE_DRAINING = 3
 comptime STATE_CLOSED = 4
 
 # What a sent packet carried that matters if it's lost (four Ints each).
+comptime _EARLY_APP = 4
+"""1-RTT packets kept that came before the client's Finished (`QuicConn.early_app`)."""
 comptime _EARLY_RESENDS = 2
 """How many times a connection's flight goes again because the client showed it was
 still waiting (`QuicConn._client_waiting`)."""
@@ -561,6 +563,9 @@ struct QuicConn(Movable):
     arrived (`_EARLY_RESENDS` at most)."""
     var crypto_progress: Bool
     """The packet being read brought handshake bytes we hadn't had."""
+    var early_app: List[List[UInt8]]
+    """1-RTT packets that came before the client's Finished, unread and unacknowledged,
+    to read once it comes (`_EARLY_APP` at most)."""
     var local_cids: List[_LocalCid]
     var next_local_seq: Int
     var cids_gone: List[_LocalCid]
@@ -726,6 +731,7 @@ struct QuicConn(Movable):
         self.probe_again = 0
         self.early_resends = 0
         self.crypto_progress = False
+        self.early_app = List[List[UInt8]]()
         self.local_cids = List[_LocalCid]()
         self.local_cids.append(_LocalCid(0, scid.copy(), reset_token.copy(), False))
         self.next_local_seq = 1
@@ -855,10 +861,19 @@ struct QuicConn(Movable):
             if not self.rx[level].ready():
                 continue  # keys not there yet, or already dropped
             if level == QUIC_APP and not self.handshake_done:
-                # Not before the client's Finished (RFC 9001 5.7). Acknowledged, a 1-RTT
-                # packet tells the client the handshake is confirmed (4.1.2): if its
-                # Finished was lost, it would never send it again. It sends these again.
-                continue
+                # Not read before the client's Finished (RFC 9001 5.7): acknowledged, a
+                # 1-RTT packet tells the client the handshake is confirmed (4.1.2), and a
+                # lost Finished would never come again. A few are kept, to read once the
+                # Finished comes: a request that came with a lost Finished isn't lost too.
+                if len(self.early_app) < _EARLY_APP:
+                    var copy = List[UInt8](length=data + n - packet, fill=0)
+                    unsafe_memcpy(
+                        dest=copy.unsafe_ptr(),
+                        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=packet),
+                        count=len(copy),
+                    )
+                    self.early_app.append(copy^)
+                continue  # a short header packet runs to the datagram's end
             var pn = 0
             var header_len = 0
             var largest = self.recovery.spaces[_space(level)].received.highest()
@@ -903,6 +918,11 @@ struct QuicConn(Movable):
                 self.ack_deadline = now + (0 if ecn == _CE else ACK_DELAY_NS)
             if self.state >= STATE_CLOSING:
                 return
+        if self.handshake_done and len(self.early_app) > 0:
+            var early = List[List[UInt8]]()
+            swap(early, self.early_app)
+            for i in range(len(early)):
+                self.on_datagram(Int(early[i].unsafe_ptr()), len(early[i]), Int(self.peer.unsafe_ptr()), now)
 
     def _open_app(mut self, packet: Int, end: Int, pn_offset: Int, largest: Int, mut pn: Int, mut header_len: Int, now: Int) -> Int:
         """A 1-RTT packet opened under the keys its key phase bit names

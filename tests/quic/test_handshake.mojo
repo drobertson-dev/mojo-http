@@ -1,8 +1,8 @@
 # The handshake under loss and version choice (mojo_http/quic/conn.mojo): a timeout
 # probe during the handshake sends the lost flight again, in two datagrams, rather than
 # a PING; so does a client's packet that shows it's still waiting, twice at most; a
-# 1-RTT packet before the client's Finished goes unread and unacknowledged; and a client
-# that lists v1 before v2 gets v1.
+# 1-RTT packet before the client's Finished goes unread and unacknowledged until it comes;
+# and a client that lists v1 before v2 gets v1.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -155,11 +155,13 @@ def test_nothing_1rtt_is_read_before_the_finished() raises:
     var early = _one_rtt(keys, id, 0)
     c.on_datagram(Int(early.unsafe_ptr()), len(early), Int(peer.unsafe_ptr()), 1000)
     assert_true(c.recovery.spaces[APP_SPACE].received.is_empty())
-    # The Finished came: the same packet, sent again, is read.
+    # The Finished came: what comes now is read, and so is the packet kept from before.
     c.handshake_done = True
     var again = _one_rtt(keys, id, 1)
     c.on_datagram(Int(again.unsafe_ptr()), len(again), Int(peer.unsafe_ptr()), 2000)
-    assert_false(c.recovery.spaces[APP_SPACE].received.is_empty())
+    assert_true(c.recovery.spaces[APP_SPACE].received.contains(1))
+    assert_true(c.recovery.spaces[APP_SPACE].received.contains(0))
+    assert_equal(len(c.early_app), 0)
     _ = early^
     _ = again^
     _ = peer^
