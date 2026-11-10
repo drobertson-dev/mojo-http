@@ -2012,3 +2012,30 @@ against the commit before, in a stretch where the box ran slow (server cores at 
 
 The rates moved with the box more than with the change. The timer queue then got a
 running count, so asking whether it's empty no longer adds up its lanes.
+
+## HTTP/2: where json-h2c's memory goes (2026-11-10)
+
+json-h2c is level with plod at 1,024 connections and 94 to 95% at 4,096, with the same
+instructions a request, 6 to 7% more cycles and about 900 MiB against plod's 190. Three
+guesses failed first (output gathered to 32 KiB, response buffers handed back at a
+stream's close, 512-byte stream inputs: worse or no change). Measuring did better: a
+cgroup sample put it in our own anonymous memory, not the kernel's sockets, and
+`bench/tools/alloc_census.c` got a live mode (`ALLOC_CENSUS_LIVE=1`: each snapshot adds
+what's live by size class) with size-bounded, sampled stack traces. One worker under
+h2load with json-h2c's requests, 256 connections, 32 streams each: about 30 MB live of
+the 83 MB it grew, the rest the allocator keeping what 128 KiB output batches churned
+(65,000 in six seconds); the largest live items a 20 KiB slot table every connection
+made for 128 streams, and a read buffer doubled to 32 KiB because each read reserved a
+whole frame's room behind a partial one.
+
+The slot table now starts at 16 and doubles as streams open, and an HTTP/2 read asks for
+what io_uring has received. One worker: 61 to 49 MB at 256 connections, 110 to 87 MB at
+1,024. On the box, two rounds:
+
+| Profile | Rate | Peak memory |
+|---|---|---|
+| json-h2c, 4,096 | +0.2, -1.0% | 905 to 785, 926 to 774 MiB |
+| json-h2c, 1,024 | +0.3% (round 2 unsaturated) | 402 to 326, 412 to 311 MiB |
+| static-h2, baseline-h2c, unary-grpc | even within the box's noise | |
+
+The cycles at 4,096 don't move with it, so that gap is something else.

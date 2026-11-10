@@ -13,9 +13,14 @@
  * so the script can take the difference across N requests in one process,
  * the connection's setup excluded. With ALLOC_CENSUS_TRACE=N set, every
  * kgen allocation of N bytes or more after the first snapshot prints its
- * stack to stderr: where the remaining ones come from. Requested sizes are
- * counted, not what the allocator rounds them to, and nothing about peak or
- * live memory.
+ * stack to stderr: where the remaining ones come from (ALLOC_CENSUS_TRACE_MAX
+ * bounds the sizes, ALLOC_CENSUS_TRACE_EVERY=K prints one in K). Requested
+ * sizes are counted, not what the allocator rounds them to.
+ *
+ * ALLOC_CENSUS_LIVE=1 (Linux) also keeps every live kgen allocation's size in
+ * a table, and each snapshot then adds what's live by size class (powers of
+ * two): where memory sits under load. A lock serializes the table: find
+ * memory with it, never time anything.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -34,8 +39,61 @@ static _Atomic uint64_t kgen_calls, kgen_bytes, kgen_frees, libc_calls, libc_byt
 static _Atomic uint64_t kgen_small, kgen_mid, kgen_large; /* <= 256, <= 4096, more */
 
 static _Atomic int tracing;
-static size_t trace_min = (size_t)-1;
+static size_t trace_min = (size_t)-1, trace_max = (size_t)-1;
+static uint64_t trace_every = 1;
+static _Atomic uint64_t trace_seen;
 static _Thread_local int in_trace;
+
+/* Live allocations (ALLOC_CENSUS_LIVE): address -> size, open addressing. */
+#define LIVE_SLOTS (1u << 22)
+#define LIVE_CLASSES 48
+static int live_on;
+static atomic_flag live_lock = ATOMIC_FLAG_INIT;
+static uintptr_t *live_key;
+static size_t *live_size;
+static uint64_t live_count[LIVE_CLASSES], live_bytes[LIVE_CLASSES];
+static int size_class(size_t n) {
+    int c = 0;
+    while (c < LIVE_CLASSES - 1 && ((size_t)1 << c) < n) c++;
+    return c;
+}
+static void live_add(void *p, size_t n) {
+    if (!live_on || !p) return;
+    while (atomic_flag_test_and_set_explicit(&live_lock, memory_order_acquire)) {}
+    size_t i = ((uintptr_t)p >> 4) & (LIVE_SLOTS - 1);
+    while (live_key[i] != 0 && live_key[i] != (uintptr_t)p) i = (i + 1) & (LIVE_SLOTS - 1);
+    live_key[i] = (uintptr_t)p;
+    live_size[i] = n;
+    int c = size_class(n);
+    live_count[c] += 1;
+    live_bytes[c] += n;
+    atomic_flag_clear_explicit(&live_lock, memory_order_release);
+}
+static void live_remove(void *p) {
+    if (!live_on || !p) return;
+    while (atomic_flag_test_and_set_explicit(&live_lock, memory_order_acquire)) {}
+    size_t i = ((uintptr_t)p >> 4) & (LIVE_SLOTS - 1);
+    while (live_key[i] != 0 && live_key[i] != (uintptr_t)p) i = (i + 1) & (LIVE_SLOTS - 1);
+    if (live_key[i] == (uintptr_t)p) {
+        int c = size_class(live_size[i]);
+        live_count[c] -= 1;
+        live_bytes[c] -= live_size[i];
+        /* Backward-shift deletion keeps every probe chain unbroken. */
+        size_t j = i;
+        for (;;) {
+            j = (j + 1) & (LIVE_SLOTS - 1);
+            if (live_key[j] == 0) break;
+            size_t home = (live_key[j] >> 4) & (LIVE_SLOTS - 1);
+            if ((j > i && (home <= i || home > j)) || (j < i && (home <= i && home > j))) {
+                live_key[i] = live_key[j];
+                live_size[i] = live_size[j];
+                i = j;
+            }
+        }
+        live_key[i] = 0;
+    }
+    atomic_flag_clear_explicit(&live_lock, memory_order_release);
+}
 
 struct walk {
     void **frames;
@@ -49,7 +107,8 @@ static _Unwind_Reason_Code walk_step(struct _Unwind_Context *ctx, void *arg) {
 }
 
 static void kgen_trace(size_t size) {
-    if (!atomic_load_explicit(&tracing, memory_order_relaxed) || size < trace_min || in_trace) return;
+    if (!atomic_load_explicit(&tracing, memory_order_relaxed) || size < trace_min || size > trace_max || in_trace) return;
+    if (atomic_fetch_add_explicit(&trace_seen, 1, memory_order_relaxed) % trace_every != 0) return;
     in_trace = 1;
     char line[64];
     int n = snprintf(line, sizeof line, "== alloc_census: %zu bytes\n", size);
@@ -98,12 +157,37 @@ static void snapshot(int sig) {
     if (fd < 0) return;
     ssize_t w = write(fd, line, (size_t)n);
     (void)w;
+    if (live_on) {
+        /* What's live, by size class: {"live": [[up to, count, bytes], ...]}. */
+        char big[4096];
+        int m = snprintf(big, sizeof big, "{\"live\":[");
+        int first = 1;
+        for (int c = 0; c < LIVE_CLASSES && m < (int)sizeof big - 80; c++) {
+            if (live_bytes[c] == 0) continue;
+            m += snprintf(big + m, sizeof big - (size_t)m, "%s[%llu,%llu,%llu]", first ? "" : ",",
+                          (unsigned long long)((size_t)1 << c), (unsigned long long)live_count[c],
+                          (unsigned long long)live_bytes[c]);
+            first = 0;
+        }
+        m += snprintf(big + m, sizeof big - (size_t)m, "]}\n");
+        w = write(fd, big, (size_t)m);
+    }
     close(fd);
 }
 
 __attribute__((constructor)) static void install(void) {
     const char *t = getenv("ALLOC_CENSUS_TRACE");
     if (t && *t) trace_min = (size_t)strtoull(t, NULL, 10);
+    const char *tm = getenv("ALLOC_CENSUS_TRACE_MAX");
+    if (tm && *tm) trace_max = (size_t)strtoull(tm, NULL, 10);
+    const char *te = getenv("ALLOC_CENSUS_TRACE_EVERY");
+    if (te && *te && strtoull(te, NULL, 10) > 0) trace_every = strtoull(te, NULL, 10);
+    const char *lv = getenv("ALLOC_CENSUS_LIVE");
+    if (lv && *lv == '1') {
+        live_key = calloc(LIVE_SLOTS, sizeof *live_key);
+        live_size = calloc(LIVE_SLOTS, sizeof *live_size);
+        live_on = live_key != NULL && live_size != NULL;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = snapshot;
@@ -156,11 +240,14 @@ static void resolve(void) {
 void *KGEN_CompilerRT_AlignedAlloc(size_t alignment, size_t size) {
     resolve();
     kgen_record(size);
-    return real_alloc(alignment, size);
+    void *p = real_alloc(alignment, size);
+    live_add(p, size);
+    return p;
 }
 void KGEN_CompilerRT_AlignedFree(void *p) {
     resolve();
     atomic_fetch_add_explicit(&kgen_frees, 1, memory_order_relaxed);
+    live_remove(p);
     real_free(p);
 }
 #endif

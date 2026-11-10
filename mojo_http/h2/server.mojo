@@ -167,6 +167,9 @@ comptime MAX_STREAMS = 100
 """SETTINGS_MAX_CONCURRENT_STREAMS."""
 comptime _SLOTS = 128
 """Stream slots: a reset stream keeps its slot until its producer returns."""
+comptime _SLOTS_START = 16
+"""Slots a connection has room for at first, doubled as it opens more streams at once:
+all _SLOTS were 20 KiB a connection."""
 comptime _CONN_WINDOW = 1 << 24
 """Connection receive window; replenished as DATA arrives (memory is bounded
 per stream and by the body budget instead)."""
@@ -294,9 +297,10 @@ struct H2(Movable):
     var tables: Int
     var dec: HpackDecoder
     var slots: List[_Slot]
-    """Room for _SLOTS, reached by address (`_slot`). A connection with few
-    streams never touches most of it, so that memory stays unmapped until
-    `_open_slot` first uses a slot: `fresh` counts how far that has got."""
+    """The slots used so far and room for more, reached by address (`_slot`): `fresh`
+    counts how far that has got. Room for _SLOTS_START at first, doubled by
+    `_open_slot` up to _SLOTS (memory the allocator reuses is resident however little
+    of it a connection touches)."""
     var fresh: Int
     var active: List[Int]
     """Slot indices in use, in arrival order; freed slots are swept out."""
@@ -406,7 +410,7 @@ struct H2(Movable):
         self.ex = ex
         self.tables = tables
         self.dec = HpackDecoder()
-        self.slots = List[_Slot](unsafe_uninit_length=_SLOTS)
+        self.slots = List[_Slot](unsafe_uninit_length=_SLOTS_START)
         self.fresh = 0
         self.active = List[Int]()
         self.dirty = False
@@ -679,6 +683,19 @@ def _sweep(h: H2Ptr):
     h[].dirty = False
 
 
+def _grow_slots(h: H2Ptr):
+    """Room for twice the slots, up to _SLOTS. The slots move: nothing holds one's
+    address across `_open_slot`, the only caller."""
+    var n = len(h[].slots)
+    var bigger = List[_Slot](unsafe_uninit_length=min(2 * n, _SLOTS))
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(bigger.unsafe_ptr())),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(h[].slots.unsafe_ptr())),
+        count=n * size_of[_Slot](),
+    )
+    h[].slots = bigger^
+
+
 def _open_slot(h: H2Ptr, sid: Int) -> Int:
     """A slot and context for a new stream (counted as open), or -1."""
     _sweep(h)
@@ -688,6 +705,8 @@ def _open_slot(h: H2Ptr, sid: Int) -> Int:
     if len(h[].free_slots) > 0:
         i = h[].free_slots.pop()
     else:
+        if h[].fresh == len(h[].slots):
+            _grow_slots(h)
         i = h[].fresh
         h[].fresh += 1
     var s = _slot(h, i)
@@ -1892,7 +1911,14 @@ def _can_read(h: H2Ptr) -> Bool:
 
 def _recv(h: H2Ptr) -> Int:
     var c = _c(h)
-    c[].inbuf.reserve(FRAME_HEADER + DEFAULT_MAX_FRAME)
+    # Room for what the transport has in hand, when it can say (io_uring): a frame's
+    # worth reserved behind part of a frame doubled every busy connection's buffer to
+    # 32 KiB for the few hundred bytes a batch of requests is.
+    var room = FRAME_HEADER + DEFAULT_MAX_FRAME
+    var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+    if queued >= 0:
+        room = min(room, max(queued, 512))  # never 0: a read of 0 is the end
+    c[].inbuf.reserve(room)
     var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
         c[].inbuf.commit(n)

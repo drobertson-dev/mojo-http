@@ -71,6 +71,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   for WebSockets.
 - HPACK with response fields indexed in the dynamic table.
 - Flow control and streamed responses.
+- A connection's stream slots start at 16 and double as streams open, and a read asks
+  for what io_uring has received: json-h2c's memory -13 to -25%.
 - Abuse limits and a GOAWAY drain.
 - h2spec: 146 of 146 cases over TLS.
 - Response trailers (`Response.trailer`), on HTTP/2 and HTTP/3 and in
