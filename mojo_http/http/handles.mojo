@@ -307,6 +307,14 @@ struct Request(TrivialRegisterPassable):
     def _c(self) -> Int:
         return _live(self._h, self._g)
 
+    def _executor(self) -> Int:
+        """The address of its worker's executor, from its connection: what the runtime's
+        `current_executor` finds through a thread-specific lookup. 0 once it's over."""
+        var a = self._c()
+        if a == 0:
+            return 0
+        return _ctx(_conn(a)[].ctx)[].executor
+
     def method(self) -> StringSpan[ImmUntrackedOrigin]:
         var a = self._c()
         if a == 0:

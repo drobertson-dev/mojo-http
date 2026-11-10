@@ -342,6 +342,8 @@ struct RequestHead(Movable):
     var chunked: Bool
     var keep_alive: Bool
     var expect_continue: Bool
+    var upgrade_field: Bool
+    """An Upgrade field came: `websocket.is_upgrade` looks no further without one."""
 
     def __init__(out self):
         self.method_off = 0
@@ -356,6 +358,7 @@ struct RequestHead(Movable):
         self.chunked = False
         self.keep_alive = True
         self.expect_continue = False
+        self.upgrade_field = False
 
     def reset(mut self):
         self.method_off = 0
@@ -370,6 +373,7 @@ struct RequestHead(Movable):
         self.chunked = False
         self.keep_alive = True
         self.expect_continue = False
+        self.upgrade_field = False
 
     @always_inline
     def header_count(self) -> Int:
@@ -569,6 +573,8 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
                 conn_close = True
             if _has_token(p, v_off, v_len, "keep-alive"):
                 conn_keep_alive = True
+        elif name_len == 7 and eq_ignore_case(p + n0, name_len, "upgrade"):
+            h.upgrade_field = True
         elif name_len == 6 and eq_ignore_case(p + n0, name_len, "expect"):
             if eq_ignore_case(p + v_off, v_len, "100-continue"):
                 h.expect_continue = True

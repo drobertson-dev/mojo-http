@@ -47,7 +47,7 @@ modified in a waiting loop used after it, and helper coroutines only as
 """
 
 from mojo_http.runtime import spawn
-from mojo_http.runtime.executor import RawTask
+from mojo_http.runtime.executor import RawTask, exec_at
 
 from .server import Handler, Request, Response
 
@@ -63,7 +63,12 @@ time, that spawns the handler's task."""
 
 
 def _spawn_handler[h: AsyncHandler](req: Request, res: Response) -> RawTask:
-    return spawn(h(req, res)).into_raw()
+    """On the request's own worker, found from its connection rather than by the
+    thread's lookup (`spawn`'s)."""
+    var ex = req._executor()
+    if ex == 0:
+        return spawn(h(req, res)).into_raw()
+    return exec_at(ex)[].spawn(h(req, res)).into_raw()
 
 
 def _no_spawn(req: Request, res: Response) -> RawTask:

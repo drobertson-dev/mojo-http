@@ -349,6 +349,8 @@ def is_upgrade(req: Request) -> Bool:
     var a = _live(req._h, req._g)
     if a != 0 and _tunnel(_conn(a)):
         return _conn(a)[].ext_connect == EXT_WEBSOCKET
+    if a == 0 or not _conn(a)[].head.upgrade_field:
+        return False  # most requests: no Upgrade field to look through the fields for
     var m = req.method()
     return (
         req.version_minor() == 1

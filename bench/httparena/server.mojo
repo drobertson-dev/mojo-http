@@ -30,7 +30,6 @@ from mojo_http.http import WS_TEXT, Compress, Request, Response, Router, ServerC
 from mojo_http.http.upstream import Upstream, UpstreamConfig
 from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.redis import Cmd, Redis, Reply
-from mojo_http.runtime import sleep_ms
 from mojo_http.template import Template, TextRef
 from std.builtin.sort import sort
 
@@ -132,7 +131,7 @@ __async def delay(req: Request, res: Response) -> Int:
         res.text("bad delay\n")
         return 0
     if ms > 0:
-        _ = __await sleep_ms(ms)
+        _ = __await req.context().sleep_ms(ms)  # on the request's worker, cancelled with it
     res.header("Content-Type", "text/plain")
     res.text(ms)
     return 0

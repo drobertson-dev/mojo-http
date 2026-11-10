@@ -1984,3 +1984,31 @@ disagree by as much as 12 points on json-h2c, echo-ws and static-h2 (round 1 low
 three, in the same stretch of the run), so those three are less settled than the table
 makes them look. baseline-h3 moved most: the stream table and QPACK took 40% of its
 instructions a request, and its load generator now holds it near aegon.
+
+## Async: exact counts, and the timers (2026-11-10)
+
+Callgrind on async's shape (`GET /delay/1`, 64 connections, the epoll path): 7,254
+instructions a request in our code. The timer heap's sift-down took 672 of them: each
+sleep went into one heap with every connection's read timeout, nearly all stale, and
+came out past them. Allocating and freeing the handler's task took about 1,000, the
+runtime's global lookup for the current executor (Mojo has no thread-locals: a named
+`_Global`, then `pthread_getspecific`) 430, between `spawn` and the handler's
+`sleep_ms`, and the WebSocket check that every request with a task got 305.
+
+Timers that come in deadline order (one duration's: the read timeouts, a handler's
+fixed sleep) now go in FIFO lanes beside the heap, O(1) a push and a pop. The handler's
+task is spawned on its request's own executor, the entry sleeps through
+`req.context().sleep_ms` (the request's worker, and cancelled with it), and the parser
+notes an Upgrade field so the WebSocket check stops at once without one. Four rounds
+against the commit before, in a stretch where the box ran slow (server cores at 53 to
+54 Gcycles/s of about 59; containerd had used six hours of CPU):
+
+| Profile | App instructions/req | Cycles/req, four rounds |
+|---|---|---|
+| async | 8,290 to 7,376; 8,285 to 7,432; 8,287 to 7,331; 8,198 to 7,411 | -1.1, +0.9, -4.6, 0.0% |
+| baseline | +16, +96, +67, +160 | -3.2, 0.0, -0.5, +1.8% |
+| limited-conn | +2% | +5.4, 0.0, -3.6, +0.8% |
+| echo-ws, two rounds | -9, +1% | -4.6, -0.1% |
+
+The rates moved with the box more than with the change. The timer queue then got a
+running count, so asking whether it's empty no longer adds up its lanes.
