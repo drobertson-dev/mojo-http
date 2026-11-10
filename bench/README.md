@@ -1949,3 +1949,38 @@ masks they used (tests/http/test_parser.mojo checks every byte): `target_valid` 
 | pipelined | +2.3, 0.0% | 3,296 to 3,058; 3,280 to 3,048 |
 | limited-conn | +0.1, 0.0% | 7,687 to 7,231; 7,680 to 7,230 |
 | latency-1m | CPU a request 11.56 to 11.56, 11.72 to 11.60 us | 8,057 to 7,575; 8,060 to 7,564 |
+
+### Standings at `0c5ee87`
+
+The same 20 profiles and rivals as at `a05bee3`, each a back-to-back pair over every
+connection count the board scores, two rounds (ours as a percentage of the rival; the
+mean over connection counts, then over rounds):
+
+| Profile | Rival | Round 1 | Round 2 | Mean | At `a05bee3` |
+|---|---|---|---|---|---|
+| async-db | plod | 117.4 | 125.2 | **121.3** | 115.1 |
+| fortunes | dusty | 114.6 | 108.2 | **111.4** | 108.7 |
+| baseline-h2 | viltrum | 113.9 | 107.9 | **110.9** | 108.5 |
+| static-h3 | fib | 105.0 | 116.3 | **110.6** | 101.4 |
+| echo-ws-pipeline | viltrum | 111.9 | 107.2 | **109.5** | 103.7 |
+| baseline-h2c | viltrum | 109.1 | 108.8 | **108.9** | 109.8 |
+| echo-ws-limited | viltrum | 113.9 | 99.6 | **106.7** | 98.9 |
+| json-comp, raw requests | viltrum | 104.5 | 102.4 | **103.5** | 103.3 |
+| pipelined | plod | 100.9 | 103.4 | **102.2** | 98.8 |
+| static-tls | fib | 99.8 | 100.6 | **100.2** | 100.4 |
+| json-tls | plod | 101.5 | 97.9 | 99.7 | 101.3 |
+| baseline-h3 | aegon | 101.1 | 97.7 | 99.4 | 94.2 |
+| limited-conn | viltrum | 98.8 | 99.6 | 99.2 | 99.6 |
+| unary-grpc-tls | aegon | 96.6 | 98.3 | 97.5 | 98.8 |
+| baseline | aegon | 96.6 | 96.2 | 96.4 | 95.0 |
+| unary-grpc | aegon | 95.6 | 96.9 | 96.2 | 97.8 |
+| echo-ws | aegon | 88.7 | 97.3 | 93.0 | 96.9 |
+| static-h2 | fib | 88.6 | 96.4 | 92.5 | 95.7 |
+| async | viltrum | 92.5 | 91.7 | 92.1 | 88.4 |
+| json-h2c | plod | 81.9 | 93.5 | 87.7 | 87.0 |
+
+Ten ahead or level and three within 1%, where `a05bee3` had nine and four. The rounds
+disagree by as much as 12 points on json-h2c, echo-ws and static-h2 (round 1 low on all
+three, in the same stretch of the run), so those three are less settled than the table
+makes them look. baseline-h3 moved most: the stream table and QPACK took 40% of its
+instructions a request, and its load generator now holds it near aegon.
