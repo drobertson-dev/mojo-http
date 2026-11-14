@@ -13,10 +13,12 @@ bodies are recognised as stale instead of being cleared.
 
 Each block of up to _BLOCK_SYMBOLS symbols is coded the cheapest of three
 ways: stored, with the fixed Huffman code, or with a dynamic code built
-from its own frequencies. Levels up to 3 keep that dynamic code for the next
-block when it still fits: building one was nearly half the time on small JSON
-bodies, and bodies of a kind want nearly the same code (47% less time for 0.5%
-more bytes, on HttpArena's). Code lengths are limited to 15 bits (7 for the
+from its own frequencies. Levels up to 3 keep that dynamic code for the body's
+next block when it still fits. Never for another body's: the code goes out in the
+block header, so a code made from one response's bytes would show the next
+response's reader which bytes that one held (it once did, for +9 to +13% on
+json-comp). Building a code is instead kept cheap: about 1.8 us on a JSON body of a
+few KB, a fifth of its time on an M1. Code lengths are limited to 15 bits (7 for the
 code-length code) by zlib's method: deepen the shallowest leaf for each
 pair that overflows, then give the longest codes to the rarest symbols."""
 
@@ -41,7 +43,7 @@ comptime _MAX_BASE = 1 << 30
 """Positions are kept as Int32: the tables restart before the base passes
 this."""
 comptime _REUSE_MAX_LEVEL = 3
-"""Levels up to this keep a dynamic tree from block to block when it still fits.
+"""Levels up to this keep a dynamic tree from block to block of a body when it still fits.
 Higher levels ask for the smallest output, and build one for each."""
 comptime _TREE_SLACK = 4
 """How far above the symbols' entropy a kept tree may go, in percent. A tree made for
@@ -124,22 +126,30 @@ struct _Bits:
 
 
 struct _Scratch(Movable):
-    """Room for building a Huffman code, reused for every block."""
+    """Room for building a Huffman code, reused for every block. After
+    `_build_lengths` or `_count_lengths`, `count` holds how many symbols have each
+    length, which `_build_codes` takes."""
 
     var keys: List[Int]
-    var weight: List[Int]
+    var leaf_weight: List[Int]
+    var node_weight: List[Int]
     var parent: List[Int]
     var depth: List[Int]
     var count: List[Int]
     var next: List[Int]
 
     def __init__(out self):
-        self.keys = List[Int](capacity=LITLEN_CODES)
-        self.weight = List[Int](length=2 * LITLEN_CODES, fill=0)
+        self.keys = List[Int](length=LITLEN_CODES, fill=0)
+        self.leaf_weight = List[Int](length=LITLEN_CODES + 2, fill=0)
+        self.node_weight = List[Int](length=LITLEN_CODES, fill=0)
         self.parent = List[Int](length=2 * LITLEN_CODES, fill=0)
         self.depth = List[Int](length=2 * LITLEN_CODES, fill=0)
         self.count = List[Int](length=_MAX_BITS + 2, fill=0)
         self.next = List[Int](length=_MAX_BITS + 2, fill=0)
+
+
+comptime _NO_NODE = Int.MAX // 4
+"""Heavier than any tree: what an empty queue offers."""
 
 
 def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int], mut sc: _Scratch):
@@ -147,64 +157,71 @@ def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int
     least two symbols must have a frequency."""
     var f = freq.unsafe_ptr()
     var l = lens.unsafe_ptr()
-    for s in range(nsym):
-        l[unsafe_offset=s] = 0
-    sc.keys.clear()
-    for s in range(nsym):
-        if f[unsafe_offset=s] > 0:
-            sc.keys.append((f[unsafe_offset=s] << 9) | s)
-    sort(sc.keys)
-    var m = len(sc.keys)
     var keys = sc.keys.unsafe_ptr()
-    var weight = sc.weight.unsafe_ptr()
+    var m = 0
+    for s in range(nsym):
+        # Written for every symbol, kept for those used: no branch to mispredict.
+        keys[unsafe_offset=m] = (f[unsafe_offset=s] << 9) | s
+        m += Int(f[unsafe_offset=s] > 0)
+        l[unsafe_offset=s] = 0
+    sort(Span(sc.keys)[0:m])
+    var leaf_weight = sc.leaf_weight.unsafe_ptr()
+    var node_weight = sc.node_weight.unsafe_ptr()
     var parent = sc.parent.unsafe_ptr()
     var depth = sc.depth.unsafe_ptr()
     var count = sc.count.unsafe_ptr()
-    # Two queues: the sorted leaves, then the internal nodes in the order
-    # they're made (their weights never decrease).
+    # Two queues: the sorted leaves (0 to m - 1), then the internal nodes in the
+    # order they're made (m on; their weights never decrease). Each step joins the two
+    # lightest, a leaf on a tie: two leaves, a leaf and a node, or two nodes. Which it
+    # is comes from the first two of each queue at once, as selects, not branches: each
+    # step waits on the one before, and which queue wins is random.
     for k in range(m):
-        weight[unsafe_offset=k] = keys[unsafe_offset=k] >> 9
+        leaf_weight[unsafe_offset=k] = keys[unsafe_offset=k] >> 9
+    leaf_weight[unsafe_offset=m] = _NO_NODE
+    leaf_weight[unsafe_offset=m + 1] = _NO_NODE
     var leaf = 0
-    var node = m
-    var made = m
-    for _ in range(m - 1):
-        var a: Int
-        if leaf < m and (node >= made or weight[unsafe_offset=leaf] <= weight[unsafe_offset=node]):
-            a = leaf
-            leaf += 1
-        else:
-            a = node
-            node += 1
-        var b: Int
-        if leaf < m and (node >= made or weight[unsafe_offset=leaf] <= weight[unsafe_offset=node]):
-            b = leaf
-            leaf += 1
-        else:
-            b = node
-            node += 1
-        weight[unsafe_offset=made] = weight[unsafe_offset=a] + weight[unsafe_offset=b]
-        parent[unsafe_offset=a] = made
-        parent[unsafe_offset=b] = made
-        made += 1
-    var root = made - 1
+    var node = 0
+    for j in range(m - 1):
+        node_weight[unsafe_offset=j] = _NO_NODE  # not made yet, so never chosen
+        node_weight[unsafe_offset=j + 1] = _NO_NODE
+        var l0 = leaf_weight[unsafe_offset=leaf]
+        var l1 = leaf_weight[unsafe_offset=leaf + 1]
+        var n0 = node_weight[unsafe_offset=node]
+        var n1 = node_weight[unsafe_offset=node + 1]
+        var leaf_first = l0 <= n0
+        var leaves = Int(leaf_first) + Int((l1 <= n0) if leaf_first else (l0 <= n1))
+        parent[unsafe_offset=leaf if leaves > 0 else m + node] = m + j
+        parent[unsafe_offset=leaf + 1 if leaves == 2 else m + node + 1 - leaves] = m + j
+        node_weight[unsafe_offset=j] = (l0 if leaves > 0 else n1) + (l1 if leaves == 2 else n0)
+        leaf += leaves
+        node += 2 - leaves
+    var root = 2 * m - 2
     depth[unsafe_offset=root] = 0
     var k = root - 1
     while k >= 0:
         depth[unsafe_offset=k] = depth[unsafe_offset=parent[unsafe_offset=k]] + 1
         k -= 1
-    for b in range(max_bits + 1):
+    for b in range(max_bits + 2):
         count[unsafe_offset=b] = 0
+    # The leaves' depths, counted a run at a time: sorted by weight, they come in long
+    # runs, and adding one at a time would have each add wait on the last.
+    var run_depth = depth[unsafe_offset=0]
+    var run = 0
     for i in range(m):
         var d = depth[unsafe_offset=i]
-        count[unsafe_offset=min(d, max_bits)] += 1
+        if d != run_depth:
+            count[unsafe_offset=min(run_depth, max_bits)] += run
+            run_depth = d
+            run = 0
+        run += 1
+    count[unsafe_offset=min(run_depth, max_bits)] += run
     # Every node past max_bits, the internal ones too, as zlib's gen_bitlen
     # counts them. Counting only the leaves under-corrects a tree that runs
     # two or more levels past max_bits, and the code comes out
     # over-subscribed: a stream no decoder takes.
     var overflow = 0
-    for k in range(made - 1):
-        if depth[unsafe_offset=k] > max_bits:
-            overflow += 1
+    for k in range(root):
+        overflow += Int(depth[unsafe_offset=k] > max_bits)
     while overflow > 0:
         var bits = max_bits - 1
         while count[unsafe_offset=bits] == 0:
@@ -223,20 +240,26 @@ def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int
         bits -= 1
 
 
+def _count_lengths(lens: List[Int], nsym: Int, max_bits: Int, mut sc: _Scratch):
+    """`sc.count` for lengths made some other way than `_build_lengths`."""
+    var count = sc.count.unsafe_ptr()
+    for b in range(max_bits + 2):
+        count[unsafe_offset=b] = 0
+    for s in range(nsym):
+        count[unsafe_offset=lens[s]] += 1
+    count[unsafe_offset=0] = 0
+
+
 def _build_codes(lens: List[Int], nsym: Int, max_bits: Int, mut codes: List[Int], mut sc: _Scratch):
-    """Canonical codes for `lens`, bit-reversed for LSB-first output."""
+    """Canonical codes for `lens`, bit-reversed for LSB-first output; `sc.count`
+    holds the lengths' counts."""
     var l = lens.unsafe_ptr()
     var c = codes.unsafe_ptr()
     var count = sc.count.unsafe_ptr()
     var next = sc.next.unsafe_ptr()
-    for b in range(max_bits + 2):
-        count[unsafe_offset=b] = 0
-    for s in range(nsym):
-        count[unsafe_offset=l[unsafe_offset=s]] += 1
-    count[unsafe_offset=0] = 0
     var code = 0
     for bits in range(1, max_bits + 1):
-        code = (code + count[unsafe_offset=bits - 1]) << 1
+        code = (code + (count[unsafe_offset=bits - 1] if bits > 1 else 0)) << 1
         next[unsafe_offset=bits] = code
     for s in range(nsym):
         var n = l[unsafe_offset=s]
@@ -262,8 +285,15 @@ struct Deflater(Movable):
     """Matches are closer than this: the window `compress` was given."""
     var sc: _Scratch
     var all_lens: List[Int]
+    """The literal/length code lengths, then the distance ones: the header codes them
+    as one sequence."""
     var runs: List[Int]
+    """That sequence run-length coded, its first `nruns`: each sym | (extra << 5)."""
+    var nruns: Int
     var cl_freq: List[Int]
+    var cl_tally: List[Int]
+    """Four sets of `cl_freq`, each run counted in one in turn, so that an add doesn't
+    wait on the one before (most runs are the same few symbols)."""
     var cl_len: List[Int]
     var cl_code: List[Int]
     var head: List[Int32]
@@ -286,11 +316,10 @@ struct Deflater(Movable):
     var dist_len: List[Int]
     var dist_code_: List[Int]
     var tree_ready: Bool
-    """The lengths above, and the header's fields below, make a dynamic tree that a
-    later block may use (`_tree_still_fits`). Building one is a good part of what a
-    small body costs, and bodies of one kind want nearly the same tree."""
-    var codes_ready: Bool
-    """And the codes from those lengths are made."""
+    """The lengths and codes above, and the header's fields below, make a dynamic tree
+    that a later block of the same body may use (`_tree_still_fits`). Never one of
+    another body: the tree goes out in the header, and would tell this body's reader
+    about that one."""
     var nlit: Int
     var ndist: Int
     var ncl: Int
@@ -308,7 +337,6 @@ struct Deflater(Movable):
         self.lazy = False
         self.good = _MAX_MATCH
         self.tree_ready = False
-        self.codes_ready = False
         self.nlit = 0
         self.ndist = 0
         self.ncl = 0
@@ -317,9 +345,11 @@ struct Deflater(Movable):
         self.max_insert = 0
         self.reach = WINDOW
         self.sc = _Scratch()
-        self.all_lens = List[Int](capacity=LITLEN_CODES + DIST_CODES)
-        self.runs = List[Int](capacity=LITLEN_CODES + DIST_CODES)
+        self.all_lens = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
+        self.runs = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
+        self.nruns = 0
         self.cl_freq = List[Int](length=CODELEN_CODES, fill=0)
+        self.cl_tally = List[Int](length=4 * CODELEN_CODES, fill=0)
         self.cl_len = List[Int](length=CODELEN_CODES, fill=0)
         self.cl_code = List[Int](length=CODELEN_CODES, fill=0)
         self.head = List[Int32](length=_HASH_SIZE, fill=0)
@@ -354,9 +384,11 @@ struct Deflater(Movable):
         for k in range(288):
             self.fixed_lit_len[k] = 8 if k < 144 else (9 if k < 256 else (7 if k < 280 else 8))
         self.fixed_lit_code = List[Int](length=288, fill=0)
+        _count_lengths(self.fixed_lit_len, 288, _MAX_BITS, self.sc)
         _build_codes(self.fixed_lit_len, 288, _MAX_BITS, self.fixed_lit_code, self.sc)
         var five = List[Int](length=DIST_CODES, fill=5)
         self.fixed_dist_code = List[Int](length=DIST_CODES, fill=0)
+        _count_lengths(five, DIST_CODES, _MAX_BITS, self.sc)
         _build_codes(five, DIST_CODES, _MAX_BITS, self.fixed_dist_code, self.sc)
         self.set_level(level)
 
@@ -452,6 +484,9 @@ struct Deflater(Movable):
         bytes, for a decoder with that window (permessage-deflate's
         server_max_window_bits)."""
         self.reach = 1 << max(8, min(window_bits, 15))
+        # A tree is made from its body's bytes, and goes out in the block header, so a
+        # tree kept from another body would tell this one's reader about that body.
+        self.tree_ready = False
         if n >= _MAX_BASE // 2:
             self._stored_only(src, n, out, final)
             return
@@ -681,25 +716,33 @@ struct Deflater(Movable):
         """The dynamic tree for the block's symbols, and its header: the code
         lengths, run-length coded."""
         _build_lengths(self.lit_freq, LITLEN_CODES, _MAX_BITS, self.lit_len, self.sc)
+        _build_codes(self.lit_len, LITLEN_CODES, _MAX_BITS, self.lit_code, self.sc)
         _build_lengths(self.dist_freq, DIST_CODES, _MAX_BITS, self.dist_len, self.sc)
+        _build_codes(self.dist_len, DIST_CODES, _MAX_BITS, self.dist_code_, self.sc)
         self.nlit = LITLEN_CODES
         while self.nlit > 257 and self.lit_len[self.nlit - 1] == 0:
             self.nlit -= 1
         self.ndist = DIST_CODES
         while self.ndist > 1 and self.dist_len[self.ndist - 1] == 0:
             self.ndist -= 1
-        self.all_lens.clear()
-        for s in range(self.nlit):
-            self.all_lens.append(self.lit_len[s])
-        for s in range(self.ndist):
-            self.all_lens.append(self.dist_len[s])
-        self.runs.clear()  # each sym | (extra << 5)
-        _run_lengths(self.all_lens, self.runs)
+        var all = self.all_lens.unsafe_ptr()
+        unsafe_memcpy(dest=all, src=self.lit_len.unsafe_ptr(), count=self.nlit)
+        unsafe_memcpy(dest=all.unsafe_offset(self.nlit), src=self.dist_len.unsafe_ptr(), count=self.ndist)
+        self.nruns = _run_lengths(self.all_lens, self.nlit + self.ndist, self.runs)
+        var tally = self.cl_tally.unsafe_ptr()
+        for k in range(4 * CODELEN_CODES):
+            tally[unsafe_offset=k] = 0
+        var runs = self.runs.unsafe_ptr()
+        for i in range(self.nruns):
+            tally[unsafe_offset=(i & 3) * CODELEN_CODES + (runs[unsafe_offset=i] & 31)] += 1
         for s in range(CODELEN_CODES):
-            self.cl_freq[s] = 0
+            self.cl_freq[s] = (
+                tally[unsafe_offset=s]
+                + tally[unsafe_offset=CODELEN_CODES + s]
+                + tally[unsafe_offset=2 * CODELEN_CODES + s]
+                + tally[unsafe_offset=3 * CODELEN_CODES + s]
+            )
             self.cl_len[s] = 0
-        for r in self.runs:
-            self.cl_freq[r & 31] += 1
         var cl_used = 0
         for s in range(CODELEN_CODES):
             if self.cl_freq[s] > 0:
@@ -711,6 +754,8 @@ struct Deflater(Movable):
                 if self.cl_freq[s] > 0:
                     self.cl_len[s] = 1
             self.cl_len[0 if self.cl_len[0] == 0 else 1] = 1
+            _count_lengths(self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.sc)
+        _build_codes(self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.cl_code, self.sc)
         self.ncl = CODELEN_CODES
         while self.ncl > 4 and self.cl_len[self.t.codelen_order[self.ncl - 1]] == 0:
             self.ncl -= 1
@@ -719,7 +764,6 @@ struct Deflater(Movable):
             self.header_bits += self.cl_freq[s] * self.cl_len[s]
         self.header_bits += self.cl_freq[16] * 2 + self.cl_freq[17] * 3 + self.cl_freq[18] * 7
         self.tree_ready = True
-        self.codes_ready = False
 
     def _write_tree_header(mut self, mut w: _Bits):
         w.put(self.nlit - 257, 5)
@@ -727,7 +771,8 @@ struct Deflater(Movable):
         w.put(self.ncl - 4, 4)
         for k in range(self.ncl):
             w.put(self.cl_len[self.t.codelen_order[k]], 3)
-        for r in self.runs:
+        for i in range(self.nruns):
+            var r = self.runs[i]
             var s = r & 31
             w.put(self.cl_code[s], self.cl_len[s])
             if s == 16:
@@ -800,11 +845,6 @@ struct Deflater(Movable):
             w.put(1, 2)
             self._symbols(w, self.fixed_lit_code, self.fixed_lit_len, self.fixed_dist_code, True)
             return
-        if not self.codes_ready:
-            _build_codes(self.lit_len, LITLEN_CODES, _MAX_BITS, self.lit_code, self.sc)
-            _build_codes(self.dist_len, DIST_CODES, _MAX_BITS, self.dist_code_, self.sc)
-            _build_codes(self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.cl_code, self.sc)
-            self.codes_ready = True
         w.put(last, 1)
         w.put(2, 2)
         self._write_tree_header(w)
@@ -851,34 +891,42 @@ def _sync_flush(mut w: _Bits):
     w.flush()
 
 
-def _run_lengths(lens: List[Int], mut runs: List[Int]):
-    """RFC 1951's code-length symbols for `lens`: 16 repeats the previous
-    length 3-6 times, 17 and 18 give 3-10 and 11-138 zeros."""
+def _run_lengths(lens: List[Int], n: Int, mut runs: List[Int]) -> Int:
+    """RFC 1951's code-length symbols for `lens[0:n]`, into `runs` (room for
+    `n`, which is the most it takes), and how many: 16 repeats the previous length
+    3-6 times, 17 and 18 give 3-10 and 11-138 zeros."""
+    var l = lens.unsafe_ptr()
+    var out = runs.unsafe_ptr()
+    var k = 0
     var i = 0
-    var n = len(lens)
     while i < n:
-        var l = lens[i]
+        var v = l[unsafe_offset=i]
         var run = 1
-        while i + run < n and lens[i + run] == l:
+        while i + run < n and l[unsafe_offset=i + run] == v:
             run += 1
-        if l == 0:
-            var left = run
+        var left = run
+        if v == 0:
             while left >= 11:
                 var r = min(left, 138)
-                runs.append(18 | ((r - 11) << 5))
+                out[unsafe_offset=k] = 18 | ((r - 11) << 5)
+                k += 1
                 left -= r
             if left >= 3:
-                runs.append(17 | ((left - 3) << 5))
+                out[unsafe_offset=k] = 17 | ((left - 3) << 5)
+                k += 1
                 left = 0
-            for _ in range(left):
-                runs.append(0)
         else:
-            runs.append(l)
-            var left = run - 1
+            out[unsafe_offset=k] = v
+            k += 1
+            left -= 1
             while left >= 3:
                 var r = min(left, 6)
-                runs.append(16 | ((r - 3) << 5))
+                out[unsafe_offset=k] = 16 | ((r - 3) << 5)
+                k += 1
                 left -= r
-            for _ in range(left):
-                runs.append(l)
+        for _ in range(left):
+            out[unsafe_offset=k] = v
+            k += 1
         i += run
+    return k
+

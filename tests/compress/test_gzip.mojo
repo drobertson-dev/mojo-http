@@ -239,9 +239,10 @@ def test_deflate_round_trips() raises:
 
 
 def test_a_kept_tree_is_only_used_when_it_fits() raises:
-    """One compressor, bodies of different kinds in turn: at the levels that keep a
-    dynamic tree, some reuse it, some have symbols it has no code for, and some go
-    stored or fixed in between. Each must decode to itself."""
+    """One compressor, bodies of different kinds in turn, some long enough for several
+    blocks: at the levels that keep a dynamic tree from block to block, some blocks
+    reuse it, some have symbols it has no code for, and some go stored or fixed in
+    between. Each body must decode to itself."""
     var bodies = List[List[UInt8]]()
     bodies.append(json_like(50))
     bodies.append(json_like(25))  # most of the last one's tree: reused
@@ -268,10 +269,36 @@ def test_a_kept_tree_is_only_used_when_it_fits() raises:
                 assert_true(same(contents(back), bodies[b]), String("level ", level, " body ", b))
 
 
-def test_a_kept_tree_costs_little_and_saves_rebuilding() raises:
-    """Similar bodies in turn come out about as small as with a tree each."""
-    var a = json_like(50)
-    var b = json_like(25)
+def test_a_body_owes_nothing_to_the_ones_before() raises:
+    """A body comes out the same whatever the worker's compressor coded before it. The
+    tree in a block's header is made from that body's bytes alone, so it can't show
+    one response's reader what another held: here, a private note's letters, which
+    a tree kept from the first body used to code in the second's header."""
+    var plain = json_like(40)
+    var noted = json_like(40)
+    for b in bytes_of("QXJ8vK2pZWmY").copy():
+        noted.append(b)
+    for level in range(1, 10):
+        var alone = Deflater(level)
+        var o1 = ByteBuf(1024)
+        alone.compress(Int(plain.unsafe_ptr()), len(plain), o1)
+        var after = Deflater(level)
+        var o0 = ByteBuf(1024)
+        after.compress(Int(noted.unsafe_ptr()), len(noted), o0)
+        var o2 = ByteBuf(1024)
+        after.compress(Int(plain.unsafe_ptr()), len(plain), o2)
+        assert_true(same(contents(o1), contents(o2)), String("level ", level))
+    _ = plain^
+    _ = noted^
+
+
+def test_a_kept_tree_costs_little_within_a_body() raises:
+    """A body of several blocks of one kind comes out about as small with a tree kept
+    from block to block as with a tree for each."""
+    var body = List[UInt8]()
+    for _ in range(6):
+        for b in json_like(200):
+            body.append(b)
     var fresh = Deflater(4)  # builds one for every block
     var kept = Deflater(2)
     # Level 4 matches harder, so compare the same matching: level 2's parameters.
@@ -279,19 +306,12 @@ def test_a_kept_tree_costs_little_and_saves_rebuilding() raises:
     fresh.nice = kept.nice
     fresh.good = kept.good
     fresh.max_insert = kept.max_insert
-    var total_fresh = 0
-    var total_kept = 0
-    for _ in range(4):
-        for k in range(2):
-            var addr = Int(a.unsafe_ptr()) if k == 0 else Int(b.unsafe_ptr())
-            var n = len(a) if k == 0 else len(b)
-            var o1 = ByteBuf(1024)
-            fresh.compress(addr, n, o1)
-            total_fresh += o1.readable()
-            var o2 = ByteBuf(1024)
-            kept.compress(addr, n, o2)
-            total_kept += o2.readable()
-    assert_true(total_kept * 100 <= total_fresh * 103, String(total_kept, " against ", total_fresh))
+    var o1 = ByteBuf(1024)
+    fresh.compress(Int(body.unsafe_ptr()), len(body), o1)
+    var o2 = ByteBuf(1024)
+    kept.compress(Int(body.unsafe_ptr()), len(body), o2)
+    assert_true(o2.readable() * 100 <= o1.readable() * 103, String(o2.readable(), " against ", o1.readable()))
+    _ = body^
 
 
 def test_length_limits_keep_codes_complete() raises:

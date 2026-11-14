@@ -1709,7 +1709,9 @@ dropped.
 
 Two changes moved json-comp from behind to ahead. Levels 1 to 3 keep the last dynamic
 Huffman tree while it has codes for every symbol and costs at most 4% above the block's
-entropy, so most blocks skip building one: +9 to +13% at 4,096 connections. CRC-32 uses
+entropy, so most blocks skip building one: +9 to +13% at 4,096 connections. (Withdrawn
+2026-11-14: a tree kept from one body to the next showed the next body's reader what the
+last one held. See "a body's Huffman codes from its own bytes" below.) CRC-32 uses
 PCLMULQDQ folding where the target has it (x86-64 here; the table elsewhere): +8 to +10%
 in all three rounds.
 
@@ -2039,3 +2041,49 @@ what io_uring has received. One worker: 61 to 49 MB at 256 connections, 110 to 8
 | static-h2, baseline-h2c, unary-grpc | even within the box's noise | |
 
 The cycles at 4,096 don't move with it, so that gap is something else.
+
+## Compression: a body's Huffman codes from its own bytes (2026-11-14)
+
+Astra's notes turned down sharing Huffman tables between unrelated bodies, because one
+response's coding would then depend on earlier ones, and named our compressor as doing
+it. It did: since 6913977, levels 1 to 3 kept each worker's last dynamic tree for the
+next body while it fit within 4% of that body's entropy, and a dynamic block's header
+carries its tree. A check (one Deflater, level 2): a 50-item list with a private note
+appended, then the same list without it. The second body's header codes the bytes found
+only in the note.
+
+| Note in the first body | Bytes the second body's header codes, not in it |
+|---|---|
+| `Q` | Q |
+| `PIN 8086` | N P |
+| `zebra` | b z |
+| `QXJ8vK2pZWmY` | J K Q W X Y Z |
+
+The shorter codes also follow the first body's counts. Over 400 less similar bodies
+the tree was kept 8 times and coded nothing absent, so it takes bodies of a kind back to
+back, which is what an attacker timing requests, or a proxy's shared upstream
+connection, provides. A kept tree now lasts only for the blocks of one body
+(`tests/compress/test_gzip.mojo` checks that a body comes out the same whatever came
+before it).
+
+The kept tree was worth +9 to +13% on json-comp because json-comp's three bodies (25, 40
+and 50 items) share one tree: gcannon gives each connection one of them for its 25
+requests, and a worker serving hundreds of connections sees them mixed, every one fitting
+the last one's tree. Building a tree for each body costs what keeping one saved, so the
+builder was made cheaper, with output byte for byte the same (567 outputs: every input
+at every level, small windows, streamed pieces):
+
+| Step (json-comp's 40-item body, M1) | Before | After | How |
+|---|---|---|---|
+| Codes from lengths, three alphabets | 655 ns | 145 ns | lengths counted once, by the length builder, not again over every symbol |
+| Joining the two lightest, 77 steps | 372 ns | 304 ns | both picks chosen from the first two of each queue at once, as selects |
+| Code-length symbol counts | 208 ns | ~50 ns | four tallies in turn, so an add doesn't wait on the last |
+| Leaf depth counts | 145 ns | 31 ns | counted a run at a time |
+| Run-length coding of the lengths | 281 ns | 180 ns | into storage sized beforehand, not appends |
+| Whole tree, codes included | 2,850 ns | 1,770 ns | |
+
+The sort of the used symbols (340 ns for 78) and the joining, whose every step reads the
+node the step before made, are most of what's left. Per body, json-comp's three in a
+mixed order: 6.7 us with the kept tree, 8.3 us now (8.7 before the builder work), and
+1,291 bytes against 1,297. A box A/B of json-comp is still to come; expect to give back
+most of the kept tree's +9 to +13%.
