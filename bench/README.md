@@ -2260,3 +2260,35 @@ Against the tree before both, two rounds:
 
 Only json-h2c is limited by its own instructions; the others spend theirs in the
 compressor, the database's round trip or the kernel, and held their rates.
+
+## The connection's record (2026-11-15)
+
+With thousands of connections a worker comes back to each one cold: its record has left
+the cache since its last request. Callgrind's cache model (`CG_CACHE=1`, 2,000
+connections, a 1 MiB last level) counted the lines a request brings back: 86 on async
+(59 read, 27 written), 36 on baseline, most of them the connection's record and its
+I/O source, touched twice a request.
+
+`Conn` had grown in the order its fields were added, 1,048 bytes over 17 lines, with
+what every request uses spread across all of them and Bools between Ints (each takes
+eight bytes there). It's now laid out by use: the connection and its socket, the
+request being read, the handler, the response, the flags together, then the chunked
+decoder and what few requests need. `IoSource` likewise. Nothing but the order changed.
+
+| | Before | After |
+|---|---|---|
+| `Conn` | 1,048 bytes | 968 |
+| `IoSource` | 248 bytes | 224 |
+| Last-level misses a request, async (model, `Conn` only) | 86 | 81 |
+| The same, baseline | 36 | 32 |
+
+On the box the rate didn't change: async -0.7% and -0.2%, baseline -1.8% and +0.1%,
+limited-conn +0.0% and -0.2%, echo-ws at 16,384 connections -0.3% and -2.2%, all inside
+what two runs of one build differ by. These profiles spend most of their cycles in the
+kernel, and four or five fewer misses in our code don't show against that. So this is in
+for the 104 bytes a connection and for a record that reads in the order it's used, not
+for speed.
+
+A lazier reset of the chunked decoder (only after a chunked body) was tried with it
+and left out: it saved a line written per request in the model and nothing on the box,
+and a decoder that could carry one request's state into the next is not worth that.

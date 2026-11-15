@@ -38,7 +38,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   grows when it runs out. A response's body buffer starts at the size of the worker's
   last one, and its output buffer at the response's own: starting at 256 bytes, each
   was doubled and copied up to size for every response. json-comp +5 to 7% and
-  265 to 155 MiB, fortunes 252 to 161 MiB.
+  265 to 155 MiB, fortunes 252 to 161 MiB. A connection's record and its I/O source
+  are laid out by use, flags together: 1,296 bytes for the two, down to 1,192.
 - With a worker for each CPU the process may use, each stays on its own, on Linux
   (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
   p99 latency 398 to 140 us.

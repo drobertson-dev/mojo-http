@@ -87,21 +87,54 @@ from .task import WaitToken, WAKE_NOTIFY
 
 
 struct IoSource(Movable):
+    # By use: what a request touches first, flags together, the rest last (a source
+    # that has waited is cold, and each cache line of it is a miss to come back to).
     var gen: Int
     var fd: Int
-    var open: Bool
-    var readable: Bool
-    var writable: Bool
-    var hup: Bool
-    var err: Bool
+    var executor: Int
     var r_rec: Int
     var r_gen: Int
     var r_seq: Int
     var w_rec: Int
     var w_gen: Int
     var w_seq: Int
-    var executor: Int
-    var next_free: Int
+    var rx_op: Int
+    """The receive armed (multishot: until a completion without F_MORE),
+    its op index + 1; or 0."""
+    var rx_off: Int
+    """How much of the oldest has been read."""
+    var rx_end: Int
+    """1 while the stream goes on; 0 at end of input; an error code."""
+    var rx_q: List[Int]
+    """Ring buffers holding bytes received and not yet read out, oldest
+    first: buffer id << 32 | length."""
+    var tx_op: Int
+    """The send in flight (its op index + 1), or 0."""
+    var tx_err: Int
+    """0, or the error a send failed with (every later send reports it)."""
+    var tx_pend: ByteBuf
+    """Bytes taken by `uring_send` (or a whole buffer swapped in by
+    `uring_send_buf`), for the send after the one in flight."""
+    var open: Bool
+    var readable: Bool
+    var writable: Bool
+    var hup: Bool
+    var err: Bool
+    var uring: Bool
+    """Its recv and send go through the worker's io_uring (module docs)."""
+    var is_ring: Bool
+    """The ring's own fd, in epoll: its events mean completions to reap."""
+    var rx_stop: Bool
+    """The receive was cancelled (too much queued); it ends on its own."""
+    var tx_fin: Bool
+    """A shutdown waits for the queue to be sent (the FIN goes after)."""
+    var tx_full: Bool
+    """`uring_send` said not yet (the queue was full): the writer is woken
+    when there's room again, and only then (a send finishing otherwise
+    wakes no one: write-behind always has room)."""
+    var tx_kicked: Bool
+    """The queue is to be handed to a send before the next submission (it's
+    in the driver's `tx_kick`)."""
     var connecting: Bool
     """A nonblocking connect() is in progress."""
     var borrowed: Bool
@@ -114,43 +147,12 @@ struct IoSource(Movable):
     """Bytes of the current `write_all` already sent. Operation progress lives
     here, not in coroutine locals: awaitables carry only a status code across
     their suspension (docs/ASYNC-ENVELOPE.md)."""
+    var next_free: Int
     var peer: Int
     """An accepted connection's peer: its IPv4 address (host order) << 16
     | its port; 0 if unknown. An IPv6 peer has only its port here, and its
     address in `peer6` (an IPv4-mapped one is IPv4)."""
     var peer6: Ipv6
-    var uring: Bool
-    """Its recv and send go through the worker's io_uring (module docs)."""
-    var is_ring: Bool
-    """The ring's own fd, in epoll: its events mean completions to reap."""
-    var rx_op: Int
-    """The receive armed (multishot: until a completion without F_MORE),
-    its op index + 1; or 0."""
-    var rx_q: List[Int]
-    """Ring buffers holding bytes received and not yet read out, oldest
-    first: buffer id << 32 | length."""
-    var rx_off: Int
-    """How much of the oldest has been read."""
-    var rx_stop: Bool
-    """The receive was cancelled (too much queued); it ends on its own."""
-    var rx_end: Int
-    """1 while the stream goes on; 0 at end of input; an error code."""
-    var tx_op: Int
-    """The send in flight (its op index + 1), or 0."""
-    var tx_pend: ByteBuf
-    """Bytes taken by `uring_send` (or a whole buffer swapped in by
-    `uring_send_buf`), for the send after the one in flight."""
-    var tx_err: Int
-    """0, or the error a send failed with (every later send reports it)."""
-    var tx_fin: Bool
-    """A shutdown waits for the queue to be sent (the FIN goes after)."""
-    var tx_full: Bool
-    """`uring_send` said not yet (the queue was full): the writer is woken
-    when there's room again, and only then (a send finishing otherwise
-    wakes no one: write-behind always has room)."""
-    var tx_kicked: Bool
-    """The queue is to be handed to a send before the next submission (it's
-    in the driver's `tx_kick`)."""
 
     def __init__(out self):
         self.gen = 1

@@ -520,106 +520,119 @@ comptime _COALESCE_MAX = 64 * 1024
 
 
 struct Conn(Movable):
-    # The connection, as long as its socket is open.
+    # Laid out by use, not by subject: what every request touches comes first and
+    # together, since a connection that has been waiting is cold when its turn comes
+    # and each cache line of this costs a miss (bench/README.md, "The connection's
+    # record"). First, the connection and its socket.
+    var state: Int
     var src: Int
     var gen: Int
     var ctx: Int
-    var tx: TransportOps
     var tx_state: Int
-    var task: RawTask
-    """This connection's own task (cancelled to close it while draining)."""
-    var reg: Int
-    """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
-    var peer: Int
-    """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
-    here because the socket's record is recycled when it closes, which can
-    be before the request is over (`App.on_response`). An IPv6 peer: its
-    port, and its address in `peer6`."""
-    var peer6: Ipv6
+    var deadline: Int
+    var requests: Int
     var tls: Int
     """The TLS session the request came over (its address: the
     connection's `tx_state` over TCP, the QUIC connection's over HTTP/3),
     or 0 without TLS."""
-    var requests: Int
-    var alt_svc_sent: Bool
-    """This connection's first response went out (with Alt-Svc, if any)."""
-    var h2_probe: Bool
-    """Still deciding whether the connection is HTTP/2 (before its first
-    request)."""
-    var h2: Int
-    """The HTTP/2 connection state; for a stream's context, its
-    connection's."""
-    var h2_slot: Int
-    """For an HTTP/2 stream's context, its slot; -1 otherwise."""
-    var h3: Int
-    """For an HTTP/3 request's context, its stream's state (mojo_http/h3);
-    0 otherwise."""
-    var state: Int
-    var flush_return: Int
-    """State to resume after S_FLUSH."""
-    var deadline: Int
-    var peer_eof: Bool
-    """The peer ended its sending side."""
-    var shut: Bool
-    """Our sending side is ended (lingering close)."""
-    var linger_left: Int
+    var reg: Int
+    """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
+    var task: RawTask
+    """This connection's own task (cancelled to close it while draining)."""
+    var tx: TransportOps
+
+    # Its input and output, and the request being read.
     var inbuf: ByteBuf
     var out: ByteBuf
-
-    # The request being read, from its first byte until its response has gone.
     var scan: Int
     """find_head_end resume position (bytes are scanned once)."""
-    var head: RequestHead
-    var dec: ChunkedDecoder
+    var req_end: Int
+    """Bytes of the current request (head + encoded body) at the buffer start."""
     var body_len: Int
     var body_pos: Int
     """Chunked: next undecoded byte (offset from the buffer start)."""
-    var req_end: Int
-    """Bytes of the current request (head + encoded body) at the buffer start."""
-    var keep_alive: Bool
-    var is_head: Bool
-    var request_started: Bool
     var head_since: Int
     """When the current head's first byte was seen: `ResponseInfo.duration_ns`
     starts there for a head the core rejects (400, 408, 431)."""
+    var head: RequestHead
+
+    # The request's handler, and what it reads.
     var endpoint: Endpoint
     """What runs the current request (resolved once its head is here)."""
     var params: List[Int]
     """Path parameters (`Request.add_param`): name address, name length,
     value address, value length; a value inside the input buffer is kept
     as an offset (flagged by a negative length) as the buffer can move."""
-    var ext_connect: Int
-    """An HTTP/2 or HTTP/3 request's extended CONNECT (RFC 8441, RFC 9220):
-    EXT_WEBSOCKET for `:protocol websocket` (presented as the GET it stands
-    for), EXT_OTHER for another protocol (answered 501), else 0."""
-    var unread: Bool
-    """An error was answered before the request was read completely."""
     var ctl: Int
     """The current request's control record (see "Request / Response
     handles"), or 0 between requests."""
     var ctl_gen: Int
     var req_start: Int
     """When the request's head was parsed (`ResponseInfo.duration_ns`)."""
+    var stream_task: RawTask
+    var streamer: _StreamSpawner
+    var wait_since: Int
+    """When the current body read started waiting for bytes (-1: not
+    waiting)."""
+    var cl_left: Int
+    """Streamed Content-Length body: bytes not yet received."""
+    var chunk_len: Int
+    """The last `Request.read` chunk: bytes at the end of the head."""
+    var body_buf: Int
+    """A heap ByteBuf for `read_body` (0 until first needed), so collecting
+    a body never moves the head that views point into."""
+    var raw_pos: Int
+    """Streamed body: offset of the first byte not yet decoded."""
+    var body_start: Int
+    """When an async handler's request head arrived (for body_deadline_ms)."""
+    var ext_connect: Int
+    """An HTTP/2 or HTTP/3 request's extended CONNECT (RFC 8441, RFC 9220):
+    EXT_WEBSOCKET for `:protocol websocket` (presented as the GET it stands
+    for), EXT_OTHER for another protocol (answered 501), else 0."""
+    var h2_slot: Int
+    """For an HTTP/2 stream's context, its slot; -1 otherwise."""
+    var h3: Int
+    """For an HTTP/3 request's context, its stream's state (mojo_http/h3);
+    0 otherwise."""
+    var ws: Int
+    """The request's WebSocket state once its handler accepted one, else 0
+    (`websocket.mojo`)."""
+    var h2: Int
+    """The HTTP/2 connection state; for a stream's context, its
+    connection's."""
 
-    # A body the handler reads (`Request.read`), and an async handler's waits.
+    # The response.
+    var status: Int
+    var declared_len: Int
+    """`Response.content_length` (-1: not declared)."""
+    var resp_bytes: Int
+    """Response body bytes handed to the connection so far."""
+    var compress_level: Int
+    """`Request.compress_response`'s level for this response (0: none)."""
+    var compress_min: Int
+    var resp_headers: ByteBuf
+    var resp_body: ByteBuf
+    var resp_trailers: ByteBuf
+    """Fields to send after the body (`Response.trailer`), as "name: value\r\n"."""
+
+    # Flags, in one place (a Bool between two Ints takes eight bytes).
+    var keep_alive: Bool
+    var is_head: Bool
+    var request_started: Bool
+    var alt_svc_sent: Bool
+    """This connection's first response went out (with Alt-Svc, if any)."""
+    var h2_probe: Bool
+    """Still deciding whether the connection is HTTP/2 (before its first
+    request)."""
+    var peer_eof: Bool
+    """The peer ended its sending side."""
     var body_streamed: Bool
     """The body is read by the handler (`Request.read`), not buffered
     before it runs."""
     var body_done: Bool
     """Every body byte was received (streamed) or handed out (buffered)."""
-    var cl_left: Int
-    """Streamed Content-Length body: bytes not yet received."""
-    var raw_pos: Int
-    """Streamed body: offset of the first byte not yet decoded."""
-    var chunk_len: Int
-    """The last `Request.read` chunk: bytes at the end of the head."""
-    var dec_base: Int
-    """`Request.read_body` of a chunked body: the decoder's output base."""
     var continue_due: Bool
     """`Expect: 100-continue` to answer when the handler first reads."""
-    var body_buf: Int
-    """A heap ByteBuf for `read_body` (0 until first needed), so collecting
-    a body never moves the head that views point into."""
     var body_collected: Bool
     """`body_bytes()` is in `body_buf`."""
     var watch_off: Bool
@@ -629,24 +642,21 @@ struct Conn(Movable):
     var read_busy: Bool
     var send_busy: Bool
     """A task is waiting in a read (send) on this request."""
-    var wait_since: Int
-    """When the current body read started waiting for bytes (-1: not
-    waiting)."""
-    var body_start: Int
-    """When an async handler's request head arrived (for body_deadline_ms)."""
-
-    # The response being built.
-    var status: Int
-    var resp_headers: ByteBuf
-    var resp_trailers: ByteBuf
-    """Fields to send after the body (`Response.trailer`), as "name: value\r\n"."""
-    var resp_body: ByteBuf
     var resp_overflow: Bool
     """The buffered response outgrew its bounds: it becomes a 500."""
-    var resp_bytes: Int
-    """Response body bytes handed to the connection so far."""
     var resp_done: Bool
     """The response was produced completely (`ResponseInfo.complete`)."""
+    var head_made: Bool
+    """A response head was produced (else `ResponseInfo.status` is 0)."""
+    var streaming: Bool
+    var head_out: Bool
+    """The response head was sent by a `send` (streaming)."""
+    var zstream: Bool
+    """This streamed response is gzip-coded as it goes (`compress.mojo`)."""
+    var stream_quiet: Bool
+    """A streamed response that may not have a body (HEAD, 204, 304):
+    `send` sends the head and drops the rest."""
+    var stream_chunked: Bool
     var aborted: Bool
     """The response is abandoned (`Response.abort`): when the handler
     returns, nothing is sent and the connection (an HTTP/2 stream) is
@@ -655,25 +665,28 @@ struct Conn(Movable):
     """The request ends only once its response is written
     (`request_ends_after_write`): it isn't coalesced with a pipelined
     successor's, whose request would end it first."""
-    var declared_len: Int
-    """`Response.content_length` (-1: not declared)."""
-    var head_made: Bool
-    """A response head was produced (else `ResponseInfo.status` is 0)."""
-    var compress_level: Int
-    """`Request.compress_response`'s level for this response (0: none)."""
-    var compress_min: Int
+    var unread: Bool
+    """An error was answered before the request was read completely."""
+    var shut: Bool
+    """Our sending side is ended (lingering close)."""
 
-    # A response going out piece by piece (`Response.send`, a stream, a file, a WebSocket).
-    var streaming: Bool
-    var streamer: _StreamSpawner
-    var stream_chunked: Bool
-    var stream_task: RawTask
+    # A chunked body's decoder: reset for every request, read by few.
+    var dec: ChunkedDecoder
+
+    # What few requests use: the peer's address, a lingering close, a streamed or
+    # file-backed response's progress, a compressed stream's state.
+    var peer: Int
+    """The peer's IPv4 address << 16 | port, from accept (0: unknown); kept
+    here because the socket's record is recycled when it closes, which can
+    be before the request is over (`App.on_response`). An IPv6 peer: its
+    port, and its address in `peer6`."""
+    var peer6: Ipv6
+    var flush_return: Int
+    """State to resume after S_FLUSH."""
+    var linger_left: Int
+    var dec_base: Int
+    """`Request.read_body` of a chunked body: the decoder's output base."""
     var stream_out: ByteBuf
-    var head_out: Bool
-    """The response head was sent by a `send` (streaming)."""
-    var stream_quiet: Bool
-    """A streamed response that may not have a body (HEAD, 204, 304):
-    `send` sends the head and drops the rest."""
     var file_got: Int
     """The bytes `Response.send_file` read for the write in progress."""
     var ext_data: Int
@@ -683,14 +696,9 @@ struct Conn(Movable):
     var ext_pieces: Array[Int, 4]
     """(address, length) pairs for a TLS record sealed from `stream_out` and
     `ext_data`. In the connection's memory, not the stack (C16)."""
-    var zstream: Bool
-    """This streamed response is gzip-coded as it goes (`compress.mojo`)."""
     var zlevel: Int
     var zcrc: UInt32
     var zsize: Int
-    var ws: Int
-    """The request's WebSocket state once its handler accepted one, else 0
-    (`websocket.mojo`)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
