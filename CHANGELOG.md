@@ -31,7 +31,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   keeps about 1 KiB rather than 4 (566 to 455 MiB). Memory per idle connection: HTTP/1.1 15.7 to 4.2 KiB,
   TLS 42 to 9, HTTP/2 72 to 23, over TLS 104 to 29. Under HttpArena's load, baseline
   278 to 132 MiB, json-tls 758 to 303. The io_uring receive ring starts small and
-  grows when it runs out.
+  grows when it runs out. A response's body buffer starts at the size of the worker's
+  last one, and its output buffer at the response's own: starting at 256 bytes, each
+  was doubled and copied up to size for every response. json-comp +5 to 7% and
+  265 to 155 MiB, fortunes 252 to 161 MiB.
 - With a worker for each CPU the process may use, each stays on its own, on Linux
   (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
   p99 latency 398 to 140 us.
@@ -364,6 +367,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   writes them, also where Mojo 1.2's own formatting writes another
   double's digits or a tie's odd digit
   ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
+  A string is checked for escapes eight bytes at a time and copied whole; one of
+  fewer than eight, as two loads that overlap, with no loop.
 - An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
 - `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
   document included, but for three deliberate differences.

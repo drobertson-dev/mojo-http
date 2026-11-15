@@ -327,17 +327,87 @@ struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
 
 
 @always_inline
-def _clean8(addr: Int) -> Bool:
-    """None of the eight bytes at `addr` is a control byte, " or \\ (the
+def _clean(w: UInt64) -> Bool:
+    """None of the eight bytes of `w` is a control byte, " or \\ (the
     zero-byte test for the two, the less-than test for the rest; bytes
     from 0x80 have their top bit set and pass)."""
-    var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
     comptime ONES: UInt64 = 0x0101010101010101
     comptime HIGH: UInt64 = 0x8080808080808080
     var q = w ^ (ONES * 0x22)
     var b = w ^ (ONES * 0x5C)
     var hit = ((q - ONES) & ~q) | ((b - ONES) & ~b) | ((w - ONES * 0x20) & ~w)
     return (hit & HIGH) == 0
+
+
+@always_inline
+def _clean8(addr: Int) -> Bool:
+    return _clean(_load64(addr))
+
+
+@always_inline
+def _load64(addr: Int) -> UInt64:
+    return Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+
+
+@always_inline
+def _load32(addr: Int) -> UInt32:
+    return Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+
+
+@always_inline
+def _load16(addr: Int) -> UInt16:
+    return Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=addr)[]
+
+
+@always_inline
+def _store64(addr: Int, v: UInt64):
+    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
+
+
+@always_inline
+def _store32(addr: Int, v: UInt32):
+    Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
+
+
+@always_inline
+def _store16(addr: Int, v: UInt16):
+    Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
+
+
+@always_inline
+def _store8(addr: Int, v: Int):
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)[] = UInt8(v)
+
+
+@always_inline
+def _short_string(p: Int, n: Int, d: Int) -> Bool:
+    """A string of fewer than eight bytes, in quotes at `d` (room for n + 2), if
+    nothing in it needs an escape (else False, nothing kept). Its bytes are read
+    as two loads that overlap, tested as one word (the unused bytes set to pass)
+    and stored the way they were read: no loop, and no call to copy a few bytes."""
+    comptime PASS: UInt64 = 0x8080808080808080
+    if n >= 4:
+        var a = _load32(p)
+        var b = _load32(p + n - 4)
+        if not _clean(UInt64(a) | (UInt64(b) << 32)):
+            return False
+        _store32(d + 1, a)
+        _store32(d + 1 + n - 4, b)
+    elif n >= 2:
+        var a = _load16(p)
+        var b = _load16(p + n - 2)
+        if not _clean(UInt64(a) | (UInt64(b) << 16) | (PASS << 32)):
+            return False
+        _store16(d + 1, a)
+        _store16(d + 1 + n - 2, b)
+    elif n == 1:
+        var a = _b(p, 0)
+        if not _clean(UInt64(a) | (PASS << 8)):
+            return False
+        _store8(d + 1, a)
+    _store8(d, 0x22)
+    _store8(d + 1 + n, 0x22)
+    return True
 
 
 def write_string_bytes(s: StringSpan, mut out: ByteBuf):
@@ -348,35 +418,38 @@ def write_string_bytes(s: StringSpan, mut out: ByteBuf):
     out.reserve(n + 2)
     # Most strings need no escape: checked first, then written in one go,
     # the quotes and the bytes straight into the room just reserved.
-    var clean = True
-    var k = 0
-    while k + 8 <= n:
-        if not _clean8(p + k):
-            clean = False
-            break
-        k += 8
-    if clean and k < n and n >= 8:
-        # The last eight, overlapping bytes already checked.
-        clean = _clean8(p + n - 8)
-        k = n
-    if clean:
-        while k < n:
-            var c = _b(p, k)
-            if c < 0x20 or c == 0x22 or c == 0x5C:
+    var d = out.ptr() + out.end
+    if n < 8:
+        if _short_string(p, n, d):
+            out.end += n + 2
+            return
+    else:
+        var clean = True
+        var k = 0
+        while k + 8 <= n:
+            if not _clean8(p + k):
                 clean = False
                 break
-            k += 1
-    if clean:
-        var d = out.ptr() + out.end
-        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d)[] = 0x22
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-            count=n,
-        )
-        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1 + n)[] = 0x22
-        out.end += n + 2
-        return
+            k += 8
+        if clean and k < n:
+            clean = _clean8(p + n - 8)  # the last eight, overlapping bytes already checked
+        if clean:
+            _store8(d, 0x22)
+            if n <= 16:
+                # As two words that overlap: no call for so few bytes.
+                var a = _load64(p)
+                var b = _load64(p + n - 8)
+                _store64(d + 1, a)
+                _store64(d + 1 + n - 8, b)
+            else:
+                unsafe_memcpy(
+                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1),
+                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
+                    count=n,
+                )
+            _store8(d + 1 + n, 0x22)
+            out.end += n + 2
+            return
     out.append_byte(0x22)  # "
     var run = 0
     var i = 0

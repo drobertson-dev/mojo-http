@@ -2174,3 +2174,36 @@ echo-ws's 2,100; pipelined's and json-h2c's instructions didn't move.
 
 The gRPC finding is `b6ac68e`: two fields fewer in a reply's HEADERS, unary-grpc +1 to
 2.5% and unary-grpc-tls +2.5 to 3.6%.
+
+## JSON: buffers the size of the last response, and short strings (2026-11-14)
+
+Line counts for a json-comp request (`bench/httparena/box/cg_run.sh`) put 53k of its
+application instructions in writing the JSON, and two things in it stood out.
+
+A response's body buffer began at 256 bytes for every HTTP/1.1 response and doubled to
+the body's size: for a 6 KB body five or six allocations and 8 KB of copying, for
+fortunes' 24 KB page seven; the output buffer began at 4 KiB the same way. Buffers came
+back to the worker's pool at the size they'd grown to, but the next response asked for
+the small size again and took a small one. Now a worker remembers the size of the last
+buffered body a handler wrote, the next response's buffer starts there (the pool has one
+that size, from the last), and the output buffer is taken at the response's own size.
+
+Strings shorter than eight bytes (most tags and categories) were checked for escapes
+and copied a byte at a time. They're now read as two loads that overlap, tested as one
+word and stored the way they were read; up to sixteen bytes are copied as two words
+rather than through `memcpy`.
+
+Against the commit before, two rounds:
+
+| Profile | Change | Application instructions | Memory |
+|---|---|---|---|
+| json-comp, 4,096 connections | +4.8%, +7.5% | 267k to 258k | 265 to 155 MiB |
+| json-h2c, 4,096 | +1.4%, +2.6% | 40.2k to 37.5k | |
+| json-h2c, 1,024 | -0.8%, +0.2% | 39.7k to 36.7k | 320 to 257 MiB |
+| json-tls | +1.5%, -0.1% | 43.3k to 38.2k | |
+| fortunes | +0.1%, -1.1% | 595k to 583k | 252 to 161 MiB |
+| baseline | +2.3%, +0.8% | | |
+
+json-h2c at 1,024 connections ran 7.6% fewer instructions in the same cycles: what
+limits it isn't instructions (see the next section). json-tls is limited by its load
+generator; its cycles a request fell 2 to 6%.

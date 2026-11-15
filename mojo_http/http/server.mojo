@@ -377,6 +377,10 @@ struct ServerCtx(Movable):
     var resolve: Resolver
     var config: ServerConfig
     var date: DateCache
+    var body_hint: Int
+    """The size of the last buffered body a handler wrote on this worker: the next
+    response's buffer starts with room for one like it (`conn_borrow_response`),
+    where starting small had it doubled and copied up to that size every time."""
     var alt_svc: ByteBuf
     """`Alt-Svc: h3=":<port>"; ma=86400` and CRLF while this worker serves
     HTTP/3, else empty: the first response on each TCP connection carries
@@ -448,6 +452,7 @@ struct ServerCtx(Movable):
         self.resolve = resolve
         self.config = config
         self.date = DateCache(config.date_header)
+        self.body_hint = 256
         self.alt_svc = ByteBuf(48)
         self.executor = executor
         self.connections = 0
@@ -853,9 +858,10 @@ def conn_borrow_input(c: ConnPtr, n: Int):
 
 def conn_borrow_response(c: ConnPtr):
     """A handler has started on its response."""
-    ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    var cx = _ctx(c[].ctx)
+    ref pool = exec_at(cx[].executor)[].io.bufs
     pool.take(c[].resp_headers, 256)
-    pool.take(c[].resp_body, 256)
+    pool.take(c[].resp_body, cx[].body_hint)
 
 
 def stream_borrow_buffers(c: ConnPtr):
@@ -1463,13 +1469,13 @@ def _now_ns(c: ConnPtr) -> Int:
 # --------------------------------------------------------------------------
 
 
-def _begin_response(c: ConnPtr, code: Int):
+def _begin_response(c: ConnPtr, code: Int, room: Int = 4096):
     """Start a response in `out`, after any pipelined responses still
-    pending there."""
+    pending there; `room` is what the response will take, when that's known."""
     c[].head_made = True
     var ctx = _ctx(c[].ctx)
     if c[].out.cap == 0:
-        exec_at(ctx[].executor)[].io.bufs.take(c[].out, 4096)
+        exec_at(ctx[].executor)[].io.bufs.take(c[].out, max(room, 4096))
     ctx[].date.update(exec_at(ctx[].executor)[].now())
     if code == 200:
         c[].out.append(ctx[].date.ok_head.read_ptr(), ctx[].date.ok_head.readable())
@@ -1509,10 +1515,16 @@ def _byte_at(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
 
 
+comptime _BODY_HINT_MAX = 64 * 1024
+comptime _HEAD_ROOM = 256
+"""More than a response's status line, Date and Content-Length take."""
+
+
 def _assemble(c: ConnPtr):
+    _ctx(c[].ctx)[].body_hint = max(256, min(c[].resp_body.readable(), _BODY_HINT_MAX))
     compress_buffered(c)
     var code = c[].status
-    _begin_response(c, code)
+    _begin_response(c, code, _HEAD_ROOM + c[].resp_headers.readable() + c[].resp_body.readable())
     var bodyless = code == 204 or code == 304 or code < 200
     if not bodyless:
         c[].out.append_str("Content-Length: ")
