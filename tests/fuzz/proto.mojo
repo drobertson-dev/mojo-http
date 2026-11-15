@@ -2444,7 +2444,6 @@ def quic_echo(conn: Int):
     """An echo application: the client's bidirectional streams' bytes sent
     back, FIN once their side ends (tests/quic/quic_echo_server.mojo)."""
     var c = QConnPtr(unsafe_from_address=conn)
-    c[].events.clear()
     for i in range(len(c[].streams)):
         if (c[].streams[i].id & 3) != 0:
             continue
@@ -2487,7 +2486,7 @@ def feed_datagram(c: QConnPtr, data: List[UInt8], now: Int) raises:
     """One datagram into the connection, in an allocation of exactly its
     size."""
     var p = exact_new(data)
-    c[].on_datagram(p, len(data), now)
+    c[].on_datagram(p, len(data), Int(c[].peer.unsafe_ptr()), now)  # from the address it was made with
     exact_free(p, len(data))
 
 
