@@ -24,11 +24,11 @@ pair that overflows, then give the longest codes to the rarest symbols."""
 
 from std.bit import bit_reverse, bit_width, count_trailing_zeros
 from std.math import log2
-from std.memory import unsafe_memcpy
+from std.memory import unsafe_memcpy, unsafe_memset
 
 from mojo_http.http.buffer import ByteBuf
 
-from .bytes import byte_at, load32, load64, store32
+from .bytes import byte_at, load32, load64, store32, store64
 from .codes import CODELEN_CODES, DIST_CODES, END_BLOCK, LENGTH_CODES, LITLEN_CODES, DeflateCodes
 
 comptime WINDOW = 32768
@@ -123,6 +123,22 @@ struct _Bits:
             self.dst += 1
             self.acc >>= 8
             self.n = self.n - 8 if self.n > 8 else 0
+
+
+@always_inline
+def _put_wide(mut acc: UInt64, mut held: Int, mut dst: Int, v: Int, bits: Int):
+    """`_Bits.put` for a loop that keeps the writer's state in locals: `bits`
+    (48 at most) of `v` after the `held` (under 8) in `acc`. Eight bytes are
+    stored every time and `dst` moves past the whole ones, so there's no
+    branch on when to write; the bytes past them are written over by the next
+    put, and the room `compress` reserves has slack for the last."""
+    acc |= UInt64(v) << UInt64(held)
+    held += bits
+    store64(dst, acc)
+    var whole = held >> 3
+    dst += whole
+    acc >>= UInt64(whole << 3)
+    held &= 7
 
 
 struct _Scratch(Movable):
@@ -449,12 +465,16 @@ struct Deflater(Movable):
                     _ = self._insert(src, g0, pos + k)
 
     @always_inline
-    def _longest(self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int, max_chain: Int) -> Int:
+    def _longest(self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int, max_chain: Int, floor: Int = 0) -> Int:
         """The longest match for `pos` along its chain from `first`, up to
-        `max_chain` probes; `dist` gets its distance."""
+        `max_chain` probes; `dist` gets its distance. Only one longer than
+        `floor` counts (else `floor` comes back): a candidate that differs
+        `floor` bytes in is passed over on that byte alone."""
         var g = g0 + pos
         var limit = min(_MAX_MATCH, n - pos)
-        var best = 0
+        if floor >= limit:
+            return floor
+        var best = floor
         var cand = first
         var chain = max_chain
         while cand >= g0 and g - cand < self.reach and chain > 0:
@@ -524,7 +544,7 @@ struct Deflater(Movable):
                     var first2 = self._insert(src, g0, pos + 1)
                     var dist2 = 0
                     var chain = self.max_chain if len < self.good else max(self.max_chain >> 2, 1)
-                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2, chain)
+                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2, chain, len)
                     if len2 > len:
                         self._literal(byte_at(src + pos))
                         pos += 1
@@ -589,16 +609,13 @@ struct Deflater(Movable):
                 var limit = min(_MAX_MATCH, n - pos)
                 var l = _MIN_MATCH + _match_len(src + (cand - g0) + _MIN_MATCH, at + _MIN_MATCH, limit - _MIN_MATCH)
                 var dist = g - cand
+                # A code and its extra bits in one put (13 bits at most for a
+                # length, 18 for a distance).
                 var c = len_code[unsafe_offset=l]
-                w.put(lc[unsafe_offset=257 + c], ll[unsafe_offset=257 + c])
-                var le = len_extra[unsafe_offset=c]
-                if le > 0:
-                    w.put(l - len_base[unsafe_offset=c], le)
+                var cl = ll[unsafe_offset=257 + c]
+                w.put(lc[unsafe_offset=257 + c] | ((l - len_base[unsafe_offset=c]) << cl), cl + len_extra[unsafe_offset=c])
                 var d = self._dist_code(dist)
-                w.put(dc[unsafe_offset=d], 5)
-                var de = dist_extra[unsafe_offset=d]
-                if de > 0:
-                    w.put(dist - dist_base[unsafe_offset=d], de)
+                w.put(dc[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << 5), 5 + dist_extra[unsafe_offset=d])
                 pos += l
             else:
                 var b = byte_at(at)
@@ -653,23 +670,25 @@ struct Deflater(Movable):
 
     def _start_block(mut self):
         self.nsyms = 0
-        for k in range(LITLEN_CODES):
-            self.lit_freq[k] = 0
-        for k in range(DIST_CODES):
-            self.dist_freq[k] = 0
+        unsafe_memset(self.lit_freq.unsafe_ptr(), 0, LITLEN_CODES)
+        unsafe_memset(self.dist_freq.unsafe_ptr(), 0, DIST_CODES)
 
     def _two_codes_each(mut self):
         """At least two codes in each tree, as decoders expect."""
+        var lf = self.lit_freq.unsafe_ptr()
         var used = 0
-        for s in range(LITLEN_CODES):
-            if self.lit_freq[s] > 0:
-                used += 1
+        var s = 0
+        while s < LITLEN_CODES and used < 2:  # two are soon found
+            used += Int(lf[unsafe_offset=s] > 0)
+            s += 1
         if used < 2:
             self.lit_freq[0 if self.lit_freq[0] == 0 else 1] += 1
+        var df = self.dist_freq.unsafe_ptr()
         used = 0
-        for s in range(DIST_CODES):
-            if self.dist_freq[s] > 0:
-                used += 1
+        s = 0
+        while s < DIST_CODES and used < 2:
+            used += Int(df[unsafe_offset=s] > 0)
+            s += 1
         if used < 2:
             self.dist_freq[0] += 1 if self.dist_freq[0] == 0 else 0
             if used == 0 or self.dist_freq[1] == 0:
@@ -861,24 +880,30 @@ struct Deflater(Movable):
         var len_extra = self.t.len_extra.unsafe_ptr()
         var dist_base = self.t.dist_base.unsafe_ptr()
         var dist_extra = self.t.dist_extra.unsafe_ptr()
+        # The writer's state in locals, and written without `put`'s branch.
+        var acc = w.acc
+        var held = w.n
+        var dst = w.dst
+        _put_wide(acc, held, dst, 0, 0)  # down to under a byte held
         for i in range(self.nsyms):
             var s = Int(syms[unsafe_offset=i])
             var dist = s >> 16
             if dist == 0:
-                w.put(lc[unsafe_offset=s], ll[unsafe_offset=s])
+                _put_wide(acc, held, dst, lc[unsafe_offset=s], ll[unsafe_offset=s])
             else:
+                # A code and its extra bits in one put (20 bits at most for a
+                # length, 28 for a distance): no branch on whether there are any.
                 var len = s & 0xFFFF
                 var c = len_code[unsafe_offset=len]
-                w.put(lc[unsafe_offset=257 + c], ll[unsafe_offset=257 + c])
-                var le = len_extra[unsafe_offset=c]
-                if le > 0:
-                    w.put(len - len_base[unsafe_offset=c], le)
+                var cl = ll[unsafe_offset=257 + c]
+                _put_wide(acc, held, dst, lc[unsafe_offset=257 + c] | ((len - len_base[unsafe_offset=c]) << cl), cl + len_extra[unsafe_offset=c])
                 var d = self._dist_code(dist)
-                w.put(dc_[unsafe_offset=d], 5 if fixed else dl[unsafe_offset=d])
-                var de = dist_extra[unsafe_offset=d]
-                if de > 0:
-                    w.put(dist - dist_base[unsafe_offset=d], de)
-        w.put(lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
+                var dn = 5 if fixed else dl[unsafe_offset=d]
+                _put_wide(acc, held, dst, dc_[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << dn), dn + dist_extra[unsafe_offset=d])
+        _put_wide(acc, held, dst, lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
+        w.acc = acc
+        w.n = held
+        w.dst = dst
 
 
 def _sync_flush(mut w: _Bits):

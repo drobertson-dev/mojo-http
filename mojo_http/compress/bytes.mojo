@@ -42,6 +42,17 @@ def load32(addr: Int) -> UInt32:
 
 
 @always_inline
+def store64(addr: Int, v: UInt64):
+    """Write `v` at `addr` (any alignment), lowest byte first."""
+    var w = v
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr),
+        src=Pointer(to=w).unsafe_bitcast[UInt8](),
+        count=8,
+    )
+
+
+@always_inline
 def store32(addr: Int, v: UInt32):
     """Write `v` at `addr` (any alignment), lowest byte first."""
     var w = v

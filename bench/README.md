@@ -2085,5 +2085,24 @@ at every level, small windows, streamed pieces):
 The sort of the used symbols (340 ns for 78) and the joining, whose every step reads the
 node the step before made, are most of what's left. Per body, json-comp's three in a
 mixed order: 6.7 us with the kept tree, 8.3 us now (8.7 before the builder work), and
-1,291 bytes against 1,297. A box A/B of json-comp is still to come; expect to give back
-most of the kept tree's +9 to +13%.
+1,291 bytes against 1,297.
+
+On the box, `1dadf5f` against its parent, two rounds: json-comp -6.5% and -8.0% at
+4,096 connections, -7.6% and -9.7% at 16,384, with 283k application instructions a
+request where the kept tree had 259k. That's most of the kept tree's gain given back,
+as expected.
+
+Some of it has come back since, again with every output byte the same (the 567 cases):
+
+| Change | Per body (M1) |
+|---|---|
+| The lazy step's search takes only a match longer than the one in hand: a candidate that differs that many bytes in is passed over on one compare | 8.25 to 8.0 us |
+| A match's code and its extra bits in one write, with no branch on whether it has any | |
+| The block's symbols written with the bit writer's state in locals and no branch on when to flush: eight bytes stored every time, the pointer moved past the whole ones | to 7.5 us |
+| The frequency tables cleared by `memset`; the two-codes check stops at the second it finds | |
+
+In all 10% fewer cycles a body on the M1, and on the box 283k to about 269k
+instructions a json-comp request. Keeping the match loop's state in locals, with the
+tables passed by address to free functions, ran 7% fewer instructions on the M1 and
+none fewer on x86-64 (sixteen registers: the values were spilled either way), and no
+faster on either, so the loop stays as it reads best.

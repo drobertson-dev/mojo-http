@@ -260,7 +260,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   codes for the next body, as levels 1 to 3 had done since 6913977, showed one
   response's reader which bytes an earlier response held. Building codes is
   faster instead: 2.85 to 1.77 us on a JSON body of a few KB (M1), with the
-  same output.
+  same output; so is writing a block's symbols (no branch on when the bit
+  writer flushes, a match's code and extra bits in one write) and the lazy
+  step's second search: 8.3 to 7.5 us a body, the same bytes.
 - Generation-checked request handles, and a per-request `Context`.
 - `Static` file serving: conditional requests, single ranges, safe paths.
   Any `If-Range` gets the whole file, since none of its validators is
