@@ -24,7 +24,6 @@ written escaped, branches and loops; no copy of the data, no per-request
 parsing. docs/TEMPLATES.md has the language.
 """
 
-from std.memory import unsafe_memcpy
 from std.sys import size_of
 
 from mojo_http.api.json import (
@@ -51,7 +50,7 @@ from mojo_http.api.json import (
     write_string_bytes,
 )
 from mojo_http.api.rules import ModelField
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 from .syntax import (
     A_BIND,
@@ -809,11 +808,7 @@ def _append(mut out: List[UInt8], p: Int, n: Int):
         return
     var at = len(out)
     out.resize(unsafe_uninit_length=at + n)  # written just below
-    unsafe_memcpy(
-        dest=out.unsafe_ptr().unsafe_offset(at),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-        count=n,
-    )
+    copy_bytes(Int(out.unsafe_ptr()) + at, p, n)
 
 
 def _append_str(mut out: List[UInt8], s: StringSpan):

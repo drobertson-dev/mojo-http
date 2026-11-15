@@ -41,7 +41,7 @@ in the session, on the heap, not on the stack (C16)."""
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 from .crypto import (
     KEY_EC,
@@ -1003,11 +1003,7 @@ def _record(t: _Ptr, mut dest: List[UInt8], mut filled: Int) -> Bool:
             return _bad(t, "application data before the TLS handshake finished")
         if len(dest) - filled < count:
             dest.resize(filled + count + MAX_PLAINTEXT, 0)
-        unsafe_memcpy(
-            dest=dest.unsafe_ptr().unsafe_offset(filled),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=content),
-            count=count,
-        )
+        copy_bytes(Int(dest.unsafe_ptr()) + filled, content, count)
         filled += count
     elif kind == CT_ALERT:
         if count != 2:

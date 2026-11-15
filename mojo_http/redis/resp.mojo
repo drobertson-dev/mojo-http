@@ -10,7 +10,7 @@ A reply is a simple string (`+OK`), an error (`-ERR ...`), an integer
 one has arrived; `Reply.parse` reads it.
 """
 
-from std.memory import unsafe_memcpy
+from mojo_http.http.buffer import copy_bytes
 
 comptime R_NIL = 0
 comptime R_STATUS = 1
@@ -37,11 +37,7 @@ def _put_bytes(mut out: List[UInt8], p: Int, n: Int):
         return
     var at = len(out)
     out.resize(at + n, 0)
-    unsafe_memcpy(
-        dest=out.unsafe_ptr().unsafe_offset(at),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-        count=n,
-    )
+    copy_bytes(Int(out.unsafe_ptr()) + at, p, n)
 
 
 struct Cmd(Copyable, Movable):

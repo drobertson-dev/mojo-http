@@ -9,7 +9,7 @@ append a whole frontend message to a byte list. Nothing here waits or
 allocates beyond the list it's given.
 """
 
-from std.memory import unsafe_memcpy
+from mojo_http.http.buffer import copy_bytes
 
 comptime PROTOCOL_3_0 = 196608
 """The startup message's protocol version: 3 << 16."""
@@ -116,11 +116,7 @@ def put_bytes(mut out: List[UInt8], p: Int, n: Int):
         return
     var at = len(out)
     out.resize(at + n, 0)
-    unsafe_memcpy(
-        dest=out.unsafe_ptr().unsafe_offset(at),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-        count=n,
-    )
+    copy_bytes(Int(out.unsafe_ptr()) + at, p, n)
 
 
 def put_cstr(mut out: List[UInt8], s: StringSpan):

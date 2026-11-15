@@ -2292,3 +2292,49 @@ for speed.
 A lazier reset of the chunked decoder (only after a chunked body) was tried with it
 and left out: it saved a line written per request in the model and nothing on the box,
 and a decoder that could carry one request's state into the next is not worth that.
+
+## Copies: the standard `unsafe_memcpy` finishes a byte at a time (2026-11-15)
+
+A trial that didn't pay showed something that did. `Response.header` was given a memo
+(a line checked once goes in again unchecked), and the line counts said the remembered
+path cost as much as the checked one: 110 of its instructions were the copy of a
+26-byte line into the response's fields.
+
+The standard library's `unsafe_memcpy` is written in Mojo, and compiled for x86-64 it
+is this: up to 16 bytes, two moves that overlap; past that, 32 bytes a step and then
+the rest **one byte at a time**, five instructions each. So 26 bytes are 26 trips round
+a loop, every longer copy ends with up to 31 of them, and a literal over 32 bytes
+keeps the loop too (`mojo build --emit asm`; the same on ARM64, where 26 bytes cost 122
+instructions against 41 through the C library).
+
+`copy_bytes` (`mojo_http/http/buffer.mojo`) does 16 bytes or fewer the standard way,
+in place, and gives anything longer to the C library's `memcpy`. The compiler knows
+that one by name, so a length fixed at compile time still becomes plain moves (a
+40-byte literal: two 32-byte moves that overlap, no call). `ByteBuf.append` uses it,
+and with it every response head, field, frame and body; so do the other copies of
+unknown length on a request's path (HPACK's table, HTTP/2 file frames, TLS plaintext,
+the receive ring, JSON strings, templates, the PostgreSQL and Redis writers, QUIC).
+
+Against the same tree without it, two rounds:
+
+| Profile | Change | Application instructions | Cycles a request |
+|---|---|---|---|
+| static-h2, 1,024 connections | +7.7%, +9.9% | | -7.1%, -9.1% |
+| json-h2c, 1,024 | +2.1%, +3.0% | -3.5%, -1.2% | -2.0%, -3.0% |
+| baseline-h2 | +1.6%, +0.4% | | |
+| pipelined | +1.3%, +0.3% | -12.8%, -10.9% | -1.3%, -0.4% |
+| baseline | +0.4%, -0.0% | -8.0%, -6.9% | -0.4%, +0.0% |
+| async | -0.3%, +1.1% | -6.4%, -5.5% | +0.3%, -1.0% |
+| fortunes | -0.0%, -1.2% | -7.6%, -6.6% | +0.2%, +1.2% |
+| json-comp, 4,096 | +0.2%, +0.1% | -0.8%, -0.8% | |
+| json-tls | +0.0%, -0.7% | -3.6%, -4.3% | -1.5%, -2.0% |
+| baseline-h2c, 4,096 | -0.2%, -0.1% | -2.6%, -3.0% | -6.2%, -6.2% |
+
+static-h2 copies each 16 KiB DATA frame's bytes, which the C library moves in a few
+instructions. Where the rate didn't move the instructions still went: a byte loop is
+cheap in cycles (fortunes dropped 40,000 instructions a request and no cycles), and
+baseline, async and fortunes are held by the kernel or the database. json-tls and
+baseline-h2c are held by their load generators; their cycles a request are the gain.
+
+The memo itself was dropped: with the copy fixed it saved about 170 instructions on a
+response that sets one field, on profiles where the kernel takes nine cycles in ten.

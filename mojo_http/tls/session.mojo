@@ -63,7 +63,7 @@ EncryptedExtensions. A ClientHello with a legacy_session_id is refused
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.net.tcp import TcpStream
 from mojo_http.net.transport import (
     PROTO_H2,
@@ -1486,11 +1486,7 @@ struct TlsTransport(Transport):
                 return _drain(src, gen, t)
             if t[].plain.readable() > 0:
                 var n = min(room, t[].plain.readable())
-                unsafe_memcpy(
-                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst),
-                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=t[].plain.read_ptr()),
-                    count=n,
-                )
+                copy_bytes(dst, t[].plain.read_ptr(), n)
                 t[].plain.consume(n)
                 return n
             if t[].state == _PEER_CLOSED:

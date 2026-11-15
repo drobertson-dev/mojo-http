@@ -40,6 +40,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   was doubled and copied up to size for every response. json-comp +5 to 7% and
   265 to 155 MiB, fortunes 252 to 161 MiB. A connection's record and its I/O source
   are laid out by use, flags together: 1,296 bytes for the two, down to 1,192.
+- Copies of more than 16 bytes go to the C library's `memcpy` (`copy_bytes`): the
+  standard `unsafe_memcpy` moves 32 bytes a step and then finishes a byte at a time,
+  26 trips round a loop for 26 bytes. static-h2 +8 to 10%, json-h2c +2 to 3%,
+  pipelined +1%, and 7 to 13% fewer instructions of our own on HTTP/1.1.
 - With a worker for each CPU the process may use, each stays on its own, on Linux
   (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
   p99 latency 398 to 140 us.

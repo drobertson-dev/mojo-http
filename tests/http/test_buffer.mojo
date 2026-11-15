@@ -2,7 +2,7 @@
 
 from std.testing import assert_equal, assert_true, TestSuite
 
-from mojo_http.http.buffer import BufPool, ByteBuf
+from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
 
 
 def test_no_storage_reads_as_empty() raises:
@@ -28,6 +28,23 @@ def test_no_storage_grows_when_written() raises:
     d.append_byte(0x41)
     d.append_int(-12)
     assert_equal(d.to_string(), "A-12")
+
+
+def test_copies_of_every_length_are_exact() raises:
+    # Both of `copy_bytes`'s ways, and the lengths either side of where they change:
+    # the bytes asked for, and neither neighbour.
+    var src = List[UInt8](length=300, fill=UInt8(0))
+    for i in range(300):
+        src[i] = UInt8((i * 7 + 3) & 0xFF)
+    for n in range(0, 200):
+        for off in range(0, 3):
+            var dst = List[UInt8](length=300, fill=UInt8(0xEE))
+            copy_bytes(Int(dst.unsafe_ptr()) + 8, Int(src.unsafe_ptr()) + off, n)
+            assert_equal(dst[7], UInt8(0xEE), String("before, n=", n))
+            assert_equal(dst[8 + n], UInt8(0xEE), String("after, n=", n))
+            for i in range(n):
+                assert_equal(dst[8 + i], src[off + i], String("byte ", i, " of ", n))
+    _ = src^  # alive until here: the copies were given its address
 
 
 def test_integers_come_out_as_their_digits() raises:

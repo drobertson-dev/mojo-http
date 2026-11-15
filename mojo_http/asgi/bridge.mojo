@@ -45,13 +45,14 @@ the lifespan shutdown runs.
 
 from std.atomic import Atomic, Ordering
 from std.ffi import c_int, external_call
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import getenv, setenv
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
+from mojo_http.http.buffer import copy_bytes
 from mojo_http.http.parser import is_token, sendable_value, utf8_valid
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
@@ -359,11 +360,7 @@ def _append(mut out: List[UInt8], addr: Int, n: Int):
         return
     var at = len(out)
     out.resize(at + n, 0)
-    unsafe_memcpy(
-        dest=out.unsafe_ptr().unsafe_offset(at),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
-        count=n,
-    )
+    copy_bytes(Int(out.unsafe_ptr()) + at, addr, n)
 
 
 def _put(mut buf: List[UInt8], mut offs: List[Int], s: StringSpan, lower: Bool):

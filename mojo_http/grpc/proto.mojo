@@ -22,7 +22,9 @@ The typed writers follow proto3's implicit presence, writing nothing for
 0, False and the empty string; `put_varint` and friends always write.
 """
 
-from std.memory import bitcast, unsafe_memcpy
+from std.memory import bitcast
+
+from mojo_http.http.buffer import copy_bytes
 
 comptime WIRE_VARINT = 0
 comptime WIRE_I64 = 1
@@ -225,11 +227,7 @@ struct ProtoWriter(Movable, Sized):
         if n > 0:
             var at = len(self.buf)
             self.buf.resize(at + n, 0)
-            unsafe_memcpy(
-                dest=self.buf.unsafe_ptr().unsafe_offset(at),
-                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-                count=n,
-            )
+            copy_bytes(Int(self.buf.unsafe_ptr()) + at, p, n)
 
     def int32(mut self, field: Int, v: Int):
         if v != 0:

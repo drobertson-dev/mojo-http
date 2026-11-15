@@ -69,9 +69,8 @@ until it sees ours (`_settle_version`).
 Not yet: 0-RTT.
 """
 
-from std.memory import unsafe_memcpy
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.platform.socket import AF_INET6, SockAddrIn6
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.keys import MAX_HASH
@@ -263,11 +262,7 @@ quic-check's server does) to exercise updates."""
 
 @always_inline
 def _copy(dst: Int, src: Int, n: Int):
-    unsafe_memcpy(
-        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
-        count=n,
-    )
+    copy_bytes(dst, src, n)
 
 
 def _byte(addr: Int) -> Int:
@@ -867,11 +862,7 @@ struct QuicConn(Movable):
                 # Finished comes: a request that came with a lost Finished isn't lost too.
                 if len(self.early_app) < _EARLY_APP:
                     var copy = List[UInt8](length=data + n - packet, fill=0)
-                    unsafe_memcpy(
-                        dest=copy.unsafe_ptr(),
-                        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=packet),
-                        count=len(copy),
-                    )
+                    copy_bytes(Int(copy.unsafe_ptr()), packet, len(copy))
                     self.early_app.append(copy^)
                 continue  # a short header packet runs to the datagram's end
             var pn = 0

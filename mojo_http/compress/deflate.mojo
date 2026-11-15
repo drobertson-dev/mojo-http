@@ -26,7 +26,7 @@ from std.bit import bit_reverse, bit_width, count_trailing_zeros
 from std.math import log2
 from std.memory import unsafe_memcpy, unsafe_memset
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 from .bytes import byte_at, load32, load64, store32, store64
 from .codes import CODELEN_CODES, DIST_CODES, END_BLOCK, LENGTH_CODES, LITLEN_CODES, DeflateCodes
@@ -655,11 +655,7 @@ struct Deflater(Movable):
             w.flush()
             w.put(k | ((~k & 0xFFFF) << 16), 32)
             w.flush()
-            unsafe_memcpy(
-                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w.dst),
-                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src + at),
-                count=k,
-            )
+            copy_bytes(w.dst, src + at, k)
             w.dst += k
             at += k
             if at == n:
@@ -811,11 +807,7 @@ struct Deflater(Movable):
             w.flush()
             w.put(k | ((~k & 0xFFFF) << 16), 32)
             w.flush()
-            unsafe_memcpy(
-                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w.dst),
-                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at),
-                count=k,
-            )
+            copy_bytes(w.dst, at, k)
             w.dst += k
             at += k
             left -= k

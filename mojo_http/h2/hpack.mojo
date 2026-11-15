@@ -15,9 +15,8 @@ SETTINGS_HEADER_TABLE_SIZE doesn't matter. Strings are Huffman-coded when
 that is shorter.
 """
 
-from std.memory import unsafe_memcpy
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 from .tables import HUFFMAN_CODES, HUFFMAN_SYMBOLS, STATIC_ENTRIES, STATIC_TABLE
 
@@ -323,16 +322,8 @@ struct HpackDecoder(Movable):
             self.start = 0
             self.end = live
         var at = self.end
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name),
-            count=name_len,
-        )
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at + name_len),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=value),
-            count=value_len,
-        )
+        copy_bytes(base + at, name, name_len)
+        copy_bytes(base + at + name_len, value, value_len)
         self.end += n
         var s = (self.oldest + self.count) % self.slots
         r[unsafe_offset=3 * s] = at
@@ -773,11 +764,7 @@ struct HpackEncoder(Movable):
         var d = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at)
         for k in range(name_len):
             d[unsafe_offset=k] = UInt8(_lower(_b(name + k)))
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + at + name_len),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=value),
-            count=value_len,
-        )
+        copy_bytes(base + at + name_len, value, value_len)
         self.end += n
         var s = (self.oldest + self.count) % self.slots
         r[unsafe_offset=3 * s] = at

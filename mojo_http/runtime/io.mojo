@@ -57,11 +57,9 @@ finished send wakes the writer only if it found the queue full.
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
-
-from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget
 
-from mojo_http.http.buffer import BufPool, ByteBuf
+from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
@@ -593,11 +591,7 @@ struct IoDriver(Movable):
                 var bid = q >> 32
                 var left = (q & 0xFFFFFFFF) - s[].rx_off
                 var c = min(left, room - n)
-                unsafe_memcpy(
-                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst + n),
-                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=r[].buffer(bid) + s[].rx_off),
-                    count=c,
-                )
+                copy_bytes(dst + n, r[].buffer(bid) + s[].rx_off, c)
                 n += c
                 if c == left:
                     r[].give_back(bid)

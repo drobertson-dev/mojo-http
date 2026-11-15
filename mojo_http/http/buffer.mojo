@@ -12,8 +12,34 @@ still in cache, whichever connection is being served.
 """
 
 from std.bit import bit_width
+from std.ffi import external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.os import abort
+
+
+@always_inline
+def copy_bytes(dest: Int, src: Int, n: Int):
+    """`n` bytes from `src` to `dest`; the two don't overlap.
+
+    Use this, not `unsafe_memcpy`, for any length that isn't a small
+    constant. The standard one copies 32 bytes a step and then finishes a
+    byte at a time, so 26 bytes are 26 trips round a loop and every longer
+    copy ends with up to 31 (bench/README.md, "Copies"). Here 16 bytes or
+    fewer are two moves in place and anything longer is the C library's,
+    which the compiler also knows: a length fixed at compile time becomes
+    plain moves with no call."""
+    if n <= 16:
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dest),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
+            count=n,
+        )
+    else:
+        _ = external_call["memcpy", Pointer[UInt8, MutUntrackedOrigin]](
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dest),
+            Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
+            n,
+        )
 
 
 comptime _PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
@@ -148,7 +174,7 @@ struct ByteBuf(Movable):
             new_cap *= 2
         var nd = alloc(Layout[UInt8](count=new_cap)).into_thin()
         if self.end > 0:
-            unsafe_memcpy(dest=nd.unsafe_ptr(), src=self._data.unsafe_ptr(), count=self.end)
+            copy_bytes(Int(nd.unsafe_ptr()), Int(self._data.unsafe_ptr()), self.end)
         var old = self._data^
         if self.cap > 0:
             dealloc(old^.unsafe_with_layout(Layout[UInt8](count=self.cap)))
@@ -164,11 +190,7 @@ struct ByteBuf(Movable):
         if n <= 0:
             return
         self.reserve(n)
-        unsafe_memcpy(
-            dest=self._data.unsafe_ptr().unsafe_offset(self.end),
-            src=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=src),
-            count=n,
-        )
+        copy_bytes(Int(self._data.unsafe_ptr()) + self.end, src, n)
         self.end += n
 
     @always_inline

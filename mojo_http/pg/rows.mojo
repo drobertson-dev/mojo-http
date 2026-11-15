@@ -15,7 +15,7 @@ came, one copy per row, and converts on access.
         var name = rows.text(r, 1)        # a view of the rows' bytes
 """
 
-from std.memory import unsafe_memcpy
+from mojo_http.http.buffer import copy_bytes
 
 from .wire import get_i16, get_i32, get_u8, text_at
 
@@ -103,11 +103,7 @@ struct Rows(Movable, Sized):
                 at += l
         var size = n - 2
         self.data.resize(base + size, 0)
-        unsafe_memcpy(
-            dest=self.data.unsafe_ptr().unsafe_offset(base),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=copy_from),
-            count=size,
-        )
+        copy_bytes(Int(self.data.unsafe_ptr()) + base, copy_from, size)
         self.columns = cols
         self.count += 1
         return True

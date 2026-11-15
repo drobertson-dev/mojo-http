@@ -39,11 +39,10 @@ past it, the input is refused as malformed. Skipped values (unknown
 fields) are skipped without recursion.
 """
 
-from std.memory import unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from std.bit import count_trailing_zeros
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.server import Response
 from std.math import floor, log10
 from std.os import abort
@@ -442,11 +441,7 @@ def write_string_bytes(s: StringSpan, mut out: ByteBuf):
                 _store64(d + 1, a)
                 _store64(d + 1 + n - 8, b)
             else:
-                unsafe_memcpy(
-                    dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + 1),
-                    src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
-                    count=n,
-                )
+                copy_bytes(d + 1, p, n)
             _store8(d + 1 + n, 0x22)
             out.end += n + 2
             return
@@ -585,11 +580,7 @@ def _append_key[first: Bool](mut out: ByteBuf, name: StaticString):
     comptime if not first:
         p[unsafe_offset=0] = 0x2C  # ,
     p[unsafe_offset=lead - 1] = 0x22  # "
-    unsafe_memcpy(
-        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d + lead),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(name.unsafe_ptr())),
-        count=n,
-    )
+    copy_bytes(d + lead, Int(name.unsafe_ptr()), n)
     p[unsafe_offset=lead + n] = 0x22  # "
     p[unsafe_offset=lead + n + 1] = 0x3A  # :
     out.end += lead + n + 2

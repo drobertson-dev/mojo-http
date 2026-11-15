@@ -63,7 +63,7 @@ from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.sys import size_of
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.parser import byte, eq_ignore_case, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
@@ -2174,11 +2174,7 @@ def _file_frame(h: H2Ptr, s: SlotPtr, sc: ConnPtr, buf: Pointer[ByteBuf, MutUntr
         # room for its header, then write the header for what came.
         buf[].reserve(9 + m)
         if s[].mem_block != 0:
-            unsafe_memcpy(
-                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=buf[].write_ptr() + 9),
-                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=shared_bytes(s[].mem_block) + s[].file_off),
-                count=m,
-            )
+            copy_bytes(buf[].write_ptr() + 9, shared_bytes(s[].mem_block) + s[].file_off, m)
         else:
             m = pread(s[].file_fd, buf[].write_ptr() + 9, m, s[].file_off)
             if m <= 0:
