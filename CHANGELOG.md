@@ -374,7 +374,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   double's digits or a tie's odd digit
   ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
   A string is checked for escapes eight bytes at a time and copied whole; one of
-  fewer than eight, as two loads that overlap, with no loop.
+  fewer than eight, as two loads that overlap, with no loop. An integer of up to
+  four digits is written where it's asked for, with one division at most.
 - An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
 - `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
   document included, but for three deliberate differences.

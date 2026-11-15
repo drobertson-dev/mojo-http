@@ -30,6 +30,27 @@ def test_no_storage_grows_when_written() raises:
     assert_equal(d.to_string(), "A-12")
 
 
+def test_integers_come_out_as_their_digits() raises:
+    # Around every change in the number of digits, both of `append_int`'s paths.
+    var edges: List[Int] = [0, 1, 9, 10, 11, 99, 100, 101, 109, 110, 999, 1000, 1001, 1099, 9999, 10000, 10001, 65535, 99999, 100000, 4294967296, Int.MAX]
+    var b = ByteBuf(0)
+    var want = String()
+    for v in edges:
+        b.append_int(v)
+        b.append_byte(0x20)
+        want += String(v, " ")
+        b.append_int(-v)
+        b.append_byte(0x20)
+        want += String(-v, " ")
+    b.append_int(Int.MIN)
+    want += String(Int.MIN)
+    assert_equal(b.to_string(), want)
+    for v in range(12000):
+        var one = ByteBuf(0)
+        one.append_int(v)
+        assert_equal(one.to_string(), String(v))
+
+
 def test_take_gives_storage_only_if_none() raises:
     var pool = BufPool()
     var b = ByteBuf(0)

@@ -2233,3 +2233,30 @@ baseline-h2c, whose responses are a few bytes, didn't move (+0.5%, -1.1%), and n
 changes where less than a megabyte is queued in a turn, which is every HTTP/1.1
 profile. static-h2's two rounds differ because the profile itself runs at one of two
 rates from run to run; both moved the same way.
+
+## JSON: a remembered route's parameters, and integers of up to four digits (2026-11-15)
+
+Two more from the line counts, measured together.
+
+Every json request's path is `/json/:count`. The router remembered which route a path
+matched but walked the route's pattern again to record the parameter; a slot now keeps
+where up to two parameters were in the path, and the same path again takes them from
+there. `Router.endpoint` is also no longer inlined into `Static`'s, where the compiler
+copied each of the router's fields out and back around it for every request.
+
+`ByteBuf.append_int` counted a number's digits and wrote them from the end, through a
+call. Up to four digits (most counts, prices and lengths) are now written where the
+number is asked for, with one division at most; `append_str` and `append_byte` are
+inlined too.
+
+Against the tree before both, two rounds:
+
+| Profile | Change | Application instructions |
+|---|---|---|
+| json-h2c, 1,024 connections | +5.4%, +1.7% | 37.0k to 33.9k |
+| json-comp, 4,096 | +1.7%, -0.5% | 258k to 252k |
+| async | +0.2%, -0.8% | 7,370 to 7,100 |
+| baseline | +0.3%, +0.0% | 6,610 to 6,540 |
+
+Only json-h2c is limited by its own instructions; the others spend theirs in the
+compressor, the database's round trip or the kernel, and held their rates.

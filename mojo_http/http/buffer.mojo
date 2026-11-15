@@ -171,17 +171,50 @@ struct ByteBuf(Movable):
         )
         self.end += n
 
+    @always_inline
     def append_str(mut self, s: StringSpan):
+        # Inlined for the same reason as `append`: most callers pass a literal.
         self.append(Int(s.unsafe_ptr()), s.byte_length())
 
+    @always_inline
     def append_byte(mut self, b: UInt8):
         self.reserve(1)
         self._data.unsafe_ptr()[unsafe_offset=self.end] = b
         self.end += 1
 
+    @always_inline
     def append_int(mut self, v: Int):
-        """Decimal ASCII: the digits counted first, then written in place
-        from the end two at a time (unsigned: division by a constant is a
+        """Decimal ASCII. Up to four digits (most of the numbers a response
+        carries: counts, prices, a Content-Length) are written here, where
+        it's called, with one division at most; longer or negative ones go
+        through `_append_long`."""
+        if v < 0 or v > 9999:
+            self._append_long(v)
+            return
+        self.reserve(4)
+        var q = Int(self._data.unsafe_ptr()) + self.end
+        if v < 100:
+            if v < 10:
+                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + v)
+                self.end += 1
+            else:
+                _put_pair(q, v)
+                self.end += 2
+            return
+        var hi = Int(UInt64(v) // 100)
+        var lo = v - 100 * hi
+        if hi < 10:
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + hi)
+            _put_pair(q + 1, lo)
+            self.end += 3
+        else:
+            _put_pair(q, hi)
+            _put_pair(q + 2, lo)
+            self.end += 4
+
+    def _append_long(mut self, v: Int):
+        """`append_int` for any Int: the digits counted first, then written in
+        place from the end two at a time (unsigned: division by a constant is a
         multiply)."""
         # Byte values are literal: `ord` on a literal isn't folded on the
         # release compiler (see `parser.byte`), and this runs per response.
