@@ -62,25 +62,29 @@ stop_server() {
     fi
 }
 
+# $OUTPUT goes through printf, never echo: s_client dumps the session ticket in
+# hex with its bytes as text beside it, sh's echo reads backslash escapes, and a
+# "\c" among those bytes (one ticket in a few hundred has one) ends the output
+# there, before the response.
 check() { # name, then the patterns the output must contain; reads $OUTPUT
     name=$1
     shift
     missing=""
     for pattern in "$@"; do
-        echo "$OUTPUT" | grep -q -- "$pattern" || missing="$missing [$pattern]"
+        printf '%s\n' "$OUTPUT" | grep -q -- "$pattern" || missing="$missing [$pattern]"
     done
     if [ -z "$missing" ]; then
         echo "ok   $name"
         pass=$((pass + 1))
     else
         echo "FAIL $name: missing$missing"
-        echo "$OUTPUT" | sed 's/^/       /' | tail -15
+        printf '%s\n' "$OUTPUT" | sed 's/^/       /' | tail -15
         fail=$((fail + 1))
     fi
 }
 
 without() { # name, pattern the output must not contain, then patterns it must
-    if echo "$OUTPUT" | grep -q -- "$2"; then
+    if printf '%s\n' "$OUTPUT" | grep -q -- "$2"; then
         echo "FAIL $1: found [$2]"
         fail=$((fail + 1))
     else
@@ -91,7 +95,7 @@ without() { # name, pattern the output must not contain, then patterns it must
 }
 
 refused() { # name, then the patterns the output must contain; no response allowed
-    if echo "$OUTPUT" | grep -q "Hello, World!"; then
+    if printf '%s\n' "$OUTPUT" | grep -q "Hello, World!"; then
         echo "FAIL $1: got a response"
         fail=$((fail + 1))
     else
