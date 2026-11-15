@@ -1764,6 +1764,18 @@ def _number(req: Request, res: Response):
     res.text(req.param_int("n") * 2)
 
 
+def _pair(req: Request, res: Response):
+    res.text(String(req.param("a"), "+", req.param("b")))
+
+
+def _triple(req: Request, res: Response):
+    res.text(String(req.param("a"), "+", req.param("b"), "+", req.param("c")))
+
+
+def _rest(req: Request, res: Response):
+    res.text(String("[", req.param("rest"), "]"))
+
+
 def _where(req: Request, res: Response):
     res.text(String(req.path(), "|", req.query(), "|", req.query(), "|", req.query_param("a"), "|", req.path()))
 
@@ -1791,6 +1803,9 @@ def test_a_router_remembers_without_mixing_answers_up() raises:
     r.get("/items/:id", _item)
     r.get("/twice/:n", _number)
     r.get("/where", _where)
+    r.get("/u/:a/p/:b", _pair)
+    r.get("/t/:a/:b/:c", _triple)
+    r.get("/f/*rest", _rest)
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
     var req = String()
     var want = List[String]()
@@ -1805,6 +1820,14 @@ def test_a_router_remembers_without_mixing_answers_up() raises:
             want.append("put a")
             req += String("GET /items/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String(i))
+            # Parameters come from where they are in this request's path: two (their
+            # places are remembered), three (the pattern is walked again), the rest.
+            req += String("GET /u/x", i, "/p/y", i * 7, " HTTP/1.1\r\nHost: t\r\n\r\n")
+            want.append(String("x", i, "+y", i * 7))
+            req += String("GET /t/", i, "/bb/c", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
+            want.append(String(i, "+bb+c", i))
+            req += String("GET /f/d", i, "/e HTTP/1.1\r\nHost: t\r\n\r\n")
+            want.append(String("[d", i, "/e]"))
         # More paths than it has room for: each answer is still its own.
         for i in range(40):
             req += String("GET /twice/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")

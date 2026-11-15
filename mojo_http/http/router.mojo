@@ -22,6 +22,8 @@ Add every route before serving: each worker serves its own copy, so a
 route added to the original afterwards reaches no worker.
 """
 
+from std.ffi import c_int, external_call
+
 from .app import App, AsyncHandler, Endpoint
 from .parser import byte
 from .server import Handler, Request, Response
@@ -68,6 +70,9 @@ def _byte(addr: Int, i: Int) -> UInt8:
 
 comptime _HIT_MAX = 96
 """The longest method and path `Router` remembers the answer for."""
+comptime _HIT_PARAMS = 2
+"""How many of a route's parameters a slot keeps the places of."""
+comptime _HIT_PAR = 1 + 4 * _HIT_PARAMS
 comptime _HIT_SLOTS = 8
 """How many answers it remembers (a power of two), each method and path in the one slot
 the method's first byte and length and the path's length and last byte choose: GET,
@@ -103,6 +108,11 @@ struct Router(App):
     """How many of each slot's bytes are in use."""
     var _hit_k: List[Int]
     """The route each slot's matched, -1 for the fallback, -2 for nothing remembered."""
+    var _hit_par: List[Int]
+    """The parameters each slot's route takes from its path, _HIT_PAR Ints a slot: how
+    many (-1: more than it keeps, so the pattern is walked again), then for each its
+    name (offset in the arena, length) and its value (offset in the path, length). The
+    same path again has the same values in the same places."""
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
@@ -114,6 +124,7 @@ struct Router(App):
         self._hit = List[UInt8](length=_HIT_SLOTS * _HIT_MAX, fill=0)
         self._hit_len = List[Int](length=_HIT_SLOTS, fill=0)
         self._hit_k = List[Int](length=_HIT_SLOTS, fill=-2)
+        self._hit_par = List[Int](length=_HIT_SLOTS * _HIT_PAR, fill=0)
 
     # ---------------------------------------------------------- building
 
@@ -289,7 +300,10 @@ struct Router(App):
             return True
         return head and _same(m, r.method_len, Int("GET".ptr()), 3)
 
+    @no_inline
     def endpoint(mut self, req: Request) -> Endpoint:
+        # Not inlined: inlined into a wrapper's `endpoint` (Static's), every field
+        # here was copied out and back around it, for each request.
         var path = req.path()
         var p = Int(path.unsafe_ptr())
         var n = path.byte_length()
@@ -302,13 +316,22 @@ struct Router(App):
         if n > 0:
             slot += Int(_byte(p, n - 1))
         slot &= _HIT_SLOTS - 1
-        var hk = self._hit_k[slot]
-        if hk != -2 and self._hit_len[slot] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
+        var hk = self._hit_k.unsafe_ptr()[unsafe_offset=slot]
+        if hk != -2 and self._hit_len.unsafe_ptr()[unsafe_offset=slot] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
             self.last_match = hk
             if hk < 0:
                 return self._fallback
-            if self._has_params(hk):
+            var par = self._hit_par.unsafe_ptr().unsafe_offset(slot * _HIT_PAR)
+            var count = par[unsafe_offset=0]
+            if count < 0:
                 _ = self._match(hk, p, n, req, True)
+            elif count > 0:
+                var base = Int(self._arena.unsafe_ptr())
+                for j in range(count):
+                    req.add_param(
+                        _span(base + par[unsafe_offset=4 * j + 1], par[unsafe_offset=4 * j + 2]),
+                        _span(p + par[unsafe_offset=4 * j + 3], par[unsafe_offset=4 * j + 4]),
+                    )
             return self._routes[hk].endpoint
         var head = _same(mp, mn, Int("HEAD".ptr()), 4)
         # The path's first segment's length, found once: a route whose
@@ -345,9 +368,15 @@ struct Router(App):
         for s in range(_HIT_SLOTS):
             self._hit_k[s] = -2
 
+    @always_inline
     def _hit_same(self, slot: Int, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
+        """The slot holds this method and path (its length is theirs and the space's)."""
         var h = Int(self._hit.unsafe_ptr()) + slot * _HIT_MAX
-        return _same(h, mn, mp, mn) and _byte(h, mn) == byte[" "]() and _same(h + mn + 1, n, p, n)
+        return (
+            _byte(h, mn) == byte[" "]()
+            and external_call["memcmp", c_int](h, mp, mn) == 0
+            and external_call["memcmp", c_int](h + mn + 1, p, n) == 0
+        )
 
     def _remember(mut self, slot: Int, mp: Int, mn: Int, p: Int, n: Int, k: Int):
         """Slot `slot` := this request's method and path, answered by route `k`
@@ -363,14 +392,43 @@ struct Router(App):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = _byte(p, i)
         self._hit_len[slot] = mn + 1 + n
         self._hit_k[slot] = k
+        self._slot_params(slot, k, p, n)
 
-    def _has_params(self, k: Int) -> Bool:
-        """Route `k` records parameters (a `:name` or `*rest` segment)."""
-        ref r = self._routes[k]
-        for s in range(r.seg_count):
-            if self._segs[3 * (r.seg_first + s)] != _LIT:
-                return True
-        return False
+    def _slot_params(mut self, slot: Int, k: Int, path: Int, n: Int):
+        """Slot `slot`'s `_hit_par`: what `_match` records for route `k` and this path
+        (which it matched)."""
+        var at = slot * _HIT_PAR
+        self._hit_par[at] = 0
+        if k < 0:
+            return
+        var first = self._routes[k].seg_first
+        var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
+        for s in range(self._routes[k].seg_count):
+            var kind = self._segs[3 * (first + s)]
+            var off = self._segs[3 * (first + s) + 1]
+            var sl = self._segs[3 * (first + s) + 2]
+            var j = pos
+            if kind == _REST:
+                if sl == 0:
+                    return
+                pos = min(pos, n)
+                j = n
+            else:
+                while j < n and _byte(path, j) != byte["/"]():
+                    j += 1
+            if kind != _LIT:
+                var count = self._hit_par[at]
+                if count == _HIT_PARAMS:
+                    self._hit_par[at] = -1
+                    return
+                self._hit_par[at + 4 * count + 1] = off
+                self._hit_par[at + 4 * count + 2] = sl
+                self._hit_par[at + 4 * count + 3] = pos
+                self._hit_par[at + 4 * count + 4] = j - pos
+                self._hit_par[at] = count + 1
+            if kind == _REST:
+                return
+            pos = j + 1
 
 
 @always_inline

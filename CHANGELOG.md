@@ -264,7 +264,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `Router` (path parameters, a rest segment, 405 with `Allow`). It remembers what the
   last eight methods and paths it saw matched, so GET and POST on one path don't send
   each other back to the scan; with the target's `?` found once a request, baseline's
-  instructions in our code went down 11% a request.
+  instructions in our code went down 11% a request. A remembered path's parameters
+  (up to two) are taken from the places they were in last time, without walking the
+  route's pattern again.
 - `Response.text(Int)`: a number's digits as the body, written straight in.
 - `Compress` codes at level 2 unless told otherwise: on JSON about a fifth smaller than
   level 1 and at most a quarter slower. WebSocket messages stay at level 1.
