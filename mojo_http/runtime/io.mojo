@@ -37,8 +37,12 @@ write-behind: `uring_send` copies the bytes to the source's queue and
 reports them taken at once (as send(2) does when the socket buffer has
 room); one send at a time goes to the kernel per source, from the
 operation's own buffer (MSG_WAITALL: all of it, or an error), the next
-from what queued meanwhile. Past _TX_HIGH queued, `uring_send` says not
-yet and the writer waits. A failed send fails the ones after. Every
+from what queued meanwhile. A queue becomes a send just before the
+ring's entries go to the kernel (`_rearm`), not when its first bytes
+arrive, so everything a turn of the worker's tasks wrote goes in one
+(TLS writes a batch record by record: handed over at the first, a batch
+went as that record alone and then the rest). Past _TX_HIGH queued,
+`uring_send` says not yet and the writer waits. A failed send fails the ones after. Every
 operation is an entry in the driver's table (`ops`), its user data that
 entry's index and a sequence number, and a completion for a source since
 closed (its generation moved on) only frees the entry. A close cancels
@@ -144,6 +148,9 @@ struct IoSource(Movable):
     """`uring_send` said not yet (the queue was full): the writer is woken
     when there's room again, and only then (a send finishing otherwise
     wakes no one: write-behind always has room)."""
+    var tx_kicked: Bool
+    """The queue is to be handed to a send before the next submission (it's
+    in the driver's `tx_kick`)."""
 
     def __init__(out self):
         self.gen = 1
@@ -179,6 +186,7 @@ struct IoSource(Movable):
         self.tx_err = 0
         self.tx_fin = False
         self.tx_full = False
+        self.tx_kicked = False
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -304,7 +312,8 @@ struct IoDriver(Movable):
     var lingers: List[Int]
     """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
     var tx_kick: List[Int]
-    """Sources whose next send found the submission queue full."""
+    """Sources with bytes queued and no send in flight: each gets its send before
+    the next submission (`_rearm`)."""
     var reaps: Int
     """Times completions have been applied (`Request.ring_reap`)."""
     var linger_next: Int
@@ -416,6 +425,7 @@ struct IoDriver(Movable):
         s[].tx_err = 0
         s[].tx_fin = False
         s[].tx_full = False
+        s[].tx_kicked = False
         return addr
 
     def open_uring(mut self, fd: Int, executor: Int) -> Int:
@@ -615,8 +625,7 @@ struct IoDriver(Movable):
         var k = min(n, room)
         self.bufs.take(s[].tx_pend, k)
         s[].tx_pend.append(data, k)
-        if s[].tx_op == 0:
-            self._tx_issue(src)
+        self._tx_kick(src)
         return k
 
     def uring_send_buf(mut self, src: Int, mut buf: ByteBuf) -> Int:
@@ -638,8 +647,7 @@ struct IoDriver(Movable):
             swap(s[].tx_pend, buf)
             self.bufs.take(buf, 4096)
             buf.clear()
-            if s[].tx_op == 0:
-                self._tx_issue(src)
+            self._tx_kick(src)
             return n
         var k = self.uring_send(src, buf.read_ptr(), n)
         if k > 0:
@@ -651,13 +659,17 @@ struct IoDriver(Movable):
         writer that fills them in place (TLS seals its records there, rather
         than sealing them in a buffer of its own and then copying): their
         address, an error code (a send failed), or URING_NOT_YET (the
-        queue is full; the writer is woken as sends finish). The queue may
-        pass _TX_HIGH by one such piece. `uring_tx_commit` says how many of
-        the `n` were used and sends them."""
+        queue is full; the writer is woken as sends finish). The queue stays
+        within _TX_HIGH, unless one piece alone is larger. `uring_tx_commit`
+        says how many of the `n` were used and sends them."""
         var s = src_at(src)
         if s[].tx_err != 0:
             return s[].tx_err
-        if s[].tx_pend.readable() >= _TX_HIGH:
+        var held = s[].tx_pend.readable()
+        if held > 0 and held + n > _TX_HIGH:
+            # Kept within _TX_HIGH: the largest buffer the pool keeps, so a full
+            # queue never grows past it (a copy of all it holds, into storage
+            # that then goes back to the allocator, not the pool).
             s[].writable = False
             s[].tx_full = True
             return URING_NOT_YET
@@ -670,8 +682,27 @@ struct IoDriver(Movable):
         written; they go out."""
         var s = src_at(src)
         s[].tx_pend.commit(used)
-        if s[].tx_op == 0:
-            self._tx_issue(src)
+        self._tx_kick(src)
+
+    def uring_tx_expect(mut self, src: Int, n: Int):
+        """A writer is about to queue `n` bytes in pieces (a batch of TLS
+        records): an empty queue gets storage for them now (up to _TX_HIGH),
+        so it doesn't grow piece by piece, copying what it holds each time."""
+        var s = src_at(src)
+        if s[].tx_err == 0:
+            self.bufs.take(s[].tx_pend, min(n, _TX_HIGH), 0)
+
+    @always_inline
+    def _tx_kick(mut self, src: Int):
+        """The source has bytes queued: with no send in flight, its queue is
+        handed to one before the next submission (`_rearm`), not now, so what
+        the worker's tasks queue before then goes in the same send. (Handed
+        over at once, a batch sealed record by record went as its first record
+        alone and then the rest.)"""
+        var s = src_at(src)
+        if s[].tx_op == 0 and not s[].tx_kicked:
+            s[].tx_kicked = True
+            self.tx_kick.append(src)
 
     def _tx_issue(mut self, src: Int):
         """The source's queue handed to a send (none in flight)."""
@@ -680,6 +711,7 @@ struct IoDriver(Movable):
             return
         var e = self._sqe()
         if e == 0:
+            s[].tx_kicked = True
             self.tx_kick.append(src)  # issued before the next submission
             return
         var i = self._op_new(_OP_SEND, src)
@@ -806,6 +838,8 @@ struct IoDriver(Movable):
             self._cancel_op(s[].rx_op - 1)
             s[].rx_op = 0
             s[].rx_stop = False
+        if s[].tx_op == 0 and s[].tx_err == 0 and s[].tx_pend.readable() > 0:
+            self._tx_issue(src)  # queued since the last submission: it goes first
         var lingering = False
         if s[].tx_op != 0 and s[].tx_err == 0 and s[].tx_pend.readable() > 0:
             # More queued behind the send in flight: that send becomes the
@@ -843,6 +877,7 @@ struct IoDriver(Movable):
         var r = _ring_at(self.ring)
         var drained = List[WaitToken]()
         var until = monotonic_ns() + 1_000_000_000
+        self._rearm()  # queues not yet handed to a send
         while (len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0) and monotonic_ns() < until:
             r[].publish_buffers()
             if r[].submit() < 0:
@@ -893,13 +928,23 @@ struct IoDriver(Movable):
                 var s = src_at(src)
                 if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_end == 1:
                     self._arm_recv(src)
-        if len(self.tx_kick) > 0:
-            var kick = List[Int]()
-            swap(kick, self.tx_kick)
-            for k in range(len(kick)):
-                var s = src_at(kick[k])
+        var kicked = len(self.tx_kick)
+        if kicked > 0:
+            # In place (every send comes through here: the list keeps its storage).
+            # One that finds the submission queue full goes back on the end.
+            for k in range(kicked):
+                var src = self.tx_kick[k]
+                var s = src_at(src)
+                s[].tx_kicked = False
                 if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
-                    self._tx_issue(kick[k])
+                    self._tx_issue(src)
+            if len(self.tx_kick) == kicked:
+                self.tx_kick.clear()
+            else:
+                var again = List[Int](capacity=len(self.tx_kick) - kicked)
+                for k in range(kicked, len(self.tx_kick)):
+                    again.append(self.tx_kick[k])
+                self.tx_kick = again^
 
     def _linger_check(mut self):
         """Cancel the sends of lingering fds past their deadline (a peer not

@@ -1548,6 +1548,12 @@ struct TlsTransport(Transport):
         return k
 
     @staticmethod
+    def expect(src: Int, gen: Int, state: Int, n: Int):
+        # As records: each with its header, content type and tag.
+        var room = tls_record_room(state)
+        TcpTransport.expect(src, gen, 0, n + (n // room + 1) * sealed_len(0))
+
+    @staticmethod
     def record_room(state: Int) -> Int:
         return tls_record_room(state)
 

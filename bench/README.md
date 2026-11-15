@@ -2106,3 +2106,71 @@ instructions a json-comp request. Keeping the match loop's state in locals, with
 tables passed by address to free functions, ran 7% fewer instructions on the M1 and
 none fewer on x86-64 (sixteen registers: the values were spilled either way), and no
 faster on either, so the loop stays as it reads best.
+
+## What the rivals do in the kernel, and a TLS batch in one send (2026-11-14)
+
+Profiles of our own server had stopped saying why static-h2 trailed fib by 4 to 8%. A
+comparison of both servers under the same load did (`bench/httparena/box/diag.sh`: busy
+cores, hardware counters, system calls and the size of every send and receive on the
+server's cores, for ours and then the rival). On the six profiles we trailed, at
+`1dadf5f`, a request cost:
+
+| Profile, connections | Requests/s, ours / rival | App instructions | Kernel instructions | Cycles | Sends a request, size |
+|---|---|---|---|---|---|
+| echo-ws, 512 | 1.900M / aegon 1.929M | 2,138 / 1,683 | 18.8k / 18.7k | 31.0k / 30.5k | 0.90, 7 B / 0.90, 7 B |
+| unary-grpc, 256 | 5.72M / aegon 5.86M | 12.8k / 22.5k | 0.46k / 0.38k | 4.8k / 8.2k | 0.010, 4.0 KB / 0.009, 3.7 KB |
+| static-h2, 1,024 | 683k / fib 707k | 36.4k / 76.5k | 9.5k / 7.9k | 86.1k / 82.5k | 0.137, 129 KB / 0.032, 519 KB |
+| async, 32,000 | 1.263M / viltrum 1.346M | 7,547 / 5,805 | 19.6k / 20.2k | 46.6k / 43.6k | 0.97, 103 B / 0.99, 118 B |
+| baseline, 4,096 | 1.710M / aegon 1.786M | 6,623 / 4,265 | 19.1k / 19.5k | 34.3k / 33.0k | 0.93, 103 B / 0.95, 103 B |
+| json-h2c, 4,096 | 2.624M / plod 2.806M | 39.8k / 40.9k | 1.9k / 1.8k | 22.4k / 20.9k | 0.033, 113 KB / 0.033, 113 KB |
+
+What it says, profile by profile:
+
+- **echo-ws, baseline**: the kernel does the same work for both, nine tenths of the
+  cycles; the whole gap is our own instructions a request (the io_uring layer is about
+  900 of echo-ws's 2,138).
+- **unary-grpc**: the load generator's cores are full for both, and ours are half idle.
+  What limits the rate is what h2load parses for each response
+  (`bench/httparena/box/frames.py` prints a server's frames): aegon's HEADERS carry two
+  fields, ours carried five.
+- **async**: our code runs at 0.65 instructions a cycle there. With 2,000 connections a
+  worker, each is cold when its turn comes: what a request touches there is measured
+  next.
+- **json-h2c**: fewer instructions than plod and 7% more cycles, with a quarter more
+  cache misses and three times the TLB misses, and only at 4,096 connections.
+- **static-h2**: fib hands the kernel a whole batch of 32 responses in one send. We sent
+  the first 16 KB TLS record on its own and then the rest, and 6% of our cycles were one
+  `memcpy` loop in libc.
+
+That last one was the send queue. Over TLS a batch is sealed a record at a time into the
+connection's io_uring send queue, and the queue was handed to a send operation when its
+first bytes arrived: the first record went alone, and the others queued behind it for a
+second send a turn later. That second queue began at one record's size and doubled as
+records were added, copying what it held each time. It was also allowed one record past
+256 KiB, the largest buffer the pool keeps, so a full queue grew once more, to 512 KiB:
+a copy of all of it into storage that then went back to the allocator.
+
+Now a queue becomes a send just before the ring's entries go to the kernel, so everything
+a turn of the worker's tasks wrote goes in one; a writer that knows how much is coming
+says so (`Transport.expect`), and the queue takes one buffer of that size; and the queue
+stays within the pool's largest size. Against `1dadf5f`, two rounds each:
+
+| Profile | Before | After | Change |
+|---|---|---|---|
+| static-h2, 1,024 connections | 666k, 669k | 802k, 791k | +20.5%, +18.2% |
+| static-h2, 256 | 682k, 703k | 862k, 907k | +26.3%, +29.2% |
+| static-tls | 555k, 553k | 569k, 569k | +2.5%, +2.9% (the load generator's limit; cycles a request -4.8%, -9.5%) |
+| baseline-h2, 1,024 | 12.89M, 13.15M | 12.63M, 12.91M | -2.0%, -1.8% (not saturated: its rate moves more than that between runs) |
+
+static-h2's kernel instructions a request went from 9.6k to 7.6k and its cycles from 88k
+to 74k. fib ran 707k in the same hour.
+
+Every send now takes this path, so the profiles it wasn't for were run too (two rounds):
+baseline +1.5% and -0.1%, echo-ws -0.2% and -0.3%, pipelined -1.5% and -1.3%, json-h2c
+at 1,024 connections -0.1% and -1.9%, json-tls +0.4% and -2.3%, unary-grpc-tls -2.7% and
+-1.5% (the last two limited by their load generators). A send costs about 60 more
+instructions (its source goes on a list, and is taken off it), of baseline's 6,600 and
+echo-ws's 2,100; pipelined's and json-h2c's instructions didn't move.
+
+The gRPC finding is `b6ac68e`: two fields fewer in a reply's HEADERS, unary-grpc +1 to
+2.5% and unary-grpc-tls +2.5 to 3.6%.

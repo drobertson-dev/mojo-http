@@ -144,3 +144,32 @@ Things to know in HttpArena's harness, as of its commit `19e9409`
   cpusets fit the 4-vCPU dev box, so the gateway and production-stack
   numbers in [bench/README.md](../README.md) come from h2load run by hand
   with the driver's arguments.
+
+## Measuring on the benchmark box
+
+`box/` holds the scripts behind the comparisons in
+[bench/README.md](../README.md). They run on a 32-core x86-64 Linux box
+with an HttpArena checkout at `~/httparena` (its CPU sets cut in half:
+the server on 0 to 15, the load generators on 16 to 31), the images
+built, and a `mojo-http-base:local` image holding the pinned toolchain.
+
+- `stage.sh REV NAME` (from a checkout here) puts a commit's entry and
+  source on the box as `~/stage-NAME`.
+- `ab.sh OLD NEW "profile[@conns] ..."` runs two staged trees turn about
+  and prints, beside each rate, the application's and the kernel's
+  instructions and the cycles a request, from the hardware counters.
+  Rates drift by the hour there; these don't.
+- `standings.sh "profile:rival ..."` runs ours and each profile's leader
+  back to back.
+- `diag.sh FW PROFILE CONNS`, for ours and a rival, then
+  `diag_sum.py PROFILE FW FW`: busy cores, instructions, cycles, cache and
+  TLB misses, system calls, and how many sends and receives a request
+  takes, of what size. Two servers that look alike in a profiler can
+  differ here (one send a batch against a small one and then the rest).
+- `iprof.sh FW PROFILE CONNS`: our functions' shares on the io_uring path.
+- `cg_run.sh` (in the base image, with `cg_load.py` or `cg_ws.py` as the
+  load): exact instructions a request by function and source line, or with
+  `CG_CACHE=1` the lines that miss a 1 MiB cache when 2,000 connections
+  take turns. `cg_lines.py` reads its output.
+- `frames.py PORT N grpc|get PATH` prints the HTTP/2 frames a server sends,
+  ours or a rival's: what a load generator has to parse for each response.

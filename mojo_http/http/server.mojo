@@ -910,6 +910,11 @@ def _recv(c: ConnPtr, want: Int) -> Int:
     return n  # 0 (end of input) or an error code
 
 
+comptime _ONE_RECORD = 16384
+"""More than this over TLS goes as several records: the transport is told how
+much is coming (`Transport.expect`)."""
+
+
 @always_inline
 def conn_send(c: ConnPtr, mut b: ByteBuf) -> Int:
     """Send what `b` holds, taking out what went: how many bytes,
@@ -927,6 +932,8 @@ def conn_send(c: ConnPtr, mut b: ByteBuf) -> Int:
 def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
     """Send a buffer's pending bytes: 1 when everything is sent, IO_PENDING,
     or an error code."""
+    if c[].tls != 0 and b[].readable() > _ONE_RECORD:
+        c[].tx.expect(c[].src, c[].gen, c[].tx_state, b[].readable())
     while True:
         var left = b[].readable()
         if left == 0:
@@ -1078,6 +1085,7 @@ def _send_ext(c: ConnPtr) -> Int:
     body in one record as when they were copied together: a record of its
     own for the head costs the client a record more a response."""
     if c[].tls != 0:
+        c[].tx.expect(c[].src, c[].gen, c[].tx_state, c[].stream_out.readable() + c[].ext_left)
         while c[].stream_out.readable() > 0 or c[].ext_left > 0:
             var room = c[].tx.record_room(c[].tx_state)
             var a = min(c[].stream_out.readable(), room)

@@ -71,6 +71,12 @@ trait Transport:
         ...
 
     @staticmethod
+    def expect(src: Int, gen: Int, state: Int, n: Int):
+        """The caller is about to send `n` bytes in several pieces: a
+        transport that queues them takes room for them all at once."""
+        ...
+
+    @staticmethod
     def record_room(state: Int) -> Int:
         """The most one `send_pieces` carries; 0 if this transport has no
         records."""
@@ -110,6 +116,7 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
     var recv: def(Int, Int, Int, Int, Int) thin -> Int
     var queued: def(Int, Int, Int) thin -> Int
     var send: def(Int, Int, Int, Int, Int) thin -> Int
+    var expect: def(Int, Int, Int, Int) thin -> None
     var record_room: def(Int) thin -> Int
     var send_pieces: def(Int, Int, Int, Int, Int, Int) thin -> Int
     var shutdown: def(Int, Int, Int) thin -> Int
@@ -118,7 +125,9 @@ struct TransportOps(ImplicitlyCopyable, TrivialRegisterPassable):
 
 
 def transport_ops[T: Transport]() -> TransportOps:
-    return TransportOps(T.open, T.recv, T.queued, T.send, T.record_room, T.send_pieces, T.shutdown, T.close, T.protocol)
+    return TransportOps(
+        T.open, T.recv, T.queued, T.send, T.expect, T.record_room, T.send_pieces, T.shutdown, T.close, T.protocol
+    )
 
 
 struct TcpTransport(Transport):
@@ -179,6 +188,12 @@ struct TcpTransport(Transport):
         them."""
         var s = src_at(src)
         exec_at(s[].executor)[].io.uring_tx_commit(src, used)
+
+    @staticmethod
+    def expect(src: Int, gen: Int, state: Int, n: Int):
+        var s = src_at(src)
+        if s[].gen == gen and s[].open and s[].uring:
+            exec_at(s[].executor)[].io.uring_tx_expect(src, n)
 
     @staticmethod
     def send_buf(src: Int, gen: Int, mut buf: ByteBuf) -> Int:

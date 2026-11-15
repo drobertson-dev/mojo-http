@@ -2046,10 +2046,13 @@ def _flush(h: H2Ptr) -> Int:
     an error code."""
     var c = _c(h)
     if h[].ext_bytes > 0:
+        c[].tx.expect(c[].src, c[].gen, c[].tx_state, c[].out.readable() + h[].ext_bytes)
         var r = _flush_pieces(h)
         if r != 1:
             return r
     h[].out_batch = c[].out.readable()
+    if c[].tls != 0 and h[].out_batch > 16384:
+        c[].tx.expect(c[].src, c[].gen, c[].tx_state, h[].out_batch)  # several records
     while c[].out.readable() > 0:
         var n = conn_send(c, c[].out)
         if n < 0:
