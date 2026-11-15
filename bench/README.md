@@ -2338,3 +2338,60 @@ baseline-h2c are held by their load generators; their cycles a request are the g
 
 The memo itself was dropped: with the copy fixed it saved about 170 instructions on a
 response that sets one field, on profiles where the kernel takes nine cycles in ten.
+
+## HTTP/1.1: the request parser (2026-11-15)
+
+The parser was the largest single thing in our own code on every HTTP/1.1 profile:
+about 1,700 of the 5,400 instructions a baseline request takes in the line counts, for
+a request of 58 bytes. Measured alone (`bench/parse_cost.mojo`: three million parses
+of one request, instructions from `/usr/bin/time -l` on the M1), each field line cost
+about 300. Four things were wrong, none of them in what it checks.
+
+**Its loops kept their counters in memory.** The parser was inlined into the function
+that steps a connection, which has more values alive than x86-64 has registers; the
+compiler kept the parser's own loop counters on the stack, loading and storing them
+for every byte: 13 instructions a byte of a field's name. The scans are now three small
+functions that are never inlined (`_run_end`, `_value_end`, `find_head_end`), and the
+head's parser is one too: 6 instructions a byte, in registers. It's worth a look
+wherever a loop is written inside a very large function (`mojo build --emit asm` shows
+`(%rsp)` in the loop).
+
+**The search for the end of the head stopped at every line.** It skipped eight bytes
+at a time while they held no LF and then went a byte at a time past each one. It now
+tests a word for an LF with another two bytes on, which only the terminator has, so a
+line's own ending isn't noticed.
+
+**The target was walked twice**, once to find its end and once to judge its bytes. A
+path and query with no escape in it is now judged as it's passed.
+
+**Field names were compared a byte at a time, each byte lowered first.** The six names
+that matter to framing are compared a word at a time with the case bit set, which is
+exact for the bytes a name or a value can hold (`word_is`; the test tries every token
+character in every place). A value is scanned to its CR in words, and `Connection`
+with one option (`keep-alive`, which browsers send with every request) no longer
+searches the value twice.
+
+Instructions to parse one request, on the M1 (`bench/parse_cost.mojo`):
+
+| Request | Before | After |
+|---|---|---|
+| `GET /baseline11?a=1&b=2`, `Host` | 1,224 | 747 |
+| `POST`, with `Content-Type` and `Content-Length` | 2,415 | 1,453 |
+| `GET /pipeline`, `Host` | 977 | 651 |
+| `GET /json/50?m=7` with five fields, `Connection: keep-alive` among them | 3,313 | 1,908 |
+
+On the box, against the tree before it, two rounds:
+
+| Profile | Change | Application instructions a request |
+|---|---|---|
+| pipelined | +3.9%, +1.0% | 2,730 to 2,296 |
+| baseline | +0.5%, +0.6% | 6,160 to 5,488 |
+| limited-conn | +0.5%, -0.4% | 6,970 to 6,316 |
+| async | -1.8%, +0.9% | 6,685 to 6,354 |
+| json-comp, 4,096 connections | +0.2%, +1.4% | unchanged (the compressor's) |
+| echo-ws, 512 (no request parsed a message) | -0.6%, -0.9% | unchanged |
+
+pipelined, where our own code is most of a request, gained; the profiles the kernel
+holds kept their rates within what echo-ws, which this doesn't touch, moved by.
+baseline's instructions of our own started this round of work at 6,620 a request
+against aegon's 4,270.

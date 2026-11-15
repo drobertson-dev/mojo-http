@@ -17,6 +17,7 @@ splitting:
 Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 """
 
+from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
 comptime CR = UInt8(13)
@@ -269,14 +270,57 @@ def load8(addr: Int) -> UInt64:
 
 
 @always_inline
-def printable8(w: UInt64) -> Bool:
-    """Whether all eight bytes are printable ASCII (0x20-0x7E): no CR, LF,
-    other control characters, DEL or bytes above 127. Word-at-a-time tests
-    for a byte below 0x20, a byte equal to 0x7F, and a high bit."""
+def load4(addr: Int) -> UInt32:
+    """Four bytes at `addr`, any alignment."""
+    var w = UInt32(0)
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=Int(Pointer(to=w))),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+        count=4,
+    )
+    return w
+
+
+@always_inline
+def word_is(p: Int, n: Int, lit: StaticString) -> Bool:
+    """Whether the `n` bytes at `p` are `lit` in any case. `lit` is lowercase letters
+    and "-", four bytes or more; the bytes are a field's name or its value as the
+    parser has passed them: no CR among them.
+
+    Compared a word at a time with each byte's 0x20 bit set. That turns a capital into
+    its small letter and no other byte into a letter, so a letter of `lit` is matched
+    by its two cases alone; the one other byte it turns into "-" is CR."""
+    if n != lit.byte_length():
+        return False
+    var q = Int(lit.unsafe_ptr())
+    if n < 8:
+        comptime case4 = UInt32(0x20202020)
+        return (load4(p) | case4) == load4(q) and (load4(p + n - 4) | case4) == load4(q + n - 4)
+    comptime case8 = UInt64(0x2020202020202020)
+    var i = 0
+    while i + 8 < n:
+        if (load8(p + i) | case8) != load8(q + i):
+            return False
+        i += 8
+    return (load8(p + n - 8) | case8) == load8(q + n - 8)
+
+
+@always_inline
+def _unprintable8(w: UInt64) -> UInt64:
+    """The high bit of each of the eight bytes that isn't printable ASCII (0x20-0x7E):
+    a control character (CR and LF among them), DEL, or a byte above 127. Word-at-a-time
+    tests for a byte below 0x20, a byte equal to 0x7F, and a high bit. The lowest bit
+    set is exact; a borrow can set one above it for a byte that is printable."""
     var below = (w - 0x20 * _ONES) & ~w
     var x = w ^ (0x7F * _ONES)
     var del_ = (x - _ONES) & ~x
-    return ((below | del_ | w) & _HIGHS) == 0
+    return (below | del_ | w) & _HIGHS
+
+
+@always_inline
+def printable8(w: UInt64) -> Bool:
+    """Whether all eight bytes are printable ASCII (`_unprintable8` finds none)."""
+    return _unprintable8(w) == 0
 
 
 @always_inline
@@ -304,23 +348,90 @@ def eq_ignore_case(p: Int, n: Int, lit: StringSpan) -> Bool:
     return True
 
 
+@always_inline
+def _head_end_in(p: Int, at: Int, first: Int) -> Int:
+    """The index just past a CRLFCRLF that starts at `first` or later and has both its
+    LFs among the eight bytes at `at`; -1 if there's none.
+
+    An LF with another two bytes on is all but unique to a terminator, so a line's own
+    ending doesn't stop the search: the word is tested for that pair, and only a pair
+    found is looked at byte by byte. (The test can flag a byte after an LF that isn't
+    one; the bytes are compared before anything is returned.)"""
+    var x = load8(p + at) ^ (UInt64(LF) * _ONES)
+    var lf = (x - _ONES) & ~x & _HIGHS
+    var pairs = lf & (lf >> 16)
+    while pairs != 0:
+        var k = at + (Int(count_trailing_zeros(pairs)) >> 3)  # LF here and at k + 2?
+        if (
+            k > first
+            and _byte(p, k) == LF
+            and _byte(p, k + 2) == LF
+            and _byte(p, k - 1) == CR
+            and _byte(p, k + 1) == CR
+        ):
+            return k + 3
+        pairs &= pairs - 1
+    return -1
+
+
+@no_inline
 def find_head_end(p: Int, len: Int, from_pos: Int) -> Int:
     """Index just past the first CRLFCRLF at or after `from_pos`, else -1.
     Callers pass the previous length minus 3 so bytes are scanned once."""
-    var i = from_pos if from_pos > 0 else 0
+    var first = from_pos if from_pos > 0 else 0
+    var i = first
+    # Words six bytes apart: each holds every pair of LFs that begins in its first six.
+    while i + 8 <= len:
+        var end = _head_end_in(p, i, first)
+        if end >= 0:
+            return end
+        i += 6
+    if len >= 8 and len - 8 >= first:
+        return _head_end_in(p, len - 8, first)  # the last word, over bytes already seen
     while i + 3 < len:
-        if i + 11 <= len and not has_byte8(load8(p + i + 3), LF):
-            # No LF in the next eight positions a terminator could end at.
-            i += 8
-            continue
-        if _byte(p, i + 3) != LF:
-            # Skip ahead: the terminator's last byte must be LF.
-            i += 1
-            continue
-        if _byte(p, i) == CR and _byte(p, i + 1) == LF and _byte(p, i + 2) == CR:
+        if _byte(p, i) == CR and _byte(p, i + 1) == LF and _byte(p, i + 2) == CR and _byte(p, i + 3) == LF:
             return i + 4
         i += 1
     return -1
+
+
+@no_inline
+def _run_end(p: Int, i: Int, end: Int, cls: Int) -> Int:
+    """The first index from `i` whose byte isn't in the class `cls`, or `end`.
+
+    This and `_value_end` are functions of their own, never inlined, for their loops'
+    sake: the head's parser has more values alive than the processor has registers,
+    and a loop written inside it kept its counter in memory, read and written again
+    for every byte (13 instructions a byte of a field's name on x86-64; here, 6)."""
+    var table = Int(_CLASS.unsafe_ptr())
+    var k = i
+    # The table's characters are "0" plus the class bits, and "0" has none of them.
+    while k < end and (Int(_byte(table, Int(_byte(p, k)))) & cls) != 0:
+        k += 1
+    return k
+
+
+@no_inline
+def _value_end(p: Int, i: Int, end: Int) -> Int:
+    """Where the field value from `i` ends: the index of its CR, `end` if it has none,
+    or -1 at a byte no value may hold (a control other than HTAB, or DEL). Eight bytes
+    at a time while they're plainly printable, then straight to the first that isn't,
+    which is the CR unless the value has a tab or a byte above 127 in it."""
+    var k = i
+    while k + 8 <= end:
+        var odd = _unprintable8(load8(p + k))
+        if odd != 0:
+            k += Int(count_trailing_zeros(odd)) >> 3
+            break
+        k += 8
+    while k < end:
+        var c = _byte(p, k)
+        if c == CR:
+            return k
+        if (c < SP and c != HTAB) or c == UInt8(127):
+            return -1
+        k += 1
+    return end
 
 
 struct RequestHead(Movable):
@@ -398,6 +509,12 @@ def _parse_decimal(p: Int, n: Int) -> Int:
     return v
 
 
+@always_inline
+def _ows(c: UInt8) -> Bool:
+    """Optional whitespace (RFC 9110 5.6.3): SP or HTAB."""
+    return c == SP or c == HTAB
+
+
 def _trim(p: Int, mut off: Int, mut n: Int):
     """Strip SP/HTAB from both ends of [off, off+n)."""
     while n > 0 and (_byte(p, off) == SP or _byte(p, off) == HTAB):
@@ -467,26 +584,34 @@ def parse_head(p: Int, len: Int, mut h: RequestHead) -> Int:
     return parse_complete_head(p, end, h)
 
 
+@no_inline
 def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     """Parse a head whose terminating CRLFCRLF ends at `end`."""
     h.reset()
     h.head_len = end
     # ---- request line: method SP target SP HTTP/x.y CRLF
-    var i = 0
-    while i < end and _is_tchar(_byte(p, i)):
-        i += 1
+    var i = _run_end(p, 0, end, _TOKEN)
     if i == 0 or i >= end or _byte(p, i) != SP:
         return -400
     h.method_off = 0
     h.method_len = i
     i += 1
     var t0 = i
-    while i < end and _byte(p, i) != SP:
-        i += 1
-    if i == t0 or i >= end:
-        return -400
-    if not target_valid(p + t0, i - t0, p, h.method_len):
-        return -400
+    # A path and query with no escape, as nearly every target is, is judged as it's
+    # passed: path bytes from a "/" to the space. Anything else (an escape, another
+    # form, CONNECT or OPTIONS with their own) is found first and judged whole.
+    var judged = False
+    if h.method_len != 7 and i < end and _byte(p, i) == byte["/"]():
+        i = _run_end(p, i, end, _PATH)
+        judged = i < end and _byte(p, i) == SP
+    if not judged:
+        i = t0
+        while i < end and _byte(p, i) != SP:
+            i += 1
+        if i == t0 or i >= end:
+            return -400
+        if not target_valid(p + t0, i - t0, p, h.method_len):
+            return -400
     h.target_off = t0
     h.query_mark = -1
     h.target_len = i - t0
@@ -522,27 +647,25 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     while i < end - 2:
         # name
         var n0 = i
-        while i < end and _is_tchar(_byte(p, i)):
-            i += 1
+        i = _run_end(p, i, end, _TOKEN)
         if i == n0 or i >= end or _byte(p, i) != COLON:
             # Covers empty names, whitespace before the colon and folding.
             return -400
         var name_len = i - n0
         i += 1
-        # value up to CRLF: eight bytes at a time while plainly printable
+        # value up to CRLF
         var v0 = i
-        while i + 8 <= end and printable8(load8(p + i)):
-            i += 8
-        while i < end and _byte(p, i) != CR:
-            var c = _byte(p, i)
-            if (c < UInt8(32) and c != HTAB) or c == UInt8(127):
-                return -400
-            i += 1
-        if i + 1 >= end or _byte(p, i + 1) != LF:
+        i = _value_end(p, i, end)
+        if i < 0 or i + 1 >= end or _byte(p, i + 1) != LF:
             return -400
         var v_off = v0
         var v_len = i - v0
-        _trim(p, v_off, v_len)
+        # The one space after the colon, as nearly every field has; `_trim` for more.
+        if v_len > 0 and _byte(p, v_off) == SP:
+            v_off += 1
+            v_len -= 1
+        if v_len > 0 and (_ows(_byte(p, v_off)) or _ows(_byte(p, v_off + v_len - 1))):
+            _trim(p, v_off, v_len)
         i += 2
         if h.header_count() >= MAX_HEADERS:
             return -431
@@ -551,31 +674,37 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         h.headers.append(v_off)
         h.headers.append(v_len)
         # framing / connection semantics
-        # Lengths first: most fields are none of these, and each check is
-        # a call.
-        if name_len == 4 and eq_ignore_case(p + n0, name_len, "host"):
+        # A length compared first, then a word or two (`word_is`): most
+        # fields are none of these.
+        if word_is(p + n0, name_len, "host"):
             host_count += 1
-        elif name_len == 14 and eq_ignore_case(p + n0, name_len, "content-length"):
+        elif word_is(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
             if v < 0 or (cl_seen and v != h.content_length):
                 return -400
             cl_seen = True
             h.content_length = v
-        elif name_len == 17 and eq_ignore_case(p + n0, name_len, "transfer-encoding"):
+        elif word_is(p + n0, name_len, "transfer-encoding"):
             if te_seen:
                 return -400  # repeated field: chunked applied twice, or worse
             te_seen = True
             te_chunked_last = _last_token_is(p, v_off, v_len, "chunked")
             if te_chunked_last and not _only_token_is(p, v_off, v_len, "chunked"):
                 return -501  # e.g. "gzip, chunked": we do not decode gzip
-        elif name_len == 10 and eq_ignore_case(p + n0, name_len, "connection"):
-            if _has_token(p, v_off, v_len, "close"):
-                conn_close = True
-            if _has_token(p, v_off, v_len, "keep-alive"):
+        elif word_is(p + n0, name_len, "connection"):
+            # One option alone, as nearly always; a list is searched for each.
+            if word_is(p + v_off, v_len, "keep-alive"):
                 conn_keep_alive = True
-        elif name_len == 7 and eq_ignore_case(p + n0, name_len, "upgrade"):
+            elif word_is(p + v_off, v_len, "close"):
+                conn_close = True
+            else:
+                if _has_token(p, v_off, v_len, "close"):
+                    conn_close = True
+                if _has_token(p, v_off, v_len, "keep-alive"):
+                    conn_keep_alive = True
+        elif word_is(p + n0, name_len, "upgrade"):
             h.upgrade_field = True
-        elif name_len == 6 and eq_ignore_case(p + n0, name_len, "expect"):
+        elif word_is(p + n0, name_len, "expect"):
             if eq_ignore_case(p + v_off, v_len, "100-continue"):
                 h.expect_continue = True
             else:

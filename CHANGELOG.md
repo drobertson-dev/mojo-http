@@ -74,6 +74,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Keep-alive, and pipelined responses coalesced into one write.
 - Token, path and host bytes classified by one table: with the timer heap compacted in
   place, baseline 6 to 8% fewer instructions a request, +0.9%.
+- The request parser takes a third to two fifths fewer instructions (a GET with one
+  field: 1,224 to 747 on an M1): its scans are small functions of their own, where
+  inlined into the connection's step their counters lived in memory; the head's end is
+  found without stopping at each line; a target with no escape is judged as it's
+  passed; the framing fields' names, and `Connection`'s one option, are compared a
+  word at a time. pipelined +1 to 4%, baseline 11% fewer instructions of our own.
 - A large piece of a response (`Response.send` of 2 KiB or more,
   unchunked; a cached file's bytes) goes out from where it is, after the
   head, rather than through a copy: over TLS and io_uring its records are

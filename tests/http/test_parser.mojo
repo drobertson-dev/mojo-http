@@ -2,7 +2,19 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from mojo_http.http.parser import ChunkedDecoder, RequestHead, _is_tchar, byte, find_head_end, has_byte8, load8, parse_head, printable8
+from mojo_http.http.parser import (
+    ChunkedDecoder,
+    RequestHead,
+    _is_tchar,
+    byte,
+    find_head_end,
+    has_byte8,
+    load8,
+    word_is,
+    parse_head,
+    path_query_valid,
+    printable8,
+)
 
 
 def parse(s: String, mut h: RequestHead) -> Int:
@@ -61,6 +73,19 @@ def test_connection_semantics() raises:
     assert_false(h.keep_alive)
     _ = parse("GET / HTTP/1.1\r\nHost: a\r\n\r\n", h)
     assert_true(h.keep_alive)
+    # One option alone, in any case and with space about it; near misses are neither.
+    _ = parse("GET / HTTP/1.1\r\nHost: a\r\nConnection:  CLOSE \t\r\n\r\n", h)
+    assert_false(h.keep_alive)
+    _ = parse("GET / HTTP/1.0\r\nConnection: KEEP-alive\r\n\r\n", h)
+    assert_true(h.keep_alive)
+    _ = parse("GET / HTTP/1.0\r\nConnection: keep_alive\r\n\r\n", h)
+    assert_false(h.keep_alive)
+    _ = parse("GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n", h)
+    assert_false(h.keep_alive)
+    _ = parse("GET / HTTP/1.1\r\nHost: a\r\nConnection: closed\r\n\r\n", h)
+    assert_true(h.keep_alive)
+    _ = parse("GET / HTTP/1.1\r\nHost: a\r\nConnection: clos\x45\r\n\r\n", h)
+    assert_false(h.keep_alive)
 
 
 def test_malformed_lines() raises:
@@ -110,6 +135,86 @@ def test_target_forms() raises:
     assert_true(target_ok("CONNECT", "example.test:443"))
     assert_false(target_ok("CONNECT", "/example.test:443"))
     assert_false(target_ok("CONNECT", "example.test/a"))
+
+
+def test_a_target_judged_as_it_is_scanned_is_judged_as_whole() raises:
+    # Every byte in a path: the request is taken exactly when the target is a valid
+    # path and query, whichever way the parser came to judge it (a seven-letter
+    # method's is found first, then judged).
+    for method in ["GET", "OPTIONS"]:
+        for c in range(256):
+            var req = List[UInt8]()
+            req.extend(method.as_bytes())
+            req.extend(" /a".as_bytes())
+            req.append(UInt8(c))
+            req.extend("z HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes())
+            var at = method.byte_length() + 1
+            var want = path_query_valid(Int(req.unsafe_ptr()) + at, 4)
+            var h = RequestHead()
+            var got = parse_head(Int(req.unsafe_ptr()), len(req), h)
+            assert_equal(got > 0, want, String(method, " byte ", c))
+            if got > 0:
+                assert_equal(h.target_off, at)
+                assert_equal(h.target_len, 4)
+            _ = req^  # alive until here: the parser was given its address
+    assert_true(target_ok("OPTIONS", "/a?b"))
+    assert_true(target_ok("GET", "/a%41z"))
+    assert_false(target_ok("GET", "/a%4"))
+    assert_false(target_ok("GET", "/a z"))
+
+
+def _name_cases(lit: StaticString) raises:
+    var n = lit.byte_length()
+    var l = lit.unsafe_ptr()
+    var buf = List[UInt8](length=n + 1, fill=UInt8(0x61))
+    for i in range(n):
+        buf[i] = l[unsafe_offset=i]
+    var p = Int(buf.unsafe_ptr())
+    assert_true(word_is(p, n, lit), lit)
+    assert_false(word_is(p, n - 1, lit), lit)
+    assert_false(word_is(p, n + 1, lit), lit)
+    # Every token character in every place: only the letter's own two cases match.
+    for i in range(n):
+        var own = Int(l[unsafe_offset=i])
+        for c in range(256):
+            if not _is_tchar(UInt8(c)):
+                continue
+            buf[i] = UInt8(c)
+            var lower = c + 32 if c >= 0x41 and c <= 0x5A else c
+            assert_equal(word_is(p, n, lit), lower == own, String(lit, " place ", i, " byte ", c))
+        buf[i] = UInt8(own)
+    for i in range(n):
+        var c = Int(buf[i])
+        buf[i] = UInt8(c - 32 if c >= 0x61 and c <= 0x7A else c)
+    assert_true(word_is(p, n, lit), lit)
+    _ = buf^  # alive until here: `p` is its address
+
+
+def test_framing_fields_are_known_in_any_case_and_nothing_else_is() raises:
+    _name_cases("host")
+    _name_cases("expect")
+    _name_cases("upgrade")
+    _name_cases("connection")
+    _name_cases("content-length")
+    _name_cases("transfer-encoding")
+    var h = RequestHead()
+    assert_true(parse("GET / HTTP/1.1\r\nHOST: a\r\n\r\n", h) > 0)
+    assert_equal(parse("GET / HTTP/1.1\r\nhOsT: a\r\nHoSt: b\r\n\r\n", h), -400)
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nCONTENT-LENGTH: 5\r\n\r\n", h) > 0)
+    assert_equal(h.content_length, 5)
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\ntransfer-ENCODING: chunked\r\n\r\n", h) > 0)
+    assert_true(h.chunked)
+    assert_true(parse("GET / HTTP/1.1\r\nHost: a\r\nCONNECTION: close\r\n\r\n", h) > 0)
+    assert_false(h.keep_alive)
+    assert_true(parse("GET / HTTP/1.1\r\nHost: a\r\nUPGRADE: x\r\n\r\n", h) > 0)
+    assert_true(h.upgrade_field)
+    assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nEXPECT: teapot\r\n\r\n", h), -417)
+    # A name that only looks like one is another field: no length, no body.
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nContent_Length: 5\r\n\r\n", h) > 0)
+    assert_equal(h.content_length, -1)
+    assert_false(h.has_body())
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer.Encoding: chunked\r\n\r\n", h) > 0)
+    assert_false(h.chunked)
 
 
 def test_versions() raises:
