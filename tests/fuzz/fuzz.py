@@ -813,7 +813,8 @@ def fuzz_response(oracle, rng, n, seed):
             if b"\x7f" in heads and "malformed" in ours["why"]:
                 f.known["DEL in a reason phrase or field value: h11 takes it; RFC 9110 excludes it, and this client refuses it"] += 1
                 continue
-            if ours["why"] == "unsupported response version" and not heads.startswith((b"HTTP/1.0", b"HTTP/1.1")):
+            # Any of its status lines: the final response's, after an interim one.
+            if ours["why"] == "unsupported response version" and re.search(rb"(?m)^HTTP/(?!1\.[01] )", heads):
                 f.known["a version other than HTTP/1.0 or 1.1: h11 takes any HTTP/x.y; this client refuses it"] += 1
                 continue
             if ours["why"] == "invalid Content-Length" and re.search(rb"(?im)^content-length:.*(,|\r?\n(?:.*\r?\n)*?content-length:)", heads):
