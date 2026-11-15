@@ -249,6 +249,8 @@ struct _Op(ImplicitlyCopyable):
     var seq: Int
 
 
+comptime TURN_SEND_MAX = 1024 * 1024
+"""`IoDriver.turn_bytes`' limit: about what a core's own cache holds."""
 comptime _TX_HIGH = 256 * 1024
 """Queued bytes past which `uring_send` says not yet."""
 comptime URING_TX_SLACK = 2 * _TX_HIGH
@@ -314,6 +316,13 @@ struct IoDriver(Movable):
     var tx_kick: List[Int]
     """Sources with bytes queued and no send in flight: each gets its send before
     the next submission (`_rearm`)."""
+    var turn_bytes: Int
+    """Bytes queued for sending since the ring's entries last went to the kernel.
+    The executor stops running tasks and polls once this passes TURN_SEND_MAX:
+    the kernel takes them, their buffers come back to the pool, and the next
+    tasks write into those again while they're still in the cache. Without the
+    limit a turn that answered 256 connections had 256 output batches in flight
+    at once (32 MiB of them at 128 KiB each), every one cold when written."""
     var reaps: Int
     """Times completions have been applied (`Request.ring_reap`)."""
     var linger_next: Int
@@ -358,6 +367,7 @@ struct IoDriver(Movable):
         self.op_next = List[ByteBuf]()
         self.lingers = List[Int]()
         self.tx_kick = List[Int]()
+        self.turn_bytes = 0
         self.reaps = 0
         self.linger_next = _NO_LINGER
         self.multishot = True
@@ -625,6 +635,7 @@ struct IoDriver(Movable):
         var k = min(n, room)
         self.bufs.take(s[].tx_pend, k)
         s[].tx_pend.append(data, k)
+        self.turn_bytes += k
         self._tx_kick(src)
         return k
 
@@ -647,6 +658,7 @@ struct IoDriver(Movable):
             swap(s[].tx_pend, buf)
             self.bufs.take(buf, 4096)
             buf.clear()
+            self.turn_bytes += n
             self._tx_kick(src)
             return n
         var k = self.uring_send(src, buf.read_ptr(), n)
@@ -682,6 +694,7 @@ struct IoDriver(Movable):
         written; they go out."""
         var s = src_at(src)
         s[].tx_pend.commit(used)
+        self.turn_bytes += used
         self._tx_kick(src)
 
     def uring_tx_expect(mut self, src: Int, n: Int):
@@ -911,6 +924,7 @@ struct IoDriver(Movable):
             self._rearm()
             r[].publish_buffers()
             _ = r[].submit()
+            self.turn_bytes = 0
             rounds += 1
             var left = r[].queued > 0 or r[].cq_ready() > 0 or len(self.rx_retry) > 0 or len(self.tx_kick) > 0
             if not left or rounds == 4:

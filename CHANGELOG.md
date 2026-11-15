@@ -23,7 +23,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection goes to the kernel as one send, from one buffer taken at the
   batch's size: a TLS batch, sealed record by record, had gone as its first
   record and then the rest, the rest in a queue that doubled and copied as
-  it grew. static-h2 +19% at 1,024 connections and +28% at 256.
+  it grew. static-h2 +19% at 1,024 connections and +28% at 256. A turn
+  stops for the kernel once a megabyte is queued for sending, so its buffers
+  are back in the pool, and still in the cache, for the tasks that follow:
+  json-h2c +15% at 4,096 connections in half the memory (759 to 384 MiB)
+  and +6 to 8% at 1,024.
 - A connection holds buffers only while it has bytes in them, borrowing from a
   per-worker pool by size; its response's when the response starts, so an async
   handler's wait holds none (async at 32,000 connections: 701 to 566 MiB), and its

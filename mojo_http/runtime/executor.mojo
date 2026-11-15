@@ -30,7 +30,7 @@ from ._coro import (
     resume_frame,
     suspend_into,
 )
-from .io import IoDriver, dispatch_events
+from .io import IoDriver, TURN_SEND_MAX, dispatch_events
 from .queue import IntRing
 from .task import (
     RecPtr,
@@ -561,7 +561,7 @@ def run_executor(ex: ExecPtr) -> Bool:
         ex[].refresh_clock()
         ex[]._fire_timers()
         var n = 0
-        while not ex[].ready.is_empty() and n < RUN_BATCH:
+        while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
             _run_one(ex, ex[].ready.pop())
             n += 1
         if ex[].live == 0:
@@ -641,7 +641,7 @@ def drive_executor(ex: ExecPtr) -> Int:
         ex[].refresh_clock()
         ex[]._fire_timers()
         var n = 0
-        while not ex[].ready.is_empty() and n < RUN_BATCH:
+        while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
             _run_one(ex, ex[].ready.pop())
             n += 1
         if ex[].live == 0:

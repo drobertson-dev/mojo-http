@@ -2207,3 +2207,29 @@ Against the commit before, two rounds:
 json-h2c at 1,024 connections ran 7.6% fewer instructions in the same cycles: what
 limits it isn't instructions (see the next section). json-tls is limited by its load
 generator; its cycles a request fell 2 to 6%.
+
+## HTTP/2: a turn's output, a megabyte at a time (2026-11-15)
+
+json-h2c matched its leader at 1,024 connections and fell behind at 4,096, on fewer
+instructions a request. The difference was where its output sat. A worker's turn ran up
+to 256 tasks before it went to the kernel, and each task that answered a connection
+left an output batch queued until then: at 4,096 connections (256 a worker) with
+batches of up to 128 KiB, as much as 32 MiB a turn. The pool keeps 8 MiB of large
+buffers, so most of a turn's were allocated and freed, and every one was written cold:
+a core's own cache holds 1 MiB.
+
+Two fixes were tried against the same tree, two rounds each:
+
+| | json-h2c, 4,096 | Memory | json-h2c, 1,024 | static-h2, 1,024 |
+|---|---|---|---|---|
+| The pool keeps 32 MiB | +2.6%, +3.3% | 780 to 992 MiB | +0.5%, +1.1% | +9.8%, -7.9% |
+| A turn sends at most 1 MiB | +15.0%, +15.2% | 759 to 384 MiB | +7.7%, +6.1% | +9.3%, +25.1% |
+
+The second is in: the executor stops running tasks once a megabyte is queued for
+sending (`IoDriver.turn_bytes`, `TURN_SEND_MAX`), hands the ring's entries to the
+kernel, and the buffers that come back are the ones the next tasks write into. Cycles a
+request at 4,096 connections went from 22.8k to 19.8k on the same instructions.
+baseline-h2c, whose responses are a few bytes, didn't move (+0.5%, -1.1%), and nothing
+changes where less than a megabyte is queued in a turn, which is every HTTP/1.1
+profile. static-h2's two rounds differ because the profile itself runs at one of two
+rates from run to run; both moved the same way.
