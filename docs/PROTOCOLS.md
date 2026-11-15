@@ -634,7 +634,9 @@ nothing different: messages arrive decoded and are coded as they're sent.
 `Response.trailer(name, value)` adds a field sent after the body, up to
 the response's end (after a streamed body's sends too):
 - **HTTP/2 and HTTP/3:** a HEADERS frame after the last DATA, which ends
-  the stream (with no body: the head, then the trailers).
+  the stream (with no body: the head, then the trailers). A response with
+  trailers declares no content-length: it ends where its stream does, as
+  over HTTP/1.1 it ends with its chunks.
 - **HTTP/1.1:** in the last chunk. A buffered body with trailers is sent
   chunked, as one chunk; one with a declared length, HTTP/1.0 and HEAD
   drop them.
@@ -663,7 +665,10 @@ route a method (`POST /package.Service/Method`), with no generated code.
   `fail(code, message)` puts the status in the trailers.
 - **Compression:** request messages coded with gzip or deflate (zlib's
   format, its Adler-32 checked) are decoded, by this repository's
-  inflater; `grpc-accept-encoding: identity,deflate,gzip`. Another coding
+  inflater. A client whose request has `grpc-encoding` or
+  `grpc-accept-encoding` (gRPC's own clients all send the second) is told
+  `grpc-accept-encoding: identity,deflate,gzip`; one that mentions neither
+  gets a reply without it. Another coding
   is UNIMPLEMENTED, a compressed flag without one INTERNAL. Replies are
   coded as the request was, when the client takes that back (its
   `grpc-accept-encoding` lists it, or it lists none), as grpc-go's

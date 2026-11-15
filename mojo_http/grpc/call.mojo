@@ -22,7 +22,8 @@ handler here is synchronous, its body read before it runs; an
 
 The request must say `application/grpc` (else HTTP 415) and hold one
 message, at most `MAX_MESSAGE` bytes, compressed or not (`grpc-encoding`
-gzip or deflate, which this server decodes and says it takes). Replies
+gzip or deflate, which this server decodes, and says it takes to a client
+whose request has `grpc-encoding` or `grpc-accept-encoding`). Replies
 are compressed as the request was, if the client takes that encoding back
 (`grpc-accept-encoding`, or none said), as grpc-go's servers answer; a
 handler can ask for one the client lists (`compress_replies("gzip")`), or
@@ -130,6 +131,13 @@ def _accepts(req: Request, encoding: Int) -> Bool:
             return True
         i = j
     return False
+
+
+def _mentions_coding(req: Request) -> Bool:
+    """The client compresses or says what it decodes: it's told what this
+    server decodes (`grpc-accept-encoding`). gRPC's own clients all say; a bare
+    HTTP/2 client that doesn't has no use for the answer."""
+    return req.has_header("grpc-encoding") or req.has_header("grpc-accept-encoding")
 
 
 def _reply_encoding(req: Request) -> Int:
@@ -388,7 +396,8 @@ struct GrpcCall:
 
     def _head(self):
         self.res.header("Content-Type", "application/grpc")
-        self.res.header("grpc-accept-encoding", ACCEPT_ENCODING)
+        if _mentions_coding(self.req):
+            self.res.header("grpc-accept-encoding", ACCEPT_ENCODING)
         if self._reply_enc == _GZIP:
             self.res.header("grpc-encoding", "gzip")
         elif self._reply_enc == _DEFLATE:
@@ -497,7 +506,8 @@ struct GrpcStream(Movable):
         mem.unsafe_ptr().unsafe_write(_StreamState(_encoding(req), _deadline(req), _reply_encoding(req)))
         self._st = Int(mem^.unsafe_leak())
         res.header("Content-Type", "application/grpc")
-        res.header("grpc-accept-encoding", ACCEPT_ENCODING)
+        if _mentions_coding(req):
+            res.header("grpc-accept-encoding", ACCEPT_ENCODING)
 
     def __del__(deinit self):
         if self._st != 0:

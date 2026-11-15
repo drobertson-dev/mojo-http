@@ -1413,8 +1413,11 @@ def _respond(h: H2Ptr, i: Int):
     var code = sc[].status
     var bodyless = code == 204 or code == 304
     var streaming = sc[].streaming and not bodyless and not s[].is_head
-    var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
-    if s[].is_head and not bodyless and sc[].declared_len >= 0:
+    # A response with trailers ends where its stream does, as over HTTP/1.1 it
+    # ends with its chunks: no content-length (gRPC's replies, for one).
+    var trailing = sc[].resp_trailers.readable() > 0
+    var length = -1 if sc[].streaming or bodyless or trailing else sc[].resp_body.readable()
+    if s[].is_head and not bodyless and not trailing and sc[].declared_len >= 0:
         length = sc[].declared_len  # what a GET would send
     var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
     var trailers = _has_trailers(s, sc) and not bodyless

@@ -506,8 +506,10 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     var code = sc[].status
     var bodyless = code == 204 or code == 304
     var streaming = sc[].streaming and not bodyless and not sc[].is_head
-    var length = -1 if sc[].streaming or bodyless else sc[].resp_body.readable()
-    if sc[].is_head and not bodyless and sc[].declared_len >= 0:
+    # With trailers, no content-length: the stream's end is the body's (as HTTP/2's).
+    var trailing = sc[].resp_trailers.readable() > 0
+    var length = -1 if sc[].streaming or bodyless or trailing else sc[].resp_body.readable()
+    if sc[].is_head and not bodyless and not trailing and sc[].declared_len >= 0:
         length = sc[].declared_len
     if not bodyless and not sc[].is_head:
         sc[].resp_bytes = sc[].resp_body.readable()

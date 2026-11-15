@@ -141,6 +141,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Streaming calls (`GrpcStream`: server, client and bidirectional),
   `grpc-timeout` deadlines, compressed requests (gzip, deflate) and
   replies (as the request came, or as the handler asks).
+- A reply's HEADERS carry the status, the date and the content type; no
+  content-length (a response with trailers ends where its stream does, on
+  HTTP/2 and HTTP/3), and `grpc-accept-encoding` only for a client whose
+  request mentions a coding, as gRPC's own clients' do. A load generator's
+  cores are the limit on unary calls, and each field is something it parses:
+  unary-grpc +1 to 2.5%, over TLS +2.5 to 3.6% under HttpArena's h2load.
 
 **PostgreSQL**
 - A client in Mojo (`mojo_http.pg`): protocol 3.0, trust, cleartext, md5

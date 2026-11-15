@@ -223,6 +223,17 @@ def raw_replies(port):
           "grpc-encoding" not in fields and data == frame(0, text), data[:6])
     fields, data = curl_call(port, "/test.Check/Echo", frame(0, b"short"), [("grpc-accept-encoding", "gzip"), ("x-compress", "gzip")])
     check("a reply under 64 bytes: flag 0, though gzip was chosen", data == frame(0, b"short"), data)
+    # What the reply's HEADERS carry: a client that mentions compression is told
+    # what the server decodes; one that doesn't isn't. Neither gets a
+    # content-length: the reply ends with its trailers, as its stream does.
+    check("a client that says what it decodes is told what the server does",
+          fields.get("grpc-accept-encoding") == "identity,deflate,gzip" and "content-length" not in fields
+          and fields.get("grpc-status") == "0", fields)
+    fields, data = curl_call(port, "/test.Check/Echo", frame(0, b"short"), [])
+    check("one that mentions no coding gets the status, the type and the message",
+          "grpc-accept-encoding" not in fields and "content-length" not in fields
+          and fields.get("content-type") == "application/grpc" and fields.get("grpc-status") == "0"
+          and data == frame(0, b"short"), fields)
 
 
 if __name__ == "__main__":
