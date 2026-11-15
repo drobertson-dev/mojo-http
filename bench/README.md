@@ -2395,3 +2395,46 @@ pipelined, where our own code is most of a request, gained; the profiles the ker
 holds kept their rates within what echo-ws, which this doesn't touch, moved by.
 baseline's instructions of our own started this round of work at 6,620 a request
 against aegon's 4,270.
+
+### Standings at `620b419`
+
+The same 20 profiles and rivals as at `0c5ee87`, each a back-to-back pair over every
+connection count the board scores, two rounds (ours as a percentage of the rival; the
+mean over connection counts, then over rounds):
+
+| Profile | Rival | Round 1 | Round 2 | Mean | At `0c5ee87` |
+|---|---|---|---|---|---|
+| static-h2 | fib | 141.1 | 134.9 | **138.0** | 92.5 |
+| async-db | plod | 136.1 | 124.3 | **130.2** | 121.3 |
+| static-h3 | fib | 119.8 | 114.7 | **117.3** | 110.6 |
+| json-h2c | plod | 114.5 | 116.5 | **115.5** | 87.7 |
+| fortunes | dusty | 113.3 | 113.2 | **113.2** | 111.4 |
+| baseline-h2c | viltrum | 107.0 | 108.6 | **107.8** | 108.9 |
+| baseline-h2 | viltrum | 107.8 | 107.6 | **107.7** | 110.9 |
+| json-comp, raw requests | viltrum | 106.1 | 105.5 | **105.8** | 103.5 |
+| echo-ws-pipeline | viltrum | 104.7 | 105.0 | **104.9** | 109.5 |
+| pipelined | plod | 103.8 | 102.5 | **103.2** | 102.2 |
+| json-tls | plod | 101.3 | 101.2 | **101.2** | 99.7 |
+| limited-conn | viltrum | 100.5 | 99.4 | 99.9 | 99.2 |
+| static-tls | fib | 99.2 | 100.3 | 99.7 | 100.2 |
+| unary-grpc-tls | aegon | 98.1 | 100.4 | 99.3 | 97.5 |
+| echo-ws-limited | viltrum | 99.3 | 99.1 | 99.2 | 106.7 |
+| baseline-h3 | aegon | 100.3 | 97.7 | 99.0 | 99.4 |
+| baseline | aegon | 97.7 | 99.5 | 98.6 | 96.4 |
+| unary-grpc | aegon | 98.5 | 97.8 | 98.1 | 96.2 |
+| echo-ws | aegon | 97.5 | 95.7 | 96.6 | 93.0 |
+| async | viltrum | 95.3 | 93.1 | 94.2 | 92.1 |
+
+Eleven ahead, five within 1%, and none more than 6% behind; `0c5ee87` had ten ahead and
+its last four between 88 and 93. The three that had been furthest back moved most:
+static-h2 (a turn's sends as one, the megabyte a turn, the C library's copy of each
+DATA frame), json-h2c (the megabyte a turn, buffers sized from the last response, the
+router and the integers) and echo-ws. Round to round the rival's number moves as much
+as ours: async-db's two rounds are 12 points apart on a profile the database holds.
+
+What's left behind is all of one kind. baseline, echo-ws, the two gRPC profiles and
+async are held by the kernel or by the load generator, where the only thing between
+us and the leader is our own instructions a request (baseline 5,490 against aegon's
+4,270) and each hundred of them is worth about a tenth of a percent. async is the
+furthest: 32,000 connections each waiting 10 ms in a handler, where our handler is a
+task of its own and the leader's is not.
