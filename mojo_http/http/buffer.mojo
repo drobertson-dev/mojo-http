@@ -48,10 +48,42 @@ comptime _PAIRS = "0001020304050607080910111213141516171819202122232425262728293
 
 @always_inline
 def _put_pair(at: Int, r: Int):
-    """The two digits of `r` (0-99) at `at`."""
+    """The two digits of `r` (0-99) at `at`: one load and one store of the pair."""
     var src = Int(_PAIRS.ptr()) + 2 * r
-    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)[]
-    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at + 1)[] = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src + 1)[]
+    Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=at)[] = Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=src)[]
+
+
+comptime _INT_ROOM = 20
+"""The most bytes an Int's decimal takes: Int.MIN's sign and 19 digits."""
+
+
+@no_inline
+def _write_int(at: Int, v: Int) -> Int:
+    """`v` in decimal at `at`, where there is room for `_INT_ROOM` bytes; how many it
+    took. The digits are counted first, then written from the end two at a time
+    (unsigned: division by a constant is a multiply)."""
+    var x: UInt64
+    var sign = 0
+    if v < 0:
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = UInt8(0x2D)  # "-"
+        sign = 1
+        x = UInt64(0) - UInt64(v)  # the magnitude, Int.MIN included
+    else:
+        x = UInt64(v)
+    var n = _digits(x)
+    var q = at + sign + n
+    while x >= 100:
+        var r = x % 100
+        x //= 100
+        q -= 2
+        _put_pair(q, Int(r))
+    if x >= 10:
+        q -= 2
+        _put_pair(q, Int(x))
+    else:
+        q -= 1
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + Int(x))
+    return sign + n
 
 
 @always_inline
@@ -209,9 +241,11 @@ struct ByteBuf(Movable):
         """Decimal ASCII. Up to four digits (most of the numbers a response
         carries: counts, prices, a Content-Length) are written here, where
         it's called, with one division at most; longer or negative ones go
-        through `_append_long`."""
+        through `_write_int`, which is given the place to write and nothing
+        of the buffer."""
         if v < 0 or v > 9999:
-            self._append_long(v)
+            self.reserve(_INT_ROOM)
+            self.end += _write_int(Int(self._data.unsafe_ptr()) + self.end, v)
             return
         self.reserve(4)
         var q = Int(self._data.unsafe_ptr()) + self.end
@@ -233,34 +267,6 @@ struct ByteBuf(Movable):
             _put_pair(q, hi)
             _put_pair(q + 2, lo)
             self.end += 4
-
-    def _append_long(mut self, v: Int):
-        """`append_int` for any Int: the digits counted first, then written in
-        place from the end two at a time (unsigned: division by a constant is a
-        multiply)."""
-        # Byte values are literal: `ord` on a literal isn't folded on the
-        # release compiler (see `parser.byte`), and this runs per response.
-        var x: UInt64
-        if v < 0:
-            self.append_byte(0x2D)  # "-"
-            x = UInt64(0) - UInt64(v)  # the magnitude, Int.MIN included
-        else:
-            x = UInt64(v)
-        var n = _digits(x)
-        self.reserve(n)
-        var q = Int(self._data.unsafe_ptr()) + self.end + n
-        while x >= 100:
-            var r = x % 100
-            x //= 100
-            q -= 2
-            _put_pair(q, Int(r))
-        if x >= 10:
-            q -= 2
-            _put_pair(q, Int(x))
-        else:
-            q -= 1
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + Int(x))
-        self.end += n
 
     def append_hex(mut self, v: Int):
         """Lowercase hexadecimal ASCII (chunk sizes)."""

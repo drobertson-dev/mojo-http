@@ -387,6 +387,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   A string is checked for escapes eight bytes at a time and copied whole; one of
   fewer than eight, as two loads that overlap, with no loop. An integer of up to
   four digits is written where it's asked for, with one division at most.
+  A model's plain fields (short strings, integers, Bools) are written inside the
+  model's own function, with no call a field: a quarter fewer instructions for a
+  response of fifty items; json-h2c +5 to 9%, json-comp +3 to 4%.
 - An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
 - `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
   document included, but for three deliberate differences.

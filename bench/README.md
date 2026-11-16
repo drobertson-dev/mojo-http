@@ -2436,5 +2436,51 @@ What's left behind is all of one kind. baseline, echo-ws, the two gRPC profiles 
 async are held by the kernel or by the load generator, where the only thing between
 us and the leader is our own instructions a request (baseline 5,490 against aegon's
 4,270) and each hundred of them is worth about a tenth of a percent. async is the
-furthest: 32,000 connections each waiting 10 ms in a handler, where our handler is a
-task of its own and the leader's is not.
+furthest: 32,000 connections each waiting 10 ms in a handler, which for us is a task
+of its own (a spawn, a frame and a join for every request).
+
+## JSON: plain fields written in place (2026-11-15)
+
+With the parser and the copies out of the way, a JSON response is mostly its writer:
+48k of the 62k instructions `/json/50` takes in the line counts, about 960 an item.
+
+The writer goes through a model by compile-time reflection, and each value was a call:
+`encode_bytes` for the field's type, `write_string_bytes` for a string. Each call took
+the output buffer with it. A `mut` argument that is a small struct isn't passed by
+address: its four fields go in as arguments, come back through a block on the stack,
+and are read back by the caller, with the callee's registers saved and restored around
+it. For a five-letter string or a three-digit number that was most of the cost.
+
+Now a string of 16 bytes or fewer with nothing to escape, an integer and a Bool are
+written where they're asked for, and only a compound type (a model, a list, a map) is
+a call: one for a model, however many plain fields it has. An integer over four digits
+still calls, but a function that is given the address to write at and returns the
+length, so nothing of the buffer travels. Digit pairs are stored as one 16-bit move.
+
+Instructions to write the response (`bench/json_cost.mojo`: fifty items, 9 KB, M1):
+
+| | Before | After |
+|---|---|---|
+| A response | 54,560 | 40,230 |
+| An item (nine fields, three or four tags, a nested model) | 1,091 | 805 |
+| A key and an integer | 58 | 39 |
+| A key and a short string | 97 | 62 |
+
+On the box, against the tree the standings above were taken at, two rounds:
+
+| Profile | Change | Application instructions a request | Cycles a request |
+|---|---|---|---|
+| json-h2c, 1,024 connections | +6.3%, +8.8% | 32.8k to 27.1k | -5.9%, -8.0% |
+| json-h2c, 4,096 | +5.3%, +7.9% | 33.4k to 27.3k | -4.9%, -7.4% |
+| json-comp, 4,096 | +4.3%, +2.7% | 253k to 244k | -4.3%, -2.8% |
+| async-db | +1.5%, +0.6% | 260k to 255k | -1.5%, -0.7% |
+| json-tls | +0.3%, +0.2% | 33.9k to 28.1k | -3.5%, -2.7% |
+
+json-tls is held by its load generator (the server's cores are two thirds busy), so
+its gain is in the cycles. With these, json-h2c stands at about 123% of plod and
+json-comp at about 109% of viltrum, taking the standings' figures and these changes
+together rather than a fresh pair.
+
+Not done: one check for room a field rather than one a value. Without any checks the
+response takes 33,700 instructions rather than 40,200, so the most that could be had
+is 16%, for a second, unchecked form of every writer.

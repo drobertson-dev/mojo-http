@@ -116,7 +116,8 @@ def json_items(req: Request, res: Response):
         count = min(count, len(data))
         var items = List[PricedRef](capacity=count)
         for i in range(count):
-            items.append(PricedRef(Flatten(data[i]), data[i].price * data[i].quantity * m))
+            ref item = data[i]
+            items.append(PricedRef(Flatten(item), item.price * item.quantity * m))
         send_json(res, JsonItems(items^, count))
     except:
         res.status(500)

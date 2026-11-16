@@ -409,11 +409,37 @@ def _short_string(p: Int, n: Int, d: Int) -> Bool:
     return True
 
 
+@always_inline
 def write_string_bytes(s: StringSpan, mut out: ByteBuf):
-    """`write_string`, into bytes: the runs that need no escape copied
-    whole."""
+    """`write_string`, into bytes. A string of 16 bytes or fewer with nothing to
+    escape, as most are, is written where it's asked for: read as two loads that
+    overlap, tested as words, stored the way it was read. Any other goes to
+    `_write_string_rest`, which is a call."""
     var p = Int(s.unsafe_ptr())
     var n = s.byte_length()
+    if n <= 16:
+        out.reserve(18)
+        var d = out.ptr() + out.end
+        if n < 8:
+            if _short_string(p, n, d):
+                out.end += n + 2
+                return
+        else:
+            var a = _load64(p)
+            var b = _load64(p + n - 8)
+            if _clean(a) and _clean(b):
+                _store8(d, 0x22)
+                _store64(d + 1, a)
+                _store64(d + 1 + n - 8, b)
+                _store8(d + 1 + n, 0x22)
+                out.end += n + 2
+                return
+    _write_string_rest(p, n, out)
+
+
+@no_inline
+def _write_string_rest(p: Int, n: Int, mut out: ByteBuf):
+    """Any string, in quotes: the runs that need no escape copied whole."""
     out.reserve(n + 2)
     # Most strings need no escape: checked first, then written in one go,
     # the quotes and the bytes straight into the room just reserved.
@@ -486,15 +512,30 @@ def _append_text[V: Writable](v: V, mut out: ByteBuf):
     out.append_str(String('"', v, '"'))
 
 
+@always_inline
 def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
-    """Append `v` as JSON to `out`."""
+    """Append `v` as JSON to `out`.
+
+    A string, an integer and a Bool are written here, where they're asked for. Every
+    other type has a function of its own (`_encode_value`), so a model costs one call
+    and its plain fields none: `out` goes to a function field by field and comes back
+    the same way, which is most of what a short string or a number would cost."""
+    comptime K = kind[T]()
+    comptime if K == K_STRING:
+        write_string_bytes(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[], out)
+    elif K == K_INT:
+        out.append_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[])
+    elif K == K_BOOL:
+        out.append_str("true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[] else "false")
+    else:
+        _encode_value(v, out)
+
+
+def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
+    """`encode_bytes` for the types it doesn't write in place."""
     comptime K = kind[T]()
     var a = Int(Pointer(to=v))
-    comptime if K == K_STRING:
-        write_string_bytes(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
-    elif K == K_INT:
-        out.append_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=a)[])
-    elif K == K_FLOAT:
+    comptime if K == K_FLOAT:
         var f = Pointer[Float64, ImmUntrackedOrigin](unsafe_from_address=a)[]
         if f == f and f - f == 0:
             if f == floor(f) and f > -1e15 and f < 1e15 and (f != 0.0 or 1.0 / f > 0.0):
@@ -507,8 +548,6 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
                 out.append_str(t)
         else:
             out.append_str("null")  # NaN and the infinities have no JSON form
-    elif K == K_BOOL:
-        out.append_str("true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=a)[] else "false")
     elif K == K_NONE:
         out.append_str("null")
     elif K == K_LIST and conforms_to(T, Iterable):
@@ -586,6 +625,7 @@ def _append_key[first: Bool](mut out: ByteBuf, name: StaticString):
     out.end += lead + n + 2
 
 
+@always_inline
 def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """A model's fields as `encode_bytes` writes them, without the braces
     (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
