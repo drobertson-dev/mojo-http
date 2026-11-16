@@ -2527,6 +2527,35 @@ Against the tree before it, two rounds:
 | json-tls | 4,096 | -0.6%, +1.1% | unchanged |
 
 It pays where a worker has thousands of connections and costs 40 to 100 instructions
-a request where it doesn't. With it async stands at about 100% of viltrum (94.2 at the
-standings, +6.2 here), and echo-ws at 16,384 connections, the lowest of its three
-counts, gains what it had been missing.
+a request where it doesn't.
+
+The same was then asked for earlier still: a source's lines a few completions ahead in
+the io_uring loop, a task's record as its waiter is collected, and a few entries ahead
+in a timer lane. On top of the above, async +1.4% and +0.5% and nothing elsewhere,
+which is what two runs of one build differ by. Left out.
+
+### The profiles those two touch, paired again at `b0ef790`
+
+The JSON writer and the executor's fetch came after the standings at `620b419`. The
+eight profiles they could move, each against its leader again, two rounds:
+
+| Profile | Rival | Round 1 | Round 2 | Mean | At `620b419` |
+|---|---|---|---|---|---|
+| json-h2c | plod | 120.9 | 122.4 | **121.7** | 115.5 |
+| json-comp, raw requests | viltrum | 111.2 | 110.2 | **110.7** | 105.8 |
+| json-tls | plod | 100.8 | 100.4 | **100.6** | 101.2 |
+| limited-conn | viltrum | 100.1 | 100.3 | **100.2** | 99.9 |
+| echo-ws-limited | viltrum | 99.4 | 99.7 | 99.5 | 99.2 |
+| async | viltrum | 98.6 | 98.8 | 98.7 | 94.2 |
+| baseline | aegon | 99.0 | 97.8 | 98.4 | 98.6 |
+| echo-ws | aegon | 98.3 | 97.7 | 98.0 | 96.6 |
+
+With the twelve not paired again taken from the standings: twelve ahead, four within
+1% (static-tls, echo-ws-limited, unary-grpc-tls, baseline-h3), and four between 1 and
+2% behind: async, baseline, unary-grpc and echo-ws. Nothing is further back than 2%;
+at `0c5ee87`, six days before, the last four were between 7 and 12% behind.
+
+async gained 4.5 points against viltrum where the A/B against ourselves said 6: its
+remaining 1.3% is still misses in our own code (a waiting connection's state is
+spread over more lines than viltrum's whole process uses for it), and the next step
+there is to hold less for each connection, not to fetch it sooner.
