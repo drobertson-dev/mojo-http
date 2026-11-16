@@ -2484,3 +2484,49 @@ together rather than a fresh pair.
 Not done: one check for room a field rather than one a value. Without any checks the
 response takes 33,700 instructions rather than 40,200, so the most that could be had
 is 16%, for a second, unchecked form of every writer.
+
+## Thousands of connections: a task's memory asked for before its turn (2026-11-16)
+
+async was the profile furthest behind at `620b419` (94% of viltrum): 32,000
+connections, each waiting 10 ms in its handler. Side by side under the same load
+(`perf stat` on the server's cores, application and kernel apart), for one request:
+
+| | Ours | viltrum |
+|---|---|---|
+| Requests a second | 1,259,545 | 1,365,096 |
+| Instructions: ours, the kernel's | 6,305, 18,740 | 5,729, 18,090 |
+| Cycles: ours, the kernel's | 8,910, 35,370 | 5,367, 35,470 |
+| Cache misses: ours, the kernel's | 98, 202 | 30, 202 |
+| The process's own memory | 273 MiB | 27 MiB |
+
+The kernel does the same work for both, to the cycle and to the miss. The whole gap is
+in our code, and it isn't instructions (a tenth more) but waiting: 98 misses a request
+against 30, and 0.7 instructions a cycle where viltrum's code runs 1.1. A worker with
+2,000 connections comes back to each one cold. Its task's record, its frame and
+the connection's own record have left the cache since its last turn, and they were
+read one after another, each waiting for the last. By function the misses are spread
+over everything that touches a connection first: stepping it, beginning its response,
+its handler's frame, the wake.
+
+The executor knows which tasks are next: they're in its ready queue. Before it runs
+the one in front it now asks for the record of the task eight places back, and for
+the one four places back (whose record has arrived by then) its frame and eleven
+lines of what it works on, which a task names once (`task_hint`: a connection's
+task and its handler's name the connection's record, laid out since `0f477db` with
+what a request touches first). The lines arrive together while other tasks run.
+
+Against the tree before it, two rounds:
+
+| Profile | Connections | Change | Cycles a request |
+|---|---|---|---|
+| async | 32,000 | +6.0%, +6.4% | 46.4k to 43.8k |
+| echo-ws | 16,384 | +3.7%, +3.6% | 38.4k to 37.1k |
+| echo-ws | 512 | +0.0%, -0.4% | unchanged |
+| baseline | 4,096 | -0.1%, +0.2% | unchanged |
+| limited-conn | | -0.4%, +0.5% | unchanged |
+| json-tls | 4,096 | -0.6%, +1.1% | unchanged |
+
+It pays where a worker has thousands of connections and costs 40 to 100 instructions
+a request where it doesn't. With it async stands at about 100% of viltrum (94.2 at the
+standings, +6.2 here), and echo-ws at 16,384 connections, the lowest of its three
+counts, gains what it had been missing.

@@ -49,6 +49,7 @@ from .task import (
     WAKE_TIMER,
     WAKE_CANCEL,
     _noop_drop,
+    fetch_line,
 )
 from .timer import TimerEntry, TimerHeap
 
@@ -275,6 +276,7 @@ struct Executor(Movable):
         r[].state = TASK_FREE
         r[].root = 0
         r[].cont = 0
+        r[].hint = 0
         r[].wake_reason = WAKE_NONE
         r[].cancel_requested = False
         r[].raising = False
@@ -562,6 +564,7 @@ def run_executor(ex: ExecPtr) -> Bool:
         ex[]._fire_timers()
         var n = 0
         while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
+            _fetch_ahead(ex)
             _run_one(ex, ex[].ready.pop())
             n += 1
         if ex[].live == 0:
@@ -642,6 +645,7 @@ def drive_executor(ex: ExecPtr) -> Int:
         ex[]._fire_timers()
         var n = 0
         while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
+            _fetch_ahead(ex)
             _run_one(ex, ex[].ready.pop())
             n += 1
         if ex[].live == 0:
@@ -736,6 +740,47 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool
     for tok in woken:
         _ = ex[].wake(tok, WAKE_NOTIFY)
     return True
+
+
+comptime HINT_LINES = 11
+"""Cache lines fetched from a task's hint: what a request touches of a connection's
+record, which is laid out with those first."""
+comptime _FETCH_RECORD = 8
+comptime _FETCH_STATE = 4
+"""How far back in the ready queue `_fetch_ahead` looks: a task's record that many
+tasks before it runs, and what the record points to this many before."""
+
+
+@always_inline
+def _fetch_ahead(ex: ExecPtr):
+    """Ask for the memory of tasks about to run, before the one in front does.
+
+    With thousands of connections a worker comes back to each cold: its task's record,
+    its frame and the connection's own record have left the cache since its last turn,
+    and read one after another each waits out a miss (98 a request on the async
+    profile, a third of the time in our code). The queue says which tasks are next, so
+    their lines are requested early and arrive together while other tasks run. The
+    record first, because the frame and the hint are found in it."""
+    var far = ex[].ready.peek_at(_FETCH_RECORD)
+    if far != 0:
+        fetch_line(far)
+    var near = ex[].ready.peek_at(_FETCH_STATE)
+    if near != 0:
+        var r = rec_at(near)
+        var frame = r[].cont
+        if frame != 0:
+            fetch_line(frame)
+            fetch_line(frame + 64)
+        var hint = r[].hint
+        if hint != 0:
+            comptime for k in range(HINT_LINES):
+                fetch_line(hint + 64 * k)
+
+
+def task_hint(t: RawTask, addr: Int):
+    """Name what the task works on (`TaskRecord.hint`): fetched ahead of its turns."""
+    if t.rec != 0 and rec_at(t.rec)[].gen == t.gen:
+        rec_at(t.rec)[].hint = addr
 
 
 @always_inline

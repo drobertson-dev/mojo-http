@@ -44,6 +44,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   standard `unsafe_memcpy` moves 32 bytes a step and then finishes a byte at a time,
   26 trips round a loop for 26 bytes. static-h2 +8 to 10%, json-h2c +2 to 3%,
   pipelined +1%, and 7 to 13% fewer instructions of our own on HTTP/1.1.
+- A task's memory is asked for before its turn: the executor looks a few places back
+  in its ready queue and prefetches each task's record, its frame and the connection it
+  works on, so a worker with thousands of connections doesn't wait out a cache miss at
+  every step into a cold one. async (32,000 connections) +6%, WebSocket echo at 16,384
+  +3.6%; nothing changes with few connections.
 - With a worker for each CPU the process may use, each stays on its own, on Linux
   (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
   p99 latency 398 to 140 us.

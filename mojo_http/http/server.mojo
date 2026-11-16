@@ -106,6 +106,7 @@ from mojo_http.runtime.executor import (
     raw_join_step,
     raw_release,
     raw_set_joiner,
+    task_hint,
 )
 from mojo_http.runtime.io import (
     ERR_CANCELLED,
@@ -2228,6 +2229,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
             r = _in_flush(c)
         elif st == S_SPAWN:
             c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
+            task_hint(c[].stream_task, ca)
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
             r = _in_task_wait(c, ex)
@@ -2264,6 +2266,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     c[].reg = len(cx[].conns)
     cx[].conns.append(addr)
     c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+    task_hint(c[].task, addr)
     c[].h2_probe = cx[].config.h2
     c[].deadline = ex[].now() + cx[].config.idle_timeout_ms * 1_000_000
     if tx_state < 0:

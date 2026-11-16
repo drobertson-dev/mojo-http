@@ -51,6 +51,13 @@ struct IntRing(Movable, Sized):
     def peek(self) -> Int:
         return self._buf.unsafe_ptr()[unsafe_offset=self._head]
 
+    @always_inline
+    def peek_at(self, k: Int) -> Int:
+        """The element `k` places behind the oldest, or 0 if there are no more than `k`."""
+        if k >= self._len:
+            return 0
+        return self._buf.unsafe_ptr()[unsafe_offset=(self._head + k) & (self._cap - 1)]
+
     def clear(mut self):
         self._head = 0
         self._len = 0

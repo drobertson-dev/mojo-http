@@ -7,6 +7,18 @@ only freed when the executor is torn down, so a record address plus its
 generation is always safe to check for staleness.
 """
 
+from std.sys.intrinsics import PrefetchOptions, prefetch
+
+
+@always_inline
+def fetch_line(addr: Int):
+    """Ask for the cache line at `addr`, to be read soon. Nothing waits for it, and an
+    address that is nothing's any more does no harm."""
+    prefetch[PrefetchOptions().for_read().high_locality().to_data_cache()](
+        Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
+    )
+
+
 # Task states.
 comptime TASK_FREE = 0
 comptime TASK_READY = 1
@@ -33,6 +45,10 @@ struct TaskRecord(Movable):
     """Root frame address (0 once destroyed)."""
     var cont: Int
     """Frame to resume next: the innermost frame at the last suspension."""
+    var hint: Int
+    """What the task works on (a connection's record), or 0: `HINT_LINES` cache lines
+    from here are asked for with the task's frame a few tasks before it runs
+    (`executor._fetch_ahead`)."""
     var wait_seq: Int
     """Bumped at every wait; wakers must present the current value."""
     var wake_reason: Int
@@ -67,6 +83,7 @@ struct TaskRecord(Movable):
         self.state = TASK_FREE
         self.root = 0
         self.cont = 0
+        self.hint = 0
         self.wait_seq = 0
         self.wake_reason = WAKE_NONE
         self.timer_seq = -1
