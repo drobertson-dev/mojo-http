@@ -6,7 +6,15 @@
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, suite
+from mojo_http.tls.crypto import aead_free, aead_new, aead_seal
+from mojo_http.tls.keys import (
+    IV_LEN,
+    TLS_AES_128_GCM_SHA256,
+    TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256,
+    suite,
+    traffic_key_iv,
+)
 from mojo_http.tls.record import (
     CT_APPLICATION_DATA,
     CT_HANDSHAKE,
@@ -164,6 +172,65 @@ def test_sequence_numbers_advance() raises:
     _ = a^
     _ = b^
     _ = msg^
+
+
+def test_the_nonce_is_the_iv_with_the_sequence_number_in_its_last_bytes() raises:
+    # A record as RFC 8446 5.3 spells it, made here from the key and IV the
+    # traffic secret gives and a nonce worked out a byte at a time, is what
+    # `seal` writes: at a sequence number whose eight bytes all differ, for
+    # every suite.
+    for id in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]:
+        var s = suite(id)
+        var sec = secret()
+        var key = List[UInt8](length=32, fill=0)
+        var iv = List[UInt8](length=IV_LEN, fill=0)
+        assert_true(traffic_key_iv(s, Int(sec.unsafe_ptr()), Int(key.unsafe_ptr()), Int(iv.unsafe_ptr())))
+        var seq = UInt64(0x0102030405060708)
+        var nonce = List[UInt8](length=IV_LEN, fill=0)
+        for i in range(IV_LEN):
+            nonce[i] = iv[i]
+        for i in range(8):
+            nonce[IV_LEN - 1 - i] ^= UInt8((seq >> UInt64(8 * i)) & 0xFF)
+        var msg = "known answer"
+        var n = msg.byte_length()
+        var want = List[UInt8](length=HEADER_LEN + n + 1 + 16, fill=0)
+        var wp = Int(want.unsafe_ptr())
+        want[0] = UInt8(CT_APPLICATION_DATA)
+        want[1] = 0x03
+        want[2] = 0x03
+        want[3] = UInt8(((n + 17) >> 8) & 0xFF)
+        want[4] = UInt8((n + 17) & 0xFF)
+        var plain = List[UInt8](length=n + 1, fill=0)
+        for i in range(n):
+            plain[i] = msg.as_bytes()[i]
+        plain[n] = UInt8(CT_HANDSHAKE)
+        var ctx = aead_new(s.aead, Int(key.unsafe_ptr()), s.key_len)
+        assert_true(ctx != 0)
+        assert_equal(
+            aead_seal(ctx, wp + HEADER_LEN, n + 17, Int(nonce.unsafe_ptr()), IV_LEN, Int(plain.unsafe_ptr()), n + 1, wp, HEADER_LEN),
+            n + 17,
+        )
+        aead_free(ctx)
+        var k = RecordKeys()
+        assert_true(k.set(s, Int(sec.unsafe_ptr())))
+        k.seq = seq
+        var buf = ByteBuf(64)
+        assert_true(k.seal(buf, CT_HANDSHAKE, Int(msg.unsafe_ptr()), n))
+        assert_equal(buf.readable(), len(want))
+        var got = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=buf.read_ptr())
+        var same = True
+        for i in range(len(want)):
+            if got[unsafe_offset=i] != want[i]:
+                same = False
+        assert_true(same)
+        _ = buf^
+        _ = msg^
+        _ = sec^
+        _ = key^
+        _ = iv^
+        _ = nonce^
+        _ = plain^
+        _ = want^
 
 
 def test_tampering_rejected() raises:

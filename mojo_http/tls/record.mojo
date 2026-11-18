@@ -8,7 +8,11 @@ nonce `IV XOR sequence number`. Records are sealed and opened in place in
 the connection's own buffers.
 """
 
+from std.bit import byte_swap
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.parser import load4, load8
 
 from .crypto import (
     AEAD_TAG_LEN,
@@ -47,6 +51,8 @@ comptime MAX_PLAINTEXT = 16384
 """Largest record content (2^14)."""
 comptime MAX_CIPHERTEXT = MAX_PLAINTEXT + 256
 """Largest protected payload a peer may send (RFC 8446 5.2)."""
+comptime _KEY_ROOM = 32
+"""A record key's memory: the longest key's length."""
 
 
 def append_header(mut buf: ByteBuf, content_type: Int, length: Int):
@@ -87,38 +93,62 @@ def sealed_len(n: Int) -> Int:
 
 struct RecordKeys(Movable):
     """One direction's record protection: the AEAD context, its IV and
-    the record sequence number."""
+    the record sequence number.
+
+    Whole numbers only, and few of them. The stock compiler hands a struct to
+    a method that changes it one field at a time, and takes it back the same
+    way, an array's elements each as a field: with the IV and the key kept
+    here as arrays of bytes, a record sealed or opened was some fifty
+    arguments in and fifty back, on both sides of the call
+    (bench/README.md)."""
 
     var _ctx: Int
-    var iv: Array[UInt8, IV_LEN]
+    var _iv_head: UInt32
+    """The IV's first four bytes, as they lie."""
+    var _iv_tail: UInt64
+    """Its last eight as a number, most significant first: what the record's
+    sequence number is XORed into (RFC 8446 5.3)."""
     var seq: UInt64
     var _cctx: Int
     """The streaming context `seal_gather` uses, made at its first call
     (0 until then: most connections never need it)."""
-    var _key: Array[UInt8, 32]
+    var _key: Int
+    """The key's 32 bytes, in memory of their own (0 before `set`): for
+    `seal_gather`'s context, when one is made."""
     var _suite: Int
 
     def __init__(out self):
         self._ctx = 0
-        self.iv = Array[UInt8, IV_LEN](fill=0)
+        self._iv_head = 0
+        self._iv_tail = 0
         self.seq = 0
         self._cctx = 0
-        self._key = Array[UInt8, 32](fill=0)
+        self._key = 0
         self._suite = 0
 
     def __deinit__(deinit self):
         aead_free(self._ctx)
         cipher_ctx_free(self._cctx)
-        wipe(Int(self.iv.unsafe_ptr()), IV_LEN)
-        wipe(Int(self._key.unsafe_ptr()), 32)
+        if self._key != 0:
+            wipe(self._key, _KEY_ROOM)
+            var k = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=self._key)
+            dealloc(ThinAllocation(unsafe_owned_ptr=k).unsafe_with_layout(Layout[UInt8](count=_KEY_ROOM)))
 
     def active(self) -> Bool:
         return self._ctx != 0
 
     def set(mut self, s: Suite, traffic_secret: Int) -> Bool:
         """Switch to the keys for a traffic secret; the sequence restarts."""
-        var k = Int(self._key.unsafe_ptr())
-        var ok = traffic_key_iv(s, traffic_secret, k, Int(self.iv.unsafe_ptr()))
+        if self._key == 0:
+            self._key = Int(alloc(Layout[UInt8](count=_KEY_ROOM)).unsafe_leak())
+        var k = self._key
+        var iv = Array[UInt8, IV_LEN](fill=0)
+        var ivp = Int(iv.unsafe_ptr())
+        var ok = traffic_key_iv(s, traffic_secret, k, ivp)
+        self._iv_head = load4(ivp)
+        self._iv_tail = byte_swap(load8(ivp + 4))
+        wipe(ivp, IV_LEN)
+        _ = iv^
         aead_free(self._ctx)
         self._ctx = aead_new(s.aead, k, s.key_len) if ok else 0
         cipher_ctx_free(self._cctx)  # the old key's
@@ -129,11 +159,15 @@ struct RecordKeys(Movable):
 
     @always_inline
     def _nonce(self, dst: Int):
+        """This record's nonce at `dst`: the IV, the sequence number XORed
+        into its last eight bytes."""
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
-        for i in range(IV_LEN):
-            p[unsafe_offset=i] = self.iv[i]
+        var head = self._iv_head
+        for i in range(4):
+            p[unsafe_offset=i] = UInt8((head >> UInt32(8 * i)) & 0xFF)
+        var tail = self._iv_tail ^ self.seq
         for i in range(8):
-            p[unsafe_offset=IV_LEN - 1 - i] ^= UInt8((self.seq >> UInt64(8 * i)) & 0xFF)
+            p[unsafe_offset=IV_LEN - 1 - i] = UInt8((tail >> UInt64(8 * i)) & 0xFF)
 
     def seal(mut self, mut buf: ByteBuf, content_type: Int, data: Int, n: Int) -> Bool:
         """Append one protected record of `n` bytes (at most MAX_PLAINTEXT;
@@ -213,7 +247,7 @@ struct RecordKeys(Movable):
                 cipher = cipher_chacha20_poly1305()
             else:
                 return False
-            self._cctx = cipher_ctx_new(cipher, Int(self._key.unsafe_ptr()))
+            self._cctx = cipher_ctx_new(cipher, self._key)
             if self._cctx == 0:
                 return False
         var length = n + 1 + AEAD_TAG_LEN
