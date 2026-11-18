@@ -17,7 +17,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import align_of, size_of
 
-from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.clock import WorkerClock, counter_trusted
 from mojo_http.platform.tls import current_executor_addr, set_current_executor
 from ._coro import (
     Coroutine,
@@ -193,6 +193,10 @@ struct Executor(Movable):
     var pre_poll_args: List[Int]
     """Hooks to run once before the next I/O poll (`before_poll`), and
     their arguments, two each."""
+    var clock: WorkerClock
+    """The real clock, as each turn reads it (`refresh_clock`): from the
+    processor's counter where that serves, since the system's costs a worker
+    most just after it has slept (`platform/clock.mojo`)."""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -203,7 +207,8 @@ struct Executor(Movable):
         self.current = 0
         self.live = 0
         self.manual_clock = manual_clock
-        self._now = 0 if manual_clock else monotonic_ns()
+        self.clock = WorkerClock(not manual_clock and counter_trusted())
+        self._now = 0 if manual_clock else self.clock.now()
         self.budget = COOP_BUDGET
         self._next_id = 1
         self.stalled = False
@@ -247,7 +252,7 @@ struct Executor(Movable):
 
     def refresh_clock(mut self):
         if not self.manual_clock:
-            self._now = monotonic_ns()
+            self._now = self.clock.now()
 
     def advance_clock(mut self, ns: Int):
         """Manual clock only: move time forward."""
@@ -634,7 +639,7 @@ def run_executor(ex: ExecPtr) -> Bool:
             if timeout <= _FAR_NS or not ex[].io.ring_waits():
                 # Soon: by the clock now. (Far off, the turn's own start will
                 # do: the ring wakes the worker for `due` itself, `uring_wait`.)
-                timeout = due - monotonic_ns()
+                timeout = due - ex[].clock.now()
                 if timeout < 0:
                     timeout = 0
         if not _poll_io(ex, timeout, woken, due):
@@ -700,7 +705,7 @@ def drive_executor(ex: ExecPtr) -> Int:
     else:
         var due = -1
         if not ex[].timers.is_empty():
-            due = max(0, ex[].timers.next_deadline() - monotonic_ns())
+            due = max(0, ex[].timers.next_deadline() - ex[].clock.now())
         due = ex[].io.poll_timeout(due)
         result = due if due >= 0 else DRIVE_IDLE
     set_current_executor(prev)
