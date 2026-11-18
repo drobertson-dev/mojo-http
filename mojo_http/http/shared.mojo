@@ -41,8 +41,15 @@ def shared_retain(b: Int):
     _word(b)[] += 1
 
 
+@no_inline
 def shared_release(b: Int):
-    """Drop a reference; the last one frees the block."""
+    """Drop a reference; the last one frees the block.
+
+    Not inlined, for its callers' sake. A method that changes its own struct
+    and then writes through an address the compiler can't tell from that
+    struct's (this count's) gets every field of the struct loaded before the
+    write and stored back after it: `Static.on_response` was 147 instructions
+    for 22 (bench/README.md)."""
     var refs = _word(b)[] - 1
     _word(b)[] = refs
     if refs == 0:
