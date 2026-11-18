@@ -15,7 +15,10 @@ start=$(date +%s)
 for r in $(seq 1 "$ROUNDS"); do
   for spec in $PROFILES; do
     p=${spec%@*}; [ "$p" = "$spec" ] && c="" || c=${spec#*@}
-    for fw in mojo-old mojo-http; do
+    # Old first in odd rounds, new first in even ones: the box drifts within an
+    # hour, and whichever always ran second would carry it.
+    if [ $((r % 2)) = 1 ]; then order="mojo-old mojo-http"; else order="mojo-http mojo-old"; fi
+    for fw in $order; do
       log=~/ab/$fw-$p-$r.log; perf=~/ab/$fw-$p-$r.perf
       sudo perf stat -I 1000 -C 0-15 -x, -e instructions:u,instructions:k,cycles,context-switches -o "$perf" sleep 3600 &
       pp=$!

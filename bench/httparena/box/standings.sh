@@ -9,7 +9,9 @@ mkdir -p ~/stand; : > ~/stand/results.txt
 for r in $(seq 1 ${2:-2}); do
   for pair in $1; do
     p=${pair%%:*}; lead=${pair#*:}
-    for fw in mojo-http $lead; do
+    # Ours first in odd rounds, the leader first in even ones (the box drifts).
+    if [ $((r % 2)) = 1 ]; then order="mojo-http $lead"; else order="$lead mojo-http"; fi
+    for fw in $order; do
       ./scripts/benchmark.sh $fw $p > ~/stand/$fw-$p-$r.log 2>&1
       echo "$p r$r $fw: $(grep "=== Best" ~/stand/$fw-$p-$r.log | sed "s/.*Best: \([0-9]*\).*/\1/" | tr "\n" " ")" >> ~/stand/results.txt
     done
