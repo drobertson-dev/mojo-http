@@ -283,3 +283,35 @@ by design. It is gone (see git history before `p06` was removed), and so is
 p07's section that timed the same pattern. The runtime never frees a
 suspended frame; it only frees completed roots.
 
+
+## Checking a nightly
+
+To see what a Mojo nightly has fixed without moving this project's pin, make
+a throwaway Pixi workspace somewhere outside the repository:
+
+```toml
+[workspace]
+name = "nightly-probe"
+channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+platforms = ["osx-arm64"]  # or the platform you're on
+
+[dependencies]
+mojo = "*"
+aws-lc = "==5.12.0"
+```
+
+and run the probes and the tests through it, so that its standard library is
+the one found (its `mojo` run directly can't locate `std`):
+
+```sh
+pixi run --manifest-path /path/to/ws/pixi.toml sh -c \
+    "cd /path/to/mojo-http && MOJO=mojo OUT=/tmp/nightly-probes sh probes/run.sh" > nightly.log
+pixi run probes > stock.log
+diff <(grep -E "OK|BROKEN|BUILT|failed as expected" stock.log) \
+     <(grep -E "OK|BROKEN|BUILT|failed as expected" nightly.log)
+```
+
+`run.sh` prints a crasher's expected message, not what the compiler said: read
+`c*.log` in the output directory for that. The same with `tests/run.sh` shows
+how far the code is from building on that nightly. The last check is the table
+at the top of [the async envelope](../docs/ASYNC-ENVELOPE.md).

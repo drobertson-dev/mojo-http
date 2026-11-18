@@ -11,6 +11,30 @@ check part of it.
 The patched compiler in mojo-native-http fixes most of these defects (the
 status sections below say which); this repository doesn't depend on it.
 
+**Three toolchains, the same probes and tests (17 November 2026).** The stock
+release is this project's default; the patched 1.2 is a second build of the
+same code (`pixi run test-candidate`), unchanged; a nightly is checked now and
+then to see what upstream has fixed (`probes/README.md`).
+
+| | Stock 1.2.0 | Nightly 1.3.0.dev2026111705 | Patched 1.2 (mojo-native-http) |
+|---|---|---|---|
+| This project's test files building and passing | 70 of 70 | 39 of 70 | 70 of 70 |
+| Probe cases with a wrong answer | 13 | 9 | 0 |
+| Crashers that build (of 13) | 0 | 7 | 13 |
+| `await` in a `for` loop (rule 1) | wrong | fixed | fixed |
+| Values read after a suspending loop (rule 7) | wrong | fixed | fixed |
+| A destructor run twice in a loop | wrong | wrong | fixed |
+| Field stores lost after a mutating call | wrong | wrong | fixed |
+| An awaited child's frame given back | leaks | leaks | fixed |
+| Awaiting a raising helper (rule 2) | fails to build | fails to build | builds |
+| Calling an `async def` through a value | fails to build | fails to build | builds |
+
+The nightly's failing test files don't fail on the compiler: its standard
+library has renamed or changed what they call (`String.find` returns an
+`Optional`, `Layout(count=)` is `Layout(length=)`, a raising call may not be
+written as another call's argument). The rules below stay in force for code
+here until the pin moves to a release that fixes them.
+
 Milestone 0 established what the 1.1.0 compiler lowers correctly; every rule
 was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
 
