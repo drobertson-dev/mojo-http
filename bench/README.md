@@ -3096,3 +3096,170 @@ With the fixed-rate profiles above and the fifteen not run again:
 Two more are ahead than were, latency-10k by the most any profile moved in a day, and
 nothing is further back than 3%. What is left is all of one kind: the kernel's share
 of a request at saturation, and the mean latency at a million a second.
+
+## A request's own cycles: structs copied whole (2026-11-18, evening)
+
+### What latency-1m's last three points are made of
+
+HttpArena scores a fixed-rate profile half on CPU a request, a quarter on p99 and a
+quarter on mean latency, each against the field's best. From the pairs above (ours at
+97.1% of httparena-io_uring): CPU, 11.16 to 11.20 us against 10.89 to 10.93, is 1.2
+points; the mean, 71 to 74 us against 62 to 65, about 1.2 (that term falls with the
+logarithm); p99, 127 to 155 us against 106 to 126, about 0.4.
+
+The runs' own percentiles (`latdist.py` over the logs, an entry's two better runs of
+three):
+
+| | p50 | p75 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| ours | 59 to 61 us | 71 to 73 | 83 to 89 | 127 to 155 | 1.9 to 6.9 ms |
+| httparena-io_uring | 55 to 58 | 65 to 70 | 75 to 85 | 106 to 150 | 1.4 to 4.4 ms |
+
+The whole distribution sits about 3 us higher, with a tail a little heavier. A worker
+at this rate is busy seven tenths of the time, so a request waits for the ones before
+it, and 2.4% more CPU a request is about 1.5 us more of that wait: the latency follows
+the CPU. And the kernel's cycles are the same for all three entries (34.2k a request),
+so the CPU gap is our own code's: 2,540 cycles a request against httparena-io_uring's
+1,933 and plod's 2,108. Against plod that is the same instructions (5,203 and 5,182),
+37 cache misses to 14 and 432 cycles more: about 19 cycles a miss. Against
+httparena-io_uring it is 2,087 more instructions (it misses 48 times).
+
+One more thing in those logs. An entry's first run of three is unlike its others for
+most of them: ours has a mean of 128 to 172 us and a p99.9 of 24 to 35 ms in every
+pair, as it had before this month's work; plod's and ktron's first runs are worse than
+that; httparena-io_uring's is like its second and third. HttpArena scores the best run
+of three, so it costs nothing there.
+
+### Where they go
+
+Exact counts, where valgrind can run (`cg_run.sh`: one worker, the epoll path, GET and
+POST by turns): 4,082 instructions a request. The parser 970, the handler's two query
+integers 440, the connection's step 365, the buffers' round trip to the pool 205, the
+router 190, the assembled head 171, **the response hook 165**, `Static` 112. With
+2,000 connections and a 1 MiB last-level cache (`CG_CACHE=1`), a request brings back
+22 lines of memory: 11 of the connection's record, 3.6 of its socket's source, 2.6 of
+its task's record, 1.4 of the task's frame and 2 off the heap.
+
+On the real path (`iprof.sh` and the like at a million a second; the counter's
+interrupt lands late on this processor, so shares by function are rough): the ring's
+driver about 760 instructions a request and the worker's loop about 440, which
+valgrind doesn't see; the misses spread over the loop (the task), the connection's
+step, the ring's reap (a completion's operation, its source, its task: each found
+through the one before) and whatever first reads the request's head.
+
+### A struct copied whole
+
+The response hook's 165 instructions were for a method of five lines. Compiled
+(`mojo build --emit asm`), it loaded all thirty fields of the entry's app, router and
+all, called what it had to, and stored all thirty back, on every request.
+
+Two things in the stock compiler do this.
+
+- **A struct handed to a call for changing (`mut self`, a `mut` argument) goes one
+  field at a time, and comes back the same way**, when the call isn't inlined and the
+  struct isn't generic. An inline array goes one element at a time. A TLS direction's
+  keys, with a 12-byte IV and a 32-byte key as arrays, were some fifty arguments in
+  and fifty back for every record sealed or opened; a request's head, fifteen each
+  way for every request parsed; the router, seventeen.
+- **A method that changes its own struct, reached through a pointer, with a write
+  inlined into it through an address the compiler can't tell from the struct's**, has
+  every field of the struct loaded before and stored back after. `Static.on_response`
+  drops its reference to a cached file's block, a count at an address that came out
+  of a call.
+
+`bench/tools/copy_runs.awk` finds both in the assembly: functions with a long
+unbroken run of plain moves between memory and registers. What it found on the paths
+that matter, and what was done:
+
+| Where | Was | Now | How |
+|---|---|---|---|
+| The response hook (every request of an app with `Static`) | 147 instructions | 22 | `shared_release` never inlined |
+| `RecordKeys.seal`, `open` (every TLS record) | 317, 218 | 214, 108 | the IV as two numbers, the key in memory of its own |
+| `TlsTransport.send`, `recv` | 743, 1,429 | 400, 1,117 | the same |
+| The head's parser (every HTTP/1.1 request) | 766 | 627 | a connection's head parsed through its address |
+| `Router.endpoint` (every routed request) | 706 | 511 | the router's tables in memory of their own; the router is two words |
+
+(Static counts of the compiled functions; a request runs part of each.) Still as they
+were, off the measured paths: `HpackEncoder.field` (a response's block is usually the
+last one's again), `h3_turn`, `QuicConn.on_datagram`, `Deflater._flush`.
+
+The nonce a record is sealed with is now two stores of the IV with the sequence
+number in its last eight bytes, where it was twenty single bytes. Getting there showed
+a hole in the tests: a first version took a local's address as its last use, the
+compiler dropped the local, and both ends of a seal-then-open test computed the same
+garbage and agreed. `tests/tls/test_record.mojo` now seals a record the way RFC 8446
+5.3 spells it, with the key and IV from the traffic secret and a nonce worked out a
+byte at a time, and expects `seal` to write those bytes.
+
+### A WebSocket's memory
+
+Following the allocator (`bench/tools/alloc_census.c`, live mode) for a held WebSocket
+connection found a 65,536-byte buffer for each: its input. A request an async handler
+will read from is given 32 KiB of room behind its head before the handler starts, so
+that no later read moves the head the handler's views point into, and a buffer with a
+head in it that must hold 32 KiB more doubles to 64. A request body needs that room.
+A WebSocket never reads more than a page at once, behind at most a frame's header not
+yet decoded, so it now gets a page and 64 bytes (an 8 KiB buffer), and its reads are
+held to the room there is. Its four own buffers (a page for messages, 128 bytes each
+for a ping and a close reason, 32 for the subprotocol) start from nothing.
+
+| A held WebSocket connection | Asked of the allocator | Resident (`conn_memory.py`) |
+|---|---|---|
+| Before | about 80.7 KB (the next row and the 4.3 KB it removed) | 16.9 KiB |
+| Its own buffers from nothing | 76.4 KB | 12.9 KiB |
+| And a page of input room | 15.9 KB | 12.5 KiB |
+
+Most of the 64 KiB was never touched, so little of it was resident on a fresh server;
+what was asked for is what a server that has churned through connections ends up
+holding. The echo-ws container's peak at 16,384 connections went from 515 and 532 MiB
+to 492 and 472.
+
+The first step, two rounds in alternate order: echo-ws at 16,384 connections +1.7%
+and +2.3%; at 512 and 4,096 connections, and echo-ws-limited and echo-ws-pipeline,
+within what the order of the two runs moves them (+-2%, which a first round run
+old-then-new had shown as +2% across the board: `ab.sh` and `standings.sh` now
+alternate).
+
+### A receive queue read in part
+
+`uring_recv` made a new list whenever a read took some of a connection's queued
+buffers and left others. They move down in the list they are in. Not on any measured
+path (a small request drains its queue); found by an outside reading of the code.
+
+### The ring by its place in its thread's table: measured, left out
+
+Both leaders enter their ring by its registered place in the thread's table of rings
+(`IORING_REGISTER_RING_FDS`), which spares the kernel a lookup of the descriptor and
+a count on its file at every call. Written (with the unregistering a dropped ring
+needs, or a thread's sixteen places run out), and measured with the TLS change above,
+two rounds: latency-1m +0.4% and -0.9% CPU a request, latency-10k +4.8% and +0.4%.
+Nothing to see at a million a second and nothing good at ten thousand, for forty
+lines; not committed.
+
+### The day against the morning
+
+This morning's tree (`a33af81`) against this section's (`bf15a67`), two rounds, the
+order reversed in the second:
+
+| Profile | Round 1 | Round 2 | The entry's own instructions a request |
+|---|---|---|---|
+| pipelined | +4.4% | +2.9% | 2,059 to 1,764; 2,039 to 1,770 |
+| baseline | -0.2% | -0.4% | 4,835 to 4,643; 4,950 to 4,662 |
+| echo-ws (512, 4,096, 16,384 connections) | +0.8%, -0.2%, -1.3% | 0.0%, +0.2%, +0.1% | |
+| latency-10k, CPU a request | 17.91 to 17.33 us (-3.2%) | 17.72 to 17.21 (-2.9%) | |
+| latency-1m, CPU a request | 12.47 to 12.37 us (-0.8%) | 12.44 to 12.48 (+0.3%) | 5,326 to 5,038; 5,340 to 5,050 |
+
+(The box ran a ninth slower today than yesterday, 52 thousand million cycles a second
+on its sixteen server cores for 59, so these CPU figures don't compare with
+yesterday's.) Where the entry's own instructions are the work, a seventh fewer of
+them is 3 to 4% more requests. Where the kernel's are, they are nothing again:
+baseline doesn't move, and at a million a second 290 fewer instructions a request are
+a quarter of a percent of the CPU, which is what 0.35 cycles an instruction says they
+should be. A first comparison of the hook's fix alone had shown baseline +2.1% and
++2.3%; this one says that was the box. Where every request is cold, at ten thousand a
+second, not copying the app and the head about is 3% of the CPU.
+
+On the TLS profiles, the keys' change with the ring's (above), two rounds: static-tls
++2.1% and +1.1%, unary-grpc-tls +0.8% and +0.4% at 256 connections and +1.5% and
++3.5% at 1,024, json-tls +0.1% and -1.4% (its load generator is the limit), on 180 to
+430 fewer instructions a request.
