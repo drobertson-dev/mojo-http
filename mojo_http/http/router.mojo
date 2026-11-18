@@ -23,6 +23,8 @@ route added to the original afterwards reaches no worker.
 """
 
 
+from std.memory import alloc, dealloc, Layout, ThinAllocation
+
 from .app import App, AsyncHandler, Endpoint
 from .parser import byte, load8
 from .server import Handler, Request, Response
@@ -111,19 +113,18 @@ def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
     return True
 
 
-struct Router(App):
-    var _arena: List[UInt8]
+struct _Tables(Movable):
+    """A router's routes and what it remembers of recent requests (`Router._t`)."""
+
+    var arena: List[UInt8]
     """Every string the router keeps: methods, patterns, parameter names,
     `Allow` values. Requests get views of it (parameter names), which stay
     valid because a worker's copy no longer changes once it serves."""
-    var _routes: List[_Route]
-    var _segs: List[Int]
-    var _fallback: Endpoint
-    var _not_allowed: Handler
-    var last_match: Int
-    """The index of the route `endpoint` last matched, or -1 (for
-    mojo_http.api, which keeps per-route data by it)."""
-    var _hits: List[Int]
+    var routes: List[_Route]
+    var segs: List[Int]
+    var fallback: Endpoint
+    var not_allowed: Handler
+    var hits: List[Int]
     """Recent requests and their answers, _SLOT Ints a slot: requests repeat their
     paths, and a repeat skips the scan (the routes don't change once a worker serves).
     A slot holds the route it matched (-1 for the fallback, -2 for nothing remembered),
@@ -134,14 +135,53 @@ struct Router(App):
     has the same values in the same places."""
 
     def __init__(out self):
-        self._arena = List[UInt8](capacity=1024)
-        self._routes = List[_Route]()
-        self._segs = List[Int]()
-        self._fallback = Endpoint.call(_not_found)
-        self._not_allowed = _method_not_allowed
+        self.arena = List[UInt8](capacity=1024)
+        self.routes = List[_Route]()
+        self.segs = List[Int]()
+        self.fallback = Endpoint.call(_not_found)
+        self.not_allowed = _method_not_allowed
+        self.hits = List[Int](length=_HIT_SLOTS * _SLOT, fill=0)
+
+
+struct Router(App):
+    var _t: Int
+    """Its `_Tables`, in memory of their own. The stock compiler hands a struct to
+    a method that changes it one field at a time and takes it back the same way:
+    with the tables here, `endpoint` was seventeen values each way for every
+    request, on both sides of the call (bench/README.md). It is two."""
+    var last_match: Int
+    """The index of the route `endpoint` last matched, or -1 (for
+    mojo_http.api, which keeps per-route data by it)."""
+
+    def __init__(out self):
+        var mem = alloc(Layout[_Tables].single())
+        mem.unsafe_ptr().unsafe_write(_Tables())
+        self._t = Int(mem^.unsafe_leak())
         self.last_match = -1
-        self._hits = List[Int](length=_HIT_SLOTS * _SLOT, fill=0)
         self._forget_hits()
+
+    def __init__(out self, *, copy: Self):
+        var mem = alloc(Layout[_Tables].single())
+        mem.unsafe_ptr().unsafe_write(_Tables())
+        self._t = Int(mem^.unsafe_leak())
+        self.last_match = copy.last_match
+        var from_ = copy._tb()
+        var to = self._tb()
+        to[].arena = from_[].arena.copy()
+        to[].routes = from_[].routes.copy()
+        to[].segs = from_[].segs.copy()
+        to[].fallback = from_[].fallback
+        to[].not_allowed = from_[].not_allowed
+        to[].hits = from_[].hits.copy()
+
+    def __deinit__(deinit self):
+        var t = self._tb()
+        t.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[_Tables].single()))
+
+    @always_inline
+    def _tb(self) -> Pointer[_Tables, MutUntrackedOrigin]:
+        return Pointer[_Tables, MutUntrackedOrigin](unsafe_from_address=self._t)
 
     # ---------------------------------------------------------- building
 
@@ -185,23 +225,23 @@ struct Router(App):
 
     def fallback(mut self, h: Handler):
         """Requests no route matches (instead of 404)."""
-        self._fallback = Endpoint.call(h)
+        self._tb()[].fallback = Endpoint.call(h)
         self._forget_hits()
 
     def fallback[h: AsyncHandler](mut self):
-        self._fallback = Endpoint.task[h]()
+        self._tb()[].fallback = Endpoint.task[h]()
         self._forget_hits()
 
     def method_not_allowed(mut self, h: Handler):
         """Requests for a path that only other methods have (instead of the
         plain 405). `req.param("*allow")` lists those methods."""
-        self._not_allowed = h
+        self._tb()[].not_allowed = h
 
     def _keep(mut self, s: StringSpan) -> Int:
         """Copy `s` into the arena; its offset."""
-        var off = len(self._arena)
+        var off = len(self._tb()[].arena)
         for b in s.as_bytes():
-            self._arena.append(b)
+            self._tb()[].arena.append(b)
         return off
 
     def _add(mut self, method: StringSpan, pattern: StringSpan, ep: Endpoint):
@@ -209,56 +249,56 @@ struct Router(App):
         var m = self._keep(method)
         var p = self._keep(pattern)
         var n = pattern.byte_length()
-        var first = len(self._segs) // 3
+        var first = len(self._tb()[].segs) // 3
         var count = 0
-        var i = 1 if n > 0 and self._arena[p] == byte["/"]() else 0
+        var i = 1 if n > 0 and self._tb()[].arena[p] == byte["/"]() else 0
         while i < n:
             var j = i
-            while j < n and self._arena[p + j] != byte["/"]():
+            while j < n and self._tb()[].arena[p + j] != byte["/"]():
                 j += 1
-            var lead = self._arena[p + i] if j > i else UInt8(0)
+            var lead = self._tb()[].arena[p + i] if j > i else UInt8(0)
             if lead == byte[":"]():
-                self._segs.append(_PARAM)
-                self._segs.append(p + i + 1)
-                self._segs.append(j - i - 1)
+                self._tb()[].segs.append(_PARAM)
+                self._tb()[].segs.append(p + i + 1)
+                self._tb()[].segs.append(j - i - 1)
             elif lead == byte["*"]():
-                self._segs.append(_REST)
-                self._segs.append(p + i + 1)
-                self._segs.append(j - i - 1)
+                self._tb()[].segs.append(_REST)
+                self._tb()[].segs.append(p + i + 1)
+                self._tb()[].segs.append(j - i - 1)
                 count += 1
                 break  # the rest of the pattern is ignored
             else:
-                self._segs.append(_LIT)
-                self._segs.append(p + i)
-                self._segs.append(j - i)
+                self._tb()[].segs.append(_LIT)
+                self._tb()[].segs.append(p + i)
+                self._tb()[].segs.append(j - i)
             count += 1
             i = j + 1
             if j == n - 1 and j > 0:
                 # A pattern ending in "/": its last segment is empty.
-                self._segs.append(_LIT)
-                self._segs.append(p + n)
-                self._segs.append(0)
+                self._tb()[].segs.append(_LIT)
+                self._tb()[].segs.append(p + n)
+                self._tb()[].segs.append(0)
                 count += 1
-        self._routes.append(_Route(m, method.byte_length(), p, n, first, count, 0, 0, ep))
+        self._tb()[].routes.append(_Route(m, method.byte_length(), p, n, first, count, 0, 0, ep))
         self._update_allow(p, n)
 
     def route_count(self) -> Int:
         """How many routes there are: the next one's index."""
-        return len(self._routes)
+        return len(self._tb()[].routes)
 
     def set_endpoint(mut self, k: Int, ep: Endpoint):
         """What route `k` runs (mojo_http.api's overrides: a route served
         async once an override in it waits)."""
-        self._routes[k].endpoint = ep
+        self._tb()[].routes[k].endpoint = ep
 
     def _update_allow(mut self, p: Int, n: Int):
         """Recompute the `Allow` value of every route with this pattern:
         its methods, each once, with HEAD after GET, since a GET route
         answers it (RFC 9110, 10.2.1 and 9.3.2)."""
         var methods = List[String]()
-        var base = Int(self._arena.unsafe_ptr())
-        for k in range(len(self._routes)):
-            var r = self._routes[k]
+        var base = Int(self._tb()[].arena.unsafe_ptr())
+        for k in range(len(self._tb()[].routes)):
+            var r = self._tb()[].routes[k]
             if _same(base + r.pattern_off, r.pattern_len, base + p, n) and r.method_len > 0:
                 var m = String(_span(base + r.method_off, r.method_len))
                 if m not in methods:
@@ -267,26 +307,26 @@ struct Router(App):
                     methods.append("HEAD")
         var allow = String(", ").join(methods)
         var off = self._keep(allow)
-        base = Int(self._arena.unsafe_ptr())
-        for k in range(len(self._routes)):
-            if _same(base + self._routes[k].pattern_off, self._routes[k].pattern_len, base + p, n):
-                self._routes[k].allow_off = off
-                self._routes[k].allow_len = allow.byte_length()
+        base = Int(self._tb()[].arena.unsafe_ptr())
+        for k in range(len(self._tb()[].routes)):
+            if _same(base + self._tb()[].routes[k].pattern_off, self._tb()[].routes[k].pattern_len, base + p, n):
+                self._tb()[].routes[k].allow_off = off
+                self._tb()[].routes[k].allow_len = allow.byte_length()
 
     # ---------------------------------------------------------- matching
 
     def _match(self, k: Int, path: Int, n: Int, req: Request, record: Bool) -> Bool:
         """Whether route `k`'s pattern matches the path; with `record`, also
         add its parameters to `req`."""
-        ref r = self._routes[k]
-        var base = Int(self._arena.unsafe_ptr())
+        ref r = self._tb()[].routes[k]
+        var base = Int(self._tb()[].arena.unsafe_ptr())
         var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
         if r.seg_count == 0:
             return pos >= n
         for s in range(r.seg_count):
-            var kind = self._segs[3 * (r.seg_first + s)]
-            var off = self._segs[3 * (r.seg_first + s) + 1]
-            var sl = self._segs[3 * (r.seg_first + s) + 2]
+            var kind = self._tb()[].segs[3 * (r.seg_first + s)]
+            var off = self._tb()[].segs[3 * (r.seg_first + s) + 1]
+            var sl = self._tb()[].segs[3 * (r.seg_first + s) + 2]
             if kind == _REST:
                 if record and sl > 0:
                     var rest = min(pos, n)
@@ -309,10 +349,10 @@ struct Router(App):
         return pos == n + 1
 
     def _method_ok(self, k: Int, method: Int, mn: Int, head: Bool) -> Bool:
-        ref r = self._routes[k]
+        ref r = self._tb()[].routes[k]
         if r.method_len == 0:
             return True
-        var m = Int(self._arena.unsafe_ptr()) + r.method_off
+        var m = Int(self._tb()[].arena.unsafe_ptr()) + r.method_off
         if _same(m, r.method_len, method, mn):
             return True
         return head and _same(m, r.method_len, Int("GET".ptr()), 3)
@@ -320,7 +360,7 @@ struct Router(App):
     @no_inline
     def endpoint(mut self, req: Request) -> Endpoint:
         # Not inlined: inlined into a wrapper's `endpoint` (Static's), every field
-        # here was copied out and back around it, for each request.
+        # of the wrapper was copied out and back around it, for each request.
         var path = req.path()
         var p = Int(path.unsafe_ptr())
         var n = path.byte_length()
@@ -333,24 +373,24 @@ struct Router(App):
         if n > 0:
             slot += Int(_byte(p, n - 1))
         slot &= _HIT_SLOTS - 1
-        var hs = self._hits.unsafe_ptr().unsafe_offset(slot * _SLOT)
+        var hs = self._tb()[].hits.unsafe_ptr().unsafe_offset(slot * _SLOT)
         var hk = hs[unsafe_offset=_S_K]
         if hk != -2 and hs[unsafe_offset=_S_LEN] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
             self.last_match = hk
             if hk < 0:
-                return self._fallback
+                return self._tb()[].fallback
             var par = hs.unsafe_offset(_S_PAR)
             var count = par[unsafe_offset=0]
             if count < 0:
                 _ = self._match(hk, p, n, req, True)
             elif count > 0:
-                var base = Int(self._arena.unsafe_ptr())
+                var base = Int(self._tb()[].arena.unsafe_ptr())
                 for j in range(count):
                     req.add_param(
                         _span(base + par[unsafe_offset=4 * j + 1], par[unsafe_offset=4 * j + 2]),
                         _span(p + par[unsafe_offset=4 * j + 3], par[unsafe_offset=4 * j + 4]),
                     )
-            return self._routes[hk].endpoint
+            return self._tb()[].routes[hk].endpoint
         var head = _same(mp, mn, Int("HEAD".ptr()), 4)
         # The path's first segment's length, found once: a route whose
         # pattern starts with a literal of another length can't match, and
@@ -361,9 +401,9 @@ struct Router(App):
             first_end += 1
         var first_len = first_end - first
         var other = -1
-        for k in range(len(self._routes)):
-            ref r = self._routes[k]
-            if r.seg_count > 0 and self._segs[3 * r.seg_first] == _LIT and self._segs[3 * r.seg_first + 2] != first_len:
+        for k in range(len(self._tb()[].routes)):
+            ref r = self._tb()[].routes[k]
+            if r.seg_count > 0 and self._tb()[].segs[3 * r.seg_first] == _LIT and self._tb()[].segs[3 * r.seg_first + 2] != first_len:
                 continue
             if not self._match(k, p, n, req, False):
                 continue
@@ -371,25 +411,25 @@ struct Router(App):
                 _ = self._match(k, p, n, req, True)
                 self.last_match = k
                 self._remember(slot, mp, mn, p, n, k)
-                return self._routes[k].endpoint
+                return self._tb()[].routes[k].endpoint
             if other < 0:
                 other = k
         self.last_match = -1
         if other >= 0:
-            var r = self._routes[other]
-            req.add_param("*allow", _span(Int(self._arena.unsafe_ptr()) + r.allow_off, r.allow_len))
-            return Endpoint.call(self._not_allowed)
+            var r = self._tb()[].routes[other]
+            req.add_param("*allow", _span(Int(self._tb()[].arena.unsafe_ptr()) + r.allow_off, r.allow_len))
+            return Endpoint.call(self._tb()[].not_allowed)
         self._remember(slot, mp, mn, p, n, -1)
-        return self._fallback
+        return self._tb()[].fallback
 
     def _forget_hits(mut self):
         for s in range(_HIT_SLOTS):
-            self._hits[s * _SLOT + _S_K] = -2
+            self._tb()[].hits[s * _SLOT + _S_K] = -2
 
     @always_inline
     def _hit_same(self, slot: Int, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
         """The slot holds this method and path (its length is theirs and the space's)."""
-        var h = Int(self._hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
+        var h = Int(self._tb()[].hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
         if p == mp + mn + 1:
             # As they stand in an HTTP/1.1 request line: one run of bytes.
             return _byte(mp, mn) == byte[" "]() and _same_bytes(h, mp, mn + 1 + n)
@@ -399,31 +439,31 @@ struct Router(App):
         """Slot `slot` := this request's method and path, answered by route `k`
         (-1: the fallback); a long one isn't kept."""
         if mn + 1 + n > _HIT_MAX:
-            self._hits[slot * _SLOT + _S_K] = -2
+            self._tb()[].hits[slot * _SLOT + _S_K] = -2
             return
-        var h = Int(self._hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
+        var h = Int(self._tb()[].hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
         for i in range(mn):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + i)[] = _byte(mp, i)
         Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn)[] = byte[" "]()
         for i in range(n):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = _byte(p, i)
-        self._hits[slot * _SLOT + _S_LEN] = mn + 1 + n
-        self._hits[slot * _SLOT + _S_K] = k
+        self._tb()[].hits[slot * _SLOT + _S_LEN] = mn + 1 + n
+        self._tb()[].hits[slot * _SLOT + _S_K] = k
         self._slot_params(slot, k, p, n)
 
     def _slot_params(mut self, slot: Int, k: Int, path: Int, n: Int):
         """Slot `slot`'s parameters: what `_match` records for route `k` and this path
         (which it matched)."""
         var at = slot * _SLOT + _S_PAR
-        self._hits[at] = 0
+        self._tb()[].hits[at] = 0
         if k < 0:
             return
-        var first = self._routes[k].seg_first
+        var first = self._tb()[].routes[k].seg_first
         var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
-        for s in range(self._routes[k].seg_count):
-            var kind = self._segs[3 * (first + s)]
-            var off = self._segs[3 * (first + s) + 1]
-            var sl = self._segs[3 * (first + s) + 2]
+        for s in range(self._tb()[].routes[k].seg_count):
+            var kind = self._tb()[].segs[3 * (first + s)]
+            var off = self._tb()[].segs[3 * (first + s) + 1]
+            var sl = self._tb()[].segs[3 * (first + s) + 2]
             var j = pos
             if kind == _REST:
                 if sl == 0:
@@ -434,15 +474,15 @@ struct Router(App):
                 while j < n and _byte(path, j) != byte["/"]():
                     j += 1
             if kind != _LIT:
-                var count = self._hits[at]
+                var count = self._tb()[].hits[at]
                 if count == _HIT_PARAMS:
-                    self._hits[at] = -1
+                    self._tb()[].hits[at] = -1
                     return
-                self._hits[at + 4 * count + 1] = off
-                self._hits[at + 4 * count + 2] = sl
-                self._hits[at + 4 * count + 3] = pos
-                self._hits[at + 4 * count + 4] = j - pos
-                self._hits[at] = count + 1
+                self._tb()[].hits[at + 4 * count + 1] = off
+                self._tb()[].hits[at + 4 * count + 2] = sl
+                self._tb()[].hits[at + 4 * count + 3] = pos
+                self._tb()[].hits[at + 4 * count + 4] = j - pos
+                self._tb()[].hits[at] = count + 1
             if kind == _REST:
                 return
             pos = j + 1
