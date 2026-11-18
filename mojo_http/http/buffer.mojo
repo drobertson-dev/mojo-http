@@ -231,6 +231,22 @@ struct ByteBuf(Movable):
         self.append(Int(s.unsafe_ptr()), s.byte_length())
 
     @always_inline
+    def append_field(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        """A field's line, `name: value` and its CRLF, with room found once."""
+        self.reserve(name_len + value_len + 4)
+        var at = Int(self._data.unsafe_ptr()) + self.end
+        copy_bytes(at, name, name_len)
+        at += name_len
+        var sep = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)
+        sep[unsafe_offset=0] = UInt8(58)
+        sep[unsafe_offset=1] = UInt8(32)
+        copy_bytes(at + 2, value, value_len)
+        var crlf = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at + 2 + value_len)
+        crlf[unsafe_offset=0] = UInt8(13)
+        crlf[unsafe_offset=1] = UInt8(10)
+        self.end += name_len + value_len + 4
+
+    @always_inline
     def append_byte(mut self, b: UInt8):
         self.reserve(1)
         self._data.unsafe_ptr()[unsafe_offset=self.end] = b

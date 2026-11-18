@@ -373,6 +373,10 @@ struct ServerStats(ImplicitlyCopyable, Writable):
         )
 
 
+comptime FIELD_SLOTS = 4
+"""Literal response fields a worker remembers having checked (`ServerCtx.fields_checked`)."""
+
+
 struct ServerCtx(Movable):
     var app: Int
     """The application (shared by every worker; see `app.mojo`)."""
@@ -446,6 +450,10 @@ struct ServerCtx(Movable):
     var client_cert: def(Int) thin -> ClientCertificate
     """A TLS session's client certificate (`Request.client_certificate`):
     only `start_tls` sets a real one, as for `_tls_free`."""
+    var fields_checked: Array[Int, 3 * FIELD_SLOTS]
+    """Response fields written out in the program that this worker has checked
+    and may send (`Response.header`): where each one's name is, where its value
+    is, and their lengths."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -484,6 +492,7 @@ struct ServerCtx(Movable):
         self.pending = 0
         self.background = List[RawTask]()
         self.background_cancelled = False
+        self.fields_checked = Array[Int, 3 * FIELD_SLOTS](fill=0)
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]

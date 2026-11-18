@@ -102,6 +102,7 @@ from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 
 from .server import (
     ConnPtr,
+    FIELD_SLOTS,
     conn_borrow_response,
     fresh_response,
     Streamer,
@@ -805,6 +806,30 @@ def _server_field(p: Int, n: Int) -> Bool:
     )
 
 @always_inline
+def _field_checked(ctx: Int, name: Int, name_len: Int, value: Int, value_len: Int) -> Bool:
+    """Whether a field written out in the program may be sent (`Response.header`'s
+    rules). Its bytes can't change, so a worker judges it once and knows it again
+    by where they are; one it refuses is judged, and refused, every time."""
+    var cx = _ctx(ctx)
+    var k = 3 * ((name ^ (name >> 4) ^ value ^ (value >> 4)) & (FIELD_SLOTS - 1))
+    var lens = (name_len << 32) | value_len
+    if cx[].fields_checked[k] == name and cx[].fields_checked[k + 1] == value and cx[].fields_checked[k + 2] == lens:
+        return True
+    return _field_check(ctx, k, name, name_len, value, value_len)
+
+
+@no_inline
+def _field_check(ctx: Int, k: Int, name: Int, name_len: Int, value: Int, value_len: Int) -> Bool:
+    if not is_token(name, name_len) or not sendable_value(value, value_len) or _server_field(name, name_len):
+        return False
+    var cx = _ctx(ctx)
+    cx[].fields_checked[k] = name
+    cx[].fields_checked[k + 1] = value
+    cx[].fields_checked[k + 2] = (name_len << 32) | value_len
+    return True
+
+
+@always_inline
 def _safe_field_bytes(s: StringSpan, name: Bool) -> Bool:
     """Names are tokens; values are `sendable_value`s: visible ASCII, SP,
     HTAB and obs-text inside (RFC 9110 5.5; no CR, LF or NUL for response
@@ -879,6 +904,25 @@ struct Response(TrivialRegisterPassable):
         use `close_connection`)."""
         self.header_bytes(name, value.as_bytes())
 
+    def header(self, name: StaticString, value: StaticString):
+        """`header` for a name and value both written out in the program, as most
+        are: the same rules, applied to each such field once by each worker
+        (`_field_checked`), not for every response."""
+        var a = self._open()
+        if a == 0:
+            return
+        var c = _conn(a)
+        var np = Int(name.unsafe_ptr())
+        var nn = name.byte_length()
+        var vp = Int(value.unsafe_ptr())
+        var vn = value.byte_length()
+        if not _field_checked(c[].ctx, np, nn, vp, vn):
+            return
+        if c[].resp_headers.readable() + nn + vn + 4 > _MAX_RESPONSE_FIELDS:
+            c[].resp_overflow = True
+            return
+        c[].resp_headers.append_field(np, nn, vp, vn)
+
     def header_bytes(self, name: StringSpan, value: Span[UInt8, _]):
         """Add a response field whose value is bytes, obs-text (0x80-0xFF)
         included; refused as `header` says."""
@@ -895,10 +939,7 @@ struct Response(TrivialRegisterPassable):
         if c[].resp_headers.readable() + name.byte_length() + vn + 4 > _MAX_RESPONSE_FIELDS:
             c[].resp_overflow = True
             return
-        c[].resp_headers.append_str(name)
-        c[].resp_headers.append_str(": ")
-        c[].resp_headers.append(vp, vn)
-        c[].resp_headers.append_str("\r\n")
+        c[].resp_headers.append_field(Int(name.unsafe_ptr()), name.byte_length(), vp, vn)
 
     def trailer(self, name: StringSpan, value: StringSpan):
         """Add a field to send after the body: HTTP/2's and HTTP/3's

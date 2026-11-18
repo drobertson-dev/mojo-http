@@ -281,6 +281,21 @@ def field_rules(req: Request, res: Response):
     res.text("fields")
 
 
+def literal_fields(req: Request, res: Response):
+    # More literal fields than a worker remembers at once, with ones it refuses
+    # among them.
+    res.header("X-One", "1")
+    res.header("X-Two", "2")
+    res.header("Content-Length", "999")  # the server's own
+    res.header("X-Three", "3")
+    res.header("X-Split", "a\r\nX-Evil: 1")
+    res.header("X-Four", "4")
+    res.header("X-Five", "5")
+    res.header("X-Six", "6")
+    res.header("X-One", "uno")  # the name again, with another value
+    res.text("literal")
+
+
 def no_body(req: Request, res: Response):
     var q = req.query()
     res.status(304 if q == "304" else 204)
@@ -391,6 +406,7 @@ def build_app() -> Router:
     r.get[declared_edges]("/declared-edges")
     r.get("/no-body", no_body)
     r.get("/field-rules", field_rules)
+    r.get("/literal-fields", literal_fields)
     return r^
 
 
@@ -1180,6 +1196,23 @@ def test_response_field_rules() raises:
     _ = server.join()
     assert_true(resp.startswith("HTTP/1.1 200 ") and "\r\nX-Tab: a\tb\r\n" in resp, resp)
     assert_true("X-Ctl" not in resp and "X-Del" not in resp and "X Bad" not in resp and "X-Evil" not in resp, resp)
+
+
+def test_literal_fields_are_judged_alike_every_time() raises:
+    # A worker judges a field written out in the program once and remembers it
+    # (`Response.header`): the fifth response has what the first had, in order,
+    # and what was refused the first time is refused each time.
+    var server = start_app()
+    var one = "GET /literal-fields HTTP/1.1\r\nHost: t\r\n\r\n"
+    var last = "GET /literal-fields HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), one + one + one + one + last)
+    server.stop()
+    _ = server.join()
+    var fields = "X-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\nX-Four: 4\r\nX-Five: 5\r\nX-Six: 6\r\nX-One: uno\r\n"
+    assert_equal(resp.count("HTTP/1.1 200 "), 5, resp)
+    assert_equal(resp.count(fields), 5, resp)
+    assert_equal(resp.count("Content-Length: 7\r\n"), 5, resp)
+    assert_true("999" not in resp and "X-Split" not in resp and "X-Evil" not in resp, resp)
 
 
 def hex_of(b: Span[UInt8, _]) -> String:
