@@ -22,10 +22,9 @@ Add every route before serving: each worker serves its own copy, so a
 route added to the original afterwards reaches no worker.
 """
 
-from std.ffi import c_int, external_call
 
 from .app import App, AsyncHandler, Endpoint
-from .parser import byte
+from .parser import byte, load8
 from .server import Handler, Request, Response
 
 comptime _LIT = 0
@@ -73,10 +72,34 @@ comptime _HIT_MAX = 96
 comptime _HIT_PARAMS = 2
 """How many of a route's parameters a slot keeps the places of."""
 comptime _HIT_PAR = 1 + 4 * _HIT_PARAMS
+comptime _S_K = 0
+"""A slot's Ints in `Router._hits`: the route it matched; the length of its method,
+space and path; those bytes (_HIT_MAX of room); then _HIT_PAR for its parameters. In
+that order, so a request reads one or two cache lines of it."""
+comptime _S_LEN = 1
+comptime _S_KEY = 2
+comptime _S_PAR = _S_KEY + _HIT_MAX // 8
+comptime _SLOT = _S_PAR + _HIT_PAR
 comptime _HIT_SLOTS = 8
 """How many answers it remembers (a power of two), each method and path in the one slot
 the method's first byte and length and the path's length and last byte choose: GET,
 POST, PUT, PATCH and DELETE on one path each have their own."""
+
+
+@always_inline
+def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
+    """The `n` bytes at `a` are those at `b`: a word at a time, written here rather
+    than called for in the C library (two calls a request, each short)."""
+    var i = 0
+    while i + 8 <= n:
+        if load8(a + i) != load8(b + i):
+            return False
+        i += 8
+    while i < n:
+        if _byte(a, i) != _byte(b, i):
+            return False
+        i += 1
+    return True
 
 
 def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
@@ -100,19 +123,15 @@ struct Router(App):
     var last_match: Int
     """The index of the route `endpoint` last matched, or -1 (for
     mojo_http.api, which keeps per-route data by it)."""
-    var _hit: List[UInt8]
-    """A recent request's method, a space and path in each slot (up to _HIT_MAX bytes),
-    whose answer is in `_hit_k`: requests repeat their paths, and a repeat skips the scan
-    (the routes don't change once a worker serves)."""
-    var _hit_len: List[Int]
-    """How many of each slot's bytes are in use."""
-    var _hit_k: List[Int]
-    """The route each slot's matched, -1 for the fallback, -2 for nothing remembered."""
-    var _hit_par: List[Int]
-    """The parameters each slot's route takes from its path, _HIT_PAR Ints a slot: how
-    many (-1: more than it keeps, so the pattern is walked again), then for each its
-    name (offset in the arena, length) and its value (offset in the path, length). The
-    same path again has the same values in the same places."""
+    var _hits: List[Int]
+    """Recent requests and their answers, _SLOT Ints a slot: requests repeat their
+    paths, and a repeat skips the scan (the routes don't change once a worker serves).
+    A slot holds the route it matched (-1 for the fallback, -2 for nothing remembered),
+    how many bytes its method, a space and its path come to, those bytes (up to
+    _HIT_MAX), and the parameters the route takes from the path: how many (-1: more
+    than it keeps, so the pattern is walked again), then for each its name (offset in
+    the arena, length) and its value (offset in the path, length). The same path again
+    has the same values in the same places."""
 
     def __init__(out self):
         self._arena = List[UInt8](capacity=1024)
@@ -121,10 +140,8 @@ struct Router(App):
         self._fallback = Endpoint.call(_not_found)
         self._not_allowed = _method_not_allowed
         self.last_match = -1
-        self._hit = List[UInt8](length=_HIT_SLOTS * _HIT_MAX, fill=0)
-        self._hit_len = List[Int](length=_HIT_SLOTS, fill=0)
-        self._hit_k = List[Int](length=_HIT_SLOTS, fill=-2)
-        self._hit_par = List[Int](length=_HIT_SLOTS * _HIT_PAR, fill=0)
+        self._hits = List[Int](length=_HIT_SLOTS * _SLOT, fill=0)
+        self._forget_hits()
 
     # ---------------------------------------------------------- building
 
@@ -316,12 +333,13 @@ struct Router(App):
         if n > 0:
             slot += Int(_byte(p, n - 1))
         slot &= _HIT_SLOTS - 1
-        var hk = self._hit_k.unsafe_ptr()[unsafe_offset=slot]
-        if hk != -2 and self._hit_len.unsafe_ptr()[unsafe_offset=slot] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
+        var hs = self._hits.unsafe_ptr().unsafe_offset(slot * _SLOT)
+        var hk = hs[unsafe_offset=_S_K]
+        if hk != -2 and hs[unsafe_offset=_S_LEN] == mn + 1 + n and self._hit_same(slot, mp, mn, p, n):
             self.last_match = hk
             if hk < 0:
                 return self._fallback
-            var par = self._hit_par.unsafe_ptr().unsafe_offset(slot * _HIT_PAR)
+            var par = hs.unsafe_offset(_S_PAR)
             var count = par[unsafe_offset=0]
             if count < 0:
                 _ = self._match(hk, p, n, req, True)
@@ -366,39 +384,38 @@ struct Router(App):
 
     def _forget_hits(mut self):
         for s in range(_HIT_SLOTS):
-            self._hit_k[s] = -2
+            self._hits[s * _SLOT + _S_K] = -2
 
     @always_inline
     def _hit_same(self, slot: Int, mp: Int, mn: Int, p: Int, n: Int) -> Bool:
         """The slot holds this method and path (its length is theirs and the space's)."""
-        var h = Int(self._hit.unsafe_ptr()) + slot * _HIT_MAX
-        return (
-            _byte(h, mn) == byte[" "]()
-            and external_call["memcmp", c_int](h, mp, mn) == 0
-            and external_call["memcmp", c_int](h + mn + 1, p, n) == 0
-        )
+        var h = Int(self._hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
+        if p == mp + mn + 1:
+            # As they stand in an HTTP/1.1 request line: one run of bytes.
+            return _byte(mp, mn) == byte[" "]() and _same_bytes(h, mp, mn + 1 + n)
+        return _byte(h, mn) == byte[" "]() and _same_bytes(h, mp, mn) and _same_bytes(h + mn + 1, p, n)
 
     def _remember(mut self, slot: Int, mp: Int, mn: Int, p: Int, n: Int, k: Int):
         """Slot `slot` := this request's method and path, answered by route `k`
         (-1: the fallback); a long one isn't kept."""
         if mn + 1 + n > _HIT_MAX:
-            self._hit_k[slot] = -2
+            self._hits[slot * _SLOT + _S_K] = -2
             return
-        var h = Int(self._hit.unsafe_ptr()) + slot * _HIT_MAX
+        var h = Int(self._hits.unsafe_ptr()) + 8 * (slot * _SLOT + _S_KEY)
         for i in range(mn):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + i)[] = _byte(mp, i)
         Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn)[] = byte[" "]()
         for i in range(n):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=h + mn + 1 + i)[] = _byte(p, i)
-        self._hit_len[slot] = mn + 1 + n
-        self._hit_k[slot] = k
+        self._hits[slot * _SLOT + _S_LEN] = mn + 1 + n
+        self._hits[slot * _SLOT + _S_K] = k
         self._slot_params(slot, k, p, n)
 
     def _slot_params(mut self, slot: Int, k: Int, path: Int, n: Int):
-        """Slot `slot`'s `_hit_par`: what `_match` records for route `k` and this path
+        """Slot `slot`'s parameters: what `_match` records for route `k` and this path
         (which it matched)."""
-        var at = slot * _HIT_PAR
-        self._hit_par[at] = 0
+        var at = slot * _SLOT + _S_PAR
+        self._hits[at] = 0
         if k < 0:
             return
         var first = self._routes[k].seg_first
@@ -417,15 +434,15 @@ struct Router(App):
                 while j < n and _byte(path, j) != byte["/"]():
                     j += 1
             if kind != _LIT:
-                var count = self._hit_par[at]
+                var count = self._hits[at]
                 if count == _HIT_PARAMS:
-                    self._hit_par[at] = -1
+                    self._hits[at] = -1
                     return
-                self._hit_par[at + 4 * count + 1] = off
-                self._hit_par[at + 4 * count + 2] = sl
-                self._hit_par[at + 4 * count + 3] = pos
-                self._hit_par[at + 4 * count + 4] = j - pos
-                self._hit_par[at] = count + 1
+                self._hits[at + 4 * count + 1] = off
+                self._hits[at + 4 * count + 2] = sl
+                self._hits[at + 4 * count + 3] = pos
+                self._hits[at + 4 * count + 4] = j - pos
+                self._hits[at] = count + 1
             if kind == _REST:
                 return
             pos = j + 1
