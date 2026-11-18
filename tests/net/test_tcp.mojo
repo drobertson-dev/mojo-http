@@ -579,6 +579,152 @@ def test_a_lingering_send_limits_a_quiet_workers_wait() raises:
     assert_equal(code, 0)
 
 
+@no_inline
+def _send_waits(s: TcpStream) -> Bool:
+    return src_at(s.src)[].tx_wait
+
+
+@no_inline
+def _sends_outliving_their_call() -> Int:
+    """Sends that don't wait for room and haven't completed (-1: one ever did
+    outlive the call that submitted it, and the worker stopped using them)."""
+    var ex = current_executor()
+    return ex[].io.now_live if ex[].io.now_ok else -1
+
+
+comptime _PIECE = 8 * 1024
+
+
+@no_inline
+def _out_of_order(buf: Buf, n: Int, at: Int) -> Int:
+    return 0 if check_pattern(buf, n, at, 11) else 1
+
+
+__async def late_reader(port: Int, go: Channel[Int], results: Channel[Int]) -> Int:
+    """Connect, read nothing until told how much was sent, then read that
+    (1 in `results` if every byte came, in order) and on to the end (how many
+    more came, or -1 if out of order)."""
+    var c = __await connect("127.0.0.1", port)
+    if not c.ok():
+        _ = results.try_send(-1)
+        _ = results.try_send(-1)
+        return 0
+    _ = __await go.ready()
+    var want = go.pop()
+    var s = c.stream
+    var buf = unsafe_alloc[UInt8](65536)
+    # Counts kept in memory, not in locals: several are read after a loop that
+    # suspends (docs/ASYNC-ENVELOPE.md, rule 7). [0] bytes read, [1] reads out
+    # of order, [2] 1 until the stream ends.
+    var n = unsafe_alloc[Int](3)
+    n[unsafe_offset=0] = 0
+    n[unsafe_offset=1] = 0
+    n[unsafe_offset=2] = 1
+    while n[unsafe_offset=2] == 1 and n[unsafe_offset=0] < want:
+        var r = __await s.read(Int(buf), min(65536, want - n[unsafe_offset=0]))
+        if not r.ok() or r.n == 0:
+            n[unsafe_offset=2] = 0
+        else:
+            n[unsafe_offset=1] += _out_of_order(buf, r.n, n[unsafe_offset=0])
+            n[unsafe_offset=0] += r.n
+    _ = results.try_send(1 if n[unsafe_offset=1] == 0 and n[unsafe_offset=0] == want else -n[unsafe_offset=0] - 2)
+    while n[unsafe_offset=2] == 1:
+        var r2 = __await s.read(Int(buf), 65536)
+        if not r2.ok() or r2.n == 0:
+            n[unsafe_offset=2] = 0
+        else:
+            n[unsafe_offset=1] += _out_of_order(buf, r2.n, n[unsafe_offset=0])
+            n[unsafe_offset=0] += r2.n
+    _ = results.try_send(n[unsafe_offset=0] - want if n[unsafe_offset=1] == 0 else -1)
+    buf.unsafe_free()
+    n.unsafe_free()
+    s.close()
+    return 0
+
+
+@no_inline
+def _send_piece(s: TcpStream, buf: Buf, sent: Pointer[Int, MutUntrackedOrigin]) -> Bool:
+    """The next piece of the pattern queued whole: `sent[]` counts it."""
+    fill_pattern(buf, _PIECE, sent[], 11)
+    if TcpTransport.send(s.src, s.gen, 0, Int(buf), _PIECE) != _PIECE:
+        return False
+    sent[] += _PIECE
+    return True
+
+
+__async def small_sends_case() -> Int:
+    """Small sends, one a sleep, to a peer that isn't reading. A quiet worker's
+    send goes with the call that puts it to sleep and doesn't wait for room, so
+    once the socket's buffer is full one comes back unsent or sent in part: it,
+    and what's queued behind it, must still arrive whole and in order, by a
+    send that waits. 0, or which check failed; -100 if the case wasn't
+    reached (no ring, or the buffer never filled)."""
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var go = Channel[Int].create(1)
+    var results = Channel[Int].create(2)
+    var reader = spawn(late_reader(l.local_port(), go, results))
+    var a = __await l.accept()
+    if not a.ok():
+        return -2
+    var s = a.stream
+    var buf = unsafe_alloc[UInt8](_PIECE)
+    var sent = unsafe_alloc[Int](1)  # in memory: read after a loop that suspends
+    sent[] = 0
+    var code = -100
+    if _uring_of(s):
+        var tries = 0
+        while tries < 4096 and not _send_waits(s):
+            if not _send_piece(s, buf, sent):
+                break
+            _ = __await sleep_ms(1)  # the worker sleeps: the send goes with its wait
+            tries += 1
+        if _send_waits(s):
+            code = 0
+            if _sends_outliving_their_call() != 0:
+                code = 1
+            # Queued behind the send now waiting for room:
+            if not (_send_piece(s, buf, sent) and _send_piece(s, buf, sent) and _send_piece(s, buf, sent)):
+                code = 2
+    _ = go.try_send(sent[])
+    _ = __await results.ready()
+    if results.pop() != 1 and code == 0:
+        code = 3  # bytes lost, repeated or out of order
+    if code == 0:
+        _ = __await sleep_ms(5)
+        if _send_waits(s):
+            code = 4  # everything went: the next send needn't wait
+        elif not _send_piece(s, buf, sent):
+            code = 5
+        _ = __await sleep_ms(5)
+        if code == 0 and _sends_outliving_their_call() != 0:
+            code = 6
+    s.shutdown_write()
+    _ = __await results.ready()
+    if results.pop() != (_PIECE if code == 0 else 0) and code == 0:
+        code = 7
+    _ = __await reader^.join()
+    buf.unsafe_free()
+    sent.unsafe_free()
+    s.close()
+    l.close()
+    go.free()
+    results.free()
+    return code
+
+
+def test_small_sends_to_a_peer_not_reading_arrive_whole() raises:
+    var rt = Runtime()
+    var code = rt.block_on(small_sends_case())
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
 def test_connect_refused() raises:
     var rt = Runtime()
     assert_equal(rt.block_on(refused()), ECONNREFUSED)

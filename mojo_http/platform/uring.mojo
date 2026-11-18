@@ -333,6 +333,11 @@ struct Uring(Movable):
         return e
 
     @always_inline
+    def room(self) -> Int:
+        """Entries `sqe` can still give before a submit."""
+        return self.sq_entries - Int(self.tail - _acquire(self.sq_head))
+
+    @always_inline
     def work_waiting(self) -> Bool:
         """Deferred completions wait to be run (by `submit` or `wait`)."""
         return self.deferred and (Int(_acquire(self.sq_flags)) & SQ_TASKRUN) != 0

@@ -717,7 +717,7 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool
     whose multishot poll of the epoll fd wakes it for everything else too;
     epoll itself is read only when that poll has fired."""
     woken.clear()
-    var busy = ex[].io.uring_before_poll(woken)
+    var busy = ex[].io.uring_before_poll(woken, timeout_ns != 0 and not ex[].io.epoll_ready)
     # Not when the epoll poll already fired (reaped just now): its events
     # are waiting, and nothing would wake the sleep for them.
     if not busy and timeout_ns != 0 and not ex[].io.epoll_ready:

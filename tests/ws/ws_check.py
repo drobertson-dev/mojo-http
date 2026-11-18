@@ -255,6 +255,36 @@ def plain_route_untouched(port):
 
 
 @check
+def end_of_stream_follows_a_refused_upload_at_once(port):
+    # Plain HTTP/1.1 again. A request answered without its body being read gets
+    # the response and then the end of the server's side, while the connection
+    # lingers for the body (RFC 9112 9.6); this client sends no more. The worker
+    # is quiet by then: its sends go with the call that puts it to sleep, and
+    # their completions are reaped when it next wakes. The end must not wait for
+    # that (it came 0.1 s late, before a shutdown kept its send out of that).
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    if TLS:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+        s = ctx.wrap_socket(s, server_hostname="example.test")
+    try:
+        s.sendall(b"POST /plain HTTP/1.1\r\nHost: t\r\nContent-Length: 4000000000\r\n\r\nabc")
+        out = s.recv(65536)
+        assert out.startswith(b"HTTP/1.1 413"), out[:80]
+        t = time.time()
+        try:
+            while s.recv(65536):
+                pass
+        except (ConnectionResetError, ssl.SSLError):
+            pass
+        assert time.time() - t < 0.05, time.time() - t
+    finally:
+        s.close()
+
+
+@check
 def subprotocol(port):
     ws = Ws(port, "/proto", extra="Sec-WebSocket-Protocol: chat, superchat\r\n")
     assert ws.field("sec-websocket-protocol") == "chat", ws.fields

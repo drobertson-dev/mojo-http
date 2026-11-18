@@ -53,6 +53,14 @@ unless more is queued behind that send: then it lingers, the ring keeping
 the fd to send the rest and closing it after, for _LINGER_NS at most. A
 shutdown's FIN waits for the queue the same way (`uring_shutdown`). A
 finished send wakes the writer only if it found the queue full.
+
+A worker with nothing left to run sleeps in one call, not two: its queued
+entries go to the kernel with the wait itself (`uring_before_poll`'s `lazy`),
+and its small sends are asked not to wait for room, so each has completed,
+whole, in part or not at all, before the sleep begins (`_tx_issue`); the
+sleep then asks for one completion more than those. Their completions are
+applied when the worker wakes, before any task runs. A send that found the
+socket's buffer full is finished by one that waits.
 """
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
@@ -133,6 +141,9 @@ struct IoSource(Movable):
     var tx_kicked: Bool
     """The queue is to be handed to a send before the next submission (it's
     in the driver's `tx_kick`)."""
+    var tx_wait: Bool
+    """The socket's buffer was full for the last send: the next waits for room
+    (`_tx_issue`), until one goes whole."""
     var connecting: Bool
     """A nonblocking connect() is in progress."""
     var borrowed: Bool
@@ -187,6 +198,7 @@ struct IoSource(Movable):
         self.tx_fin = False
         self.tx_full = False
         self.tx_kicked = False
+        self.tx_wait = False
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -234,6 +246,8 @@ comptime _OP_LINGER = 4
 """A send for a source closed meanwhile: its record holds the fd."""
 comptime _OP_EPOLL = 5
 """The multishot poll of the epoll fd, when the loop waits in the ring."""
+comptime _OP_SEND_NOW = 6
+"""A send that ends within the call that submits it (`_tx_issue`), all else as _OP_SEND."""
 
 
 @fieldwise_init
@@ -281,6 +295,13 @@ comptime _BUF_GROUP = 1
 comptime _ENOBUFS = 105
 comptime _MSG_NOSIGNAL = 0x4000
 comptime _MSG_WAITALL = 0x100
+comptime _MSG_DONTWAIT = 0x40
+comptime _EAGAIN = 11
+comptime _NOW_MAX = 16 * 1024
+"""The most a send may carry and be asked to end at once: what an idle socket's
+buffer takes whole."""
+comptime _NOW_NAP_NS = 100_000_000
+"""The longest sleep that counts on such sends having completed."""
 comptime _CANCEL_ALL = 1 << 0
 comptime _CANCEL_FD = 1 << 1
 comptime _CANCEL_ANY = 1 << 2
@@ -344,6 +365,14 @@ struct IoDriver(Movable):
     var multishot: Bool
     """Receives are multishot (one armed per source, many completions);
     False once the kernel refused one (before 6.0): single-shot then."""
+    var tx_now: Int
+    """Sends queued since the last submission that end within it (_OP_SEND_NOW):
+    a wait that submits them asks for that many completions more (`uring_wait`)."""
+    var now_live: Int
+    """Such sends not yet reaped: none, whenever tasks run."""
+    var now_ok: Bool
+    """They may be used: False once one outlived its submission (no kernel
+    should let it; sends then wait as before)."""
 
     def __init__(out self):
         try:
@@ -376,6 +405,9 @@ struct IoDriver(Movable):
         self.main_wait = False
         self.epoll_op = 0
         self.epoll_ready = False
+        self.tx_now = 0
+        self.now_live = 0
+        self.now_ok = True
 
     def open(
         mut self,
@@ -436,6 +468,7 @@ struct IoDriver(Movable):
         s[].tx_fin = False
         s[].tx_full = False
         s[].tx_kicked = False
+        s[].tx_wait = False
         return addr
 
     def open_uring(mut self, fd: Int, executor: Int) -> Int:
@@ -548,9 +581,15 @@ struct IoDriver(Movable):
         var r = _ring_at(self.ring)
         var e = r[].sqe()
         if e == 0:
-            _ = r[].submit()
+            _ = self._submit()
             e = r[].sqe()
         return e
+
+    def _submit(mut self) -> Int:
+        """The ring's `submit`. What's queued has gone, so none of it is left
+        for a wait to count on (`tx_now`)."""
+        self.tx_now = 0
+        return _ring_at(self.ring)[].submit()
 
     def _arm_recv(mut self, src: Int):
         """A receive for `src`, into a buffer the kernel picks when data
@@ -713,8 +752,16 @@ struct IoDriver(Movable):
             s[].tx_kicked = True
             self.tx_kick.append(src)
 
-    def _tx_issue(mut self, src: Int):
-        """The source's queue handed to a send (none in flight)."""
+    def _tx_issue(mut self, src: Int, now: Bool = False):
+        """The source's queue handed to a send (none in flight).
+
+        `now`: the worker is about to sleep, and the call that puts it to sleep
+        submits this too. A small send is then asked not to wait for room
+        (MSG_DONTWAIT): the kernel ends it within that call, sent whole, in part
+        or not at all, and its completion is there before the sleep begins. So
+        the sleep asks for one completion more than those (`uring_wait`), and a
+        request costs one call where submitting and then sleeping cost two. A
+        send that didn't go whole is finished by one that waits (`tx_wait`)."""
         var s = src_at(src)
         if s[].tx_pend.readable() == 0:
             return
@@ -730,7 +777,17 @@ struct IoDriver(Movable):
         self.bufs.give(s[].tx_pend)
         ref b = self.op_bufs[i]
         sqe_set(e, OP_SEND, s[].fd, b.read_ptr(), b.readable(), self._op_data(i))
-        sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
+        if now and not s[].tx_wait and not s[].tx_fin and b.readable() <= _NOW_MAX:
+            # Without MSG_WAITALL: what went is then the completion's count on
+            # every kernel (with it, a part sent is reported only since 6.1).
+            # Not before a shutdown: the FIN goes when the completion is reaped,
+            # which for these is after the sleep.
+            sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_DONTWAIT)
+            self.ops[i].kind = _OP_SEND_NOW
+            self.tx_now += 1
+            self.now_live += 1
+        else:
+            sqe_op_flags(e, _MSG_NOSIGNAL | _MSG_WAITALL)
         s[].tx_op = i + 1
 
     @always_inline
@@ -755,8 +812,34 @@ struct IoDriver(Movable):
         `timeout_ns` (< 0: no limit), then apply what completed."""
         var r = _ring_at(self.ring)
         r[].publish_buffers()
-        _ = r[].wait(1, timeout_ns)
+        # Sends that end within this call (`_tx_issue`) each post a completion
+        # before it sleeps: one more than those, and than any not yet reaped,
+        # is the first that is news.
+        var nap = timeout_ns
+        if self.tx_now > 0 and (nap < 0 or nap > _NOW_NAP_NS):
+            nap = _NOW_NAP_NS
+        _ = r[].wait(1 + self.tx_now + r[].cq_ready(), nap)
+        self.tx_now = 0
         self.uring_reap(woken)
+        if self.now_live > 0:
+            self._now_settle(woken)
+
+    @no_inline
+    def _now_settle(mut self, mut woken: List[WaitToken]):
+        """After a wait, sends that were to end within it and haven't: the call
+        took only some entries (the rest go now), or the completion queue was
+        full. One still out once everything is submitted broke the rule the
+        wait's count rests on: no more of them on this worker."""
+        var r = _ring_at(self.ring)
+        var tries = 0
+        while self.now_live > 0 and tries < 4 and (r[].queued > 0 or r[].cq_overflowed()):
+            if r[].cq_overflowed():
+                _ = r[].wait_events(0, 0)
+            _ = self._submit()
+            self.uring_reap(woken)
+            tries += 1
+        if self.now_live > 0 and r[].queued == 0:
+            self.now_ok = False
 
     def _cancel_op(mut self, target: Int):
         """Cancel the operation `target` (an op index); its last completion
@@ -850,12 +933,17 @@ struct IoDriver(Movable):
         if s[].tx_op == 0 and s[].tx_err == 0 and s[].tx_pend.readable() > 0:
             self._tx_issue(src)  # queued since the last submission: it goes first
         var lingering = False
-        if s[].tx_op != 0 and s[].tx_err == 0 and s[].tx_pend.readable() > 0:
+        var unsure = s[].tx_op != 0 and self.ops[s[].tx_op - 1].kind == _OP_SEND_NOW
+        if s[].tx_op != 0 and s[].tx_err == 0 and (s[].tx_pend.readable() > 0 or unsure):
             # More queued behind the send in flight: that send becomes the
             # fd's, and closes the fd once the rest is sent. (With nothing
             # behind it the fd closes now: the kernel keeps the socket for
-            # the submitted send, then closes it, FIN after the bytes.)
+            # the submitted send, then closes it, FIN after the bytes. Not a
+            # send that doesn't wait for room, which may come back unsent:
+            # none is in flight while tasks run, but one that were lingers.)
             var i = s[].tx_op - 1
+            if unsure:
+                self.now_live -= 1
             self.ops[i].kind = _OP_LINGER
             self.ops[i].src = s[].fd
             self.ops[i].gen = 0
@@ -872,7 +960,7 @@ struct IoDriver(Movable):
         s[].tx_err = 0
         s[].tx_fin = False  # a lingering fd's close sends it
         if not lingering and r[].queued > 0:
-            _ = r[].submit()
+            _ = self._submit()
         return lingering
 
     def uring_settle(mut self):
@@ -895,7 +983,7 @@ struct IoDriver(Movable):
             if len(self.lingers) > 0 or r[].queued > 0 or self.orphans > 0:
                 _ = r[].wait_events(1, 1_000_000)
 
-    def uring_before_poll(mut self, mut woken: List[WaitToken]) -> Bool:
+    def uring_before_poll(mut self, mut woken: List[WaitToken], lazy: Bool = False) -> Bool:
         """Before the executor polls: completions reaped (their waiters added
         to `woken`), receives to arm again armed (ENOBUFS, or stopped for a
         reader behind), sends put off issued, and every queued entry handed
@@ -903,7 +991,12 @@ struct IoDriver(Movable):
         executor sleeps (a lingering fd's next send, a receive to arm
         again), so this goes round until none is left (a few rounds at most;
         past that the poll mustn't block either). True if something was
-        woken or work is left (the poll then mustn't block)."""
+        woken or work is left (the poll then mustn't block).
+
+        `lazy`: the caller sleeps in the ring next (`uring_wait`) if this says
+        it may. With nothing found to do but that, the entries stay queued for
+        the wait's own call to submit, their sends not waiting for room
+        (`_tx_issue`): one call a sleep, where submitting first made two."""
         if self.ring <= 0:
             return False
         var before = len(woken)
@@ -917,19 +1010,27 @@ struct IoDriver(Movable):
                 # Completions the full queue couldn't take wait in the kernel.
                 _ = r[].wait_events(0, 0)
                 self.uring_reap(woken)
-            self._rearm()
+            # Only with room for every send: an entry that had to submit the
+            # rest to find a place would leave completions behind it unreaped.
+            var sleep = (
+                lazy and self.now_ok and len(woken) == before and not self.epoll_ready
+                and len(self.rx_retry) == 0 and r[].cq_ready() == 0 and len(self.tx_kick) <= r[].room()
+            )
+            self._rearm(sleep)
             r[].publish_buffers()
-            _ = r[].submit()
             self.turn_bytes = 0
+            if sleep:
+                return False
+            _ = self._submit()
             rounds += 1
             var left = r[].queued > 0 or r[].cq_ready() > 0 or len(self.rx_retry) > 0 or len(self.tx_kick) > 0
             if not left or rounds == 4:
                 break
         return len(woken) > before or r[].queued > 0 or r[].cq_ready() > 0 or len(self.rx_retry) > 0 or len(self.tx_kick) > 0
 
-    def _rearm(mut self):
+    def _rearm(mut self, now: Bool = False):
         """Receives to arm again, and sends that found the submission queue
-        full, armed and issued now."""
+        full, armed and issued now (`now`: as `_tx_issue`'s)."""
         if len(self.rx_retry) > 0:
             var retry = List[Int]()
             swap(retry, self.rx_retry)
@@ -947,7 +1048,7 @@ struct IoDriver(Movable):
                 var s = src_at(src)
                 s[].tx_kicked = False
                 if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
-                    self._tx_issue(src)
+                    self._tx_issue(src, now)
             if len(self.tx_kick) == kicked:
                 self.tx_kick.clear()
             else:
@@ -1010,6 +1111,9 @@ struct IoDriver(Movable):
                 if op.kind == _OP_RECV:
                     self._reap_recv(i, op, res, flags, more, woken)
                 elif op.kind == _OP_SEND:
+                    self._reap_send(i, op, res, woken)
+                elif op.kind == _OP_SEND_NOW:
+                    self.now_live -= 1
                     self._reap_send(i, op, res, woken)
                 elif op.kind == _OP_LINGER:
                     self._reap_linger(i, op.src, res)
@@ -1085,15 +1189,21 @@ struct IoDriver(Movable):
         var s = src_at(op.src)
         s[].tx_op = 0
         ref b = self.op_bufs[i]
-        if res < 0:
+        # A send that doesn't wait for room (`_tx_issue`) found none: nothing went.
+        var sent = 0 if res == -_EAGAIN else res
+        if sent < 0:
             s[].tx_err = errno_code(-res)
             s[].err = True
             s[].tx_pend.clear()
-        elif res < b.readable():
-            # Short (a signal, despite MSG_WAITALL): the rest first.
-            b.consume(res)
+        elif sent < b.readable():
+            # Short (no room for all of it; or a signal, despite MSG_WAITALL):
+            # the rest first, by a send that waits.
+            s[].tx_wait = True
+            b.consume(sent)
             b.append(s[].tx_pend.read_ptr(), s[].tx_pend.readable())
             swap(b, s[].tx_pend)
+        else:
+            s[].tx_wait = False
         self._op_buf_back(i)
         if s[].tx_pend.readable() == 0:
             self.bufs.give(s[].tx_pend)
@@ -1110,12 +1220,14 @@ struct IoDriver(Movable):
     def _reap_linger(mut self, i: Int, fd: Int, res: Int):
         var queued = ByteBuf(64)
         swap(queued, self.op_next[i])
-        if res >= 0 and res < self.op_bufs[i].readable():
-            self.op_bufs[i].consume(res)
+        # (-EAGAIN: it began as a send that doesn't wait for room, and found none.)
+        var sent = 0 if res == -_EAGAIN else res
+        if sent >= 0 and sent < self.op_bufs[i].readable():
+            self.op_bufs[i].consume(sent)
             self.op_bufs[i].append(queued.read_ptr(), queued.readable())
             swap(queued, self.op_bufs[i])
         self._op_buf_back(i)
-        var go_on = res >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
+        var go_on = sent >= 0 and queued.readable() > 0 and self._linger_live(fd) and not self.tearing
         if go_on:
             go_on = self._linger_send(fd, queued)
         if not go_on:
