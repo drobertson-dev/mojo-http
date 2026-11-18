@@ -4,8 +4,9 @@
 sleep: the kernel keeps what the reading needs on a page it rewrites at every tick,
 from another core, so a worker that wakes once a millisecond or less often finds
 that page gone from its cache each time. On the bench box (x86-64, a 1 ms tick) a
-reading straight after a 1.6 ms sleep took 230 ns where the next took 30, about 1%
-of what a request costs a worker that sleeps between requests.
+reading straight after a 1.6 ms sleep took 230 ns where the next took 30. A
+server's worker there gains less than that from not making it: 0.2 to 0.6% of a
+request's CPU at 10,000 requests a second (bench/README.md).
 
 `WorkerClock` is for that reader, an executor's turn: where the processor has a
 counter the kernel itself keeps time by (x86-64 Linux whose clock source is the
@@ -13,6 +14,7 @@ TSC), it reads the system's clock once a second and the counter in between, scal
 by the rate the last two readings gave. Everywhere else it is `monotonic_ns`.
 """
 
+from std.ffi import c_int, external_call
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
 from std.time import monotonic
@@ -24,6 +26,19 @@ from .fs import close_file, open_read, pread
 def monotonic_ns() -> Int:
     """Nanoseconds from an arbitrary fixed point; never goes backwards."""
     return monotonic()
+
+
+comptime _PROCESS_CPU = 2 if CompilationTarget.is_linux() else 12
+"""CLOCK_PROCESS_CPUTIME_ID."""
+
+
+def process_cpu_ns() -> Int:
+    """The processor time this process has used, all its threads together, in
+    nanoseconds: a system call each time, for an occasional look."""
+    var ts = Array[Int, 2](fill=0)
+    if external_call["clock_gettime", c_int](c_int(_PROCESS_CPU), ts.unsafe_ptr()) != 0:
+        return 0
+    return ts[0] * 1_000_000_000 + ts[1]
 
 
 comptime _COUNTER = CompilationTarget.is_x86() and CompilationTarget.is_linux()

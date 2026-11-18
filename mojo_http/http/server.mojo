@@ -267,6 +267,15 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     """Send a `Date` header (on by default; RFC 9110 asks it of a server with a clock).
     Turn it off behind a proxy that adds its own (nginx and Caddy do), where it's bytes the
     proxy replaces: with many pipelined requests, fewer packets a batch."""
+    var share_idle_core: Bool
+    """Workers kept each on its own CPU (`pin_workers`) all run on the first two of those
+    CPUs while the server uses under two fifths of one, and go back the moment there's more
+    to do (runtime/share.mojo). A nearly idle server then answers from warm cores, where
+    each worker's own had gone cold since its last request: a seventh less CPU a request at
+    10,000 requests a second over 16 workers, and a far shorter tail. On by default; turn it
+    off if those two CPUs have other work the server shouldn't crowd, or if a sudden flood
+    after quiet matters more than the quiet (the workers spread as it arrives, and that
+    moment shows in the flood's first latencies)."""
 
     @staticmethod
     def default() -> Self:
@@ -288,6 +297,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             False,
             False,
             False,
+            True,
             True,
             True,
         )

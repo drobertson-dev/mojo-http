@@ -16,6 +16,16 @@ If the machine runs other busy work on the same CPUs, set
 that's busy. So too for several server processes sharing the CPUs: give each its own
 `cpuset`, or turn it off.
 
+While a server with pinned workers is nearly idle (under two fifths of one CPU in use)
+they all run on the first two of its CPUs, and each goes back to its own the moment
+more arrives than that. A request to an idle server otherwise wakes a core whose caches
+have gone cold since its last one: at 10,000 requests a second over 16 workers, sharing
+took a seventh off the CPU a request costs and most of the tail off its latency
+([measurements](../bench/README.md)). A flood that arrives while the workers share pays
+for it once, in the moment they take to spread: 5% on the mean latency of the 20 s that
+followed, in the same measurements. `share_idle_core = false` keeps every worker on its
+own CPU always.
+
 ## Settings
 
 What a deployment changes without a rebuild can go in a file:
@@ -42,6 +52,7 @@ The defaults are what to run unless there's a reason. These are the reasons:
 |---|---|---|
 | `date_header = false` | Behind a proxy that adds its own (nginx and Caddy do). Leave it on if clients reach the server directly: RFC 9110 asks for it. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
 | `pin_workers = false` | Other busy work shares the CPUs. | See above. |
+| `share_idle_core = false` | The first two of the server's CPUs have other work that an idle server's workers shouldn't crowd. | See above. |
 | `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
 
 ## Stopping

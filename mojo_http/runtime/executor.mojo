@@ -32,6 +32,7 @@ from ._coro import (
 )
 from .io import IoDriver, TURN_SEND_MAX, dispatch_events
 from .queue import IntRing
+from .share import CROWD_WINDOW_NS, core_share_spread, core_share_sharing, core_share_turn, crowded
 from .task import (
     RecPtr,
     Status,
@@ -197,6 +198,13 @@ struct Executor(Movable):
     """The real clock, as each turn reads it (`refresh_clock`): from the
     processor's counter where that serves, since the system's costs a worker
     most just after it has slept (`platform/clock.mojo`)."""
+    var share: Int
+    """The `CoreShare` of the pinned worker group this executor's thread belongs
+    to (`share.mojo`), or 0."""
+    var crowd_since: Int
+    var crowd_tasks: Int
+    """While the group shares cores: the tasks this worker's waits have woken
+    since `crowd_since` (0: none counted), for `_share_woke`."""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -208,6 +216,9 @@ struct Executor(Movable):
         self.live = 0
         self.manual_clock = manual_clock
         self.clock = WorkerClock(not manual_clock and counter_trusted())
+        self.share = 0
+        self.crowd_since = 0
+        self.crowd_tasks = 0
         self._now = 0 if manual_clock else self.clock.now()
         self.budget = COOP_BUDGET
         self._next_id = 1
@@ -599,6 +610,8 @@ def run_executor(ex: ExecPtr) -> Bool:
                 _ = ex[].wake(tok, WAKE_NOTIFY)
             ex[].drain_waiters.clear()
         ex[].refresh_clock()
+        if ex[].share != 0:
+            core_share_turn(ex[].share, ex[]._now)
         ex[]._fire_timers()
         var n = 0
         while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
@@ -751,9 +764,29 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int 
         return True
     woken.clear()
     dispatch_events(Int(Pointer(to=ex[].io)), n, woken)
+    if ex[].share != 0 and len(woken) > 0 and core_share_sharing(ex[].share):
+        _share_woke(ex, len(woken))
     for tok in woken:
         _ = ex[].wake(tok, WAKE_NOTIFY)
     return True
+
+
+@no_inline
+def _share_woke(ex: ExecPtr, tasks: Int):
+    """While the workers share cores (`share.mojo`), a wait of this one's woke
+    `tasks`. They're counted from the start of the turn that first met some, for
+    a millisecond at most: a crowd in that time (`crowded`) and the group spreads."""
+    var now = ex[].clock.now()
+    if ex[].crowd_since == 0:
+        ex[].crowd_since = ex[]._now
+        ex[].crowd_tasks = 0
+    ex[].crowd_tasks += tasks
+    var took = now - ex[].crowd_since
+    if crowded(ex[].crowd_tasks, took):
+        ex[].crowd_since = 0
+        core_share_spread(ex[].share, now)
+    elif took >= CROWD_WINDOW_NS:
+        ex[].crowd_since = 0
 
 
 def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int = -1) -> Bool:
@@ -768,6 +801,8 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: In
     # are waiting, and nothing would wake the sleep for them.
     if not busy and timeout_ns != 0 and not ex[].io.epoll_ready:
         ex[].io.uring_wait(timeout_ns, woken, due, ex[]._now)
+    if ex[].share != 0 and len(woken) > 0 and core_share_sharing(ex[].share):
+        _share_woke(ex, len(woken))
     for tok in woken:
         _ = ex[].wake(tok, WAKE_NOTIFY)
     if not ex[].io.epoll_ready:

@@ -161,7 +161,10 @@ the entries in it.
      worker at its share stops accepting. With its own socket, new clients
      then wait in that socket's backlog.
    - **Pinning:** with a worker for each CPU the process may use, each stays on
-     its own (`ServerConfig.pin_workers`, on by default, Linux).
+     its own (`ServerConfig.pin_workers`, on by default, Linux). While the
+     server is nearly idle they all run on the first two of those CPUs, so that
+     a request finds a warm core, and spread again as soon as there is more to
+     do than that (`runtime/share.mojo`, `share_idle_core`).
 2. **Transports.** Each connection holds a table of transport functions
    (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
    TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and

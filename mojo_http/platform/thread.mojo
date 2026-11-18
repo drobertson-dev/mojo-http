@@ -5,7 +5,6 @@ Probe p11 verified that coroutines created and resumed on such threads work,
 including frames allocated on one thread and resumed on another.
 """
 
-from std.bit import pop_count
 from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
@@ -88,43 +87,56 @@ comptime _CPU_WORDS = 16
 """The affinity mask's 64-bit words: room for 1,024 CPUs."""
 
 
-def allowed_cpus() -> Int:
-    """How many CPUs this thread may run on; 0 where that can't be told (off Linux)."""
+def own_cpus() -> List[Int]:
+    """The CPUs this thread may run on, lowest first (Linux; none elsewhere)."""
+    var cpus = List[Int]()
     comptime if CompilationTarget.is_linux():
         var mask = List[UInt64](length=_CPU_WORDS, fill=0)
         if external_call["sched_getaffinity", c_int](0, _CPU_WORDS * 8, mask.unsafe_ptr()) != 0:
-            return 0
-        var allowed = 0
-        for w in mask:
-            allowed += Int(pop_count(w))
-        return allowed
+            return cpus^
+        for i in range(_CPU_WORDS):
+            for bit in range(64):
+                if (mask[i] >> UInt64(bit)) & 1 != 0:
+                    cpus.append(64 * i + bit)
+    return cpus^
+
+
+def allowed_cpus() -> Int:
+    """How many CPUs this thread may run on; 0 where that can't be told (off Linux)."""
+    return len(own_cpus())
+
+
+def thread_id() -> Int:
+    """This thread's id as the kernel has it, which `move_thread` takes (Linux;
+    0 elsewhere)."""
+    comptime if CompilationTarget.is_linux():
+        return Int(external_call["gettid", c_int]())
     else:
         return 0
+
+
+def move_thread(tid: Int, cpus: List[Int], first: Int, count: Int = 1) -> Bool:
+    """Keep the thread `tid` (0: this one) on `count` of `cpus`, from the one at
+    `first`, and no others. False where that can't be done (off Linux), or the
+    kernel refuses."""
+    comptime if CompilationTarget.is_linux():
+        var mask = List[UInt64](length=_CPU_WORDS, fill=0)
+        for k in range(first, first + count):
+            var cpu = cpus[k]
+            if cpu < 0 or cpu >= 64 * _CPU_WORDS:
+                return False
+            mask[cpu // 64] |= UInt64(1) << UInt64(cpu % 64)
+        var rc = external_call["sched_setaffinity", c_int](c_int(tid), _CPU_WORDS * 8, mask.unsafe_ptr())
+        _ = mask^  # alive through the call (rule 8)
+        return rc == 0
+    else:
+        return False
 
 
 def pin_thread(index: Int):
     """Keep this thread on the `index`th of the CPUs it may run on (wrapping
     round): a worker per CPU then stays on its own, with what it had in cache.
     Linux only; elsewhere, and if the kernel refuses, it stays free to move."""
-    comptime if CompilationTarget.is_linux():
-        var mask = List[UInt64](length=_CPU_WORDS, fill=0)
-        var bytes = _CPU_WORDS * 8
-        if external_call["sched_getaffinity", c_int](0, bytes, mask.unsafe_ptr()) != 0:
-            return
-        var allowed = 0
-        for w in mask:
-            allowed += Int(pop_count(w))
-        if allowed == 0:
-            return
-        var left = index % allowed
-        for i in range(_CPU_WORDS):
-            var w = mask[i]
-            mask[i] = 0
-            for bit in range(64):
-                if (w >> UInt64(bit)) & 1 == 0:
-                    continue
-                if left == 0:
-                    mask[i] = UInt64(1) << UInt64(bit)
-                left -= 1
-        _ = external_call["sched_setaffinity", c_int](0, bytes, mask.unsafe_ptr())
-        _ = mask^  # alive through the calls (rule 8)
+    var cpus = own_cpus()
+    if len(cpus) > 0:
+        _ = move_thread(0, cpus, index % len(cpus))

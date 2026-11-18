@@ -90,7 +90,8 @@ from .parser import (
 from .response import DateCache, reason_phrase
 from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
-from mojo_http.platform.thread import allowed_cpus, pin_thread
+from mojo_http.platform.thread import own_cpus
+from mojo_http.runtime.share import core_share_free, core_share_join, core_share_leave, core_share_new, core_share_state
 from .handles import (
     Context,
     ERR_BUSY,
@@ -179,6 +180,10 @@ struct _ServeArgs(Movable):
     one per server, so a token one worker gave works on another's."""
     var client_cert: def(Int) thin -> ClientCertificate
     """For each worker's `ServerCtx.client_cert`."""
+    var share: Int
+    """The workers' `CoreShare` (runtime/share.mojo) when each has a CPU of its
+    own (`ServerConfig.pin_workers`), else 0: where each is kept, and the
+    cores they share while the server has next to nothing to do."""
 
     def __init__(
         out self,
@@ -224,6 +229,7 @@ struct _ServeArgs(Movable):
         self.h3_start = _no_h3_start
         self.h3_token_key = List[UInt8]()
         self.client_cert = no_client_certificate
+        self.share = 0
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
 
@@ -235,6 +241,8 @@ def _listen_fd(args: Int, worker: Int) -> Int:
 @no_inline
 def _stop_accepting(args: Int, worker: Int):
     var a = _ArgsPtr(unsafe_from_address=args)
+    if a[].share != 0:
+        core_share_leave(a[].share, worker)  # what it has left to do, on its own CPU
     if len(a[].own_fds) > 0:
         # Its own socket: closed now, so the kernel sends the others its
         # share (connections already in its backlog are refused).
@@ -458,8 +466,10 @@ __async def _http_supervisor(ctx: Int) -> Int:
 
 __async def _http_worker(worker: Int, args: Int) -> Int:
     var a = _ArgsPtr(unsafe_from_address=args)
-    if a[].config.pin_workers and a[].workers == allowed_cpus():
-        pin_thread(worker)
+    if a[].share != 0:
+        core_share_join(a[].share, worker)
+        if a[].config.share_idle_core:
+            current_executor()[].share = a[].share
     var ctx = _ctx_new(args, worker)
     var l = SharedListener(_listen_fd(args, worker)).attach()
     if l.src == 0:
@@ -822,6 +832,11 @@ struct HttpServer(Movable):
             a.unsafe_ptr()[].h3_port = listener.local_port()
             a.unsafe_ptr()[].h3_start = h3_start
             a.unsafe_ptr()[].h3_token_key = h3_token_key.copy()
+        if config.pin_workers and not driven:
+            # A worker for each CPU the process may use: each on its own.
+            var cpus = own_cpus()
+            if len(cpus) == workers:
+                a.unsafe_ptr()[].share = core_share_new(cpus)
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -848,6 +863,14 @@ struct HttpServer(Movable):
             if a[].drain_deadline.compare_exchange(current, deadline):
                 break
         self.group.drain()
+
+    def core_sharing(self) -> Int:
+        """Whether the workers share a core just now, as they do while the server
+        is nearly idle and each has a CPU of its own (runtime/share.mojo): 1 or
+        0, plus twice the times they have changed between the two; -1 if they
+        aren't pinned."""
+        var p = _ArgsPtr(unsafe_from_address=self._args)
+        return core_share_state(p[].share) if p[].share != 0 else -1
 
     def stats(self) -> ServerStats:
         """Totals over every worker so far (safe from any thread while the
@@ -905,6 +928,8 @@ struct HttpServer(Movable):
         for i in range(p[].workers):
             stats.unsafe_offset(i).unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=stats).unsafe_with_layout(Layout[_Stats](count=p[].workers)))
+        if p[].share != 0:
+            core_share_free(p[].share)
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
         self._app_free(self._app)

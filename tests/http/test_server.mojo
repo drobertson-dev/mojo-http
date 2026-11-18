@@ -50,6 +50,23 @@ def cpus_allowed() -> Int:
         return 1
 
 
+def first_cpu() -> Int:
+    """The lowest-numbered CPU this thread may run on (Linux), else 0."""
+    comptime if CompilationTarget.is_linux():
+        var mask = List[UInt64](length=16, fill=0)
+        if external_call["sched_getaffinity", c_int](0, 128, mask.unsafe_ptr()) != 0:
+            return -1
+        var cpu = -1
+        for i in range(16):
+            for bit in range(64):
+                if cpu < 0 and (mask[i] >> UInt64(bit)) & 1 != 0:
+                    cpu = 64 * i + bit
+        _ = mask^  # alive through the call (rule 8)
+        return cpu
+    else:
+        return 0
+
+
 def handler(req: Request, res: Response):
     var path = req.path()
     if path == "/":
@@ -57,6 +74,8 @@ def handler(req: Request, res: Response):
         res.text("Hello")
     elif path == "/cpus":
         res.text(String(cpus_allowed()))
+    elif path == "/cpu":
+        res.text(String(first_cpu()))
     elif path.startswith("/ints/"):
         req.add_param("n", path[byte=6:])
         res.text(
@@ -258,6 +277,66 @@ def test_a_worker_for_each_cpu_keeps_to_one() raises:
     server.stop()
     _ = server.join()
     assert_equal(body_of(resp), "1")
+
+
+def cpus_answering(port: Int, asks: Int) raises -> Int:
+    """How many different CPUs the workers that answer `asks` connections, one
+    after another and a little apart, are kept on."""
+    var seen = List[Int]()
+    for _ in range(asks):
+        var cpu = atol(body_of(run_exchange(port, "GET /cpu HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")))
+        if cpu not in seen:
+            seen.append(cpu)
+        sleep(0.003)
+    return len(seen)
+
+
+def test_pinned_workers_share_a_core_while_idle_and_spread_when_busy() raises:
+    # runtime/share.mojo. `core_sharing` is 1 while they share, plus twice the
+    # times they have changed over.
+    var cpus = cpus_allowed()
+    var server = HttpServer.start(handler, "127.0.0.1", 0, workers=cpus)
+    var p = server.port()
+    comptime if not CompilationTarget.is_linux():
+        assert_equal(server.core_sharing(), -1)
+        server.stop()
+        _ = server.join()
+        return
+    if cpus < 2:
+        server.stop()
+        _ = server.join()
+        return
+    assert_equal(server.core_sharing(), 0)
+    assert_true(cpus_answering(p, 60) > 1)
+    # A trickle of requests: after half a second of it they share the first CPUs.
+    var tries = 0
+    while server.core_sharing() != 3 and tries < 100:
+        _ = cpus_answering(p, 10)
+        tries += 1
+    assert_equal(server.core_sharing(), 3)
+    assert_equal(cpus_answering(p, 60), 1)
+    # A hundred clients at once: each worker gets its own back.
+    var rt = Runtime()
+    var served = rt.block_on(many_keepalive(p, 100, 60))
+    var state = server.core_sharing()
+    var spread_on = cpus_answering(p, 60)
+    server.stop()
+    _ = server.join()
+    assert_equal(served, 100 * 60)
+    assert_equal(state, 4)
+    assert_true(spread_on > 1)
+    # Told not to, they keep their own CPUs through the same trickle.
+    var config = ServerConfig.default()
+    config.share_idle_core = False
+    server = HttpServer.start(handler, "127.0.0.1", 0, workers=cpus, config=config)
+    var on = 0
+    for _ in range(25):
+        on = max(on, cpus_answering(server.port(), 10))
+    state = server.core_sharing()
+    server.stop()
+    _ = server.join()
+    assert_equal(state, 0)
+    assert_true(on > 1)
 
 
 def test_workers_move_freely_when_asked_or_not_one_per_cpu() raises:
