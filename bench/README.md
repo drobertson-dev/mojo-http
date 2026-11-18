@@ -2559,3 +2559,498 @@ async gained 4.5 points against viltrum where the A/B against ourselves said 6: 
 remaining 1.3% is still misses in our own code (a waiting connection's state is
 spread over more lines than viltrum's whole process uses for it), and the next step
 there is to hold less for each connection, not to fetch it sooner.
+
+## All 27 profiles, and the same code on a second compiler (2026-11-17)
+
+### The seven that had never been paired
+
+HttpArena has 27 profiles. Twenty have been paired against their leaders on this box
+since `0c5ee87`; the fixed-rate ones and the three that run behind nginx
+(`mojo-http_nginx`) had only single runs from the week before. At `b0ef790`, each
+against the best entries seen for it, two rounds.
+
+By rate (ours as a percentage of the rival, the mean over the connection counts):
+
+| Profile | Rival | Round 1 | Round 2 | Mean |
+|---|---|---|---|---|
+| gateway-h3 | plod | 109.7 | 109.9 | **109.8** |
+| gateway-64 | plod | 107.5 | 106.7 | **107.1** |
+| production-stack | plod | 102.6 | 102.3 | **101.6** over four (then 101.9, 99.5) |
+
+The fixed-rate profiles aren't ranked on rate. HttpArena scores them
+(`scripts/latency_score.py`): half on the server's CPU for a request, a quarter each on
+the p99 and the mean latency, every term against the best in the field, times the
+share of the offered rate delivered. Scored against the entries run beside ours
+(`bench/httparena/box/lat_field.py`), ours as a percentage of the best other score:
+
+| Profile | Field | Round 1 | Round 2 | Mean | Best |
+|---|---|---|---|---|---|
+| 8gbit | plod | 101.8 | 102.4 | **102.1** | ours |
+| latency-500k-8cpu | plod, viltrum | 98.6 | 96.6 | 97.6 | plod |
+| latency-10k | plod, ktron | 96.9 | 96.7 | 96.8 | plod |
+| latency-1m | httparena-io_uring, plod, ktron, viltrum | 96.5 | 96.6 | 96.5 | httparena-io_uring |
+
+What the scores are made of (round 1, then round 2):
+
+| Profile | Entry | CPU a request | p99 | Mean |
+|---|---|---|---|---|
+| 8gbit | ours | 30.74, 31.06 us | 107, 112 us | 88.3, 78.1 us |
+| | plod | 32.00, 32.06 | 106, 106 | 87.3, 85.4 |
+| latency-1m | ours | 11.53, 11.30 | 167, 130 | 76.3, 71.9 |
+| | httparena-io_uring | 11.01, 10.92 | 125, 105 | 74.9, 66.1 |
+| | plod | 11.18, 10.84 | 414, 360 | 74.3, 69.2 |
+| | ktron | 11.33, 10.79 | 419, 285 | 77.8, 74.7 |
+| | viltrum | 12.06, 11.64 | 258, 292 | 79.6, 72.1 |
+| latency-10k | ours | 19.62, 19.69 | 77, 79 | 65.2, 67.9 |
+| | plod | 18.57, 18.70 | 77, 76 | 62.7, 64.0 |
+| | ktron | 18.78, 19.18 | 76, 77 | 63.2, 69.5 |
+
+On latency-1m ours is second of the five: it spends 3 to 5% more CPU than the three
+cheapest, and its p99 is a third of plod's and ktron's. On latency-500k-8cpu no entry
+holds the rate on this box (four cores here, where the board's host adds their SMT
+siblings): ours delivered 86.9 and 86.4% of it, plod 87.5 and 87.8%, viltrum 78 and 79%.
+
+production-stack's first two rounds were thrown away. HttpArena's shared `authsvc`
+image compiles a placeholder `main.rs` to cache its dependencies and then the real
+one; rebuilt from a newer `rust:1-alpine`, cargo took the real source for unchanged
+and shipped the placeholder (a 418 KB binary that exits at once), so every entry's
+requests failed at the edge. `touch src/main.rs` before the second build, on the box
+only, and the rounds above have only 2xx. Its second connection count is the one
+that moves: 101.1, 100.5, 97.9 and 97.5% of plod over the four rounds, where the first
+held 104.0, 104.2, 105.8 and 101.5%.
+
+### Where that leaves the 27
+
+| | Profiles |
+|---|---|
+| Ahead (16) | static-h2 138, async-db 130, json-h2c 122, static-h3 117, fortunes 113, json-comp 111, gateway-h3 110, baseline-h2c 108, baseline-h2 108, gateway-64 107, echo-ws-pipeline 105, pipelined 103, production-stack 102, 8gbit 102, json-tls 100.6, limited-conn 100.2 |
+| Within 1% (4) | static-tls 99.7, echo-ws-limited 99.5, unary-grpc-tls 99.3, baseline-h3 99.0 |
+| 1 to 2% behind (4) | async 98.7, baseline 98.4, unary-grpc 98.1, echo-ws 98.0 |
+| 2 to 4% behind (3) | latency-500k-8cpu 97.6, latency-10k 96.8, latency-1m 96.5 |
+
+Twelve of these are from the sweep at `620b419`, eight from the pairs at `b0ef790`
+above and seven from this section. Nothing is further back than 3.5%.
+
+### The same code on the patched compiler
+
+mojo-native-http keeps a Mojo 1.2 with its own fixes to the compiler and the standard
+library (34 patches; `docs/ASYNC-ENVELOPE.md` has what they change for the probes).
+This tree builds on it unchanged and its tests pass. Whether it is also faster: the
+entry at `b0ef790` built by each compiler, back to back, two rounds.
+
+| Profile | Requests a second | Application instructions a request |
+|---|---|---|
+| async | -1.1%, -0.5% | +2.3%, +2.1% |
+| baseline | -0.2%, 0.0% | -0.2%, -0.6% |
+| pipelined | -0.3%, +0.1% | 0.0%, +0.6% |
+| json-comp, 4,096 connections | +0.4%, 0.0% | -1.3%, -0.6% |
+| static-h2, 1,024 | -1.1%, +1.2% | +2.2%, -1.7% |
+| json-h2c, 1,024 | -0.9%, +6.0% | +0.5%, -3.6% |
+
+Nothing: the pairs differ by what two runs of one build do (json-h2c's second round
+is the stock build's run reading low, 2.66M where its first was 2.81M). The patches
+are about what the compiler gets wrong, and this code already stays clear of that.
+
+What the patched compiler allows that the stock one refuses is calling an `async def`
+through a value, so a connection's task can await its handler where today it spawns a
+task for it (a record, a frame and a join for each request, then a wake to come
+back). A first cut of that, HTTP/1.1 only and without the watch for a client that
+leaves, against the same tree spawning, both built by the patched compiler:
+
+| Profile | Requests a second | Application instructions a request | Cycles a request |
+|---|---|---|---|
+| async | **+4.8%, +5.1%** | 6,752 to 6,227; 6,753 to 6,204 | -4.8%, -4.7% |
+| async-db | +2.0%, -0.4% | -1.1%, -0.1% | -2.4%, +0.3% |
+| fortunes | -3.8%, -0.9% | +6.8%, +2.7% | +5.4%, +1.0% |
+| baseline, which has no task | -1.7%, -0.2% | +2.0%, +1.0% | +1.4%, +0.4% |
+
+async is the profile where every request waits in its handler, and there it is worth
+5%: from 98.7% of viltrum to about 103.5%. The two database profiles don't gain, and
+fortunes loses a little in this cut, which wasn't looked into. The stock compiler
+rejects the call even inside a `comptime if` that is false, so this can't be a switch
+in one source: it would be a second module for the patched build, chosen by the
+include path.
+
+## The fixed-rate profiles: where a quiet server's time goes (2026-11-18)
+
+The three latency profiles are the furthest behind, and for one reason: ours spends 3
+to 5% more CPU on a request than the cheapest entries. At 10,000 requests a second over
+1,024 connections a worker handles one request and goes back to sleep, 600 times a
+second, so nothing that pays under load (batches, fetching ahead) applies.
+
+The cores' counters are no use at that rate: other things run on them. The container's
+own are (`bench/httparena/box/lowrate.sh`: `perf stat` on its cgroup, application and
+kernel apart, and its system calls by `bpftrace`; `perf` there triples the cgroup's CPU
+time while it's attached, so the run's own figure stays the one to compare). For one
+request:
+
+| | Ours | plod | httparena-io_uring |
+|---|---|---|---|
+| **latency-10k** | | | |
+| Instructions: ours, the kernel's | 8,250, 27,200 | 7,150, 27,600 | 4,130, 27,100 |
+| Cycles: ours, the kernel's | 9,160, 56,600 | 6,540, 57,900 | 8,870, 55,700 |
+| Cache misses in our code | 138 | 113 | 89 |
+| `io_uring_enter` calls, context switches | 1.99, 0.97 | 1.99, 0.97 | 1.98, 0.96 |
+| **latency-1m** | | | |
+| Instructions: ours, the kernel's | 5,840, 19,800 | 5,050, 19,800 | 3,130, 19,700 |
+| Cycles: ours, the kernel's | 2,530, 35,200 | 2,000, 34,700 | 1,810, 34,700 |
+| Calls, switches | 0.76, 0.04 | 0.75, 0.04 | 0.72, 0.04 |
+
+Three things in it. The kernel does the same for everyone, to within 2%, and it is 86%
+of the cost at the low rate: every entry makes two calls a request (one to submit the
+response, one to sleep) and takes one context switch. The whole difference between
+entries is their own code: 2,600 cycles a request more than plod's at 10,000 a second,
+which is the 5%. And everything runs cold. After a sleep our code gets 0.9 instructions
+out of a cycle where under load it gets 2.3, and the kernel's gets 0.5, so the cost
+follows how much distinct code and memory a request touches, not any loop.
+
+By function (`lowprof.sh`: where the cycles, instructions and misses fall; shares
+only, since sampling at this rate slows the run threefold) nothing stands out except
+by that measure: applying the completion that woke the worker is 11% of our cycles
+for 2.7% of our instructions (the first touch of the connection's records), the
+router's remembered-route tables 5% for 2.9%, the read 4% for 1.1%.
+
+Exact counts, by callgrind on the same request at one a wake-up (the epoll path, since
+valgrind refuses io_uring): 5,370 instructions. Parsing the head 1,060, the handler 920
+(two `query_int` at 210 each, a response field 210), finding the route 520, and about
+500 for buffers: each request borrowed an input buffer and three for its response
+from the worker's pool (130 of the handler's 920 are that, at its first use of the
+response) and gave four back when the connection went idle again (280), each a list
+operation with its bounds and size checks.
+
+### One call a sleep
+
+Every entry measured makes two `io_uring_enter` calls for a request at the low rate:
+one hands the kernel the response's send, the next puts the worker to sleep. The
+second can do the first's work too (it takes entries to submit), except that the
+send's own completion, posted as the kernel takes it, would end the sleep before it
+began.
+
+So a worker with nothing left to run now keeps its entries for the call that puts it
+to sleep, and asks that call for one completion more than its sends will post. That
+count has to be exact, so those sends are asked not to wait for room in the socket's
+buffer (`MSG_DONTWAIT`): the kernel then ends each inside the call, sent whole, in part
+or not at all, and one that didn't go whole is finished by a send that waits, as all
+of them were before. Only small sends, only when the worker is about to sleep, and
+not one a shutdown is waiting behind (its FIN goes when the completion is applied,
+which is now after the sleep: the first cut delayed the end of a stream by 0.1 s, and
+`ws_check.py` has a check for that now). If a send ever outlived the call that
+submitted it, which no kernel should allow, the worker would see it on waking and
+stop using them.
+
+In the Linux VM, a request a wake-up, counted by strace: 2.00 calls a request before,
+1.00 after. On the box against the tree before it, two rounds (the box's first round
+ran slow for both builds):
+
+| Profile | CPU a request | p99 |
+|---|---|---|
+| latency-10k | 23.61 to 22.71 us (-3.8%), 19.69 to 19.20 (-2.5%) | 95 to 101, 78 to 79 us |
+| latency-1m | 13.10 to 12.88 (-1.7%), 11.51 to 11.36 (-1.3%) | 329 to 434, 116 to 121 |
+| 8gbit | 34.87 to 34.23 (-1.8%), 30.55 to 30.18 (-1.2%) | 146 to 135, 115 to 104 |
+| latency-500k-8cpu | 10.93 to 10.88 (-0.5%), 9.36 to 9.22 (-1.5%); rate +0.4%, +1.6% | |
+| baseline, by rate | -0.5%, +0.6% | |
+| async, by rate | (the old build's first run read 23% low), -0.7% | |
+
+Nothing at full load, where a worker never sleeps and the path is the old one.
+
+### Buffers kept by waiting connections: instructions that bought nothing
+
+The 500 instructions a request spent borrowing and returning buffers looked like the
+next thing to take. First cut: the first 256 waiting connections on a worker kept
+their four buffers, and their next request borrowed nothing. Against the tree before
+it, two rounds:
+
+| Profile | Application instructions a request | Cycles a request | Rate, or CPU a request |
+|---|---|---|---|
+| baseline | 5,608 to 5,070; 5,713 to 5,146 (-10%) | -0.6%, 0.0% | +0.5%, -0.2% |
+| limited-conn | 6,380 to 5,873; 6,338 to 5,919 (-7%) | -0.8%, +1.6% | +0.7%, -0.9% |
+| latency-10k | | | CPU +0.4%, +1.5% |
+| latency-1m | | | CPU -1.2%, -0.7% |
+
+A tenth fewer instructions and not a cycle saved, for 22 MiB more at 4,096
+connections. The pool hands out the buffer it was last given, still in the cache from
+the request before; a connection's own buffers were last touched when that connection
+last had a request, 100 ms earlier on the latency profiles. The misses cost what the
+instructions had.
+
+So the buffers go back to the pool as before, but the three a response uses (its
+fields, its body, the output) go and come as one set, last in first out
+(`BufPool.give_set`, `take_set`): one push and one pop where there were three of each
+through the size lists, the same warm memory, and nothing held by a waiting
+connection. The input buffer still goes singly, so a request waiting in its handler
+holds only that.
+
+### The kernel's side at the low rate
+
+`kprof.sh` (the kernel's cycles on the server's cores, by task and symbol) for ours
+and plod at latency-10k: no symbol has over 1.5% of them, and the two lists are the
+same list: TCP, the scheduler's bookkeeping around each sleep, connection tracking
+for the container's network, AppArmor's hook on each send. 43% of the kernel's cycles
+there are the idle task's, which no container is charged for. There is no hot spot to
+remove; what an entry controls is how often it calls in.
+
+### Two fetches ahead that fetched nothing
+
+Applying the completion that wakes a quiet worker is 11% of its cycles for 3% of its
+instructions: the first touch of the connection's records, one after another. Two
+ways of asking for that memory before it's needed were written: a woken task's frame
+and connection asked for at its wake when the ready queue is short (the executor's
+look-ahead only works on a queue), and a source's own lines, its reader's record and
+the connection asked for as soon as its completion is seen. The final tree with both
+against the same tree without, two rounds: latency-1m CPU a request -0.1%, -0.2%;
+async +0.3%, 0.0% by rate; baseline +1.0%, -4.4% (baseline's runs that hour were 4%
+apart for either build). Nothing to keep them for, so they aren't in.
+
+### One timer entry a task
+
+Every wait with a deadline pushed an entry onto the worker's timer queue, which for a
+connection waiting on its next request is one a request, and an entry whose wait
+ended early stayed in the queue until it reached the front. A task now keeps one
+entry (`Executor.arm_timer`): a later wait whose deadline is no earlier uses the one
+already queued, and when that comes due the executor looks at the deadline of the
+wait the task is in and puts the entry back for it. A connection's read timeout
+costs a queue entry once in a timeout's length, not once a request.
+
+Against the tree before it, two rounds:
+
+| Profile | Application instructions a request | Rate, or CPU a request |
+|---|---|---|
+| baseline | 5,169 to 4,965 (-3.9%), 5,128 to 5,009 (-2.3%) | +1.3%, -0.5% |
+| echo-ws | -0.5%, -0.4% | -0.7%, -0.3% |
+| latency-10k | | CPU +0.1%, -0.3% |
+| latency-1m | | CPU -0.2%, -0.3% |
+
+### A far deadline is the ring's entry, not the sleep's
+
+A worker asleep in its ring gave the call its next deadline as a timeout, and the
+kernel set a timer for it and took it down again around every sleep, though the
+deadline was a connection's read timeout, seconds off, and all but never came. A
+deadline more than a second away is now a timeout entry in the ring itself
+(`IoDriver._tick`), submitted once and left until it completes, and the sleep has no
+timeout of its own; the executor no longer reads the clock before such a sleep
+either. Sends submitted with a sleep (above) are bounded the same way, by an entry
+at most a second ahead. In the Linux VM, by strace: still one `io_uring_enter` a
+request, and one timeout entry a second.
+
+| Profile | CPU a request, or rate |
+|---|---|
+| latency-10k | 22.53 to 22.28 us (-1.1%), 22.57 to 22.28 (-1.3%) |
+| latency-1m | -0.3%, +0.5% |
+| baseline, by rate | -0.9%, +0.3% |
+
+### A nearly idle server's workers share two cores
+
+latency-10k was 3% behind for the CPU a request costs, and everything above took that
+down a percent at a time. The profile's own description says what it measures: "what
+it costs while nearly idle... poll loops, timers, wakeups". Sixteen workers each on
+its own CPU is the arrangement for load, and for 10,000 requests a second it is the
+dearest there is: every request wakes a different core, 600 times a second each, and
+that core runs the kernel's way out of idle and then the whole request on caches gone
+cold in the 1.6 ms since its last one (above: our code gets 0.9 instructions from a
+cycle there, 2.3 under load).
+
+What it would cost otherwise, measured first with nothing changed in the server: the
+same build started with fewer workers, and the sixteen-worker build with its threads
+confined to a few CPUs by `taskset` once the run was under way
+(`bench/httparena/box/packrun.sh`). latency-10k, the second and third runs of each:
+
+| Arrangement | CPU a request | Mean latency | p99 | p99.9 |
+|---|---|---|---|---|
+| 16 workers, each on its own CPU | 18.55 us | 74.2, 71.5 us | 78, 77 us | 3,679, 1,950 us |
+| 16 workers, all on one CPU | 16.18 | 60.3, 63.1 | 85, 83 | 104, 198 |
+| 16 workers, all on two CPUs | 15.60 | 57.2, 58.0 | 73, 73 | 90, 100 |
+| 16 workers, all on four CPUs | 16.06 | 59.1, 62.5 | 73, 73 | 92, 117 |
+| 4 workers | 15.80 | | 74 | 93 |
+| 2 workers | 15.23 | | 73 | 104 |
+| 1 worker | 14.84 | | 74 | 97 |
+
+A sixth less CPU, a fifth off the mean, and the tail gone: the 2 ms at p99.9 is a core
+coming out of its deeper idle state (the box's C2: 0.8 ms to leave), which a core
+woken every 200 us never enters. Two CPUs beat one because a worker that wakes while
+another is running has somewhere to go; four are already colder.
+
+Fewer workers can't be the answer, since the same 1,024 connections carry a million
+requests a second in latency-1m and nothing at accept time tells the two apart. Moving
+connections between workers would work and is a large change. Where the workers'
+threads run is neither: `runtime/share.mojo`. While the process uses under two fifths
+of a CPU its pinned workers are all allowed the first two of their CPUs and no others;
+their connections, rings and tasks stay where they are. Each goes back to its own CPU
+the moment a worker wakes to find eight tasks to run (it has been kept waiting, or a
+burst has come), or a look at the process's CPU time, every 10 ms while sharing, finds
+over two thirds of a CPU in use. Sharing again takes half a second of quiet, and
+longer each time the quiet doesn't last. `ServerConfig.share_idle_core` turns it off.
+
+### What reading the clock costs after a sleep
+
+By function, the profile of a quiet worker had 4% of its cycles in the C library's
+`clock_gettime` path for under 1% of its instructions. Measured alone
+(`bench/tools/clock_after_sleep.c`, on a core of the box): reading the monotonic
+clock straight after a 1.6 ms sleep takes 230 ns at the median, the same reading
+straight after it 30 ns, and after a 0.1 ms sleep 30 ns again. The kernel keeps what
+the reading needs on a page it rewrites at every tick (1 ms here) from the core that
+keeps time, so a core that sleeps longer than a tick finds it gone and fetches it
+from across the machine. The executor read the clock twice a turn; the ring timeout
+above took one away.
+
+The other is now read from the processor's counter (`WorkerClock`,
+`platform/clock.mojo`): where the kernel itself keeps time by that counter (x86-64
+Linux with the TSC as its clock source), an executor reads the system's clock once a
+second, takes the rate from that reading and the one before, and between them reads
+only the counter. A reading interrupted part-way is not measured from, a rate that
+isn't the last one's (to 500 parts in a million, the most a clock is steered by) is
+measured again, and three of those turn it off. Everywhere else, and for the first
+tenth of a second, it reads the system's clock as before.
+
+In the server it is worth less than the probe promised. Against the tree before it,
+every worker on its own CPU, two rounds: latency-10k CPU a request 18.74 to 18.70 us
+and 18.64 to 18.52 (-0.2%, -0.6%), latency-1m 11.14 to 11.13 and 11.21 to 11.16
+(-0.1%, -0.4%): a fifth of what 230 ns a wake would be. Why the reading costs a
+worker less than it cost the probe wasn't looked into.
+
+The server doing it itself, against the tree before (which also lacks the clock and
+the literal fields below), two rounds:
+
+| Profile | CPU a request | p99 | Rate |
+|---|---|---|---|
+| latency-10k | 18.65 to 16.11 us (-13.6%), 18.68 to 16.39 (-12.3%) | 78 to 74, 78 to 75 us | |
+| latency-1m | 11.32 to 11.05 (-2.4%), 11.06 to 11.02 (-0.4%) | 124 to 122, 119 to 124 | |
+| latency-500k-8cpu | 9.23 to 9.25 | | -0.1% |
+| baseline | application instructions 5,203 to 4,816 | | +3.6% |
+
+A run's median fell from 62 to 51 us. Its mean and p99.9 fell less than the confined
+runs' above, because that first cut started every run spread: the load generator
+closing the last run's 1,024 connections at once is a crowd, and the half second of
+quiet was then counted from the next run's first request. Quiet is now counted by the
+clock, the silence between runs included, with one look inside the new traffic before
+the workers share (a look that ends a silence can't tell a trickle from the start of
+a flood). Against the first cut, runs after the first of each three: mean 58.0 to 61.7
+us where it had 57.3 to 70.2, p99.9 94 to 360 us where it had 101 to 6,902, the same
+CPU.
+
+What sharing costs is the moment it has to stop. Thread masks sampled through the
+runs (`bench/httparena/box/masks.sh`) show a latency-10k run sharing from about 0.1 s
+after its first request to its end, and a latency-1m run never sharing: after the
+silence between runs the first look can't decide and the next finds the load. Twice
+in three 20 s runs something does spread a sharing server for half a second: the box
+holds every core up for about 30 ms now and then, under any entry (plod's and ktron's
+worst latency there is 29 to 34 ms too, their p99.99 8 to 16 ms), and the load
+generator's catching up afterwards is a burst. For a server that really is sharing
+when a flood arrives, a trickle of 2,000 requests a second was kept up between
+latency-1m's runs: its workers were on two CPUs when each run's million a second
+began and on their own within the sampler's 20 ms, and those runs' mean latency was
+86 to 90 us where the same trickle and flood at a server that never shares gave 81 to
+84, with p99.9 2.7 to 3.4 ms for 1.9 to 2.5. That is the price, once, of a flood
+after quiet.
+
+Sharing at a high rate is no use at all. latency-1m with the sixteen workers
+confined to fourteen CPUs spent 3.5% less CPU a request and had a p99 of 1 ms where
+it has 125 us; on thirteen, 3 ms; on twelve, 29 ms. HttpArena's score takes several
+times more for the p99 than it gives for the CPU, and so would anyone.
+
+### A field written out in the program is checked once
+
+`res.header("Content-Type", "text/plain")` cost about 410 instructions of a request's
+5,400 (callgrind): 130 of them borrowing the response's buffers, which any first
+touch of the response pays, and 280 checking that the name is a token, that the value
+has no byte that may not be sent, and that neither is a field the server owns, with
+the same answer every time. A name and value that are both literals now take an
+overload of their own (a literal picks it by itself). Their bytes can't change, so
+each worker judges such a pair once and knows it again by where the bytes are; a pair
+it refuses is judged, and refused, every time. With the clock's change, in the tree
+measured above: latency-1m's application instructions 5,696 to 5,459 a request,
+baseline's 5,203 to 4,816.
+
+### The three fixed-rate profiles against their leaders again
+
+At the tree with all of the above (`stage-share2` on the box), two rounds, scored as
+HttpArena scores them:
+
+| Profile | Ours | Leader | Ours of the best other |
+|---|---|---|---|
+| latency-10k | 100.0, 100.0 | plod 92.2, 92.6 (ktron 91.0, 92.2) | **108.5%, 108.0%** (was 96.8%) |
+| latency-1m | 96.8, 96.4 | httparena-io_uring 99.1, 98.9 (ktron 97.3, 95.5; plod 93.8, 94.4) | 97.7%, 97.5% (was 96.5%) |
+| latency-500k-8cpu | 86.2, 88.5 | plod 93.9, 92.2 | 91.8%, 96.0% (was 97.6%) |
+
+| Profile | Entry | CPU a request | p99 | Mean |
+|---|---|---|---|---|
+| latency-10k | ours | 16.02, 16.01 us | 74, 73 us | 62.0, 61.0 us |
+| | plod | 18.59, 18.61 | 76, 77 | 66.5, 62.3 |
+| | ktron | 18.89, 18.68 | 78, 76 | 69.3, 63.8 |
+| latency-1m | ours | 10.99, 11.11 | 127, 127 | 76.0, 74.0 |
+| | httparena-io_uring | 10.93, 10.95 | 118, 106 | 64.8, 66.6 |
+| | ktron | 10.73, 10.70 | 205, 323 | 69.2, 69.4 |
+| | plod | 10.88, 10.97 | 379, 319 | 72.9, 69.2 |
+| latency-500k-8cpu | ours | 9.20, 9.24 | | rate 432,884, 431,161 |
+| | plod | 8.94, 9.10 | | rate 446,135, 438,031 |
+
+And the tree as committed (the two attempts below taken out of it, and the two
+fetches above), which HttpArena's validation passes (122 of 122), two rounds again:
+
+| Profile | Ours | Leader | Ours of the leader |
+|---|---|---|---|
+| latency-10k | 99.2, 100.0 | plod 93.8, 92.5 | **105.8%, 108.1%** |
+| latency-1m | 97.5, 96.7 | httparena-io_uring 100.0, 100.0 | 97.5%, 96.7% |
+| latency-500k-8cpu | 89.6, 90.4 | plod 92.0, 92.4 | 97.3%, 97.9% |
+
+latency-10k has gone from 3% behind to 6 to 8% ahead. At latency-1m the CPU is within
+1 to 2.5% of httparena-io_uring's, and what is left is the mean latency: a heavier tail (our
+p99.9 3 to 7 ms in these runs, its 1.5 to 2.4), with runs of ours that match it (mean
+66 us, p99.9 1.4 ms) and runs that don't. latency-500k-8cpu is a saturated four cores
+on this box, where plod delivers 1.5 to 3.5% more.
+
+What the entries' own counters say of those two (`lowrate.sh`, a request):
+
+| | Ours | plod | httparena-io_uring |
+|---|---|---|---|
+| **latency-1m** | | | |
+| Instructions: the entry's, the kernel's | 5,203, 20,149 | 5,182, 20,292 | 3,116, 20,335 |
+| Cycles: the entry's, the kernel's | 2,540, 34,242 | 2,108, 34,377 | 1,933, 34,188 |
+| Cache misses in the entry's code | 37.0 | 13.8 | 47.6 |
+| `io_uring_enter` calls | 0.68 | 0.99 | 0.97 |
+| **latency-500k-8cpu** | | | |
+| Instructions: the entry's, the kernel's | 4,991, 17,543 | 4,291, 16,310 | |
+| Cycles: the entry's, the kernel's | 1,398, 29,380 | 1,431, 28,648 | |
+| Cache misses: the entry's code, the kernel's | 33.1, 188.5 | 22.9, 160.5 | |
+
+At a million a second the kernel does the same for all three, we call it least, and
+our code runs the same instructions as plod's in a fifth more cycles: 37 cache misses
+a request to its 14, the connection's records again (eleven lines of the connection's
+own, the socket's source, the task's record and frame). At saturation our code is no
+dearer than plod's and the kernel is, by 730 cycles a request, with the same
+instructions on the cores (18,931 to 18,830 by symbol, `kinstr.sh`) and 17 more cache
+misses. By symbol those are the send's first touches of the socket
+(`tcp_sendmsg_locked`, `tcp_current_mss`, the security hook) and the count kept on
+the socket's file for every send (`fget` and `fput`: 3.6 misses a request to plod's
+0.7).
+
+Two things were tried against the saturated profile, and neither paid.
+
+A sleep's call asks for a completion more than its sends post, and the kernel takes
+that count as how many arrivals it may hand over in one go (20 unless asked for
+more), so a busy worker's turns could be growing past what its cache holds. With at
+most 16 sends riding on a sleep's call, latency-500k-8cpu was 0.7% slower in both
+rounds, baseline +1.9% and -0.3%, and the turns it was meant to shorten were 33
+requests long without it, not hundreds.
+
+The ring's file table, which both leaders use: a table of slots registered with the
+worker's ring, a slot for each connection, its receives and sends naming the slot
+instead of the fd, so that the kernel takes no count on the socket's file for each
+operation. One round against the tree before it: baseline -2.7% (cycles a request
++2.9%), latency-500k-8cpu -1.1%, limited-conn -0.4% with 3.2% more application
+instructions (a registration and its undoing for every connection). On this kernel
+(7.0) a registered file is a node of the table with a count of its own, taken and
+dropped for each operation as the file's was, and one more line of memory to fetch
+than the file. Both are out again.
+
+And for the latency at a million a second, the kernel's side was traced for ours and
+httparena-io_uring (`resid.sh`, `pieces.sh`: bpftrace on the socket's wake-up, read
+and send, and on each `io_uring_enter`; the tracing slows both alike). A request
+waits 17 us from arriving to being read in ours and 13 in theirs, then 19 us from
+read to reply for 13. The two servers' turns are the same shape (61% of ours and 63%
+of theirs take one request, and both send before they read), and what differs is the
+time between two calls: 3.3 us in ours, 2.2 in theirs. They make 0.97 calls a request
+to our 0.66 (a quarter of theirs neither send nor read anything), so a request's share
+of that time is the same in both, 2.1 to 2.2 us, and so are the page faults (none),
+interrupts and preemptions that land in it (`faults.sh`). Ours comes in longer
+stretches between calls, and a request that arrives during one waits for its end; how
+much of the 10 us that explains, and what the rest is, isn't settled.
