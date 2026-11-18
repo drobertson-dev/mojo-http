@@ -145,6 +145,7 @@ from .server import (
     Request,
     S_CLOSE,
     S_WS_CLOSE,
+    UPGRADE_READ,
     _begin_response,
     _conn,
     _ctl,
@@ -997,23 +998,24 @@ def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
     return ERR_CLOSED
 
 
-comptime _REFILL = 4096
 comptime _REFILL_MIN = 512
 
 
 @always_inline
 def _refill(c: ConnPtr) -> Int:
-    """How much room a read for more frames asks for. With every frame so far
-    decoded, what the transport has in hand, when it can say (io_uring): the
-    input buffer keeps the handshake's head for the whole session, so `_recv`
-    never finds it empty to size the read itself, and a page behind that head
-    made every waiting connection's buffer 8 KiB."""
+    """How much a read for more frames asks for: UPGRADE_READ at most, and never
+    more than the input buffer has room for. That buffer keeps the handshake's
+    head for the whole session, with views of it in the handler's hands, so it
+    is given its room once (`_begin_task`) and a read must not grow it. With
+    every frame so far decoded, the read asks for what the transport has in
+    hand, when it can say (io_uring)."""
+    var room = min(UPGRADE_READ, c[].inbuf.writable())
     if c[].raw_pos < c[].inbuf.end:
-        return _REFILL
+        return room
     var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
     if queued < 0:
-        return _REFILL
-    return min(_REFILL, max(queued, _REFILL_MIN))
+        return room
+    return min(room, max(queued, _REFILL_MIN))
 
 
 def _compact(c: ConnPtr):

@@ -326,6 +326,18 @@ def many_messages_in_order(port):
 
 
 @check
+def a_burst_in_one_write(port):
+    # Far more than the connection's input buffer has room for, handed to the socket at
+    # once: messages of every short length, cut wherever the server's reads fall.
+    ws = Ws(port)
+    sent = [bytes((i * 31 + k) & 0xFF for k in range(i % 130)) for i in range(1500)]
+    ws.s.sendall(b"".join(Ws.encode(2, m) for m in sent))
+    for i, m in enumerate(sent):
+        assert ws.read_message() == (2, m), i
+    ws.close()
+
+
+@check
 def fragments_with_ping_between(port):
     ws = Ws(port)
     ws.send_frame(1, b"frag", fin=False)
