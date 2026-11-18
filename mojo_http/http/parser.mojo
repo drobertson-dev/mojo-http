@@ -471,6 +471,7 @@ struct RequestHead(Movable):
         self.expect_continue = False
         self.upgrade_field = False
 
+    @always_inline
     def reset(mut self):
         self.method_off = 0
         self.method_len = 0
@@ -584,27 +585,40 @@ def parse_head(p: Int, len: Int, mut h: RequestHead) -> Int:
     return parse_complete_head(p, end, h)
 
 
-@no_inline
+comptime HeadPtr = Pointer[RequestHead, MutUntrackedOrigin]
+
+
 def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     """Parse the head at `p`, given that a CRLFCRLF ends at `end`: the head's
     own, or a later one (a caller that saw the bytes end with one needn't have
     looked for the first). The head ends at its blank line, wherever before
     `end` that is. Its length, or a negative status."""
-    h.reset()
-    h.head_len = end
+    var n = parse_head_at(p, end, HeadPtr(unsafe_from_address=Int(Pointer(to=h))))
+    _ = h.head_len  # the head is read after the call that wrote it (rule 8)
+    return n
+
+
+@no_inline
+def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
+    """`parse_complete_head` into the head at `h`: for one in a record of its own,
+    as a connection's is. By its address, because the stock compiler hands a struct
+    that a function changes over one field at a time and takes it back the same way:
+    fifteen values each way for a head, on both sides of the call, every request."""
+    h[].reset()
+    h[].head_len = end
     # ---- request line: method SP target SP HTTP/x.y CRLF
     var i = _run_end(p, 0, end, _TOKEN)
     if i == 0 or i >= end or _byte(p, i) != SP:
         return -400
-    h.method_off = 0
-    h.method_len = i
+    h[].method_off = 0
+    h[].method_len = i
     i += 1
     var t0 = i
     # A path and query with no escape, as nearly every target is, is judged as it's
     # passed: path bytes from a "/" to the space. Anything else (an escape, another
     # form, CONNECT or OPTIONS with their own) is found first and judged whole.
     var judged = False
-    if h.method_len != 7 and i < end and _byte(p, i) == byte["/"]():
+    if h[].method_len != 7 and i < end and _byte(p, i) == byte["/"]():
         i = _run_end(p, i, end, _PATH)
         judged = i < end and _byte(p, i) == SP
     if not judged:
@@ -613,11 +627,11 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
             i += 1
         if i == t0 or i >= end:
             return -400
-        if not target_valid(p + t0, i - t0, p, h.method_len):
+        if not target_valid(p + t0, i - t0, p, h[].method_len):
             return -400
-    h.target_off = t0
-    h.query_mark = -1
-    h.target_len = i - t0
+    h[].target_off = t0
+    h[].query_mark = -1
+    h[].target_len = i - t0
     i += 1
     # "HTTP/" DIGIT "." DIGIT CRLF
     if i + 10 > end:
@@ -636,8 +650,8 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         return -400
     if major != byte["1"]():
         return -505
-    h.version_minor = 0 if minor == byte["0"]() else 1
-    h.keep_alive = h.version_minor == 1
+    h[].version_minor = 0 if minor == byte["0"]() else 1
+    h[].keep_alive = h[].version_minor == 1
     i += 10
 
     # ---- header fields
@@ -672,12 +686,12 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         if v_len > 0 and (_ows(_byte(p, v_off)) or _ows(_byte(p, v_off + v_len - 1))):
             _trim(p, v_off, v_len)
         i += 2
-        if h.header_count() >= MAX_HEADERS:
+        if h[].header_count() >= MAX_HEADERS:
             return -431
-        h.headers.append(n0)
-        h.headers.append(name_len)
-        h.headers.append(v_off)
-        h.headers.append(v_len)
+        h[].headers.append(n0)
+        h[].headers.append(name_len)
+        h[].headers.append(v_off)
+        h[].headers.append(v_len)
         # framing / connection semantics
         # A length compared first, then a word or two (`word_is`): most
         # fields are none of these.
@@ -685,10 +699,10 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
             host_count += 1
         elif word_is(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
-            if v < 0 or (cl_seen and v != h.content_length):
+            if v < 0 or (cl_seen and v != h[].content_length):
                 return -400
             cl_seen = True
-            h.content_length = v
+            h[].content_length = v
         elif word_is(p + n0, name_len, "transfer-encoding"):
             if te_seen:
                 return -400  # repeated field: chunked applied twice, or worse
@@ -708,30 +722,30 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
                 if _has_token(p, v_off, v_len, "keep-alive"):
                     conn_keep_alive = True
         elif word_is(p + n0, name_len, "upgrade"):
-            h.upgrade_field = True
+            h[].upgrade_field = True
         elif word_is(p + n0, name_len, "expect"):
             if eq_ignore_case(p + v_off, v_len, "100-continue"):
-                h.expect_continue = True
+                h[].expect_continue = True
             else:
                 return -417
     if i > end - 2:
         return -400
     var stop = i + 2
-    h.head_len = stop
+    h[].head_len = stop
 
-    if h.version_minor == 1 and host_count != 1:
+    if h[].version_minor == 1 and host_count != 1:
         return -400
     if te_seen:
-        if cl_seen or h.version_minor == 0:
+        if cl_seen or h[].version_minor == 0:
             return -400
         if not te_chunked_last:
             return -501 if _looks_like_coding(p) else -400
-        h.chunked = True
-        h.content_length = -1
+        h[].chunked = True
+        h[].content_length = -1
     if conn_close:
-        h.keep_alive = False
-    elif h.version_minor == 0 and conn_keep_alive:
-        h.keep_alive = True
+        h[].keep_alive = False
+    elif h[].version_minor == 0 and conn_keep_alive:
+        h[].keep_alive = True
     return stop
 
 

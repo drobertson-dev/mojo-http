@@ -131,6 +131,7 @@ from .parser import (
     find_head_end,
     load4,
     parse_complete_head,
+    parse_head_at,
     path_start,
     utf8_valid,
 )
@@ -2003,7 +2004,7 @@ def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, limit: Int, av
     if limit > cfg.max_head:
         _head_error(c, 431)  # whole head arrived in one read
         return
-    var end = parse_complete_head(p, limit, c[].head)
+    var end = parse_head_at(p, limit, Pointer(to=c[].head).unsafe_origin_cast[MutUntrackedOrigin]())
     if end < 0:
         _head_error(c, -end)
         return
