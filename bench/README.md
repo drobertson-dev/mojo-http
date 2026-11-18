@@ -3054,3 +3054,45 @@ of that time is the same in both, 2.1 to 2.2 us, and so are the page faults (non
 interrupts and preemptions that land in it (`faults.sh`). Ours comes in longer
 stretches between calls, and a request that arrives during one waits for its end; how
 much of the 10 us that explains, and what the rest is, isn't settled.
+
+### Where that leaves the 27 (2026-11-18)
+
+The nine rate profiles that were within 2% either way, against their leaders again
+at the committed tree, two rounds (requests a second; three connection counts for
+echo-ws, two for echo-ws-limited and the gRPC pair):
+
+| Profile | Leader | Ours of the leader | At `b0ef790` |
+|---|---|---|---|
+| async | viltrum | **100.6%, 100.4%** | 98.7 |
+| static-tls | fib | 99.8%, 102.3% | 99.7 |
+| unary-grpc-tls | aegon | 99.8, 99.6; 100.5, 99.7 | 99.3 |
+| limited-conn | viltrum | 98.6%, 98.6% | 100.2 |
+| echo-ws-limited | viltrum | 98.8, 98.3; 98.9, 98.5 | 99.5 |
+| baseline-h3 | aegon | 99.2%, 97.7% | 99.0 |
+| echo-ws | aegon | 97.4, 99.3, 96.3; 98.7, 96.9, 97.7 | 98.0 |
+| baseline | aegon | 97.3%, 97.9% | 98.4 |
+| unary-grpc | aegon | 98.6, 95.4; 98.0, 96.9 | 98.1 |
+
+Several read a point lower than they did two days ago, and that is the hour, not the
+code. The box has a slow stretch and a fast one (baseline runs at 1.45M requests a
+second in one and 1.75M in the other, for every entry), the earlier pairs were taken
+in the slow one and these in the fast one, and the leaders gain a little more from it.
+The tree before this section's changes against the committed one, in the same hour,
+two rounds: limited-conn -0.2%, +0.1%; echo-ws-limited -0.2%, +0.4%; unary-grpc
+-0.7%, +0.6%; baseline -1.9%, +2.2%, on 10% fewer application instructions a request
+for baseline and limited-conn. A tenth of our own instructions is worth nothing where
+every core is full: there the kernel's work is nine tenths of a request and what
+differs between entries is how it is asked for.
+
+With the fixed-rate profiles above and the fifteen not run again:
+
+| | Profiles |
+|---|---|
+| Ahead (18) | static-h2 138, async-db 130, json-h2c 122, static-h3 117, fortunes 113, json-comp 111, gateway-h3 110, baseline-h2c 108, baseline-h2 108, **latency-10k 107**, gateway-64 107, echo-ws-pipeline 105, pipelined 103, production-stack 102, 8gbit 102, static-tls 101, json-tls 100.6, **async 100.5** |
+| Within 1% (1) | unary-grpc-tls 99.9 |
+| 1 to 2% behind (3) | limited-conn 98.6, echo-ws-limited 98.6, baseline-h3 98.5 |
+| 2 to 3% behind (5) | echo-ws 97.7, baseline 97.6, latency-500k-8cpu 97.6, unary-grpc 97.2, latency-1m 97.1 |
+
+Two more are ahead than were, latency-10k by the most any profile moved in a day, and
+nothing is further back than 3%. What is left is all of one kind: the kernel's share
+of a request at saturation, and the mean latency at a million a second.
