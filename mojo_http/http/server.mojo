@@ -129,6 +129,7 @@ from .parser import (
     load8,
     printable8,
     find_head_end,
+    load4,
     parse_complete_head,
     path_start,
     utf8_valid,
@@ -1958,14 +1959,15 @@ def _head_wait(c: ConnPtr, cfg: ServerConfig, avail: Int, undecided: Bool) -> In
 
 
 @always_inline
-def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, end: Int, avail: Int):
-    """S_HEAD with a whole head buffered: parse it and pick what comes next."""
-    if end > cfg.max_head:
+def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, limit: Int, avail: Int):
+    """S_HEAD with a whole head buffered (a CRLFCRLF ends at `limit`: the
+    head's, or a later one): parse it and pick what comes next."""
+    if limit > cfg.max_head:
         _head_error(c, 431)  # whole head arrived in one read
         return
-    var code = parse_complete_head(p, end, c[].head)
-    if code < 0:
-        _head_error(c, -code)
+    var end = parse_complete_head(p, limit, c[].head)
+    if end < 0:
+        _head_error(c, -end)
         return
     var h = Pointer(to=c[].head)
     c[].keep_alive = h[].keep_alive
@@ -1992,6 +1994,10 @@ def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, end: Int, avai
         c[].state = S_BODY
 
 
+comptime _CRLF_CRLF = UInt32(0x0A0D0A0D)
+"""CR LF CR LF, as `load4` reads them."""
+
+
 @always_inline
 def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
     var p = c[].inbuf.read_ptr()
@@ -2005,7 +2011,15 @@ def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
             return _RUN_ON
         undecided = proto == 0
         c[].h2_probe = undecided
-    var end = -1 if undecided else find_head_end(p, avail, c[].scan)
+    var end = -1
+    if not undecided:
+        if c[].scan == 0 and avail >= 16 and avail <= cfg.max_head and load4(p + avail - 4) == _CRLF_CRLF:
+            # What has arrived ends with a blank line, as a request with no
+            # body does: the parser finds where the head ends as it reads its
+            # lines (the first blank one), and no scan is made for it first.
+            end = avail
+        else:
+            end = find_head_end(p, avail, c[].scan)
     if end < 0:
         return _head_wait(c, cfg, avail, undecided)
     _head_arrived(ca, c, cfg, p, end, avail)

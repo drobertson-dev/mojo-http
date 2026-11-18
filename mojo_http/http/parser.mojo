@@ -586,7 +586,10 @@ def parse_head(p: Int, len: Int, mut h: RequestHead) -> Int:
 
 @no_inline
 def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
-    """Parse a head whose terminating CRLFCRLF ends at `end`."""
+    """Parse the head at `p`, given that a CRLFCRLF ends at `end`: the head's
+    own, or a later one (a caller that saw the bytes end with one needn't have
+    looked for the first). The head ends at its blank line, wherever before
+    `end` that is. Its length, or a negative status."""
     h.reset()
     h.head_len = end
     # ---- request line: method SP target SP HTTP/x.y CRLF
@@ -645,6 +648,8 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
     var conn_close = False
     var conn_keep_alive = False
     while i < end - 2:
+        if _byte(p, i) == CR and _byte(p, i + 1) == LF:
+            break  # the blank line, with more behind it
         # name
         var n0 = i
         i = _run_end(p, i, end, _TOKEN)
@@ -709,8 +714,10 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
                 h.expect_continue = True
             else:
                 return -417
-    if i != end - 2:
+    if i > end - 2:
         return -400
+    var stop = i + 2
+    h.head_len = stop
 
     if h.version_minor == 1 and host_count != 1:
         return -400
@@ -725,7 +732,7 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
         h.keep_alive = False
     elif h.version_minor == 0 and conn_keep_alive:
         h.keep_alive = True
-    return end
+    return stop
 
 
 def _only_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:

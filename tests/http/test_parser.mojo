@@ -11,6 +11,7 @@ from mojo_http.http.parser import (
     has_byte8,
     load8,
     word_is,
+    parse_complete_head,
     parse_head,
     path_query_valid,
     printable8,
@@ -395,6 +396,60 @@ def test_the_byte_class_table_matches_the_masks() raises:
         assert_equal((k & _TOKEN) != 0, _in(_TCHAR_LO, _TCHAR_HI, c), String("token ", c))
         assert_equal((k & _PATH) != 0, _in(_PQ_LO, _PQ_HI, c), String("path ", c))
         assert_equal((k & _HOST) != 0, _in(_AUTH_LO, _AUTH_HI, c), String("host ", c))
+
+
+def _fields(h: RequestHead) -> String:
+    """What a parse left in `h`, for comparing two."""
+    var s = String(
+        h.head_len, "|", h.method_len, "|", h.target_off, "|", h.target_len, "|", h.version_minor, "|",
+        h.content_length, "|", h.chunked, "|", h.keep_alive, "|", h.expect_continue, "|", h.upgrade_field, "|",
+    )
+    for v in h.headers:
+        s += String(v, ",")
+    return s
+
+
+def _same_either_way(text: String) raises:
+    """`text` ends with a blank line. Parsed with that last one named as where a
+    CRLFCRLF ends (as the server does when the bytes end with one), it must come
+    out as when the head's own end is found first."""
+    var p = Int(text.unsafe_ptr())
+    var n = text.byte_length()
+    var found = RequestHead()
+    var first = parse_head(p, n, found)
+    var given = RequestHead()
+    var last = parse_complete_head(p, n, given)
+    assert_equal(last, first, text)
+    if first > 0:
+        assert_equal(_fields(given), _fields(found), text)
+    _ = text
+
+
+def test_a_head_ends_at_its_blank_line_wherever_the_bytes_do() raises:
+    var one = String("GET /a?x=1 HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n")
+    _same_either_way(one)
+    # Requests behind it, a body that ends like a head, blank lines of its own.
+    _same_either_way(one + one + one)
+    _same_either_way(String("POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 8\r\n\r\nab\r\n\r\nxy\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\r\n\r\n\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.0\r\n\r\nGET /2 HTTP/1.1\r\nHost: h\r\n\r\n"))
+    # Refused either way: the blank line where a line should be, bare LFs, a CR alone.
+    _same_either_way(String("GET /\r\n\r\nHTTP/1.1\r\nHost: h\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\n\nX: y\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\r\nX: a\rb\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\r\n\rX: y\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\r\nX\r\n\r\n: y\r\n\r\n"))
+    _same_either_way(String("GET / HTTP/1.1\r\nHost: h\r\n : folded\r\n\r\n"))
+    # Every head the cases above make when a byte of one is changed to CR, LF,
+    # a space or a colon, with a clean request behind it.
+    var base = one.as_bytes()
+    var swaps = [UInt8(13), UInt8(10), UInt8(32), UInt8(58)]
+    for at in range(len(base)):
+        for b in swaps:
+            var changed = List[UInt8](capacity=len(base))
+            for k in range(len(base)):
+                changed.append(b if k == at else base[k])
+            _same_either_way(String(unsafe_from_utf8=changed) + one)
 
 
 def main() raises:
