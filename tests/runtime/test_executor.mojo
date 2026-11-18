@@ -414,6 +414,50 @@ __async def far_waits_then_sleep(n: Int) -> Int:
     return r if st.ok() else -1
 
 
+__async def one_entry_serves_later_waits() -> Int:
+    """A task whose waits end early leaves one timer entry, which the waits
+    after it use. Which check failed, or 0. (Virtual time.)"""
+    var ex = current_executor()
+    var ch = Channel[Int].create(4)
+    # Three waits, each due later than the last, each ended by an item from
+    # another task (which sends one whenever this one is waiting).
+    var feeder = spawn(feed(ch, 3))
+    _ = __await ch.ready_until(now_ns() + 100_000_000)
+    _ = ch.pop()
+    _ = __await ch.ready_until(now_ns() + 200_000_000)
+    _ = ch.pop()
+    _ = __await ch.ready_until(now_ns() + 300_000_000)
+    _ = ch.pop()
+    _ = __await feeder^.join()
+    if len(ex[].timers) != 1:
+        return 1  # the first wait's entry, and no other
+    # A wait nothing ends: that entry comes up at 100 ms, finds this wait due
+    # at 400, and goes back in for then.
+    var st = __await ch.ready_until(now_ns() + 400_000_000)
+    if st.ok():
+        return 2
+    if now_ns() != 400_000_000:
+        return 3  # timed out when it was due, not when the old entry was
+    # A wait due sooner than the task's entry: a new one, the old left behind.
+    var again = spawn(feed(ch, 1))
+    _ = __await ch.ready_until(now_ns() + 3_600_000_000_000)
+    _ = ch.pop()
+    _ = __await again^.join()
+    var soon = __await ch.ready_until(now_ns() + 5_000_000)
+    if soon.ok() or now_ns() != 405_000_000:
+        return 4
+    if len(ex[].timers) != 1 or ex[].stale_timers != 1:
+        return 5  # the hour-long one is still queued, counted as left behind
+    ch.free()
+    return 0
+
+
+def test_a_tasks_timer_entry_serves_its_later_waits() raises:
+    var rt = Runtime(manual_clock=True)
+    assert_equal(rt.block_on(one_entry_serves_later_waits()), 0)
+    _ = rt^
+
+
 def test_stale_timers_are_compacted() raises:
     # Lazy deletion alone keeps one heap entry per early-ended wait until its
     # deadline (here an hour): 20,000 entries. Compaction bounds it.

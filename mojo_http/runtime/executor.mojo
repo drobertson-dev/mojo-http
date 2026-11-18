@@ -183,7 +183,8 @@ struct Executor(Movable):
     """Other threads in the middle of waking a task here (`post_notice`):
     the executor isn't torn down until they are done."""
     var stale_timers: Int
-    """Heap entries whose wait already ended another way (see `wake`)."""
+    """Timer entries their task has left behind (it took an earlier one, or
+    finished): see `arm_timer`."""
     # Counters.
     var resumes: Int
     var spawned: Int
@@ -266,7 +267,7 @@ struct Executor(Movable):
         var r = rec_at(addr)
         r[].executor = self.addr()
         r[].id = self._next_id
-        r[].timer_seq = -1
+        r[].timer_wseq = -1
         self._next_id += 1
         return addr
 
@@ -274,6 +275,9 @@ struct Executor(Movable):
         var r = rec_at(addr)
         r[].gen += 1
         r[].state = TASK_FREE
+        if r[].timer_at >= 0:
+            self.stale_timers += 1  # its entry in the timer queue is nobody's now
+            r[].timer_at = -1
         r[].root = 0
         r[].cont = 0
         r[].hint = 0
@@ -385,9 +389,27 @@ struct Executor(Movable):
     @always_inline
     def arm_timer(mut self, deadline: Int, token: WaitToken):
         """Wake the task for `token` with WAKE_TIMER at `deadline` unless the
-        wait ends first. At most one timer per wait."""
-        self.timers.push(deadline, token.rec, token.gen, token.seq)
-        rec_at(token.rec)[].timer_seq = token.seq
+        wait ends first (armed again for the same wait: at the earlier time).
+
+        A task keeps one entry in the timer queue. A wait whose timer is due no
+        earlier than that entry pushes nothing: the entry comes up first, finds
+        the wait still on, and goes back in for the wait's own time
+        (`_fire_timers`). A connection's read timeout moves forward with every
+        request, so its entry is pushed once a timeout's length, not once a
+        request, and the queue holds an entry a connection where it held the
+        request rate's times the timeout, nearly all stale."""
+        var r = rec_at(token.rec)
+        if r[].gen != token.gen or r[].wait_seq != token.seq:
+            return
+        if r[].timer_wseq != token.seq or deadline < r[].timer_due:
+            r[].timer_wseq = token.seq
+            r[].timer_due = deadline
+        if r[].timer_at >= 0:
+            if r[].timer_at <= r[].timer_due:
+                return
+            self.stale_timers += 1  # the later entry stays queued, no longer the task's
+        self.timers.push(r[].timer_due, token.rec, token.gen)
+        r[].timer_at = r[].timer_due
 
     @always_inline
     def requeue_current(mut self):
@@ -404,12 +426,6 @@ struct Executor(Movable):
         if not token.is_current():
             return False
         var r = rec_at(token.rec)
-        if r[].timer_seq == token.seq:
-            # The wait armed a timer; if something else ended it first, that
-            # heap entry is now stale.
-            if reason != WAKE_TIMER:
-                self.stale_timers += 1
-            r[].timer_seq = -1
         r[].state = TASK_READY
         r[].wake_reason = reason
         self.ready.push(token.rec)
@@ -472,9 +488,21 @@ struct Executor(Movable):
         var now = self._now
         while not self.timers.is_empty() and self.timers.next_deadline() <= now:
             var e = self.timers.pop()
-            if not self.wake(WaitToken(e.rec, e.gen, e.wseq), WAKE_TIMER):
+            var r = rec_at(e.rec)
+            if r[].gen != e.gen or r[].timer_at != e.deadline:
+                # Its task has finished, or took an earlier entry since.
                 if self.stale_timers > 0:
                     self.stale_timers -= 1
+                continue
+            r[].timer_at = -1
+            if r[].timer_wseq != r[].wait_seq or r[].state != TASK_WAITING:
+                continue  # no wait with a timer is on
+            if r[].timer_due <= now:
+                _ = self.wake(WaitToken(e.rec, e.gen, r[].timer_wseq), WAKE_TIMER)
+            else:
+                # The wait that's on now ends later: back in, for then.
+                self.timers.push(r[].timer_due, e.rec, e.gen)
+                r[].timer_at = r[].timer_due
 
 
     # ------------------------------------------------------------ teardown
@@ -528,7 +556,9 @@ comptime STALE_TIMER_SLACK = 1024
 
 @always_inline
 def _timer_live(e: TimerEntry) -> Bool:
-    return WaitToken(e.rec, e.gen, e.wseq).is_current()
+    """The entry is still its task's (`Executor.arm_timer`)."""
+    var r = rec_at(e.rec)
+    return r[].gen == e.gen and r[].timer_at == e.deadline
 
 
 def run_executor(ex: ExecPtr) -> Bool:

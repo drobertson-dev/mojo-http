@@ -52,8 +52,14 @@ struct TaskRecord(Movable):
     var wait_seq: Int
     """Bumped at every wait; wakers must present the current value."""
     var wake_reason: Int
-    var timer_seq: Int
-    """`wait_seq` of the wait that armed a timer, or -1."""
+    var timer_wseq: Int
+    """`wait_seq` of the wait that last armed a timer, or -1."""
+    var timer_due: Int
+    """When that wait's timer is due."""
+    var timer_at: Int
+    """The deadline of this task's entry in the executor's timer queue, or -1:
+    one entry serves every wait whose timer is due no earlier
+    (`Executor.arm_timer`)."""
     var cancel_requested: Bool
     var raising: Bool
     var failed: Bool
@@ -86,7 +92,9 @@ struct TaskRecord(Movable):
         self.hint = 0
         self.wait_seq = 0
         self.wake_reason = WAKE_NONE
-        self.timer_seq = -1
+        self.timer_wseq = -1
+        self.timer_due = -1
+        self.timer_at = -1
         self.cancel_requested = False
         self.raising = False
         self.failed = False

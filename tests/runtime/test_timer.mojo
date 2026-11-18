@@ -34,8 +34,8 @@ def test_every_pop_is_the_earliest() raises:
             deadline = now + 10  # a fixed sleep: in order
         else:
             deadline = now + _next(x) % 20000  # anything
-        t.push(deadline, i, 0, 0)
-        want.append(TimerEntry(deadline, i, i, 0, 0))
+        t.push(deadline, i, 0)
+        want.append(TimerEntry(deadline, i, i, 0))
         if i % 4 == 3:
             var k = _earliest(want)
             var e = t.pop()
@@ -55,11 +55,11 @@ def test_every_pop_is_the_earliest() raises:
 def test_a_long_lane_lets_go_of_its_front_in_order() raises:
     var t = TimerHeap()
     for i in range(10000):
-        t.push(i, i, 0, 0)
+        t.push(i, i, 0)
     for i in range(9000):
         assert_equal(t.pop().rec, i)
     for i in range(10000, 12000):
-        t.push(i, i, 0, 0)
+        t.push(i, i, 0)
     for i in range(9000, 12000):
         assert_equal(t.pop().rec, i)
     assert_true(t.is_empty())
@@ -73,7 +73,7 @@ def test_compact_keeps_the_live_in_order() raises:
     var t = TimerHeap()
     var x = 3
     for i in range(2000):
-        t.push(i if i % 2 == 0 else _next(x) % 4000, i, 0, 0)
+        t.push(i if i % 2 == 0 else _next(x) % 4000, i, 0)
     assert_equal(t.compact[_even](), 1000)
     var last = -1
     for _ in range(1000):

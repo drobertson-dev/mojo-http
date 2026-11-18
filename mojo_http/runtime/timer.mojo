@@ -6,11 +6,11 @@ seconds every time, a handler's sleep the same milliseconds. Each lane takes tim
 earlier than its last, so those runs cost O(1) a push and a pop; the heap holds the rest,
 and stays small instead of sifting a short sleep past thousands of read timeouts.
 
-Entries are not removed when their wait ends early: a wake-up for a task that
-has since moved on is recognised as stale by its wait token (see `WaitToken`)
-and dropped when it reaches the front. Left alone, stale entries accumulate at
-request rate x timeout (e.g. 220k req/s x 5 s), so the owner counts them and
-calls `compact` once they dominate (see `Executor._fire_timers`).
+Entries are not removed when their wait ends early. The executor keeps one
+for each task and lets later waits use it (`Executor.arm_timer`), so they don't
+come at request rate; one a task has left behind (it took an earlier one, or
+finished) is recognised when it reaches the front and dropped, and the owner
+counts those and calls `compact` once they dominate (`Executor._fire_timers`).
 """
 
 
@@ -29,7 +29,6 @@ struct TimerEntry(TrivialRegisterPassable):
     var seq: Int
     var rec: Int
     var gen: Int
-    var wseq: Int
 
     @always_inline
     def before(self, other: Self) -> Bool:
@@ -86,8 +85,8 @@ struct TimerHeap(Movable, Sized):
         """Earliest deadline. Must be non-empty."""
         return self._front(self._source()).deadline
 
-    def push(mut self, deadline: Int, rec: Int, gen: Int, wseq: Int):
-        var e = TimerEntry(deadline, self._next_seq, rec, gen, wseq)
+    def push(mut self, deadline: Int, rec: Int, gen: Int):
+        var e = TimerEntry(deadline, self._next_seq, rec, gen)
         self._next_seq += 1
         self._count += 1
         for k in range(_LANES):
