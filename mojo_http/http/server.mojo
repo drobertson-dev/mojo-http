@@ -867,9 +867,13 @@ def conn_borrow_input(c: ConnPtr, n: Int):
 
 
 def conn_borrow_response(c: ConnPtr):
-    """A handler has started on its response."""
+    """A handler has started on its response: its buffers, as the set a connection
+    gone quiet left (`conn_idle_buffers`) if there is one."""
     var cx = _ctx(c[].ctx)
     ref pool = exec_at(cx[].executor)[].io.bufs
+    if c[].resp_headers.cap == 0 and c[].resp_body.cap == 0 and c[].out.cap == 0:
+        if pool.take_set(c[].resp_headers, c[].resp_body, c[].out):
+            return
     pool.take(c[].resp_headers, 256)
     pool.take(c[].resp_body, cx[].body_hint)
 
@@ -880,6 +884,21 @@ def stream_borrow_buffers(c: ConnPtr):
     pool.take(c[].inbuf, 4096)
     pool.take(c[].resp_headers, 256)
     pool.take(c[].resp_body, 256)
+
+
+def conn_idle_buffers(c: ConnPtr):
+    """The connection waits for its next request, with nothing to hold: its
+    buffers go back to the worker's pool, so thousands of waiting connections
+    hold none between them. The three its response used go as a set
+    (`BufPool.give_set`), which the next response, this connection's or
+    another's, takes whole (`conn_borrow_response`). The input goes singly: a
+    request waiting in its handler holds that and nothing else."""
+    ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    if c[].resp_trailers.cap == 0 and c[].stream_out.cap == 0 and c[].body_buf == 0:
+        if pool.give_set(c[].resp_headers, c[].resp_body, c[].out):
+            pool.give(c[].inbuf)
+            return
+    conn_return_buffers(c)
 
 
 def conn_return_buffers(c: ConnPtr):
@@ -1942,7 +1961,7 @@ def _head_wait(c: ConnPtr, cfg: ServerConfig, avail: Int, undecided: Bool) -> In
             c[].state = S_CLOSE  # shutting down: no request here
             return _RUN_ON
         if avail == 0 and c[].out.readable() == 0:
-            conn_return_buffers(c)  # nothing to hold while waiting
+            conn_idle_buffers(c)  # nothing to hold while waiting
         return IO_PENDING
     if r == _NEED_FLUSH:
         _begin_flush(c)

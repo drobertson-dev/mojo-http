@@ -313,6 +313,12 @@ response larger than what it starts with. Three, so a 4 KiB need may take up to
 use up the large buffers a large batch wants."""
 comptime _LARGE_CLASS = 8
 """Sizes from here (64 KiB) count against the large budget."""
+comptime _SET = 3
+"""The buffers in a set (`BufPool.give_set`)."""
+comptime _SET_MAX = 64
+"""Sets a worker keeps: one is in use at a time unless responses wait unfinished."""
+comptime _SET_BYTES = 16 * 1024
+"""The most a set's buffers hold between them (larger ones go back singly, by size)."""
 comptime _POOL_COUNT = 4096
 """Buffers a worker keeps of a size, at most. It's this many only if that many
 were in use at once; below it, a worker with thousands of requests waiting on
@@ -340,6 +346,10 @@ struct BufPool(Movable):
     var free: List[List[ByteBuf]]
     var small_bytes: Int
     var large_bytes: Int
+    var sets: List[ByteBuf]
+    """The buffers of connections gone quiet, _SET to a set (`give_set`), `nsets`
+    of them: the next request takes a set whole."""
+    var nsets: Int
 
     def __init__(out self):
         self.free = List[List[ByteBuf]](capacity=_CLASSES)
@@ -347,6 +357,10 @@ struct BufPool(Movable):
             self.free.append(List[ByteBuf]())
         self.small_bytes = 0
         self.large_bytes = 0
+        self.sets = List[ByteBuf](capacity=_SET * _SET_MAX)
+        for _ in range(_SET * _SET_MAX):
+            self.sets.append(ByteBuf(0))
+        self.nsets = 0
 
     @always_inline
     def take(mut self, mut buf: ByteBuf, n: Int, reach: Int = _CLASS_REACH):
@@ -370,6 +384,41 @@ struct BufPool(Movable):
                 return
             k += 1
         buf = ByteBuf(1 << (c + _CLASS_MIN))
+
+    @always_inline
+    def give_set(mut self, mut a: ByteBuf, mut b: ByteBuf, mut c: ByteBuf) -> Bool:
+        """Take three buffers back together, dropping what's in them (they have
+        none afterwards), for `take_set` to hand out together. A response uses
+        three (its fields, its body, the output), and borrowed and returned one
+        by one through the size lists they were most of the 500 instructions in
+        5,400 that a small request spent on buffers; as a set they are one push
+        and one pop. Last in, first out: the set the last response warmed is the
+        next one's. False, and nothing taken, with _SET_MAX sets held or more
+        than _SET_BYTES in these three (give those singly)."""
+        if self.nsets == _SET_MAX or a.cap + b.cap + c.cap > _SET_BYTES:
+            return False
+        var at = self.sets.unsafe_ptr().unsafe_offset(_SET * self.nsets)
+        a.clear()
+        b.clear()
+        c.clear()
+        swap(at[unsafe_offset=0], a)
+        swap(at[unsafe_offset=1], b)
+        swap(at[unsafe_offset=2], c)
+        self.nsets += 1
+        return True
+
+    @always_inline
+    def take_set(mut self, mut a: ByteBuf, mut b: ByteBuf, mut c: ByteBuf) -> Bool:
+        """The last set given, into three buffers that hold nothing; False with
+        none (take them singly, as each is needed)."""
+        if self.nsets == 0:
+            return False
+        self.nsets -= 1
+        var at = self.sets.unsafe_ptr().unsafe_offset(_SET * self.nsets)
+        swap(at[unsafe_offset=0], a)
+        swap(at[unsafe_offset=1], b)
+        swap(at[unsafe_offset=2], c)
+        return True
 
     @always_inline
     def _count(mut self, k: Int, bytes: Int):

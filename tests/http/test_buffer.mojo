@@ -187,6 +187,69 @@ def test_a_buffer_between_sizes_serves_the_one_below() raises:
     assert_true(b.cap >= 4096)
 
 
+def test_a_set_comes_back_whole_and_empty() raises:
+    var pool = BufPool()
+    var a = ByteBuf(256)
+    var b = ByteBuf(512)
+    var c = ByteBuf(4096)
+    var pa = a.ptr()
+    var pc = c.ptr()
+    a.append_str("fields")
+    c.append_str("output")
+    assert_true(pool.give_set(a, b, c))
+    assert_equal(a.cap + b.cap + c.cap, 0)  # they hold nothing now
+    var x = ByteBuf(0)
+    var y = ByteBuf(0)
+    var z = ByteBuf(0)
+    assert_true(pool.take_set(x, y, z))
+    assert_equal(x.ptr(), pa)  # the same storage, each in its place
+    assert_equal(z.ptr(), pc)
+    assert_equal(x.cap, 256)
+    assert_equal(y.cap, 512)
+    assert_equal(z.cap, 4096)
+    assert_equal(x.readable() + y.readable() + z.readable(), 0)  # and what was in them is gone
+    assert_true(not pool.take_set(a, b, c))  # there was the one
+
+
+def test_sets_are_last_in_first_out_and_bounded() raises:
+    var pool = BufPool()
+    var first = ByteBuf(256)
+    var p1 = first.ptr()
+    var e1 = ByteBuf(256)
+    var e2 = ByteBuf(256)
+    assert_true(pool.give_set(first, e1, e2))
+    var second = ByteBuf(256)
+    var p2 = second.ptr()
+    var e3 = ByteBuf(256)
+    var e4 = ByteBuf(256)
+    assert_true(pool.give_set(second, e3, e4))
+    var x = ByteBuf(0)
+    var y = ByteBuf(0)
+    var z = ByteBuf(0)
+    assert_true(pool.take_set(x, y, z))
+    assert_equal(x.ptr(), p2)  # the last one given: the one still warm
+    var u = ByteBuf(0)
+    var v = ByteBuf(0)
+    var w = ByteBuf(0)
+    assert_true(pool.take_set(u, v, w))
+    assert_equal(u.ptr(), p1)
+    # Buffers too large between them aren't taken as a set, and keep their storage.
+    var big = ByteBuf(32 * 1024)
+    var s1 = ByteBuf(256)
+    var s2 = ByteBuf(256)
+    assert_true(not pool.give_set(big, s1, s2))
+    assert_equal(big.cap, 32 * 1024)
+    # Nor past the number a worker keeps.
+    var given = 0
+    for _ in range(100):
+        var a = ByteBuf(256)
+        var b = ByteBuf(256)
+        var c = ByteBuf(256)
+        if pool.give_set(a, b, c):
+            given += 1
+    assert_equal(given, 64)
+
+
 def test_pool_is_bounded() raises:
     var pool = BufPool()
     for _ in range(5000):
