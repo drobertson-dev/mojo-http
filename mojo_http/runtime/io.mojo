@@ -654,10 +654,11 @@ struct IoDriver(Movable):
                 if k == len(s[].rx_q):
                     s[].rx_q.clear()
                 else:
-                    var rest = List[Int](capacity=len(s[].rx_q) - k)
-                    for j in range(k, len(s[].rx_q)):
-                        rest.append(s[].rx_q[j])
-                    s[].rx_q = rest^
+                    # What's left moves down, in the list's own room.
+                    var rest = len(s[].rx_q) - k
+                    for j in range(rest):
+                        s[].rx_q[j] = s[].rx_q[j + k]
+                    s[].rx_q.shrink(rest)
             return n
         if s[].rx_end != 1:
             return s[].rx_end

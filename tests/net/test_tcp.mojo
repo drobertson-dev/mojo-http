@@ -16,7 +16,7 @@ from mojo_http.net import (
     TcpStream,
     connect,
 )
-from mojo_http.net.transport import TcpTransport
+from mojo_http.net.transport import TcpTransport, WANT_READ
 from mojo_http.platform.socket import ECONNREFUSED
 from mojo_http.runtime.executor import current_executor
 from mojo_http.runtime.io import src_at
@@ -283,6 +283,79 @@ def test_split_reads() raises:
     var v = rt.block_on(split_reads())
     assert_equal(v // 100, 50)
     assert_true(v % 100 >= 3, String("expected several reads, got ", v % 100))
+
+
+__async def piece_sender(port: Int, pieces: Int, size: Int) -> Int:
+    """`pieces` writes of `size` bytes, a pause after each, so that each arrives
+    by itself."""
+    var c = __await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    var buf = unsafe_alloc[UInt8](size)
+    var i = 0
+    while i < pieces:
+        fill_pattern(buf, size, i * size, 9)
+        _ = __await c.stream.write_all(Int(buf), size)
+        _ = __await sleep_ms(4)
+        i += 1
+    c.stream.close()
+    buf.unsafe_free()
+    return pieces * size
+
+
+__async def collect_late(l: TcpListener, total: Int, step: Int) -> Int:
+    """Read `total` bytes, `step` at a time, once all of them have come: the
+    count, plus 1 if they were read as io_uring handed them over (through the
+    transport, as a server's connection reads)."""
+    var a = __await l.accept()
+    if not a.ok():
+        return -1
+    _ = __await sleep_ms(80)
+    var buf = unsafe_alloc[UInt8](total)
+    var got = 0
+    var ring = src_at(a.stream.src)[].uring
+    var idle = 0
+    while got < total and idle < 500:
+        var n: Int
+        if ring:
+            n = TcpTransport.recv(a.stream.src, a.stream.gen, 0, Int(buf) + got, min(step, total - got))
+            if n == WANT_READ:
+                idle += 1
+                _ = __await sleep_ms(2)  # the first call asks for them; they come in buffers of the ring's
+                continue
+        else:
+            var r = __await a.stream.read(Int(buf) + got, min(step, total - got))
+            n = r.n if r.ok() else 0
+        if n <= 0:
+            break
+        got += n
+    var good = got == total and check_pattern(buf, got, 0, 9)
+    a.stream.close()
+    buf.unsafe_free()
+    if not good:
+        return -2 - got
+    return got + (1 if ring else 0)
+
+
+__async def late_reads() -> Int:
+    # Accepted sockets on this worker's ring, as the server's workers have it.
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    var r = spawn(collect_late(l, 5 * 3000, 4500))
+    _ = __await spawn(piece_sender(l.local_port(), 5, 3000)).join()
+    var v = __await r^.join()
+    l.close()
+    return v
+
+
+def test_reads_smaller_than_what_has_come_keep_the_rest_in_order() raises:
+    # Five arrivals wait, each in a buffer of its own where io_uring hands them
+    # over; every read takes one and a half of them, so each leaves some queued.
+    var rt = Runtime()
+    var v = rt.block_on(late_reads())
+    assert_equal(v - v % 2, 15000)  # (odd: read as io_uring handed them over)
 
 
 # ------------------------------------------------ disconnects and errors
