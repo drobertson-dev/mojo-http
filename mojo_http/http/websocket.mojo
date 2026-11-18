@@ -737,9 +737,12 @@ struct _Ws(Movable):
     2 * _WINDOW bytes, the last _WINDOW the dictionary for the next."""
 
     def __init__(out self, max_message: Int):
-        self.msg = ByteBuf(4096)
-        self.ctl = ByteBuf(128)
-        self.reason = ByteBuf(128)
+        # All four from nothing: a connection that echoes short messages then
+        # holds 64 bytes for them, not a page, and none for a close or a ping
+        # it never gets.
+        self.msg = ByteBuf(0)
+        self.ctl = ByteBuf(0)
+        self.reason = ByteBuf(0)
         self.opcode = 0
         self.in_frame = False
         self.f_op = 0
@@ -759,7 +762,7 @@ struct _Ws(Movable):
         self.close_deadline = 0
         self.msg_deadline = 0
         self.fragments = 0
-        self.proto = ByteBuf(32)
+        self.proto = ByteBuf(0)
         self.deflate = False
         self.keep_window = False
         self.send_bits = 15
@@ -992,6 +995,25 @@ def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
             _frame(c, _OP_CLOSE, 0, 0)
             w[].close_sent = True
     return ERR_CLOSED
+
+
+comptime _REFILL = 4096
+comptime _REFILL_MIN = 512
+
+
+@always_inline
+def _refill(c: ConnPtr) -> Int:
+    """How much room a read for more frames asks for. With every frame so far
+    decoded, what the transport has in hand, when it can say (io_uring): the
+    input buffer keeps the handshake's head for the whole session, so `_recv`
+    never finds it empty to size the read itself, and a page behind that head
+    made every waiting connection's buffer 8 KiB."""
+    if c[].raw_pos < c[].inbuf.end:
+        return _REFILL
+    var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+    if queued < 0:
+        return _REFILL
+    return min(_REFILL, max(queued, _REFILL_MIN))
 
 
 def _compact(c: ConnPtr):
@@ -1355,7 +1377,7 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
         elif c[].h3 != 0:
             got = h3_ws_input(Int(c), w[].msg_deadline)
         else:
-            got = _recv(c, 4096)
+            got = _recv(c, _refill(c))
             if got == IO_PENDING and c[].stream_out.readable() > 0 and not c[].send_busy:
                 _wake_for_room(c)  # what the socket didn't take goes once it can
         if got == IO_PENDING:
@@ -1484,7 +1506,7 @@ def ws_closing_step(c: ConnPtr) -> Int:
             # connection and lose our close frame.
             c[].inbuf.end = c[].head.head_len
             c[].raw_pos = c[].head.head_len
-        var got = _recv(c, 4096)
+        var got = _recv(c, _refill(c))
         if got == IO_PENDING:
             return got
         if got <= 0:
