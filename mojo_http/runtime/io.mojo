@@ -77,6 +77,7 @@ from mojo_http.platform.uring import (
     OP_POLL_ADD,
     OP_RECV,
     OP_SEND,
+    OP_TIMEOUT,
     RECV_MULTISHOT,
     SQE_BUFFER_SELECT,
     CQE_F_BUFFER,
@@ -248,6 +249,8 @@ comptime _OP_EPOLL = 5
 """The multishot poll of the epoll fd, when the loop waits in the ring."""
 comptime _OP_SEND_NOW = 6
 """A send that ends within the call that submits it (`_tx_issue`), all else as _OP_SEND."""
+comptime _OP_TICK = 7
+"""A timeout that wakes the worker for a deadline (`_tick`): its record's `gen` is when."""
 
 
 @fieldwise_init
@@ -300,8 +303,10 @@ comptime _EAGAIN = 11
 comptime _NOW_MAX = 16 * 1024
 """The most a send may carry and be asked to end at once: what an idle socket's
 buffer takes whole."""
-comptime _NOW_NAP_NS = 100_000_000
-"""The longest sleep that counts on such sends having completed."""
+comptime _TICK_NS = 1_000_000_000
+"""A deadline further off than this isn't the wait's own timeout but a timeout
+entry in the ring (`_tick`); and the longest sleep that counts on sends having
+completed (`_tx_issue`)."""
 comptime _CANCEL_ALL = 1 << 0
 comptime _CANCEL_FD = 1 << 1
 comptime _CANCEL_ANY = 1 << 2
@@ -373,6 +378,11 @@ struct IoDriver(Movable):
     var now_ok: Bool
     """They may be used: False once one outlived its submission (no kernel
     should let it; sends then wait as before)."""
+    var tick_at: Int
+    """When the earliest timeout entry pending in the ring fires (`_tick`), on
+    the worker's clock; 0 with none."""
+    var tick_ts: List[Int]
+    """The seconds and nanoseconds such an entry is given (read at submission)."""
 
     def __init__(out self):
         try:
@@ -408,6 +418,8 @@ struct IoDriver(Movable):
         self.tx_now = 0
         self.now_live = 0
         self.now_ok = True
+        self.tick_at = 0
+        self.tick_ts = List[Int](length=2, fill=0)
 
     def open(
         mut self,
@@ -807,22 +819,59 @@ struct IoDriver(Movable):
         sqe_op_flags(e, 1)  # POLLIN
         self.epoll_op = i + 1
 
-    def uring_wait(mut self, timeout_ns: Int, mut woken: List[WaitToken]):
+    def uring_wait(mut self, timeout_ns: Int, mut woken: List[WaitToken], due: Int = -1, now: Int = 0):
         """Sleep in the ring until a completion (the epoll poll's too) or
-        `timeout_ns` (< 0: no limit), then apply what completed."""
+        `timeout_ns` (< 0: no limit), then apply what completed.
+
+        `due`: the time `timeout_ns` runs out, on the worker's clock, if the
+        caller has it (and `now`, that clock at the turn's start). A timeout
+        of the wait's own is set up in the kernel and taken down around every
+        sleep; for a deadline more than _TICK_NS off, a timeout entry in the
+        ring wakes the worker instead (`_tick`), armed when the deadline
+        moves, not for every sleep."""
         var r = _ring_at(self.ring)
         r[].publish_buffers()
+        var nap = timeout_ns
+        var at = due
+        if self.tx_now > 0 and now > 0 and (at < 0 or at > now + _TICK_NS):
+            at = now + _TICK_NS  # never longer than that on the sends' count below
+        if at > 0 and (nap < 0 or nap > _TICK_NS):
+            nap = self._tick(at)
+        elif self.tx_now > 0 and (nap < 0 or nap > _TICK_NS):
+            nap = _TICK_NS
         # Sends that end within this call (`_tx_issue`) each post a completion
         # before it sleeps: one more than those, and than any not yet reaped,
         # is the first that is news.
-        var nap = timeout_ns
-        if self.tx_now > 0 and (nap < 0 or nap > _NOW_NAP_NS):
-            nap = _NOW_NAP_NS
         _ = r[].wait(1 + self.tx_now + r[].cq_ready(), nap)
         self.tx_now = 0
         self.uring_reap(woken)
         if self.now_live > 0:
             self._now_settle(woken)
+
+    @no_inline
+    def _tick(mut self, at: Int) -> Int:
+        """See that the worker wakes by `at`: -1 if a timeout entry in the ring
+        does (one pending that fires no later, or one queued now, to go with
+        the wait's own call), else the nanoseconds left, for the wait to time
+        out by itself (`at` is near after all, or no entry was free). Entries
+        are relative, so the kernel's clock needn't be the worker's. One the
+        deadline has moved ahead of still fires, and wakes the worker once
+        for nothing."""
+        if self.tick_at > 0 and self.tick_at <= at:
+            return -1
+        var left = at - monotonic_ns()
+        if left <= _TICK_NS // 2:
+            return max(left, 0)
+        var e = _ring_at(self.ring)[].sqe()
+        if e == 0:
+            return left
+        var i = self._op_new(_OP_TICK, 0)
+        self.ops[i].gen = at
+        self.tick_ts[0] = left // 1_000_000_000
+        self.tick_ts[1] = left % 1_000_000_000
+        sqe_set(e, OP_TIMEOUT, -1, Int(self.tick_ts.unsafe_ptr()), 1, self._op_data(i))
+        self.tick_at = at
+        return -1
 
     @no_inline
     def _now_settle(mut self, mut woken: List[WaitToken]):
@@ -1115,6 +1164,9 @@ struct IoDriver(Movable):
                 elif op.kind == _OP_SEND_NOW:
                     self.now_live -= 1
                     self._reap_send(i, op, res, woken)
+                elif op.kind == _OP_TICK:
+                    if self.tick_at == op.gen:
+                        self.tick_at = 0
                 elif op.kind == _OP_LINGER:
                     self._reap_linger(i, op.src, res)
                 elif op.kind == _OP_EPOLL:
@@ -1256,6 +1308,12 @@ struct IoDriver(Movable):
             # Then cancel what's in flight and let it finish before the
             # memory it reads or fills goes.
             self.tearing = True
+            # Timeout entries aren't waited for (not every kernel's cancel
+            # reaches them): the ring's end takes them.
+            for i in range(len(self.ops)):
+                if self.ops[i].kind == _OP_TICK:
+                    self._op_free(i)
+            self.tick_at = 0
             var e = self._sqe()
             if e != 0:
                 sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, 0)

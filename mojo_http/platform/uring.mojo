@@ -62,6 +62,7 @@ comptime SQ_TASKRUN = 1 << 2
 """In the submission ring's flags: deferred completions wait to be run."""
 comptime ENTER_EXT_ARG = 1 << 3
 comptime OP_POLL_ADD = 6
+comptime OP_TIMEOUT = 11
 comptime POLL_ADD_MULTI = 1 << 0
 """In a poll's len: multishot (a completion per wakeup, F_MORE while it
 lasts)."""

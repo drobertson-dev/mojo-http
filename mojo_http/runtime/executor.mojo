@@ -549,6 +549,9 @@ def current_executor() -> ExecPtr:
     return exec_at(addr)
 
 
+comptime _FAR_NS = 2_000_000_000
+"""A next timer further off than this is far: a worker about to sleep doesn't
+read the clock again for it (`run_executor`)."""
 comptime STALE_TIMER_SLACK = 1024
 """Stale timer entries tolerated before `_fire_timers` compacts the heap
 (it also waits until they are more than half of it: amortized O(1))."""
@@ -624,11 +627,17 @@ def run_executor(ex: ExecPtr) -> Bool:
                 break
             continue
         var timeout = -1
+        var due = -1
         if has_timers:
-            timeout = ex[].timers.next_deadline() - monotonic_ns()
-            if timeout < 0:
-                timeout = 0
-        if not _poll_io(ex, timeout, woken):
+            due = ex[].timers.next_deadline()
+            timeout = due - ex[]._now
+            if timeout <= _FAR_NS or not ex[].io.ring_waits():
+                # Soon: by the clock now. (Far off, the turn's own start will
+                # do: the ring wakes the worker for `due` itself, `uring_wait`.)
+                timeout = due - monotonic_ns()
+                if timeout < 0:
+                    timeout = 0
+        if not _poll_io(ex, timeout, woken, due):
             ex[].stalled = True
             break
     if ex[].io.ring > 0:
@@ -710,15 +719,17 @@ def _run_pre_poll(ex: ExecPtr):
     ex[].pre_poll_args.clear()
 
 
-def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
+def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int = -1) -> Bool:
     """Wait for I/O (or just the timeout) and wake tasks whose fd is ready,
     once the `before_poll` hooks have run. False when the poll itself failed
-    (errno recorded in `io_error`)."""
+    (errno recorded in `io_error`). `due`: when `timeout_ns` runs out, on the
+    executor's clock, if the caller has it (`uring_wait`)."""
     if len(ex[].pre_poll) > 0:
         _run_pre_poll(ex)
     var timeout = ex[].io.poll_timeout(timeout_ns)
     if ex[].io.ring_waits():
-        return _poll_ring(ex, timeout, woken)
+        # (A lingering send due sooner has its own, shorter timeout.)
+        return _poll_ring(ex, timeout, woken, due if timeout == timeout_ns else -1)
     if ex[].io.ring > 0:
         # io_uring: completions reaped and everything queued submitted in one
         # call; a completion that woke a task means the poll mustn't block.
@@ -740,7 +751,7 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
     return True
 
 
-def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool:
+def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int = -1) -> Bool:
     """`_poll_io` when the loop waits in the worker's io_uring ring
     (DEFER_TASKRUN): what's queued is submitted and what has completed
     applied; with nothing woken and time to wait, it sleeps in the ring,
@@ -751,7 +762,7 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken]) -> Bool
     # Not when the epoll poll already fired (reaped just now): its events
     # are waiting, and nothing would wake the sleep for them.
     if not busy and timeout_ns != 0 and not ex[].io.epoll_ready:
-        ex[].io.uring_wait(timeout_ns, woken)
+        ex[].io.uring_wait(timeout_ns, woken, due, ex[]._now)
     for tok in woken:
         _ = ex[].wake(tok, WAKE_NOTIFY)
     if not ex[].io.epoll_ready:

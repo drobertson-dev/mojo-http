@@ -725,6 +725,60 @@ def test_small_sends_to_a_peer_not_reading_arrive_whole() raises:
     assert_equal(code, 0)
 
 
+__async def nap_took(ms: Int) -> Int:
+    var t0 = now_ns()
+    _ = __await sleep_ms(ms)
+    return (now_ns() - t0) // 1_000_000
+
+
+__async def far_deadline_case() -> Int:
+    """A worker waiting in its ring, with a timer a few seconds off: it's a
+    timeout entry in the ring that wakes it then, not a timeout of the wait's
+    own (`IoDriver._tick`), while a nearer timer still is. 0, or which nap
+    took the wrong time; -100 if not on io_uring here."""
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var closed = Channel[Int].create(1)
+    var client = spawn(silent_client(l.local_port(), closed))
+    var a = __await l.accept()
+    if not a.ok():
+        return -2
+    var s = a.stream
+    var code = -100
+    if _uring_of(s):
+        code = 0
+        var far = spawn(nap_took(2300))
+        var near = spawn(nap_took(150))
+        var short = __await near^.join()
+        if short < 150 or short > 450:
+            code = 1
+        var long = __await far^.join()
+        if code == 0 and (long < 2300 or long > 2700):
+            code = 2
+        var again = spawn(nap_took(2100))  # with no entry pending now
+        var second = __await again^.join()
+        if code == 0 and (second < 2100 or second > 2500):
+            code = 3
+    s.close()
+    _ = closed.try_send(1)
+    _ = __await client^.join()
+    closed.free()
+    l.close()
+    return code
+
+
+def test_a_far_deadline_wakes_a_worker_waiting_in_its_ring() raises:
+    var rt = Runtime()
+    var code = rt.block_on(far_deadline_case())
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
 def test_connect_refused() raises:
     var rt = Runtime()
     assert_equal(rt.block_on(refused()), ECONNREFUSED)
