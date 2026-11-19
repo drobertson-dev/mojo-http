@@ -94,8 +94,11 @@ from .json import (
     K_DATE,
     K_DATETIME,
     K_INT_CHOICE,
+    K_TIME,
+    K_TIMEDELTA,
     K_UUID,
     JsonReader,
+    Unfiltered,
     bound_error,
     chars,
     choice_error,
@@ -111,9 +114,12 @@ from .json import (
     drop,
     encode,
     send_json,
+    send_json_as,
     error_json,
     kind,
     length_error,
+    list_length_error,
+    model_gap,
     pattern_error,
     parse_bool,
     parse_float,
@@ -146,9 +152,13 @@ from .types import (
     Date,
     DateTime,
     Invalid,
+    Time,
+    TimeDelta,
     UUID,
     date_from_text,
     datetime_from_text,
+    time_from_text,
+    timedelta_from_text,
     uuid_from_text,
 )
 from .schema import (
@@ -598,6 +608,13 @@ struct NoState(Copyable, Defaultable):
 
 trait _RouteMetadata(Deinitable, Movable):
     comptime Out: Movable & Deinitable
+    comptime ResponseModel: AnyType = Unfiltered
+    """FastAPI's `response_model`, when it is narrower than `Out`: the
+    response, and the document's schema, are this type's fields, each
+    taken from `Out`'s field of the same name (a model inside narrowed the
+    same way, in a List or an Optional too). What `Out` has beyond them
+    isn't sent. A field `Out` lacks stops the program when the route is
+    added."""
     comptime status: Int = 200
     comptime anonymous: Bool = False
     """Whether the route takes callers without credentials too: its
@@ -2068,6 +2085,8 @@ def _finish_async[R: _RouteMetadata](req: Request, res: Response, addr: Int, var
         return ERR_CANCELLED
     comptime if R.status == 204 or R.status == 304:
         _ = out^
+    elif reflect[R.ResponseModel].name() != reflect[Unfiltered].name():
+        send_json_as[R.ResponseModel, R.Out](res, out)
     else:
         send_json(res, out)
     return 0
@@ -2678,6 +2697,18 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
         if not uuid_from_text(raw, u, why):
             errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
         put(addr, u)
+    elif K == K_TIME:
+        var t = Time(0, 0)
+        var why = Invalid()
+        if not time_from_text(raw, t, why):
+            errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
+        put(addr, t)
+    elif K == K_TIMEDELTA:
+        var td = TimeDelta()
+        var why = Invalid()
+        if not timedelta_from_text(raw, td, why):
+            errors.append(invalid_error(why, _loc(where, name, index), quote(raw)))
+        put(addr, td)
     elif K == K_INT_CHOICE and conforms_to(T, IntChoice):
         # An integer's text ("2", "02", "2.0"), then one of the values.
         var n = 0
@@ -2707,7 +2738,46 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
             slot.unsafe_free()
             put(addr, lst^)
     else:
-        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, Date, DateTime, UUID, an Enum or OneOf, or an Optional or List of one"
+        comptime assert False, "mojo_http.api: a path, query or header input is a String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, an Enum or OneOf, or an Optional or List of one"
+
+
+def _is_list[V: AnyType]() -> Bool:
+    """Whether a query input takes every value of its name: a List, or an
+    Optional of one."""
+    comptime K = kind[V]()
+    comptime if K == K_LIST:
+        return True
+    elif K == K_OPTIONAL and conforms_to(V, Iterable):
+        return kind[V.IteratorType[ImmutAnyOrigin].Element]() == K_LIST
+    else:
+        return False
+
+
+def _list_bounds[FT: Checked](q: _Query, name: StringSpan, mut errors: List[String], before: Int):
+    """A query list's `min_length` and `max_length`, in items (an absent
+    Optional one has none to count). Past the most, that is the error,
+    whatever its items' (those since `before`); short of the least only
+    when every item was read (Pydantic's order)."""
+    var count = 0
+    var input = String("[")
+    for k in range(len(q.keys)):
+        if q.keys[k] == name:
+            if count > 0:
+                input += ","
+            input += quote(q.values[k])
+            count += 1
+    input += "]"
+    if count == 0:
+        return
+    comptime if FT.longest >= 0:
+        if count > FT.longest:
+            while len(errors) > before:
+                _ = errors.pop()
+            errors.append(list_length_error(False, FT.longest, count, _loc("query", name, -1), input))
+            return
+    comptime if FT.shortest >= 0:
+        if count < FT.shortest and len(errors) == before:
+            errors.append(list_length_error(True, FT.shortest, count, _loc("query", name, -1), input))
 
 
 def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String], addr: Int):
@@ -3045,8 +3115,13 @@ def _fill[T: AnyType](req: Request, res: Response, ctx: Int, base: Int) raises -
             elif FT.source == _QUERY and conforms_to(FT, Checked):
                 if not query:
                     query = _Query(req.query())
-                comptime if kind[V]() == K_LIST:
+                comptime if _is_list[V]():
+                    # Every value of the name (an Optional list too, None
+                    # when there is none), then the list's own bounds.
+                    var before = len(at_query)
                     _from_query[V](query.value(), name, at_query, va)
+                    comptime if FT.shortest >= 0 or FT.longest >= 0:
+                        _list_bounds[FT](query.value(), name, at_query, before)
                 else:
                     _input[FT, V](_last(query.value(), name), "query", name, at_query, va)
             elif FT.source == _HEADER and conforms_to(FT, Checked):
@@ -3465,6 +3540,11 @@ struct Api[S: Copyable & Deinitable = NoState](App):
                     var name = String(e.param_keys[k][byte = 5:])
                     if String("{", name, "}") not in path and String("{", name, ":") not in path:
                         abort(String("mojo_http.api: ", e.name, " (a dependency of ", reflect[R].base_name(), ") has a path input ", name, ", but ", path, " has no {", name, "}"))
+        comptime if reflect[R.ResponseModel].name() != reflect[Unfiltered].name():
+            var gap = String()
+            model_gap[R.ResponseModel, R.Out](gap)
+            if gap.byte_length() > 0:
+                abort(String("mojo_http.api: ", reflect[R].base_name(), "'s ResponseModel has a field ", gap, " that its Out has none of that name for"))
         var index = self.router.route_count()
         comptime if conforms_to(R, AsyncRoute) or _async_tree[R]() or _has_form[R]() or _async_cleanup[R]():
             self.router.route[_serve_async[R]](method, router_pattern(path))

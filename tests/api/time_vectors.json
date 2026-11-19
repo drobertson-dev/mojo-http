@@ -1,0 +1,3674 @@
+{
+"pydantic": "2.14.3",
+"vectors": [
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00",
+"ok": "00:00:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30",
+"ok": "09:30:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "23:59",
+"ok": "23:59:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:00",
+"ok": "12:00:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "23:59:59",
+"ok": "23:59:59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00:00.000000",
+"ok": "00:00:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.5",
+"ok": "12:00:01.500000"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.123456",
+"ok": "12:00:01.123456"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.1234567",
+"ok": "12:00:01.123456"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.123456789",
+"ok": "12:00:01.123456"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.1234567891",
+"ok": "12:00:01.123456"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01,5",
+"ok": "12:00:01.500000"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.000001",
+"ok": "12:00:01.000001"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:01.0000001",
+"ok": "12:00:01"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30Z",
+"ok": "09:30:00Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30z",
+"ok": "09:30:00Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15Z",
+"ok": "09:30:15Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+02:00",
+"ok": "09:30:15+02:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15-0530",
+"ok": "09:30:15-05:30"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+0000",
+"ok": "09:30:15Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15-00:00",
+"ok": "09:30:15Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30+01",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30+01:0",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+23:59",
+"ok": "09:30:15+23:59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+24:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, timezone offset must be less than 24 hours",
+"ctx": "timezone offset must be less than 24 hours"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+05:60",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, timezone minute value is outside expected range of 0-59",
+"ctx": "timezone minute value is outside expected range of 0-59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+0",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15−05:00",
+"ok": "09:30:15-05:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15 Z",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15Z ",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15Zx",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+05:00:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15.5+02:00",
+"ok": "09:30:15.500000+02:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15.5Z",
+"ok": "09:30:15.500000Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "24:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "24:00:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "25:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "23:60",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, minute value is outside expected range of 0-59",
+"ctx": "minute value is outside expected range of 0-59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "23:59:60",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, second value is outside expected range of 0-59",
+"ctx": "second value is outside expected range of 0-59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "9:30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:3",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "0930",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "093000",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09-30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:1",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:1x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:x0",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in minute",
+"ctx": "invalid character in minute"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "0x:30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "x9:30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": " 09:30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30 ",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone sign",
+"ctx": "invalid timezone sign"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "noon",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "T09:30",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "0",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "1",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "+1",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "-1",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "3600",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "86399",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "86400",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "86401",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "3600.5",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+"ctx": "invalid time separator, expected `:`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "1e3",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "１２:００",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:00:00.000000001",
+"ok": "12:00:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00:00Z",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00:00+00:00",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:34:56.789",
+"ok": "12:34:56.789000"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "12:34:56.7890",
+"ok": "12:34:56.789000"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "01:02:03.000004",
+"ok": "01:02:03.000004"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "23:59:59.9999999",
+"ok": "23:59:59.999999"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00:00.0000005",
+"ok": "00:00:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30+0100",
+"ok": "09:30:00+01:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30-01:00",
+"ok": "09:30:00-01:00"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+01:0x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+2:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone hour",
+"ctx": "invalid timezone hour"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15+002:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, invalid timezone minute",
+"ctx": "invalid timezone minute"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15.123+01:00x",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15,123Z",
+"ok": "09:30:15.123000Z"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15.Z",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "T",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "::",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:00:60",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, second value is outside expected range of 0-59",
+"ctx": "second value is outside expected range of 0-59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "00:60:00",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, minute value is outside expected range of 0-59",
+"ctx": "minute value is outside expected range of 0-59"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "24:00:00.000",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, hour value is outside expected range of 0-23",
+"ctx": "hour value is outside expected range of 0-23"
+},
+{
+"kind": "time",
+"mode": "text",
+"input": "09:30:15z",
+"ok": "09:30:15Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1",
+"ok": "00:00:01Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-1",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "59",
+"ok": "00:00:59Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "60",
+"ok": "00:01:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "3600",
+"ok": "01:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "3661",
+"ok": "01:01:01Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399",
+"ok": "23:59:59Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86400",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86401",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-86400",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1.5",
+"ok": "00:00:01.500000Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.5",
+"ok": "00:00:00.500000Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-0.5",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.000001",
+"ok": "00:00:00.000001Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.0000001",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.0000005",
+"ok": "00:00:00.000001Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.0000015",
+"ok": "00:00:00.000002Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1e3",
+"ok": "00:16:40Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1e10",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1e20",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-1e20",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399.9999996",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399.999999",
+"ok": "23:59:59.999999Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1700000000",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86400000000000",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1.7976931348623157e308",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-9223372036854775808",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "9223372036854775807",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "9223372036854775808",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "999999999",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399999913600",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399999913601",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399999913600.5",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-86399999913600",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-86399999913601",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399999999999",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86400000000000.0",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-0",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-0.0",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.0",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1.0",
+"ok": "00:00:01Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399.5",
+"ok": "23:59:59.500000Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399.9999994",
+"ok": "23:59:59.999999Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "86399.9999995",
+"ok": "23:59:59.999999Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.9999995",
+"ok": "00:00:01Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "0.9999994",
+"ok": "00:00:00.999999Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "2.5e-7",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1e-20",
+"ok": "00:00:00Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-1e-20",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-0.0000004",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "-0.0000005",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, time in seconds should be positive",
+"ctx": "time in seconds should be positive"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "1.9999995",
+"ok": "00:00:01.999999Z"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "123456.7890125",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "123456.7890124",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "8.64e13",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "8.6399999913600e13",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+"ctx": "numeric times may not exceed 86,399 seconds"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "true",
+"type": "time_type",
+"msg": "Input should be a valid time"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "false",
+"type": "time_type",
+"msg": "Input should be a valid time"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "null",
+"type": "time_type",
+"msg": "Input should be a valid time"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "[]",
+"type": "time_type",
+"msg": "Input should be a valid time"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "{}",
+"type": "time_type",
+"msg": "Input should be a valid time"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "\"09:30\"",
+"ok": "09:30:00"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "\"PT1H\"",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "time",
+"mode": "json",
+"input": "\"\"",
+"type": "time_parsing",
+"msg": "Input should be in a valid time format, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0S",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1S",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1M",
+"ok": "PT1M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1H",
+"ok": "PT1H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1W",
+"ok": "P7D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1M",
+"ok": "P30D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1Y",
+"ok": "P1Y"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1Y2M3W4DT5H6M7S",
+"ok": "P1Y85DT5H6M7S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT2H",
+"ok": "P1DT2H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT2H3M4S",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1H30M",
+"ok": "PT1H30M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT90M",
+"ok": "PT1H30M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT3600S",
+"ok": "PT1H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5S",
+"ok": "PT1.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.000001S",
+"ok": "PT0.000001S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.0000001S",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.123456789S",
+"ok": "PT1.123457S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1,5S",
+"ok": "PT1.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5H",
+"ok": "PT1H30M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5M",
+"ok": "PT1M30S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.5D",
+"ok": "P1DT12H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0.5W",
+"ok": "P3DT12H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.5Y",
+"ok": "P1Y182DT12H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-PT5M",
+"ok": "-PT5M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+PT5M",
+"ok": "PT5M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-P1D",
+"ok": "-P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-P1DT2H",
+"ok": "-P1DT2H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P-1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT-5M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "T1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "p1d",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "pt1h",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1H1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1S1M",
+"ok": "PT1M1S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1M1H",
+"ok": "PT1H1M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1W1D",
+"ok": "P8D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D1W",
+"ok": "P8D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1M1Y",
+"ok": "P1Y30D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P 1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D ",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": " P1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1Dx",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PxD",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.D",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P.5D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT.5S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT5.S",
+"ok": "PT5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1H2",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P999999999D",
+"ok": "P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1000000000D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P99999999999999999999D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT86400S",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT86399S",
+"ok": "PT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT59M60S",
+"ok": "PT1H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0D",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0Y0M0DT0H0M0S",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.5S",
+"ok": "PT0.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-PT0.5S",
+"ok": "-PT0.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT100H",
+"ok": "P4DT4H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1000000S",
+"ok": "P11DT13H46M40S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1M1D",
+"ok": "P31D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1Y1D",
+"ok": "P1Y1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2 days, 2:03:04",
+"ok": "P2DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 days 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "3 d 02:03:04",
+"ok": "P3DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "3d 02:03:04",
+"ok": "P3DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "3 days",
+"ok": "P3D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0 days, 0:00:00",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1 day, 23:59:59",
+"ok": "-P1DT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1 day, 2:03:04",
+"ok": "-P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "- 1 day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+1 day, 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day,2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day,  2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 Day, 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 DAYS",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 dayz",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, ",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04.5",
+"ok": "P1DT2H3M4.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04.123456",
+"ok": "P1DT2H3M4.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04.1234567",
+"ok": "P1DT2H3M4.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 25:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:60:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, minute value is outside expected range of 0-59",
+"ctx": "minute value is outside expected range of 0-59"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:60",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, second value is outside expected range of 0-59",
+"ctx": "second value is outside expected range of 0-59"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 week",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04",
+"ok": "PT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2:03:04",
+"ok": "PT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2:03",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03",
+"ok": "PT2H3M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0:00:01",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "00:00:00",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "23:59:59",
+"ok": "PT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "24:00:00",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "100:00:00",
+"ok": "P4DT4H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2:3:4",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in minute",
+"ctx": "invalid character in minute"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04.5",
+"ok": "PT2H3M4.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04.123456",
+"ok": "PT2H3M4.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04.1234567",
+"ok": "PT2H3M4.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-02:03:04",
+"ok": "-PT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+02:03:04",
+"ok": "PT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04Z",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:04+01:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:60:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, minute value is outside expected range of 0-59",
+"ctx": "minute value is outside expected range of 0-59"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "02:03:60",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, second value is outside expected range of 0-59",
+"ctx": "second value is outside expected range of 0-59"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "x",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "soon",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": " ",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1.5",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "3600",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "90",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1e3",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "１",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 02:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1, 2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day 1 day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04 x",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": ":12",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1:2:3:4",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in minute",
+"ctx": "invalid character in minute"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "999999999 days",
+"ok": "P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1000000000 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "999999999 days, 23:59:59.999999",
+"ok": "P2739726Y9DT23H59M59.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-999999999 days",
+"ok": "-P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1000000000 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-P",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+P",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-PT",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+PT",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1HT1M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, `t` character repeated in duration",
+"ctx": "`t` character repeated in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PTT1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, `t` character repeated in duration",
+"ctx": "`t` character repeated in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT1HT",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, `t` character repeated in duration",
+"ctx": "`t` character repeated in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.5DT1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity fraction invalid in duration",
+"ctx": "quantity fraction invalid in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5H30M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity fraction invalid in duration",
+"ctx": "quantity fraction invalid in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.5Y2D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity fraction invalid in duration",
+"ctx": "quantity fraction invalid in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5S1M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity fraction invalid in duration",
+"ctx": "quantity fraction invalid in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P4294967295D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P4294967296D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P5000000000D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT4294967295S",
+"ok": "P136Y70DT6H28M15S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT4294967296S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT99999999999S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT999999999999999999999S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P999999999DT23H59M59S",
+"ok": "P2739726Y9DT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P999999999DT24H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P999999999DT86400S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT86399999913600S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1Y1M1W1D",
+"ok": "P1Y38D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1H1H",
+"ok": "PT2H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D1D",
+"ok": "P2D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P00000001D",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.9999999S",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.9999995S",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT59.9999999S",
+"ok": "PT1M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0.0000001D",
+"ok": "PT0.00864S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1,5D",
+"ok": "P1DT12H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1.5.5D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1..5S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1D2",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DTS",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PTS",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PDT1S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1T1S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1.5",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P+1D",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1DT-1S",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1h",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1d",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1m",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in time part of duration",
+"ctx": "quantity invalid in time part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1w",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P1y",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, quantity invalid in date part of duration",
+"ctx": "quantity invalid in date part of duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "Pt1H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.1234565S",
+"ok": "PT0.123457S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.1234564S",
+"ok": "PT0.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.5M",
+"ok": "PT30S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT0.1H",
+"ok": "PT6M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0.1D",
+"ok": "PT2H24M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P0.001W",
+"ok": "PT10M4.8S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1193046H",
+"ok": "P136Y70DT6H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT1193047H",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT71582788M",
+"ok": "P136Y70DT6H28M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "PT71582789M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P11930464W",
+"ok": "P228803Y153D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P142857143W",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P142857142W",
+"ok": "P2739726Y4D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P2739726Y",
+"ok": "P2739726Y"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P2739727Y",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P33333333M",
+"ok": "P2739726Y"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "P33333334M",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 24:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 23:59:59",
+"ok": "P1DT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0 days, 25:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 100:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "25:00:00",
+"ok": "P1DT1H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2399999999:00:00",
+"ok": "P273972Y219DT23H"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2400000000:00:00",
+"ok": "P273972Y220D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "2400000001:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "99999999999:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "36000",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "123456",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12345:",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:3",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34x",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:5",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in second",
+"ctx": "invalid character in second"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:56.",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:56,5",
+"ok": "PT12H34M56.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:56.x",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:56 ",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "00:00",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0:00:00",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "000:00:00",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "d",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1dd",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d d",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d,2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day , 2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1  day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 days,",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 dAy",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 da",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 das",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d 2:03",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d 02:03",
+"ok": "P1DT2H3M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d 02:03:04.5",
+"ok": "P1DT2H3M4.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1.5 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1,5 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1 day",
+"ok": "-P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "+1 d",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "--1 day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "4294967295 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "4294967296 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "999999999999 days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, a numeric value in the duration is too large",
+"ctx": "a numeric value in the duration is too large"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, -2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, +2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "-1 day, -2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "5 days, 0:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "days",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": " 1 day",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day ",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day  ",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 0:00:00.0000001",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0:00:00.0000005",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0:00:00.0000015",
+"ok": "PT0.000001S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "00:00:00.9999999",
+"ok": "PT0.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1:00:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "00:00:00:",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, unexpected extra characters at the end of the input",
+"ctx": "unexpected extra characters at the end of the input"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 02:03",
+"ok": "P1DT2H3M"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04.",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, second fraction digits missing after `.`",
+"ctx": "second fraction digits missing after `.`"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day, 2:03:04,5",
+"ok": "P1DT2H3M4.5S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "999999999 days, 24:00:00",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 hours",
+"ctx": "durations may not exceed 999,999,999 hours"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12:34:56.1234567890123",
+"ok": "PT12H34M56.123456S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1234567",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "12345",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1234:",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "abcde",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "ab:cd",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d ",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d,",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1d, ",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 d,",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "d1",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid digit in duration",
+"ctx": "invalid digit in duration"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1D",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 DAY, 2:03:04",
+"ok": "P1DT2H3M4S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 Days",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 dayS",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 dAyS, 2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "0d",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "00 days",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "007 days",
+"ok": "P7D"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1 day,\t2:03:04",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, invalid character in hour",
+"ctx": "invalid character in hour"
+},
+{
+"kind": "timedelta",
+"mode": "text",
+"input": "1\tday",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+"ctx": "\"day\" identifier in duration not correctly formatted"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-1",
+"ok": "-PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "59",
+"ok": "PT59S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "60",
+"ok": "PT1M"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "3600",
+"ok": "PT1H"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "3661",
+"ok": "PT1H1M1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399",
+"ok": "PT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86400",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86401",
+"ok": "P1DT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-86400",
+"ok": "-P1D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1.5",
+"ok": "PT1.5S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.5",
+"ok": "PT0.5S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-0.5",
+"ok": "-PT0.5S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.000001",
+"ok": "PT0.000001S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.0000001",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.0000005",
+"ok": "PT0.000001S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.0000015",
+"ok": "PT0.000002S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1e3",
+"ok": "PT16M40S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1e10",
+"ok": "P317Y35DT17H46M40S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1e20",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-1e20",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399.9999996",
+"ok": "P1D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399.999999",
+"ok": "PT23H59M59.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1700000000",
+"ok": "P53Y330DT22H13M20S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86400000000000",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1.7976931348623157e308",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-9223372036854775808",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "9223372036854775807",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "9223372036854775808",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "999999999",
+"ok": "P31Y259DT1H46M39S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399999913600",
+"ok": "P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399999913601",
+"ok": "P2739726Y9DT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399999913600.5",
+"ok": "P2739726Y9DT0.5S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-86399999913600",
+"ok": "-P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-86399999913601",
+"type": "crash",
+"msg": "days=-1000000000; must have magnitude <= 999999999"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399999999999",
+"ok": "P2739726Y9DT23H59M59S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86400000000000.0",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-0",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-0.0",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.0",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1.0",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399.5",
+"ok": "PT23H59M59.5S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399.9999994",
+"ok": "PT23H59M59.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "86399.9999995",
+"ok": "PT23H59M59.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.9999995",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "0.9999994",
+"ok": "PT0.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "2.5e-7",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1e-20",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-1e-20",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-0.0000004",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "-0.0000005",
+"ok": "-PT0.000001S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "1.9999995",
+"ok": "PT1.999999S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "123456.7890125",
+"ok": "P1DT10H17M36.789012S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "123456.7890124",
+"ok": "P1DT10H17M36.789012S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "8.64e13",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+"ctx": "durations may not exceed 999,999,999 days"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "8.6399999913600e13",
+"ok": "P2739726Y9D"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "true",
+"ok": "PT1S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "false",
+"ok": "PT0S"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "null",
+"type": "time_delta_type",
+"msg": "Input should be a valid timedelta"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "[]",
+"type": "time_delta_type",
+"msg": "Input should be a valid timedelta"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "{}",
+"type": "time_delta_type",
+"msg": "Input should be a valid timedelta"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "\"09:30\"",
+"ok": "PT9H30M"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "\"PT1H\"",
+"ok": "PT1H"
+},
+{
+"kind": "timedelta",
+"mode": "json",
+"input": "\"\"",
+"type": "time_delta_parsing",
+"msg": "Input should be a valid timedelta, input is too short",
+"ctx": "input is too short"
+}
+]
+}

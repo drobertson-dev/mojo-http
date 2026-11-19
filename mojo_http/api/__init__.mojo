@@ -41,7 +41,7 @@ from .api import (
     State,
     UploadFile,
 )
-from .json import Flatten, JsonWritable, RawJson, encode_bytes, encode_fields_bytes, from_json, send_json, to_json
+from .json import Flatten, JsonWritable, RawJson, encode_as, encode_bytes, encode_fields_bytes, from_json, send_json, send_json_as, to_json
 from .security import (
     APIKeyCookie,
     APIKeyHeader,
@@ -58,4 +58,4 @@ from .security import (
     Scope,
     ScopeDecl,
 )
-from .types import Date, DateTime, UUID
+from .types import Date, DateTime, Time, TimeDelta, UUID

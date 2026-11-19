@@ -150,6 +150,10 @@ else
     failed=$((failed + 1))
 fi
 
+# The models suite (in the loop below): tests/api/models_server.mojo against
+# FastAPI's answers for tests/api/fastapi_models_app.py (a list's length,
+# times and timedeltas, a response model narrower than the value returned).
+#
 # The dependencies, auth, cleanup and overrides suites: tests/api/deps_server.mojo,
 # tests/api/auth_server.mojo and tests/api/cleanup_server.mojo against
 # FastAPI's answers for tests/api/fastapi_deps_app.py (dependencies with
@@ -160,7 +164,7 @@ fi
 # tests/api/fastapi_overrides_app.py (dependency overrides); live with
 # REFERENCE=1.
 n=6
-for suite in deps auth cleanup overrides bodies routers; do
+for suite in deps auth cleanup overrides bodies routers models; do
     # shellcheck disable=SC2086
     if mojo build -I . $FLAGS tests/api/${suite}_server.mojo -o "$CONF/${suite}_server" >"$LOGS/$suite-build.log" 2>&1; then
         perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
@@ -195,11 +199,12 @@ for suite in deps auth cleanup overrides bodies routers; do
 done
 
 # tools/openapi_to_mojo.py: servers generated from FastAPI's documents, of
-# the items app and of the inputs app.
-for suite in items inputs; do
+# the items app, of the inputs app and of the models app.
+for suite in items inputs models; do
     GEN=$CONF/generated_$suite
     DOC=tests/api/fastapi_expected.json
     [ "$suite" = inputs ] && DOC=tests/api/fastapi_inputs_expected.json
+    [ "$suite" = models ] && DOC=tests/api/fastapi_models_expected.json
     if python3 -I tools/openapi_to_mojo.py "$DOC" -o "$GEN.mojo" >"$LOGS/codegen-$suite.log" 2>&1 &&
         mojo build -I . $FLAGS "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen-$suite.log" 2>&1; then
         perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
@@ -220,7 +225,7 @@ for suite in items inputs; do
         failed=$((failed + 1))
     fi
 done
-for log in api-server inputs-server deps-server auth-server cleanup-server overrides-server bodies-server routers-server; do
+for log in api-server inputs-server deps-server auth-server cleanup-server overrides-server bodies-server routers-server models-server; do
     if grep -q "AddressSanitizer\|Assertion\|ABORT" "$LOGS/$log.log" 2>/dev/null; then
         echo "FAIL $log.log:"
         grep -m 5 "ERROR\|SUMMARY\|Assertion" "$LOGS/$log.log" | sed 's/^/       /'

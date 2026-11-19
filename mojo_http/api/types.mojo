@@ -1,5 +1,6 @@
-"""Pydantic's `date`, `datetime` and `UUID`: `Date`, `DateTime` and `UUID`,
-read as Pydantic reads them and written as it writes them.
+"""Pydantic's `date`, `datetime`, `time`, `timedelta` and `UUID`: `Date`,
+`DateTime`, `Time`, `TimeDelta` and `UUID`, read as Pydantic reads them and
+written as it writes them.
 
 How Pydantic reads them (pydantic-core over the speedate crate):
 - **A date:** `YYYY-MM-DD`, or an integer Unix timestamp at a midnight (in
@@ -9,12 +10,20 @@ How Pydantic reads them (pydantic-core over the speedate crate):
   seconds and fraction optional, `Z` or an offset), or a Unix timestamp,
   integer or not. Otherwise it is read as a date, at midnight; its error is
   the date's.
+- **A time:** `HH:MM`, seconds and their fraction optional, `Z` or an
+  offset; or a number of seconds since midnight (below 86,400; then UTC).
+- **A timedelta:** ISO 8601 (`P1DT2H3M4.5S`, a sign in front; a year is 365
+  days and a month 30), `D days, H:MM:SS` as Python prints one, a clock
+  alone (`H:MM[:SS[.ffffff]]`, any number of hours), or a number of
+  seconds. Up to 999,999,999 days. Written in ISO 8601, as Pydantic does
+  (`P1Y2DT3H4M5.5S`, years of 365 days).
 - **A UUID:** 32 hex digits, or the hyphenated form, bare, in braces or
   after `urn:uuid:`, in any case. Written lowercase and hyphenated.
 
 The parsers below follow speedate's (its `Date::parse_bytes`,
-`DateTime::parse_bytes_with_config`, `Time::parse_bytes_offset`), and the
-error messages are its own; tests/api/datetime_vectors.json holds
+`DateTime::parse_bytes_with_config`, `Time::parse_bytes_offset`,
+`Duration::parse_bytes`), and the error messages are its own;
+tests/api/datetime_vectors.json and tests/api/time_vectors.json hold
 Pydantic 2.14's answers for them."""
 
 from std.math import floor
@@ -84,27 +93,106 @@ struct DateTime(Copyable, Equatable, ImplicitlyCopyable, Writable):
         """As Pydantic writes one: `2024-01-15T10:20:30`, with `.ffffff`
         when there are microseconds, and `Z` or `+HH:MM` when aware."""
         w.write(self.date(), "T")
-        _digits(w, self.hour, 2)
-        w.write(":")
-        _digits(w, self.minute, 2)
-        w.write(":")
-        _digits(w, self.second, 2)
-        if self.microsecond != 0:
-            w.write(".")
-            _digits(w, self.microsecond, 6)
-        if self.aware:
-            if self.utc_offset == 0:
-                w.write("Z")
-            else:
-                var off = self.utc_offset
-                w.write("-" if off < 0 else "+")
-                off = -off if off < 0 else off
-                _digits(w, off // 3600, 2)
-                w.write(":")
-                _digits(w, (off % 3600) // 60, 2)
-                if off % 60 != 0:
-                    w.write(":")
-                    _digits(w, off % 60, 2)
+        _clock(w, self.hour, self.minute, self.second, self.microsecond, self.aware, self.utc_offset)
+
+
+@fieldwise_init
+struct Time(Copyable, Equatable, ImplicitlyCopyable, Writable):
+    """A time of day, as Python's `time`: naive, or aware with a UTC offset
+    in seconds east. One read from a number of seconds is UTC."""
+
+    var hour: Int
+    var minute: Int
+    var second: Int
+    var microsecond: Int
+    var utc_offset: Int
+    var aware: Bool
+
+    def __init__(out self, hour: Int, minute: Int, second: Int = 0, microsecond: Int = 0):
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.microsecond = microsecond
+        self.utc_offset = 0
+        self.aware = False
+
+    def write_to(self, mut w: Some[Writer]):
+        """As Pydantic writes one: `09:30:00`, with `.ffffff` when there are
+        microseconds, and `Z` or `+HH:MM` when aware."""
+        _clock(w, self.hour, self.minute, self.second, self.microsecond, self.aware, self.utc_offset)
+
+
+@fieldwise_init
+struct TimeDelta(Copyable, Equatable, ImplicitlyCopyable, Writable):
+    """A duration, as Python's `timedelta`, kept as a sign and a size:
+    `days`, `seconds` (below 86,400) and `microseconds` (below a million)
+    are never negative, and `negative` says which way it runs. (Python
+    keeps `-PT5M` as -1 day and 86,100 seconds; this is the form Pydantic
+    writes.) Up to 999,999,999 days."""
+
+    var days: Int
+    var seconds: Int
+    var microseconds: Int
+    var negative: Bool
+
+    def __init__(out self, days: Int = 0, seconds: Int = 0, microseconds: Int = 0):
+        """A duration of whole parts, any of them past its unit's size or
+        negative (`TimeDelta(seconds=-90)`), as `timedelta(...)`'s."""
+        var micro = microseconds % 1_000_000
+        var sec = seconds + (microseconds - micro) // 1_000_000
+        var rest = sec % 86_400
+        var day = days + (sec - rest) // 86_400
+        # Python's form (day any sign, the rest positive), then as a size.
+        self.negative = day < 0
+        if day < 0:
+            var total = rest * 1_000_000 + micro
+            day = -day
+            if total > 0:
+                day -= 1
+                total = 86_400_000_000 - total
+            rest = total // 1_000_000
+            micro = total % 1_000_000
+        self.days = day
+        self.seconds = rest
+        self.microseconds = micro
+
+    def total_seconds(self) -> Float64:
+        var t = Float64(self.days) * 86_400.0 + Float64(self.seconds) + Float64(self.microseconds) / 1_000_000.0
+        return -t if self.negative else t
+
+    def write_to(self, mut w: Some[Writer]):
+        """As Pydantic writes one, in ISO 8601: `P1Y2DT3H4M5.5S` (a year is
+        365 days), `-PT5M`, `PT0S`."""
+        if self.days == 0 and self.seconds == 0 and self.microseconds == 0:
+            w.write("PT0S")
+            return
+        if self.negative:
+            w.write("-")
+        w.write("P")
+        if self.days >= 365:
+            w.write(self.days // 365, "Y")
+        if self.days % 365 != 0:
+            w.write(self.days % 365, "D")
+        if self.seconds == 0 and self.microseconds == 0:
+            return
+        w.write("T")
+        if self.seconds >= 3600:
+            w.write(self.seconds // 3600, "H")
+        if (self.seconds % 3600) // 60 != 0:
+            w.write((self.seconds % 3600) // 60, "M")
+        var sec = self.seconds % 60
+        if sec != 0 or self.microseconds != 0:
+            w.write(sec)
+            if self.microseconds != 0:
+                # The fraction, without its trailing zeros.
+                var us = self.microseconds
+                var width = 6
+                while us % 10 == 0:
+                    us //= 10
+                    width -= 1
+                w.write(".")
+                _digits(w, us, width)
+            w.write("S")
 
 
 @fieldwise_init
@@ -120,6 +208,31 @@ struct UUID(Copyable, Equatable, ImplicitlyCopyable, Writable):
         _hex(hex, self.hi, 16)
         _hex(hex, self.lo, 16)
         w.write(hex[byte=0:8], "-", hex[byte=8:12], "-", hex[byte=12:16], "-", hex[byte=16:20], "-", hex[byte=20:32])
+
+
+def _clock(mut w: Some[Writer], hour: Int, minute: Int, second: Int, microsecond: Int, aware: Bool, utc_offset: Int):
+    """`HH:MM:SS[.ffffff]`, then `Z` or `+HH:MM[:SS]` when aware."""
+    _digits(w, hour, 2)
+    w.write(":")
+    _digits(w, minute, 2)
+    w.write(":")
+    _digits(w, second, 2)
+    if microsecond != 0:
+        w.write(".")
+        _digits(w, microsecond, 6)
+    if aware:
+        if utc_offset == 0:
+            w.write("Z")
+        else:
+            var off = utc_offset
+            w.write("-" if off < 0 else "+")
+            off = -off if off < 0 else off
+            _digits(w, off // 3600, 2)
+            w.write(":")
+            _digits(w, (off % 3600) // 60, 2)
+            if off % 60 != 0:
+                w.write(":")
+                _digits(w, off % 60, 2)
 
 
 def _digits(mut w: Some[Writer], v: Int, width: Int):
@@ -169,6 +282,16 @@ comptime _FRACTION_MISSING = 23
 comptime _TOO_SMALL = 24
 comptime _TOO_LARGE = 25
 comptime _TIME_TOO_LARGE = 26
+comptime _TIME_NEGATIVE = 27
+comptime _D_NUMBER = 28
+comptime _D_T_REPEATED = 29
+comptime _D_FRACTION = 30
+comptime _D_TIME_UNIT = 31
+comptime _D_DATE_UNIT = 32
+comptime _D_DAYS = 33
+comptime _D_VALUE = 34
+comptime _D_HOURS = 35
+comptime _D_TOO_LARGE = 36
 
 
 def _message(code: Int) -> StaticString:
@@ -225,6 +348,26 @@ def _message(code: Int) -> StaticString:
         return "dates after 9999 are not supported as unix timestamps"
     if code == _TIME_TOO_LARGE:
         return "numeric times may not exceed 86,399 seconds"
+    if code == _TIME_NEGATIVE:
+        return "time in seconds should be positive"
+    if code == _D_NUMBER:
+        return "invalid digit in duration"
+    if code == _D_T_REPEATED:
+        return "`t` character repeated in duration"
+    if code == _D_FRACTION:
+        return "quantity fraction invalid in duration"
+    if code == _D_TIME_UNIT:
+        return "quantity invalid in time part of duration"
+    if code == _D_DATE_UNIT:
+        return "quantity invalid in date part of duration"
+    if code == _D_DAYS:
+        return '"day" identifier in duration not correctly formatted'
+    if code == _D_VALUE:
+        return "a numeric value in the duration is too large"
+    if code == _D_HOURS:
+        return "durations may not exceed 999,999,999 hours"
+    if code == _D_TOO_LARGE:
+        return "durations may not exceed 999,999,999 days"
     return ""
 
 
@@ -669,6 +812,14 @@ struct Invalid(Copyable):
             return String("Input should be a valid datetime or date, ", self.detail)
         if self.type == "datetime_type":
             return "Input should be a valid datetime"
+        if self.type == "time_parsing":
+            return String("Input should be in a valid time format, ", self.detail)
+        if self.type == "time_type":
+            return "Input should be a valid time"
+        if self.type == "time_delta_parsing":
+            return String("Input should be a valid timedelta, ", self.detail)
+        if self.type == "time_delta_type":
+            return "Input should be a valid timedelta"
         if self.type == "uuid_parsing":
             return String("Input should be a valid UUID, ", self.detail)
         return "UUID input should be a string, bytes or UUID object"
@@ -780,6 +931,384 @@ def datetime_from_float(ts: Float64, mut dt: DateTime, mut why: Invalid) -> Bool
     if dt.year == 0:
         why.set("datetime_parsing", _YEAR_0)
         return False
+    return True
+
+
+# ------------------------------------------------------- times of day
+
+
+def _round_half_away(x: Float64) -> Int:
+    """A non-negative x to the nearest integer, a half going up (Rust's
+    `f64::round`, which speedate uses)."""
+    var whole = floor(x)
+    var r = Int(whole)
+    if x - whole >= 0.5:
+        r += 1
+    return r
+
+
+def time_from_text(text: StringSpan, mut t: Time, mut why: Invalid) -> Bool:
+    """A time from text (a query parameter, a JSON string):
+    `HH:MM[:SS[.ffffff]]`, then `Z` or an offset."""
+    var dt = DateTime(1970, 1, 1)
+    var code = _time_text(text.as_bytes(), 0, dt)
+    if code != _OK:
+        why.set("time_parsing", _message(code))
+        return False
+    t = Time(dt.hour, dt.minute, dt.second, dt.microsecond, dt.utc_offset, dt.aware)
+    return True
+
+
+def time_from_int(seconds: Int, mut t: Time, mut why: Invalid) -> Bool:
+    """A JSON integer: seconds since midnight, UTC."""
+    if seconds < 0:
+        why.set("time_parsing", _message(_TIME_NEGATIVE))
+        return False
+    if seconds > 86_399:
+        why.set("time_parsing", _message(_TIME_TOO_LARGE))
+        return False
+    t = Time(seconds // 3600, (seconds % 3600) // 60, seconds % 60, 0, 0, True)
+    return True
+
+
+def time_past_64_bits(negative: Bool, mut why: Invalid):
+    why.set("time_parsing", _message(_TIME_NEGATIVE if negative else _TIME_TOO_LARGE))
+
+
+def time_from_float(seconds: Float64, mut t: Time, mut why: Invalid) -> Bool:
+    """A JSON number with a fraction or an exponent: seconds since
+    midnight, to the microsecond, UTC."""
+    if seconds < 0.0:
+        why.set("time_parsing", _message(_TIME_NEGATIVE))
+        return False
+    if not (seconds < 86_400.0):
+        why.set("time_parsing", _message(_TIME_TOO_LARGE))
+        return False
+    var whole = Int(floor(seconds))
+    var micro = _round_half_away((seconds - floor(seconds)) * 1_000_000.0)
+    if micro >= 1_000_000:
+        whole += 1
+        micro -= 1_000_000
+    if whole > 86_399:
+        why.set("time_parsing", _message(_TIME_TOO_LARGE))
+        return False
+    t = Time(whole // 3600, (whole % 3600) // 60, whole % 60, micro, 0, True)
+    return True
+
+
+# ---------------------------------------------------------- durations
+
+comptime _U32_MAX = 4_294_967_295
+comptime _MAX_DAYS = 999_999_999
+comptime _CLOCK_HOURS = 2_400_000_000
+"""The most hours a clock alone may say (speedate's limit)."""
+
+
+def _d_number(b: Span[Byte, _], mut pos: Int, mut value: Int) -> Int:
+    """Digits from `pos` (at least one), as a 32-bit number."""
+    var start = pos
+    var v = 0
+    while True:
+        var c = _digit(b, pos)
+        if c < 0:
+            break
+        if v <= _U32_MAX:
+            v = v * 10 + c
+        pos += 1
+    if pos == start:
+        return _D_NUMBER
+    if v > _U32_MAX:
+        return _D_VALUE
+    value = v
+    return _OK
+
+
+def _d_iso(b: Span[Byte, _], start: Int, mut day: Int, mut second: Int, mut micro: Int) -> Int:
+    """What follows `P`: quantities with their units, a `T` before those of
+    the clock; only the last may have a fraction."""
+    var pos = start
+    var got_t = False
+    var last_fraction = False
+    var quantities = 0
+    while pos < len(b):
+        if b[pos] == 0x54:  # 'T'
+            if got_t:
+                return _D_T_REPEATED
+            got_t = True
+            pos += 1
+            continue
+        var value = 0
+        var code = _d_number(b, pos, value)
+        if code != _OK:
+            return code
+        var has_fraction = False
+        var fraction = 0.0
+        var sep = _at(b, pos)
+        if sep == 0x2E or sep == 0x2C:
+            has_fraction = True
+            var decimal = 0.0
+            var denominator = 1.0
+            pos += 1
+            while True:
+                var c = _digit(b, pos)
+                if c < 0:
+                    break
+                decimal = decimal * 10.0 + Float64(c)
+                denominator *= 10.0
+                pos += 1
+            fraction = decimal / denominator
+        if last_fraction:
+            return _D_FRACTION
+        last_fraction = has_fraction
+        var unit = _at(b, pos)
+        if got_t:
+            var mult: Int
+            if unit == 0x48:  # 'H'
+                mult = 3600
+            elif unit == 0x4D:  # 'M'
+                mult = 60
+            elif unit == 0x53:  # 'S'
+                mult = 1
+            else:
+                return _D_TIME_UNIT
+            if mult * value > _U32_MAX:
+                return _D_VALUE
+            second += mult * value
+            if has_fraction:
+                var extra = fraction * Float64(mult)
+                var whole = floor(extra)
+                second += Int(whole)
+                micro += _round_half_away((extra - whole) * 1_000_000.0)
+            if second > _U32_MAX or micro > _U32_MAX:
+                return _D_VALUE
+        else:
+            var mult: Int
+            if unit == 0x59:  # 'Y'
+                mult = 365
+            elif unit == 0x4D:  # 'M'
+                mult = 30
+            elif unit == 0x57:  # 'W'
+                mult = 7
+            elif unit == 0x44:  # 'D'
+                mult = 1
+            else:
+                return _D_DATE_UNIT
+            if mult * value > _U32_MAX:
+                return _D_VALUE
+            day += mult * value
+            if has_fraction:
+                var extra_days = fraction * Float64(mult)
+                var whole_days = floor(extra_days)
+                day += Int(whole_days)
+                var extra = (extra_days - whole_days) * 86_400.0
+                var whole = floor(extra)
+                second += Int(whole)
+                micro += _round_half_away((extra - whole) * 1_000_000.0)
+            if day > _U32_MAX or second > _U32_MAX or micro > _U32_MAX:
+                return _D_VALUE
+        quantities += 1
+        pos += 1
+    if quantities == 0:
+        return _TOO_SHORT
+    return _OK
+
+
+def _d_clock(b: Span[Byte, _], at: Int, most_hours: Int, mut day: Int, mut second: Int, mut micro: Int) -> Int:
+    """`H:MM[:SS[.ffffff]]` from `at` to the end, the hours any number of
+    digits up to `most_hours` (a day's 23 after a count of days)."""
+    if len(b) - at < 5:
+        return _TOO_SHORT
+    var pos = at
+    var hour = 0
+    var over = False
+    while True:
+        var c = _at(b, pos)
+        if c == 0x3A:
+            break
+        if c < 0x30 or c > 0x39:
+            return _HOUR
+        if hour <= most_hours:
+            hour = hour * 10 + (c - 0x30)
+        else:
+            over = True
+        pos += 1
+    if pos == at:
+        return _HOUR
+    if over or hour > most_hours:
+        return _D_HOURS
+    if len(b) - pos < 3:
+        return _TOO_SHORT
+    var m1 = _digit(b, pos + 1)
+    var m2 = _digit(b, pos + 2)
+    if m1 < 0 or m2 < 0:
+        return _MINUTE
+    var minute = m1 * 10 + m2
+    if minute > 59:
+        return _RANGE_MINUTE
+    pos += 3
+    var sec = 0
+    var us = 0
+    if _at(b, pos) == 0x3A:
+        var s1 = _digit(b, pos + 1)
+        if s1 < 0:
+            return _SECOND
+        var s2 = _digit(b, pos + 2)
+        if s2 < 0:
+            return _SECOND
+        sec = s1 * 10 + s2
+        if sec > 59:
+            return _RANGE_SECOND
+        pos += 3
+        var sep = _at(b, pos)
+        if sep == 0x2E or sep == 0x2C:
+            pos += 1
+            var i = 0
+            while True:
+                var c = _digit(b, pos + i)
+                if c < 0:
+                    break
+                if i < 6:
+                    us = us * 10 + c
+                i += 1
+            if i == 0:
+                return _FRACTION_MISSING
+            var k = i
+            while k < 6:
+                us *= 10
+                k += 1
+            pos += i
+    if len(b) > pos:
+        return _EXTRA
+    day += hour // 24
+    second += (hour % 24) * 3600 + minute * 60 + sec
+    micro += us
+    return _OK
+
+
+def _d_days(b: Span[Byte, _], start: Int, mut day: Int, mut second: Int, mut micro: Int) -> Int:
+    """`N d`, `N day[s]` (`D`, `DAY[S]`, `Day[s]`), a space allowed before
+    the word, then `,` and a space, each optional, and a clock."""
+    var pos = start
+    var value = 0
+    var code = _d_number(b, pos, value)
+    if code != _OK:
+        return code
+    if _at(b, pos) == 0x20:
+        pos += 1
+    var c = _at(b, pos)
+    if c != 0x64 and c != 0x44:  # 'd', 'D'
+        return _D_DAYS
+    pos += 1
+    var next = _at(b, pos)
+    if next == 0x61:  # "ay", then "s"
+        if _at(b, pos + 1) != 0x79:
+            return _D_DAYS
+        pos += 2
+        if _at(b, pos) == 0x73:
+            pos += 1
+    elif next == 0x41:  # "AY", then "S"
+        if _at(b, pos + 1) != 0x59:
+            return _D_DAYS
+        pos += 2
+        if _at(b, pos) == 0x53:
+            pos += 1
+    if _at(b, pos) == 0x2C:
+        pos += 1
+    if _at(b, pos) == 0x20:
+        pos += 1
+    day = value
+    if pos >= len(b):
+        return _OK
+    return _d_clock(b, pos, 23, day, second, micro)
+
+
+def _d_settle(negative: Bool, day_in: Int, second_in: Int, micro_in: Int, mut d: TimeDelta) -> Int:
+    """Seconds and microseconds carried up; no more than 999,999,999
+    days."""
+    var second = second_in + micro_in // 1_000_000
+    var micro = micro_in % 1_000_000
+    var day = day_in + second // 86_400
+    second = second % 86_400
+    if day > _MAX_DAYS:
+        return _D_TOO_LARGE
+    d = TimeDelta(day, second, micro, negative and (day != 0 or second != 0 or micro != 0))
+    return _OK
+
+
+def _duration_text(b: Span[Byte, _], mut d: TimeDelta) -> Int:
+    """speedate's `Duration::parse_bytes`."""
+    if len(b) == 0:
+        return _TOO_SHORT
+    var negative = b[0] == 0x2D
+    var offset = 1 if (negative or b[0] == 0x2B) else 0
+    var day = 0
+    var second = 0
+    var micro = 0
+    var code: Int
+    if _at(b, offset) == 0x50:  # 'P'
+        code = _d_iso(b, offset + 1, day, second, micro)
+    else:
+        var days_form = len(b) < 5
+        for c in b:
+            if c == 0x64 or c == 0x44:
+                days_form = True
+        if days_form:
+            code = _d_days(b, offset, day, second, micro)
+        else:
+            code = _d_clock(b, offset, _CLOCK_HOURS, day, second, micro)
+    if code != _OK:
+        return code
+    return _d_settle(negative, day, second, micro, d)
+
+
+def timedelta_from_text(text: StringSpan, mut d: TimeDelta, mut why: Invalid) -> Bool:
+    """A timedelta from text (a query parameter, a JSON string): ISO 8601,
+    `D days, H:MM:SS`, or a clock alone."""
+    var code = _duration_text(text.as_bytes(), d)
+    if code != _OK:
+        why.set("time_delta_parsing", _message(code))
+        return False
+    return True
+
+
+comptime _MOST_SECONDS = 86_399_999_913_600
+"""999,999,999 days, in seconds."""
+
+
+def timedelta_from_int(seconds: Int, mut d: TimeDelta, mut why: Invalid) -> Bool:
+    """A JSON integer: that many seconds. (Past 999,999,999 days Python's
+    own range ends, a second sooner going back than forward, as its
+    `timedelta` keeps a negative one.)"""
+    var negative = seconds < 0
+    if seconds == Int.MIN or (negative and -seconds > _MOST_SECONDS) or seconds >= _MOST_SECONDS + 86_400:
+        why.set("time_delta_parsing", _message(_D_TOO_LARGE))
+        return False
+    var size = -seconds if negative else seconds
+    d = TimeDelta(size // 86_400, size % 86_400, 0, negative)
+    return True
+
+
+def timedelta_past_64_bits(mut why: Invalid):
+    why.set("time_delta_parsing", _message(_D_TOO_LARGE))
+
+
+def timedelta_from_float(seconds: Float64, mut d: TimeDelta, mut why: Invalid) -> Bool:
+    """A JSON number with a fraction or an exponent: seconds, to the
+    microsecond."""
+    var negative = seconds < 0.0
+    var size = -seconds if negative else seconds
+    if not (size < Float64(_MOST_SECONDS + 86_400)):
+        why.set("time_delta_parsing", _message(_D_TOO_LARGE))
+        return False
+    var whole = Int(floor(size))
+    var micro = _round_half_away((size - floor(size)) * 1_000_000.0)
+    if micro >= 1_000_000:
+        whole += 1
+        micro -= 1_000_000
+    if whole >= _MOST_SECONDS + 86_400 or (negative and (whole > _MOST_SECONDS or (whole == _MOST_SECONDS and micro > 0))):
+        why.set("time_delta_parsing", _message(_D_TOO_LARGE))
+        return False
+    d = TimeDelta(whole // 86_400, whole % 86_400, micro, negative and (whole != 0 or micro != 0))
     return True
 
 

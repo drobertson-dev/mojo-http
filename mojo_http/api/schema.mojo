@@ -20,6 +20,8 @@ from .json import (
     K_NONE,
     K_OPTIONAL,
     K_STRING,
+    K_TIME,
+    K_TIMEDELTA,
     K_UUID,
     kind,
     parse_bool,
@@ -149,6 +151,11 @@ def constraint_keys[FT: Checked, V: AnyType]() -> String:
             if why.byte_length() > 0:
                 abort(String("mojo_http.api: the pattern \"", FT.matching, "\" is refused, as Pydantic refuses it: ", why))
             out += String(',"pattern":', quote(FT.matching))
+    elif K == K_LIST:
+        comptime if FT.shortest >= 0:
+            out += String(',"minItems":', FT.shortest)
+        comptime if FT.longest >= 0:
+            out += String(',"maxItems":', FT.longest)
     elif K == K_INT or K == K_FLOAT:
         comptime if FT.at_least != LOW:
             out += String(',"minimum":', FT.at_least)
@@ -173,7 +180,7 @@ def default_json[FT: Checked, V: AnyType]() -> String:
         return String(FT.fallback)
     elif K == K_OPTIONAL and conforms_to(V, Iterable):
         return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
-    elif K == K_STRING or K == K_CHOICE or K == K_DATE or K == K_DATETIME or K == K_UUID:
+    elif K == K_STRING or K == K_CHOICE or K == K_DATE or K == K_DATETIME or K == K_UUID or K == K_TIME or K == K_TIMEDELTA:
         return quote(FT.fallback)
     elif K == K_INT or K == K_INT_CHOICE:
         return String(parse_int(FT.fallback).or_else(0))
@@ -190,8 +197,29 @@ def inject(schema: String, keys: String) -> String:
     if keys.byte_length() == 0:
         return schema
     if schema.startswith('{"anyOf":['):
-        var close = schema.find("}")
-        return String(schema[byte=:close], ",", keys, schema[byte=close:])
+        # The brace that closes the first alternative (a list's has its
+        # items' schema inside; a string may hold braces of its own).
+        var b = schema.as_bytes()
+        var i = 10
+        var depth = 0
+        var quoted = False
+        while i < len(b):
+            var c = b[i]
+            if quoted:
+                if c == 0x5C:
+                    i += 1
+                elif c == 0x22:
+                    quoted = False
+            elif c == 0x22:
+                quoted = True
+            elif c == 0x7B:
+                depth += 1
+            elif c == 0x7D:
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        return String(schema[byte=:i], ",", keys, schema[byte=i:])
     return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")
 
 
@@ -213,6 +241,10 @@ def schema[T: AnyType](mut s: Schemas) -> String:
         return '{"type":"string","format":"date-time"}'
     elif K == K_UUID:
         return '{"type":"string","format":"uuid"}'
+    elif K == K_TIME:
+        return '{"type":"string","format":"time"}'
+    elif K == K_TIMEDELTA:
+        return '{"type":"string","format":"duration"}'
     elif K == K_INT:
         return '{"type":"integer"}'
     elif K == K_FLOAT:

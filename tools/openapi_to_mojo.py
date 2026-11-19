@@ -82,7 +82,7 @@ def ref_name(ref):
 
 
 CONSTRAINTS = {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt",
-               "minLength": "min_length", "maxLength": "max_length"}
+               "minLength": "min_length", "maxLength": "max_length", "minItems": "min_length", "maxItems": "max_length"}
 
 
 def function_name(op_id, path, method):
@@ -94,8 +94,8 @@ def function_name(op_id, path, method):
     return None
 
 
-# String formats that are types of their own (Pydantic's date, datetime, UUID).
-FORMATS = {"date": "Date", "date-time": "DateTime", "uuid": "UUID"}
+# String formats that are types of their own (Pydantic's date, datetime, time, timedelta, UUID).
+FORMATS = {"date": "Date", "date-time": "DateTime", "time": "Time", "duration": "TimeDelta", "uuid": "UUID"}
 
 
 def default_text(value, where):
@@ -321,7 +321,7 @@ def generate(doc):
         "",
         "from mojo_http.api import (",
         "    Api, Body, Cookie, Date, DateTime, Enum, Field, File, Form, HTTPException, Header, IntEnum, IntOneOf, Map,",
-        "    OneOf, Path, Query, Route, UUID, UploadFile, serve,",
+        "    OneOf, Path, Query, Route, Time, TimeDelta, UUID, UploadFile, serve,",
         ")",
         "",
     ]

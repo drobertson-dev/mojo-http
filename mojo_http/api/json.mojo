@@ -67,6 +67,8 @@ from .types import (
     Date,
     DateTime,
     Invalid,
+    Time,
+    TimeDelta,
     UUID,
     date_from_float,
     date_from_int,
@@ -76,6 +78,14 @@ from .types import (
     datetime_from_int,
     datetime_from_text,
     datetime_past_64_bits,
+    time_from_float,
+    time_from_int,
+    time_from_text,
+    time_past_64_bits,
+    timedelta_from_float,
+    timedelta_from_int,
+    timedelta_from_text,
+    timedelta_past_64_bits,
     uuid_from_text,
 )
 
@@ -97,6 +107,8 @@ comptime K_DATETIME = 14
 comptime K_UUID = 15
 comptime K_WRITABLE = 16
 comptime K_FLATTEN = 17
+comptime K_TIME = 18
+comptime K_TIMEDELTA = 19
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -138,6 +150,10 @@ def kind[T: AnyType]() -> Int:
         return K_DATETIME
     elif name == reflect[UUID].name():
         return K_UUID
+    elif name == reflect[Time].name():
+        return K_TIME
+    elif name == reflect[TimeDelta].name():
+        return K_TIMEDELTA
     elif conforms_to(T, StrMap):
         # The codec reads and writes a Map's own layout: the trait names the
         # value type, but another StrMap could be laid out otherwise.
@@ -219,12 +235,16 @@ def zero[T: AnyType](addr: Int):
         put(addr, DateTime(1970, 1, 1))
     elif K == K_UUID:
         put(addr, UUID(0, 0))
+    elif K == K_TIME:
+        put(addr, Time(0, 0))
+    elif K == K_TIMEDELTA:
+        put(addr, TimeDelta())
     elif K == K_MODEL:
         comptime types = reflect[T].field_types()
         comptime for f in range(reflect[T].field_count()):
             zero[types[f]](addr + reflect[T].field_offset[index=f]())
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, List, Optional or a model)"
 
 
 # --------------------------------------------------------------- encoding
@@ -586,6 +606,10 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
         _append_text(Pointer[DateTime, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
     elif K == K_UUID:
         _append_text(Pointer[UUID, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_TIME:
+        _append_text(Pointer[Time, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
+    elif K == K_TIMEDELTA:
+        _append_text(Pointer[TimeDelta, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
     elif K == K_MAP and conforms_to(T, StrMap):
         # T is Map[T.Value] (`kind` checks it).
         ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
@@ -604,7 +628,7 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
         encode_fields_bytes(v, out)
         out.append_byte(0x7D)  # }
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, List, Optional or a model)"
 
 
 @always_inline
@@ -643,6 +667,116 @@ def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
         else:
             _append_key[f == 0](out, materialize[names[f]]())
             encode_bytes(reflect[T].field_ref[f](v), out)
+
+
+struct Unfiltered(Copyable):
+    """A route's `ResponseModel` when it has none: what `handle` returns is
+    what is sent."""
+
+    def __init__(out self):
+        pass
+
+
+def encode_as[To: AnyType, From: AnyType](ref v: From, mut out: ByteBuf):
+    """Append `v` as JSON in the shape of `To` (FastAPI's `response_model`):
+    `To`'s fields, each from `From`'s field of the same name, so what
+    `From` has beyond them is left out. A model inside is narrowed the same
+    way, in a list or an Optional too; any other field has the same type
+    on both sides. `model_gap` says, when the route is added, what `From`
+    lacks."""
+    comptime KT = kind[To]()
+    comptime KF = kind[From]()
+    comptime if reflect[To].name() == reflect[From].name():
+        encode_bytes(v, out)
+    elif KF == K_FIELD and conforms_to(From, ModelField):
+        comptime inner = reflect[From].field_types()
+        encode_as[To, inner[0]](reflect[From].field_ref[0](v), out)
+    elif KT == K_FIELD and conforms_to(To, ModelField):
+        encode_as[To.Value, From](v, out)
+    elif KT == K_LIST and KF == K_LIST and conforms_to(To, Iterable) and conforms_to(From, Iterable):
+        comptime ET = To.IteratorType[ImmutAnyOrigin].Element
+        comptime EF = From.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(EF, Copyable):
+            var lst = Pointer[List[EF], ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))
+            out.append_byte(0x5B)  # [
+            for i in range(len(lst[])):
+                if i > 0:
+                    out.append_byte(0x2C)  # ,
+                encode_as[ET, EF](lst[][i], out)
+            out.append_byte(0x5D)  # ]
+    elif KT == K_OPTIONAL and KF == K_OPTIONAL and conforms_to(To, Iterable) and conforms_to(From, Iterable):
+        comptime ET = To.IteratorType[ImmutAnyOrigin].Element
+        comptime EF = From.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(EF, Copyable):
+            var o = Pointer[Optional[EF], ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))
+            if o[]:
+                encode_as[ET, EF](o[].value(), out)
+            else:
+                out.append_str("null")
+    elif KT == K_OPTIONAL and conforms_to(To, Iterable):
+        # The model allows None where the value always is one.
+        encode_as[To.IteratorType[ImmutAnyOrigin].Element, From](v, out)
+    elif KT == K_MODEL and KF == K_MODEL:
+        comptime tnames = reflect[To].field_names()
+        comptime ttypes = reflect[To].field_types()
+        comptime fnames = reflect[From].field_names()
+        comptime ftypes = reflect[From].field_types()
+        out.append_byte(0x7B)  # {
+        comptime for t in range(reflect[To].field_count()):
+            comptime assert not conforms_to(ttypes[t], Flattened), "mojo_http.api: a response model has no Flatten field"
+            comptime for f in range(reflect[From].field_count()):
+                comptime if tnames[t] == fnames[f]:
+                    _append_key[t == 0](out, materialize[tnames[t]]())
+                    encode_as[ttypes[t], ftypes[f]](reflect[From].field_ref[f](v), out)
+        out.append_byte(0x7D)  # }
+    else:
+        comptime assert False, "mojo_http.api: a response model's field has its source's type, or narrows a model (in a List or an Optional too)"
+
+
+def model_gap[To: AnyType, From: AnyType](mut why: String, at: StringSpan = ""):
+    """What a response model asks for that the value doesn't have: `why`
+    gets the first field of `To` (its path, `address.city`) that `From` has
+    none of that name for. Empty: none."""
+    comptime KT = kind[To]()
+    comptime KF = kind[From]()
+    comptime if reflect[To].name() == reflect[From].name():
+        pass
+    elif KF == K_FIELD and conforms_to(From, ModelField):
+        model_gap[To, From.Value](why, at)
+    elif KT == K_FIELD and conforms_to(To, ModelField):
+        model_gap[To.Value, From](why, at)
+    elif (KT == K_LIST and KF == K_LIST or KT == K_OPTIONAL and KF == K_OPTIONAL) and conforms_to(To, Iterable) and conforms_to(From, Iterable):
+        model_gap[To.IteratorType[ImmutAnyOrigin].Element, From.IteratorType[ImmutAnyOrigin].Element](why, at)
+    elif KT == K_OPTIONAL and conforms_to(To, Iterable):
+        model_gap[To.IteratorType[ImmutAnyOrigin].Element, From](why, at)
+    elif KT == K_MODEL and KF == K_MODEL:
+        comptime tnames = reflect[To].field_names()
+        comptime ttypes = reflect[To].field_types()
+        comptime fnames = reflect[From].field_names()
+        comptime ftypes = reflect[From].field_types()
+        comptime for t in range(reflect[To].field_count()):
+            var name = materialize[tnames[t]]()
+            var path = String(at, "." if at.byte_length() > 0 else "", name)
+            var found = False
+            comptime for f in range(reflect[From].field_count()):
+                comptime if tnames[t] == fnames[f]:
+                    found = True
+                    if why.byte_length() == 0:
+                        model_gap[ttypes[t], ftypes[f]](why, path)
+            if not found and why.byte_length() == 0:
+                why = path.copy()
+
+
+def send_json_as[To: AnyType, From: AnyType](res: Response, ref v: From):
+    """`send_json`, in the shape of `To` (`encode_as`)."""
+    res.header("Content-Type", "application/json")
+    var b = res._body_buffer()
+    if b == 0:
+        return
+    var body = Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=b)
+    body[].clear()
+    encode_as[To, From](v, body[])
+    res._body_written()
 
 
 def send_json[T: AnyType](res: Response, ref v: T):
@@ -900,11 +1034,26 @@ def int_choice_error[T: IntChoice](loc: StringSpan, input: StringSpan) -> String
 
 
 def invalid_error(why: Invalid, loc: StringSpan, input: StringSpan) -> String:
-    """A date's, datetime's or UUID's error: a parsing error has the
-    parser's words as its context."""
+    """A date's, datetime's, time's, timedelta's or UUID's error: a parsing
+    error has the parser's words as its context."""
     if why.detail.byte_length() > 0:
-        return error_ctx(why.type, loc, why.message(), input, String('"error":', quote(why.detail)))
+        var msg = quote(why.message())
+        return error_ctx(why.type, loc, msg[byte = 1 : msg.byte_length() - 1], input, String('"error":', quote(why.detail)))
     return error_json(why.type, loc, why.message(), input)
+
+
+def list_length_error(short: Bool, bound: Int, actual: Int, loc: StringSpan, input: StringSpan) -> String:
+    """A list shorter or longer than its bounds: Pydantic's error."""
+    var s = "" if bound == 1 else "s"
+    if short:
+        return error_ctx(
+            "too_short", loc, String("List should have at least ", bound, " item", s, " after validation, not ", actual), input,
+            String('"field_type":"List","min_length":', bound, ',"actual_length":', actual),
+        )
+    return error_ctx(
+        "too_long", loc, String("List should have at most ", bound, " item", s, " after validation, not ", actual), input,
+        String('"field_type":"List","max_length":', bound, ',"actual_length":', actual),
+    )
 
 
 def chars(s: StringSpan) -> Int:
@@ -961,6 +1110,39 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
         comptime if FT.matching != NO_PATTERN:
             if not matches[FT.matching](Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]):
                 r.errors.append(pattern_error(FT.matching, r.loc(), r.raw(start)))
+    elif K == K_LIST and conforms_to(V, Iterable):
+        # A list's `min_length` and `max_length` count its items.
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[])
+            comptime if FT.shortest >= 0:
+                if n < FT.shortest:
+                    r.errors.append(list_length_error(True, FT.shortest, n, r.loc(), r.raw(start)))
+                    return
+            comptime if FT.longest >= 0:
+                if n > FT.longest:
+                    r.errors.append(list_length_error(False, FT.longest, n, r.loc(), r.raw(start)))
+
+
+def _list_over[FT: ModelField, V: AnyType](addr: Int) -> Int:
+    """The length of the list at `addr` (an Optional's, if it has one)
+    when it is past FT's `max_length`, else -1."""
+    comptime K = kind[V]()
+    comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            ref o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]
+            if o:
+                return _list_over[FT, E](Int(Pointer(to=o.value())))
+        return -1
+    elif K == K_LIST and conforms_to(V, Iterable):
+        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(E, Copyable):
+            var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[])
+            return n if n > FT.longest else -1
+        return -1
+    else:
+        return -1
 
 
 def _field_default[FT: ModelField](addr: Int):
@@ -1894,6 +2076,63 @@ def _decode_date[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
 
 
 @always_inline
+def _decode_time[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
+    comptime K = kind[T]()
+    # A string, or a number of seconds; a timedelta also a boolean (1 s or
+    # none), since Python's is an integer.
+    var why = Invalid()
+    var ok = False
+    var t = Time(0, 0)
+    var d = TimeDelta()
+    comptime T_TYPE: StaticString = "time_type" if K == K_TIME else "time_delta_type"
+    why.set(T_TYPE, "")
+    if c == 0x22:
+        var text = r.string()
+        comptime if K == K_TIME:
+            ok = time_from_text(text, t, why)
+        else:
+            ok = timedelta_from_text(text, d, why)
+    elif c == 0x2D or (c >= 0x30 and c <= 0x39):
+        var form = r.number()
+        if form == 1:
+            var n = parse_int(r.raw(start))
+            if n:
+                comptime if K == K_TIME:
+                    ok = time_from_int(n.value(), t, why)
+                else:
+                    ok = timedelta_from_int(n.value(), d, why)
+            else:
+                comptime if K == K_TIME:
+                    time_past_64_bits(c == 0x2D, why)
+                else:
+                    timedelta_past_64_bits(why)
+        elif form == 2:
+            var f = parse_float(r.raw(start))
+            if f:
+                comptime if K == K_TIME:
+                    ok = time_from_float(f.value(), t, why)
+                else:
+                    ok = timedelta_from_float(f.value(), d, why)
+    else:
+        var word = False
+        comptime if K == K_TIMEDELTA:
+            if r.word("true"):
+                d = TimeDelta(0, 1, 0, False)
+                word = True
+            elif r.word("false"):
+                word = True
+        ok = word
+        if not word:
+            r.skip()
+    if not ok and not r.fatal:
+        r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
+    comptime if K == K_TIME:
+        put(addr, t)
+    else:
+        put(addr, d)
+
+
+@always_inline
 def _decode_none[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
     if not r.word("null"):
         r.skip()
@@ -2043,7 +2282,18 @@ def _decode_field[T: ModelField](mut r: JsonReader, addr: Int, start: Int, c: In
     var va = addr + reflect[T].field_offset[index=0]()
     var before = len(r.errors)
     decode[T.Value](r, va)
-    if not r.fatal and len(r.errors) == before:
+    if r.fatal:
+        return
+    comptime if T.longest >= 0:
+        # A list past its `max_length` is refused for that before its
+        # items are looked at (Pydantic's order), so their errors go.
+        var over = _list_over[T, T.Value](va)
+        if over >= 0:
+            while len(r.errors) > before:
+                _ = r.errors.pop()
+            r.errors.append(list_length_error(False, T.longest, over, r.loc(), r.raw(start)))
+            return
+    if len(r.errors) == before:
         _check_field[T, T.Value](r, va, start)
 
 
@@ -2153,6 +2403,8 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         _decode_bool[T](r, addr, start, c)
     elif K == K_DATE or K == K_DATETIME or K == K_UUID:
         _decode_date[T](r, addr, start, c)
+    elif K == K_TIME or K == K_TIMEDELTA:
+        _decode_time[T](r, addr, start, c)
     elif K == K_NONE:
         _decode_none[T](r, addr, start, c)
     elif K == K_LIST and conforms_to(T, Iterable):
@@ -2170,7 +2422,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
     elif K == K_MODEL:
         _decode_model[T](r, addr, start, c)
     else:
-        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, UUID, List, Optional or a model)"
+        comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, List, Optional or a model)"
 
 
 def from_json[T: Movable & Deinitable](text: StringSpan) raises -> T:

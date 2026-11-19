@@ -406,6 +406,15 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - `tools/openapi_to_mojo.py`: a server generated from an OpenAPI document
   or a FastAPI application. For the test application, the generated
   server publishes FastAPI's document exactly.
+- Times of day and durations (`Time`, `TimeDelta`), read and written as
+  Pydantic's `time` and `timedelta` and checked against 524 of its
+  answers; a list's `min_length` and `max_length`, in a model and in a
+  query, with its `too_short` and `too_long`; and a response model
+  narrower than what an endpoint returns (`comptime ResponseModel`,
+  FastAPI's `response_model`): the reply and the document have its fields
+  only, nested models and lists of them included. A query input that is an
+  `Optional` list takes every value of its name. A suite of 42 cases
+  against FastAPI's own answers (`tests/api/fastapi_models_app.py`).
 
 **Patterns** (`pattern=` on inputs and on a model's `Field`, [guide](docs/API.md))
 - **Pydantic's regular expressions:** Rust's `regex` crate as

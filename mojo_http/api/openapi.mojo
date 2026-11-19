@@ -36,6 +36,7 @@ from .json import (
     K_INT_CHOICE,
     K_UUID,
     JsonReader,
+    Unfiltered,
     bound_error,
     chars,
     choice_error,
@@ -416,8 +417,12 @@ def _operation[R: _RouteMetadata](
             out += ',"content":{"application/json":{"schema":{}}}'
         else:
             # FastAPI titles a response schema that isn't a model's.
-            var response = with_title(schema[R.Out](s), title(String("Response_", op_id)))
-            out += String(',"content":{"application/json":{"schema":', response, "}}")
+            comptime if reflect[R.ResponseModel].name() != reflect[Unfiltered].name():
+                var response = with_title(schema[R.ResponseModel](s), title(String("Response_", op_id)))
+                out += String(',"content":{"application/json":{"schema":', response, "}}")
+            else:
+                var response = with_title(schema[R.Out](s), title(String("Response_", op_id)))
+                out += String(',"content":{"application/json":{"schema":', response, "}}")
     out += "}"
     var inputs = _has_inputs[R]()
     for e in extras:

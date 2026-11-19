@@ -3,7 +3,8 @@
 own document of tests/api/fastapi_app.py must publish that same document,
 and validate its inputs before its (unwritten) handlers answer 501. With
 `--suite inputs`, the same for tests/api/fastapi_inputs_app.py (defaults,
-constraints, cookies and forms).
+constraints, cookies and forms); with `--suite models`, for
+tests/api/fastapi_models_app.py (list lengths, times and timedeltas).
 
     python3 tests/api/codegen_check.py http://127.0.0.1:8000 [--suite inputs]
 
@@ -34,6 +35,7 @@ def get(url):
 SUITES = {
     "items": ("fastapi_expected.json", "/items/abc", ["path", "item_id"], "/items/3", "ReadItem"),
     "inputs": ("fastapi_inputs_expected.json", "/search?limit=0", ["query", "limit"], "/search", "Search"),
+    "models": ("fastapi_models_expected.json", "/pick?n=1", ["query", "n"], "/pick?n=1&n=2", "Pick"),
 }
 
 

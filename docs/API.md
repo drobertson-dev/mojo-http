@@ -63,7 +63,7 @@ the function's signature.
 
 A model is a struct whose fields have supported types:
 - `String`, `Int`, `Float64`, `Bool`;
-- `Date`, `DateTime`, `UUID` (below);
+- `Date`, `DateTime`, `Time`, `TimeDelta`, `UUID` (below);
 - `List[T]`, `Optional[T]`;
 - `Enum`, `OneOf`, `IntEnum`, `IntOneOf` (below), `Map[T]` (a JSON
   object of string keys), and `Field` (defaults and constraints);
@@ -161,6 +161,38 @@ struct Event(Copyable):
   `date-time`, `uuid`. Inputs take them too: `Path[UUID]`,
   `Query[Date, default="2024-01-01"]`.
 
+**Times of day and durations** are Python's `time` and `timedelta`:
+
+```mojo
+@fieldwise_init
+struct Slot(Copyable):
+    var opens: Time           # "09:30", "09:30:15.25+02:00"
+    var wait: TimeDelta       # "PT1H30M", "1 day, 2:03:04", 90
+```
+
+- **A `Time`** is `HH:MM`, seconds and their fraction optional, then `Z`
+  or an offset; or a number of seconds since midnight, below 86,400, which
+  is then UTC. Fields `hour` to `microsecond`, and `utc_offset` when
+  `aware`. Written `09:30:00`, with `.ffffff` and `Z` or `+02:00` when it
+  has them.
+- **A `TimeDelta`** is ISO 8601 (`P1DT2H3M4.5S`, a sign in front; a year
+  is 365 days and a month 30, as Pydantic counts them), what Python
+  prints (`1 day, 2:03:04`), a clock alone (`100:00:00`), or a number of
+  seconds, up to 999,999,999 days. It is kept as a size and a sign:
+  `days`, `seconds` and `microseconds` are never negative, and `negative`
+  says which way it runs; `TimeDelta(seconds=-90)` makes one from parts
+  of any sign, and `total_seconds()` gives a `Float64`. Written in ISO
+  8601, as Pydantic writes one: `PT1H30M`, `-PT5M`, `P1Y2DT3H`.
+- **Errors are Pydantic's:** `time_parsing`, `time_type`,
+  `time_delta_parsing` and `time_delta_type`, with speedate's words.
+  tests/api/time_vectors.json holds Pydantic's answers for 524 inputs,
+  and `test_types.mojo` checks them all. One difference: a number of
+  seconds a second past -999,999,999 days makes Pydantic raise an error
+  of Python's own (a 500 from FastAPI); here it is refused as too large,
+  like the rest.
+- **In the document** they are strings of `format` `time` and `duration`.
+  Inputs take them too: `Query[TimeDelta, default="PT5M"]`.
+
 **Defaults and constraints** are Pydantic's `Field(...)`, as the field's
 type, since a Mojo struct field can't have a default:
 
@@ -185,6 +217,13 @@ struct Product(Copyable):
   `min_length`, `max_length` and `pattern`, with Pydantic's errors at
   `["body", "price"]` (nested fields at their full location,
   `["body", "items", 1, "slug"]`).
+- **A list's length:** on a `List` (or an `Optional` one), `min_length`
+  and `max_length` count its items: `Field[List[String], min_length=1,
+  max_length=3]`, and `Query[List[Int], max_length=4]` for a query's
+  repeated values. The errors are Pydantic's `too_short` and `too_long`,
+  in its order: a list past its most is refused for that before its items
+  are looked at, and one short of its least only when every item was
+  valid. In the document they are `minItems` and `maxItems`.
 
 **Decoding** follows Pydantic's lax mode, which is what FastAPI validates
 request bodies with:
@@ -243,6 +282,35 @@ struct CreateItem(Route):
         ...
 ```
 
+**A response model** narrower than what the endpoint returns is FastAPI's
+`response_model`:
+
+```mojo
+struct ReadAccount(Route):
+    comptime Out = Account                # what handle returns
+    comptime ResponseModel = AccountOut   # what is sent, and documented
+    var account_id: Path[Int]
+
+    def handle(self) raises -> Account:
+        return self.accounts[].find(self.account_id.value)
+```
+
+- **What is sent** is `ResponseModel`'s fields, each taken from `Out`'s
+  field of the same name; what `Out` has beyond them (a password hash, an
+  internal note) never reaches the response. A model inside is narrowed
+  the same way, in a `List` or an `Optional` too, so `Out = List[Account]`
+  goes with `ResponseModel = List[AccountOut]`.
+- **The document** shows `ResponseModel` only; `Out`'s other fields and
+  models aren't in it.
+- **Checked when the route is added:** a field of `ResponseModel` that
+  `Out` has none of that name for stops the program, naming it
+  (`address.city`). A field of another type than its source's, other than
+  a narrower model, doesn't build.
+- **No copy is made:** the value is written through the model's shape
+  straight into the response. `send_json_as[AccountOut, Account](res,
+  account)` does the same from a plain handler, and `encode_as` into a
+  buffer.
+
 Register an endpoint with `api.get[R](path)`, or `post`, `put`, `patch`,
 `delete`, or `add[R](method, path)`. Each also takes `summary=` and
 `tags="a, b"` for the document.
@@ -269,7 +337,7 @@ return `None`).
 | Field type | Comes from |
 |---|---|
 | `Path[T]` | the path parameter named like the field, percent-decoded |
-| `Query[T]` | the query parameter named like the field: its last value, or every value for a `List` |
+| `Query[T]` | the query parameter named like the field: its last value, or every value for a `List` (an `Optional` one too: `None` when there is none) |
 | `Header[T]` | the request field named like the field, with `-` for `_`, in any case (`user_agent` reads `User-Agent`); its bytes read as Latin-1, as Starlette reads them |
 | `Cookie[T]` | the cookie named like the field, as Starlette parses the Cookie field: the last of a repeated name, a quoted value unquoted |
 | `Form[T]` | the form field named like the field, from an urlencoded or multipart body (its text parts); an empty value is absent, as in FastAPI. A route's form fields are its body: no `Body` with them |
@@ -280,8 +348,9 @@ return `None`).
 | `Request`, `Response` | the request or response itself, for anything the inputs don't cover: `self.res.header("Location", ...)`, or another status with `self.res.status(...)` |
 
 - **`T`.** For path, query, header, cookie and form inputs, `T` is a
-  `String`, `Int`, `Float64`, `Bool`, an `Enum` or a `OneOf`, or an
-  `Optional` of one; a query or header input may also be a `List` of one.
+  `String`, `Int`, `Float64`, `Bool`, a `Date`, `DateTime`, `Time`,
+  `TimeDelta` or `UUID`, an `Enum` or a `OneOf`, or an `Optional` of one;
+  a query or header input may also be a `List` of one.
 - **Handler access.** The value is in `.value`: `self.item_id.value`.
 - **Optional inputs.** An `Optional` input may be absent; any other input
   is required.
@@ -1065,9 +1134,8 @@ CPU per request.
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
   or async; a multipart body with files streams into its spool first. An
   async `handle` or dependency costs a task of its own per request.
-- **Bounds are integers,** and a list's length can't be constrained yet.
-  No `time` or `timedelta`, and dates and times can't be bounded. A map's
-  keys are strings, as JSON's are.
+- **Bounds are integers,** and dates, times and durations can't be
+  bounded. A map's keys are strings, as JSON's are.
 - **A spooled upload is written on the worker,** a blocking write per
   piece of the body (the page cache usually absorbs it).
 - **64-bit integers.** Pydantic's integers are unbounded; past 64 bits,
@@ -1076,4 +1144,5 @@ CPU per request.
   Pydantic documents `Field(pattern="")`. FastAPI's `Query` drops a falsy
   pattern (`pattern or regex`), from validation and document alike.
 - **No callbacks or examples** in the document.
-- **No `response_model` filtering.** What `handle` returns is what is sent.
+- **A response model filters by field name only:** no
+  `response_model_exclude_unset`, `include` or `exclude`, and no aliases.

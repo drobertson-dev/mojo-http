@@ -37,6 +37,10 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the bodies suite: tests/api/bodies_server.mojo against
         tests/api/fastapi_bodies_app.py (fastapi_bodies_expected.json):
         JSON Body inputs in dependencies, alone or embedded
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite models
+        the models suite: tests/api/models_server.mojo against
+        tests/api/fastapi_models_app.py (fastapi_models_expected.json):
+        a list's length, times and timedeltas, a narrower response model
     python3 tests/api/api_check.py http://127.0.0.1:8000 --suite routers
         the routers suite: tests/api/routers_server.mojo against
         tests/api/fastapi_routers_app.py (fastapi_routers_expected.json):
@@ -562,7 +566,57 @@ for _name, _body in [
 ]:
     ROUTER_CASES += [(_name, "POST", "/notes/item", dict(APP_OK, **JSON), _body), (_name + ", log", "GET", "/log", APP_OK, None)]
 
+# The models suite (--suite models): tests/api/models_server.mojo against
+# tests/api/fastapi_models_app.py (fastapi_models_expected.json): a list's
+# length, times and timedeltas, and a response model narrower than the
+# value returned.
+MODEL_CASES = [
+    ("a list too short", "POST", "/basket", JSON, '{"tags": []}'),
+    ("a list too long", "POST", "/basket", JSON, '{"tags": ["a", "b", "c", "d"]}'),
+    ("a list at each bound", "POST", "/basket", JSON, '{"tags": ["a", "b", "c"], "counts": [1, 2], "notes": ["x", "y"]}'),
+    ("two lists out of bounds", "POST", "/basket", JSON, '{"tags": ["a"], "counts": [1, 2, 3], "notes": ["x"]}'),
+    ("an optional list, null", "POST", "/basket", JSON, '{"tags": ["a"], "notes": null}'),
+    ("an optional list, absent, a default list", "POST", "/basket", JSON, '{"tags": ["a"]}'),
+    ("a list of one item wanted, none", "POST", "/basket", JSON, '{"tags": [], "notes": []}'),
+    ("too long, an item invalid: the length is the error", "POST", "/basket", JSON, '{"tags": ["a"], "counts": ["x", 2, 3]}'),
+    ("too long, every item invalid", "POST", "/basket", JSON, '{"tags": [1, 2, 3, 4]}'),
+    ("too short, an item invalid: the item is the error", "POST", "/basket", JSON, '{"tags": ["a"], "notes": [1]}'),
+    ("within bounds, an item invalid", "POST", "/basket", JSON, '{"tags": ["a"], "counts": ["x", 2]}'),
+    ("not a list", "POST", "/basket", JSON, '{"tags": "a"}'),
+    ("a query list too short", "GET", "/pick?n=1", {}, None),
+    ("a query list too long", "GET", "/pick?n=1&n=2&n=3&n=4&n=5", {}, None),
+    ("a query list within bounds", "GET", "/pick?n=1&n=2&n=3", {}, None),
+    ("a query list absent", "GET", "/pick", {}, None),
+    ("a query list, an item invalid", "GET", "/pick?n=x", {}, None),
+    ("a query list too long, an item invalid", "GET", "/pick?n=x&n=2&n=3&n=4&n=5", {}, None),
+    ("a query list, two items invalid", "GET", "/pick?n=x&n=y", {}, None),
+    ("an optional query list, every value", "GET", "/pick-optional?s=a&s=b", {}, None),
+    ("an optional query list too long", "GET", "/pick-optional?s=a&s=b&s=c", {}, None),
+    ("an optional query list absent", "GET", "/pick-optional", {}, None),
+    ("a time and a timedelta", "POST", "/slot", JSON, '{"opens": "09:30", "wait": "PT1H30M"}'),
+    ("with an offset, Z, seconds and a day's clock", "POST", "/slot", JSON,
+     '{"opens": "09:30:15.250000+02:00", "closes": "23:59:59Z", "wait": 90, "grace": "1 day, 2:03:04"}'),
+    ("neither is one", "POST", "/slot", JSON, '{"opens": "25:00", "wait": "soon"}'),
+    ("numbers of seconds", "POST", "/slot", JSON, '{"opens": 3600, "wait": 1.5}'),
+    ("a short time; weeks", "POST", "/slot", JSON, '{"opens": "9:30", "wait": "P1W"}'),
+    ("no separators; a negative timedelta", "POST", "/slot", JSON, '{"opens": "09:30:00", "wait": "-PT5M"}'),
+    ("other JSON types", "POST", "/slot", JSON, '{"opens": true, "wait": [1]}'),
+    ("null where one is required", "POST", "/slot", JSON, '{"opens": null, "wait": null}'),
+    ("a timedelta from true", "POST", "/slot", JSON, '{"opens": "00:00", "wait": true}'),
+    ("past a day; past the range", "POST", "/slot", JSON, '{"opens": 86400, "wait": 1e20}'),
+    ("a time in the query, the default timedelta", "GET", "/at?t=12:00", {}, None),
+    ("both in the query", "GET", "/at?t=12:00:01.5&d=P1DT2H", {}, None),
+    ("neither is one, in the query", "GET", "/at?t=noon&d=x", {}, None),
+    ("numbers in the query are text", "GET", "/at?t=86400&d=3600", {}, None),
+    ("a timedelta as a clock, in the query", "GET", "/at?t=00:00&d=100:00:00", {}, None),
+    ("a time missing", "GET", "/at", {}, None),
+    ("a response model: fields left out, nested too", "GET", "/accounts/1", {}, None),
+    ("a response model: an optional model inside", "GET", "/accounts/2", {}, None),
+    ("a response model: a list of them", "GET", "/accounts", {}, None),
+]
+
 SUITES = {
+    "models": (MODEL_CASES, "fastapi_models_expected.json"),
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
     "deps": (DEP_CASES, "fastapi_deps_expected.json"),
