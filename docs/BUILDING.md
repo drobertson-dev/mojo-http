@@ -126,7 +126,7 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run soak [SECONDS] [PROFILES]` | Mixed HTTP/1.1, HTTP/2-over-TLS and WebSocket traffic, with memory and descriptor samples and a shutdown under load |
 | `pixi run bench-runtime` | Scheduler microbenchmarks |
 | `pixi run bench-linux` | The standard HTTP benchmark in the OrbStack Linux machine |
-| `pixi run build-tools` | Go load generators and reference servers, and a C syscall benchmark |
+| `pixi run build-tools` | Go load generators and reference servers and, on macOS, a C syscall benchmark |
 | `pixi run build-examples` | The example servers, into `build/` |
 | `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
 | `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |

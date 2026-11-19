@@ -182,7 +182,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |
 | `pixi run bench-runtime` | Runtime microbenchmarks |
-| `pixi run build-tools` | Go reference/load tools and the C syscall benchmark |
+| `pixi run build-tools` | Go reference/load tools and, on macOS, the C syscall benchmark |
 | `pixi run test-candidate` | Optional companion compiler checks; not a release-gate substitute |
 
 [Building and testing](docs/BUILDING.md) has every task and its prerequisites.

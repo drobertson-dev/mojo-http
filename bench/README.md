@@ -1,8 +1,8 @@
 # Benchmark history
 
 Tools: `pixi run build-tools` builds the Go load generators and reference
-servers (`bench/tools/*/`, standard library only) and the C syscall benchmark
-into `build/`; `pixi run build-examples` builds the Mojo servers;
+servers (`bench/tools/*/`, standard library only) and, on macOS, the C syscall
+benchmark into `build/`; `pixi run build-examples` builds the Mojo servers;
 `pixi run bench-runtime` runs the scheduler microbenchmarks.
 
 Machine: Apple M4 (4 performance + 6 efficiency cores), macOS 27,
