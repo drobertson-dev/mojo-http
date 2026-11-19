@@ -11,7 +11,7 @@ each milestone's notes, measurements and decisions, in order.
 | 0: compiler/runtime boundary | Done: 20 probes, 10 compiler crashers and 2 runtime-level repros (`probes/`), rechecked on every toolchain change and on mojo-native-http's patched compilers |
 | 1: single-worker executor | Done: tasks, join, yield, timers, cancellation, bounded channels |
 | 2: asynchronous TCP | Done: kqueue (macOS) and epoll (Linux) behind one `Poller` |
-| 3: multicore | Done: worker threads, a shared listener, cross-thread stop. Cross-worker messages are pending |
+| 3: multicore | Done: worker threads, a shared listener, cross-thread stop, messages between workers (`Hub`: topics and bounded mailboxes) |
 | 4: HTTP/1.1 | Done: strict parsing, keep-alive, pipelining, Content-Length and chunked bodies, 100-continue, timeouts, streamed responses |
 | 5: measured optimization | Ongoing ([bench/README.md](../bench/README.md)) |
 | 6: Linux performance | Done: pipelined responses coalesced into one write, a `SO_REUSEPORT` listener per worker, io_uring, optional pinning, measured on a 32-core box with the client on its own cores |
@@ -151,7 +151,5 @@ After 1.0:
   - nested dependencies, and security schemes in the document.
 - **Protocol additions:**
   - RFC 9218 priorities.
-- **Runtime:**
-  - channels between workers (the wake side is done: `remote_wake`).
 - **The shared contract:** WebSockets as v1.2, with one shared checker
   for the behaviour cases.

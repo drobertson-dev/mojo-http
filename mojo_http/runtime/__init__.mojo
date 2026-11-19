@@ -28,5 +28,6 @@ from .ops import (
 )
 from .channel import Channel, Ready, Reserve
 from .notice import Notice, post_notice, wait_notice, wait_notice_until
+from .hub import Hub, Mailbox
 from .task import Status
 from .workers import WorkerGroup, WorkerMain

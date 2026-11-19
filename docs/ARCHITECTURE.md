@@ -88,6 +88,16 @@ yet.
 - **Wakes from other threads** go through the executor's inbox
   (`remote_wake`) or a `Notice`, and from the executor's own thread between
   turns, `post_notice_here`.
+- **Messages between workers** go through a `Hub` (`runtime/hub.mojo`):
+  a task subscribes to topics and gets a `Mailbox` on its worker; `publish`,
+  from any worker or thread, gives a message to every mailbox under the
+  topic without waiting, and each reader takes its own with `next`. A
+  message is stored once and referred to by each mailbox. A mailbox is
+  bounded (its oldest message goes when it is full, and is counted), so a
+  slow reader can't hold up a publisher or the memory. This is how a
+  WebSocket's handler on one worker hears of something that happened on
+  another: its own task reads the socket, a second one it spawns reads
+  the mailbox and sends.
 - **Cancellation is cooperative.** A request wakes the task with reason
   `CANCELLED`, the task sees it at its next suspension and unwinds normally,
   and only then are its frame and record reclaimed. A suspended frame with

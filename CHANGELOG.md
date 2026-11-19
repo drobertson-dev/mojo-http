@@ -9,6 +9,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Worker-local executors on native threads.
 - Tasks with join, yield and cooperative cancellation.
 - Timers and bounded channels.
+- Messages between workers (`Hub`): a task subscribes to topics and reads
+  its bounded `Mailbox`; `publish`, from any worker or thread, reaches
+  every subscriber without waiting. A full mailbox drops its oldest
+  message and counts it.
 - Nonblocking TCP over kqueue (macOS) and epoll (Linux).
 - io_uring for a server's connections on Linux (5.19 or later; epoll
   where it's refused): one system call per turn of a worker's loop instead
