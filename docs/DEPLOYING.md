@@ -187,4 +187,9 @@ written out when the workers stop.
 - **Ports below 1024** need `CAP_NET_BIND_SERVICE` (or a proxy in front).
 - **Open files:** each connection uses one descriptor. Raise `LimitNOFILE`
   (systemd) or `--ulimit nofile` (Docker) for many concurrent connections,
-  and consider `ServerConfig.max_connections`.
+  and consider `ServerConfig.max_connections`. At its start the server has
+  the kernel make room for `max_connections` descriptors and 1,024 more, or
+  for 65,536 without a limit (as many as the open-files limit allows): the
+  kernel otherwise doubles a process's table as connections arrive, and in
+  a process with several threads every doubling stops all of them from
+  accepting for 10 to 16 ms.

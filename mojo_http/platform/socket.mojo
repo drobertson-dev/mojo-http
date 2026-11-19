@@ -528,6 +528,40 @@ def set_nonblocking(fd: c_int) -> Bool:
     )
 
 
+comptime _F_DUPFD_CLOEXEC = c_int(1030)
+comptime _RLIMIT_NOFILE = c_int(7)
+
+
+def reserve_descriptors(fd: c_int, n: Int) -> Int:
+    """Have this process's table of descriptors hold `n` of them now (or as many
+    as its limit allows): how many it then holds room for, 0 if nothing was done
+    (off Linux, or `fd` isn't one).
+
+    The kernel doubles that table as descriptors are taken, and in a process
+    with several threads each doubling waits out an RCU grace period, some 10
+    to 16 ms, with every thread that needs a descriptor meanwhile waiting too:
+    a server's workers all stood in `accept` four times over as a thousand
+    connections arrived, and the first second's requests waited up to 90 ms
+    (bench/README.md). Called before the workers start, it is done once, where
+    nothing waits. `fd` is any open descriptor: a copy of it is made at the far
+    end of the room and closed again."""
+    comptime if CompilationTarget.is_linux():
+        var limit = List[UInt64](length=2, fill=0)  # rlim_cur, rlim_max
+        if external_call["getrlimit", c_int](_RLIMIT_NOFILE, Int(limit.unsafe_ptr())) != 0:
+            return 0
+        var room = min(n, Int(limit[0]))
+        _ = limit^
+        if room < 2:
+            return 0
+        var top = external_call["fcntl", c_int, num_fixed_args=2](fd, _F_DUPFD_CLOEXEC, c_int(room - 1))
+        if top < 0:
+            return 0
+        _ = sys_close(top)
+        return room
+    else:
+        return 0
+
+
 def prepare_stream_socket(fd: c_int) -> Bool:
     """Nonblocking, no Nagle delay, and on macOS SO_NOSIGPIPE as well
     (best effort: sends pass MSG_NOSIGNAL, which is what's relied on)."""

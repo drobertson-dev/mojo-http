@@ -45,7 +45,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.fs import pread
-from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_close, sys_peek
+from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN
@@ -255,6 +255,15 @@ def _stop_accepting(args: Int, worker: Int):
         a[].fd_closed = True
         if a[].unix_path.byte_length() > 0:
             unbind_unix(a[].unix_path)
+
+
+comptime _FD_ROOM = 1 << 16
+"""Descriptors a server with no limit on its connections makes room for when it
+starts: half a megabyte of the kernel's memory, and no waiting for the table to
+grow until there are more than that."""
+comptime _FD_SPARE = 1024
+"""With a limit, that many and these: listeners, files, upstream connections."""
+
 
 @no_inline
 def connection_share(cap: Int, workers: Int, worker: Int) -> Int:
@@ -803,6 +812,11 @@ struct HttpServer(Movable):
         var unix = unix_path(host)
         var own = CompilationTarget.is_linux() and workers > 1 and not driven and unix.byte_length() == 0
         var listener = SharedListener.bind(host, port, backlog=4096, reuse_port=config.reuse_port or own)
+        # Room for the connections' descriptors now, before a worker exists to
+        # wait for it (`reserve_descriptors`).
+        _ = reserve_descriptors(
+            Int32(listener.fd), config.max_connections + _FD_SPARE if config.max_connections > 0 else _FD_ROOM
+        )
         var own_fds = List[Int]()
         if own:
             own_fds.append(listener.fd)
