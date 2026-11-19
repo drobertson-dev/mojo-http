@@ -42,9 +42,16 @@ another receives. A call dropped before it is over is cancelled
 **Deadlines** are absolute, on the executor's clock (-1: none): sent as
 `grpc-timeout`, so the server keeps it too, and kept here by every wait.
 
-Not done: compressed messages either way (`grpc-accept-encoding:
-identity` is sent), retries, load balancing over several addresses,
-keepalive pings.
+**Compression.** A server may send its messages gzip- or deflate-coded
+(`grpc-accept-encoding` says this client reads both); each is decoded,
+within `max_message`. Ours go as they are unless the channel's
+`compress` (or a call's `compress(...)`) names a coding: then the call
+says so (`grpc-encoding`) and each message of 64 bytes or more that codes
+smaller is sent coded. A server that doesn't read that coding answers
+UNIMPLEMENTED.
+
+Not done: retries, load balancing over several addresses, keepalive
+pings.
 
 The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers over heap records.
@@ -82,6 +89,8 @@ from mojo_http.client.h2 import (
 )
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import URL
+from mojo_http.compress.gzip import Gzip
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.platform.tls import pthread_key_t
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
@@ -91,6 +100,8 @@ from mojo_http.tls.client import VERIFY_FULL, TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 
 from .call import (
+    ACCEPT_ENCODING,
+    COMPRESS_MIN,
     GRPC_CANCELLED,
     GRPC_DEADLINE_EXCEEDED,
     GRPC_INTERNAL,
@@ -102,6 +113,12 @@ from .call import (
     GRPC_UNIMPLEMENTED,
     GRPC_UNKNOWN,
     MAX_MESSAGE,
+    _DEFLATE,
+    _GZIP,
+    _IDENTITY,
+    _UNKNOWN,
+    _adler32,
+    _decode,
 )
 from .proto import ProtoReader, ProtoWriter
 
@@ -168,6 +185,18 @@ def _timeout_text(left_ns: Int) -> String:
     return String(min(s // 3600, 99_999_999), "H")
 
 
+def _encoding_named(name: StringSpan) -> Int:
+    """A coding by its `grpc-encoding` name (_UNKNOWN for one this client
+    doesn't have)."""
+    if name.byte_length() == 0 or name == "identity":
+        return _IDENTITY
+    if name == "gzip":
+        return _GZIP
+    if name == "deflate":
+        return _DEFLATE
+    return _UNKNOWN
+
+
 def _status_of_http(status: Int) -> Int:
     """What an HTTP status that isn't 200 means for a call (gRPC's
     http-grpc-status-mapping.md)."""
@@ -194,7 +223,10 @@ struct GrpcChannelConfig(Copyable, Movable):
     """HTTP/2 connections per worker (another opens only when each
     carries all the streams the server allows)."""
     var max_message: Int
-    """The longest message taken from the server (4 MiB)."""
+    """The longest message taken from the server (4 MiB), decoded."""
+    var compress: String
+    """How this channel's messages are sent: "gzip", "deflate", or "" for
+    as they are (a call may choose its own: `GrpcClientCall.compress`)."""
     var connect_timeout_ms: Int
     var ca_file: String
     """The roots an `https://` server is verified against ("": the
@@ -210,6 +242,7 @@ struct GrpcChannelConfig(Copyable, Movable):
         self.url = String(url)
         self.max_conns = 4
         self.max_message = MAX_MESSAGE
+        self.compress = String()
         self.connect_timeout_ms = 5000
         self.ca_file = String()
         self.verify = VERIFY_FULL
@@ -224,6 +257,8 @@ struct _Shared(Movable):
     var scheme: String
     var authority: String
     var max_message: Int
+    var send_enc: Int
+    """How messages are sent (_IDENTITY, _GZIP, _DEFLATE)."""
     var trust: TrustStore
     var identity: TlsIdentity
 
@@ -234,6 +269,7 @@ struct _Shared(Movable):
         var scheme: String,
         var authority: String,
         max_message: Int,
+        send_enc: Int,
         trust: TrustStore,
         identity: TlsIdentity,
     ):
@@ -243,6 +279,7 @@ struct _Shared(Movable):
         self.scheme = scheme^
         self.authority = authority^
         self.max_message = max_message
+        self.send_enc = send_enc
         self.trust = trust
         self.identity = identity
 
@@ -280,6 +317,9 @@ struct _Worker(Movable):
     var pool: Int
     var watcher: RawTask
     var closed: Bool
+    var coder: Int
+    """The worker's coder for messages sent compressed (a `Gzip`, made
+    when first needed), or 0."""
 
     def __init__(out self, shared: Int, executor: Int, pool: Int):
         self.shared = shared
@@ -287,6 +327,7 @@ struct _Worker(Movable):
         self.pool = pool
         self.watcher = RawTask(0, 0)
         self.closed = False
+        self.coder = 0
 
 
 comptime _WorkerPtr = Pointer[_Worker, MutUntrackedOrigin]
@@ -318,6 +359,10 @@ def _watch_end(addr: Int, code: Int):
         h2_pool_close(w[].pool)
         if _slot(shared) == addr:
             _set_slot(shared, _GONE)
+    if w[].coder != 0:
+        var z = Pointer[Gzip, MutUntrackedOrigin](unsafe_from_address=w[].coder)
+        z.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=z).unsafe_with_layout(Layout[Gzip].single()))
     w.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=w).unsafe_with_layout(Layout[_Worker].single()))
     _release_shared(shared)
@@ -353,6 +398,19 @@ def _pool_for(shared: Int) -> Int:
     return pool
 
 
+def _coder(shared: Int) -> Int:
+    """This worker's coder (a `Gzip`'s address), made if it wasn't; 0
+    outside a worker, or once the channel was closed here."""
+    if _pool_for(shared) == 0:
+        return 0
+    var w = _worker(_slot(shared))
+    if w[].coder == 0:
+        var z = unsafe_alloc[Gzip](1)
+        z.unsafe_write(Gzip(2))
+        w[].coder = Int(z)
+    return w[].coder
+
+
 # ---------------------------------------------------------------------- a call
 
 
@@ -365,6 +423,13 @@ struct _Call(Movable):
     var extra: H2Fields
     """The caller's metadata, until the call starts."""
     var max_message: Int
+    var send_enc: Int
+    """How our messages are sent (_IDENTITY, _GZIP, _DEFLATE)."""
+    var recv_enc: Int
+    """How the server says its coded messages are coded (`grpc-encoding`)."""
+    var plain: ByteBuf
+    """The message last received, decoded, if it came coded (`msg_coded`)."""
+    var msg_coded: Bool
     var sent_end: Bool
     """`finish` was called: no more of ours."""
     var sending: Bool
@@ -387,13 +452,17 @@ struct _Call(Movable):
     """The caller's task was cancelled while it waited (CANCELLED, and a
     unary call's outcome says so as every awaited call's does)."""
 
-    def __init__(out self, shared: Int, path: StringSpan, deadline: Int, max_message: Int):
+    def __init__(out self, shared: Int, path: StringSpan, deadline: Int, max_message: Int, send_enc: Int):
         self.shared = shared
         self.stream = 0
         self.path = String(path)
         self.deadline = deadline
         self.extra = H2Fields()
         self.max_message = max_message
+        self.send_enc = send_enc
+        self.recv_enc = _IDENTITY
+        self.plain = ByteBuf(0)
+        self.msg_coded = False
         self.sent_end = False
         self.sending = False
         self.inbuf = List[UInt8]()
@@ -431,7 +500,8 @@ def _end(c: _CallPtr, status: Int, message: StringSpan):
 @no_inline
 def _call_new(shared: Int, path: StringSpan, deadline_ns: Int) -> Int:
     var mem = unsafe_alloc[_Call](1)
-    mem.unsafe_write(_Call(shared, path, deadline_ns, _SharedPtr(unsafe_from_address=shared)[].max_message))
+    var sh = _SharedPtr(unsafe_from_address=shared)
+    mem.unsafe_write(_Call(shared, path, deadline_ns, sh[].max_message, sh[].send_enc))
     _hold(shared)
     return Int(mem)
 
@@ -450,19 +520,48 @@ def _call_free(addr: Int):
     _release_shared(shared)
 
 
-def _frame(mut out: List[UInt8], message: Span[UInt8, _]):
-    """A message as gRPC sends it: a flag (0: not compressed), its length
-    in four bytes, the message."""
+def _put_len(mut out: ByteBuf, n: Int):
+    out.append_byte(UInt8((n >> 24) & 255))
+    out.append_byte(UInt8((n >> 16) & 255))
+    out.append_byte(UInt8((n >> 8) & 255))
+    out.append_byte(UInt8(n & 255))
+
+
+def _frame(c: _CallPtr, message: Span[UInt8, _], mut out: ByteBuf):
+    """A message as gRPC sends it, into `out` (empty): a flag, its length
+    in four bytes, the message. Coded (flag 1) if the call's coding is on,
+    the message long enough and its coding smaller; else as it is (flag
+    0), which a call that names a coding may still send."""
     var n = len(message)
-    out.append(0)
-    out.append(UInt8((n >> 24) & 255))
-    out.append(UInt8((n >> 16) & 255))
-    out.append(UInt8((n >> 8) & 255))
-    out.append(UInt8(n & 255))
-    out.extend(message)
+    var src = Int(message.unsafe_ptr())
+    if c[].send_enc != _IDENTITY and n >= COMPRESS_MIN:
+        var coder = _coder(c[].shared)
+        if coder != 0:
+            var z = Pointer[Gzip, MutUntrackedOrigin](unsafe_from_address=coder)
+            out.append_byte(1)
+            _put_len(out, 0)  # the length, once known
+            if c[].send_enc == _GZIP:
+                z[].compress(src, n, out)
+            else:
+                # zlib (RFC 1950), which is what gRPC's "deflate" names.
+                out.append_byte(0x78)
+                out.append_byte(0x01)
+                z[].deflater.compress(src, n, out)
+                var adler = Int(_adler32(src, n))
+                _put_len(out, adler)
+            var coded = out.readable() - 5
+            if coded < n:
+                var p = out.read_ptr()
+                for k in range(4):
+                    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 1 + k)[] = UInt8((coded >> (8 * (3 - k))) & 255)
+                return
+            out.clear()  # no smaller: as it is
+    out.append_byte(0)
+    _put_len(out, n)
+    out.append(src, n)
 
 
-def _start(c: _CallPtr, body: Span[UInt8, _], end: Bool):
+def _start(c: _CallPtr, body: Int, body_len: Int, end: Bool):
     """Begin the call's stream: its head, and `body` (framed already)."""
     var sh = _SharedPtr(unsafe_from_address=c[].shared)
     var ex = current_executor()
@@ -473,13 +572,17 @@ def _start(c: _CallPtr, body: Span[UInt8, _], end: Bool):
     f.add(":path", c[].path)
     f.add("content-type", "application/grpc")
     f.add("te", "trailers")
-    f.add("grpc-accept-encoding", "identity")
+    f.add("grpc-accept-encoding", ACCEPT_ENCODING)
+    if c[].send_enc == _GZIP:
+        f.add("grpc-encoding", "gzip")
+    elif c[].send_enc == _DEFLATE:
+        f.add("grpc-encoding", "deflate")
     if c[].deadline >= 0 and Int(ex) != 0:
         f.add("grpc-timeout", _timeout_text(c[].deadline - ex[].now()))
     for i in range(c[].extra.count()):
         f.add_bytes(c[].extra.name(i), c[].extra.value_bytes(i))
     c[].extra.clear()
-    c[].stream = h2_request(_pool_for(c[].shared), f, Int(body.unsafe_ptr()), len(body), end)
+    c[].stream = h2_request(_pool_for(c[].shared), f, body, body_len, end)
     c[].sent_end = end
 
 
@@ -491,12 +594,12 @@ def _send_begin(addr: Int, message: Span[UInt8, _]):
     c[].sending = False
     if c[].over or c[].sent_end:
         return
-    var framed = List[UInt8](capacity=len(message) + 5)
-    _frame(framed, message)
+    var framed = ByteBuf(len(message) + 5)
+    _frame(c, message, framed)
     if c[].stream == 0:
-        _start(c, Span(framed), False)
+        _start(c, framed.read_ptr(), framed.readable(), False)
     else:
-        h2_send(c[].stream, Int(framed.unsafe_ptr()), len(framed), False)
+        h2_send(c[].stream, framed.read_ptr(), framed.readable(), False)
     c[].sending = True
     _ = framed^
 
@@ -513,7 +616,7 @@ def _finish(addr: Int):
     if c[].over or c[].sent_end:
         return
     if c[].stream == 0:
-        _start(c, _span(0, 0), True)
+        _start(c, 0, 0, True)
     else:
         h2_send(c[].stream, 0, 0, True)
     c[].sent_end = True
@@ -567,10 +670,17 @@ def _check_head(c: _CallPtr) -> Bool:
     if not kind.startswith("application/grpc"):
         _end(c, GRPC_UNKNOWN, String("the server's answer isn't gRPC (", kind, ")"))
         return False
+    # (A coding this client doesn't read fails the call only if a message
+    # comes coded: the server may name one and still send them as they are.)
     var coding = String(h2_head(c[].stream)[].get("grpc-encoding"))
-    if coding.byte_length() > 0 and coding != "identity":
-        _end(c, GRPC_INTERNAL, String("the server compressed its messages (", coding, "), which this client didn't ask for"))
-        return False
+    if coding.byte_length() == 0 or coding == "identity":
+        c[].recv_enc = _IDENTITY
+    elif coding == "gzip":
+        c[].recv_enc = _GZIP
+    elif coding == "deflate":
+        c[].recv_enc = _DEFLATE
+    else:
+        c[].recv_enc = _UNKNOWN
     return True
 
 
@@ -584,8 +694,9 @@ def _take(c: _CallPtr) -> Int:
         return _MORE
     var p = Int(c[].inbuf.unsafe_ptr()) + c[].at
     var n = _b(p + 1) << 24 | _b(p + 2) << 16 | _b(p + 3) << 8 | _b(p + 4)
-    if _b(p) != 0:
-        _end(c, GRPC_INTERNAL, "a compressed message, which this client didn't ask for")
+    var flag = _b(p)
+    if flag > 1:
+        _end(c, GRPC_INTERNAL, "a message with a flag gRPC doesn't have")
         return -1
     if n > c[].max_message:
         _end(c, GRPC_RESOURCE_EXHAUSTED, "a message larger than the client takes")
@@ -594,8 +705,32 @@ def _take(c: _CallPtr) -> Int:
         return _MORE
     c[].msg_at = c[].at + 5
     c[].msg_len = n
+    c[].msg_coded = False
     c[].at += 5 + n
+    if flag == 1:
+        if c[].recv_enc != _GZIP and c[].recv_enc != _DEFLATE:
+            _end(c, GRPC_INTERNAL, "a compressed message, in no coding this client reads")
+            return -1
+        var status = _decode(c[].recv_enc, p + 5, n, c[].plain, c[].max_message)
+        if status != GRPC_OK:
+            _end(
+                c,
+                status,
+                "a message larger than the client takes, once decoded"
+                if status == GRPC_RESOURCE_EXHAUSTED
+                else "a compressed message that doesn't decode",
+            )
+            return -1
+        c[].msg_coded = True
+        c[].msg_len = c[].plain.readable()
     return 1
+
+
+def _msg(c: _CallPtr) -> Span[UInt8, ImmUntrackedOrigin]:
+    """The message last received (decoded, if it came coded)."""
+    if c[].msg_coded:
+        return _span(c[].plain.read_ptr(), c[].msg_len)
+    return _span(Int(c[].inbuf.unsafe_ptr()) + c[].msg_at, c[].msg_len)
 
 
 def _finished(c: _CallPtr):
@@ -693,9 +828,9 @@ def _unary_begin(shared: Int, path: StringSpan, message: Span[UInt8, _], deadlin
     """A unary call begun: its message and the request's end go with its
     head."""
     var addr = _call_new(shared, path, deadline_ns)
-    var framed = List[UInt8](capacity=len(message) + 5)
-    _frame(framed, message)
-    _start(_call(addr), Span(framed), True)
+    var framed = ByteBuf(len(message) + 5)
+    _frame(_call(addr), message, framed)
+    _start(_call(addr), framed.read_ptr(), framed.readable(), True)
     _ = framed^
     return addr
 
@@ -716,7 +851,7 @@ def _unary_step(addr: Int, wait: Int) -> Int:
             _end(c, GRPC_INTERNAL, "more than one reply to a unary call")
             return -1
         c[].reply = List[UInt8](capacity=c[].msg_len)
-        c[].reply.extend(_span(Int(c[].inbuf.unsafe_ptr()) + c[].msg_at, c[].msg_len))
+        c[].reply.extend(_msg(c))
         c[].has_reply = True
         r = _recv_step(addr, _FIRST)
     return r
@@ -762,6 +897,17 @@ struct GrpcClientCall(Movable):
         if c[].stream == 0 and not c[].over:
             c[].extra.add(name, value)
 
+    def compress(self, encoding: StringSpan):
+        """How this call's messages are sent, whatever the channel's
+        `compress` says: "gzip", "deflate", or "identity" for as they are.
+        Before the first `send` or `finish`."""
+        var c = _call(self._c)
+        if c[].stream != 0 or c[].over:
+            return
+        var enc = _encoding_named(encoding)
+        if enc != _UNKNOWN:
+            c[].send_enc = enc
+
     @always_inline
     __async def send(self, message: ProtoWriter) -> Int:
         """Send a message: 0 once it has gone into frames (a server slow
@@ -795,8 +941,7 @@ struct GrpcClientCall(Movable):
 
     def message(self) -> Span[UInt8, ImmUntrackedOrigin]:
         """The message `recv` gave: valid until the next `recv`."""
-        var c = _call(self._c)
-        return _span(Int(c[].inbuf.unsafe_ptr()) + c[].msg_at, c[].msg_len)
+        return _msg(_call(self._c))
 
     def reader(self) -> ProtoReader[ImmUntrackedOrigin]:
         return ProtoReader(self.message())
@@ -842,6 +987,9 @@ struct GrpcChannel(ImplicitlyCopyable):
         var u = URL(config.url)
         if u.target != "/":
             raise Error("grpc: the channel's URL is an origin, with no path")
+        var send_enc = _encoding_named(config.compress)
+        if send_enc == _UNKNOWN:
+            raise Error("grpc: `compress` is \"gzip\", \"deflate\" or \"\"")
         var identity = TlsIdentity()
         if config.cert_file.byte_length() > 0 or config.key_file.byte_length() > 0:
             if config.cert_file.byte_length() == 0 or config.key_file.byte_length() == 0:
@@ -857,7 +1005,16 @@ struct GrpcChannel(ImplicitlyCopyable):
         origin.max_conns = max(config.max_conns, 1)
         var p = unsafe_alloc[_Shared](1)
         p.unsafe_write(
-            _Shared(key, origin^, String("https") if u.secure else String("http"), u.authority.copy(), config.max_message, trust, identity)
+            _Shared(
+                key,
+                origin^,
+                String("https") if u.secure else String("http"),
+                u.authority.copy(),
+                config.max_message,
+                send_enc,
+                trust,
+                identity,
+            )
         )
         self._shared = Int(p)
 

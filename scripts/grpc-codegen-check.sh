@@ -7,7 +7,7 @@
 # generator refuses, and that it says so. Then the other way round: the
 # client the generator makes (tests/grpc/codegen/kitchen_client.mojo, on
 # mojo_http.grpc's client) calls that server, and grpcio's own
-# (tests/grpc/proxy/py_kitchen_server.py).
+# (tests/grpc/proxy/py_kitchen_server.py, set to gzip its replies).
 #
 #   pixi run grpc-codegen-check
 #   ASAN=1 pixi run grpc-codegen-check     # the server built with AddressSanitizer
@@ -100,7 +100,8 @@ client() { # client NAME PORT [py]
 client "kitchen_client.mojo, to this server" "$PORT"
 kill $SERVER 2>/dev/null
 wait $SERVER 2>/dev/null
-"$PY" -I tests/grpc/proxy/py_kitchen_server.py "$((PORT + 1))" "$OUT/py" >"$OUT/py_server.log" 2>&1 &
+# (grpcio's server compressing every reply, so the client reads them coded.)
+"$PY" -I tests/grpc/proxy/py_kitchen_server.py "$((PORT + 1))" "$OUT/py" gzip >"$OUT/py_server.log" 2>&1 &
 SERVER=$!
 i=0
 until grep -q "listening" "$OUT/py_server.log" 2>/dev/null; do

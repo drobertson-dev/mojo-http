@@ -382,14 +382,14 @@ def _adler32(p: Int, n: Int) -> UInt32:
     return (b << 16) | a
 
 
-def _decode(encoding: Int, src: Int, n: Int, mut out: ByteBuf) -> Int:
+def _decode(encoding: Int, src: Int, n: Int, mut out: ByteBuf, limit: Int = MAX_MESSAGE) -> Int:
     """A compressed message (`grpc-encoding` gzip, or deflate: zlib's
     format) decoded into `out`: GRPC_OK, RESOURCE_EXHAUSTED past
-    MAX_MESSAGE, INTERNAL if it doesn't decode."""
+    `limit`, INTERNAL if it doesn't decode."""
     out.clear()
     if encoding == _GZIP:
         var g = Gzip()
-        var err = g.decompress(src, n, out, MAX_MESSAGE)
+        var err = g.decompress(src, n, out, limit)
         if err == INFLATE_TOO_LARGE:
             return GRPC_RESOURCE_EXHAUSTED
         return GRPC_OK if err == INFLATE_OK else GRPC_INTERNAL
@@ -402,7 +402,7 @@ def _decode(encoding: Int, src: Int, n: Int, mut out: ByteBuf) -> Int:
         return GRPC_INTERNAL
     var inf = Inflater()
     var used = 0
-    var err = inf.inflate(src + 2, n - 6, out, MAX_MESSAGE, used)
+    var err = inf.inflate(src + 2, n - 6, out, limit, used)
     if err == INFLATE_TOO_LARGE:
         return GRPC_RESOURCE_EXHAUSTED
     if err != INFLATE_OK or used != n - 6:

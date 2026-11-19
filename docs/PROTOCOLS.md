@@ -759,8 +759,14 @@ route a method (`POST /package.Service/Method`), with no generated code.
     (`GreeterClient(channel)`): a unary method takes the request struct
     and gives the reply's (`TaskOutcome[HelloReply]`), a streaming one
     gives the call.
-  - Messages go and come uncompressed (`grpc-accept-encoding: identity`);
-    no retries, no balancing over several addresses, no keepalive pings.
+  - Compression: a server's gzip- or deflate-coded messages are read
+    (the client says it takes both), decoded within `max_message`. Ours
+    go as they are unless the channel's `compress` or a call's
+    `compress(...)` names gzip or deflate; then the call says so and each
+    message of 64 bytes or more that codes smaller goes coded. A coded
+    message in a coding the client doesn't read, or that doesn't decode,
+    fails the call (INTERNAL).
+  - No retries, no balancing over several addresses, no keepalive pings.
 
 **Not implemented:** reflection.
 
@@ -796,9 +802,14 @@ before the next is sent), deadlines kept and sent, an unknown method, a
 stream cut by its deadline, 600 KB each way, 200 calls at once, a server
 that isn't there; and to grpcio's, a megabyte each way, metadata there
 and back, and a dropped call reaching the handler.
+To grpcio's the lane has it gzip every reply, so all of that is read
+back coded, and a second channel sends its requests gzip-coded.
 `tests/grpc/test_client.mojo`: a channel over TLS (ALPN `h2`), answers
 that aren't gRPC's, a task cancelled while its call waits (the server's
-handler stopped), a closed channel. Plain and under ASAN.
+handler stopped), a closed channel; messages gzip- and deflate-coded
+both ways, a short one left as it is, a call's own choice, and replies
+in a coding the client doesn't read, or that don't decode, refused.
+Plain and under ASAN.
 
 ## PostgreSQL (protocol 3.0), client side
 

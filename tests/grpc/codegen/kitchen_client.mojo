@@ -13,6 +13,9 @@
 # flow-control window), and a megabyte, which this project's test server
 # refuses and grpcio's echoes; 200 calls at once on one
 # connection; a stream cut by its deadline; a server that isn't there.
+# Then over a channel that sends its messages gzip-coded: 600 KB each
+# way. (To grpcio's server the lane starts it compressing every reply, so
+# all of the above is read back coded there.)
 # With `py`, what grpcio's server shows and ours doesn't: metadata there
 # and back (initial and trailing), and a call dropped part way, of which
 # the server's handler is told.
@@ -27,6 +30,7 @@ from mojo_http.grpc import (
     GRPC_UNAVAILABLE,
     GRPC_UNIMPLEMENTED,
     GrpcChannel,
+    GrpcChannelConfig,
     GrpcClientCall,
     GrpcReply,
     ProtoWriter,
@@ -316,7 +320,8 @@ __async def calls(addr: Int, gone: Int, py: Bool, dest: Int) -> Int:
         tagged.finish()
         var got11 = __await tagged.recv()
         var end11 = __await tagged.recv()
-        note(dest, String(got11, " ", ended(tagged, end11), " ", tagged.header("x-tag-first"), " ", tagged.trailer("x-tag-last")))  # 11
+        note(dest, String(got11, " ", ended(tagged, end11), " ", tagged.header("x-tag-first"), " ", tagged.trailer("x-tag-last"), " ",
+                          tagged.header("grpc-encoding")))  # 11
         # A call dropped part way: the server's handler is told.
         var was = __await given_up(addr)
         var dropped = k.count(in_five())
@@ -379,6 +384,26 @@ __async def many(addr: Int, n: Int, tally: Int) -> Int:
     return 0
 
 
+__async def coded(addr: Int, dest: Int) -> Int:
+    """Over a channel that sends its messages gzip-coded."""
+    var k = client_of(addr)
+    var large = big(600000)
+    var o = __await k.echo(large, in_five())
+    note(dest, checked(o^, 600000))
+    var m = sample()
+    var o2 = __await k.echo(m, in_five())
+    note(dest, echoed(o2^))
+    close_chan(addr)
+    return 0
+
+
+@no_inline
+def gzip_channel(port: Int) raises -> GrpcChannel:
+    var config = GrpcChannelConfig(String("http://127.0.0.1:", port))
+    config.compress = "gzip"
+    return GrpcChannel(config)
+
+
 @no_inline
 def check(name: StringSpan, got: StringSpan, want: StringSpan) -> Int:
     if got == want:
@@ -418,10 +443,21 @@ def main() raises:
     bad += check("a stream cut by its deadline, what it had sent kept", out[9], String("-1 ", GRPC_DEADLINE_EXCEEDED, " True"))
     bad += check("a server that isn't there: UNAVAILABLE", out[10], String(GRPC_UNAVAILABLE))
     if py:
-        bad += check("metadata there and back, initial and trailing", out[11], "1 0 0 kept kept")
+        bad += check("metadata there and back, initial and trailing; the reply gzip-coded", out[11], "1 0 0 kept kept gzip")
         bad += check("a call dropped part way: the server's handler is told", out[12], "1 1 1")
     _ = channel^
     _ = gone^
+
+    var channel3 = gzip_channel(port)
+    var out3 = List[String]()
+    var rt3 = Runtime()
+    _ = rt3.block_on(coded(Int(Pointer(to=channel3)), Int(Pointer(to=out3))))
+    _ = rt3^
+    while len(out3) < 2:
+        out3.append("missing")
+    bad += check("messages sent gzip-coded: 600 KB each way", out3[0], "600000 0")
+    bad += check("... and a short one, every field back", out3[1], "-7|1099511627776|True|héllo, gRPC|300|2.5|inside|-3|True|2|2|False")
+    _ = channel3^
 
     var channel2 = GrpcChannel(String("http://127.0.0.1:", port))
     var tally = List[Int](length=2, fill=0)

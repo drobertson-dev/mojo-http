@@ -187,7 +187,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   protoc generates from the same file.
 - A client (`GrpcChannel`): unary calls and streams either way or both,
   metadata, deadlines sent and kept, statuses as failures, a dropped
-  call cancelled. The generator makes a service's client too (unary
+  call cancelled, messages gzip- or deflate-coded either way. The generator makes a service's client too (unary
   methods typed by its messages). Checked against this server and
   grpcio's.
 - A reply's HEADERS carry the status, the date and the content type; no
@@ -709,8 +709,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - HTTP/2: no server push, no h2c upgrade (prior knowledge only). HTTP/3:
   no QPACK dynamic table, not in the ASGI bridge. No CONNECT tunnels.
 - TLS 1.3 only; no OCSP stapling, ECH or 0-RTT.
-- gRPC: no reflection; the client sends and takes messages uncompressed,
-  and doesn't retry or balance.
+- gRPC: no reflection; the client doesn't retry, or balance over several
+  addresses.
 - The reverse proxy: no active health checks or weights, no request
   trailers, no upgrades other than WebSockets.
 - Redis: no RESP3, cluster or sentinel. PostgreSQL: no COPY, text formats

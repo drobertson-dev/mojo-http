@@ -3,19 +3,24 @@
 # reach: a channel over TLS, agreed by ALPN; answers that aren't gRPC's (a
 # page, a 404), and the status each becomes; a task cancelled while its
 # call waits, the server's handler stopped; a channel closed, and the
-# calls made after.
+# calls made after. Compression: messages sent gzip- and deflate-coded and
+# the replies read back coded, a short one left as it is, a call's own
+# choice of coding, and replies in a coding this client doesn't read, or
+# that don't decode, refused.
 
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.grpc import (
+    GRPC_INTERNAL,
     GRPC_UNAVAILABLE,
     GRPC_UNIMPLEMENTED,
     GRPC_UNKNOWN,
     GrpcCall,
     GrpcChannel,
     GrpcChannelConfig,
+    GrpcClientCall,
     GrpcReply,
     ProtoWriter,
     grpc_status,
@@ -39,11 +44,38 @@ def bump(at: Int, slot: Int):
 
 
 def echo(req: Request, res: Response):
-    """t.T/Echo: the message back."""
+    """t.T/Echo: the message back (coded as it came, as this server's
+    replies are), and how the request said it was coded."""
     var call = GrpcCall(req, res)
     if not call.ok():
         return
+    res.header("x-enc", String(call.metadata("grpc-encoding")))
     call.reply_bytes(call.message())
+
+
+@no_inline
+def raw_reply(res: Response, coding: StringSpan):
+    """A reply written by hand: one message flagged as coded, its three
+    bytes not a gzip member (nor anything else)."""
+    res.header("Content-Type", "application/grpc")
+    res.header("grpc-encoding", coding)
+    res.trailer("grpc-status", "0")
+    res.write_byte(1)
+    res.write_byte(0)
+    res.write_byte(0)
+    res.write_byte(0)
+    res.write_byte(3)
+    res.write("abc")
+
+
+def odd(req: Request, res: Response):
+    """t.T/Odd: a coding this client doesn't read."""
+    raw_reply(res, "snappy")
+
+
+def broken(req: Request, res: Response):
+    """t.T/Broken: gzip by name, not by its bytes."""
+    raw_reply(res, "gzip")
 
 
 def page(req: Request, res: Response):
@@ -83,6 +115,8 @@ def routes() -> Router:
     var r = Router()
     r.post("/t.T/Echo", echo)
     r.post("/t.T/Page", page)
+    r.post("/t.T/Odd", odd)
+    r.post("/t.T/Broken", broken)
     r.post[slow]("/t.T/Slow")
     return r^
 
@@ -246,6 +280,132 @@ def test_a_task_cancelled_while_its_call_waits() raises:
     assert_equal(out[0], "cancelled")
     assert_equal(out[1], "1")
     assert_true(counts[0] == 1)  # (and the list lives until here)
+
+
+# ------------------------------------------------------------ compression
+
+
+@no_inline
+def long_text(n: Int) -> String:
+    """`n` bytes that code well and aren't all one byte."""
+    var s = String(capacity_bytes=n + 16)
+    var i = 0
+    while s.byte_length() < n:
+        s += String("line ", i % 97, " of the message; ")
+        i += 1
+    return s^
+
+
+@no_inline
+def long_message(n: Int) -> ProtoWriter:
+    return text_message(long_text(n))
+
+
+@no_inline
+def same_text(call: GrpcClientCall, n: Int) -> Bool:
+    """Whether the message `recv` gave is `long_text(n)` in field 1."""
+    var r = call.reader()
+    while r.next():
+        if r.field == 1:
+            return String(r.text()) == long_text(n)
+    return False
+
+
+@no_inline
+def heard(call: GrpcClientCall, got: Int, n: Int) -> String:
+    """`GOT SAME|how the request said it was coded|how the reply did`."""
+    return String(got, " ", same_text(call, n) if got == 1 else False, "|", call.header("x-enc"), "|", call.header("grpc-encoding"))
+
+
+@always_inline
+__async def echo_call(addr: Int, n: Int, coding: StaticString, dest: Int) -> Int:
+    """One Echo of `n` bytes as a call of its own (`coding`: the call's own
+    choice, or "" for the channel's)."""
+    var call = chan_at(addr)[].call("/t.T/Echo", in_five())
+    if coding.byte_length() > 0:
+        call.compress(coding)
+    var m = long_message(n)
+    _ = __await call.send(m)
+    call.finish()
+    var got = __await call.recv()
+    note(dest, heard(call, got, n))
+    return 0
+
+
+@no_inline
+def same_reply(var o: TaskOutcome[GrpcReply], n: Int) -> String:
+    if not o.is_success():
+        return String("failed ", grpc_status(o.error.code))
+    var reply = o.take_value()
+    var r = reply.reader()
+    while r.next():
+        if r.field == 1:
+            return String(String(r.text()) == long_text(n))
+    return String("no text")
+
+
+__async def coded(gz: Int, zl: Int, plain: Int, dest: Int) -> Int:
+    _ = __await echo_call(gz, 20000, "", dest)  # 0
+    _ = __await echo_call(zl, 20000, "", dest)  # 1
+    _ = __await echo_call(gz, 20, "", dest)  # 2: too short to code, either way
+    _ = __await echo_call(plain, 20000, "gzip", dest)  # 3: the call's own choice
+    _ = __await echo_call(gz, 20000, "identity", dest)  # 4: and its choice of none
+    _ = __await echo_call(plain, 20000, "", dest)  # 5
+    var m = long_message(300000)
+    var o6 = __await chan_at(gz)[].unary("/t.T/Echo", m, in_five())
+    note(dest, same_reply(o6^, 300000))  # 6
+    var small = text_message("x")
+    var o7 = __await chan_at(plain)[].unary("/t.T/Odd", small, in_five())
+    note(dest, said(o7^))  # 7
+    var o8 = __await chan_at(plain)[].unary("/t.T/Broken", small, in_five())
+    note(dest, said(o8^))  # 8
+    close_chan(gz)
+    close_chan(zl)
+    close_chan(plain)
+    return 0
+
+
+def test_messages_coded_both_ways() raises:
+    var server = start()
+    var url = String("http://127.0.0.1:", server.port())
+    var gz_config = GrpcChannelConfig(url)
+    gz_config.compress = "gzip"
+    var zl_config = GrpcChannelConfig(url)
+    zl_config.compress = "deflate"
+    var gz = GrpcChannel(gz_config)
+    var zl = GrpcChannel(zl_config)
+    var plain = GrpcChannel(url)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(coded(Int(Pointer(to=gz)), Int(Pointer(to=zl)), Int(Pointer(to=plain)), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    _ = gz^
+    _ = zl^
+    _ = plain^
+    while len(out) < 9:
+        out.append("missing")
+    assert_equal(out[0], "1 True|gzip|gzip")
+    assert_equal(out[1], "1 True|deflate|deflate")
+    assert_equal(out[2], "1 True|gzip|gzip")  # (named, though a message this short goes as it is)
+    assert_equal(out[3], "1 True|gzip|gzip")
+    assert_equal(out[4], "1 True||")
+    assert_equal(out[5], "1 True||")
+    assert_equal(out[6], "True")
+    assert_equal(out[7], String(GRPC_INTERNAL))
+    assert_equal(out[8], String(GRPC_INTERNAL))
+
+
+def test_a_coding_the_client_doesnt_have_is_refused_when_made() raises:
+    var config = GrpcChannelConfig("http://127.0.0.1:1")
+    config.compress = "snappy"
+    var refused = False
+    try:
+        var channel = GrpcChannel(config)
+        _ = channel^
+    except:
+        refused = True
+    assert_true(refused)
 
 
 def main() raises:

@@ -3,7 +3,10 @@ upstream scripts/grpc-proxy-check.sh puts the gateway in front of, so
 that what the proxy carries is another implementation's HTTP/2 and gRPC,
 not only this project's.
 
-    python py_kitchen_server.py PORT STUBS_DIR      (prints "listening")
+    python py_kitchen_server.py PORT STUBS_DIR [gzip]     (prints "listening")
+
+With `gzip`, every reply is sent gzip-coded to a client that says it
+reads gzip (scripts/grpc-codegen-check.sh, for this project's client).
 
 Beyond the service's methods as kitchen_server.mojo has them: Echo sends
 back the request's `x-tag` metadata as initial and as trailing metadata;
@@ -87,6 +90,7 @@ def main():
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=64),
         options=[("grpc.max_receive_message_length", 16 * 1024 * 1024), ("grpc.max_send_message_length", 16 * 1024 * 1024)],
+        compression=grpc.Compression.Gzip if sys.argv[3:] == ["gzip"] else None,
     )
     rpc.add_KitchenServicer_to_server(Kitchen(), server)
     server.add_insecure_port("127.0.0.1:%d" % port)
