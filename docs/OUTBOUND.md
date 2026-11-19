@@ -164,6 +164,64 @@ while kind > 0:
   (`client.native`), and give `receive` a deadline or let the handler's
   cancellation end it.
 
+## HTTP/2
+
+`mojo_http.client.h2` speaks HTTP/2 to one origin: the transport under
+the reverse proxy's HTTP/2 upstreams ([PROTOCOLS.md](PROTOCOLS.md),
+"Reverse proxy"), which is how gRPC passes through it. It is a lower
+layer than `Client`: a pool of connections, and on each a stream per
+request, whose two halves are used apart.
+
+```mojo
+var pool = h2_pool_new(H2Origin("127.0.0.1", 50051))   # on a worker
+var fields = H2Fields()
+fields.add(":method", "POST")
+fields.add(":scheme", "http")
+fields.add(":authority", "127.0.0.1:50051")
+fields.add(":path", "/echo")
+var s = h2_request(pool, fields, body_addr, body_len, True)   # (in a helper: see the async envelope)
+var code = __await H2Wait(s, H2_HEAD, deadline)   # 0: h2_status(s), h2_head(s)
+var n = __await H2Wait(s, H2_NEXT, deadline)      # > 0: h2_piece(s), n bytes; 0: the end, h2_trailers(s)
+h2_release(s)
+```
+
+- **Connections:** prior knowledge in cleartext (RFC 9113 3.3); over
+  TLS, `h2` by ALPN, and a server that doesn't choose it isn't spoken to.
+  One connection carries the requests until it has as many streams as
+  its peer allows (SETTINGS_MAX_CONCURRENT_STREAMS); then another is
+  opened, `H2Origin.max_conns` at most, and past that requests wait
+  their turn, in order.
+- **A request's body** goes with the call, or in pieces after it
+  (`h2_send`, then `H2_SENT` to wait until the piece is in frames, within
+  the peer's windows: a slow peer holds the sender back).
+- **A response** is taken as it comes: `H2_HEAD` (interim 1xx responses
+  are passed over), then `H2_NEXT` for each piece, then its trailers. A
+  stream holds at most `H2Origin.window` bytes untaken (256 KiB) and
+  tells the peer of room as they are taken; the connection's window is
+  given back as data arrives, so one slow stream doesn't stop the rest.
+- **Two tasks** may use a stream at once, one writing the request's body
+  and one reading the response (`h2_hold`, `h2_release`).
+- **Ends:** `h2_release` on an unfinished stream resets it (RST_STREAM
+  CANCEL). A peer's reset fails the stream (`ERR_H2_RESET`), except
+  NO_ERROR after a whole response, which only stops the request's body.
+  GOAWAY: the streams past the one it names weren't processed
+  (`ERR_H2_REFUSED`), the rest finish, and new requests go to another
+  connection. A connection that fails takes its streams with it
+  (`ERR_H2`); requests it hadn't started go to another. An origin that
+  can't be reached, or answers as something other than HTTP/2, is
+  `ERR_H2_CONNECT`.
+- **Not done:** server push (refused in SETTINGS), priorities, the
+  extended CONNECT. `Client` itself still speaks HTTP/1.1 to every
+  origin: it doesn't choose HTTP/2 by ALPN.
+
+Checked by `tests/client/test_h2.mojo` against this server (requests,
+bodies, trailers, a header block over a frame's size, 300 requests at
+once on one connection and over several, 4 MiB sent while its echo is
+read, a reader that stops and goes on, deadlines, a reset, an origin that
+isn't there and one that speaks HTTP/1.1 only, a server that goes away,
+TLS), and against grpcio's HTTP/2 by `pixi run grpc-proxy-check`. Clean
+under ASAN.
+
 ## Redirects
 
 `request`, `open` and `send` follow nothing: a 3xx is their answer.
@@ -316,7 +374,8 @@ portable error list.
 - **`Expect: 100-continue`** for an upload, and a response read while its
   request's body is still being written: `finish` comes first.
 - **On purpose, as in mojo-native-http:** no decompression, cookie jar,
-  proxies or retries; over HTTPS, no session resumption or HTTP/2.
+  proxies or retries; over HTTPS, no session resumption, and `Client`
+  doesn't choose HTTP/2 (the HTTP/2 client above is its own layer).
   (Client certificates, streams, `fetch`'s redirects and WebSockets are
   this core's; mojo-native-http's profile leaves them out.)
 - **For WebSockets:** permessage-deflate, and reconnecting.

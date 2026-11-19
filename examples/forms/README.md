@@ -8,15 +8,14 @@ checks passing is the line this project drew for its 1.0 feature freeze.
 
 ```
 client ── HTTP/1.1, HTTP/2, WebSocket ──> gateway ── HTTP/1.1 ──> api ──> PostgreSQL
-                                                                   │
-client ── gRPC (HTTP/2) ───────────────────────────────────────────┤
+client ── gRPC (HTTP/2) ────────────────> gateway ── HTTP/2 ────> api
                                                                    └── HTTP (SSE) ──> summarizer
 ```
 
 | Program | What it is |
 |---|---|
 | [api.mojo](api.mojo) | The service: forms and their submissions |
-| [gateway.mojo](gateway.mojo) | The reverse proxy in front of it (`Upstream.forward`, nothing else) |
+| [gateway.mojo](gateway.mojo) | The reverse proxy in front of it (`Upstream.forward`, nothing else): one upstream over HTTP/1.1, and the same API over HTTP/2 for the gRPC service's paths |
 | [summarizer.mojo](summarizer.mojo) | A stand-in for a language model's API: it streams a summary a word at a time |
 | [forms.proto](forms.proto), [forms_pb.mojo](forms_pb.mojo) | The gRPC side, and the bindings `tools/proto_to_mojo.py` generates from it |
 
@@ -35,10 +34,11 @@ client ── gRPC (HTTP/2) ─────────────────�
 | `forms.v1.Forms/Watch` | Each submission as it is made (gRPC, server streaming) | the same `Hub` |
 | `GET /docs`, `/openapi.json` | The REST side's document | |
 
-Everything but gRPC goes through the gateway, which holds none of it: a
-summary's events, an attachment's bytes and the live feed's messages pass
-through as they come. gRPC goes to the API directly: the proxy speaks
-HTTP/1.1 to its upstream and doesn't carry trailers, which gRPC needs.
+Everything goes through the gateway, which holds none of it: a summary's
+events, an attachment's bytes and the live feed's messages pass through as
+they come. gRPC's calls go to the API over HTTP/2 (an upstream made with
+`http2=True`), where each is a stream carried both ways at once with its
+trailers, which is where a gRPC client looks for the call's status.
 
 ## Running it
 
@@ -78,8 +78,8 @@ in Docker, the three programs (the API on two workers), clients in Python
 4. The summary arrives a word at a time (its first word long before its
    last), through the API and the gateway.
 5. Attachments of 16 MiB, with a length and in chunks, arrive whole.
-6. gRPC: `GetStats`, a missing form as NOT_FOUND, and `Watch` delivering
-   submissions as they are made.
+6. gRPC, through the gateway: `GetStats`, a missing form as NOT_FOUND, and
+   `Watch` delivering submissions as they are made.
 
 **Failure**
 7. The summarizer breaks off mid-stream: the client's stream ends with an
@@ -96,7 +96,7 @@ in Docker, the three programs (the API on two workers), clients in Python
     rolled back, its number is the next submission's, and the pool is
     whole.
 11. A gRPC call's deadline passes while its handler waits:
-    DEADLINE_EXCEEDED, and the next call is answered.
+    DEADLINE_EXCEEDED, through the gateway, and the next call is answered.
 12. A listener closes, and another vanishes: the form's listener count
     follows.
 

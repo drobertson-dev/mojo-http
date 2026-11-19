@@ -262,11 +262,12 @@ struct _Slot(ImplicitlyCopyable, Movable):
     """Or a shared block the body continues from (`Response.send_shared`):
     the stream holds a reference, and DATA comes from it, from `file_off`
     (copied into `out`, or over TLS sealed where it is: `ext`); 0 if none."""
-    var ws_rec: Int
-    """A WebSocket's sender waiting for room (its reader waits in
-    `waiter_*`: the two may be different tasks)."""
-    var ws_gen: Int
-    var ws_seq: Int
+    var tx_rec: Int
+    """A sender waiting for room: a response's `send`, or a WebSocket's.
+    Whoever reads (`Request.read`, a WebSocket's receive) waits in
+    `waiter_*`: the two may be different tasks."""
+    var tx_gen: Int
+    var tx_seq: Int
     var ws_closing: Bool
     """A WebSocket's handler returned and our close and END_STREAM went;
     the client's close (or END_STREAM) is awaited until `deadline`."""
@@ -790,7 +791,7 @@ def _abort(h: H2Ptr, i: Int, code: Int):
     if s[].producing:
         raw_cancel(sc[].stream_task)
         _wake_waiter(h, s)
-        _wake_ws_sender(h, s)
+        _wake_sender(h, s)
         if s[].state == _OPEN or s[].state == _RESPONDING:
             h[].open_count -= 1
             if h[].open_count == 0:
@@ -2114,6 +2115,7 @@ def _reap(h: H2Ptr) -> Bool:
         sc[].stream_task = RawTask(0, 0)
         s[].producing = False
         s[].waiter_rec = 0
+        s[].tx_rec = 0
         progress = True
         if s[].task:
             _count_request(sc)
@@ -2199,10 +2201,10 @@ def _frame_sent(h: H2Ptr, i: Int, s: SlotPtr, sc: ConnPtr, last: Bool):
         # A WebSocket's sender waits for room, its reader (maybe)
         # for the window held back while its output was full.
         if sc[].resp_body.readable() < _STREAM_BUF // 2:
-            _wake_ws_sender(h, s)
+            _wake_sender(h, s)
             _ws_grant(h, s, sc)
-    elif s[].waiter_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
-        _wake_waiter(h, s)
+    elif s[].tx_rec != 0 and s[].file_left == 0 and sc[].resp_body.readable() < _STREAM_BUF // 2:
+        _wake_sender(h, s)
 
 
 @always_inline
@@ -2319,10 +2321,12 @@ def _h2_wait_room(ca: Int) -> Int:
     var s = _slot(h, sc[].h2_slot)
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
+    # (The sender's own waiter: another task may be waiting in
+    # `Request.read` on this stream meanwhile, as the reverse proxy's is.)
     var tok = ex[].begin_wait()
-    s[].waiter_rec = tok.rec
-    s[].waiter_gen = tok.gen
-    s[].waiter_seq = tok.seq
+    s[].tx_rec = tok.rec
+    s[].tx_gen = tok.gen
+    s[].tx_seq = tok.seq
     return IO_PENDING
 
 
@@ -2577,10 +2581,10 @@ def _notify(h: H2Ptr):
         _ = exec_at(h[].ex)[].wake(WaitToken(h[].notify_rec, h[].notify_gen, h[].notify_seq), WAKE_NOTIFY)
 
 
-def _wake_ws_sender(h: H2Ptr, s: SlotPtr):
-    if s[].ws_rec != 0:
-        _ = exec_at(h[].ex)[].wake(WaitToken(s[].ws_rec, s[].ws_gen, s[].ws_seq), WAKE_NOTIFY)
-        s[].ws_rec = 0
+def _wake_sender(h: H2Ptr, s: SlotPtr):
+    if s[].tx_rec != 0:
+        _ = exec_at(h[].ex)[].wake(WaitToken(s[].tx_rec, s[].tx_gen, s[].tx_seq), WAKE_NOTIFY)
+        s[].tx_rec = 0
 
 
 def _ws_grant(h: H2Ptr, s: SlotPtr, sc: ConnPtr):
@@ -2671,9 +2675,9 @@ def h2_ws_out(ca: Int, wait: Bool) -> Int:
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
     var tok = ex[].begin_wait()
-    s[].ws_rec = tok.rec
-    s[].ws_gen = tok.gen
-    s[].ws_seq = tok.seq
+    s[].tx_rec = tok.rec
+    s[].tx_gen = tok.gen
+    s[].tx_seq = tok.seq
     return IO_PENDING
 
 

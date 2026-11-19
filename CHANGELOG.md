@@ -248,6 +248,20 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   the upstream chose, closes crossing with their code and reason, either
   side's vanishing closing the other. The Autobahn testsuite passes
   through it.
+- HTTP/2 upstreams (`Upstream(url, http2=True)`), and so gRPC through the
+  proxy: each request is a stream to the upstream, its body going up
+  while its response comes back, neither waiting for the other, and the
+  response's trailers passed on as trailers. Unary and streaming calls,
+  metadata, deadlines and cancellations pass as they are; a client that
+  leaves resets its stream. Checked with grpcio's client against this
+  project's gRPC server and grpcio's own (`pixi run grpc-proxy-check`).
+
+**HTTP/2, client side**
+- `mojo_http.client.h2`: connections to an origin that each carry many
+  requests (prior knowledge in cleartext, ALPN `h2` over TLS), a stream's
+  request body and response used from two tasks at once, flow control
+  both ways, trailers, resets and GOAWAY. The transport for the proxy's
+  HTTP/2 upstreams.
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from

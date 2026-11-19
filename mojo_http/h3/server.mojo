@@ -177,9 +177,10 @@ struct H3Stream(Movable):
     var expect: Int
     var body: Int
     var waiter: WaitToken
-    var ws_waiter: WaitToken
-    """A WebSocket's sender waiting for room (its reader waits in `waiter`:
-    the two may be different tasks)."""
+    var tx_waiter: WaitToken
+    """A sender waiting for room: a response's `send`, or a WebSocket's.
+    Whoever reads (`Request.read`, a WebSocket's receive) waits in
+    `waiter`: the two may be different tasks."""
 
     def __init__(out self, id: Int, quic: Int, h3: Int):
         self.block = ByteBuf(0)
@@ -200,7 +201,7 @@ struct H3Stream(Movable):
         self.expect = -1
         self.body = 0
         self.waiter = WaitToken(0, 0, 0)
-        self.ws_waiter = WaitToken(0, 0, 0)
+        self.tx_waiter = WaitToken(0, 0, 0)
         self.reuse(id, quic, h3)
 
     def reuse(mut self, id: Int, quic: Int, h3: Int):
@@ -224,7 +225,7 @@ struct H3Stream(Movable):
         self.expect = -1
         self.body = 0
         self.waiter = WaitToken(0, 0, 0)
-        self.ws_waiter = WaitToken(0, 0, 0)
+        self.tx_waiter = WaitToken(0, 0, 0)
 
 
 comptime H3StreamPtr = Pointer[H3Stream, MutUntrackedOrigin]
@@ -1011,19 +1012,21 @@ def h3_turn(env_addr: Int, conn: Int):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].producing and hs[].ctx != 0 and raw_done(_conn(hs[].ctx)[].stream_task):
             _reap(h, q, hs)
-        if hs[].ctx != 0 and _conn(hs[].ctx)[].ws != 0:
-            # A WebSocket: its sender for room, its reader (woken as DATA
-            # comes) while the server drains, to close with 1001.
+        if hs[].ctx != 0:
             var i = _qstream(q, hs[].id)
-            if hs[].ws_waiter.rec != 0 and (i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2):
-                _ = exec_at(executor)[].wake(hs[].ws_waiter, WAKE_NOTIFY)
-                hs[].ws_waiter = WaitToken(0, 0, 0)
-            if hs[].waiter.rec != 0 and (i < 0 or draining):
-                _wake_waiter(hs, executor)
-        elif hs[].waiter.rec != 0 and hs[].ctx != 0:
-            var i = _qstream(q, hs[].id)
-            if i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
-                _wake_waiter(hs, executor)
+            # A sender waiting for room: a response's, or a WebSocket's.
+            if hs[].tx_waiter.rec != 0 and (i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2):
+                _ = exec_at(executor)[].wake(hs[].tx_waiter, WAKE_NOTIFY)
+                hs[].tx_waiter = WaitToken(0, 0, 0)
+            if hs[].waiter.rec != 0:
+                if _conn(hs[].ctx)[].ws != 0:
+                    # A WebSocket's reader is woken as DATA comes; here, when
+                    # the stream has gone or the server drains (to close
+                    # with 1001).
+                    if i < 0 or draining:
+                        _wake_waiter(hs, executor)
+                elif i < 0 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
+                    _wake_waiter(hs, executor)  # a handler waiting in Request.read
         if hs[].kind == _KIND_REQUEST and hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
             var i = _qstream(q, hs[].id)
             if i >= 0:
@@ -1162,7 +1165,9 @@ def _send_prelude(ca: Int, n: Int, resumed: Bool, compress: Bool, mut q: Int, mu
     if qp[].stream_unsent(i) >= _STREAM_HIGH:
         if rec_at(ex[].current)[].cancel_requested:
             return ERR_CANCELLED
-        hs[].waiter = ex[].begin_wait()
+        # (The sender's own waiter: another task may be waiting in
+        # `Request.read` on this stream meanwhile, as the reverse proxy's is.)
+        hs[].tx_waiter = ex[].begin_wait()
         return IO_PENDING
     return 0
 
@@ -1368,7 +1373,7 @@ def h3_ws_out(ca: Int, wait: Bool) -> Int:
     var ex = exec_at(_ctx(sc[].ctx)[].executor)
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
-    hs[].ws_waiter = ex[].begin_wait()
+    hs[].tx_waiter = ex[].begin_wait()
     return IO_PENDING
 
 

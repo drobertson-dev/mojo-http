@@ -65,6 +65,20 @@ page) has that response passed on. No permessage-deflate towards the
 upstream; the client's side has it if the server does. Other upgrades
 aren't forwarded.
 
+An upstream that speaks HTTP/2 (`Upstream(url, http2=True)`,
+`UpstreamConfig.http2`): every request goes as a stream on the worker's
+HTTP/2 connections to it (mojo_http/client/h2.mojo: prior knowledge in
+cleartext, ALPN `h2` over TLS; one connection until it carries all the
+streams its peer allows, `max_conns` at most), and is carried both ways
+at once (relay_h2.mojo): the request's body up as the client sends it,
+the response back as it comes, neither waiting for the other, and the
+response's trailers passed on as trailers. That is what gRPC needs of a
+proxy, unary and streaming calls alike: the client's `te: trailers` is
+kept, and `grpc-status` arrives where its client looks for it. Nothing is
+held whole, retried or pipelined; a client that leaves resets its
+stream. A WebSocket to such an upstream is still asked for over
+HTTP/1.1.
+
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions (mojo_http/tls/client.mojo), verified
 against the system's roots or `ca_file`'s, for its host (`verify`:
@@ -97,6 +111,7 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_me
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
+from mojo_http.client.h2 import H2Fields, H2Origin, h2_pool_close, h2_pool_conns, h2_pool_drain, h2_pool_new, h2_pool_streams, h2_request
 from mojo_http.client.websocket import ws_begin
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.protocol import (
@@ -141,7 +156,8 @@ from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .parser import ChunkedDecoder, eq_ignore_case, parse_decimal
 from .relay import hop_by_hop, relay_exchange, relay_websocket
-from .server import Request, Response
+from .relay_h2 import H2X_UNREACHED, relay_h2
+from .server import Request, Response, _body_step
 
 comptime ERR_UPSTREAM = 7500
 """The upstream couldn't be reached, broke the connection, or answered
@@ -187,8 +203,11 @@ struct UpstreamConfig(Copyable, Movable):
     var key_file: String
     """A client certificate and its key, for an upstream that asks for one
     (mutual TLS); "" for none."""
+    var http2: Bool
+    """Speak HTTP/2 to the upstream (module docs): what a gRPC server
+    needs. Off by default."""
 
-    def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:
+    def __init__(out self, url: StringSpan, max_conns: Int = 64, http2: Bool = False) raises:
         var u = URL(url)
         if u.target != "/":
             raise Error("upstream: the URL is an origin, with no path")
@@ -210,6 +229,7 @@ struct UpstreamConfig(Copyable, Movable):
         self.verify = VERIFY_FULL
         self.cert_file = String()
         self.key_file = String()
+        self.http2 = http2
 
 
 # --------------------------------------------------------------- shared handle
@@ -280,12 +300,16 @@ struct _Worker(Movable):
     var client: List[OutClient]
     """The outbound client (one, made when first needed) for exchanges on
     a connection of their own: a request body passed on as it comes."""
+    var h2: Int
+    """The HTTP/2 connections to an `http2` upstream (the client's pool,
+    made when first needed), or 0."""
 
     def __init__(out self, shared: Int, executor: Int):
         self.shared = shared
         self.down_until = 0
         self.lent = 0
         self.client = List[OutClient]()
+        self.h2 = 0
         self.executor = executor
         self.config = _SharedPtr(unsafe_from_address=shared)[].config.copy()
         self.conns = List[Int]()
@@ -334,6 +358,7 @@ def _worker_unhold(addr: Int):
     var shared = w[].shared
     if _slot(shared) == addr:
         _set_slot(shared, _GONE if w[].closed else 0)
+    h2_pool_close(w[].h2)
     w.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=w).unsafe_with_layout(Layout[_Worker].single()))
     _release_shared(shared)
@@ -351,6 +376,7 @@ def _watch_end(worker: Int, code: Int):
     w[].watcher = RawTask(0, 0)
     if code == 0:
         w[].draining = True
+        h2_pool_drain(w[].h2)
     for i in range(len(w[].conns)):
         _wake_driver(w[].conns[i])
     _worker_unhold(worker)
@@ -1701,14 +1727,18 @@ __async def _answer(call: Int, code: Int, res: Response) -> Int:
 comptime _M_WHOLE = 0
 comptime _M_STREAM = 1
 comptime _M_WEBSOCKET = 2
+comptime _M_H2 = 3
 
 
 @no_inline
 def _mode(shared: Int, req: Request) -> Int:
     """How the request goes: whole over the pool (its body is here, or
-    short), as it comes, or as a WebSocket."""
+    short), as it comes, as a WebSocket, or as a stream to an HTTP/2
+    upstream."""
     if req.is_websocket():
         return _M_WEBSOCKET
+    if _SharedPtr(unsafe_from_address=shared)[].config.http2:
+        return _M_H2
     if req.body_complete():
         return _M_WHOLE
     var declared = req.header("content-length")
@@ -1830,6 +1860,115 @@ def _wsx_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
         return 0
 
 
+# ------------------------------------------------ to an upstream over HTTP/2
+#
+# Every request to an `http2` upstream is a stream on the worker's HTTP/2
+# connections, carried both ways at once (relay_h2.mojo).
+
+
+@no_inline
+def _h2x_worker(shared: Int) -> Int:
+    """The worker's record, held, its HTTP/2 pool made if it wasn't (0 if
+    there is no worker here, or it is closed)."""
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed:
+        return 0
+    var w = _worker(w_addr)
+    if w[].h2 == 0:
+        var sh = _SharedPtr(unsafe_from_address=shared)
+        ref cfg = w[].config
+        var origin = H2Origin(cfg.host, cfg.port, cfg.tls, sh[].trust.store, sh[].identity.addr)
+        origin.verify = cfg.verify
+        origin.connect_timeout_ms = cfg.connect_timeout_ms
+        origin.max_conns = cfg.max_conns
+        w[].h2 = h2_pool_new(origin)
+    w[].holders += 1
+    return w_addr
+
+
+def _has_token(value: StringSpan, token: StringSpan) -> Bool:
+    """Whether a comma-separated field value has `token` (any case)."""
+    var b = value.as_bytes()
+    var i = 0
+    while i < len(b):
+        while i < len(b) and (b[i] == 32 or b[i] == 44 or b[i] == 9):
+            i += 1
+        var start = i
+        while i < len(b) and b[i] != 44 and b[i] != 32 and b[i] != 9 and b[i] != 59:
+            i += 1
+        if i > start and eq_ignore_case(Int(b.unsafe_ptr()) + start, i - start, token):
+            return True
+        while i < len(b) and b[i] != 44:
+            i += 1
+    return False
+
+
+def _h2x_fields(w: _WorkerPtr, req: Request) raises -> H2Fields:
+    """The request's head as HTTP/2 sends it: the pseudo-header fields,
+    then the fields a forwarded request has (`_x_request`), its length if
+    it declared one, and `te: trailers` if its client takes them."""
+    ref cfg = w[].config
+    var length = -1
+    var request = _x_request(w, req, False, length)
+    var f = H2Fields()
+    f.add(":method", request.method)
+    f.add(":scheme", "https" if cfg.tls else "http")
+    f.add(":authority", request.host if request.host.byte_length() > 0 else cfg.authority)
+    f.add(":path", req.target())
+    for i in range(len(request.headers)):
+        f.add_bytes(request.headers[i].name, Span(request.headers[i].value))
+    if length >= 0:
+        f.add("content-length", String(length))
+    if _has_token(req.header("te"), "trailers"):
+        f.add("te", "trailers")
+    return f^
+
+
+@no_inline
+def _h2x_begin(w_addr: Int, req: Request) -> Int:
+    """The request begun as a stream to the upstream (the HTTP/2 client's;
+    never 0, failed already if it can't be made: a 502). A body that is
+    all here goes with it; one still coming is the relay's to carry."""
+    if w_addr == 0:
+        return h2_request(0, H2Fields())
+    var w = _worker(w_addr)
+    try:
+        var fields = _h2x_fields(w, req)
+        if not req.body_complete():
+            return h2_request(w[].h2, fields, 0, 0, False)
+        # Here already: read without waiting, as one piece or several.
+        var body = List[UInt8]()
+        var n = _body_step(req._h, req._g, False, False)
+        while n > 0:
+            body.extend(req.chunk_bytes())
+            n = _body_step(req._h, req._g, False, False)
+        if n != 0:
+            return h2_request(0, H2Fields())
+        var st = h2_request(w[].h2, fields, Int(body.unsafe_ptr()), len(body), True)
+        _ = body^
+        return st
+    except:
+        return h2_request(0, H2Fields())  # a target the client's URL doesn't take
+
+
+@no_inline
+def _h2x_done(w_addr: Int, relayed: Int) -> Int:
+    """The exchange is over: the handler's return. An upstream that
+    couldn't be reached (its 502 answered) is down here for a while, for a
+    group to pass over."""
+    if w_addr == 0:
+        return 0 if relayed == H2X_UNREACHED else relayed
+    var w = _worker(w_addr)
+    var status = relayed
+    if relayed == H2X_UNREACHED:
+        var ex = current_executor()
+        if Int(ex) != 0:
+            w[].down_until = ex[].now() + DOWN_NS
+        status = 0
+    _worker_unhold(w_addr)
+    return status
+
+
 # --------------------------------------------------------------- the handle
 
 
@@ -1853,8 +1992,8 @@ struct Upstream(ImplicitlyCopyable):
         p.unsafe_write(_Shared(config^, key, trust, identity))
         self._shared = Int(p)
 
-    def __init__(out self, url: StringSpan, max_conns: Int = 64) raises:
-        self = Upstream(UpstreamConfig(url, max_conns))
+    def __init__(out self, url: StringSpan, max_conns: Int = 64, http2: Bool = False) raises:
+        self = Upstream(UpstreamConfig(url, max_conns, http2))
 
     def __init__(out self, *, copy: Self):
         self._shared = copy._shared
@@ -1886,12 +2025,15 @@ struct Upstream(ImplicitlyCopyable):
             raw_cancel(w[].watcher)
         for i in range(len(w[].conns)):
             _wake_driver(w[].conns[i])
+        h2_pool_close(w[].h2)
+        w[].h2 = 0
 
     def connections(self) -> Int:
+        """This worker's connections to the upstream (HTTP/2's included)."""
         var w_addr = _slot(self._shared)
         if w_addr == 0 or w_addr == _GONE:
             return 0
-        return len(_worker(w_addr)[].conns)
+        return len(_worker(w_addr)[].conns) + h2_pool_conns(_worker(w_addr)[].h2)
 
     @always_inline
     __async def forward(self, req: Request, res: Response, deadline_ns: Int = -1) -> Int:
@@ -1910,6 +2052,10 @@ struct Upstream(ImplicitlyCopyable):
             status = __await _answer(call, code, res)
         elif mode == _M_STREAM:
             status = __await relay_exchange(_x_begin(shared, req, deadline_ns), req, res, _idle_ms(shared), deadline_ns)
+        elif mode == _M_H2:
+            var w = _h2x_worker(shared)
+            var relayed = __await relay_h2(_h2x_begin(w, req), req, res, _idle_ms(shared), deadline_ns)
+            status = _h2x_done(w, relayed)
         else:
             status = __await relay_websocket(_wsx_begin(shared, req, deadline_ns), req, res, _idle_ms(shared))
         return status
@@ -1975,7 +2121,7 @@ def _in_flight(shared: Int) -> Int:
     var w = _member_worker(shared)
     if w == 0:
         return 0
-    var n = 0
+    var n = h2_pool_streams(_worker(w)[].h2)
     for i in range(len(_worker(w)[].conns)):
         n += len(_conn(_worker(w)[].conns[i])[].queue)
     return n
@@ -2110,17 +2256,22 @@ struct Upstreams(ImplicitlyCopyable, Sized):
 
     var _group: Int
 
-    def __init__(out self, urls: List[String], max_conns: Int = 64) raises:
-        """One `Upstream(url, max_conns)` a URL."""
+    def __init__(out self, urls: List[String], max_conns: Int = 64, http2: Bool = False) raises:
+        """One `Upstream(url, max_conns, http2)` a URL."""
         var members = List[Upstream]()
         for i in range(len(urls)):
-            members.append(Upstream(urls[i], max_conns))
+            members.append(Upstream(urls[i], max_conns, http2))
         self = Upstreams(members^)
 
     def __init__(out self, var members: List[Upstream]) raises:
-        """From members configured as each needs (TLS, Host, limits)."""
+        """From members configured as each needs (TLS, Host, limits). They
+        speak one protocol: all HTTP/2, or none."""
         if len(members) == 0:
             raise Error("Upstreams: no members")
+        for i in range(1, len(members)):
+            var a = _SharedPtr(unsafe_from_address=members[0]._shared)[].config.http2
+            if _SharedPtr(unsafe_from_address=members[i]._shared)[].config.http2 != a:
+                raise Error("Upstreams: members that speak HTTP/2 and members that don't")
         var p = unsafe_alloc[_Group](1)
         p.unsafe_write(_Group())
         for i in range(len(members)):
@@ -2171,6 +2322,10 @@ struct Upstreams(ImplicitlyCopyable, Sized):
             status = __await _answer(answer, waited, res)
         elif mode == _M_STREAM:
             status = __await relay_exchange(_x_begin(first, req, deadline_ns), req, res, _idle_ms(first), deadline_ns)
+        elif mode == _M_H2:
+            var w = _h2x_worker(first)
+            var relayed = __await relay_h2(_h2x_begin(w, req), req, res, _idle_ms(first), deadline_ns)
+            status = _h2x_done(w, relayed)
         else:
             status = __await relay_websocket(_wsx_begin(first, req, deadline_ns), req, res, _idle_ms(first))
         return status

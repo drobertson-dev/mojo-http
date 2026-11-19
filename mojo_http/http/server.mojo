@@ -1301,11 +1301,16 @@ def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
 
 
 def _nudge_joiner(c: ConnPtr):
-    """The async handler (the running task) has read its whole body: wake
-    its connection, which waits for it to return, so that it starts
-    watching for the client leaving (S_TASK_WAIT)."""
+    """The request's body is all read: wake its connection, which waits
+    for the async handler to return, so that it starts watching for the
+    client leaving (S_TASK_WAIT). The handler's task is usually the one
+    that read it (the running task), but another task may read a request's
+    body for it (the reverse proxy's, relay_h2.mojo)."""
     var ex = exec_at(_ctx(c[].ctx)[].executor)
-    var r = rec_at(ex[].current)
+    var rec = ex[].current
+    if c[].stream_task.rec != 0 and rec_at(c[].stream_task.rec)[].gen == c[].stream_task.gen:
+        rec = c[].stream_task.rec
+    var r = rec_at(rec)
     if r[].joiner != 0:
         _ = ex[].wake(WaitToken(r[].joiner, r[].joiner_gen, r[].joiner_seq), WAKE_NOTIFY)
 

@@ -304,7 +304,7 @@ def main():
     conn.close()
     check("... and in chunks", r.status == 200 and got == want, (r.status, got))
 
-    channel = grpc.insecure_channel("127.0.0.1:%d" % API)
+    channel = grpc.insecure_channel("127.0.0.1:%d" % GATEWAY)  # (gRPC goes through the gateway too)
     stub = rpc.FormsStub(channel)
     stats = stub.GetStats(pb.FormRef(form_id=feed), timeout=5)
     check("6. gRPC: GetStats", stats.title == "Feed" and stats.submissions == 20 and stats.max_submissions == 1000, stats)

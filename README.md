@@ -140,9 +140,10 @@ it as one, failures, cancellations and concurrency included.
   pipelined and interactive transactions and LISTEN/NOTIFY for
   PostgreSQL; pub/sub and `MULTI`/`WATCH` transactions for Redis; TLS to
   both), a process-wide cache,
-  messages between workers, and a reverse proxy to HTTP/1.1 upstreams,
-  plain or HTTPS, one or a balanced group, that passes long bodies,
-  event streams and WebSockets through as they come.
+  messages between workers, and a reverse proxy to HTTP/1.1 and HTTP/2
+  upstreams, plain or over TLS, one or a balanced group, that passes
+  long bodies, event streams and WebSockets through as they come, and
+  gRPC calls with their trailers.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including

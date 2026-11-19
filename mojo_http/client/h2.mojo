@@ -1781,9 +1781,21 @@ def h2_piece_len(addr: Int) -> Int:
 
 
 @no_inline
+def h2_buffered(addr: Int) -> Int:
+    """Bytes of the response that have arrived and not been taken."""
+    return len(_stream(addr)[].data)
+
+
+@no_inline
 def h2_ended(addr: Int) -> Bool:
     """The response has ended (what arrived may still wait to be taken)."""
     return _stream(addr)[].ended
+
+
+@no_inline
+def h2_request_ended(addr: Int) -> Bool:
+    """The request's body was all given (`end`), with the call or since."""
+    return _stream(addr)[].up_end
 
 
 @no_inline

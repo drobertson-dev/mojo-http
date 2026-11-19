@@ -1021,9 +1021,40 @@ answered late stays 502 or 504; one deadline covers every member tried.
   (16 MiB), the client's by `ServerConfig.ws_max_message`.
   permessage-deflate is the client's side's only.
 
+- **HTTP/2 upstreams** (`Upstream(url, http2=True)`,
+  `UpstreamConfig.http2`), which is what a gRPC server is. Every request
+  is a stream on the worker's HTTP/2 connections to the upstream (the
+  client in [OUTBOUND.md](OUTBOUND.md): prior knowledge in cleartext,
+  ALPN `h2` over TLS; one connection until it carries all the streams
+  its peer allows, then another, `max_conns` at most).
+  - **Both ways at once.** One task reads the request's body from the
+    client and writes it to the stream, a piece written before the next
+    is read; the handler's own reads the response and sends it on, a
+    piece sent before the next is taken. Neither waits for the other, so
+    a response may begin, or end, while the request's body is still
+    going: gRPC's client-streaming and bidirectional calls pass as they
+    are. A slow reader on either side holds the other's sender back
+    through the stream's window.
+  - **The head goes on as it arrives**, when more is to come, so a
+    client has a call's first fields (or an event stream's) while it
+    waits. A response that is its fields and nothing else stays one
+    frame, as a gRPC status sent alone must.
+  - **Trailers are passed on as trailers**, so `grpc-status` arrives
+    where its client looks for it; the client's `te: trailers` is kept.
+  - **Ends.** A client that leaves, or whose body breaks off, resets its
+    stream (the upstream's handler is cancelled, as for a deadline the
+    client gave up on). An upstream that resets the stream or stops
+    sending for `stream_idle_ms` cuts the client's response short, or is
+    a 502 if none of it had come. An upstream that can't be reached is a
+    502 (UNAVAILABLE to a gRPC client), one with no head by the deadline
+    a 504.
+  - Nothing is held whole, retried or pipelined. A group's members speak
+    one protocol, all HTTP/2 or none. A WebSocket to such an upstream is
+    still asked for over HTTP/1.1.
+
 **Not implemented:** other upgrades, active health checks, weights; an
-upstream's early answer to a request still being sent (the answer is a
-502).
+HTTP/1.1 upstream's early answer to a request still being sent (the
+answer is a 502); request trailers.
 
 **Checked by:** `tests/http/test_upstream.mojo` (both servers in the
 test: fields, bodies, chunked, HEAD, an upstream closing after each
@@ -1056,6 +1087,21 @@ INFORMATIONAL, 11 NON-STRICT, which are the server's own four and seven
 where an echo and the close that follows it arrive in either order
 through two hops; none FAILED), then one WebSocket over HTTP/2 with
 hyper-h2. Both under ASAN.
+HTTP/2 upstreams: `tests/http/test_upstream_h2.mojo` (asked over HTTP/2
+and HTTP/1.1: fields, a body echoed with trailers after it, a response of
+fields and trailers alone, 4 MiB sent while its echo is read, a chunked
+body from an HTTP/1.1 client, HEAD, all over one upstream connection; an
+upstream that resets the stream, and one cut at the idle limit; a
+256 MiB response held back by a client that stops, and handlers stopped
+when their clients leave; 504 and 502; 300 requests at once; a group
+with a member gone), and from outside `pixi run grpc-proxy-check`:
+grpcio's client through a gateway to this project's gRPC server (the 38
+checks `grpc-codegen-check` makes of it directly) and to grpcio's own
+server (16: metadata there and back, initial and trailing, text and
+binary; 4 MiB each way; a server stream's messages as they are sent; ten
+rounds both ways, each answered before the next is sent; a deadline and
+a cancellation, each reaching the upstream's handler; 200 calls at once;
+UNAVAILABLE for an upstream that isn't there). Both under ASAN.
 
 ## Static files
 
