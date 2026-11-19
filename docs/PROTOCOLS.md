@@ -976,14 +976,14 @@ worker's pool of pipelined connections, as the PostgreSQL client pools.
 - **Bodies as they come.** What is short and all there goes whole, over
   the pool. The rest is passed on a piece at a time, the piece in hand
   all that is held, so the slower side sets the pace:
-  - **a response** longer than `max_body` (1 MiB), or with no length and
+  - **a response** longer than `stream_over_bytes` (1 MiB), or with no length and
     paused part way for `stream_after_ms` (10 ms; at once for
     `text/event-stream` or `X-Accel-Buffering: no`): the handler's task
     reads the upstream connection itself, sending each piece to its
     client before reading the next. The connection is outside `max_conns`
     meanwhile, what was queued behind it goes elsewhere, and it returns
     to the pool at the body's end;
-  - **a request** whose body isn't here yet and is longer than `max_body`
+  - **a request** whose body isn't here yet and is longer than `stream_over_bytes`
     or has no length: on a connection of its own, through the outbound
     client's transport, each piece written to the upstream before the
     next is read from the client; its response comes back the same way.

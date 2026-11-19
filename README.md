@@ -156,7 +156,8 @@ it as one, failures, cancellations and concurrency included.
 - An ASGI bridge for Python applications (FastAPI, Starlette).
 - An outbound HTTP/1.1 client, plain and HTTPS (TLS 1.3, certificates
   always verified), with a worker-local pool, streamed bodies both ways,
-  server-sent events, redirects when asked, and WebSockets. The database clients and
+  server-sent events, redirects when asked, and WebSockets; and an
+  HTTP/2 client beneath the proxy. The database clients and
   the proxy use its TLS sessions, verified unless their configuration says
   otherwise (PostgreSQL's sslmode, `rediss://?verify=`), and present a
   client certificate when a server asks.
@@ -186,10 +187,14 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run mtls-check` | Client certificates and certificate reload against OpenSSL, Python's ssl, curl and aioquic |
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
 | `pixi run h2-check` | h2spec, independent H2 checks, and gRPC with grpcio |
+| `pixi run grpc-codegen-check` / `grpc-proxy-check` | Generated gRPC bindings against protoc's; gRPC through the reverse proxy, to this server and to grpcio's |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic |
+| `pixi run h3-grpc-ws-check` | gRPC and proxied WebSockets over HTTP/3 |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker |
 | `pixi run redis-check` | The Redis client against redis:7 in Docker |
 | `pixi run ws-check` | WebSocket (RFC 6455, RFC 7692, RFC 8441) checks, cleartext and TLS, HTTP/1.1 and HTTP/2 |
+| `pixi run ws-autobahn` / `ws-client-autobahn` / `ws-proxy-check` | The Autobahn testsuite against the server, the WebSocket client, and through the reverse proxy |
+| `pixi run app-check` | The Forms application, checked as one (needs Docker) |
 | `pixi run api-check` | The API layer's answers compared with FastAPI's |
 | `pixi run asgi-check` | The ASGI bridge: a raw ASGI app, and FastAPI itself |
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |

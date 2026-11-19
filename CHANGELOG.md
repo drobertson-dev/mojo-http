@@ -242,7 +242,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - A client that goes away while its request is with the upstream closes
   that connection, when the request has it to itself, so the upstream's
   handler is told (a transaction it holds open is rolled back).
-- Bodies passed on as they come: a response longer than `max_body`
+- Bodies passed on as they come: a response longer than `stream_over_bytes`
   (1 MiB), an event stream, or a body with no length that pauses part
   way goes to the client a piece at a time; so does a request body that
   is long or has no length, to the upstream. Only the piece in hand is
@@ -699,9 +699,21 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   sizes and speeds.
 
 **Known limits**
-- No brotli, and no compression of files; no WebSockets over HTTP/2, or
-  HTTP/3.
-- The protocol parsers (HTTP/1.1, HPACK, TLS records, WebSocket frames)
-  have not been fuzzed; the API layer's are, against their references.
+- No brotli, and no compression of files as they are sent (`Static`
+  serves precompressed ones).
+- HTTP/2: no server push, no h2c upgrade (prior knowledge only). HTTP/3:
+  no QPACK dynamic table, not in the ASGI bridge. No CONNECT tunnels.
+- TLS 1.3 only; no OCSP stapling, ECH or 0-RTT.
+- gRPC: no client (the HTTP/2 client it would sit on is there), no
+  reflection.
+- The reverse proxy: no active health checks or weights, no request
+  trailers, no upgrades other than WebSockets.
+- Redis: no RESP3, cluster or sentinel. PostgreSQL: no COPY, text formats
+  only.
+- The outbound `Client` speaks HTTP/1.1 to every origin; the HTTP/2
+  client is a separate, lower layer.
+- Async code is written inside [the envelope](docs/ASYNC-ENVELOPE.md) the
+  stock compiler lowers correctly: pull-style calls, `@always_inline`
+  helpers, no `await` in a `for`.
 
 [Protocols](docs/PROTOCOLS.md) lists the full profile and its limits.

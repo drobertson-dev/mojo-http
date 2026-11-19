@@ -37,7 +37,7 @@ fast at. The rest are passed on as they come, with nothing held but the
 piece in hand, so the slower side sets the pace and either side going
 away ends the other:
 
-- **A response** longer than `max_body` (1 MiB), or one with no length
+- **A response** longer than `stream_over_bytes` (1 MiB), or one with no length
   whose body has paused part way for `stream_after_ms` (10 ms; at once
   if it says it is a stream: `text/event-stream`, or `X-Accel-Buffering:
   no`). Its connection is lent to the handler's task, which reads a piece
@@ -46,7 +46,7 @@ away ends the other:
   an upstream that breaks off, or sends nothing for `stream_idle_ms`
   (60 s), cuts the client's response short. A lent connection is outside
   `max_conns` while it is, and the requests queued behind it go elsewhere.
-- **A request** whose body isn't here yet and is longer than `max_body`,
+- **A request** whose body isn't here yet and is longer than `stream_over_bytes`,
   or has no length. It goes on a connection of its own through the
   worker's outbound client (relay.mojo), a piece read from the client and
   written to the upstream before the next, and its response comes back
@@ -176,9 +176,11 @@ struct UpstreamConfig(Copyable, Movable):
     """`host:port` as the upstream's Host (when not preserving the client's)."""
     var max_conns: Int
     """Connections per worker."""
-    var max_body: Int
-    """Bytes of a response body held whole: a longer one is passed on as
-    it comes."""
+    var stream_over_bytes: Int
+    """A body longer than this is passed on as it comes rather than held
+    whole (1 MiB): a response's, and a request's that isn't all here yet.
+    Nothing is refused for its length here (a server's own `max_body`
+    does that, for bodies its handlers ask for whole)."""
     var stream_after_ms: Int
     """A body with no length that has paused this long part way is passed
     on as it comes rather than held for its end (10 ms; an event stream
@@ -217,7 +219,7 @@ struct UpstreamConfig(Copyable, Movable):
         self.port = u.port
         self.authority = u.authority.copy()
         self.max_conns = max_conns
-        self.max_body = 1024 * 1024
+        self.stream_over_bytes = 1024 * 1024
         self.stream_after_ms = 10
         self.stream_idle_ms = 60000
         self.ws_max_message = 16 * 1024 * 1024
@@ -413,7 +415,7 @@ struct _Call(Movable):
     var code: Int
     var message: String
     var response: UpResponse
-    var max_body: Int
+    var stream_over_bytes: Int
     var unreached: Bool
     """It failed unsent, its upstream unreachable: another may take it."""
     var gone: Bool
@@ -432,7 +434,7 @@ struct _Call(Movable):
         self.code = 0
         self.message = String()
         self.response = UpResponse()
-        self.max_body = 0
+        self.stream_over_bytes = 0
         self.unreached = False
         self.gone = False
 
@@ -502,7 +504,7 @@ def _call_new(shared: Int, req: Request, got_body: Int, deadline_ns: Int) -> Int
     q[].worker = w_addr
     w[].holders += 1
     ref cfg = w[].config
-    q[].max_body = cfg.max_body
+    q[].stream_over_bytes = cfg.stream_over_bytes
     var method = req.method()
     q[].head_request = method == "HEAD"
     q[].idempotent = method == "GET" or method == "HEAD" or method == "OPTIONS" or method == "PUT" or method == "DELETE"
@@ -1190,7 +1192,7 @@ def _process(addr: Int) -> Bool:
         elif c[].framing == FRAME_LENGTH:
             var n = q[].response.length
             if have < n:
-                if n > q[].max_body:
+                if n > q[].stream_over_bytes:
                     return _lend(addr)
                 if len(c[].inbuf) - c[].body_start < n:
                     _compact(c)
@@ -1206,14 +1208,14 @@ def _process(addr: Int) -> Bool:
                 return False
             c[].pos = at
             if not c[].chunk.done():
-                if c[].chunk.body_len > q[].max_body:
+                if c[].chunk.body_len > q[].stream_over_bytes:
                     return _lend(addr)
                 return True
             q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].body_start + c[].chunk.body_len])
             _complete(addr, at)
         else:
             # Until the connection closes: `_on_eof` finishes it.
-            if have > q[].max_body:
+            if have > q[].stream_over_bytes:
                 return _lend(addr)
             return True
         if c[].closing:
@@ -1411,7 +1413,7 @@ __async def _driver(addr: Int) -> Int:
 
 # ------------------------------------------- a response passed on as it comes
 #
-# A response that is longer than `max_body`, or whose body has no length
+# A response that is longer than `stream_over_bytes`, or whose body has no length
 # and pauses part way (an event stream, a slow download), isn't gathered.
 # Its connection is lent to the call's own task, the handler's: the driver
 # parks, and the task reads the socket itself, a piece at a time, sending
@@ -1486,7 +1488,7 @@ def _lend(addr: Int) -> Bool:
             mem.unsafe_write(_Call(0, -1))
             mem[].state = _Q_ABANDONED
             mem[].head_request = f[].head_request
-            mem[].max_body = f[].max_body
+            mem[].stream_over_bytes = f[].stream_over_bytes
             c[].queue[i] = Int(mem)
             f[].retried = True
             _route(c[].worker, fa, addr)
@@ -1717,7 +1719,7 @@ __async def _answer(call: Int, code: Int, res: Response) -> Int:
 
 # ------------------------------------------- a request passed on as it comes
 #
-# A request whose body isn't here yet, and is longer than `max_body` or
+# A request whose body isn't here yet, and is longer than `stream_over_bytes` or
 # has no length, isn't read whole first. It goes on a connection of its
 # own, through the worker's outbound client, piece by piece as its client
 # sends it (relay.mojo), and its response comes back the same way. Such a
@@ -1745,7 +1747,7 @@ def _mode(shared: Int, req: Request) -> Int:
     if declared.byte_length() > 0:
         var ok = False
         var n = parse_decimal(Int(declared.unsafe_ptr()), declared.byte_length(), ok)
-        if ok and n <= _SharedPtr(unsafe_from_address=shared)[].config.max_body:
+        if ok and n <= _SharedPtr(unsafe_from_address=shared)[].config.stream_over_bytes:
             return _M_WHOLE
     return _M_STREAM
 
