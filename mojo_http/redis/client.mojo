@@ -969,8 +969,11 @@ def _fill(addr: Int) -> Int:
             c[].inbuf.resize(max(cap * 2, live + _ROOM), 0)
     if c[].tls != 0:
         # Records into the session; what they carry, into `inbuf`.
+        # (The room first: making it is what says how much there is. A full
+        # buffer read as no room, and a receive of nothing as a close.)
+        var tptr = tls_room(c[].tls)
         var troom = tls_room_len(c[].tls)
-        var tn = sys_recv(Int32(s[].fd), tls_room(c[].tls), troom)
+        var tn = sys_recv(Int32(s[].fd), tptr, troom)
         if tn > 0:
             if tn < troom and not s[].hup and not s[].err:
                 s[].readable = False

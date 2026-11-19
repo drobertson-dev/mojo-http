@@ -931,6 +931,15 @@ __async def tls_in_use(db_addr: Int, dest: Int) -> Int:
     return 0
 
 
+__async def tls_big(db_addr: Int, dest: Int) -> Int:
+    """Six megabytes of rows over TLS: more than the session's record
+    buffer holds, so it fills, again and again."""
+    var o = __await db_at(db_addr)[].query("SELECT g, repeat('x', 100) FROM generate_series(1, 50000) g")
+    rec_big(dest, o^)
+    close_db(db_addr)
+    return 0
+
+
 def run_who(url: String, want: String) raises -> Int:
     var db = Postgres(url, max_conns=2)
     var out = List[String]()
@@ -1422,6 +1431,13 @@ def main() raises:
         _ = rtm^
         bad += check("TLS: 500 queries at once", String(tc[0], " ok, ", tc[1], " bad"), "500 ok, 0 bad")
         _ = dbm^
+        var dbb = Postgres(String(th, "?sslmode=require"), max_conns=2)
+        var outb = List[String]()
+        var rtb = Runtime()
+        _ = rtb.block_on(tls_big(Int(Pointer(to=dbb)), Int(Pointer(to=outb))))
+        _ = rtb^
+        bad += check("TLS: 50,000 rows", outb[0] if len(outb) > 0 else String("nothing"), "50000|50000|100")
+        _ = dbb^
 
     # Handlers that query, on two workers; then a graceful shutdown that
     # doesn't wait out its grace period for the pools.

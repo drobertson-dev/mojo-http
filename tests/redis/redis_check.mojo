@@ -377,6 +377,40 @@ def check(name: StringSpan, got: StringSpan, want: StringSpan) -> Int:
     return 1
 
 
+@no_inline
+def set_big() -> Cmd:
+    return Cmd("SET").arg("mojo:big").arg(String("0123456789abcdef") * 131072)
+
+
+@no_inline
+def get_big() -> Cmd:
+    return Cmd("GET").arg("mojo:big")
+
+
+@no_inline
+def rec_len(dest: Int, var o: TaskOutcome[Reply]):
+    """The reply's kind and length, or `failed CODE`."""
+    var out = Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=dest)
+    if o.is_success():
+        var r = o.take_value()
+        out[].append(String(r.kind(), ":", r.text().byte_length()))
+    else:
+        out[].append(String("failed ", o.error.code))
+
+
+__async def big_once(addr: Int, dest: Int) -> Int:
+    """Two megabytes there and back: more than a TLS session's record
+    buffer holds, so it fills, again and again."""
+    var s = set_big()
+    var o1 = __await db_at(addr)[].run(s)
+    rec_len(dest, o1^)
+    var g = get_big()
+    var o2 = __await db_at(addr)[].run(g)
+    rec_len(dest, o2^)
+    close_db(addr)
+    return 0
+
+
 def run_ping(url: String, want: String, name: String) raises -> Int:
     var db = Redis(url)
     var out = List[String]()
@@ -555,6 +589,14 @@ def main() raises:
         _ = rt4^
         bad += check("TLS: 500 SET+GET at once", String(tc[0], " ok, ", tc[1], " bad"), "500 ok, 0 bad")
         _ = db3^
+        var db4 = Redis(String(base, "?ca_file=", ca, "&verify=ca"))
+        var outb = List[String]()
+        var rt5 = Runtime()
+        _ = rt5.block_on(big_once(Int(Pointer(to=db4)), Int(Pointer(to=outb))))
+        _ = rt5^
+        bad += check("TLS: 2 MiB set", outb[0] if len(outb) > 0 else String("nothing"), "1:2")
+        bad += check("TLS: 2 MiB got", outb[1] if len(outb) > 1 else String("nothing"), "4:2097152")
+        _ = db4^
 
     _ = setenv("REDIS_CHECK_URL", String("redis://", host, ":", port))
     var r = Router()
