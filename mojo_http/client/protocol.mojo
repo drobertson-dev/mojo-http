@@ -83,9 +83,10 @@ struct URL(ImplicitlyCopyable):
         if start < 0:
             raise Error("absolute http:// or https:// URL required")
         var scheme = ascii_lower(text[byte=0:start])
-        if scheme != "http" and scheme != "https":
+        # (ws and wss are http and https to a connection: RFC 6455 3.)
+        if scheme != "http" and scheme != "https" and scheme != "ws" and scheme != "wss":
             raise Error("unsupported URL scheme")
-        self.secure = scheme == "https"
+        self.secure = scheme == "https" or scheme == "wss"
         start += 3
         var b = text.as_bytes()
         var end = start

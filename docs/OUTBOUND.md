@@ -124,6 +124,46 @@ while code == 1:                                            # 1: a piece; 0: the
   function passed as a value, so nothing here takes a callback: the
   caller's own loop asks for the next piece.
 
+## WebSockets
+
+```mojo
+from mojo_http.client.websocket import connect_websocket
+
+var request = OutboundRequest("wss://feeds.example.test/prices")   # ws://, wss://, http://, https://
+request.header("Sec-WebSocket-Protocol", "v2, v1")                # to offer subprotocols
+var o = __await connect_websocket(client, request)
+if not o.is_success(): ...                                         # error.message says why
+var ws = o.take_value()                                            # ws.protocol(): the one chosen
+_ = __await ws.send_text("subscribe")
+var kind = __await ws.receive()                                    # WS_TEXT, WS_BINARY, or a negative status
+while kind > 0:
+    use(ws.message())                                              # or ws.message_bytes(); until the next receive
+    kind = __await ws.receive()
+```
+
+- **It runs on the client's transport:** its pool's limits, its lookups,
+  its TLS and its trust. A WebSocket's connection is its own, and closes
+  when the `ClientWebSocket` is dropped.
+- **Opening** checks the answer as RFC 6455 4.1 says: a 101, the key's
+  `Sec-WebSocket-Accept`, no extension (none is offered: no
+  permessage-deflate), a subprotocol only from those offered. Any other
+  answer fails, and the message names the status.
+- **`receive(deadline_ns)`** gives a whole message (fragments joined,
+  text checked as UTF-8), up to `max_message` (16 MiB unless
+  `connect_websocket` is told). Pings are answered. A negative status
+  otherwise: `ERR_CLOSED` (`close_code()`, `close_reason()`; 1006 when
+  the connection ended without a close frame), `ERR_MALFORMED` or
+  `ERR_TOO_LARGE` when the server broke the protocol or the limit (a
+  close went back: `end_code()`), `ERR_TIMED_OUT` at the deadline (the
+  socket is as it was) or `ERR_CANCELLED`.
+- **`send_text`, `send_binary`, `ping`, `close(code, reason)`:** one
+  masked frame each. One task may send while another receives.
+  `wait_closed(deadline_ns)` waits for the server to close the connection
+  after the closing handshake, the order the RFC asks for.
+- **Inside a server,** make it with the handler's client's native one
+  (`client.native`), and give `receive` a deadline or let the handler's
+  cancellation end it.
+
 ## Redirects
 
 `request`, `open` and `send` follow nothing: a 3xx is their answer.
@@ -277,8 +317,9 @@ portable error list.
   request's body is still being written: `finish` comes first.
 - **On purpose, as in mojo-native-http:** no decompression, cookie jar,
   proxies or retries; over HTTPS, no session resumption or HTTP/2.
-  (Client certificates, streams and `fetch`'s redirects are this core's;
-  mojo-native-http's profile leaves them out.)
+  (Client certificates, streams, `fetch`'s redirects and WebSockets are
+  this core's; mojo-native-http's profile leaves them out.)
+- **For WebSockets:** permessage-deflate, and reconnecting.
 
 ## The portable example
 
@@ -357,6 +398,15 @@ curl http://127.0.0.1:8090/upstream
   from a server and byte by byte; a body sent in pieces; each redirect
   rule; and a handler relaying an upstream's stream, whose upstream stops
   when the relay's own client leaves. All pass under ASAN.
+- **`pixi run ws-client-autobahn`** runs the Autobahn testsuite's fuzzing
+  server (Docker) against the WebSocket client, through
+  [tests/ws/ws_client.mojo](../tests/ws/ws_client.mojo): sections 1 to 10,
+  301 cases. 294 OK; 4 NON-STRICT (6.4.1-4: invalid UTF-8 is found once
+  the message is whole, not fragment by fragment); 3 INFORMATIONAL (close
+  codes a peer may choose); none FAILED, and every close OK. The same
+  with the client built under ASAN. `tests/client/test_websocket.mojo`
+  has it against this server's WebSockets, in the clear and over TLS,
+  with one task sending while another receives.
 - **`pixi run fuzz --target response`** reads generated responses as this
   client does, whole and in pieces, and compares with h11. Each is read a
   second time as a stream, which must give the same status, body and

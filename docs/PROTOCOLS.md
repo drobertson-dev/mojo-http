@@ -927,9 +927,23 @@ the request goes on to the next member, whatever its method; afterwards
 it's tried again (passive health). A request sent and then lost or
 answered late stays 502 or 504; one deadline covers every member tried.
 
-**Not implemented:** upgrades (WebSockets), active health checks,
-weights; an upstream's early answer to a request still being sent (the
-answer is a 502).
+- **WebSockets** are carried by their messages, so a client's over
+  HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 reaches an HTTP/1.1 upstream the
+  same way. The upstream is asked first (the WebSocket client:
+  [OUTBOUND.md](OUTBOUND.md)), with the subprotocols the client offered
+  and the fields any forwarded request has. If it switches, the client's
+  handshake is answered with the subprotocol it chose, and two tasks pass
+  messages, one each way, each sent before the next is taken. A close
+  crosses with its code and reason; a side that vanishes closes the other
+  (1001 to the upstream, 1011 to the client). An upstream that answers
+  some other way (a 403, a page) has that response passed on. Messages
+  from the upstream are bounded by `UpstreamConfig.ws_max_message`
+  (16 MiB), the client's by `ServerConfig.ws_max_message`.
+  permessage-deflate is the client's side's only.
+
+**Not implemented:** other upgrades, active health checks, weights; an
+upstream's early answer to a request still being sent (the answer is a
+502).
 
 **Checked by:** `tests/http/test_upstream.mojo` (both servers in the
 test: fields, bodies, chunked, HEAD, an upstream closing after each
@@ -948,6 +962,17 @@ streams beside a pool of one; the same through a group and to a TLS
 upstream; request bodies of 12 MiB with a length and 3 MiB in chunks, a
 64 MiB one held back by an upstream that reads slowly, a client leaving
 part way, an upstream that isn't there), plain and under ASAN.
+WebSockets: `tests/http/test_upstream_ws.mojo` (text, binary and 300 KiB
+there and back, fifty messages in order, the subprotocol, the forwarded
+fields, each side's close reaching the other with its code and reason, a
+403 and a page for a handshake, an upstream that isn't there, a client
+that vanishes, an upstream that stops), and from outside `pixi run
+ws-proxy-check`: the Autobahn testsuite through `tests/ws/ws_proxy.mojo`
+to the echo server, sections 1 to 7 and 10 (247 cases: 233 OK, 3
+INFORMATIONAL, 11 NON-STRICT, which are the server's own four and seven
+where an echo and the close that follows it arrive in either order
+through two hops; none FAILED), then one WebSocket over HTTP/2 with
+hyper-h2. Both under ASAN.
 
 ## Static files
 

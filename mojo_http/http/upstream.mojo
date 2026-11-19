@@ -50,7 +50,17 @@ away ends the other:
   the same way. It isn't pipelined or retried, and a group gives it to
   one member.
 
-No WebSocket or other upgrade yet.
+A WebSocket is carried by its messages (relay.mojo), since the server
+speaks WebSocket to its client over HTTP/1.1, HTTP/2 and HTTP/3 alike:
+the upstream is asked first, with the subprotocols the client offered
+and the fields any forwarded request has; if it switches, the client's
+handshake is answered with the subprotocol it chose, and two tasks pass
+messages, one each way. A close crosses with its code and reason; either
+side vanishing closes the other (1001 to the upstream, 1011 to the
+client). An upstream that answers the handshake some other way (a 403, a
+page) has that response passed on. No permessage-deflate towards the
+upstream; the client's side has it if the server does. Other upgrades
+aren't forwarded.
 
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions (mojo_http/tls/client.mojo), verified
@@ -84,6 +94,7 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_me
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
+from mojo_http.client.websocket import ws_begin
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.protocol import (
     FRAME_CHUNKED,
@@ -126,7 +137,7 @@ from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .parser import ChunkedDecoder, eq_ignore_case, parse_decimal
-from .relay import hop_by_hop, relay_exchange
+from .relay import hop_by_hop, relay_exchange, relay_websocket
 from .server import Request, Response
 
 comptime ERR_UPSTREAM = 7500
@@ -156,6 +167,9 @@ struct UpstreamConfig(Copyable, Movable):
     var stream_idle_ms: Int
     """A response being passed on as it comes may go this long without a
     byte before it is cut (60 s; 0: no limit)."""
+    var ws_max_message: Int
+    """The longest WebSocket message taken from the upstream (16 MiB; the
+    client's are bounded by `ServerConfig.ws_max_message`)."""
     var connect_timeout_ms: Int
     var preserve_host: Bool
     var forwarded_proto: String
@@ -184,6 +198,7 @@ struct UpstreamConfig(Copyable, Movable):
         self.max_body = 1024 * 1024
         self.stream_after_ms = 10
         self.stream_idle_ms = 60000
+        self.ws_max_message = 16 * 1024 * 1024
         self.connect_timeout_ms = 5000
         self.preserve_host = True
         self.forwarded_proto = String()
@@ -1667,12 +1682,15 @@ __async def _answer(call: Int, code: Int, res: Response) -> Int:
 
 comptime _M_WHOLE = 0
 comptime _M_STREAM = 1
+comptime _M_WEBSOCKET = 2
 
 
 @no_inline
 def _mode(shared: Int, req: Request) -> Int:
     """How the request goes: whole over the pool (its body is here, or
-    short), or as it comes."""
+    short), as it comes, or as a WebSocket."""
+    if req.is_websocket():
+        return _M_WEBSOCKET
     if req.body_complete():
         return _M_WHOLE
     var declared = req.header("content-length")
@@ -1689,28 +1707,35 @@ def _idle_ms(shared: Int) -> Int:
     return _SharedPtr(unsafe_from_address=shared)[].config.stream_idle_ms
 
 
-@no_inline
-def _x_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
-    """The request begun on the worker's outbound client: its head as
-    `_call_new` writes one for the pool, its body to follow. The client's
-    call (0 if it can't be made: a 502)."""
+def _x_client(shared: Int) -> Int:
+    """The worker's record, its outbound client made if it wasn't (0 if
+    there is no worker here, or it is closed)."""
     var w_addr = _worker_for(shared)
     if w_addr == 0 or _worker(w_addr)[].closed:
         return 0
     var w = _worker(w_addr)
-    ref cfg = w[].config
     if len(w[].client) == 0:
         var sh = _SharedPtr(unsafe_from_address=shared)
         try:
-            w[].client.append(OutClient(ClientTlsConfig(sh[].trust, sh[].identity, cfg.verify), capacity=1024, per_origin=cfg.max_conns))
+            w[].client.append(
+                OutClient(ClientTlsConfig(sh[].trust, sh[].identity, w[].config.verify), capacity=1024, per_origin=w[].config.max_conns)
+            )
         except:
             return 0
-    var method = req.method()
+    return w_addr
+
+
+def _x_request(w: _WorkerPtr, req: Request, websocket: Bool, mut length: Int) raises -> OutRequest:
+    """The request as the outbound client sends it: the head `_call_new`
+    writes for the pool (the same fields kept, dropped and added). A
+    WebSocket's handshake keeps the subprotocols offered and leaves the
+    key, version and extensions to the client that makes it."""
+    ref cfg = w[].config
     var host = req.header("host")
     var connection = req.header("connection")
     var headers = List[OutHeader]()
     var xff = String()
-    var length = -1
+    length = -1
     for i in range(req.header_count()):
         var name = req.header_name(i)
         var p = Int(name.unsafe_ptr())
@@ -1726,6 +1751,13 @@ def _x_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
             continue
         if eq_ignore_case(p, n, "expect") or eq_ignore_case(p, n, "x-forwarded-host") or eq_ignore_case(p, n, "x-forwarded-proto"):
             continue
+        if websocket and (
+            eq_ignore_case(p, n, "sec-websocket-key")
+            or eq_ignore_case(p, n, "sec-websocket-version")
+            or eq_ignore_case(p, n, "sec-websocket-extensions")
+            or eq_ignore_case(p, n, "sec-websocket-accept")
+        ):
+            continue
         if eq_ignore_case(p, n, "x-forwarded-for"):
             if xff.byte_length() > 0:
                 xff += ", "
@@ -1740,14 +1772,44 @@ def _x_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
         headers.append(OutHeader("x-forwarded-host", host))
     if cfg.forwarded_proto.byte_length() > 0:
         headers.append(OutHeader("x-forwarded-proto", cfg.forwarded_proto))
+    var url = URL(String("https" if cfg.tls else "http", "://", cfg.authority, req.target()))
+    var request = OutRequest(url, String("GET") if websocket else String(req.method()), headers^, List[UInt8]())
+    if cfg.preserve_host and host.byte_length() > 0:
+        request.host = String(host)
+    return request^
+
+
+@no_inline
+def _x_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
+    """The request begun on the worker's outbound client, its body to
+    follow. The client's call (0 if it can't be made: a 502)."""
+    var w_addr = _x_client(shared)
+    if w_addr == 0:
+        return 0
+    var w = _worker(w_addr)
     try:
-        var url = URL(String("https" if cfg.tls else "http", "://", cfg.authority, req.target()))
-        var request = OutRequest(url, String(method), headers^, List[UInt8]())
-        if cfg.preserve_host and host.byte_length() > 0:
-            request.host = String(host)
+        var length = -1
+        var request = _x_request(w, req, False, length)
         return _out_new(w[].client[0]._state, request, deadline_ns, _UPLOADED, length)
     except:
         return 0  # a target the client's URL doesn't take
+
+
+@no_inline
+def _wsx_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
+    """A WebSocket's handshake begun with the upstream, on the worker's
+    outbound client: the WebSocket client's record (0 if it can't be
+    made: a 502)."""
+    var w_addr = _x_client(shared)
+    if w_addr == 0:
+        return 0
+    var w = _worker(w_addr)
+    try:
+        var length = -1
+        var request = _x_request(w, req, True, length)
+        return ws_begin(w[].client[0]._state, request, deadline_ns, w[].config.ws_max_message)
+    except:
+        return 0
 
 
 # --------------------------------------------------------------- the handle
@@ -1821,14 +1883,17 @@ struct Upstream(ImplicitlyCopyable):
         was given up (its body failed, the task was cancelled, or a
         response passed on as it came broke off)."""
         var shared = self._shared
+        var mode = _mode(shared, req)
         var status = 0
-        if _mode(shared, req) == _M_WHOLE:
+        if mode == _M_WHOLE:
             var got = __await req.read_body()
             var call = _call_new(shared, req, got, deadline_ns)
             var code = __await _CallWait(call)
             status = __await _answer(call, code, res)
-        else:
+        elif mode == _M_STREAM:
             status = __await relay_exchange(_x_begin(shared, req, deadline_ns), req, res, _idle_ms(shared), deadline_ns)
+        else:
+            status = __await relay_websocket(_wsx_begin(shared, req, deadline_ns), req, res, _idle_ms(shared))
         return status
 
 
@@ -2070,8 +2135,9 @@ struct Upstreams(ImplicitlyCopyable, Sized):
         member (the least busy that is up) and no further."""
         var group = self._group
         var first = _pick(group)
+        var mode = _mode(first, req)
         var status = 0
-        if _mode(first, req) == _M_WHOLE:
+        if mode == _M_WHOLE:
             var got = __await req.read_body()
             var plan = _plan_new(group, got, deadline_ns)
             var settled = False
@@ -2081,6 +2147,8 @@ struct Upstreams(ImplicitlyCopyable, Sized):
                 settled = _plan_settled(plan, call, code)
             var answer = _plan_end(plan)
             status = __await _answer(answer, _call_waited(answer), res)
-        else:
+        elif mode == _M_STREAM:
             status = __await relay_exchange(_x_begin(first, req, deadline_ns), req, res, _idle_ms(first), deadline_ns)
+        else:
+            status = __await relay_websocket(_wsx_begin(first, req, deadline_ns), req, res, _idle_ms(first))
         return status

@@ -9,7 +9,9 @@ the request's context.
 This core's own additions: `ResponseStream` (`Client.open`: a body read
 piece by piece), `ServerEvents` and `SseParser` (server-sent events),
 `Upload` (`Client.send`: a body written piece by piece), and
-`Client.fetch`, which follows redirects."""
+`Client.fetch`, which follows redirects. The WebSocket client is
+`mojo_http.client.websocket` (it brings the server's WebSocket code with
+it, so it isn't named here)."""
 
 from mojo_http.client.client import Client, ClientTlsConfig, ResponseStream, ServerEvents, Upload
 from mojo_http.client.sse import SseParser

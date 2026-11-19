@@ -228,6 +228,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   is long or has no length, to the upstream. Only the piece in hand is
   held, the slower side sets the pace, and either side leaving ends the
   other. Short bodies still go whole, over the pipelined pool.
+- WebSockets through it, by their messages, so a client's over HTTP/1.1,
+  HTTP/2 or HTTP/3 reaches an HTTP/1.1 upstream alike: the subprotocol
+  the upstream chose, closes crossing with their code and reason, either
+  side's vanishing closing the other. The Autobahn testsuite passes
+  through it.
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from
@@ -541,6 +546,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   as browsers do (the method and body kept or dropped by status), with a
   count and one deadline for all of it. Another origin isn't given
   `Authorization` or `Cookie`, and `https` is never left for `http`.
+- **A WebSocket client** (`connect_websocket`, RFC 6455) on the same
+  transport: `ws://` and `wss://`, subprotocols, whole messages with a
+  size bound, pings answered, both closing handshakes, one task sending
+  while another receives. The Autobahn testsuite's fuzzing server: 301
+  cases, none failed.
 - **Deadlines and cancellation;** nothing that failed on a reused
   connection is sent again. A context cancelled already fails a call at
   once. A dependency cleanup's context caps the call's deadline by its

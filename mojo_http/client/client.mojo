@@ -250,6 +250,9 @@ comptime _STREAMED = 1
 """Its body handed out in pieces (`open`)."""
 comptime _UPLOADED = 2
 """The request's body written in pieces first (`send`)."""
+comptime _UPGRADED = 3
+"""It asks to switch protocols (`upgrade`): after a 101, the connection's
+bytes are the stream's, both ways."""
 
 
 struct _Call(Movable):
@@ -301,6 +304,10 @@ struct _Call(Movable):
     var upload_left: Int
     """An upload with a declared length: its bytes still to write (-1: it
     goes in chunks)."""
+    var upgrading: Bool
+    """It asked to switch protocols: a 101 is its answer, not an error."""
+    var upgraded: Bool
+    """The server switched: the connection is no longer HTTP's."""
 
     def __init__(out self, pool: Int):
         self.pool = pool
@@ -340,6 +347,8 @@ struct _Call(Movable):
         self.eof = False
         self.interrupted = 0
         self.upload_left = -1
+        self.upgrading = False
+        self.upgraded = False
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0 and not self.cancelled:
@@ -366,7 +375,9 @@ def _io_failure(code: Int) -> String:
 
 
 @no_inline
-def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE, length: Int = -1) -> Int:
+def _call_new(
+    pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE, length: Int = -1, upgrade: StringSpan = ""
+) -> Int:
     """A call for `request`: encoded, its connection taken from the pool or
     its addresses to connect to known (or a lookup started). Its address;
     a call that failed here goes straight to `_call_finish`."""
@@ -383,7 +394,8 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE,
     c[].port = request.url.port
     c[].head_request = request.method == "HEAD"
     c[].max_body = p[].max_body
-    c[].streaming = mode == _STREAMED
+    c[].streaming = mode == _STREAMED or mode == _UPGRADED
+    c[].upgrading = mode == _UPGRADED
     c[].phase = _DONE
     if Int(current_executor()) != p[].executor:
         c[].fail(ERR_WRONG_WORKER, "outbound client belongs to another worker")
@@ -394,7 +406,7 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE,
     if c[].deadline <= now:
         c[].fail(ERR_TIMED_OUT, "the request's deadline passed")
         return addr
-    var e = encode_request(request, p[].max_body, c[].out, mode == _UPLOADED, length)
+    var e = encode_request(request, p[].max_body, c[].out, mode == _UPLOADED, length, upgrade)
     if e[0] != 0:
         c[].fail(e[0], e[1].copy())
         return addr
@@ -678,6 +690,16 @@ def _advance(c: _CallPtr):
             return
         if head[0] < 0:
             c[].fail(-head[0], head[2].copy())
+            return
+        if c[].response.status == 101 and c[].upgrading:
+            # The answer to an upgrade: from here the connection's bytes are
+            # the stream's, as they are, until it closes.
+            c[].pos += head[0]
+            c[].body_start = c[].pos
+            c[].framing = FRAME_EOF
+            c[].phase = _BODY
+            c[].upgraded = True
+            c[].response.reusable = False
             return
         if c[].response.status < 200:
             if c[].response.status == 101:
@@ -991,6 +1013,23 @@ def _stream_drop(addr: Int):
         _ = _call_finish(addr)
 
 
+@no_inline
+def _raw_put(addr: Int, data: Int, n: Int, deadline_ns: Int):
+    """Bytes for an upgraded connection, as they are, queued to write
+    (`_run` then writes them). One writer at a time: nothing may be queued
+    while a write is in flight."""
+    if addr == 0:
+        return
+    var c = _call(addr)
+    if c[].code != 0 or c[].cancelled:
+        return
+    if not c[].upgraded:
+        c[].fail(ERR_HTTP_CLIENT, "the connection wasn't upgraded")
+        return
+    c[].deadline = deadline_ns
+    c[].out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
+
+
 def _stream_piece(addr: Int) -> Int:
     """The piece `next` gave: its address (and `_stream_piece_len`)."""
     var c = _call(addr)
@@ -1050,6 +1089,22 @@ struct ResponseStream(Movable):
     def reused(self) -> Bool:
         """It came on a pooled connection."""
         return _call(self._call)[].response.reused if self._call != 0 else False
+
+    def upgraded(self) -> Bool:
+        """The server switched protocols (`Client.upgrade`, a 101): `next`
+        gives the connection's bytes as they are, and `write_bytes` sends
+        some."""
+        return _call(self._call)[].upgraded if self._call != 0 else False
+
+    @always_inline
+    __async def write_bytes(self, addr: Int, n: Int, deadline_ns: Int = -1) -> Int:
+        """On an upgraded connection: write `n` bytes at an address, as
+        they are. 0, or the failure's code. One task writes at a time
+        (another may be in `next`)."""
+        var call = self._call
+        _raw_put(call, addr, n, deadline_ns)
+        _ = __await _run(call)
+        return _upload_code(call)
 
     def piece(self) -> Span[UInt8, ImmUntrackedOrigin]:
         """The piece `next` gave, until the next `next`."""
@@ -1375,6 +1430,7 @@ comptime _HopPtr = Pointer[_Hop, MutUntrackedOrigin]
 
 def _copy_request(r: Request) -> Request:
     var out = Request(r.url, r.method.copy(), r.headers.copy(), r.body.copy())
+    out.host = r.host.copy()
     return out^
 
 
@@ -1540,6 +1596,18 @@ struct Client(ImplicitlyCopyable):
         var call = _call_new(self._state, request, deadline_ns, _UPLOADED, length)
         _ = __await _run(call)
         return _send_finish(call)
+
+    @always_inline
+    __async def upgrade(self, request: Request, protocol: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[ResponseStream]:
+        """Send `request` asking to switch to `protocol` (`Connection:
+        Upgrade`, `Upgrade: protocol`), and read the answer's head. A 101
+        (`stream.upgraded()`): the connection is the stream's, read with
+        `next` and written with `write_bytes`, and closed when it is
+        dropped. Anything else is an ordinary response.
+        (mojo_http/client/websocket.mojo does this for WebSockets.)"""
+        var call = _call_new(self._state, request, deadline_ns, _UPGRADED, -1, protocol)
+        _ = __await _run(call)
+        return _open_finish(call)
 
     @always_inline
     __async def fetch(self, request: Request, max_redirects: Int = 5, deadline_ns: Int = -1) -> TaskOutcome[Response]:
