@@ -267,6 +267,8 @@ struct TlsClient(Movable):
     var tickets: Int
     var alpn: String
     """The application protocol offered ("" for none)."""
+    var alpn_chosen: Bool
+    """The server named it as its choice (it may also say nothing)."""
     var verify: Int
     var identity: Int
     """The `_Identity` presented if the server asks (a reference held), or
@@ -305,6 +307,7 @@ struct TlsClient(Movable):
         self.peer_key = 0
         self.tickets = 0
         self.alpn = alpn.copy()
+        self.alpn_chosen = False
         self.verify = verify
         self.identity = identity
         _identity_retain(identity)
@@ -398,6 +401,13 @@ def tls_open(addr: Int) -> Bool:
     """Whether the handshake is done (and the session not failed)."""
     var st = _tls(addr)[].state
     return st == _OPEN or st == _CLOSED
+
+
+def tls_alpn_chosen(addr: Int) -> Bool:
+    """Whether the server chose the protocol offered (RFC 7301), rather than
+    leaving the extension out. For a protocol that must be agreed, as
+    HTTP/2's `h2` (RFC 9113 3.2)."""
+    return _tls(addr)[].alpn_chosen
 
 
 def tls_closed(addr: Int) -> Bool:
@@ -623,6 +633,7 @@ def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
             var an = t[].alpn.byte_length()
             if an == 0 or len_name != an or not ct_equal(m + at, Int(t[].alpn.unsafe_ptr()), an):
                 return _bad(t, "the server chose an application protocol other than the one offered")
+            t[].alpn_chosen = True
         elif kind == EXT_SUPPORTED_GROUPS:
             var groups = e.sub(2)
             var k = groups.end - groups.pos
