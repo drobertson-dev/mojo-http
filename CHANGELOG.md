@@ -186,6 +186,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   notification by notification, listening again after a lost connection)
   and `notify`.
 - TLS as libpq's `sslmode`, client certificates included.
+- Interactive transactions (`Postgres.begin`, `Transaction`): a connection
+  set aside from BEGIN to COMMIT or ROLLBACK, so a statement can depend on
+  what an earlier one returned; rolled back when dropped, cancelled or
+  left by its client, with the connection given back to the pool.
 
 **Redis**
 - A client in Mojo (`mojo_http.redis`): RESP2, AUTH and SELECT, commands

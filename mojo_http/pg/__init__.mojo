@@ -18,6 +18,7 @@ from .client import (
     Listener,
     PgConfig,
     Postgres,
+    Transaction,
     sqlstate,
 )
 from .rows import Batch, BatchRows, Params, Rows

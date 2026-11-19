@@ -24,7 +24,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, ERR_PG_LOST, Batch, BatchRows, Listener, Params, PgConfig, Postgres, Rows, sqlstate
+from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, ERR_PG_LOST, Batch, BatchRows, Listener, Params, PgConfig, Postgres, Rows, Transaction, sqlstate
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.platform.clock import monotonic_ns
@@ -364,6 +364,383 @@ __async def tx_many(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int, dest: Int) 
     return 0
 
 
+# -------------------------------------------------- interactive transactions
+
+
+@no_inline
+def rec_begin(dest: Int, o: TaskOutcome[Transaction]):
+    """`began`, `cancelled`, or `failed CODE`."""
+    var text: String
+    if o.is_success():
+        text = "began"
+    elif o.kind == TaskOutcome[Transaction].CANCELLED:
+        text = "cancelled"
+    else:
+        text = String("failed ", o.error.code)
+    _Out(unsafe_from_address=dest)[].append(text^)
+
+
+@no_inline
+def decided(var o: TaskOutcome[Rows]) -> Params:
+    """What the program decides from the row it read: `a` becomes `a2`."""
+    var p = Params()
+    if o.is_success():
+        var rows = o.take_value()
+        if len(rows) == 1 and rows.text(0, 0) == "a":
+            p.add_text("a2")
+            return p^
+    p.add_text("?")
+    return p^
+
+
+@no_inline
+def first_int(var o: TaskOutcome[Rows]) -> Params:
+    """The result's one integer, as the next statement's parameter (-1 if
+    there is none)."""
+    var p = Params()
+    if o.is_success():
+        var rows = o.take_value()
+        if len(rows) == 1:
+            p.add_int(rows.int(0, 0))
+            return p^
+    p.add_int(-1)
+    return p^
+
+
+@no_inline
+def one_more(var o: TaskOutcome[Rows]) -> Params:
+    """The counter read, plus one."""
+    var p = Params()
+    if o.is_success():
+        var rows = o.take_value()
+        if len(rows) == 1:
+            p.add_int(rows.int(0, 0) + 1)
+            return p^
+    p.add_int(-1000)
+    return p^
+
+
+@no_inline
+def tally_done(dest: Int, var o: TaskOutcome[Rows]):
+    var counts = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
+    if o.is_success():
+        counts[][0] += 1
+    else:
+        counts[][1] += 1
+
+
+@no_inline
+def ok_count(dest: Int) -> Int:
+    return Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)[][0]
+
+
+@no_inline
+def tally_bad(dest: Int):
+    Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)[][1] += 1
+
+
+__async def itx_commit(db_addr: Int, dest: Int) -> Int:
+    """A transaction's own statements see what it wrote, the pool's don't
+    until it commits; afterwards it takes no more."""
+    var db = db_at(db_addr)
+    var d0 = __await db[].query("DROP TABLE IF EXISTS mojo_pg_itx")
+    _ = d0^
+    var d1 = __await db[].query("CREATE TABLE mojo_pg_itx (id int PRIMARY KEY, v text)")
+    _ = d1^
+    var b = __await db[].begin()
+    rec_begin(dest, b)  # 0
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p1 = row_params(1, "a")
+    var i1 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p1)
+    rec_affected(dest, i1^)  # 1
+    var s1 = __await tx.query("SELECT count(*) FROM mojo_pg_itx")
+    rec(dest, s1^)  # 2
+    var s2 = __await db[].query("SELECT count(*) FROM mojo_pg_itx")
+    rec(dest, s2^)  # 3
+    note(dest, String(tx.is_open(), " ", conns(db_addr)))  # 4
+    var c1 = __await tx.commit()
+    rec(dest, c1^)  # 5
+    var s3 = __await db[].query("SELECT count(*) FROM mojo_pg_itx")
+    rec(dest, s3^)  # 6
+    var s4 = __await tx.query("SELECT 1")
+    rec(dest, s4^)  # 7
+    note(dest, String(tx.is_open(), " ", conns(db_addr)))  # 8
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_decide(db_addr: Int, dest: Int) -> Int:
+    """Rolled back; a mode for BEGIN; and a statement that depends on what
+    an earlier one read."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p2 = row_params(2, "b")
+    var i2 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p2)
+    rec_affected(dest, i2^)  # 0
+    var r1 = __await tx.rollback()
+    rec(dest, r1^)  # 1
+    var s1 = __await db[].query("SELECT count(*), max(id) FROM mojo_pg_itx")
+    rec(dest, s1^)  # 2
+    var b2 = __await db[].begin("ISOLATION LEVEL SERIALIZABLE")
+    if not b2.is_success():
+        return 0
+    var tx2 = b2.take_value()
+    var s2 = __await tx2.query("SHOW transaction_isolation")
+    rec(dest, s2^)  # 3
+    var read = __await tx2.query("SELECT v FROM mojo_pg_itx WHERE id = 1 FOR UPDATE")
+    var next = decided(read^)
+    var u = __await tx2.query("UPDATE mojo_pg_itx SET v = $1 WHERE id = 1", next)
+    rec_affected(dest, u^)  # 4
+    var c2 = __await tx2.commit()
+    rec(dest, c2^)  # 5
+    var s3 = __await db[].query("SELECT v FROM mojo_pg_itx WHERE id = 1")
+    rec(dest, s3^)  # 6
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_failed(db_addr: Int, dest: Int) -> Int:
+    """A statement the server refuses fails the transaction: the next is
+    refused, COMMIT rolls back and says so, nothing of it stays, and the
+    connection serves the next transaction."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p3 = row_params(3, "c")
+    var i3 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p3)
+    rec_affected(dest, i3^)  # 0
+    var pd = row_params(1, "dup")
+    var dup = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", pd)
+    rec(dest, dup^)  # 1
+    var after = __await tx.query("SELECT 1")
+    rec(dest, after^)  # 2
+    var c = __await tx.commit()
+    rec(dest, c^)  # 3
+    var s = __await db[].query("SELECT count(*) FROM mojo_pg_itx WHERE id = 3")
+    rec(dest, s^)  # 4
+    var b2 = __await db[].begin()
+    rec_begin(dest, b2)  # 5
+    if not b2.is_success():
+        return 0
+    var tx2 = b2.take_value()
+    var ok = __await tx2.query("SELECT 2")
+    rec(dest, ok^)  # 6
+    var r = __await tx2.rollback()
+    rec(dest, r^)  # 7
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_dropped(db_addr: Int, dest: Int) -> Int:
+    """Dropped with neither COMMIT nor ROLLBACK: rolled back, and its
+    connection is the next transaction's (two connections: one at a time
+    for transactions, so the second `begin` needs the first's back)."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p4 = row_params(4, "d")
+    var i4 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p4)
+    rec_affected(dest, i4^)  # 0
+    _ = tx^
+    var b2 = __await db[].begin()
+    rec_begin(dest, b2)  # 1
+    if not b2.is_success():
+        return 0
+    var tx2 = b2.take_value()
+    var s = __await tx2.query("SELECT count(*) FROM mojo_pg_itx WHERE id = 4")
+    rec(dest, s^)  # 2
+    var c = __await tx2.commit()
+    rec(dest, c^)  # 3
+    note(dest, String(conns(db_addr)))  # 4
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_sleeper(db_addr: Int, dest: Int) -> Int:
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p5 = row_params(5, "e")
+    var i5 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p5)
+    _ = i5^
+    var s = __await tx.query("SELECT pg_sleep(2)")
+    rec(dest, s^)  # 0: cancelled
+    var c = __await tx.commit()
+    rec(dest, c^)  # 1: cancelled, and never sent
+    return 0
+
+
+__async def itx_cancelled(db_addr: Int, dest: Int) -> Int:
+    """A task cancelled inside a statement: its transaction is rolled back
+    once the statement ends, and the connection comes back (the next
+    `begin` waits for exactly that)."""
+    var db = db_at(db_addr)
+    var h = spawn(itx_sleeper(db_addr, dest))
+    _ = __await sleep_ms(300)
+    h.cancel()
+    _ = __await h^.join()
+    var t0 = now_ns()
+    var b = __await db[].begin()
+    rec_begin(dest, b)  # 2
+    note(dest, String(now_ns() - t0 > 1_000_000_000))  # 3
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var s = __await tx.query("SELECT count(*) FROM mojo_pg_itx WHERE id = 5")
+    rec(dest, s^)  # 4
+    var c = __await tx.commit()
+    rec(dest, c^)  # 5
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_lost(db_addr: Int, dest: Int) -> Int:
+    """Its backend terminated mid-transaction: the statements after fail
+    with ERR_PG_LOST, COMMIT too, nothing of it stays, and the pool gives
+    the next transaction a new connection."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var p6 = row_params(6, "f")
+    var i6 = __await tx.query("INSERT INTO mojo_pg_itx VALUES ($1, $2)", p6)
+    rec_affected(dest, i6^)  # 0
+    var pid = __await tx.query("SELECT pg_backend_pid()")
+    var kp = first_int(pid^)
+    var k = __await db[].query("SELECT pg_terminate_backend($1::int)", kp)
+    rec(dest, k^)  # 1
+    _ = __await sleep_ms(200)
+    var s = __await tx.query("SELECT 1")
+    rec(dest, s^)  # 2
+    var c = __await tx.commit()
+    rec(dest, c^)  # 3
+    note(dest, String(tx.is_open()))  # 4
+    _ = tx^
+    var gone = __await db[].query("SELECT count(*) FROM mojo_pg_itx WHERE id = 6")
+    rec(dest, gone^)  # 5
+    var b2 = __await db[].begin()
+    rec_begin(dest, b2)  # 6
+    if not b2.is_success():
+        return 0
+    var tx2 = b2.take_value()
+    var c2 = __await tx2.commit()
+    rec(dest, c2^)  # 7
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_bump(db_addr: Int, dest: Int) -> Int:
+    """Read the counter under a row lock, add one in the program, write it
+    back."""
+    var b = __await db_at(db_addr)[].begin()
+    if not b.is_success():
+        tally_bad(dest)
+        return 0
+    var tx = b.take_value()
+    var read = __await tx.query("SELECT n FROM mojo_pg_acct WHERE id = 1 FOR UPDATE")
+    var next = one_more(read^)
+    var u = __await tx.query("UPDATE mojo_pg_acct SET n = $1 WHERE id = 1", next)
+    _ = u^
+    var c = __await tx.commit()
+    tally_done(dest, c^)
+    return 0
+
+
+@no_inline
+def spawn_bumps(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int):
+    for i in range(n):
+        spawn(itx_bump(db_addr, tx_dest)).detach()
+        spawn(one(db_addr, i, q_dest)).detach()
+
+
+__async def itx_many(db_addr: Int, n: Int, tx_dest: Int, q_dest: Int, dest: Int) -> Int:
+    var db = db_at(db_addr)
+    var d0 = __await db[].query("DROP TABLE IF EXISTS mojo_pg_acct")
+    _ = d0^
+    var d1 = __await db[].query("CREATE TABLE mojo_pg_acct AS SELECT 1 AS id, 0 AS n")
+    _ = d1^
+    spawn_bumps(db_addr, n, tx_dest, q_dest)
+    while finished(tx_dest) < n or finished(q_dest) < n:
+        high_water(tx_dest, conns(db_addr))
+        _ = __await sleep_ms(1)
+    var s = __await db[].query("SELECT n FROM mojo_pg_acct WHERE id = 1")
+    rec(dest, s^)
+    var d2 = __await db[].query("DROP TABLE mojo_pg_acct")
+    _ = d2^
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_one_conn(db_addr: Int, q_dest: Int, dest: Int) -> Int:
+    """One connection, and a transaction has it: the pool's queries wait
+    for it to come back."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    spawn_many(db_addr, 3, q_dest)
+    _ = __await sleep_ms(150)
+    note(dest, String(finished(q_dest), " ", conns(db_addr)))  # 0
+    var s = __await tx.query("SELECT 7")
+    rec(dest, s^)  # 1
+    var c = __await tx.commit()
+    rec(dest, c^)  # 2
+    while finished(q_dest) < 3:
+        _ = __await sleep_ms(1)
+    note(dest, String(finished(q_dest), " ", conns(db_addr)))  # 3
+    close_db(db_addr)
+    return 0
+
+
+__async def itx_late(db_addr: Int, dest: Int) -> Int:
+    var b = __await db_at(db_addr)[].begin()
+    if not b.is_success():
+        tally_bad(dest)
+        return 0
+    var tx = b.take_value()
+    var c = __await tx.commit()
+    tally_done(dest, c^)
+    return 0
+
+
+__async def itx_wait(db_addr: Int, late_dest: Int, dest: Int) -> Int:
+    """Two connections, so one transaction at a time: a second `begin`
+    waits its turn, to its deadline or to the first one's end."""
+    var db = db_at(db_addr)
+    var b = __await db[].begin()
+    if not b.is_success():
+        return 0
+    var tx = b.take_value()
+    var b2 = __await db[].begin(now_ns() + 100_000_000)
+    rec_begin(dest, b2)  # 0
+    _ = b2^
+    spawn(itx_late(db_addr, late_dest)).detach()
+    _ = __await sleep_ms(150)
+    note(dest, String(finished(late_dest)))  # 1
+    var c = __await tx.commit()
+    rec(dest, c^)  # 2
+    while finished(late_dest) < 1:
+        _ = __await sleep_ms(1)
+    note(dest, String(ok_count(late_dest)))  # 3
+    var d = __await db[].query("DROP TABLE mojo_pg_itx")
+    _ = d^
+    close_db(db_addr)
+    return 0
+
+
 # ------------------------------------------------------------- LISTEN/NOTIFY
 
 
@@ -616,6 +993,100 @@ __async def double(req: Request, res: Response) -> Int:
 
 
 @no_inline
+def answer_tag(res: Response, var o: TaskOutcome[Rows]):
+    if o.is_success():
+        var rows = o.take_value()
+        res.text(rows.tag.copy())
+    else:
+        res.status(500)
+        res.text(String("failed ", o.error.code, " ", o.error.message))
+
+
+@no_inline
+def refuse(res: Response):
+    res.status(500)
+    res.text("no transaction")
+
+
+__async def slow_tx(req: Request, res: Response) -> Int:
+    """A row inserted, a second's statement, then COMMIT: a client that
+    leaves during the statement must leave nothing behind."""
+    var db = Pointer[_Holder, MutUntrackedOrigin](unsafe_from_address=_server_db())
+    var b = __await db[].db.begin()
+    if not b.is_success():
+        refuse(res)
+        return 0
+    var tx = b.take_value()
+    var p = param_of(req)
+    var i = __await tx.query("INSERT INTO mojo_pg_srv VALUES ($1::int)", p)
+    _ = i^
+    var s = __await tx.query("SELECT pg_sleep(1)")
+    _ = s^
+    var c = __await tx.commit()
+    answer_tag(res, c^)
+    return 0
+
+
+__async def count_srv(req: Request, res: Response) -> Int:
+    var db = Pointer[_Holder, MutUntrackedOrigin](unsafe_from_address=_server_db())
+    var o = __await db[].db.query("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM mojo_pg_srv")
+    answer(res, o^)
+    return 0
+
+
+__async def srv_table(db_addr: Int, create: Bool) -> Int:
+    var db = db_at(db_addr)
+    var d = __await db[].query("DROP TABLE IF EXISTS mojo_pg_srv")
+    _ = d^
+    if create:
+        var c = __await db[].query("CREATE TABLE mojo_pg_srv (id int PRIMARY KEY)")
+        _ = c^
+    close_db(db_addr)
+    return 0
+
+
+@no_inline
+def make_get(port: Int, path: StaticString) -> OutRequest:
+    try:
+        return OutRequest(String("http://127.0.0.1:", port, path))
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def rec_reply(dest: Int, var o: TaskOutcome[OutResponse]):
+    """`STATUS body`, `cancelled`, or `failed CODE`."""
+    var text: String
+    if o.is_success():
+        var r = o.take_value()
+        text = String(r.status, " ", String(StringSlice(unsafe_from_utf8=Span(r.body))))
+    elif o.kind == TaskOutcome[OutResponse].CANCELLED:
+        text = "cancelled"
+    else:
+        text = String("failed ", o.error.code)
+    _Out(unsafe_from_address=dest)[].append(text^)
+
+
+__async def http_leaves(port: Int, dest: Int) -> Int:
+    """A client gone 300 ms into a handler's one-second statement, then
+    one that stays."""
+    var client = make_client()
+    var slow = make_get(port, "/slow/7")
+    var o = __await client.request(slow, now_ns() + 300_000_000)
+    rec_reply(dest, o^)  # 0
+    _ = __await sleep_ms(1500)
+    var count = make_get(port, "/count")
+    var o2 = __await client.request(count)
+    rec_reply(dest, o2^)  # 1
+    var stays = make_get(port, "/slow/8")
+    var o3 = __await client.request(stays)
+    rec_reply(dest, o3^)  # 2
+    var o4 = __await client.request(count)
+    rec_reply(dest, o4^)  # 3
+    return 0
+
+
+@no_inline
 def make_req(port: Int, i: Int) -> OutRequest:
     try:
         return OutRequest(String("http://127.0.0.1:", port, "/double/", i))
@@ -759,6 +1230,137 @@ def main() raises:
     bad += check("each counted once", outm[0] if len(outm) > 0 else String("nothing"), "1|50|SELECT 1")
     _ = dby^
 
+    # Interactive transactions: a connection set aside from BEGIN to COMMIT.
+    var url = String("postgres://bench:bench@", hp, "/benchmark")
+    var dbi = Postgres(url, max_conns=2)
+    var outi = List[String]()
+    var rti = Runtime()
+    _ = rti.block_on(itx_commit(Int(Pointer(to=dbi)), Int(Pointer(to=outi))))
+    _ = rti^
+    while len(outi) < 9:
+        outi.append("missing")
+    bad += check("begin", outi[0], "began")
+    bad += check("begin: an insert inside", outi[1], "affected 1")
+    bad += check("begin: seen by its own statements", outi[2], "1|1|SELECT 1")
+    bad += check("begin: not by the pool's, yet", outi[3], "1|0|SELECT 1")
+    bad += check("begin: open, on a connection of its own", outi[4], "True 2")
+    bad += check("commit", outi[5], "0||COMMIT")
+    bad += check("commit: seen by the pool's", outi[6], "1|1|SELECT 1")
+    bad += check("commit: no more statements", outi[7], String("failed ", ERR_CLOSED, " "))
+    bad += check("commit: over, its connection the pool's again", outi[8], "False 2")
+    _ = dbi^
+    var dbd = Postgres(url, max_conns=2)
+    var outd = List[String]()
+    var rtd = Runtime()
+    _ = rtd.block_on(itx_decide(Int(Pointer(to=dbd)), Int(Pointer(to=outd))))
+    _ = rtd^
+    while len(outd) < 7:
+        outd.append("missing")
+    bad += check("rollback: an insert inside", outd[0], "affected 1")
+    bad += check("rollback", outd[1], "0||ROLLBACK")
+    bad += check("rollback: nothing of it stays", outd[2], "1|1,1|SELECT 1")
+    bad += check("begin with a mode", outd[3], "1|serializable|SHOW")
+    bad += check("a statement decided from what an earlier one read", outd[4], "affected 1")
+    bad += check("... committed", outd[5], "0||COMMIT")
+    bad += check("... and there", outd[6], "1|a2|SELECT 1")
+    _ = dbd^
+    var dbf = Postgres(url, max_conns=2)
+    var outf = List[String]()
+    var rtf = Runtime()
+    _ = rtf.block_on(itx_failed(Int(Pointer(to=dbf)), Int(Pointer(to=outf))))
+    _ = rtf^
+    while len(outf) < 8:
+        outf.append("missing")
+    bad += check("failed: an insert before the failure", outf[0], "affected 1")
+    bad += check("failed: a unique violation inside", outf[1], String("failed ", ERR_PG, " 23505"))
+    bad += check("failed: the next statement refused", outf[2], String("failed ", ERR_PG, " 25P02"))
+    bad += check("failed: COMMIT rolls back, and says so", outf[3], String("failed ", ERR_PG, " 25P02"))
+    bad += check("failed: the insert before it is gone", outf[4], "1|0|SELECT 1")
+    bad += check("failed: the next transaction begins", outf[5], "began")
+    bad += check("failed: ... on a usable connection", outf[6], "1|2|SELECT 1")
+    bad += check("failed: ... and rolls back", outf[7], "0||ROLLBACK")
+    _ = dbf^
+    var dbp = Postgres(url, max_conns=2)
+    var outp = List[String]()
+    var rtp = Runtime()
+    _ = rtp.block_on(itx_dropped(Int(Pointer(to=dbp)), Int(Pointer(to=outp))))
+    _ = rtp^
+    while len(outp) < 5:
+        outp.append("missing")
+    bad += check("dropped: an insert inside", outp[0], "affected 1")
+    bad += check("dropped: its connection comes back for the next", outp[1], "began")
+    bad += check("dropped: rolled back", outp[2], "1|0|SELECT 1")
+    bad += check("dropped: the next commits", outp[3], "0||COMMIT")
+    bad += check("dropped: no connection lost or added", outp[4], "1")
+    _ = dbp^
+    var dbc = Postgres(url, max_conns=2)
+    var outc = List[String]()
+    var rtc = Runtime()
+    _ = rtc.block_on(itx_cancelled(Int(Pointer(to=dbc)), Int(Pointer(to=outc))))
+    _ = rtc^
+    while len(outc) < 6:
+        outc.append("missing")
+    bad += check("cancelled: inside a statement", outc[0], "cancelled")
+    bad += check("cancelled: its COMMIT isn't sent", outc[1], "cancelled")
+    bad += check("cancelled: the next transaction begins", outc[2], "began")
+    bad += check("cancelled: ... once the statement has ended", outc[3], "True")
+    bad += check("cancelled: rolled back", outc[4], "1|0|SELECT 1")
+    bad += check("cancelled: the next commits", outc[5], "0||COMMIT")
+    _ = dbc^
+    var dbk = Postgres(url, max_conns=2)
+    var outk = List[String]()
+    var rtk = Runtime()
+    _ = rtk.block_on(itx_lost(Int(Pointer(to=dbk)), Int(Pointer(to=outk))))
+    _ = rtk^
+    while len(outk) < 8:
+        outk.append("missing")
+    bad += check("lost: an insert inside", outk[0], "affected 1")
+    bad += check("lost: its backend terminated", outk[1], "1|t|SELECT 1")
+    bad += check("lost: the next statement", outk[2], String("failed ", ERR_PG_LOST, " "))
+    bad += check("lost: COMMIT", outk[3], String("failed ", ERR_PG_LOST, " "))
+    bad += check("lost: not open", outk[4], "False")
+    bad += check("lost: nothing of it stays", outk[5], "1|0|SELECT 1")
+    bad += check("lost: the next transaction begins", outk[6], "began")
+    bad += check("lost: ... and commits", outk[7], "0||COMMIT")
+    _ = dbk^
+    var dbn = Postgres(url, max_conns=4)
+    var nc = List[Int](length=3, fill=0)
+    var nq = List[Int](length=3, fill=0)
+    var outn = List[String]()
+    var rtn = Runtime()
+    _ = rtn.block_on(itx_many(Int(Pointer(to=dbn)), 40, Int(Pointer(to=nc)), Int(Pointer(to=nq)), Int(Pointer(to=outn))))
+    _ = rtn^
+    bad += check("40 read-then-write transactions beside 40 queries", String(nc[0], " ok, ", nc[1], " bad; ", nq[0], " ok, ", nq[1], " bad"), "40 ok, 0 bad; 40 ok, 0 bad")
+    bad += check("... each counted once", outn[0] if len(outn) > 0 else String("nothing"), "1|40|SELECT 1")
+    bad += check("... within the pool's cap", String(nc[2] >= 2 and nc[2] <= 4), "True")
+    _ = dbn^
+    var dbo = Postgres(url, max_conns=1)
+    var oq = List[Int](length=3, fill=0)
+    var outo = List[String]()
+    var rto = Runtime()
+    _ = rto.block_on(itx_one_conn(Int(Pointer(to=dbo)), Int(Pointer(to=oq)), Int(Pointer(to=outo))))
+    _ = rto^
+    while len(outo) < 4:
+        outo.append("missing")
+    bad += check("one connection: the pool's queries wait for the transaction", outo[0], "0 1")
+    bad += check("one connection: its statement", outo[1], "1|7|SELECT 1")
+    bad += check("one connection: commit", outo[2], "0||COMMIT")
+    bad += check("one connection: then they run, on that one", String(outo[3], "; ", oq[0], " ok, ", oq[1], " bad"), "3 1; 3 ok, 0 bad")
+    _ = dbo^
+    var dbw = Postgres(url, max_conns=2)
+    var wl = List[Int](length=3, fill=0)
+    var outw = List[String]()
+    var rtw = Runtime()
+    _ = rtw.block_on(itx_wait(Int(Pointer(to=dbw)), Int(Pointer(to=wl)), Int(Pointer(to=outw))))
+    _ = rtw^
+    while len(outw) < 4:
+        outw.append("missing")
+    bad += check("a second begin, to its deadline", outw[0], String("failed ", ERR_TIMED_OUT))
+    bad += check("a third waits", outw[1], "0")
+    bad += check("the first commits", outw[2], "0||COMMIT")
+    bad += check("... and the third has its turn", String(outw[3], " ", wl[0], " ", wl[1]), "1 1 0")
+    _ = dbw^
+
     # LISTEN/NOTIFY.
     var dbl = Postgres(String("postgres://bench:bench@", hp, "/benchmark"), max_conns=2)
     var outl = List[String]()
@@ -824,19 +1426,44 @@ def main() raises:
     # Handlers that query, on two workers; then a graceful shutdown that
     # doesn't wait out its grace period for the pools.
     _ = setenv("PG_CHECK_URL", String("postgres://bench:bench@", hp, "/benchmark"))
+    var dbs = Postgres(url, max_conns=2)
+    var rts = Runtime()
+    _ = rts.block_on(srv_table(Int(Pointer(to=dbs)), True))
+    _ = rts^
+    _ = dbs^
     var r = Router()
     r.get[double]("/double/:n")
+    r.get[slow_tx]("/slow/:n")
+    r.get[count_srv]("/count")
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=2)
     var hc = List[Int](length=2, fill=0)
     var rt5 = Runtime()
     _ = rt5.block_on(http_calls(server.port(), 50, Int(Pointer(to=hc))))
     _ = rt5^
     bad += check("queries from handlers", String(hc[0], " ok, ", hc[1], " bad"), "50 ok, 0 bad")
+    # A handler's transaction, and its client leaving mid-statement: the
+    # handler is cancelled (the application contract's client departure),
+    # so its COMMIT never goes and the transaction is rolled back.
+    var outh = List[String]()
+    var rt6 = Runtime()
+    _ = rt6.block_on(http_leaves(server.port(), Int(Pointer(to=outh))))
+    _ = rt6^
+    while len(outh) < 4:
+        outh.append("missing")
+    bad += check("a handler's transaction: its client leaves mid-statement", outh[0], String("failed ", ERR_TIMED_OUT))
+    bad += check("... and nothing was committed", outh[1], "200 ")
+    bad += check("... a client that stays", outh[2], "200 COMMIT")
+    bad += check("... and its row is there", outh[3], "200 8")
     var t0 = monotonic_ns()
     server.shutdown(5000)
     _ = server.join()
     var took = (monotonic_ns() - t0) // 1_000_000
     bad += check("graceful shutdown with open pools", String(took < 2000), "True")
+    var dbe = Postgres(url, max_conns=2)
+    var rte = Runtime()
+    _ = rte.block_on(srv_table(Int(Pointer(to=dbe)), False))
+    _ = rte^
+    _ = dbe^
 
     if bad > 0:
         print(bad, "failed")

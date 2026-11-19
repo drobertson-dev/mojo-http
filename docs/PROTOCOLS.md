@@ -726,9 +726,33 @@ each worker opens its own connections as queries need them, up to
   `Rows` each), or the first failure rolls back the rest, its error
   naming the statement after the SQLSTATE (`23505 statement 2 of 3:
   ...`). No connection is set aside: it pipelines with other queries. Not
-  interactive (a statement can't use an earlier one's result); no BEGIN or
-  COMMIT inside, nor statements barred from transaction blocks. Parsed
-  unnamed, not cached.
+  interactive (a statement can't use an earlier one's result: for that,
+  the next entry); no BEGIN or COMMIT inside, nor statements barred from
+  transaction blocks. Parsed unnamed, not cached.
+- **Interactive transactions:** `begin()` (or `begin("ISOLATION LEVEL
+  SERIALIZABLE")`) sets one of the worker's connections aside, runs BEGIN
+  there and gives a `Transaction`: `query`, then `commit` or `rollback`,
+  each statement its own Sync on that connection, so the program can
+  decide the next from what the last returned.
+  - A statement the server refuses fails the transaction as PostgreSQL
+    has it: later ones are refused (`25P02`), and `commit` rolls back and
+    fails with `25P02`.
+  - Dropped before `commit` or `rollback` (an early return, an error, its
+    task cancelled, its client gone), it is rolled back: a ROLLBACK nobody
+    waits for goes behind whatever it has outstanding, and the connection
+    is the pool's again once that is answered with the session idle. A
+    cancelled task's later statements, its COMMIT included, aren't sent.
+    A connection that doesn't come back within 30 s is closed.
+  - A connection lost mid-transaction fails its statements with
+    `ERR_PG_LOST`, a COMMIT on its way too (it may or may not have
+    committed).
+  - Transactions hold at most all but one of a worker's connections (the
+    only one, where `max_conns` is 1); the next `begin` waits its turn
+    until its deadline. With every connection held, the pool's queries
+    wait for one to come back. A connection taken from the pool finishes
+    what it had outstanding first.
+  - A transaction is its worker's, like a listener. `SET` (as against
+    `SET LOCAL`) stays on the connection after it returns to the pool.
 - **Text both ways:** parameters as the server would read them in SQL,
   results as it writes them (`Rows.text`, `int`, `float`, `bool`,
   `is_null`, column names and type OIDs).
@@ -761,15 +785,25 @@ each worker opens its own connections as queries need them, up to
   `SELECT pg_notify($1, $2)` on the pool.
 
 **Not implemented:** direct TLS (`sslnegotiation=direct`), Unix sockets,
-COPY, interactive transactions (the connections are shared), binary
-formats, cancel requests.
+COPY, binary formats, cancel requests (a statement given up on runs to its
+end on the server).
 
 **Checked by:** `pixi run pg-check` (postgres:18 in Docker: every
 password method and their failures, types, errors that leave the
 connection usable, a deadline, 50,000 rows, DML, 500 queries at once over
 four connections, transactions (committed together; a unique violation
 and a syntax error each rolling back what came before; none; 50 beside 50
-queries on two connections, each counted once), LISTEN/NOTIFY (50 in
+queries on two connections, each counted once), interactive transactions
+(what one wrote seen by its own statements and not by the pool's until
+COMMIT; ROLLBACK; a mode for BEGIN; a statement decided from an earlier
+one's row; a failed statement, the next refused, COMMIT rolling back; one
+dropped, one whose task was cancelled inside a statement and one whose
+backend was terminated, each leaving nothing behind and the next
+transaction served; 40 read-then-write transactions on one row beside 40
+queries, each counted once; a pool of one connection, its queries waiting
+for the transaction; a second `begin` to its deadline and a third to the
+first one's end; a handler's transaction whose client leaves
+mid-statement), LISTEN/NOTIFY (50 in
 order with the sender's pid, a deadline, a name that needs quoting, the
 listening backend terminated and the listener back, closing, the inbox's
 bound), handlers on two workers and a graceful shutdown; and a

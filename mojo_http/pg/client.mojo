@@ -32,8 +32,8 @@ runs as one implicit transaction: all of them commit, or the first that
 fails rolls back the rest (its error says which: "23505 statement 2 of
 3: duplicate key ..."). No
 connection is set aside for it, so it pipelines with the other queries.
-What a statement sends can't depend on an earlier one's result (no
-interactive transactions); a batch mustn't hold BEGIN, COMMIT, or
+What a statement sends can't depend on an earlier one's result (for
+that, `begin`, below); a batch mustn't hold BEGIN, COMMIT, or
 statements that can't run in a transaction block (VACUUM, CREATE INDEX
 CONCURRENTLY). Its statements are parsed unnamed, not cached.
 
@@ -75,8 +75,38 @@ meanwhile are lost), ERR_PG once if a LISTEN failed, ERR_CLOSED once
 closed. `notify` is `SELECT pg_notify($1, $2)` on the pool. A listener is
 its worker's.
 
-Not done yet: Unix sockets, COPY, interactive transactions, binary
-formats, cancel requests, direct TLS (`sslnegotiation=direct`).
+Interactive transactions: `begin()` sets one of the worker's connections
+aside and runs BEGIN there; the `Transaction` it gives runs its statements
+on that connection, one Sync each, so what one sends can depend on what
+an earlier one returned:
+
+    var b = __await db.begin()
+    if b.is_success():
+        var tx = b.take_value()
+        var r = __await tx.query("SELECT n FROM stock WHERE id = $1 FOR UPDATE", params)
+        ...                                   # decide, in the program
+        var u = __await tx.query("UPDATE stock SET n = n - 1 WHERE id = $1", params)
+        var c = __await tx.commit()           # or tx.rollback()
+
+A statement the server refuses fails the transaction, as PostgreSQL has
+it: the ones after are refused (25P02) and `commit` rolls back (and says
+so, failing with 25P02). A `Transaction` dropped before `commit` or
+`rollback` (an early return, an error, its task cancelled) is rolled back:
+a ROLLBACK nobody waits for goes behind whatever it has outstanding, and
+the connection is the pool's again once that is answered with the session
+idle, within 30 s, or it is closed. A connection lost mid-transaction
+fails its statements with ERR_PG_LOST, the COMMIT too if it was on its way
+(it may or may not have committed); the server rolls back what wasn't
+committed. Transactions hold at most all but one of a worker's
+connections (`max_conns` 1: that one), the next `begin` waiting its turn
+until its deadline; with every connection held, the pool's queries wait
+for one to come back. A connection taken from the pool finishes what it
+had outstanding first. A transaction is its worker's, like a listener.
+Session state a statement sets (`SET`, not `SET LOCAL`) stays on the
+connection when it returns to the pool.
+
+Not done yet: Unix sockets, COPY, binary formats, cancel requests, direct
+TLS (`sslnegotiation=direct`).
 
 The frames of the awaiting functions hold Ints only (the async envelope,
 docs/ASYNC-ENVELOPE.md); the work is in `@no_inline` helpers over heap
@@ -458,6 +488,13 @@ struct _Worker(Movable):
     var stmt_sql: List[String]
     var stmt_desc: List[List[UInt8]]
     var stmt_names: List[String]
+    var leased: Int
+    """Connections set aside for transactions (`begin`): not in `conns`,
+    counted against `max_conns`."""
+    var lease_waiters: List[Int]
+    """Transactions waiting for a connection, the oldest first."""
+    var parked: List[Int]
+    """Queries with nowhere to go while every connection is leased."""
 
     def __init__(out self, shared: Int, executor: Int):
         self.shared = shared
@@ -474,6 +511,9 @@ struct _Worker(Movable):
         self.stmt_sql = List[String]()
         self.stmt_desc = List[List[UInt8]]()
         self.stmt_names = List[String]()
+        self.leased = 0
+        self.lease_waiters = List[Int]()
+        self.parked = List[Int]()
 
 
 comptime _WorkerPtr = Pointer[_Worker, MutUntrackedOrigin]
@@ -595,6 +635,12 @@ struct _Query(Movable):
     """A transaction's results so far, one per statement completed."""
     var listen: Int
     """A listener's own LISTEN (its `_Listen`): nobody waits for it."""
+    var lease: Int
+    """The transaction it belongs to (its `_Lease`): it runs on that one's
+    connection, or not at all."""
+    var reset: Bool
+    """The ROLLBACK that gives a dropped transaction's connection back:
+    nobody waits for it."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -613,6 +659,8 @@ struct _Query(Movable):
         self.batch_n = 0
         self.batch = List[Rows]()
         self.listen = 0
+        self.lease = 0
+        self.reset = False
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0:
@@ -644,6 +692,12 @@ def _deliver(addr: Int):
         if q[].code != 0:
             _listen_failed(q[].listen, q[].message)
         _query_free(addr)
+        return
+    if q[].reset:
+        var lease = q[].lease
+        var clean = q[].code == 0
+        _query_free(addr)
+        _lease_reset_done(lease, clean)
         return
     if q[].state == _Q_ABANDONED:
         _query_free(addr)
@@ -881,6 +935,16 @@ struct _Conn(Movable):
     """The connection's TLS session, or 0."""
     var listen: Int
     """A listener's (its `_Listen`), outside the pool; 0 for the pool's."""
+    var lease: Int
+    """The transaction it is set aside for (its `_Lease`), or 0."""
+    var txn: Int
+    """The last ReadyForQuery's status: 73 'I' idle, 84 'T' in a
+    transaction, 69 'E' in a failed one."""
+    var release_by: Int
+    """A dropped transaction's connection: when its ROLLBACK must be back
+    (-1: none)."""
+    var doomed: Bool
+    """To be closed at the driver's next turn."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -912,6 +976,10 @@ struct _Conn(Movable):
         self.counted_connecting = True
         self.tls = 0
         self.listen = 0
+        self.lease = 0
+        self.txn = 73
+        self.release_by = -1
+        self.doomed = False
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -928,9 +996,10 @@ def _wake_driver(addr: Int):
         c[].notify = WaitToken(0, 0, 0)
 
 
-def _conn_new(w_addr: Int, listen: Int = 0) -> Int:
+def _conn_new(w_addr: Int, listen: Int = 0, lease: Int = 0) -> Int:
     """A connection for the worker (or for listener `listen`, outside the
-    pool, its LISTENs queued), its driver spawned."""
+    pool, its LISTENs queued; or for transaction `lease`, outside it too),
+    its driver spawned."""
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
@@ -967,6 +1036,9 @@ def _conn_new(w_addr: Int, listen: Int = 0) -> Int:
             _query(qa)[].conn = addr
             w[].holders += 1
             c[].queue.append(qa)
+    elif lease != 0:
+        c[].lease = lease
+        c[].counted_connecting = False
     else:
         w[].conns.append(addr)
         w[].connecting += 1
@@ -999,13 +1071,17 @@ def _route(w_addr: Int, q_addr: Int, avoid: Int):
                 waiting_depth = depth
     var target = best
     if best == 0 or best_depth > 0:
-        var room = len(w[].conns) < w[].max_conns and w[].connecting < _MAX_CONNECTING
+        var room = len(w[].conns) + w[].leased < w[].max_conns and w[].connecting < _MAX_CONNECTING
         if room and not (w[].draining and len(w[].conns) > 0):
             var fresh = _conn_new(w_addr)
             if best == 0 and (waiting == 0 or waiting_depth > 0):
                 target = fresh
         if target == 0:
             target = waiting
+        if target == 0 and len(w[].conns) == 0 and w[].leased >= w[].max_conns:
+            # Every connection is a transaction's: it waits for one back.
+            w[].parked.append(q_addr)
+            return
         if target == 0 and len(w[].conns) > 0:
             # Every connection is dying, `avoid` among them: a new one.
             target = _conn_new(w_addr)
@@ -1059,6 +1135,29 @@ def _die(addr: Int, code: Int, var message: String):
             _query_free(queue[i])
         _listen_lost(c[].listen, addr)
         return
+    var lease = c[].lease
+    if lease != 0:
+        # A transaction's: its own statements fail here, sent or not (they
+        # run on this connection or not at all).
+        c[].lease = 0
+        var rest = List[Int]()
+        var rest_sent = 0
+        for i in range(len(queue)):
+            var qa = queue[i]
+            var q = _query(qa)
+            if q[].lease == 0:
+                # Left from before the connection was set aside.
+                if i < sent:
+                    rest_sent += 1
+                rest.append(qa)
+            elif q[].reset or q[].state == _Q_ABANDONED:
+                _query_free(qa)
+            else:
+                q[].fail(ERR_PG_LOST if c[].was_ready or code == ERR_CLOSED else code, message.copy())
+                _deliver(qa)
+        swap(queue, rest)
+        sent = rest_sent
+        _lease_lost(lease, code, message)
     var others = False
     for i in range(len(w[].conns)):
         if _conn(w[].conns[i])[].state == _C_READY:
@@ -1175,7 +1274,7 @@ def _idle_end(c: _ConnPtr) -> Bool:
     var w = _worker(c[].worker)
     if c[].listen != 0 and _ListenPtr(unsafe_from_address=c[].listen)[].closed:
         return c[].state == _C_READY
-    return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or w[].draining)
+    return c[].state == _C_READY and len(c[].queue) == 0 and c[].lease == 0 and (w[].closed or w[].draining)
 
 
 def _encode(c: _ConnPtr):
@@ -1502,7 +1601,7 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
         var w = _worker(c[].worker)
         if _too_many(e):
             # Keep what's open; ask no more of this server.
-            w[].max_conns = max(len(w[].conns) - 1, 1)
+            w[].max_conns = max(len(w[].conns) + w[].leased - 1, 1)
         _die(addr, ERR_PG, e.text())
         return False
     _die(addr, ERR_PG_PROTOCOL, String("an unexpected message during startup (", t, ")"))
@@ -1537,6 +1636,7 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
                 return False
         return True
     if t == MSG_READY:
+        c[].txn = get_u8(p) if n >= 1 else 73
         _ = c[].queue.pop(0)
         c[].sent -= 1
         _deliver(qa)
@@ -1614,6 +1714,9 @@ def _drive(addr: Int) -> Int:
     if not c[].stream.is_valid():
         _die(addr, ERR_PG_LOST, "the connection closed")
         return _STEP_DONE
+    if c[].doomed:
+        _die(addr, ERR_CLOSED, "a transaction left the connection in a state it can't be given back in")
+        return _STEP_DONE
     for _ in range(4):
         if c[].state == _C_READY:
             if _idle_end(c):
@@ -1649,20 +1752,21 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
         return 0
     var s = src_at(c[].stream.src)
     var more = s[].readable or (_pending(c) > 0 and s[].writable)
-    more = more or (c[].state == _C_READY and c[].sent < len(c[].queue)) or _idle_end(c)
+    more = more or (c[].state == _C_READY and c[].sent < len(c[].queue)) or _idle_end(c) or c[].doomed
     if more:
         if io_budget_yield(Int(ex)):
             return IO_PENDING
         return 0
-    if c[].deadline >= 0 and c[].deadline <= ex[].now():
+    var due = c[].deadline if c[].deadline >= 0 else c[].release_by
+    if due >= 0 and due <= ex[].now():
         return ERR_TIMED_OUT
     var tok = ex[].begin_wait()
     s[].set_reader(tok)
     if _pending(c) > 0:
         s[].set_writer(tok)
     c[].notify = tok
-    if c[].deadline >= 0:
-        ex[].arm_timer(c[].deadline, tok)
+    if due >= 0:
+        ex[].arm_timer(due, tok)
     return IO_PENDING
 
 
@@ -1689,6 +1793,9 @@ def _conn_woke(addr: Int, code: Int):
     elif code == ERR_TIMED_OUT and c[].state != _C_READY and c[].deadline >= 0:
         if c[].deadline <= exec_at(_worker(c[].worker)[].executor)[].now():
             _die(addr, ERR_TIMED_OUT, "connecting to the database took too long")
+    elif code == ERR_TIMED_OUT and c[].release_by >= 0:
+        if c[].release_by <= exec_at(_worker(c[].worker)[].executor)[].now():
+            _die(addr, ERR_TIMED_OUT, "a dropped transaction's connection didn't come back in time")
 
 
 @no_inline
@@ -1776,13 +1883,16 @@ struct Postgres(ImplicitlyCopyable):
             raw_cancel(w[].watcher)
         for i in range(len(w[].conns)):
             _wake_driver(w[].conns[i])
+        _lease_refuse_waiting(w_addr)
+        _unpark(w_addr)
 
     def connections(self) -> Int:
-        """This worker's open (or opening) connections."""
+        """This worker's open (or opening) connections, those held by
+        transactions among them."""
         var w_addr = _slot(self._shared)
         if w_addr == 0 or w_addr == _GONE:
             return 0
-        return len(_worker(w_addr)[].conns)
+        return len(_worker(w_addr)[].conns) + _worker(w_addr)[].leased
 
     @always_inline
     __async def query(self, sql: StringSpan, params: Params, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
@@ -1825,6 +1935,506 @@ struct Postgres(ImplicitlyCopyable):
         var q = _batch_new(self._shared, batch, deadline_ns)
         var code = __await _QueryWait(q)
         return _batch_finish(q, code)
+
+    @always_inline
+    __async def begin(self, deadline_ns: Int = -1) -> TaskOutcome[Transaction]:
+        """Start an interactive transaction (module docs): a connection of
+        this worker's is set aside for it and `BEGIN` run there, by
+        `deadline_ns` (waiting for a connection included)."""
+        var lease = _lease_new(self._shared)
+        var q = _lease_control(lease, "BEGIN", deadline_ns)
+        var code = __await _QueryWait(q)
+        return _begin_finish(lease, q, code)
+
+    @always_inline
+    __async def begin(self, mode: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Transaction]:
+        """The same, as `BEGIN mode`: "ISOLATION LEVEL SERIALIZABLE",
+        "READ ONLY", ... (the text goes into the statement as it is: a
+        literal of the program's, never a request's)."""
+        var lease = _lease_new(self._shared)
+        var q = _lease_control(lease, String("BEGIN ", mode), deadline_ns)
+        var code = __await _QueryWait(q)
+        return _begin_finish(lease, q, code)
+
+
+# ------------------------------------------------------------- transactions
+
+comptime _RESET_NS = 30_000_000_000
+"""How long a dropped transaction's connection has to answer its ROLLBACK
+before it is closed instead."""
+
+comptime _TX_BEGIN = 0
+comptime _TX_COMMIT = 1
+comptime _TX_ROLLBACK = 2
+
+
+struct _Lease(Movable):
+    """A transaction's hold on one of its worker's connections."""
+
+    var worker: Int
+    var conn: Int
+    """Its connection: 0 until one is set aside, and again once that has
+    gone back to the pool or been lost."""
+    var pending: List[Int]
+    """Its BEGIN, until there is a connection to queue it on."""
+    var asked: Bool
+    """A connection has been asked for (it has one, or waits its turn)."""
+    var began: Bool
+    var over: Bool
+    """COMMIT or ROLLBACK is on its way: no more statements."""
+    var lost: Bool
+    var code: Int
+    var message: String
+    """Why it can't go on: its connection lost, or the client closed."""
+    var dropped: Bool
+    """Its `Transaction` is gone: the record goes with the connection's
+    return (or loss)."""
+
+    def __init__(out self, worker: Int):
+        self.worker = worker
+        self.conn = 0
+        self.pending = List[Int]()
+        self.asked = False
+        self.began = False
+        self.over = False
+        self.lost = False
+        self.code = 0
+        self.message = String()
+        self.dropped = False
+
+
+comptime _LeasePtr = Pointer[_Lease, MutUntrackedOrigin]
+
+
+def _lease(addr: Int) -> _LeasePtr:
+    return _LeasePtr(unsafe_from_address=addr)
+
+
+def _lease_free(addr: Int):
+    var l = _lease(addr)
+    var worker = l[].worker
+    l.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=l).unsafe_with_layout(Layout[_Lease].single()))
+    if worker != 0:
+        _worker_unhold(worker)
+
+
+def _lease_cap(w: _WorkerPtr) -> Int:
+    """Connections transactions may hold at once: all but one, which stays
+    the pool's (a worker with one connection lends that one)."""
+    return max(w[].max_conns - 1, 1)
+
+
+def _unpark(w_addr: Int):
+    """A connection came back to the pool (or the pool closed): the queries
+    that had nowhere to go."""
+    var w = _worker(w_addr)
+    if len(w[].parked) == 0:
+        return
+    w[].holders += 1  # the last query freed mustn't take the pool with it
+    var waiting = List[Int]()
+    swap(waiting, w[].parked)
+    for i in range(len(waiting)):
+        var qa = waiting[i]
+        var q = _query(qa)
+        if q[].state == _Q_ABANDONED:
+            _query_free(qa)
+        elif w[].closed:
+            q[].fail(ERR_CLOSED, "the database client is closed")
+            _deliver(qa)
+        else:
+            _route(w_addr, qa, 0)
+    _worker_unhold(w_addr)
+
+
+def _lease_grant(lease: Int):
+    """Set a connection aside for the transaction: an idle one of the
+    pool's, else a new one while there is room, else the pool's least busy
+    (the BEGIN goes behind what that one has outstanding). Past the cap it
+    waits for another transaction's end."""
+    var l = _lease(lease)
+    var w_addr = l[].worker
+    var w = _worker(w_addr)
+    l[].asked = True
+    if w[].leased >= _lease_cap(w):
+        w[].lease_waiters.append(lease)
+        return
+    var idle = 0
+    var least = 0
+    var least_depth = 0
+    for i in range(len(w[].conns)):
+        var a = w[].conns[i]
+        var c = _conn(a)
+        if c[].state == _C_DEAD:
+            continue
+        var depth = len(c[].queue)
+        if c[].state == _C_READY and depth == 0 and idle == 0:
+            idle = a
+        if least == 0 or depth < least_depth:
+            least = a
+            least_depth = depth
+    var target = idle
+    if target == 0:
+        if len(w[].conns) + w[].leased < w[].max_conns:
+            target = _conn_new(w_addr, 0, lease)
+        else:
+            target = least
+    if target == 0:
+        w[].lease_waiters.append(lease)
+        return
+    var c = _conn(target)
+    if c[].lease == 0:
+        # One of the pool's: out of it, so nothing more is routed there.
+        for i in range(len(w[].conns)):
+            if w[].conns[i] == target:
+                w[].conns[i] = w[].conns[len(w[].conns) - 1]
+                _ = w[].conns.pop()
+                break
+        c[].lease = lease
+    w[].leased += 1
+    l[].conn = target
+    for i in range(len(l[].pending)):
+        var qa = l[].pending[i]
+        _query(qa)[].conn = target
+        c[].queue.append(qa)
+    l[].pending.clear()
+    _wake_driver(target)
+
+
+def _lease_serve(w_addr: Int):
+    """A transaction ended: the next ones waiting, while the cap allows."""
+    var w = _worker(w_addr)
+    while len(w[].lease_waiters) > 0 and w[].leased < _lease_cap(w):
+        var lease = w[].lease_waiters.pop(0)
+        _lease_grant(lease)
+        if _lease(lease)[].conn == 0:
+            break
+
+
+def _lease_refuse_waiting(w_addr: Int):
+    """The pool closed: the transactions still waiting for a connection
+    fail."""
+    var w = _worker(w_addr)
+    if len(w[].lease_waiters) == 0:
+        return
+    w[].holders += 1
+    var waiting = List[Int]()
+    swap(waiting, w[].lease_waiters)
+    for i in range(len(waiting)):
+        var l = _lease(waiting[i])
+        l[].lost = True
+        l[].code = ERR_CLOSED
+        l[].message = String("the database client is closed")
+        var pending = List[Int]()
+        swap(pending, l[].pending)
+        for k in range(len(pending)):
+            var qa = pending[k]
+            if _query(qa)[].state == _Q_ABANDONED:
+                _query_free(qa)
+            else:
+                _query(qa)[].fail(ERR_CLOSED, "the database client is closed")
+                _deliver(qa)
+    _worker_unhold(w_addr)
+
+
+def _lease_return(lease: Int):
+    """The transaction's connection, clean, back to the pool."""
+    var l = _lease(lease)
+    var a = l[].conn
+    var c = _conn(a)
+    var w_addr = l[].worker
+    var w = _worker(w_addr)
+    l[].conn = 0
+    c[].lease = 0
+    c[].release_by = -1
+    w[].leased -= 1
+    w[].conns.append(a)
+    _wake_driver(a)  # a closed or draining pool's idle connection ends
+    _lease_serve(w_addr)
+    _unpark(w_addr)
+
+
+def _lease_lost(lease: Int, code: Int, message: String):
+    """The transaction's connection died (`_die`, which has failed its
+    statements): the server has rolled it back."""
+    var l = _lease(lease)
+    var w_addr = l[].worker
+    l[].conn = 0
+    l[].lost = True
+    if l[].code == 0:
+        l[].code = code
+        l[].message = message.copy()
+    _worker(w_addr)[].leased -= 1
+    _lease_serve(w_addr)
+    _unpark(w_addr)
+    if l[].dropped:
+        _lease_free(lease)
+
+
+def _lease_reset_done(lease: Int, clean: Bool):
+    """A dropped transaction's ROLLBACK is in: its connection goes back to
+    the pool if the session is idle again, else it is closed."""
+    var l = _lease(lease)
+    if l[].conn == 0:
+        return
+    var c = _conn(l[].conn)
+    if clean and c[].txn == 73 and c[].state == _C_READY:
+        _lease_return(lease)
+        _lease_free(lease)
+    else:
+        c[].doomed = True  # the driver closes it; `_lease_lost` frees the record
+
+
+@no_inline
+def _lease_drop(lease: Int):
+    """The transaction's owner let go of it. With a connection still set
+    aside (no COMMIT or ROLLBACK came back clean), a ROLLBACK nobody waits
+    for goes behind whatever is outstanding there, and the connection
+    returns when it is answered."""
+    if lease == 0:
+        return
+    var l = _lease(lease)
+    var w_addr = l[].worker
+    if w_addr == 0:
+        _lease_free(lease)
+        return
+    var w = _worker(w_addr)
+    if l[].conn == 0:
+        for i in range(len(w[].lease_waiters)):
+            if w[].lease_waiters[i] == lease:
+                _ = w[].lease_waiters.pop(i)
+                break
+        for i in range(len(l[].pending)):
+            _query_free(l[].pending[i])
+        l[].pending.clear()
+        _lease_free(lease)
+        return
+    var c = _conn(l[].conn)
+    l[].dropped = True
+    l[].over = True
+    var mem = unsafe_alloc[_Query](1)
+    mem.unsafe_write(_Query(w_addr, -1))
+    var qa = Int(mem)
+    var q = _query(qa)
+    w[].holders += 1
+    q[].lease = lease
+    q[].reset = True
+    q[].state = _Q_QUEUED
+    q[].max_result = w[].config.max_result
+    q[].conn = l[].conn
+    put_parse(q[].msg, "", "ROLLBACK")
+    put_bind(q[].msg, "", List[UInt8](), List[Int]())
+    put_describe(q[].msg, 80, "")  # 'P'
+    put_execute(q[].msg)
+    put_sync(q[].msg)
+    c[].queue.append(qa)
+    c[].release_by = exec_at(w[].executor)[].now() + _RESET_NS
+    _wake_driver(l[].conn)
+
+
+@no_inline
+def _lease_new(shared: Int) -> Int:
+    """A transaction's record (never 0): a connection is asked for when its
+    BEGIN is queued."""
+    var mem = unsafe_alloc[_Lease](1)
+    mem.unsafe_write(_Lease(0))
+    var addr = Int(mem)
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed:
+        _lease(addr)[].code = ERR_CLOSED
+        _lease(addr)[].message = String("the database client is closed")
+        return addr
+    _lease(addr)[].worker = w_addr
+    _worker(w_addr)[].holders += 1
+    return addr
+
+
+def _lease_admit(q_addr: Int, lease: Int, deadline_ns: Int, kind: Int) -> Bool:
+    """Whether the transaction can take another statement now; if not, the
+    record has failed with why. `kind`: _TX_BEGIN, _TX_COMMIT, _TX_ROLLBACK,
+    or -1 for a statement of the caller's."""
+    var q = _query(q_addr)
+    var ex = current_executor()
+    if Int(ex) == 0:
+        q[].fail(ERR_CLOSED, "a query runs in a task, on a worker")
+        return False
+    var now = ex[].now()
+    q[].deadline = now + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    if q[].deadline <= now:
+        q[].fail(ERR_TIMED_OUT, "the query's deadline passed")
+        return False
+    var l = _lease(lease)
+    if l[].worker == 0 or _worker(l[].worker)[].closed:
+        q[].fail(ERR_CLOSED, "the database client is closed")
+        return False
+    if _worker(l[].worker)[].executor != Int(ex):
+        q[].fail(ERR_CLOSED, "a transaction is used on the worker that began it")
+        return False
+    if l[].lost:
+        q[].fail(l[].code if l[].code == ERR_CLOSED else ERR_PG_LOST, l[].message.copy())
+        return False
+    if l[].over or (kind != _TX_BEGIN and not l[].began):
+        q[].fail(ERR_CLOSED, "the transaction is over")
+        return False
+    var w = _worker(l[].worker)
+    q[].worker = l[].worker
+    w[].holders += 1
+    q[].max_result = w[].config.max_result
+    q[].lease = lease
+    return True
+
+
+def _lease_queue(lease: Int, q_addr: Int):
+    """The statement onto the transaction's connection (or held until it
+    has one)."""
+    var l = _lease(lease)
+    _query(q_addr)[].state = _Q_QUEUED
+    if l[].conn != 0:
+        _query(q_addr)[].conn = l[].conn
+        _conn(l[].conn)[].queue.append(q_addr)
+        _wake_driver(l[].conn)
+        return
+    l[].pending.append(q_addr)
+    if not l[].asked:
+        _lease_grant(lease)
+
+
+@no_inline
+def _lease_control(lease: Int, sql: StringSpan, deadline_ns: Int, kind: Int = _TX_BEGIN) -> Int:
+    """BEGIN, COMMIT or ROLLBACK for the transaction: a query record,
+    queued (or done already, failed)."""
+    var mem = unsafe_alloc[_Query](1)
+    mem.unsafe_write(_Query(0, -1))
+    var addr = Int(mem)
+    if not _lease_admit(addr, lease, deadline_ns, kind):
+        return addr
+    var q = _query(addr)
+    if kind != _TX_BEGIN:
+        _lease(lease)[].over = True
+    put_parse(q[].msg, "", sql)
+    put_bind(q[].msg, "", List[UInt8](), List[Int]())
+    put_describe(q[].msg, 80, "")  # 'P'
+    put_execute(q[].msg)
+    put_sync(q[].msg)
+    _lease_queue(lease, addr)
+    return addr
+
+
+@no_inline
+def _lease_query_new(lease: Int, sql: StringSpan, params: Params, has_params: Bool, deadline_ns: Int) -> Int:
+    """A statement of the transaction's: a query record on its connection
+    (or done already, failed)."""
+    var mem = unsafe_alloc[_Query](1)
+    mem.unsafe_write(_Query(0, -1))
+    var addr = Int(mem)
+    if not _lease_admit(addr, lease, deadline_ns, -1):
+        return addr
+    var q = _query(addr)
+    var w = _worker(q[].worker)
+    var k = _stmt_index(w, sql)
+    q[].stmt = k
+    if k < 0:
+        put_parse(q[].msg, "", sql)
+        if has_params:
+            put_bind(q[].msg, "", params.data, params.lens)
+        else:
+            put_bind(q[].msg, "", List[UInt8](), List[Int]())
+        put_describe(q[].msg, 80, "")  # 'P'
+    elif has_params:
+        put_bind(q[].msg, w[].stmt_names[k], params.data, params.lens)
+    else:
+        put_bind(q[].msg, w[].stmt_names[k], List[UInt8](), List[Int]())
+    put_execute(q[].msg)
+    put_sync(q[].msg)
+    _lease_queue(lease, addr)
+    return addr
+
+
+@no_inline
+def _begin_finish(lease: Int, q: Int, code: Int) -> TaskOutcome[Transaction]:
+    var o = _query_finish(q, code)
+    if o.is_success():
+        _lease(lease)[].began = True
+        return TaskOutcome[Transaction].success(Transaction(lease))
+    var out: TaskOutcome[Transaction]
+    if o.kind == TaskOutcome[Rows].CANCELLED:
+        out = TaskOutcome[Transaction].cancelled()
+    else:
+        out = TaskOutcome[Transaction].failed(o.error.code, o.error.message.copy())
+    _lease_drop(lease)
+    return out^
+
+
+@no_inline
+def _tx_finish(lease: Int, q: Int, code: Int, commit: Bool) -> TaskOutcome[Rows]:
+    """COMMIT's or ROLLBACK's outcome. Answered, and the session idle
+    again, the connection goes back to the pool at once; otherwise it is
+    the drop's to give back."""
+    var o = _query_finish(q, code)
+    var l = _lease(lease)
+    if code == 0 and l[].conn != 0:
+        var c = _conn(l[].conn)
+        if c[].state == _C_READY and c[].txn == 73 and len(c[].queue) == 0:
+            _lease_return(lease)
+    if not o.is_success():
+        return o^
+    var rows = o.take_value()
+    if commit and rows.tag == "ROLLBACK":
+        # A statement had failed: PostgreSQL answers COMMIT by rolling back.
+        return TaskOutcome[Rows].failed(ERR_PG, "25P02 the transaction had failed: its COMMIT rolled it back")
+    return TaskOutcome[Rows].success(rows^)
+
+
+struct Transaction(Movable):
+    """An interactive transaction (`Postgres.begin`), its worker's: the
+    statements run in order on one connection, set aside for it until
+    `commit` or `rollback`. Dropped before either, it is rolled back."""
+
+    var _l: Int
+
+    def __init__(out self, l: Int):
+        self._l = l
+
+    def __deinit__(deinit self):
+        _lease_drop(self._l)
+
+    def is_open(self) -> Bool:
+        """Whether it can still take statements: begun, neither committed
+        nor rolled back, its connection not lost."""
+        var l = _lease(self._l)
+        return l[].began and not l[].over and not l[].lost
+
+    @always_inline
+    __async def query(self, sql: StringSpan, params: Params, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        """Run `sql` with `params` inside the transaction. A statement the
+        server refuses fails the transaction: the ones after it are refused
+        (25P02) until `rollback`, and `commit` rolls back."""
+        var q = _lease_query_new(self._l, sql, params, True, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _query_finish(q, code)
+
+    @always_inline
+    __async def query(self, sql: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        var q = _lease_query_new(self._l, sql, Params(), False, deadline_ns)
+        var code = __await _QueryWait(q)
+        return _query_finish(q, code)
+
+    @always_inline
+    __async def commit(self, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        """COMMIT. Fails with SQLSTATE 25P02 if a statement had failed (the
+        transaction is rolled back), and with ERR_PG_LOST if the connection
+        went before the answer: it may or may not have committed."""
+        var lease = self._l
+        var q = _lease_control(lease, "COMMIT", deadline_ns, _TX_COMMIT)
+        var code = __await _QueryWait(q)
+        return _tx_finish(lease, q, code, True)
+
+    @always_inline
+    __async def rollback(self, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
+        var lease = self._l
+        var q = _lease_control(lease, "ROLLBACK", deadline_ns, _TX_ROLLBACK)
+        var code = __await _QueryWait(q)
+        return _tx_finish(lease, q, code, False)
 
 
 # ---------------------------------------------------------- LISTEN/NOTIFY
