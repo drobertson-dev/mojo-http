@@ -17,14 +17,20 @@ varint (0), 64 bits (1), a length and that many bytes (2), or 32 bits
     w.int32(1, a + b)                     # proto3: zero values are left out
     w.string(2, "hi")
 
-No schema: the caller says what each field is, as generated code would.
-The typed writers follow proto3's implicit presence, writing nothing for
-0, False and the empty string; `put_varint` and friends always write.
+No schema: the caller says what each field is, as generated code does
+(tools/proto_to_mojo.py writes that code from a `.proto` file). The typed
+writers follow proto3's implicit presence, writing nothing for 0, False
+and the empty string; `put_varint` and friends always write. A repeated
+field of numbers is packed: its values one after another in one
+length-delimited field (`ProtoPacked` reads them; `raw_varint`,
+`raw_fixed32` and `raw_fixed64` write them into a writer of their own,
+which then goes in as `message` does).
 """
 
 from std.memory import bitcast
 
 from mojo_http.http.buffer import copy_bytes
+from mojo_http.http.parser import utf8_valid
 
 comptime WIRE_VARINT = 0
 comptime WIRE_I64 = 1
@@ -35,6 +41,102 @@ comptime WIRE_I32 = 5
 @always_inline
 def _b(p: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[])
+
+
+def as_int32(v: Int) -> Int:
+    """A raw varint as int32 (or sfixed32): its low 32 bits, signed."""
+    var x = v & 0xFFFFFFFF
+    return x - 4294967296 if x >= 2147483648 else x
+
+
+def as_sint32(v: Int) -> Int:
+    """A raw zigzag varint as sint32."""
+    var x = v & 0xFFFFFFFF
+    return (x >> 1) ^ -(x & 1)
+
+
+def as_sint64(v: Int) -> Int:
+    var x = UInt64(v)
+    return Int((x >> 1) ^ (UInt64(0) - (x & 1)))
+
+
+def as_double(v: Int) -> Float64:
+    """Eight raw bytes (a fixed64's value) as a double."""
+    return bitcast[DType.float64, 1](UInt64(v))
+
+
+def as_float(v: Int) -> Float32:
+    return bitcast[DType.float32, 1](UInt32(v & 0xFFFFFFFF))
+
+
+def zigzag32(v: Int) -> Int:
+    """An sint32's value as the varint it is written as."""
+    return ((v << 1) ^ (v >> 31)) & 0xFFFFFFFF
+
+
+def zigzag64(v: Int) -> Int:
+    return (v << 1) ^ (v >> 63)
+
+
+def double_bits(v: Float64) -> Int:
+    return Int(bitcast[DType.uint64, 1](v))
+
+
+def float_bits(v: Float32) -> Int:
+    return Int(bitcast[DType.uint32, 1](v))
+
+
+struct ProtoPacked(Movable):
+    """The values of a packed repeated field, one after another (the bytes
+    are the reader's: use it while the reader's input lives)."""
+
+    var p: Int
+    var n: Int
+    var at: Int
+    var bad: Bool
+    """A value ran past the field's end."""
+
+    def __init__(out self, p: Int, n: Int):
+        self.p = p
+        self.n = n
+        self.at = 0
+        self.bad = False
+
+    def more(self) -> Bool:
+        return not self.bad and self.at < self.n
+
+    def varint(mut self) -> Int:
+        var v = 0
+        var shift = 0
+        while self.at < self.n and shift < 64:
+            var byte = _b(self.p + self.at)
+            self.at += 1
+            v |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return v
+            shift += 7
+        self.bad = True
+        return 0
+
+    def fixed32(mut self) -> Int:
+        if self.n - self.at < 4:
+            self.bad = True
+            return 0
+        var v = 0
+        for k in range(4):
+            v |= _b(self.p + self.at + k) << (8 * k)
+        self.at += 4
+        return v
+
+    def fixed64(mut self) -> Int:
+        if self.n - self.at < 8:
+            self.bad = True
+            return 0
+        var v = 0
+        for k in range(8):
+            v |= _b(self.p + self.at + k) << (8 * k)
+        self.at += 8
+        return v
 
 
 struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
@@ -55,8 +157,11 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
     """Its varint or fixed value, or for a length-delimited one the
     offset of its bytes."""
     var _len: Int
+    var _start: Int
+    """Where the current field began (its tag)."""
 
     def __init__(out self, data: Span[UInt8, Self.origin]):
+        self._start = 0
         self.data = data
         self.p = Int(data.unsafe_ptr())
         self.n = len(data)
@@ -84,6 +189,7 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
         message, or if it's malformed (`bad`)."""
         if self.bad or self.at >= self.n:
             return False
+        self._start = self.at
         var tag = 0
         if not self._varint(tag):
             self.bad = True
@@ -176,8 +282,27 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
         return self.data[self._value : self._value + self._len]
 
     def text(self) -> StringSpan[Self.origin]:
-        """A string field (UTF-8, the sender's word)."""
+        """A string field (UTF-8, the sender's word: `text_ok` checks)."""
         return StringSpan[Self.origin](unsafe_from_utf8=self.bytes())
+
+    def text_ok(self) -> Bool:
+        """Whether a string field's bytes are UTF-8, as proto3 requires."""
+        return utf8_valid(self.p + self._value, self._len)
+
+    def field_bytes(self) -> Span[UInt8, Self.origin]:
+        """The current field as it came, tag and all: what a message keeps
+        of a field it doesn't know, to write back (`ProtoWriter.raw`)."""
+        return self.data[self._start : self.at]
+
+    def raw(self) -> Int:
+        """A varint or fixed field's value as it came (the `as_` functions
+        make an int32, an sint64, a double of it)."""
+        return self._value
+
+    def packed(self) -> ProtoPacked:
+        """A length-delimited field's bytes as a packed repeated field's
+        values."""
+        return ProtoPacked(self.p + self._value, self._len)
 
 
 struct ProtoWriter(Movable, Sized):
@@ -202,6 +327,24 @@ struct ProtoWriter(Movable, Sized):
 
     def _tag(mut self, field: Int, wire: Int):
         self._raw_varint((field << 3) | wire)
+
+    def raw(mut self, fields: Span[UInt8, _]):
+        """Fields already encoded, as they are (`ProtoReader.field_bytes`)."""
+        self.buf.extend(fields)
+
+    def raw_varint(mut self, v: Int):
+        """A value with no tag: one of a packed field's (in a writer of
+        its own, which goes in as `message` does)."""
+        self._raw_varint(v)
+
+    def raw_fixed32(mut self, v: Int):
+        for k in range(4):
+            self.buf.append(UInt8((v >> (8 * k)) & 0xFF))
+
+    def raw_fixed64(mut self, v: Int):
+        var x = UInt64(v)
+        for k in range(8):
+            self.buf.append(UInt8((x >> UInt64(8 * k)) & 0xFF))
 
     def put_varint(mut self, field: Int, v: Int):
         """A varint field, written even when 0 (a negative value takes ten
@@ -269,12 +412,15 @@ struct ProtoWriter(Movable, Sized):
             self.put_fixed64(field, v)
 
     def double(mut self, field: Int, v: Float64):
-        if v != 0.0:
-            self.put_fixed64(field, Int(bitcast[DType.uint64, 1](v)))
+        # (By its bits: -0.0 isn't the default, and is written.)
+        var bits = Int(bitcast[DType.uint64, 1](v))
+        if bits != 0:
+            self.put_fixed64(field, bits)
 
     def float(mut self, field: Int, v: Float32):
-        if v != 0.0:
-            self.put_fixed32(field, Int(bitcast[DType.uint32, 1](v)))
+        var bits = Int(bitcast[DType.uint32, 1](v))
+        if bits != 0:
+            self.put_fixed32(field, bits)
 
     def string(mut self, field: Int, s: StringSpan):
         if s.byte_length() > 0:

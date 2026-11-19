@@ -30,8 +30,18 @@ handler can ask for one the client lists (`compress_replies("gzip")`), or
 for none (`compress_replies("identity")`). A reply message under
 `COMPRESS_MIN` bytes, or one that codes no smaller, goes as it is (its
 flag 0). A failure is "Trailers-Only": the status in the response's
-fields, no body. `grpc-timeout` is the call's deadline (`deadline_ns`); a
-reply after it is DEADLINE_EXCEEDED.
+fields, no body.
+
+`grpc-timeout` is the call's deadline (`deadline_ns`). In an async
+handler it is kept for the handler: when it passes, the call is answered
+DEADLINE_EXCEEDED there and then (in the trailers, after whatever a
+stream had sent) and the handler's task is cancelled, so whatever it was
+waiting on returns and it unwinds; what it replies after that is dropped.
+Until then the request's context carries the deadline
+(`req.context().deadline_ns()`), which ends its sleeps and caps the
+outbound calls made through it; give it to the waits that take one (a
+query, a mailbox). A synchronous handler can't be stopped: its reply
+after the deadline is DEADLINE_EXCEEDED.
 
 Streaming calls (server, client and bidirectional) are `__async def`
 handlers with a `GrpcStream`:
@@ -63,10 +73,13 @@ from mojo_http.http.server import (
     _body_step,
     _ctl,
 )
-from mojo_http.http.handles import StreamSend
+from mojo_http.http.handles import ERR_TOO_LARGE, StreamSend, _live
 from mojo_http.runtime._coro import suspend_into
+from mojo_http.runtime.executor import RawTask, current_executor, raw_cancel, spawn
 from mojo_http.runtime.io import IO_PENDING
 from mojo_http.runtime.io_wait import io_slot
+from mojo_http.runtime.ops import sleep_until
+from mojo_http.runtime.task import rec_at
 
 from .proto import ProtoReader, ProtoWriter
 
@@ -223,6 +236,137 @@ def _deadline(req: Request) -> Int:
     return req.context().now_ns() + t if t > 0 else 0
 
 
+# --------------------------------------------------------------------------
+# A call's deadline, kept for an async handler
+# --------------------------------------------------------------------------
+
+
+struct _Watch(Movable):
+    """A call with a deadline, in an async handler: its handler's task, and
+    the task that waits for the deadline. Held by both."""
+
+    var handler: RawTask
+    var watcher: RawTask
+    var h: Int
+    var g: Int
+    """The request's handles."""
+    var deadline: Int
+    var stream: Int
+    """A streaming call's state (0: a unary call)."""
+    var answered: Bool
+    """The handler has answered (a unary call's reply or failure)."""
+    var fired: Bool
+    """The deadline passed first: the call is answered DEADLINE_EXCEEDED."""
+    var stopped: Bool
+    """The call is over (its object was dropped)."""
+    var refs: Int
+
+    def __init__(out self, h: Int, g: Int, deadline: Int, stream: Int):
+        self.handler = RawTask(0, 0)
+        self.watcher = RawTask(0, 0)
+        self.h = h
+        self.g = g
+        self.deadline = deadline
+        self.stream = stream
+        self.answered = False
+        self.fired = False
+        self.stopped = False
+        self.refs = 2
+
+
+comptime _WatchPtr = Pointer[_Watch, MutUntrackedOrigin]
+
+
+def _watch_release(addr: Int):
+    var w = _WatchPtr(unsafe_from_address=addr)
+    w[].refs -= 1
+    if w[].refs == 0:
+        w.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=w).unsafe_with_layout(Layout[_Watch].single()))
+
+
+@no_inline
+def _watch_start(req: Request, res: Response, deadline: Int, stream: Int) -> Int:
+    """Keep the call's deadline, if it has one and its handler is a task
+    that can be stopped: the watch's address, or 0."""
+    if deadline == 0 or not res.in_task():
+        return 0
+    var ex = current_executor()
+    if Int(ex) == 0:
+        return 0
+    var mem = alloc(Layout[_Watch].single())
+    mem.unsafe_ptr().unsafe_write(_Watch(req._h, req._g, deadline, stream))
+    var addr = Int(mem^.unsafe_leak())
+    var w = _WatchPtr(unsafe_from_address=addr)
+    w[].handler = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+    # The request's context ends its waits there too, and says so.
+    _ctl(req._h)[].deadline = deadline
+    var task = spawn(_watch(addr))
+    w[].watcher = RawTask(task.rec, task.gen)
+    task^.detach()
+    return addr
+
+
+@no_inline
+def _watch_deadline(addr: Int) -> Int:
+    return _WatchPtr(unsafe_from_address=addr)[].deadline
+
+
+@no_inline
+def _watch_fire(addr: Int, code: Int):
+    """The wait is over. At the deadline, with the call still open and
+    unanswered: answer DEADLINE_EXCEEDED, and stop the handler."""
+    var w = _WatchPtr(unsafe_from_address=addr)
+    if code == 0 and not w[].stopped and not w[].answered and _live(w[].h, w[].g) != 0:
+        var res = Response(w[].h, w[].g)
+        var open = True
+        if w[].stream != 0:
+            var st = _StatePtr(unsafe_from_address=w[].stream)
+            open = not st[].done
+            if open:
+                st[].done = True
+                res.trailer("grpc-status", "4")
+                res.trailer("grpc-message", "the call's deadline passed")
+        else:
+            res.reset()
+            res.header("Content-Type", "application/grpc")
+            res.header("grpc-status", "4")
+            res.header("grpc-message", "the call's deadline passed")
+        if open:
+            w[].fired = True
+            res.settle()
+            raw_cancel(w[].handler)
+    _watch_release(addr)
+
+
+__async def _watch(addr: Int) -> Int:
+    var st = __await sleep_until(_watch_deadline(addr))
+    _watch_fire(addr, st.code)
+    return 0
+
+
+def _watch_stop(addr: Int):
+    """The call is over: the wait for its deadline is too."""
+    if addr == 0:
+        return
+    var w = _WatchPtr(unsafe_from_address=addr)
+    w[].stopped = True
+    if not w[].fired:
+        raw_cancel(w[].watcher)
+    if _live(w[].h, w[].g) != 0:
+        _ctl(w[].h)[].deadline = 0
+    _watch_release(addr)
+
+
+def _watch_fired(addr: Int) -> Bool:
+    return addr != 0 and _WatchPtr(unsafe_from_address=addr)[].fired
+
+
+def _watch_answered(addr: Int):
+    if addr != 0:
+        _WatchPtr(unsafe_from_address=addr)[].answered = True
+
+
 def _adler32(p: Int, n: Int) -> UInt32:
     var a: UInt32 = 1
     var b: UInt32 = 0
@@ -272,6 +416,19 @@ def _b(p: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[])
 
 
+def grpc_body_failed(res: Response, code: Int) -> Int:
+    """An async unary handler's `req.read_body()` failed with `code`: the
+    handler's return. A body past the server's `max_body` is the call's
+    failure (RESOURCE_EXHAUSTED, and 0); anything else is the client's
+    going (1)."""
+    if code != ERR_TOO_LARGE:
+        return 1
+    res.header("Content-Type", "application/grpc")
+    res.header("grpc-status", String(GRPC_RESOURCE_EXHAUSTED))
+    res.header("grpc-message", "the message is larger than the server takes")
+    return 0
+
+
 def grpc_message_text(s: StringSpan) -> String:
     """`grpc-message`'s encoding: bytes outside printable ASCII, and `%`,
     as %XX."""
@@ -303,10 +460,13 @@ struct GrpcCall:
     var _coded: Bool
     var _deadline: Int
     var _reply_enc: Int
+    var _watch: Int
+    """The deadline's watch (an async handler's call with a deadline), or 0."""
 
     def __init__(out self, req: Request, res: Response):
         self.req = req
         self.res = res
+        self._watch = 0
         self._start = -1
         self._len = 0
         self._done = False
@@ -352,10 +512,15 @@ struct GrpcCall:
             self._coded = True
         self._start = 5
         self._len = n
+        self._watch = _watch_start(req, res, self._deadline, 0)
+
+    def __del__(deinit self):
+        _watch_stop(self._watch)
 
     def ok(self) -> Bool:
-        """Whether the request holds a message to answer."""
-        return self._start >= 0 and not self._done
+        """Whether the request holds a message to answer (and, in an async
+        handler, its deadline hasn't already answered for it)."""
+        return self._start >= 0 and not self._done and not _watch_fired(self._watch)
 
     def message(self) -> Span[UInt8, ImmUntrackedOrigin]:
         """The request message's bytes, decoded if they came compressed
@@ -409,12 +574,13 @@ struct GrpcCall:
 
     def reply_bytes(mut self, m: Span[UInt8, _]):
         """Answer with an already encoded message and status OK."""
-        if self._done:
+        if self._done or _watch_fired(self._watch):
             return
         if self.expired():
             self.fail(GRPC_DEADLINE_EXCEEDED, "the call's deadline passed")
             return
         self._done = True
+        _watch_answered(self._watch)
         var n = len(m)
         self._head()
         if self._reply_enc == _IDENTITY or n < COMPRESS_MIN:
@@ -433,9 +599,10 @@ struct GrpcCall:
 
     def fail(mut self, code: Int, message: StringSpan = ""):
         """Answer with an error status (Trailers-Only: no message)."""
-        if self._done:
+        if self._done or _watch_fired(self._watch):
             return
         self._done = True
+        _watch_answered(self._watch)
         self._head()
         self.res.header("grpc-status", String(code))
         if message.byte_length() > 0:
@@ -465,8 +632,11 @@ struct _StreamState(Movable):
     var reply_enc: Int
     var head_said: Bool
     """grpc-encoding is in the response's fields (at the first send)."""
+    var watch: Int
+    """The deadline's watch, or 0."""
 
     def __init__(out self, encoding: Int, deadline: Int, reply_enc: Int):
+        self.watch = 0
         self.inbox = ByteBuf(1024)
         self.msg = ByteBuf(256)
         self.out = ByteBuf(256)
@@ -508,10 +678,13 @@ struct GrpcStream(Movable):
         res.header("Content-Type", "application/grpc")
         if _mentions_coding(req):
             res.header("grpc-accept-encoding", ACCEPT_ENCODING)
+        var st = _StatePtr(unsafe_from_address=self._st)
+        st[].watch = _watch_start(req, res, st[].deadline, self._st)
 
     def __del__(deinit self):
         if self._st != 0:
             var p = _StatePtr(unsafe_from_address=self._st)
+            _watch_stop(p[].watch)
             p.unsafe_deinit_pointee()
             dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_StreamState].single()))
 
@@ -566,6 +739,9 @@ struct GrpcStream(Movable):
 
     def send_bytes(self, m: Span[UInt8, _]) -> StreamSend:
         var st = _StatePtr(unsafe_from_address=self._st)
+        if st[].done:
+            # The call is over (its deadline answered for it): nothing more goes.
+            return self.res.send_bytes(st[].out.read_ptr(), 0)
         var n = len(m)
         if not st[].head_said:
             st[].head_said = True

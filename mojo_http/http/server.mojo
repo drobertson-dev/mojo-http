@@ -687,6 +687,9 @@ struct Conn(Movable):
     """The response is abandoned (`Response.abort`): when the handler
     returns, nothing is sent and the connection (an HTTP/2 stream) is
     reset."""
+    var settled: Bool
+    """The response stands as it is (`Response.settle`), whatever its
+    async handler returns."""
     var after_write: Bool
     """The request ends only once its response is written
     (`request_ends_after_write`): it isn't coalesced with a pipelined
@@ -790,6 +793,7 @@ struct Conn(Movable):
         self.resp_bytes = 0
         self.resp_done = False
         self.aborted = False
+        self.settled = False
         self.after_write = False
         self.declared_len = -1
         self.head_made = False
@@ -2223,7 +2227,7 @@ def _in_task_wait(c: ConnPtr, ex: Int) -> Int:
         if _watching(c):
             src_at(c[].src)[].set_reader(tok)
         return IO_PENDING
-    var ok = _stream_result(c[].stream_task)
+    var ok = _stream_result(c[].stream_task) or c[].settled
     raw_release[Int](c[].stream_task)
     c[].stream_task = RawTask(0, 0)
     _task_done(c, ok)

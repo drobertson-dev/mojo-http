@@ -137,6 +137,16 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    the last suspension, or through a non-raising helper. This binds an
    `AsyncRoute.handle` and an `AsyncDependency.resolve` too.
    mojo-native-http's patch 0005 (store-all-spilled-results) fixes it.
+   The same happens without `raises` (found 2026-11-19): a call that
+   changes a struct of plain values (`mut self`, a `mut` argument) hands
+   every field back as a result of its own, and those kept across a later
+   suspension get the first one's slot (the same `'pop.store'` failure:
+   a message of three `Int`s parsed, then read after an `__await`). Keep
+   such a struct on the heap and hold its address, as the handlers
+   `tools/proto_to_mojo.py` generates do, or do the reading in a
+   `@no_inline` helper. Related, and also not built: a loop's counter
+   reassigned under an `if` whose condition was awaited (`if __await
+   send(...) != 0: i = last`); compute the next value in a helper.
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;

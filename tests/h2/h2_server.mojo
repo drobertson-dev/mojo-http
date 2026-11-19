@@ -4,13 +4,15 @@
 #
 #   h2_server PORT [CERT.pem KEY.pem]
 
+from std.ffi import _Global
+from std.os import abort
 from std.sys import argv
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.grpc import GRPC_INVALID_ARGUMENT, GrpcCall, GrpcStream, ProtoWriter
 from mojo_http.http import ERR_TOO_LARGE, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
-from mojo_http.runtime import sleep_ms
+from mojo_http.runtime import now_ns, sleep_ms
 
 comptime PATTERN = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
 """64 bytes; /big and /stream bodies repeat it."""
@@ -452,6 +454,94 @@ __async def grpc_slow(req: Request, res: Response) -> Int:
     return 0
 
 
+def _no_stops() -> List[Int]:
+    return List[Int](length=4, fill=0)
+
+
+@no_inline
+def stops() -> Pointer[List[Int], MutUntrackedOrigin]:
+    """What became of the calls that sleep: 0, slept through; 1, woken
+    early (cancelled); 2, how long the last one cancelled had slept, ms."""
+    try:
+        return _Global["h2_server.stops", _no_stops].get_or_create_ptr()
+    except:
+        abort("no record")
+
+
+@no_inline
+def slept(code: Int, since: Int):
+    var s = stops()
+    if code == 0:
+        s[][0] += 1
+    else:
+        s[][1] += 1
+        s[][2] = (now_ns() - since) // 1_000_000
+
+
+@no_inline
+def num_of(call: GrpcCall) -> Int:
+    var r = call.reader()
+    var n = 0
+    while r.next():
+        if r.field == 1:
+            n = r.int64()
+    return n
+
+
+__async def grpc_sleep(req: Request, res: Response) -> Int:
+    """The test.Check/Sleep method, unary and async: sleep Num{ms} (the
+    runtime's own sleep, which knows nothing of the call), then Num{1}."""
+    if __await req.read_body() != 0:
+        return 1
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return 0
+    var since = now_ns()
+    var st = __await sleep_ms(num_of(call))
+    slept(st.code, since)
+    var w = ProtoWriter()
+    w.int64(1, 1)
+    call.reply(w)
+    return st.code
+
+
+__async def grpc_drip(req: Request, res: Response) -> Int:
+    """The test.Check/Drip method, server streaming: Num{i} every 100 ms for five
+    seconds, by the runtime's own sleep."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    if __await call.recv() != 1:
+        return 0
+    var since = now_ns()
+    var i = 1
+    var code = 0
+    while i <= 50 and code == 0:
+        var w = ProtoWriter()
+        w.int32(1, i)
+        _ = __await call.send(w)
+        var st = __await sleep_ms(100)
+        code = st.code
+        i += 1
+    slept(code, since)
+    call.finish()
+    return code
+
+
+def grpc_stops(req: Request, res: Response):
+    """The test.Check/Stops method: Num{slept through}, then field 2 woken early, 3
+    the last such one's milliseconds."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    var s = stops()
+    var w = ProtoWriter()
+    w.put_varint(1, s[][0])
+    w.put_varint(2, s[][1])
+    w.put_varint(3, s[][2])
+    call.reply(w)
+
+
 def grpc_deadline(req: Request, res: Response):
     """The test.Check/Deadline method: the milliseconds the call's grpc-timeout leaves
     (Num{ms}), or -1 without one."""
@@ -478,6 +568,9 @@ def app() -> Router:
     r.post[grpc_total]("/test.Check/Total")
     r.post[grpc_chat]("/test.Check/Chat")
     r.post[grpc_slow]("/test.Check/Slow")
+    r.post[grpc_sleep]("/test.Check/Sleep")
+    r.post[grpc_drip]("/test.Check/Drip")
+    r.post("/test.Check/Stops", grpc_stops)
     r.post[count_body]("/a/count")
     r.post[slow_count]("/a/slow-count")
     r.post[echo_all]("/a/echo")

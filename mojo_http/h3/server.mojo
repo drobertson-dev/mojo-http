@@ -892,7 +892,7 @@ def _open(env: EnvPtr, q: QuicPtr) -> Bool:
 def _reap(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     """A handler's (or streamer's) task returned: finish its response."""
     var sc = _conn(hs[].ctx)
-    var ok = _stream_result(sc[].stream_task)
+    var ok = _stream_result(sc[].stream_task) or sc[].settled
     _unjoin(h, sc[].stream_task)
     raw_release[Int](sc[].stream_task)
     sc[].stream_task = RawTask(0, 0)

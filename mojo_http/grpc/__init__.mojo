@@ -24,7 +24,25 @@ from .call import (
     GrpcCall,
     GrpcRecv,
     GrpcStream,
+    grpc_body_failed,
     grpc_message_text,
     grpc_timeout_ns,
 )
-from .proto import ProtoReader, ProtoWriter
+from .proto import (
+    WIRE_I32,
+    WIRE_I64,
+    WIRE_LEN,
+    WIRE_VARINT,
+    ProtoPacked,
+    ProtoReader,
+    ProtoWriter,
+    as_double,
+    as_float,
+    as_int32,
+    as_sint32,
+    as_sint64,
+    double_bits,
+    float_bits,
+    zigzag32,
+    zigzag64,
+)

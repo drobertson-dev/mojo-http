@@ -208,6 +208,7 @@ def _req_begin(ca: Int):
     c[].resp_bytes = 0
     c[].resp_done = False
     c[].aborted = False
+    c[].settled = False
     c[].after_write = False
     c[].declared_len = -1
     c[].compress_level = 0
@@ -888,6 +889,22 @@ struct Response(TrivialRegisterPassable):
         if a == 0:
             return
         _conn(a)[].aborted = True
+
+    def settle(self):
+        """The response stands as it is now, whatever the async handler
+        goes on to return: what is set (or already sent, and its
+        trailers) is the answer. For an answer given on the handler's
+        behalf while it is being stopped (mojo_http.grpc: a call's
+        deadline)."""
+        var a = _live(self._h, self._g)
+        if a != 0:
+            _conn(a)[].settled = True
+
+    def in_task(self) -> Bool:
+        """Whether an async handler serves this request (a task of its
+        own), rather than a synchronous one."""
+        var a = _live(self._h, self._g)
+        return a != 0 and _conn(a)[].endpoint.is_task()
 
     def status(self, code: Int):
         var a = self._open()

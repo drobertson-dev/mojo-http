@@ -172,6 +172,14 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Streaming calls (`GrpcStream`: server, client and bidirectional),
   `grpc-timeout` deadlines, compressed requests (gzip, deflate) and
   replies (as the request came, or as the handler asks).
+- A call's deadline is kept by the server: when it passes, an async
+  handler's call is answered DEADLINE_EXCEEDED there and then and its
+  task cancelled; until then the request's context carries the deadline.
+- Bindings from a `.proto` file (`tools/proto_to_mojo.py`, proto3): a
+  struct per message with every kind of field (presence, `oneof`, maps,
+  packed fields, unknown fields kept), and a trait per service whose
+  methods the generated handlers call. Checked against the Python that
+  protoc generates from the same file.
 - A reply's HEADERS carry the status, the date and the content type; no
   content-length (a response with trailers ends where its stream does, on
   HTTP/2 and HTTP/3), and `grpc-accept-encoding` only for a client whose

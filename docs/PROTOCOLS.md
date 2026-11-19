@@ -676,17 +676,55 @@ route a method (`POST /package.Service/Method`), with no generated code.
   chooses otherwise. A reply under 64 bytes, or one no smaller coded, goes
   as it is (flag 0). The coder is the worker's (`Compress`'s).
 - **Deadlines:** `grpc-timeout` is the call's deadline (`deadline_ns`,
-  `expired`); a reply or `finish` after it is DEADLINE_EXCEEDED.
+  `expired`). In an async handler the server keeps it: when it passes,
+  the call is answered DEADLINE_EXCEEDED there and then (Trailers-Only,
+  or in the trailers after what a stream had sent) and the handler's
+  task is cancelled, so whatever it waits on returns and it unwinds;
+  what it replies afterwards is dropped. Until then the request's
+  context carries the deadline (`req.context().deadline_ns()`): its
+  sleeps end there, and an outbound call made through it is capped by
+  it. A synchronous handler can't be stopped: its reply after the
+  deadline is DEADLINE_EXCEEDED.
 - **Protocol Buffers' wire format** (`ProtoReader`, `ProtoWriter`):
-  varints, zigzag, the fixed widths, floats, length-delimited fields and
-  nested messages; groups and malformed input refused. The typed writers
-  follow proto3's implicit presence (zero values left out).
+  varints, zigzag, the fixed widths, floats, length-delimited fields,
+  nested messages and packed repeated fields (`ProtoPacked`); groups and
+  malformed input refused. The typed writers follow proto3's implicit
+  presence (zero values left out).
+- **Code from a `.proto` file:** `python3 tools/proto_to_mojo.py
+  greeter.proto -o greeter_pb.mojo` (proto3; plain Python, nothing to
+  install).
+  - **A struct per message,** with `write`, `encode` and `parse`: every
+    scalar type, strings (checked as UTF-8), bytes, enums (as `Int`, with
+    constants), nested messages and enums, `repeated` (packed, and read
+    either way), `optional` and message fields with their presence
+    (`has_name`), `oneof` (`which_name`), and maps (a `Dict`). Fields a
+    message doesn't know are kept and written back. `parse` refuses what
+    isn't a message of its kind, and nesting past 64 deep. A message that
+    holds itself, directly or through others, has that field as its
+    bytes: a Mojo struct can't contain itself.
+  - **A trait per service,** and `add_greeter[Impl](router)`: each `rpc`
+    is a method that takes the request (a stream's `GrpcStream`) and
+    returns a gRPC status. Its handler parses the request, calls the
+    method and writes the reply; a request that doesn't parse is
+    INTERNAL, one past the server's `max_body` RESOURCE_EXHAUSTED.
+
+    ```mojo
+    struct Greeter(GreeterService):
+        @staticmethod
+        @always_inline
+        __async def say_hello(request: HelloRequest, mut reply: HelloReply, mut call: GrpcCall) -> Int:
+            reply.message = String("Hello, ", request.name)
+            return GRPC_OK
+    ```
+
+    The methods are `@always_inline __async def`s, which is what Mojo 1.2
+    can await, and keep to [the async envelope](ASYNC-ENVELOPE.md).
+  - **Not generated for:** proto2, imports, groups, extensions (each
+    reported); and no client stubs: there is no gRPC client here.
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
   HTTP/3.
 
-**Not implemented:** cancelling a handler at its
-deadline (it can check `expired`), reflection, code generation from
-`.proto` files.
+**Not implemented:** reflection, a gRPC client.
 
 **Checked by:** `pixi run h2-check`, with gRPC's own client (grpcio, its C
 core): sums, zero and negative values, an error and its message,
@@ -697,8 +735,21 @@ gzip), bidirectional (50 messages, and 20 calls side by side), a stream a
 client's deadline cuts short; over h2c and TLS, plain and under ASAN;
 through curl, the replies' coding as sent (gzip and deflate back for
 coded requests, a handler's choice, a client that takes none, a short
-reply);
+reply), and the server keeping a deadline itself (curl sends
+`grpc-timeout` and has none of its own): a unary call and a stream that
+would run five seconds answered DEADLINE_EXCEEDED when their time is up,
+their handlers stopped there, calls within their deadline untouched;
 `tests/grpc/test_proto.mojo`.
+`pixi run grpc-codegen-check`: `tests/grpc/codegen/kitchen.proto` (every
+kind of field, a service with each kind of method) through
+`tools/proto_to_mojo.py`, served, and called with the Python that
+grpcio-tools (protoc) generates from the same file: every field at its
+edges, presence, maps, a message inside itself, 300 messages made at
+random and 200 calls at once all come back equal; a packed field sent
+unpacked and the reverse; unknown fields kept; six kinds of bytes that
+aren't a message, and eighty levels of nesting, refused; a status with
+its message, each kind of stream, deadlines; and what the generator
+refuses. Plain and under ASAN.
 
 ## PostgreSQL (protocol 3.0), client side
 

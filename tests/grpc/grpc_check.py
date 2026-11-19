@@ -10,7 +10,11 @@ with gzip and deflate (the server decodes both); a call's deadline as the
 server sees it; streaming calls: server (Count), client (Total) and
 bidirectional (Chat), and a server stream a client's deadline cuts short.
 Then, through curl (HTTP/2 in cleartext, if curl is there), the replies'
-coding as sent: as the request came, as a handler asks, none.
+coding as sent: as the request came, as a handler asks, none. And the
+server keeping a call's deadline itself (curl sends `grpc-timeout` and
+has no deadline of its own): a unary call and a stream that would run
+for five seconds are answered DEADLINE_EXCEEDED when their time is up,
+and their handlers stopped there.
 """
 
 import gzip
@@ -19,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from concurrent import futures
 
@@ -177,9 +182,18 @@ def main():
     got = sum_reply(get_sum(sum_request(20, 22), timeout=5))
     check("and the server goes on", got == 42, got)
 
+    sleep = channel.unary_unary("/test.Check/Sleep", request_serializer=raw, response_deserializer=raw)
+    try:
+        sleep(b"\x08" + varint(5000), timeout=0.3)
+        check("Sleep(5 s) with 0.3 s", False, "no error")
+    except grpc.RpcError as e:
+        check("Sleep(5 s) with 0.3 s: DEADLINE_EXCEEDED", e.code() == grpc.StatusCode.DEADLINE_EXCEEDED, e.code())
+    check("Sleep(20 ms) with 5 s: answered", sleep(b"\x08" + varint(20), timeout=5) == b"\x08\x01")
+
     channel.close()
     if len(sys.argv) <= 2 and shutil.which("curl"):
         raw_replies(port)
+        deadlines(port)
     sys.exit(1 if failed else 0)
 
 
@@ -234,6 +248,74 @@ def raw_replies(port):
           "grpc-accept-encoding" not in fields and "content-length" not in fields
           and fields.get("content-type") == "application/grpc" and fields.get("grpc-status") == "0"
           and data == frame(0, b"short"), fields)
+
+
+
+def fields_of(data):
+    """A message's varint fields, by number."""
+    out = {}
+    i = 0
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        val = shift = 0
+        while True:
+            b = data[i]
+            i += 1
+            val |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                break
+        out[tag >> 3] = val
+    return out
+
+
+def stops(port):
+    """What became of the server's sleeping calls: slept through, woken
+    early, and how long the last one woken had slept (ms)."""
+    _, data = curl_call(port, "/test.Check/Stops", frame(0, b""), [])
+    got = fields_of(data[5:])
+    return got.get(1, 0), got.get(2, 0), got.get(3, 0)
+
+
+def messages(data):
+    out = []
+    while len(data) >= 5:
+        n = int.from_bytes(data[1:5], "big")
+        out.append(data[5 : 5 + n])
+        data = data[5 + n :]
+    return out
+
+
+def deadlines(port):
+    """The server keeps a call's deadline: curl only sends `grpc-timeout`."""
+    before = stops(port)
+    start = time.monotonic()
+    fields, data = curl_call(port, "/test.Check/Sleep", frame(0, b"\x08" + varint(5000)), [("grpc-timeout", "300m")])
+    took = time.monotonic() - start
+    check("a unary call past its deadline: DEADLINE_EXCEEDED, and no message",
+          fields.get("grpc-status") == "4" and data == b"", (fields, data))
+    check("... when its time was up, not when its handler would have ended", 0.25 <= took < 2.5, took)
+    after = stops(port)
+    check("... and its handler was stopped there", after[1] == before[1] + 1 and 250 <= after[2] < 2500, (before, after))
+
+    fields, data = curl_call(port, "/test.Check/Sleep", frame(0, b"\x08" + varint(50)), [("grpc-timeout", "5S")])
+    check("a call within its deadline: answered", fields.get("grpc-status") == "0" and data == frame(0, b"\x08\x01"), (fields, data))
+    check("... its handler left to finish", stops(port)[0] == after[0] + 1, stops(port))
+
+    before = stops(port)
+    start = time.monotonic()
+    fields, data = curl_call(port, "/test.Check/Drip", frame(0, b""), [("grpc-timeout", "350m")])
+    took = time.monotonic() - start
+    got = messages(data)
+    check("a stream past its deadline: what it had sent, then DEADLINE_EXCEEDED in the trailers",
+          fields.get("grpc-status") == "4" and 2 <= len(got) <= 5 and got[0] == b"\x08\x01", (fields, got))
+    check("... when its time was up", 0.3 <= took < 2.5, took)
+    after = stops(port)
+    check("... and its handler was stopped there", after[1] == before[1] + 1, (before, after))
+
+    fields, data = curl_call(port, "/test.Check/Sleep", frame(0, b"\x08" + varint(30)), [])
+    check("a call with no deadline: answered", fields.get("grpc-status") == "0" and data == frame(0, b"\x08\x01"), (fields, data))
 
 
 if __name__ == "__main__":

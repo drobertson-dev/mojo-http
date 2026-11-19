@@ -2109,7 +2109,7 @@ def _reap(h: H2Ptr) -> Bool:
         var sc = _conn(s[].ctx)
         if not raw_done(sc[].stream_task):
             continue
-        var ok = _stream_result(sc[].stream_task)
+        var ok = _stream_result(sc[].stream_task) or sc[].settled
         raw_release[Int](sc[].stream_task)
         sc[].stream_task = RawTask(0, 0)
         s[].producing = False
