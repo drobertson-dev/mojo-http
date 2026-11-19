@@ -4,7 +4,8 @@
 # the packages alone; the first serves a request. With an import directory
 # (scripts/package.sh's lib/mojo), it is passed with -I; without one, the
 # packages are the installed ones, beside the standard library (the conda
-# package's test).
+# package's test). Then the package's lint, mojo-http-lint, over the two
+# examples: it must run, and find nothing.
 #
 #   sh scripts/package-check.sh [IMPORT_DIR]
 set -eu
@@ -41,10 +42,21 @@ c.request('GET', '/items')
 print(c.getresponse().status)" "$PORT" 2>/dev/null || echo none)
 kill "$SERVER" 2>/dev/null
 wait "$SERVER" 2>/dev/null || true
-if [ "$STATUS" = 200 ]; then
-    echo "ok   consumer: api_server and outbound_app built from the packages alone; GET /items -> 200"
+if [ "$STATUS" != 200 ]; then
+    echo "FAIL consumer: GET /items -> $STATUS (see $CHECK)"
+    exit 1
+fi
+echo "ok   consumer: api_server and outbound_app built from the packages alone; GET /items -> 200"
+# The lint, as an application would run it on its own sources: beside an
+# import directory (PREFIX/lib/mojo -> PREFIX/bin), or on the PATH.
+LINT=mojo-http-lint
+if [ $# -gt 0 ] && [ -x "$1/../../bin/mojo-http-lint" ]; then
+    LINT=$1/../../bin/mojo-http-lint
+fi
+if "$LINT" "$CHECK/api_server.mojo" "$CHECK/outbound_app.mojo" >"$CHECK/lint.log" 2>&1 && grep -q "lint: ok" "$CHECK/lint.log"; then
+    echo "ok   consumer: mojo-http-lint over the two examples: nothing to report"
     rm -rf "$CHECK"
 else
-    echo "FAIL consumer: GET /items -> $STATUS (see $CHECK)"
+    echo "FAIL consumer: mojo-http-lint (see $CHECK/lint.log)"
     exit 1
 fi

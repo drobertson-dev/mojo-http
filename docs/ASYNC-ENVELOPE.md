@@ -8,6 +8,29 @@ them (`pixi run probes`) on every toolchain change. Code contributed here
 must stay inside this envelope, and `pixi run lint` and `pixi run tail-scan`
 check part of it.
 
+**The lint, for an application's code too.** Most of the rules below fail
+a build with an error: tiresome, but nothing wrong gets built. The ones
+that matter most are the ones that build and then misbehave, or never
+finish building, and those are what the lint reports
+(`tools/lint.mojo`; `mojo-http-lint PATH...` from the conda package,
+`pixi run lint PATH...` in a checkout):
+
+| | Reports | Rule |
+|---|---|---|
+| E1 | `__await` inside a `for` loop | 1 |
+| E2 | `@no_inline` on an `__async def` | 3 |
+| E3 | `__await` of an `__async def` that isn't `@always_inline` | 3 |
+| E4 | two or more values changed in a `while` loop that awaits and read after it | 7 |
+| E5 | a local's address taken where the local is last mentioned, when the address outlives the statement or is the value's own | 8 |
+| E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 |
+
+It reads lines and indentation, not types, so E3 to E6 are judgements by
+name: a line that is right as it stands is silenced with `# lint: ok`. On
+the probes it reports the shapes they were written to show (p01 to p04,
+p08, p14, p17). An application that writes only synchronous handlers, or
+`mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
+7 at all.
+
 The patched compiler in mojo-native-http fixes most of these defects (the
 status sections below say which); this repository doesn't depend on it.
 
@@ -162,7 +185,7 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
                ...
 
    An awaitable that returns an `Int` (`stream.next()`, `call.recv()`)
-   has no such trouble.
+   has no such trouble. The lint reports the shape (E6).
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;

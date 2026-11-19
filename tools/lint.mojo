@@ -1,21 +1,49 @@
-# Project lint for Mojo async hazards (see docs/ASYNC-ENVELOPE.md).
-# Usage: mojo run -I . tools/lint.mojo [paths...]
+# Lint for what Mojo 1.2 gets wrong without saying so (docs/ASYNC-ENVELOPE.md).
+# Most of the envelope's rules fail a build loudly; these are the ones
+# that build and then misbehave, or never finish building.
 #
-#   E1  `__await` inside a `for` loop body (silently miscompiled; use `while`)
-#   E2  `@no_inline` on an `__async def` (non-inlined awaited children are broken)
+#   mojo run -I . tools/lint.mojo [PATH...]       (pixi run lint)
+#   mojo-http-lint [PATH...]                      (the packaged binary)
 #
-# Both spellings are recognised: `__async`/`__await` (Mojo 1.2+) and the bare
-# `async`/`await` that 1.2 still accepts with a warning.
+#   E1  `__await` inside a `for` loop body: the loop's state is corrupted
+#       after the first resumption (rule 1). Use `while`.
+#   E2  `@no_inline` on an `__async def` (rule 3).
+#   E3  `__await` of an `__async def` that isn't `@always_inline`: a child
+#       coroutine that isn't inlined leaks its frame, crashes the compiler
+#       or makes it loop (rule 3). Inline it, or `spawn` it and `join`.
+#   E4  Two or more values changed in a `while` loop that awaits and read
+#       after it: one of them comes back wrong (rule 7). Leave the loop
+#       with `return`, or keep all but one in memory.
+#   E5  The address of a local taken where the local is last mentioned,
+#       when the address outlives the statement (`var p =
+#       Int(x.unsafe_ptr())`, or one given to `spawn`) or is the value's
+#       own (`Int(Pointer(to=x))`): Mojo ends `x` there, so it is freed, or
+#       the stores that filled it are dropped, before the address is read
+#       (rule 8). Keep it alive after (`_ = x^`).
+#   E6  A `while` whose condition reads a field of a value its body
+#       replaces (`while not chunk.done:` ... `chunk = next()`): the value
+#       is destroyed twice an iteration (rule 9), and if the replacement
+#       comes from an `__await` the compiler never finishes (rule 13).
+#       Read the field into a local first.
 #
-# Line-based and indentation-driven: it does not parse Mojo, so it can be
-# fooled by multi-line strings, but it has no false negatives on normal code.
-# Silence a line with a trailing `# lint: ok`. Run from the repository root
-# with `-I .` (pixi run lint), for mojo_http.platform.fs.
+# With no PATH: this repository's source directories if run in it, else the
+# current directory. Directories are searched for `.mojo` files (not hidden
+# ones, nor `crashers`, `build`).
+#
+# It reads lines and indentation, not Mojo: it can be fooled by multi-line
+# strings and statements, and it doesn't know types, so E3 to E6 are
+# judgements by name. A line that is right as it stands is silenced with a
+# trailing `# lint: ok`. Both spellings of the keywords are recognised:
+# `__async`/`__await` and the bare `async`/`await` that 1.2 still takes.
 
 from std.os.path import isdir
 from std.sys import argv, exit
 
 from mojo_http.platform.fs import list_dir
+
+
+def is_ident(b: UInt8) -> Bool:
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
 
 
 def indent_of(line: StringSpan) -> Int:
@@ -30,29 +58,6 @@ def indent_of(line: StringSpan) -> Int:
     return n
 
 
-def is_blank_or_comment(stripped: StringSpan) -> Bool:
-    return stripped.byte_length() == 0 or stripped.startswith("#")
-
-
-def _keyword_at(s: String, word: StringSpan) -> Bool:
-    """`word` followed by a space, starting the line or after space/(/=."""
-    var i = s.find(word)
-    while i != -1:
-        if i == 0:
-            return True
-        var prev = s.as_bytes()[i - 1]
-        if prev == UInt8(ord(" ")) or prev == UInt8(ord("(")) or prev == UInt8(ord("=")):
-            return True
-        i = s.find(word, i + 1)
-    return False
-
-
-def has_await(code: StringSpan) -> Bool:
-    # Cheap tokenisation, both spellings of the keyword.
-    var s = String(code)
-    return _keyword_at(s, "__await ") or _keyword_at(s, "await ")
-
-
 def strip_comment(line: String) -> String:
     var hash = line.find("#")
     if hash == -1:
@@ -60,41 +65,430 @@ def strip_comment(line: String) -> String:
     return String(line[byte=0:hash])
 
 
-def lint_file(path: String, mut problems: Int) raises:
-    var text: String
-    with open(path, "r") as f:
-        text = f.read()
-    var lines = text.split("\n")
-    var for_stack = List[Int]()  # indentation of enclosing runtime `for`s
-    var prev_no_inline = False
-    var lineno = 0
-    for raw in lines:
-        lineno += 1
-        var line = String(raw)
-        var stripped = String(line.strip())
-        if is_blank_or_comment(stripped):
+def find_word(s: String, word: StringSpan, start: Int = 0) -> Int:
+    """Where `word` stands as a whole name in `s`, at or after `start`
+    (-1 if nowhere)."""
+    var b = s.as_bytes()
+    var n = word.byte_length()
+    var i = s.find(word, start)
+    while i != -1:
+        var before_ok = i == 0 or not is_ident(b[i - 1])
+        var after_ok = i + n >= len(b) or not is_ident(b[i + n])
+        if before_ok and after_ok:
+            return i
+        i = s.find(word, i + 1)
+    return -1
+
+
+def ident_ending_at(s: String, end: Int) -> String:
+    """The name whose last byte is just before `end` ("" if none)."""
+    var b = s.as_bytes()
+    var i = end
+    while i > 0 and is_ident(b[i - 1]):
+        i -= 1
+    return String(s[byte=i:end])
+
+
+def ident_starting_at(s: String, start: Int) -> String:
+    var b = s.as_bytes()
+    var i = start
+    while i < len(b) and is_ident(b[i]):
+        i += 1
+    return String(s[byte=start:i])
+
+
+def await_at(s: String, start: Int) -> Int:
+    """Where the next `__await ` or `await ` keyword is (-1 if none)."""
+    var b = s.as_bytes()
+    var i = s.find("await ", start)
+    while i != -1:
+        var at = i
+        if i >= 2 and b[i - 1] == 95 and b[i - 2] == 95:
+            at = i - 2
+        if at == 0 or not is_ident(b[at - 1]):
+            return i
+        i = s.find("await ", i + 1)
+    return -1
+
+
+def has_await(code: String) -> Bool:
+    return await_at(code, 0) != -1
+
+
+def assigned_name(stripped: String) -> String:
+    """The name a statement assigns (`name = ...`, `name += ...`), or ""."""
+    var name = ident_starting_at(stripped, 0)
+    var n = name.byte_length()
+    if n == 0 or name == "var" or name == "ref" or name == "return" or name == "if" or name == "while":
+        return String()
+    var b = stripped.as_bytes()
+    var i = n
+    while i < len(b) and b[i] == 32:
+        i += 1
+    if i >= len(b):
+        return String()
+    if b[i] == 61:  # =
+        if i + 1 < len(b) and b[i + 1] == 61:
+            return String()
+        return name
+    # An operator and `=`: += -= *= /= //= %= |= &= ^= <<= >>=
+    var j = i
+    while j < len(b) and j < i + 3 and (b[j] == 43 or b[j] == 45 or b[j] == 42 or b[j] == 47 or b[j] == 37 or b[j] == 124 or b[j] == 38 or b[j] == 94 or b[j] == 60 or b[j] == 62):
+        j += 1
+    if j > i and j < len(b) and b[j] == 61 and not (j + 1 < len(b) and b[j + 1] == 61):
+        # (`a <= b` and `a >= b` are comparisons, not assignments.)
+        if j == i + 1 and (b[i] == 60 or b[i] == 62):
+            return String()
+        return name
+    return String()
+
+
+def declared_name(stripped: String) -> String:
+    """The name a `var` statement declares, or ""."""
+    if not stripped.startswith("var "):
+        return String()
+    return ident_starting_at(stripped, 4)
+
+
+def def_name(stripped: String) -> String:
+    """The function a `def` line defines, or ""."""
+    var at = -1
+    if stripped.startswith("def "):
+        at = 4
+    elif stripped.startswith("__async def "):
+        at = 12
+    elif stripped.startswith("async def "):
+        at = 10
+    if at < 0:
+        return String()
+    return ident_starting_at(stripped, at)
+
+
+def is_async_def(stripped: String) -> Bool:
+    return stripped.startswith("__async def ") or stripped.startswith("async def ")
+
+
+struct Source(Movable):
+    """A file's lines: what each says without its comment, its indentation,
+    and whether it is blank or silenced."""
+
+    var path: String
+    var code: List[String]
+    var text: List[String]
+    """`code`, stripped of the space around it."""
+    var ind: List[Int]
+    var blank: List[Bool]
+    var quiet: List[Bool]
+
+    def __init__(out self, path: String) raises:
+        self.path = path.copy()
+        self.code = List[String]()
+        self.text = List[String]()
+        self.ind = List[Int]()
+        self.blank = List[Bool]()
+        self.quiet = List[Bool]()
+        var whole: String
+        with open(path, "r") as f:
+            whole = f.read()
+        # Text between triple quotes is a docstring, or another language
+        # kept in a string: not code. A line that opens or closes one is
+        # left out too.
+        var in_text = False
+        for raw in whole.split("\n"):
+            var line = String(raw)
+            var marks = line.count('"""')
+            var texty = in_text or marks > 0
+            if marks % 2 == 1:
+                in_text = not in_text
+            var code = strip_comment(line)
+            var stripped = String(code.strip())
+            self.ind.append(indent_of(line))
+            self.blank.append(texty or stripped.byte_length() == 0)
+            self.quiet.append(line.find("# lint: ok") != -1)
+            self.code.append(code^)
+            self.text.append(stripped^)
+
+    def block_end(self, i: Int) -> Int:
+        """The first line after the block that line `i` opens."""
+        var j = i + 1
+        while j < len(self.code) and (self.blank[j] or self.ind[j] > self.ind[i]):
+            j += 1
+        return j
+
+
+comptime _PLAIN = 2
+"""A name has a definition that may be awaited: a plain `def` (it returns
+an awaitable), or an inlined `__async def`."""
+comptime _LOOSE = 1
+"""A name has an `__async def` that isn't `@always_inline`."""
+
+
+def collect_defs(src: Source, mut defs: Dict[String, Int]) raises:
+    var inlined = False
+    for i in range(len(src.code)):
+        if src.blank[i]:
             continue
-        var ind = indent_of(line)
-        while len(for_stack) > 0 and ind <= for_stack[len(for_stack) - 1]:
+        ref t = src.text[i]
+        if t.startswith("@"):
+            if t.startswith("@always_inline"):
+                inlined = True
+            continue
+        var name = def_name(t)
+        if name.byte_length() > 0:
+            var bit = _LOOSE if is_async_def(t) and not inlined else _PLAIN
+            defs[name] = defs.get(name, 0) | bit
+        inlined = False
+
+
+def report(src: Source, i: Int, what: StringSpan, mut problems: Int):
+    print(src.path, ":", i + 1, ": ", what, sep="")
+    problems += 1
+
+
+def lint_for_and_no_inline(src: Source, mut problems: Int):
+    """E1 and E2."""
+    var for_stack = List[Int]()
+    var prev_no_inline = False
+    for i in range(len(src.code)):
+        if src.blank[i]:
+            continue
+        ref t = src.text[i]
+        while len(for_stack) > 0 and src.ind[i] <= for_stack[len(for_stack) - 1]:
             _ = for_stack.pop()
-        var code = strip_comment(line)
-        var suppressed = line.find("# lint: ok") != -1
-        if len(for_stack) > 0 and has_await(code) and not suppressed:
-            print(path, ":", lineno, ": E1 `__await` inside a `for` loop (use `while`)", sep="")
-            problems += 1
-        var is_async = stripped.startswith("__async def") or stripped.startswith("async def")
-        if prev_no_inline and is_async and not suppressed:
-            print(path, ":", lineno, ": E2 `@no_inline` on an `__async def`", sep="")
-            problems += 1
-        prev_no_inline = stripped.startswith("@no_inline")
-        if stripped.startswith("for ") and stripped.endswith(":"):
-            for_stack.append(ind)
+        if len(for_stack) > 0 and has_await(src.code[i]) and not src.quiet[i]:
+            report(src, i, "E1 `__await` inside a `for` loop (use `while`)", problems)
+        if prev_no_inline and is_async_def(t) and not src.quiet[i]:
+            report(src, i, "E2 `@no_inline` on an `__async def`", problems)
+        prev_no_inline = t.startswith("@no_inline")
+        if t.startswith("for ") and t.endswith(":"):
+            for_stack.append(src.ind[i])
+
+
+def lint_awaited(src: Source, defs: Dict[String, Int], mut problems: Int) raises:
+    """E3: what each `__await` calls."""
+    for i in range(len(src.code)):
+        if src.blank[i] or src.quiet[i]:
+            continue
+        ref code = src.code[i]
+        var at = await_at(code, 0)
+        while at != -1:
+            var paren = code.find("(", at)
+            if paren != -1:
+                var name = ident_ending_at(code, paren)
+                if name.byte_length() > 0 and defs.get(name, 0) == _LOOSE:
+                    report(
+                        src,
+                        i,
+                        String("E3 `__await` of `", name, "`, an `__async def` that isn't `@always_inline`"),
+                        problems,
+                    )
+            at = await_at(code, at + 6)
+
+
+def leaves(t: String) -> Bool:
+    """A statement after which the next line isn't reached."""
+    return t.startswith("return") or t.startswith("raise ") or t == "break" or t == "continue"
+
+
+def read_later(src: Source, name: String, loop: Int, start: Int, stop: Int) -> Bool:
+    """Whether `name` is read after the loop at line `loop`, in lines
+    [start, stop), before it is given a new value: following only what
+    falling out of the loop reaches (not past a `return` at its level, nor
+    into the `else` of a block it is in)."""
+    var level = src.ind[loop]
+    var j = start
+    while j < stop:
+        if src.blank[j]:
+            j += 1
+            continue
+        ref t = src.text[j]
+        if src.ind[j] < level:
+            level = src.ind[j]
+            if t.startswith("else") or t.startswith("elif ") or t.startswith("except"):
+                j = src.block_end(j)  # the other branch: not where this one goes
+                continue
+        if find_word(src.code[j], name) != -1:
+            if assigned_name(t) == name or declared_name(t) == name:
+                # Given a new value: a read only if the new value uses the old.
+                return find_word(t, name, t.find("=") + 1) != -1
+            return True
+        if src.ind[j] == level and leaves(t):
+            return False
+        j += 1
+    return False
+
+
+def lint_loops(src: Source, a: Int, b: Int, is_async: Bool, mut problems: Int):
+    """E4 and E6, over the function whose body is lines [a, b)."""
+    for i in range(a, b):
+        ref t = src.text[i]
+        if src.blank[i] or not (t.startswith("while ") and t.endswith(":")):
+            continue
+        var end = min(src.block_end(i), b)
+        # E6: a field of NAME in the condition, NAME replaced in the body.
+        if not src.quiet[i]:
+            var cb = t.as_bytes()
+            var k = 6
+            while k < len(cb):
+                if cb[k] == 46 and k > 0 and is_ident(cb[k - 1]) and k + 1 < len(cb) and is_ident(cb[k + 1]):
+                    var owner = ident_ending_at(t, k)
+                    var field = ident_starting_at(t, k + 1)
+                    var before = k - owner.byte_length()
+                    var after = k + 1 + field.byte_length()
+                    var whole_name = before == 0 or (cb[before - 1] != 46 and cb[before - 1] != 93 and cb[before - 1] != 41)
+                    var is_call = after < len(cb) and cb[after] == 40
+                    if whole_name and not is_call and owner != "self" and owner.byte_length() > 0:
+                        var replaced = False
+                        var from_await = False
+                        for j in range(i + 1, end):
+                            if src.blank[j]:
+                                continue
+                            if assigned_name(src.text[j]) == owner:
+                                replaced = True
+                                from_await = from_await or has_await(src.code[j])
+                        if replaced:
+                            var why = String(
+                                "E6 the loop's condition reads `", owner, ".", field, "` and its body replaces `", owner, "`: "
+                            )
+                            if from_await:
+                                why += "from an `__await`, which Mojo 1.2 never finishes compiling"
+                            else:
+                                why += "destroyed twice an iteration on Mojo 1.2"
+                            report(src, i, why, problems)
+                            break
+                    k = after
+                else:
+                    k += 1
+        # E4: values changed in a loop that awaits and read after it.
+        if not is_async or src.quiet[i]:
+            continue
+        var awaits = False
+        var declared = List[String]()
+        var changed = List[String]()
+        for j in range(i + 1, end):
+            if src.blank[j]:
+                continue
+            awaits = awaits or has_await(src.code[j])
+            var d = declared_name(src.text[j])
+            if d.byte_length() > 0 and d not in declared:
+                declared.append(d^)
+            var c = assigned_name(src.text[j])
+            if c.byte_length() > 0 and c not in changed:
+                changed.append(c^)
+        if not awaits:
+            continue
+        var live = String()
+        var count = 0
+        for name in changed:
+            if name in declared:
+                continue
+            if read_later(src, name, i, end, b):
+                if count > 0:
+                    live += ", "
+                live += String("`", name, "`")
+                count += 1
+        if count >= 2:
+            report(
+                src,
+                i,
+                String("E4 ", live, " are changed in a loop that awaits and read after it: one comes back wrong"),
+                problems,
+            )
+
+
+def address_of_local(code: String, mut after: Int) -> String:
+    """The local whose address a line takes (`Int(x.unsafe_ptr())`,
+    `Int(Pointer(to=x))`), looking from `after`; "" if none. `after`
+    becomes where the match ends."""
+    var at = code.find(".unsafe_ptr())", after)
+    var to = code.find("Int(Pointer(to=", after)
+    if at != -1 and (to == -1 or at < to):
+        var name = ident_ending_at(code, at)
+        var start = at - name.byte_length()
+        after = at + 14
+        if name.byte_length() > 0 and start >= 4 and code[byte=start - 4:start] == "Int(":
+            return name
+        return String()
+    if to != -1:
+        var name = ident_starting_at(code, to + 15)
+        var end = to + 15 + name.byte_length()
+        after = end
+        if name.byte_length() > 0 and code[byte=end:end + 2] == "))":
+            return name
+        return String()
+    after = -1
+    return String()
+
+
+def lint_addresses(src: Source, a: Int, b: Int, mut problems: Int):
+    """E5, over the function whose body is lines [a, b): an address that
+    outlives the statement that takes it (kept in a name, or handed to a
+    task that runs later), or the address of the value itself
+    (`Pointer(to=x)`: with no later use the stores that filled `x` may be
+    dropped), where `x` is last mentioned."""
+    var locals = List[String]()
+    for j in range(a, b):
+        if src.blank[j]:
+            continue
+        var d = declared_name(src.text[j])
+        if d.byte_length() > 0 and d not in locals:
+            locals.append(d^)
+    for j in range(a, b):
+        if src.blank[j] or src.quiet[j]:
+            continue
+        ref code = src.code[j]
+        ref t = src.text[j]
+        # What the statement gives a name to, if it is one that does.
+        var value = String()
+        if assigned_name(t).byte_length() > 0 or declared_name(t).byte_length() > 0:
+            value = String(t[byte=t.find("=") + 1:].strip())
+        var spawned = code.find("spawn(") != -1
+        var after = 0
+        while after != -1:
+            var from_here = after
+            var name = address_of_local(code, after)
+            if name.byte_length() == 0 or name not in locals:
+                continue
+            var of_value = code.find(String("Pointer(to=", name, ")"), from_here) != -1
+            # Kept: the address itself is what gets the name (`var p =
+            # Int(x.unsafe_ptr())`), not something a call made from it.
+            var kept = value.startswith(String("Int(", name, ".unsafe_ptr())")) or value.startswith(String("Int(Pointer(to=", name, "))"))
+            if not (kept or spawned or of_value):
+                continue
+            var later = False
+            for k in range(j + 1, b):
+                if not src.blank[k] and find_word(src.code[k], name) != -1:
+                    later = True
+                    break
+            if not later:
+                report(
+                    src,
+                    j,
+                    String("E5 the address of `", name, "` is taken where it is last mentioned: keep it alive after (`_ = ", name, "^`)"),
+                    problems,
+                )
+                break
+
+
+def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
+    var src = Source(path)
+    lint_for_and_no_inline(src, problems)
+    lint_awaited(src, defs, problems)
+    for i in range(len(src.code)):
+        if src.blank[i]:
+            continue
+        ref t = src.text[i]
+        if def_name(t).byte_length() == 0:
+            continue
+        var end = src.block_end(i)
+        lint_loops(src, i + 1, end, is_async_def(t), problems)
+        lint_addresses(src, i + 1, end, problems)
 
 
 def walk(path: String, mut files: List[String]) raises:
     if isdir(path):
         for name in list_dir(path):  # not std.os.listdir (finding R15)
-            if name.startswith(".") or name == "crashers":
+            if name.startswith(".") or name == "crashers" or name == "build":
                 continue
             walk(path + "/" + name, files)
     elif path.endswith(".mojo"):
@@ -106,17 +500,30 @@ def main() raises:
     var roots = List[String]()
     var i = 1
     while i < len(args):
-        roots.append(String(args[i]))
+        var arg = String(args[i])
+        if arg == "-h" or arg == "--help":
+            print("usage: lint [PATH...]   (E1-E6: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
+            return
+        roots.append(arg^)
         i += 1
     if len(roots) == 0:
-        roots = ["mojo_http", "tests", "bench", "examples"]
+        if isdir("mojo_http") and isdir("tests"):
+            roots = ["mojo_http", "http_app", "http_client", "tests", "bench", "examples", "tools"]
+        else:
+            roots = ["."]
     var files = List[String]()
     for r in roots:
-        if isdir(r) or r.endswith(".mojo"):
+        if isdir(r):
             walk(r, files)
+        else:
+            files.append(r.copy())  # a file named outright, whatever it is called
+    # What each name defines, over everything given: E3 judges by it.
+    var defs = Dict[String, Int]()
+    for f in files:
+        collect_defs(Source(f), defs)
     var problems = 0
     for f in files:
-        lint_file(f, problems)
+        lint_file(f, defs, problems)
     if problems > 0:
         print(problems, "problem(s) in", len(files), "file(s)")
         exit(1)

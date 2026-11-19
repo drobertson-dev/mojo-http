@@ -694,7 +694,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   Starlette, Pydantic and FastAPI ([tests/fuzz](tests/fuzz/README.md)).
 - AddressSanitizer lanes, and a mixed-traffic soak.
 - IR scans that guard against two known compiler bugs.
-- Compiler-behaviour probes, and an async-hazard lint.
+- Compiler-behaviour probes, and a lint for what the stock compiler gets
+  wrong without an error (six shapes: an `await` in a `for`, an awaited
+  helper that isn't inlined, two values carried out of a suspending
+  loop, an address taken at a value's last use, a loop's condition on a
+  field of what its body replaces). It runs on an application's sources
+  too: `mojo-http-lint`, in the conda package.
 - `package`: the packages as precompiled `.mojoc` files with a manifest,
   checked by building two examples against them alone; `package-conda`: the
   conda package `mojo-http` (rattler-build, `recipe/`), tested the same way

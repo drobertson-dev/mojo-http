@@ -208,7 +208,9 @@ limits; local loopback results are not deployment performance guarantees.
 Mojo async support is experimental. Code on the stock compiler must respect
 the [async envelope](docs/ASYNC-ENVELOPE.md):
 in particular, awaited helper and ownership shapes need care, and cancellation
-results must be checked in loops. The probes keep those constraints executable.
+results must be checked in loops. The probes keep those constraints executable,
+and the lint (`pixi run lint PATH`, or `mojo-http-lint` from the package)
+reports, in an application's own code, the ones that build and then misbehave.
 
 ## Layout and documentation
 

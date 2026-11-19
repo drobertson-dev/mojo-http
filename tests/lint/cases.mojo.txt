@@ -1,0 +1,250 @@
+# Shapes for tools/lint.mojo, checked by tests/lint/check.py: a line that must
+# be reported ends in `want: E<n>` (inside its comment), and nothing else may
+# be. Not built: these are the shapes Mojo 1.2 gets wrong, and their fine
+# neighbours. (Named .txt so that neither the compiler nor the tree's own
+# lint run takes it for source.)
+
+
+# ---------------------------------------------------------------- E1, E2
+
+
+__async def e1_for(items: List[Int]) -> Int:
+    var total = 0
+    for x in items:
+        total += __await work(x)  # want: E1
+    return total
+
+
+__async def e1_fine(n: Int) -> Int:
+    var total = 0
+    var i = 0
+    while i < n:
+        total += __await work(i)
+        i += 1
+    for k in range(n):
+        total += k
+    return total
+
+
+@no_inline
+__async def e2_not_inlined(x: Int) -> Int:  # want: E2
+    return x
+
+
+# -------------------------------------------------------------------- E3
+
+
+__async def loose_helper(x: Int) -> Int:
+    _ = __await sleep_ms(x)
+    return x
+
+
+@always_inline
+__async def inlined_helper(x: Int) -> Int:
+    _ = __await sleep_ms(x)
+    return x
+
+
+def awaitable_maker(x: Int) -> SomeWait:
+    return SomeWait(x)
+
+
+__async def e3_awaits(x: Int) -> Int:
+    var a = __await loose_helper(x)  # want: E3
+    var b = __await inlined_helper(x)
+    var c = __await awaitable_maker(x)
+    var d = __await SomeWait(x)
+    var e = __await obj.loose_helper(x)  # want: E3
+    var h = spawn(loose_helper(x))
+    return a + b + c + d + e + __await h^.join()
+
+
+__async def e3_silenced(x: Int) -> Int:
+    return __await loose_helper(x)  # lint: ok
+
+
+# -------------------------------------------------------------------- E4
+
+
+__async def e4_two_out(n: Int) -> Int:
+    var total = 0
+    var count = 0
+    while count < n:  # want: E4
+        total += __await work(count)
+        count += 1
+    return total + count
+
+
+__async def e4_one_out(n: Int) -> Int:
+    var total = 0
+    var count = 0
+    while count < n:
+        total += __await work(count)
+        count += 1
+    return total
+
+
+__async def e4_no_await(n: Int) -> Int:
+    var total = 0
+    var count = 0
+    while count < n:
+        total += count
+        count += 1
+    _ = __await work(total)
+    return total + count
+
+
+__async def e4_returns_first(n: Int, first: Bool) -> Int:
+    var offset = 0
+    var left = n
+    if first:
+        while left > 0:
+            var sent = __await work(left)
+            offset += sent
+            left -= sent
+        return 0
+    return offset + left
+
+
+__async def e4_given_new_values(n: Int) -> Int:
+    var a = 0
+    var b = 0
+    while a < n:
+        a += __await work(b)
+        b += 1
+    a = 5
+    b = 7
+    return a + b
+
+
+__async def e4_declared_inside(n: Int) -> Int:
+    var i = 0
+    while i < n:
+        var got = __await work(i)
+        var twice = got * 2
+        i += twice
+    return i
+
+
+__async def e4_other_branch(n: Int, which: Bool) -> Int:
+    var a = 0
+    var b = 0
+    if which:
+        while a < n:
+            a += __await work(b)
+            b += 1
+    else:
+        return a + b
+    return a
+
+
+# -------------------------------------------------------------------- E5
+
+
+def e5_kept(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())  # want: E5
+    return read_at(p)
+
+
+def e5_kept_alive(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())
+    var got = read_at(p)
+    _ = owned^
+    return got
+
+
+def e5_passed_straight_in(text: StringSpan) -> Int:
+    var owned = String(text)
+    return read_n(Int(owned.unsafe_ptr()), owned.byte_length())
+
+
+def e5_stack_value() -> Int:
+    var changes = Changes()
+    changes.count = 3
+    return kernel_call(Int(Pointer(to=changes)))  # want: E5
+
+
+def e5_stack_value_kept() -> Int:
+    var changes = Changes()
+    changes.count = 3
+    var got = kernel_call(Int(Pointer(to=changes)))
+    _ = changes^
+    return got
+
+
+def e5_spawned(n: Int):
+    var counts = List[Int](length=n, fill=0)
+    spawn(counter(Int(counts.unsafe_ptr()))).detach()  # want: E5
+
+
+def e5_not_a_local(text: StringSpan) -> Int:
+    var p = Int(text.unsafe_ptr())
+    return read_at(p)
+
+
+# -------------------------------------------------------------------- E6
+
+
+def e6_twice(source: Source) -> Int:
+    var total = 0
+    var chunk = source.next()
+    while not chunk.done:  # want: E6
+        total += chunk.size
+        chunk = source.next()
+    return total
+
+
+__async def e6_hang(source: Source) -> Int:
+    var st = __await source.next()
+    while st.code == 0:  # want: E6
+        st = __await source.next()
+    return 0
+
+
+def e6_through_a_method(source: Source) -> Int:
+    var total = 0
+    var chunk = source.next()
+    while not chunk.is_done():
+        total += chunk.size
+        chunk = source.next()
+    return total
+
+
+def e6_local_flag(source: Source) -> Int:
+    var total = 0
+    var chunk = source.next()
+    var done = chunk.done
+    while not done:
+        total += chunk.size
+        chunk = source.next()
+        done = chunk.done
+    return total
+
+
+def e6_through_a_pointer(c: ConnPtr) -> Int:
+    var n = 0
+    while c[].left > 0:
+        n += 1
+        advance(c)
+    return n
+
+
+def e6_field_of_another(a: Thing, source: Source) -> Int:
+    var b = source.next()
+    while a.left > 0:
+        b = source.next()
+        a.left -= 1
+    return 0
+
+
+# ------------------------------------------------------------ not code
+
+
+def in_a_string() -> String:
+    return """
+async def startup(self):
+    for item in items:
+        await item.startup()
+"""

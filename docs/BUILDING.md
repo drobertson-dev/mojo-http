@@ -70,7 +70,10 @@ mojo-http = "*"
 ```
 
 `pixi run mojo build main.mojo` then builds it. A program that serves TLS
-links AWS-LC, as above.
+links AWS-LC, as above. The package also puts `mojo-http-lint` on the
+environment's path: `mojo-http-lint src/`, run in the environment,
+reports in the application's own sources the shapes the stock compiler
+gets wrong without an error ([the async envelope](ASYNC-ENVELOPE.md)).
 
 `pixi run package-wheel` builds the other package, for Python
 applications: the `mojo-http-asgi` wheel ([the ASGI bridge](ASGI.md)), in
@@ -101,7 +104,8 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 
 | Command | What it does |
 |---|---|
-| `pixi run check` | The async-hazard lint, the generated HPACK tables check, and every test (`tests/`) |
+| `pixi run check` | The lint, the generated HPACK tables check, and every test (`tests/`) |
+| `pixi run lint [PATH...]` | What Mojo 1.2 gets wrong without saying so, reported (`tools/lint.mojo`, E1 to E6: [the async envelope](ASYNC-ENVELOPE.md)), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
 | `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (see below for macOS) |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |

@@ -4,7 +4,9 @@
 # pinned compiler (a `.mojoc` works only with the compiler that built it).
 # They go into a prefix laid out as a conda environment is: PREFIX/lib/mojo/,
 # beside the standard library, and PREFIX/share/mojo-http/MANIFEST, with the
-# version, commit, compiler, platform and digests. Then, unless --no-check,
+# version, commit, compiler, platform and digests. PREFIX/bin/mojo-http-lint
+# is the lint for an application's own sources (tools/lint.mojo: what Mojo
+# 1.2 gets wrong without saying so). Then, unless --no-check,
 # scripts/package-check.sh builds two examples against them alone.
 #
 #   pixi run package                 # into build/package, then the check
@@ -27,10 +29,11 @@ while [ $# -gt 0 ]; do
 done
 LIB=$PREFIX_DIR/lib/mojo
 SHARE=$PREFIX_DIR/share/mojo-http
+BIN=$PREFIX_DIR/bin
 for p in mojo_http http_client http_app; do
     rm -f "$LIB/$p.mojoc"
 done
-mkdir -p "$LIB" "$SHARE"
+mkdir -p "$LIB" "$SHARE" "$BIN"
 cd "$ROOT"
 # Package the tracked sources (with any edits), not whatever else sits in the
 # tree: `mojo package` compiles every .mojo file it finds, a scratch file or
@@ -53,6 +56,10 @@ for p in mojo_http http_client http_app; do
         exit 1
     }
 done
+mojo build -I "$SRC" "$ROOT/tools/lint.mojo" -o "$BIN/mojo-http-lint" >"$WORK/lint.log" 2>&1 || {
+    echo "FAIL building mojo-http-lint (see $WORK/lint.log)"
+    exit 1
+}
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
