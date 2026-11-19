@@ -21,15 +21,40 @@ Bounds (as mojo-native-http's): `capacity` connections active or idle (16;
 (16 MiB; up to 64 MiB). The deadline is absolute, on the monotonic clock;
 -1, the default, is 30 s from the call.
 
-Not done, on purpose (as in mojo-native-http): redirects, decompression,
-cookies, proxies, retries.
+A body too large to hold, or one that comes over time, is streamed:
+
+    var o = __await client.open(request)              # back once the head is in
+    var stream = o.take_value()                       # .status(), .header("content-type")
+    while __await stream.next() == 1:                 # 1: a piece; 0: the end; else a failure's code
+        use(stream.piece())                           # until the next `next`
+
+`next` reads the socket only when it has nothing to give, so a reader
+that goes slowly holds the sender back through TCP's own window: nothing
+piles up here, and `max_body`, which bounds what `request` gathers,
+doesn't apply. A stream dropped before its end closes its connection; one
+read to its end gives the connection back to the pool. Server-sent events
+are read from a stream (`ServerEvents(stream^)`, then `__await
+events.next()`: sse.mojo). A request's body goes out the same way with
+`send`: the head, then `__await upload.write(piece)` for each piece
+(chunked), then `__await upload.finish()` for the response.
+
+Redirects are followed only when asked: `__await client.fetch(request,
+max_redirects=5)` goes on from a 301, 302, 303, 307 or 308 with a
+`Location`, as browsers do (303, and a POST's 301 or 302, become a GET
+with no body; 307 and 308 repeat the request). Another origin doesn't get
+`Authorization`, `Cookie` or `Proxy-Authorization`; `https` is never left
+for `http`. Past `max_redirects`, or with a `Location` it can't follow,
+the last response is the answer.
+
+Not done, on purpose (as in mojo-native-http): decompression, cookies,
+proxies, retries.
 
 Its frame holds Ints only, and each wait is the last thing in its
 statement: the work is in `@no_inline` helpers on the heap's `_Call` (the
 async envelope, docs/ASYNC-ENVELOPE.md)."""
 
 from std.ffi import c_int, external_call
-from std.memory import dealloc, Layout, ThinAllocation
+from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 
@@ -73,11 +98,14 @@ from .protocol import (
     FRAME_LENGTH,
     FRAME_NONE,
     MAX_INTERIM,
+    Header,
     Request,
     Response,
     encode_request,
     parse_response_head,
+    resolve_location,
 )
+from .sse import SseParser
 
 comptime DEFAULT_DEADLINE_NS = 30_000_000_000
 
@@ -203,6 +231,13 @@ comptime _HEAD = 0
 comptime _BODY = 1
 comptime _DONE = 2
 
+comptime _WHOLE = 0
+"""A call's mode: the response read whole (`request`)."""
+comptime _STREAMED = 1
+"""Its body handed out in pieces (`open`)."""
+comptime _UPLOADED = 2
+"""The request's body written in pieces first (`send`)."""
+
 
 struct _Call(Movable):
     var pool: Int
@@ -237,6 +272,19 @@ struct _Call(Movable):
     var chunk: ChunkedDecoder
     var interim: Int
     var response: Response
+    var streaming: Bool
+    """The body isn't gathered: a `ResponseStream` hands it out in pieces."""
+    var sending: Bool
+    """The request's body is still being written (an `Upload`'s pieces)."""
+    var left: Int
+    """A streamed body with a Content-Length: its bytes still to come."""
+    var piece_at: Int
+    var piece_len: Int
+    """The piece `next` last gave, in `buf`."""
+    var eof: Bool
+    """The connection's data ended."""
+    var interrupted: Int
+    """What cut a stream's last read short (a deadline, a cancellation)."""
 
     def __init__(out self, pool: Int):
         self.pool = pool
@@ -268,6 +316,13 @@ struct _Call(Movable):
         self.chunk = ChunkedDecoder(unfold=True)
         self.interim = 0
         self.response = Response()
+        self.streaming = False
+        self.sending = False
+        self.left = 0
+        self.piece_at = 0
+        self.piece_len = 0
+        self.eof = False
+        self.interrupted = 0
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0 and not self.cancelled:
@@ -294,7 +349,7 @@ def _io_failure(code: Int) -> String:
 
 
 @no_inline
-def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
+def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE) -> Int:
     """A call for `request`: encoded, its connection taken from the pool or
     its addresses to connect to known (or a lookup started). Its address;
     a call that failed here goes straight to `_call_finish`."""
@@ -311,6 +366,7 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     c[].port = request.url.port
     c[].head_request = request.method == "HEAD"
     c[].max_body = p[].max_body
+    c[].streaming = mode == _STREAMED
     c[].phase = _DONE
     if Int(current_executor()) != p[].executor:
         c[].fail(ERR_WRONG_WORKER, "outbound client belongs to another worker")
@@ -321,10 +377,11 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int) -> Int:
     if c[].deadline <= now:
         c[].fail(ERR_TIMED_OUT, "the request's deadline passed")
         return addr
-    var e = encode_request(request, p[].max_body, c[].out)
+    var e = encode_request(request, p[].max_body, c[].out, mode == _UPLOADED)
     if e[0] != 0:
         c[].fail(e[0], e[1].copy())
         return addr
+    c[].sending = mode == _UPLOADED
     var i = _take_idle(p, c[].secure, c[].host, c[].port, now)
     if i >= 0:
         c[].stream = p[].idle[i].stream
@@ -365,6 +422,8 @@ comptime _STEP_READ = 4
 @no_inline
 def _call_step(addr: Int) -> Int:
     """What the call waits for next."""
+    if addr == 0:
+        return _STEP_DONE  # an upload already finished
     var c = _call(addr)
     if c[].code != 0 or c[].cancelled:
         return _STEP_DONE
@@ -389,6 +448,10 @@ def _call_step(addr: Int) -> Int:
             return _STEP_WRITE
     elif len(c[].out) > 0:
         return _STEP_WRITE
+    if c[].sending:
+        return _STEP_DONE  # what there was to write is out: the next piece is the caller's
+    if c[].streaming and c[].phase == _BODY:
+        return _STEP_DONE  # the head is in: the body is the stream's to read
     if c[].phase != _DONE:
         return _STEP_READ
     return _STEP_DONE
@@ -561,7 +624,9 @@ def _call_read(addr: Int, result: IoResult):
             c[].fail(code, tls_why(c[].tls))
             return
         _advance(c)
-        if c[].phase != _DONE and c[].code == 0 and tls_closed(c[].tls):
+        if c[].streaming and c[].phase == _BODY:
+            c[].eof = tls_closed(c[].tls)  # with the head: the stream finds what was cut short
+        elif c[].phase != _DONE and c[].code == 0 and tls_closed(c[].tls):
             _call_eof(c)
         return
     if result.n == 0:
@@ -585,8 +650,10 @@ def _call_eof(c: _CallPtr):
 
 def _advance(c: _CallPtr):
     """Parse what has arrived: heads (a 1xx's dropped), then the body."""
+    # `max_body` bounds what is gathered: a stream gathers nothing.
+    var limit = Int.MAX if c[].streaming else c[].max_body
     while c[].phase == _HEAD:
-        var head = parse_response_head(Span(c[].buf)[c[].pos : c[].filled], c[].head_request, c[].max_body, c[].response)
+        var head = parse_response_head(Span(c[].buf)[c[].pos : c[].filled], c[].head_request, limit, c[].response)
         if head[0] == 0:
             return
         if head[0] < 0:
@@ -606,7 +673,8 @@ def _advance(c: _CallPtr):
         c[].body_start = c[].pos
         c[].framing = head[1]
         c[].phase = _BODY
-    if c[].phase != _BODY:
+        c[].left = c[].response.length if c[].framing == FRAME_LENGTH else 0
+    if c[].phase != _BODY or c[].streaming:
         return
     var have = c[].filled - c[].body_start
     if c[].framing == FRAME_NONE:
@@ -639,6 +707,8 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
     """The call's outcome. Its connection goes back to the pool if it can
     serve another request (within `per_origin`), else is closed; the call
     is freed."""
+    if addr == 0:
+        return TaskOutcome[Response].failed(ERR_HTTP_CLIENT, "the upload was already finished")
     var c = _call(addr)
     var p = _PoolPtr(unsafe_from_address=c[].pool)
     if c[].lookup != 0:
@@ -646,7 +716,8 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
         c[].lookup = 0
     var ok = c[].code == 0 and not c[].cancelled
     if c[].connected:
-        var keep = ok and c[].response.reusable and not p[].closed and p[].idle_ms > 0
+        var whole = c[].phase == _DONE and not c[].sending
+        var keep = ok and whole and c[].response.reusable and not p[].closed and p[].idle_ms > 0
         keep = keep and (c[].tls == 0 or tls_reusable(c[].tls))
         if keep:
             var same = 0
@@ -680,10 +751,13 @@ def _call_finish(addr: Int) -> TaskOutcome[Response]:
     return outcome^
 
 
-def read_response(data: Span[UInt8, _], head_request: Bool, max_body: Int, piece: Int) -> TaskOutcome[Response]:
+def read_response(
+    data: Span[UInt8, _], head_request: Bool, max_body: Int, piece: Int, streamed: Bool = False
+) -> TaskOutcome[Response]:
     """A whole response as a call reads it: `data` arriving `piece` bytes at
-    a time, then the connection closing. For checks against other parsers
-    (tests/fuzz)."""
+    a time, then the connection closing. `streamed`: its body read as a
+    `ResponseStream`'s, the pieces gathered (and `max_body` no bound on
+    them). For checks against other parsers (tests/fuzz)."""
     var mem = unsafe_alloc[_Call](1)
     mem.unsafe_write(_Call(0))
     var addr = Int(mem)
@@ -692,15 +766,31 @@ def read_response(data: Span[UInt8, _], head_request: Bool, max_body: Int, piece
     c[].max_body = max_body
     c[].connected = True
     c[].phase = _HEAD
+    c[].streaming = streamed
     var at = 0
-    while _call_reading(addr) and at < len(data):
+    while _call_reading(addr) and at < len(data) and not (streamed and c[].phase == _BODY):
         var n = min(max(piece, 1), len(data) - at)
         var room = _call_room(addr)
         for k in range(n):
             Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=room + k)[] = data[at + k]
         _call_read(addr, IoResult(n, 0))
         at += n
-    if _call_reading(addr):
+    if streamed and c[].code == 0 and c[].phase == _BODY:
+        var body = List[UInt8]()
+        var step = _stream_step(addr, -1)
+        while step == _S_PIECE or step == _S_READ:
+            if step == _S_PIECE:
+                body.extend(Span(c[].buf)[c[].piece_at : c[].piece_at + c[].piece_len])
+                step = _stream_step(addr, -1)
+            else:
+                var n = min(max(piece, 1), len(data) - at)  # 0: the connection closes
+                var room = _call_room(addr)
+                for k in range(n):
+                    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=room + k)[] = data[at + k]
+                step = _stream_after(addr, IoResult(n, 0))
+                at += n
+        c[].response.body = body^
+    elif _call_reading(addr):
         _call_read(addr, IoResult(0, 0))  # the connection closes
     var outcome: TaskOutcome[Response]
     if c[].code != 0:
@@ -711,6 +801,592 @@ def read_response(data: Span[UInt8, _], head_request: Bool, max_body: Int, piece
         outcome = TaskOutcome[Response].success(response^)
     c.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_Call].single()))
+    return outcome^
+
+
+@always_inline
+__async def _run(call: Int) -> Int:
+    """Take the call as far as it goes without its caller: the lookup, the
+    connection, what there is to write, then the response (its head only,
+    for a stream; nothing, while an upload's pieces are still to come)."""
+    while True:
+        var step = _call_step(call)
+        if step == _STEP_DONE:
+            break
+        if step == _STEP_LOOKUP:
+            var st = __await wait_notice_until(_call_lookup(call), _call_deadline(call))
+            _call_looked(call, st.code)
+        elif step == _STEP_CONNECT:
+            var op = _call_connect(call)
+            var c = __await op
+            _call_connected(call, c)
+        elif step == _STEP_WRITE:
+            var w = __await _call_stream(call).write_all_until(_call_out(call), _call_out_len(call), _call_deadline(call))
+            _call_wrote(call, w)
+        else:
+            var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
+            _call_read(call, r)
+    return 0
+
+
+# ------------------------------------------------------- a streamed body
+
+comptime _S_END = 0
+comptime _S_PIECE = 1
+comptime _S_READ = 2
+comptime _S_FAILED = 3
+comptime _S_INTERRUPTED = 4
+"""A deadline passed, or the task was cancelled, while it read: the
+stream is as it was."""
+
+
+def _stream_end(c: _CallPtr, clean: Bool) -> Int:
+    c[].phase = _DONE
+    c[].response.reusable = c[].response.reusable and clean
+    return _S_END
+
+
+def _stream_take(c: _CallPtr) -> Int:
+    """What `next` does with what has arrived: a piece is ready
+    (`piece_at`, `piece_len`), the body has ended, more must be read
+    first, or the call has failed."""
+    # What was given last time is done with: the rest moves to the front.
+    c[].piece_len = 0
+    if c[].pos > 0:
+        var rest = c[].filled - c[].pos
+        if rest > 0:
+            var base = Int(c[].buf.unsafe_ptr())
+            unsafe_memmove(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base),
+                src=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=base + c[].pos),
+                count=rest,
+            )
+        c[].filled = rest
+        c[].pos = 0
+    var have = c[].filled
+    if c[].framing == FRAME_NONE:
+        return _stream_end(c, have == 0)
+    if c[].framing == FRAME_LENGTH:
+        if c[].left == 0:
+            return _stream_end(c, have == 0)
+        if have > 0:
+            var n = min(have, c[].left)
+            c[].piece_at = 0
+            c[].piece_len = n
+            c[].pos = n
+            c[].left -= n
+            return _S_PIECE
+    elif c[].framing == FRAME_EOF:
+        if have > 0:
+            c[].piece_at = 0
+            c[].piece_len = have
+            c[].pos = have
+            return _S_PIECE
+        if c[].eof:
+            return _stream_end(c, False)
+    else:
+        if have > 0 and not c[].chunk.done():
+            # The decoder leaves this turn's data at the front, its framing
+            # taken out, and remembers where it is between turns.
+            c[].chunk.body_len = 0
+            var at = c[].chunk.feed(Int(c[].buf.unsafe_ptr()), 0, 0, have, Int.MAX)
+            if at < 0:
+                c[].fail(ERR_HTTP_CLIENT, "malformed chunked body")
+                return _S_FAILED
+            c[].pos = at
+            if c[].chunk.body_len > 0:
+                c[].piece_at = 0
+                c[].piece_len = c[].chunk.body_len
+                return _S_PIECE
+        if c[].chunk.done():
+            return _stream_end(c, c[].pos == c[].filled)
+    if c[].eof:
+        c[].fail(ERR_HTTP_CLIENT, "the connection closed before the response was complete")
+        return _S_FAILED
+    return _S_READ
+
+
+@no_inline
+def _stream_step(addr: Int, deadline_ns: Int) -> Int:
+    """`next` begins: the piece it gave last is let go."""
+    if addr == 0:
+        return _S_FAILED
+    var c = _call(addr)
+    if c[].code != 0 or c[].cancelled:
+        return _S_FAILED
+    if c[].phase == _DONE:
+        return _S_END
+    c[].deadline = deadline_ns
+    return _stream_take(c)
+
+
+@no_inline
+def _stream_after(addr: Int, result: IoResult) -> Int:
+    """A read's result into the call, then what `next` does now. A
+    deadline that passed, or a cancellation, leaves the stream as it was."""
+    var c = _call(addr)
+    if not result.ok():
+        if result.err == ERR_TIMED_OUT or result.err == ERR_CANCELLED:
+            c[].interrupted = result.err
+            return _S_INTERRUPTED
+        c[].fail(result.err, _io_failure(result.err))
+        return _S_FAILED
+    if c[].tls != 0:
+        if result.n == 0:
+            c[].fail(ERR_TLS_TRUNCATED, "the connection closed without TLS close_notify (truncated)")
+            return _S_FAILED
+        var code = tls_received(c[].tls, result.n, c[].buf, c[].filled)
+        if code != 0:
+            c[].fail(code, tls_why(c[].tls))
+            return _S_FAILED
+        if tls_closed(c[].tls):
+            c[].eof = True
+    elif result.n == 0:
+        c[].eof = True
+    else:
+        c[].filled += result.n
+    return _stream_take(c)
+
+
+@no_inline
+def _stream_result(addr: Int, step: Int) -> Int:
+    """`next`'s answer: 1, 0, or the code of what stopped it."""
+    if addr == 0:
+        return ERR_HTTP_CLIENT  # given away (to a `ServerEvents`), or never opened
+    if step == _S_PIECE:
+        return 1
+    if step == _S_END:
+        return 0
+    var c = _call(addr)
+    if step == _S_INTERRUPTED:
+        return c[].interrupted
+    return ERR_CANCELLED if c[].cancelled else c[].code
+
+
+@no_inline
+def _stream_drop(addr: Int):
+    """The stream's (or upload's) owner let go: its connection goes back to
+    the pool if the exchange was complete, else it is closed."""
+    if addr != 0:
+        _ = _call_finish(addr)
+
+
+def _stream_status(addr: Int) -> Int:
+    return _call(addr)[].response.status if addr != 0 else 0
+
+
+def _stream_error(addr: Int) -> String:
+    return _call(addr)[].message.copy() if addr != 0 else String("no stream")
+
+
+struct ResponseStream(Movable):
+    """A response whose body is read piece by piece (`Client.open`), on the
+    worker that opened it. Dropped before its end, its connection is
+    closed."""
+
+    var _call: Int
+
+    def __init__(out self, call: Int):
+        self._call = call
+
+    def __deinit__(deinit self):
+        _stream_drop(self._call)
+
+    def status(self) -> Int:
+        return _stream_status(self._call)
+
+    def header(self, name: StringSpan) -> String:
+        """The first field of that name (any case), as text; "" if there is
+        none."""
+        if self._call == 0:
+            return String()
+        var want = String(name).lower()
+        ref headers = _call(self._call)[].response.headers
+        for i in range(len(headers)):
+            if headers[i].name == want:
+                return String(StringSlice(unsafe_from_utf8=Span(headers[i].value)))
+        return String()
+
+    def headers(self) -> List[Header]:
+        if self._call == 0:
+            return List[Header]()
+        return _call(self._call)[].response.headers.copy()
+
+    def length(self) -> Int:
+        """The Content-Length, or -1 (chunked, or read to the connection's
+        end)."""
+        return _call(self._call)[].response.length if self._call != 0 else -1
+
+    def reused(self) -> Bool:
+        """It came on a pooled connection."""
+        return _call(self._call)[].response.reused if self._call != 0 else False
+
+    def piece(self) -> Span[UInt8, ImmUntrackedOrigin]:
+        """The piece `next` gave, until the next `next`."""
+        if self._call == 0:
+            return Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=8), length=0)
+        var c = _call(self._call)
+        return Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(c[].buf.unsafe_ptr()) + c[].piece_at), length=c[].piece_len
+        )
+
+    def text(self) -> StringSpan[ImmUntrackedOrigin]:
+        """`piece`, as text (a piece may end mid-character)."""
+        return StringSpan[ImmUntrackedOrigin](unsafe_from_utf8=self.piece())
+
+    def error(self) -> String:
+        """Why `next` failed."""
+        return _stream_error(self._call)
+
+    @always_inline
+    __async def next(self, deadline_ns: Int = -1) -> Int:
+        """The next piece of the body: 1 (`piece()`), 0 at its end, or what
+        stopped it: ERR_TIMED_OUT at `deadline_ns` (absolute; -1 for none),
+        after which `next` may be called again; ERR_CANCELLED; or the
+        failure's code (`error()`)."""
+        var call = self._call
+        var step = _stream_step(call, deadline_ns)
+        while step == _S_READ:
+            var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
+            step = _stream_after(call, r)
+        return _stream_result(call, step)
+
+
+@no_inline
+def _open_finish(addr: Int) -> TaskOutcome[ResponseStream]:
+    var c = _call(addr)
+    if c[].code == 0 and not c[].cancelled:
+        c[].response.reused = c[].reused
+        return TaskOutcome[ResponseStream].success(ResponseStream(addr))
+    var o = _call_finish(addr)
+    if o.kind == TaskOutcome[Response].CANCELLED:
+        return TaskOutcome[ResponseStream].cancelled()
+    return TaskOutcome[ResponseStream].failed(o.error.code, o.error.message.copy())
+
+
+# --------------------------------------------------- server-sent events
+
+
+struct _Events(Movable):
+    var parser: SseParser
+    var at: Int
+    """How far into the stream's current piece the parser has read."""
+    var fresh: Bool
+    """The current piece has been read to its end."""
+
+    def __init__(out self, max_event: Int):
+        self.parser = SseParser(max_event)
+        self.at = 0
+        self.fresh = True
+
+
+comptime _EventsPtr = Pointer[_Events, MutUntrackedOrigin]
+
+
+def _events_feed(e: _EventsPtr, c: _CallPtr) -> Int:
+    """Read on in the stream's current piece: an event (`_S_PIECE`), a
+    failure, or the piece used up (`_S_READ`)."""
+    var piece = Span[UInt8, ImmUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(c[].buf.unsafe_ptr()) + c[].piece_at), length=c[].piece_len
+    )
+    if e[].parser.feed(piece, e[].at):
+        return _S_PIECE
+    if e[].parser.too_large:
+        c[].fail(ERR_HTTP_LIMIT, "a server-sent event past the reader's limit")
+        return _S_FAILED
+    e[].fresh = True
+    return _S_READ
+
+
+def _events_pump(call: Int, state: Int, step: Int) -> Int:
+    """`step` is what the stream just said: while it gives pieces, read
+    them for an event."""
+    var e = _EventsPtr(unsafe_from_address=state)
+    var c = _call(call)
+    var s = step
+    while s == _S_PIECE:
+        e[].at = 0
+        e[].fresh = False
+        var got = _events_feed(e, c)
+        if got != _S_READ:
+            return got
+        s = _stream_step(call, c[].deadline)
+    return s
+
+
+@no_inline
+def _events_step(call: Int, state: Int, deadline_ns: Int) -> Int:
+    """As `_stream_step`, with `_S_PIECE` meaning an event is ready."""
+    if call == 0:
+        return _S_FAILED
+    var e = _EventsPtr(unsafe_from_address=state)
+    if not e[].fresh:
+        var got = _events_feed(e, _call(call))
+        if got != _S_READ:
+            return got
+    return _events_pump(call, state, _stream_step(call, deadline_ns))
+
+
+@no_inline
+def _events_after(call: Int, state: Int, result: IoResult) -> Int:
+    return _events_pump(call, state, _stream_after(call, result))
+
+
+struct ServerEvents(Movable):
+    """Server-sent events read from a stream (`text/event-stream`):
+
+        var o = __await client.open(request)
+        var events = ServerEvents(o.take_value())
+        while __await events.next() == 1:
+            use(events.event(), events.data())
+    """
+
+    var _call: Int
+    var _state: Int
+
+    def __init__(out self, var stream: ResponseStream, max_event: Int = 1048576):
+        self._call = stream._call
+        stream._call = 0  # the stream's connection is this reader's now
+        var mem = unsafe_alloc[_Events](1)
+        mem.unsafe_write(_Events(max_event))
+        self._state = Int(mem)
+
+    def __deinit__(deinit self):
+        _stream_drop(self._call)
+        var e = _EventsPtr(unsafe_from_address=self._state)
+        e.unsafe_deinit_pointee()
+        dealloc(ThinAllocation(unsafe_owned_ptr=e).unsafe_with_layout(Layout[_Events].single()))
+
+    def status(self) -> Int:
+        return _stream_status(self._call)
+
+    def event(self) -> String:
+        """The event's name (`message` when the stream named none)."""
+        return _EventsPtr(unsafe_from_address=self._state)[].parser.event.copy()
+
+    def data(self) -> String:
+        """Its `data:` lines, a line feed between them."""
+        return _EventsPtr(unsafe_from_address=self._state)[].parser.data.copy()
+
+    def id(self) -> String:
+        """The last `id:` the stream gave, this event's or an earlier one's."""
+        return _EventsPtr(unsafe_from_address=self._state)[].parser.id.copy()
+
+    def retry_ms(self) -> Int:
+        """The reconnection time the stream asked for, or -1."""
+        return _EventsPtr(unsafe_from_address=self._state)[].parser.retry_ms
+
+    def error(self) -> String:
+        return _stream_error(self._call)
+
+    @always_inline
+    __async def next(self, deadline_ns: Int = -1) -> Int:
+        """The next event: 1, 0 once the stream has ended, or what stopped
+        it, as `ResponseStream.next`."""
+        var call = self._call
+        var state = self._state
+        var step = _events_step(call, state, deadline_ns)
+        while step == _S_READ:
+            var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
+            step = _events_after(call, state, r)
+        return _stream_result(call, step)
+
+
+# ----------------------------------------------- a request body in pieces
+
+
+@no_inline
+def _upload_piece(addr: Int, data: Int, n: Int, deadline_ns: Int):
+    """A piece of the body, as a chunk, queued to write."""
+    if addr == 0:
+        return
+    var c = _call(addr)
+    if c[].code != 0 or c[].cancelled or n == 0:
+        return
+    if not c[].sending:
+        c[].fail(ERR_HTTP_CLIENT, "the upload is finished")
+        return
+    c[].deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    var size = String(hex(n)[byte=2:], "\r\n")
+    c[].out.extend(size.as_bytes())
+    c[].out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
+    c[].out.extend(StringSlice("\r\n").as_bytes())
+
+
+@no_inline
+def _upload_code(addr: Int) -> Int:
+    if addr == 0:
+        return ERR_HTTP_CLIENT  # already finished
+    var c = _call(addr)
+    return ERR_CANCELLED if c[].cancelled else c[].code
+
+
+@no_inline
+def _upload_end(addr: Int, deadline_ns: Int):
+    """The last chunk; from here the call reads its response."""
+    if addr == 0:
+        return
+    var c = _call(addr)
+    if c[].code != 0 or c[].cancelled or not c[].sending:
+        return
+    c[].deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    c[].out.extend(StringSlice("0\r\n\r\n").as_bytes())
+    c[].sending = False
+
+
+struct Upload(Movable):
+    """A request whose body is written piece by piece (`Client.send`), on
+    the worker that began it. Dropped before `finish`, its connection is
+    closed."""
+
+    var _call: Int
+
+    def __init__(out self, call: Int):
+        self._call = call
+
+    def __deinit__(deinit self):
+        _stream_drop(self._call)
+
+    @always_inline
+    __async def write(self, data: Span[UInt8, _], deadline_ns: Int = -1) -> Int:
+        """Write a piece of the body, waiting while the connection can't
+        take it: 0, or the failure's code."""
+        var call = self._call
+        _upload_piece(call, Int(data.unsafe_ptr()), len(data), deadline_ns)
+        _ = __await _run(call)
+        return _upload_code(call)
+
+    @always_inline
+    __async def write(self, text: StringSpan, deadline_ns: Int = -1) -> Int:
+        var call = self._call
+        _upload_piece(call, Int(text.unsafe_ptr()), text.byte_length(), deadline_ns)
+        _ = __await _run(call)
+        return _upload_code(call)
+
+    @always_inline
+    __async def write_bytes(self, addr: Int, n: Int, deadline_ns: Int = -1) -> Int:
+        """`write`, of `n` bytes at an address: for a piece that is written
+        again and again in a loop (Mojo 1.2 doesn't build a `String` made
+        before a loop and read in it after an `__await`; take its address
+        and length before the loop instead)."""
+        var call = self._call
+        _upload_piece(call, addr, n, deadline_ns)
+        _ = __await _run(call)
+        return _upload_code(call)
+
+    @always_inline
+    __async def finish(mut self, deadline_ns: Int = -1) -> TaskOutcome[Response]:
+        """End the body and read the response, by `deadline_ns`."""
+        var call = self._call
+        self._call = 0
+        _upload_end(call, deadline_ns)
+        _ = __await _run(call)
+        return _call_finish(call)
+
+
+@no_inline
+def _send_finish(addr: Int) -> TaskOutcome[Upload]:
+    var c = _call(addr)
+    if c[].code == 0 and not c[].cancelled:
+        return TaskOutcome[Upload].success(Upload(addr))
+    var o = _call_finish(addr)
+    if o.kind == TaskOutcome[Response].CANCELLED:
+        return TaskOutcome[Upload].cancelled()
+    return TaskOutcome[Upload].failed(o.error.code, o.error.message.copy())
+
+
+# -------------------------------------------------------------- redirects
+
+
+struct _Hop(Movable):
+    """A request being followed through its redirects."""
+
+    var request: Request
+    var left: Int
+    var deadline: Int
+    var outcome: TaskOutcome[Response]
+
+    def __init__(out self, var request: Request, left: Int, deadline: Int):
+        self.request = request^
+        self.left = left
+        self.deadline = deadline
+        self.outcome = TaskOutcome[Response].cancelled()
+
+
+comptime _HopPtr = Pointer[_Hop, MutUntrackedOrigin]
+
+
+def _copy_request(r: Request) -> Request:
+    var out = Request(r.url, r.method.copy(), r.headers.copy(), r.body.copy())
+    return out^
+
+
+@no_inline
+def _hop_new(request: Request, max_redirects: Int, deadline_ns: Int) -> Int:
+    var deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    var mem = unsafe_alloc[_Hop](1)
+    mem.unsafe_write(_Hop(_copy_request(request), max(max_redirects, 0), deadline))
+    return Int(mem)
+
+
+def _location(response: Response) -> String:
+    for i in range(len(response.headers)):
+        if response.headers[i].name == "location":
+            return String(StringSlice(unsafe_from_utf8=Span(response.headers[i].value)))
+    return String()
+
+
+@no_inline
+def _hop_next(pool: Int, hop: Int, call: Int) -> Int:
+    """The call is done: its response is the answer, unless it redirects
+    somewhere this client follows. Then the next call's address; else 0."""
+    var h = _HopPtr(unsafe_from_address=hop)
+    h[].outcome = _call_finish(call)
+    if not h[].outcome.is_success() or h[].left == 0:
+        return 0
+    ref response = Pointer[Response, MutUntrackedOrigin](unsafe_from_address=h[].outcome._value)[]
+    var status = response.status
+    if status != 301 and status != 302 and status != 303 and status != 307 and status != 308:
+        return 0
+    var where = _location(response)
+    if where.byte_length() == 0:
+        return 0
+    var next = h[].request.url
+    try:
+        next = resolve_location(h[].request.url, where)
+    except:
+        return 0  # not somewhere this client goes: the redirect is the answer
+    if h[].request.url.secure and not next.secure:
+        return 0  # never from https down to http
+    var method = h[].request.method.copy()
+    var body = h[].request.body.copy()
+    # As browsers do (Fetch, "HTTP-redirect fetch"): a 303, or a POST's 301
+    # or 302, goes on as a GET with no body, nor the fields that describe one.
+    var to_get = (status == 303 and method != "GET" and method != "HEAD") or ((status == 301 or status == 302) and method == "POST")
+    if to_get:
+        method = String("GET")
+        body = List[UInt8]()
+    var headers = List[Header]()
+    var same = h[].request.url.same_origin(next)
+    for i in range(len(h[].request.headers)):
+        ref f = h[].request.headers[i]
+        if not same and (f.name == "authorization" or f.name == "cookie" or f.name == "proxy-authorization"):
+            continue
+        if to_get and (f.name == "content-type" or f.name == "content-encoding" or f.name == "content-language" or f.name == "content-location"):
+            continue
+        headers.append(f.copy())
+    h[].request = Request(next, method^, headers^, body^)
+    h[].left -= 1
+    return _call_new(pool, h[].request, h[].deadline)
+
+
+@no_inline
+def _hop_finish(hop: Int) -> TaskOutcome[Response]:
+    var h = _HopPtr(unsafe_from_address=hop)
+    var outcome = TaskOutcome[Response].cancelled()
+    swap(outcome, h[].outcome)
+    h.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=h).unsafe_with_layout(Layout[_Hop].single()))
     return outcome^
 
 
@@ -787,3 +1463,34 @@ struct Client(ImplicitlyCopyable):
                 var r = __await _call_stream(call).read_until(_call_room(call), _call_room_len(call), _call_deadline(call))
                 _call_read(call, r)
         return _call_finish(call)
+
+    @always_inline
+    __async def open(self, request: Request, deadline_ns: Int = -1) -> TaskOutcome[ResponseStream]:
+        """Send `request` and read its response's head, by `deadline_ns`:
+        the body is the stream's to read (`ResponseStream.next`), each
+        piece by a deadline of its own."""
+        var call = _call_new(self._state, request, deadline_ns, _STREAMED)
+        _ = __await _run(call)
+        return _open_finish(call)
+
+    @always_inline
+    __async def send(self, request: Request, deadline_ns: Int = -1) -> TaskOutcome[Upload]:
+        """Send `request`'s head, its body to follow in pieces
+        (`Upload.write`, then `finish` for the response). The body goes
+        chunked; `request.body` stays empty."""
+        var call = _call_new(self._state, request, deadline_ns, _UPLOADED)
+        _ = __await _run(call)
+        return _send_finish(call)
+
+    @always_inline
+    __async def fetch(self, request: Request, max_redirects: Int = 5, deadline_ns: Int = -1) -> TaskOutcome[Response]:
+        """`request`, following up to `max_redirects` redirects (module
+        docs), all of it by `deadline_ns`. Past the count, the last
+        redirect is the answer."""
+        var pool = self._state
+        var hop = _hop_new(request, max_redirects, deadline_ns)
+        var call = _call_new(pool, request, deadline_ns)
+        while call != 0:
+            _ = __await _run(call)
+            call = _hop_next(pool, hop, call)
+        return _hop_finish(hop)

@@ -4,9 +4,15 @@
 names: ERR_HTTP_CLIENT, ERR_HTTP_LIMIT, ERR_POOL_BUSY, ERR_WRONG_WORKER,
 ERR_CLOSED, ERR_TIMED_OUT, ERR_CANCELLED; their values are this core's). An
 application inside a server uses `http_app.outbound.Client`, which takes
-the request's context."""
+the request's context.
 
-from mojo_http.client.client import Client, ClientTlsConfig
+This core's own additions: `ResponseStream` (`Client.open`: a body read
+piece by piece), `ServerEvents` and `SseParser` (server-sent events),
+`Upload` (`Client.send`: a body written piece by piece), and
+`Client.fetch`, which follows redirects."""
+
+from mojo_http.client.client import Client, ClientTlsConfig, ResponseStream, ServerEvents, Upload
+from mojo_http.client.sse import SseParser
 from mojo_http.client.outcome import RuntimeError, TaskOutcome
 from mojo_http.client.protocol import (
     ERR_HTTP_CLIENT,

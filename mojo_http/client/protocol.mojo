@@ -185,6 +185,13 @@ struct Request(Movable):
         self.headers = List[Header]()
         self.body = List[UInt8](body.as_bytes())
 
+    def __init__(out self, url: URL, var method: String, var headers: List[Header], var body: List[UInt8]):
+        """A request from its parts (a redirect's next one)."""
+        self.url = url
+        self.method = method^
+        self.headers = headers^
+        self.body = body^
+
     def header(mut self, name: StringSpan, value: StringSpan):
         self.headers.append(Header(name, value))
 
@@ -227,9 +234,10 @@ comptime _REFUSED_FIELDS: List[StaticString] = [
 ]
 
 
-def encode_request(request: Request, max_body: Int, mut out: List[UInt8]) -> Tuple[Int, String]:
+def encode_request(request: Request, max_body: Int, mut out: List[UInt8], streamed: Bool = False) -> Tuple[Int, String]:
     """`request` as HTTP/1.1 bytes, appended to `out`: (0, "") or an error
-    code and why, with nothing appended."""
+    code and why, with nothing appended. `streamed`: the head only, its
+    body to follow in chunks (`request.body` must be empty)."""
     var m = request.method.as_bytes()
     if not is_token(Int(request.method.unsafe_ptr()), len(m)):
         return (ERR_HTTP_CLIENT, String("invalid request method"))
@@ -237,6 +245,8 @@ def encode_request(request: Request, max_body: Int, mut out: List[UInt8]) -> Tup
         return (ERR_HTTP_CLIENT, String(request.method, " is not supported"))
     if len(request.body) > max_body:
         return (ERR_HTTP_LIMIT, String("request body past the client's limit"))
+    if streamed and len(request.body) > 0:
+        return (ERR_HTTP_CLIENT, String("a streamed request's body is written piece by piece, not given with it"))
     for h in request.headers:
         if not is_token(Int(h.name.unsafe_ptr()), h.name.byte_length()):
             return (ERR_HTTP_CLIENT, String("invalid field name"))
@@ -254,11 +264,93 @@ def encode_request(request: Request, max_body: Int, mut out: List[UInt8]) -> Tup
         out.extend(Span(h.value))
         out.extend(StringSlice("\r\n").as_bytes())
     var body_method = request.method == "POST" or request.method == "PUT" or request.method == "PATCH"
-    if len(request.body) > 0 or body_method:
+    if streamed:
+        out.extend(StringSlice("Transfer-Encoding: chunked\r\n").as_bytes())
+    elif len(request.body) > 0 or body_method:
         out.extend(String("Content-Length: ", len(request.body), "\r\n").as_bytes())
     out.extend(StringSlice("\r\n").as_bytes())
     out.extend(Span(request.body))
     return (0, String())
+
+
+# -------------------------------------------------------------- redirects
+
+
+def _without_dots(path: StringSpan) -> String:
+    """RFC 3986 5.2.4: `.` and `..` segments taken out of an absolute
+    path."""
+    var segments = List[String]()
+    var b = path.as_bytes()
+    var start = 1
+    var i = 1
+    var trailing = False
+    while i <= len(b):
+        if i == len(b) or b[i] == 0x2F:
+            var seg = String(path[byte=start:i])
+            trailing = False
+            if seg == "..":
+                if len(segments) > 0:
+                    _ = segments.pop()
+                trailing = True
+            elif seg == ".":
+                trailing = True
+            else:
+                segments.append(seg^)
+            start = i + 1
+        i += 1
+    var out = String()
+    for k in range(len(segments)):
+        out += "/"
+        out += segments[k]
+    if trailing or out.byte_length() == 0:
+        out += "/"
+    return out^
+
+
+def _has_scheme(text: StringSpan) -> Bool:
+    """Whether a reference begins with a scheme (RFC 3986 3.1: a letter,
+    then letters, digits, `+`, `-`, `.`, up to a colon), which makes it
+    absolute; a relative one has no colon in its first segment."""
+    var b = text.as_bytes()
+    for i in range(len(b)):
+        var c = b[i]
+        var letter = (c >= 0x41 and c <= 0x5A) or (c >= 0x61 and c <= 0x7A)
+        if c == 0x3A:
+            return i > 0
+        if not letter and (i == 0 or not ((c >= 0x30 and c <= 0x39) or c == 0x2B or c == 0x2D or c == 0x2E)):
+            return False
+    return False
+
+
+def resolve_location(base: URL, location: StringSpan) raises -> URL:
+    """A redirect's `Location` against the request's URL (RFC 3986 5.2):
+    absolute, `//host/...`, `/path`, `?query` or a relative path; a
+    fragment is dropped. Raises for what isn't an http(s) URL this client
+    takes."""
+    var text = String(location)
+    var hash = text.find("#")
+    if hash >= 0:
+        var before = String(text[byte=:hash])
+        text = before^
+    var scheme = "https" if base.secure else "http"
+    if _has_scheme(text):
+        return URL(text)  # which takes http and https only
+    if text.startswith("//"):
+        return URL(String(scheme, ":", text))
+    var origin = String(scheme, "://", base.authority)
+    var q = base.target.find("?")
+    var base_path = String(base.target[byte=:q]) if q >= 0 else base.target.copy()
+    if text.byte_length() == 0:
+        return URL(String(origin, base.target))
+    if text.startswith("?"):
+        return URL(String(origin, base_path, text))
+    var tq = text.find("?")
+    var path = String(text[byte=:tq]) if tq >= 0 else text.copy()
+    var query = String(text[byte=tq:]) if tq >= 0 else String()
+    if not path.startswith("/"):
+        var slash = base_path.rfind("/")
+        path = String(base_path[byte = : slash + 1], path)
+    return URL(String(origin, _without_dots(path), query))
 
 
 # -------------------------------------------------------------- responses

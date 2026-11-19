@@ -524,6 +524,17 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   or IP name). It has X25519, AES-128-GCM or ChaCha20-Poly1305, ECDSA or
   RSA-PSS signatures, KeyUpdate, and close_notify required for the end of
   the data. Pooled connections keep their sessions.
+- **Bodies in pieces:** `open` returns once a response's head is in, and
+  `next` gives its body a read's worth at a time, reading the socket only
+  when asked: a reader that stops stops the sender (a 256 MiB response
+  holds 32 KiB here), and `max_body` doesn't apply. A stream dropped
+  early closes its connection; one read to its end is pooled. `send`
+  writes a request's body piece by piece (chunked). `ServerEvents` reads
+  server-sent events from a stream as a browser's `EventSource` does.
+- **Redirects when asked:** `fetch` follows 301, 302, 303, 307 and 308
+  as browsers do (the method and body kept or dropped by status), with a
+  count and one deadline for all of it. Another origin isn't given
+  `Authorization` or `Cookie`, and `https` is never left for `http`.
 - **Deadlines and cancellation;** nothing that failed on a reused
   connection is sent again. A context cancelled already fails a call at
   once. A dependency cleanup's context caps the call's deadline by its

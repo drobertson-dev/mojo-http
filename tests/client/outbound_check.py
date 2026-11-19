@@ -626,6 +626,96 @@ def main():
                     expected="ERROR",
                     body=None,
                 )
+        # This core's own: the same wire read as a stream (mode "stream":
+        # Client.open, then ResponseStream.next to the end). The reader
+        # that gives pieces must agree with the one that gathers: the same
+        # bodies, the same connections kept and not, the same refusals.
+        # (Not the body bound: a stream gathers nothing, so `max_body`
+        # isn't its limit; tests/client/test_stream.mojo has that.)
+        for tls in (False, True):
+            s = server(tls=tls)
+            prefix = ("tls" if tls else "plain") + "-stream"
+            rows, _ = run(prefix + "-reuse", [s.url("/fixed")], repeats=3, mode="stream")
+            assert [r[6] for r in rows] == ["0", "1", "1"]
+            assert s.accepted == 1
+            run(prefix + "-chunk-fragmented", [s.url("/chunk")], repeats=2, mode="stream")
+            rows, _ = run(
+                prefix + "-binary", [s.url("/binary")], body=bytes(range(256)), mode="stream"
+            )
+            assert rows[0][8] == "255"
+            run(
+                prefix + "-head",
+                [s.url("/head")],
+                body=b"",
+                method="HEAD",
+                repeats=2,
+                max_body=10,
+                mode="stream",
+            )
+            run(prefix + "-204", [s.url("/204")], body=b"", repeats=2, mode="stream")
+            run(prefix + "-304", [s.url("/304")], body=b"", repeats=2, mode="stream")
+            run(prefix + "-informational", [s.url("/info")], mode="stream")
+            run(prefix + "-past-max-body", [s.url("/fixed")], max_body=4, mode="stream")
+            for path in ("fold-length", "fold-transfer", "fold-interim"):
+                rows, _ = run(prefix + "-" + path, [s.url("/" + path)], repeats=2, mode="stream")
+                assert [r[6] for r in rows] == ["0", "1"]
+            for path in ("eof", "close", "stale", "extra", "fold-connection"):
+                rows, _ = run(
+                    prefix + "-" + path, [s.url("/" + path)], repeats=2, pause=80, mode="stream"
+                )
+                assert all(r[6] == "0" for r in rows)
+            for path in (
+                "partial",
+                "duplicate",
+                "conflict",
+                "bad-chunk",
+                "bad-trailer",
+                "bad-transfer",
+                "fold-orphan",
+                "fold-bad-length",
+                "fold-limit",
+                "fold-orphan-trailer",
+                "fold-bad-trailer",
+                "bare-cr",
+                "lf",
+                "204-length",
+                "overflow",
+                "long-line",
+                "long-head",
+                "many-info",
+                "upgrade",
+            ):
+                run(
+                    prefix + "-" + path,
+                    [s.url("/" + path)],
+                    expected="ERROR",
+                    body=None,
+                    mode="stream",
+                )
+            run(
+                prefix + "-deadline",
+                [s.url("/stall")],
+                expected="ERROR",
+                body=None,
+                timeout=25,
+                mode="stream",
+            )
+            run(
+                prefix + "-body-deadline",
+                [s.url("/slow-body")],
+                expected="ERROR",
+                body=None,
+                timeout=50,
+                mode="stream",
+            )
+            if tls:
+                run(
+                    "reject-unauthenticated-TLS-EOF-stream",
+                    [s.url("/bare-eof")],
+                    expected="ERROR",
+                    body=None,
+                    mode="stream",
+                )
         v6 = server(ipv6=True, tls=True)
         run("IPv6-HTTPS", [v6.url("/fixed", host="[::1]")], repeats=2)
         v6plain = server(ipv6=True)

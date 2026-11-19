@@ -32,6 +32,7 @@ from mojo_http.api.multipart import _Spool, _close_spool, _feed, _spool_at, _spo
 from mojo_http.api.regex import Regex, compile_regex
 from mojo_http.api.security import b64decode
 from mojo_http.client.client import read_response
+from mojo_http.client.protocol import Response
 from mojo_http.api.types import Invalid, date_from_text, datetime_from_text, uuid_from_text
 
 
@@ -336,7 +337,17 @@ def main() raises:
         elif cmd == "response":
             var data = unhex(words[3])
             var o = read_response(Span(data), String(words[1]) == "1", 1 << 20, Int(String(words[2])))
-            if o.is_success():
+            # The same bytes with the body read as a stream: the pieces
+            # are the body, and the two agree on whether there is one.
+            var s = read_response(Span(data), String(words[1]) == "1", 1 << 20, Int(String(words[2])), True)
+            var agree = o.is_success() == s.is_success()
+            if o.is_success() and s.is_success():
+                var streamed = s.take_value()
+                ref whole = Pointer[Response, MutUntrackedOrigin](unsafe_from_address=o._value)[]
+                agree = whole.status == streamed.status and whole.body == streamed.body and whole.reusable == streamed.reusable
+            if not agree:
+                out = String('{"error":-1,"why":"the stream and the whole response disagree"}')
+            elif o.is_success():
                 var r = o.take_value()
                 var fields = String()
                 for h in r.headers:

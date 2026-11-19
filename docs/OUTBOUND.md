@@ -52,6 +52,99 @@ struct FetchUpstream(AsyncRoute):
   TLS does: `-Xlinker -lcrypto-awslc` with its directory and an rpath
   (tests/run.sh and the pixi tasks pass them).
 
+## Bodies in pieces
+
+`request` holds a response whole, up to the client's `max_body`. A body
+that is large, or that comes over time, is read as a stream instead:
+
+```mojo
+var o = __await client.open(self.req.context(), request)   # back once the head is in
+if not o.is_success():
+    raise HTTPException(502, "upstream request failed")
+var stream = o.take_value()                                 # .status(), .header("content-type"), .length()
+var code = __await stream.next()
+while code == 1:                                            # 1: a piece; 0: the end; else what stopped it
+    use(stream.piece())                                     # bytes (or `stream.text()`), until the next `next`
+    code = __await stream.next()
+```
+
+- **Backpressure is the reader's pace.** `next` reads the socket only
+  when it has nothing left to give, a read's worth at a time (32 KiB at
+  most; over TLS, the records one read brought). A reader that stops
+  stops the sender, through TCP's own window: nothing is buffered here on
+  its behalf, and `max_body` doesn't apply.
+- **`next(deadline_ns)`** waits for one piece until then: `ERR_TIMED_OUT`
+  leaves the stream as it was, and `next` may be called again.
+  `ERR_CANCELLED` when the task is cancelled. Any other code is the
+  stream's failure (`stream.error()` says why): a malformed chunk, or the
+  connection closing before the body was complete.
+- **Letting go is cancelling.** A stream dropped before its end closes
+  its connection, which is how the upstream learns to stop. One read to
+  its end gives the connection back to the pool. Inside a server, the
+  handler's task is cancelled when its own client goes away, so a handler
+  that relays a stream stops its upstream too
+  (tests/client/test_stream.mojo's relay).
+- **Server-sent events** are read from a stream:
+
+  ```mojo
+  var events = ServerEvents(o.take_value())               # max_event=1 MiB unless said
+  var code = __await events.next()
+  while code == 1:
+      use(events.event(), events.data(), events.id())     # and events.retry_ms()
+      code = __await events.next()
+  ```
+
+  It reads as a browser's `EventSource` does (the HTML standard's event
+  stream interpretation): CRLF, LF or CR line ends, comments, `data`
+  lines joined by a line feed, `event` (`message` if none), an `id` that
+  stays until another replaces it, `retry`, a byte order mark at the
+  start skipped, an event without `data` not given. It doesn't reconnect:
+  that is the caller's to do, with `id()` as `Last-Event-ID`. `SseParser`
+  (mojo_http/client/sse.mojo) is the same reader over bytes from anywhere.
+- **A request body in pieces:**
+
+  ```mojo
+  var o = __await client.send(self.req.context(), request)  # the head; `request.body` stays empty
+  var upload = o.take_value()
+  if __await upload.write(piece) != 0: ...                   # waits while the connection can't take it
+  var result = __await upload.finish()                       # the last chunk, then the response
+  ```
+
+  The body goes with chunked transfer coding. `write` returns 0 or the
+  failure's code; an upload dropped before `finish` closes its
+  connection. For a piece made before a loop and written inside it, take
+  its address and length first and use `write_bytes(addr, n)`: Mojo 1.2
+  doesn't build a `String` read after an `__await` in a loop
+  ([ASYNC-ENVELOPE.md](ASYNC-ENVELOPE.md), rule 6).
+- **These are pull-style on purpose.** The stock compiler can't await a
+  function passed as a value, so nothing here takes a callback: the
+  caller's own loop asks for the next piece.
+
+## Redirects
+
+`request`, `open` and `send` follow nothing: a 3xx is their answer.
+`fetch` follows them when asked to:
+
+```mojo
+var result = __await client.fetch(self.req.context(), request, max_redirects=5)
+```
+
+- **Followed:** 301, 302, 303, 307 and 308 with a `Location`, which may
+  be absolute, `//host/path`, `/path`, `?query` or relative (RFC 3986
+  5.2, dot segments removed, a fragment dropped).
+- **The method,** as browsers (Fetch): a 303, and a POST's 301 or 302, go
+  on as a GET with no body and without `Content-Type`, `-Encoding`,
+  `-Language` or `-Location`; a 307 or 308 repeats the request, body and
+  all.
+- **Another origin isn't given the credentials:** `Authorization`,
+  `Cookie` and `Proxy-Authorization` are left off once the scheme, host
+  or port differs.
+- **`https` is never left for `http`.** That redirect, one whose
+  `Location` isn't an `http(s)` URL this client takes, one with no
+  `Location`, and the one past `max_redirects` are returned as they are:
+  the last response is the answer, never an error.
+- **One deadline** covers every hop.
+
 ## How a call goes
 
 1. **The host:** an IP literal is used as it is. A name is looked up with
@@ -175,12 +268,13 @@ portable error list.
 
 ## Not yet
 
-- **Streaming bodies,** either way: a body is held whole.
 - **Happy Eyeballs** and a DNS cache.
-- **On purpose, as in mojo-native-http:** no redirects, decompression,
-  cookie jar, proxies or retries; over HTTPS, no session resumption or
-  HTTP/2. (Client certificates are supported here; mojo-native-http's
-  profile leaves them out.)
+- **`Expect: 100-continue`** for an upload, and a response read while its
+  request's body is still being written: `finish` comes first.
+- **On purpose, as in mojo-native-http:** no decompression, cookie jar,
+  proxies or retries; over HTTPS, no session resumption or HTTP/2.
+  (Client certificates, streams and `fetch`'s redirects are this core's;
+  mojo-native-http's profile leaves them out.)
 
 ## The portable example
 
@@ -208,7 +302,8 @@ curl http://127.0.0.1:8090/upstream
   Its fixtures are independent: Python's `ssl` (OpenSSL) servers with
   certificates generated per run, and an OpenSSL server in C
   ([tests/client/openssl_server.c](../tests/client/openssl_server.c)).
-  All 118 local cases pass, and with `--external` two public sites:
+  All 193 local cases pass (118 of them mojo-native-http's), and with
+  `--external` two public sites:
   - **each of the HTTP cases twice,** in the clear and over TLS: reuse,
     fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304,
     interim responses, EOF- and close-delimited bodies, stale
@@ -232,6 +327,11 @@ curl http://127.0.0.1:8090/upstream
     one connection, its body grown between, and still the caller's; a
     temporary request; deadlines 0, -2 and the least Int failing at once;
     another worker's call and a closed client refused;
+  - **the same wire read as a stream** (this core's own, the driver's
+    `stream` mode: `open`, then `next` to the end), in the clear and over
+    TLS: the same bodies, the same connections kept and not, the same
+    refusals, each deadline, a body past `max_body` read all the same, and
+    a bare TCP EOF over TLS refused mid-stream;
   - **`--external`:** www.google.com and aws.amazon.com, with the system's
     roots.
 
@@ -246,9 +346,19 @@ curl http://127.0.0.1:8090/upstream
   the await, as the example's does. `tests/tls/test_client.mojo` reads the
   ClientHello back with the server's parser, and feeds the session
   ServerHellos varied one way at a time, corrupted byte by byte, and cut
-  short. All pass under ASAN.
+  short. `tests/client/test_stream.mojo` has the streams: chunked, with
+  a length, with no body and cut short, each over TLS too; a sender of
+  256 MiB that stops while the reader does and goes on when it does; a
+  deadline on one piece; a task cancelled mid-stream; server-sent events,
+  from a server and byte by byte; a body sent in pieces; each redirect
+  rule; and a handler relaying an upstream's stream, whose upstream stops
+  when the relay's own client leaves. All pass under ASAN.
 - **`pixi run fuzz --target response`** reads generated responses as this
-  client does, whole and in pieces, and compares with h11. The responses
+  client does, whole and in pieces, and compares with h11. Each is read a
+  second time as a stream, which must give the same status, body and
+  verdict on the connection (`pixi run proto-fuzz ... client-response`
+  does the same under ASAN, in buffers of exactly the bytes held: 300,000
+  inputs). The responses
   span each framing, interim responses, folds, bare LFs, early EOF,
   trailing data and mutated heads, with folds in ordinary and framing
   fields and in trailers. On 40,000 (seeds 12 and 13) they agree, apart

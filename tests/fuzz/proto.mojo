@@ -16,7 +16,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.sys import argv, exit
 
-from mojo_http.client.client import _Call, _advance, _call, _call_eof, _call_reading
+from mojo_http.client.client import _BODY, _Call, _DONE, _HEAD, _S_PIECE, _advance, _call, _call_eof, _call_reading, _stream_step
 from mojo_http.client.protocol import (
     ERR_HTTP_CLIENT,
     ERR_HTTP_LIMIT,
@@ -2104,6 +2104,67 @@ def client_read(data: List[UInt8], points: List[Int], head_request: Bool, max_bo
     return r^
 
 
+def _take_pieces(addr: Int, mut r: ClientRead):
+    """Every piece the stream has to give now."""
+    var c = _call(addr)
+    while _stream_step(addr, -1) == _S_PIECE:
+        for i in range(c[].piece_len):
+            r.body.append(c[].buf[c[].piece_at + i])
+
+
+def stream_read(data: List[UInt8], points: List[Int], head_request: Bool) -> ClientRead:
+    """As `client_read`, the body read as a stream (`ResponseStream.next`):
+    after each arrival, every piece it gives is taken. The call's buffer
+    is exactly what it holds each time (a stream keeps only what it
+    hasn't given), so a read or a move past it is a heap-buffer-overflow."""
+    var mem = unsafe_alloc[_Call](1)
+    mem.unsafe_write(_Call(0))
+    var addr = Int(mem)
+    var c = _call(addr)
+    c[].head_request = head_request
+    c[].connected = True
+    c[].streaming = True
+    var r = ClientRead()
+    var at = 0
+    for cut in points:
+        if c[].code != 0 or c[].phase == _DONE:
+            break
+        var buf = List[UInt8](capacity=max(c[].filled + cut - at, 1))
+        for i in range(c[].filled):
+            buf.append(c[].buf[i])
+        for i in range(at, cut):
+            buf.append(data[i])
+        c[].filled = len(buf)
+        c[].buf = buf^
+        at = cut
+        if c[].phase == _HEAD:
+            _advance(c)
+        if c[].phase == _BODY and c[].code == 0:
+            _take_pieces(addr, r)
+    r.fed_all = at == len(data)
+    if c[].code == 0 and c[].phase == _HEAD:
+        _call_eof(c)
+        r.fed_all = True
+    elif c[].code == 0 and c[].phase == _BODY:
+        c[].eof = True  # the connection closes
+        _take_pieces(addr, r)
+        r.fed_all = True
+    r.code = c[].code
+    r.why = c[].message.copy()
+    if r.code == 0:
+        ref resp = c[].response
+        r.status = resp.status
+        for h in resp.headers:
+            r.names.append(h.name.copy())
+            r.values.append(h.value.copy())
+        r.reusable = resp.reusable
+        r.length = resp.length
+        r.chunked = resp.chunked
+    c.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[_Call].single()))
+    return r^
+
+
 def _lower_token(name: String) -> Bool:
     var b = name.as_bytes()
     if len(b) == 0 or not is_token(Int(name.unsafe_ptr()), len(b)):
@@ -2241,6 +2302,15 @@ def t_client_response(data: List[UInt8], mut rng: Rng) raises -> Int:
                         " status ", b.status, " body ", len(b.body)))
         if a.fed_all and b.fed_all and a.reusable != b.reusable:
             fail("whole and in pieces disagree on reusing the connection")
+        # And its body read as a stream: the same response, the pieces its
+        # body. (Not where the call refused for a bound: `max_body` is on
+        # what is gathered, and a stream gathers nothing.)
+        var s = stream_read(data, cuts(rng, n), head_request)
+        if a.code != ERR_HTTP_LIMIT and not a.same(s):
+            fail(String("gathered: ", a.code, " ", a.why, " status ", a.status, " body ", len(a.body), "; as a stream: ", s.code, " ", s.why,
+                        " status ", s.status, " body ", len(s.body)))
+        if a.code == 0 and a.fed_all and s.fed_all and a.reusable != s.reusable:
+            fail("gathered and as a stream disagree on reusing the connection")
         if a.code != 0 and a.code != ERR_HTTP_CLIENT and a.code != ERR_HTTP_LIMIT:
             fail(String("failure code ", a.code))
         if a.code == 0:

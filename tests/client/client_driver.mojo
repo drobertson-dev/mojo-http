@@ -5,8 +5,10 @@
 #   client_driver CA_FILE MAX_BODY CAPACITY IDLE_MS TIMEOUT_MS REPEATS PAUSE_MS MODE METHOD URL...
 #
 # MODE: sequential, concurrent (one task per URL), cancel (the task cancelled
-# after 30 ms, then a recovery request) or close (the client closed after
-# 30 ms). Each request prints a RESULT line; then POOL active idle; then
+# after 30 ms, then a recovery request), close (the client closed after
+# 30 ms) or stream (this core's own: sequential, each response read as a
+# stream, `Client.open` then `ResponseStream.next` to its end, each piece
+# by TIMEOUT_MS). Each request prints a RESULT line; then POOL active idle; then
 # CLEAN once the client is closed and every socket with it. CLIENT_CERT and
 # CLIENT_KEY in the environment (PEM files) give it a client certificate
 # (scripts/mtls-check.sh).
@@ -15,7 +17,7 @@ from std.os import abort, getenv
 from std.sys import argv
 from std.time import perf_counter_ns
 
-from http_client import Client, ClientTlsConfig, Request, Response, TaskOutcome
+from http_client import Client, ClientTlsConfig, Request, Response, ResponseStream, TaskOutcome
 from mojo_http.runtime import JoinHandle, Runtime, current_executor, sleep_until, spawn
 
 
@@ -159,6 +161,83 @@ __async def run(cfg: Int, first: Int, count: Int, repeats: Int, recovery: Bool, 
     return 0
 
 
+@no_inline
+def opened(repeat: Int, url: Int, var o: TaskOutcome[ResponseStream]) -> ResponseStream:
+    """The stream, or (its failure reported) one that never opened."""
+    if o.is_success():
+        return o.take_value()
+    if o.kind == TaskOutcome[ResponseStream].CANCELLED:
+        print("RESULT", repeat, url, "CANCELLED", flush=True)
+    else:
+        print("RESULT", repeat, url, "ERROR", o.error.code, flush=True)
+    return ResponseStream(0)
+
+
+@no_inline
+def gather_new() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[List[UInt8]](1)
+    p.unsafe_write(List[UInt8]())
+    return Int(p)
+
+
+@no_inline
+def gather(body: Int, stream: ResponseStream):
+    Pointer[List[UInt8], MutUntrackedOrigin](unsafe_from_address=body)[].extend(stream.piece())
+
+
+@no_inline
+def report_stream(repeat: Int, url: Int, stream: ResponseStream, body: Int, code: Int):
+    """A stream read to its end, as `report` says a response; one that
+    failed on the way, as an error; nothing for one that never opened."""
+    from std.memory import dealloc, Layout, ThinAllocation
+
+    var p = Pointer[List[UInt8], MutUntrackedOrigin](unsafe_from_address=body)
+    if stream.status() != 0:
+        if code != 0:
+            print("RESULT", repeat, url, "ERROR", code, flush=True)
+        else:
+            var hash = UInt64(14695981039346656037)
+            for b in p[]:
+                hash = (hash ^ UInt64(b)) * UInt64(1099511628211)
+            var raw = -1
+            for h in stream.headers():
+                if h.name == "x-bytes" and len(h.value) > 0:
+                    raw = Int(h.value[0])
+            print("RESULT", repeat, url, "OK", stream.status(), len(p[]), Int(stream.reused()), hash, raw, flush=True)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[List[UInt8]].single()))
+
+
+__async def run_streams(cfg: Int, count: Int, repeats: Int, timeout_ms: Int) -> Int:
+    """`run`, each response read as a stream."""
+    var k = 0
+    while k < repeats * count:
+        var repeat = k // count
+        var url = k % count
+        var req = request_for(cfg, url, False)
+        if req == 0:
+            invalid(repeat, url)
+        else:
+            var o = __await CfgPtr(unsafe_from_address=cfg)[].client.open(
+                Pointer[Request, MutUntrackedOrigin](unsafe_from_address=req)[], deadline(cfg, timeout_ms)
+            )
+            var stream = opened(repeat, url, o^)
+            var body = gather_new()
+            var code = __await stream.next(deadline(cfg, timeout_ms))
+            while code == 1:
+                gather(body, stream)
+                code = __await stream.next(deadline(cfg, timeout_ms))
+            report_stream(repeat, url, stream, body, code)
+            _ = stream^
+            free_request(req)
+        if pause_ns(cfg) > 0:
+            _ = __await sleep_until(Int(perf_counter_ns()) + pause_ns(cfg))
+        k += 1
+    return 0
+
+
 __async def interrupt(cfg: Int, close: Bool) -> Int:
     """After 30 ms: close the client, or cancel the run task."""
     _ = __await sleep_until(Int(perf_counter_ns()) + 30_000_000)
@@ -272,6 +351,9 @@ __async def root() -> Int:
             var h = take_handle(handle_at(handles, j))
             _ = __await h^.join()
             j += 1
+    elif mode_is(cfg, "stream"):
+        var streams = spawn(run_streams(cfg, url_count(cfg), repeats_of(cfg), timeout_of(cfg)))
+        _ = __await streams^.join()
     else:
         var main = keep_handle(cfg, spawn(run(cfg, 0, url_count(cfg), repeats_of(cfg), False, timeout_of(cfg))))
         var stopper = 0

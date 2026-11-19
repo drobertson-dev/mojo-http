@@ -11,9 +11,18 @@ call fails with ERR_WRONG_WORKER. A request whose context is cancelled (its
 client left) comes back cancelled. So does one through a cleanup call's
 context (`CleanupContext.context()`) once its phase deadline has passed:
 that deadline caps the call's own, which still ends it first if earlier
-(ERR_TIMED_OUT)."""
+(ERR_TIMED_OUT).
 
-from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig
+`open` (a response read piece by piece, server-sent events from it),
+`send` (a request body written piece by piece) and `fetch` (redirects
+followed) are the native client's (mojo_http/client/client.mojo), with the
+same context. A stream's `next` and an upload's `write` take their own
+deadlines; the handler's task being cancelled (its client left) ends
+them with ERR_CANCELLED, and the stream dropped then closes the upstream
+connection: a handler that relays a stream stops its upstream when its
+own client goes away."""
+
+from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig, ResponseStream, ServerEvents, Upload
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutboundRequest, Response as OutboundResponse
 from mojo_http.http import Context
@@ -48,6 +57,28 @@ struct Client(ImplicitlyCopyable):
         var result = __await self.native.request(request, _capped(context, deadline_ns))
         return _settled(context, result^)
 
+    @always_inline
+    __async def open(self, context: Context, request: OutboundRequest, deadline_ns: Int = -1) -> TaskOutcome[ResponseStream]:
+        """Send `request` and read its response's head, as `request` does;
+        the body is the stream's to read."""
+        var result = __await self.native.open(request, _capped(context, deadline_ns))
+        return _settled(context, result^)
+
+    @always_inline
+    __async def send(self, context: Context, request: OutboundRequest, deadline_ns: Int = -1) -> TaskOutcome[Upload]:
+        """Send `request`'s head, its body to follow in pieces."""
+        var result = __await self.native.send(request, _capped(context, deadline_ns))
+        return _settled(context, result^)
+
+    @always_inline
+    __async def fetch(
+        self, context: Context, request: OutboundRequest, max_redirects: Int = 5, deadline_ns: Int = -1
+    ) -> TaskOutcome[OutboundResponse]:
+        """`request`, following up to `max_redirects` redirects, all of it
+        by the one deadline."""
+        var result = __await self.native.fetch(request, max_redirects, _capped(context, deadline_ns))
+        return _settled(context, result^)
+
 
 @no_inline
 def _capped(context: Context, deadline_ns: Int) -> Int:
@@ -64,7 +95,7 @@ def _capped(context: Context, deadline_ns: Int) -> Int:
 
 
 @no_inline
-def _settled(context: Context, var result: TaskOutcome[OutboundResponse]) -> TaskOutcome[OutboundResponse]:
+def _settled[T: Movable & Deinitable](context: Context, var result: TaskOutcome[T]) -> TaskOutcome[T]:
     if context.cancelled():
-        return TaskOutcome[OutboundResponse].cancelled()
+        return TaskOutcome[T].cancelled()  # (a stream that did open is dropped: its connection closes)
     return result^

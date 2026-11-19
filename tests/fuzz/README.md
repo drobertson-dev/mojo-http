@@ -33,7 +33,7 @@ pixi run fuzz --target json --iterations 20000 --seed 7
 | `floats` | a `Float64` written as JSON | Python's `repr` (FastAPI's responses go through `json.dumps`) |
 | `json` | a JSON request body, as the server reads it (`_body_bytes`) | FastAPI itself (`TestClient`), with tests/fuzz/fuzz_app.py's model |
 | `base64` | HTTPBasic's credentials, decoded (`b64decode`) | Python's `base64.b64decode`, not strict, as FastAPI calls it |
-| `response` | a response as the outbound client reads it, whole and in pieces (`read_response`) | h11, as a client whose connection closes after it |
+| `response` | a response as the outbound client reads it, whole and in pieces (`read_response`), and again with its body read as a stream, which must agree | h11, as a client whose connection closes after it |
 | `regex` | `pattern=`'s engine (mojo_http/api/regex.mojo): random patterns (some with syntax noise) compiled, then random inputs matched, by both its matchers | Pydantic (pydantic-core's Rust regex) |
 
 [oracle.mojo](oracle.mojo) answers for mojo_http (one command per line on
@@ -122,7 +122,7 @@ input in hex: the same seed with at least that many iterations replays it.
 | `resp` | `reply_length`, `Reply` | a whole reply's length within the input, and every prefix of it incomplete (never malformed) |
 | `tls-record` | `RecordKeys.open` (and `seal`) | records a peer seals (any content, type, padding and sequence number; damaged now and then) opened: the result RFC 8446 5.2 and 5.4 give, the content back, the sequence number moving only when a record authenticates; and the library's own `seal` opened by its twin |
 | `tls-session` | `TlsConn` (as `TlsTransport.recv` drives it) | the server session fed its own client's handshake, the records rebuilt, reordered, fragmented, padded and damaged, then post-handshake messages (Finished, alerts, KeyUpdate, CCS, junk); a model of RFC 8446's record and handshake rules says the state and the alert; no over-read, application data only from authentic records and in order, every refusal one alert, and the connection carries data both ways afterwards |
-| `client-response` | `parse_response_head`, `_Call` (`read_response`) | a response head: fields inside it with token names and trimmed control-free values, one of each framing field, the framing right for the status, HTTP/1.0 and `close` not reusable; every prefix incomplete and bytes after it ignored; the whole response the same fed whole and in pieces, the body within `max_body` and the length when given |
+| `client-response` | `parse_response_head`, `_Call` (`read_response`) | a response head: fields inside it with token names and trimmed control-free values, one of each framing field, the framing right for the status, HTTP/1.0 and `close` not reusable; every prefix incomplete and bytes after it ignored; the whole response the same fed whole and in pieces, the body within `max_body` and the length when given; and the same again read as a stream (`_stream_step`), in a buffer of exactly what the stream holds |
 | `quic-conn` | `QuicConn` (`on_datagram`, `next_datagram`, `on_timer`) | a real handshake (an in-process client built from the server's own secrets), then mutated and adversarial 1-RTT datagrams: streams within and past the limits, ACKs for packets never sent, undefined frames, out-of-order, duplicated, coalesced, truncated and garbage; no crash or over-read, never more than three times what it received before the path is proven, every datagram within the room it was given, the state always valid |
 
 ### What it found (2026-11-03)
