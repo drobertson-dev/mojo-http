@@ -28,6 +28,7 @@ pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 | [07](07-listdir-reads-past-readdir-buffer.md) | (standard library) `os.listdir` copies a whole `struct dirent` out of each record, past the end of readdir's buffer | [listdir_overread.mojo](repros/listdir_overread.mojo) | ASAN heap-buffer-overflow on macOS; "300 entries" without ASAN | not checked |
 | [08](08-global-teardown-skips-the-destructor.md) | (standard library) `_Global`'s teardown frees its value without destroying it | [global_teardown.mojo](repros/global_teardown.mojo) | never prints "destroyed" | patch 28 (mojo-native-http) |
 | [09](09-global-joined-name-allocates-per-lookup.md) | (standard library or compiler) a `_Global` named by joining a parameter allocates on every lookup | [global_joined_name.mojo](repros/global_joined_name.mojo) | 64 bytes a lookup | patch 29 (mojo-native-http) |
+| [10](10-asan-while-len-pop.md) | (compiler, AddressSanitizer builds) `while len(list) > 0:` around `list.pop(i)` fails to build with `--sanitize address` | [asan_while_len_pop.mojo](repros/asan_while_len_pop.mojo) | builds without the sanitizer; with it, "operand #0 does not dominate this use" on linux-64 | not checked |
 
 [Comments for existing issues](comments-on-existing-issues.md): #7368 (same
 bug as probe p08, with patch 0002), #7257 (smaller variant), #7361 (the

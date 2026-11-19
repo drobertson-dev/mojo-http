@@ -43,7 +43,9 @@ def test_every_pop_is_the_earliest() raises:
             assert_equal(e.rec, want[k].rec)
             _ = want.pop(k)
     assert_equal(len(t), len(want))
-    while len(want) > 0:
+    # Counted, not `while len(want) > 0`: that loop with a `pop(k)` in it does not build
+    # under AddressSanitizer on linux-64 (docs/upstream-reports, report 10).
+    for _ in range(len(want)):
         var k = _earliest(want)
         assert_equal(t.next_deadline(), want[k].deadline)
         var e = t.pop()
