@@ -29,8 +29,8 @@ An async handler turns its request into a WebSocket. Any async route can
   the server drains, `accept` sets a 503 and returns ERR_CLOSED.
 - **Receiving.** `receive` returns WS_TEXT or WS_BINARY with the whole
   message in `message_bytes()` (text is valid UTF-8; `message()`), valid
-  until the next `receive`. Fragments are joined, up to
-  `ServerConfig.ws_max_message` and 4096 frames. A message must arrive
+  until the next `receive`. Fragments are joined, however many, up to
+  `ServerConfig.ws_max_message`. A message must arrive
   whole within `ws_message_timeout_ms` of its first byte (control frames
   don't extend it); between messages a WebSocket may idle indefinitely.
   Pings are answered and pongs dropped. Otherwise a negative status:
@@ -38,8 +38,8 @@ An async handler turns its request into a WebSocket. Any async route can
     the connection ended without a close frame), the server is draining
     (it sent 1001), or the connection failed;
   - ERR_MALFORMED or ERR_TOO_LARGE: the peer broke the protocol, or sent a
-    message over a limit; the core closed with 1002, 1007, 1008 (too many
-    fragments) or 1009 (too large);
+    message over the limit; the core closed with 1002, 1007 or 1009 (too
+    large);
   - ERR_TIMED_OUT: a message took too long; the core closed with 1008;
   - ERR_CANCELLED, ERR_BUSY.
   Every later `receive` returns ERR_CLOSED.
@@ -167,8 +167,6 @@ comptime _OP_PING = 9
 comptime _OP_PONG = 10
 comptime _CLOSE_NS = 2_000_000_000
 """How long the core waits for the peer's close frame after its own."""
-comptime _MAX_FRAGMENTS = 4096
-"""Frames per message; more closes the connection with 1008."""
 comptime _MAX_PROTOCOLS = 128
 """Subprotocols a client may offer."""
 comptime _TIMEOUT_REASON = "message timeout"
@@ -715,8 +713,6 @@ struct _Ws(Movable):
     var msg_deadline: Int
     """When the message (or frame) under way must be complete, or 0 between
     messages."""
-    var fragments: Int
-    """Frames of the message under way."""
     var proto: ByteBuf
     """The subprotocol `accept` chose."""
     var deflate: Bool
@@ -762,7 +758,6 @@ struct _Ws(Movable):
         self.send_deadline = 0
         self.close_deadline = 0
         self.msg_deadline = 0
-        self.fragments = 0
         self.proto = ByteBuf(0)
         self.deflate = False
         self.keep_window = False
@@ -1096,10 +1091,6 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
                     have = w[].zin.readable() if w[].zmsg else w[].msg.readable()
                 if length > w[].max_message - have:
                     r = _fail(c, w, 1009)
-                    break
-                w[].fragments = 1 if op != 0 else w[].fragments + 1
-                if w[].fragments > _MAX_FRAGMENTS:
-                    r = _fail(c, w, 1008)
                     break
                 if op != 0:
                     w[].msg.clear()

@@ -650,19 +650,27 @@ def idle_between_messages_is_fine(port):
 
 
 @check
-def fragments_at_the_cap(port):
+def many_small_fragments(port):
+    # No count of fragments is kept: the message's size and its timeout bound it.
     ws = Ws(port)
-    frames = [Ws.encode(1, b"a", fin=False)] + [Ws.encode(0, b"a", fin=False)] * 4094 + [Ws.encode(0, b"a")]
-    ws.s.sendall(b"".join(frames))  # 4096 frames
-    assert ws.read_message() == (1, b"a" * 4096)
+    frames = [Ws.encode(1, b"a", fin=False)] + [Ws.encode(0, b"a", fin=False)] * 19998 + [Ws.encode(0, b"a")]
+    ws.s.sendall(b"".join(frames))  # 20,000 frames
+    assert ws.read_message() == (1, b"a" * 20000)
     ws.close()
 
 
 @check
-def fragments_over_the_cap(port):
+def empty_fragments_without_end_time_out(port):
+    # Fragments that carry nothing never reach the size limit; the message's timeout ends it.
     ws = Ws(port)
-    frames = [Ws.encode(1, b"a", fin=False)] + [Ws.encode(0, b"a", fin=False)] * 4095 + [Ws.encode(0, b"a")]
-    ws.s.sendall(b"".join(frames))  # 4097 frames
+    ws.send_frame(1, b"a", fin=False)
+    deadline = time.time() + 5
+    try:
+        while time.time() < deadline:
+            ws.s.sendall(Ws.encode(0, b"", fin=False) * 200)
+            time.sleep(0.05)
+    except OSError:
+        pass  # the server has closed already
     ws.expect_close(1008)
     ws.close()
 

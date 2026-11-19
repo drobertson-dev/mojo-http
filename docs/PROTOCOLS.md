@@ -470,8 +470,8 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
     invalid subprotocol offer (a non-token, a repeat, more than 128).
   - The 101 carries the handler's fields and the chosen subprotocol, which
     must be one the client offered (compared exactly).
-- **Messages:** text (checked as UTF-8) and binary. Fragments are joined up
-  to `ws_max_message` (1 MiB by default) and 4096 frames. A message must
+- **Messages:** text (checked as UTF-8) and binary. Fragments are joined,
+  however many, up to `ws_max_message` (1 MiB by default). A message must
   arrive whole within `ws_message_timeout_ms` (30 s by default) of its first
   byte; control frames don't extend that, and an idle WebSocket may wait
   indefinitely. Pings are answered, and pongs dropped.
@@ -482,7 +482,7 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
   - 1002: unmasked or reserved frames, fragments out of order, oversized or
     fragmented control frames, invalid close codes;
   - 1007: invalid UTF-8;
-  - 1008: a message too slow, or in too many fragments;
+  - 1008: a message too slow;
   - 1009: a message over the limit.
 - **Closing:** a peer's close is echoed. When the handler returns, the core
   sends a close (1000, or 1011 after a failure), waits up to 2 s for the
@@ -612,14 +612,15 @@ nothing different: messages arrive decoded and are coded as they're sent.
 - `tests/ws/ws_interop.py` (`WS_INTEROP_PYTHON=... pixi run ws-check`):
   the `websockets` library's client, at its defaults and at every window
   size it can ask for.
-- `pixi run ws-autobahn`: the Autobahn testsuite's 517 cases (2026-11-04).
+- `pixi run ws-autobahn`: the Autobahn testsuite's 517 cases (2026-11-19):
+  510 OK, 4 NON-STRICT, 3 INFORMATIONAL, none FAILED.
   - 12 and 13 (permessage-deflate, 216 cases): all OK.
-  - 1 to 10 (301 cases), the same as before compression: 288 OK, 4
-    NON-STRICT and 3 INFORMATIONAL, 6 FAILED. NON-STRICT is 6.4.1-4:
-    invalid UTF-8 is found once the message is whole, not fragment by
-    fragment. INFORMATIONAL is 7.1.6 and 7.13.1-2, close codes the server
-    may choose. FAILED is 9.3.1-3 and 9.4.1-3: 4 MiB in fragments of 64 to
-    1024 bytes, past the 4096-fragment limit (1008).
+  - 1 to 10 (301 cases): 294 OK. NON-STRICT is 6.4.1-4: invalid UTF-8 is
+    found once the message is whole, not fragment by fragment.
+    INFORMATIONAL is 7.1.6 and 7.13.1-2, close codes the server may
+    choose. (9.3.1-3 and 9.4.1-3, 4 MiB in fragments of 64 to 1024 bytes,
+    failed while a message was held to 4096 fragments; its size and its
+    timeout bound it now.)
   - In the 117 cases where the server fails the connection (1002, 1007),
     Autobahn marks the close FAILED BY CLIENT. The server then waits for
     the client to close TCP, and Autobahn would rather it closed first.
