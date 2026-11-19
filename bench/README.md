@@ -3325,3 +3325,118 @@ are level with their leaders to within what this box can tell (baseline, unary-g
 unary-grpc-tls, limited-conn, echo-ws-limited, baseline-h3, latency-500k-8cpu), and
 two are behind: echo-ws by 2 to 3%, and latency-1m by 3 to 4%, which is 2.4 to 4.6%
 more CPU a request and the latency that follows it.
+
+## A second machine, and a day of features against the build before them (2026-11-19)
+
+The hill-climb stopped at `e50c8e3`. Since then: the six features agreed for
+1.0 and the application that uses them, an HTTP/2 client, HTTP/2 upstreams in
+the proxy, a gRPC client, Redis transactions, and three fixes in the servers
+(a stream's one waiting task on HTTP/2 and HTTP/3, a cancelled HTTP/3 request,
+a body read by another task). None of it was meant to change what a request
+costs. This is the check that it didn't, at `af714df`.
+
+The machine is not the bench box: a Ryzen 7 9800X3D (8 cores, 16 threads) under
+WSL2, kernel 6.18. HttpArena at `558df6d` with the server on CPUs 0-7 (four
+cores and their siblings) and the load generators in Docker on 8-15, the host
+tuned by hand as the harness would (`lo` at MTU 1500). The entry validates 122
+of 122 at both commits. The leaders weren't run again; against them this
+machine's standings are the night before's (19 ahead, 3 level, 5 behind), and
+the box's remain the ones to quote.
+
+**The repository's own set** (`hello_server`, HTTP/1.1 at 1 to 16 workers,
+pipelined, a connection a request, HTTP/2 with one and ten streams; two rounds
+each side): 15 runs, median 0.0%, every one within 1% except 16 workers on 8
+cores (+4%, the load generator sharing them).
+
+**All 27 profiles, two runs each side.** The two runs at `e50c8e3` are a night
+apart from the two at `af714df`.
+
+| Profile | Connections | `e50c8e3`, two runs | `af714df`, two runs | Change of the means |
+|---|---|---|---|---|
+| baseline | 4096 | 1.22M, 1.22M | 1.22M, 1.22M | +0.1% |
+| pipelined | 4096 | 8.28M, 8.24M | 8.35M, 8.26M | +0.6% |
+| limited-conn | 4096 | 585k, 580k | 592k, 589k | +1.5% |
+| json-comp | 4096 | 240k, 240k | 241k, 240k | +0.2% |
+| json-comp | 16384 | 233k, 231k | 229k, 228k | -1.4% |
+| json-tls | 4096 | 396k, 395k | 393k, 389k | -1.2% |
+| 8gbit | 512 | 46.97, 48.18 us a request | 49.31, 49.71 us a request | CPU +4.1% |
+| static-tls | 1024 | 243k, 255k | 250k, 250k | +0.3% |
+| async-db | 1024 | 115k, 117k | 113k, 112k | -3.4% |
+| fortunes | 1024 | 109k, 108k | 107k, 109k | -0.2% |
+| baseline-h2 | 256 | 7.63M, 7.66M | 7.53M, 7.50M | -1.7% |
+| baseline-h2 | 1024 | 7.22M, 7.14M | 7.02M, 7.11M | -1.6% |
+| static-h2 | 256 | 1.18M, 1.17M | 1.19M, 1.18M | +0.6% |
+| static-h2 | 1024 | 1.03M, 994k | 1.01M, 1.02M | +0.5% |
+| baseline-h2c | 256 | 8.37M, 8.47M | 8.23M, 8.22M | -2.3% |
+| baseline-h2c | 1024 | 8.06M, 8.08M | 7.96M, 7.99M | -1.2% |
+| baseline-h2c | 4096 | 7.42M, 7.16M | 7.02M, 6.93M | -4.3% |
+| json-h2c | 1024 | 2.72M, 2.68M | 2.78M, 2.76M | +2.7% |
+| json-h2c | 4096 | 2.50M, 2.51M | 2.57M, 2.56M | +2.6% |
+| baseline-h3 | 64 | 2.25M, 2.23M | 2.23M, 2.23M | -0.5% |
+| static-h3 | 64 | 458k, 458k | 467k, 469k | +2.2% |
+| gateway-64 | 512 | 53k, 51k | 51k, 52k | -0.7% |
+| gateway-64 | 1024 | 44k, 44k | 44k, 45k | +1.5% |
+| gateway-h3 | 64 | 47k, 47k | 48k, 48k | +1.2% |
+| gateway-h3 | 256 | 49k, 49k | 49k, 49k | -0.2% |
+| production-stack | 256 | 35k, 35k | 35k, 34k | -1.1% |
+| production-stack | 1024 | 26k, 26k | 25k, 26k | -0.3% |
+| unary-grpc | 256 | 4.13M, 4.10M | 4.04M, 4.08M | -1.4% |
+| unary-grpc | 1024 | 3.85M, 3.86M | 3.86M, 3.87M | +0.3% |
+| unary-grpc-tls | 256 | 3.92M, 3.87M | 3.86M, 3.85M | -1.1% |
+| unary-grpc-tls | 1024 | 3.67M, 3.69M | 3.62M, 3.62M | -1.5% |
+| echo-ws | 512 | 1.34M, 1.34M | 1.33M, 1.33M | -0.5% |
+| echo-ws | 4096 | 1.28M, 1.27M | 1.27M, 1.27M | -0.5% |
+| echo-ws | 16384 | 940k, 923k | 919k, 931k | -0.6% |
+| echo-ws-pipeline | 512 | 18.15M, 18.06M | 17.78M, 17.93M | -1.4% |
+| echo-ws-pipeline | 4096 | 17.96M, 18.10M | 17.83M, 18.01M | -0.6% |
+| echo-ws-pipeline | 16384 | 12.58M, 14.82M | 12.35M, 12.44M | -9.5% |
+| echo-ws-limited | 512 | 558k, 583k | 560k, 566k | -1.3% |
+| echo-ws-limited | 4096 | 601k, 575k | 581k, 585k | -0.8% |
+| latency-1m | 1024 | 7.12, 7.05 us a request | 7.13, 7.13 us a request | CPU +0.6% |
+| latency-10k | 1024 | 46.87, 47.17 us a request | 46.48, 46.85 us a request | CPU -0.8% |
+| latency-500k-8cpu | 1024 | 10.77, 10.86 us a request | 10.78, 10.81 us a request | CPU -0.2% |
+| async | 32000 | 514k, 514k | 512k, 511k | -0.4% |
+
+39 rate settings: median -0.5%, 32 of them within 2%. The widest, echo-ws-pipeline
+at 16,384 connections, is one run of the old build that came in at 14.8M beside
+three at 12.4 to 12.6M. Server CPU a request is where it was (baseline 5.5 us,
+baseline-h2c 0.56 to 0.59 us, unary-grpc 1.0 us, async 13.4 to 14.1 us).
+
+**What moved, run turn about.** A night between the runs is not a comparison,
+so the settings that looked lower were run again, old build then new, twice:
+
+| Profile | Connections | `e50c8e3` | `af714df` |
+|---|---|---|---|
+| async-db | 1024 | 119.5k, 120.3k | 120.8k, 119.0k |
+| json-tls | 4096 | 400k, 393k | 396k, 402k |
+| unary-grpc-tls | 256 | 3.85M, 3.87M | 3.87M, 3.87M |
+| unary-grpc-tls | 1024 | 3.65M, 3.66M | 3.65M, 3.63M |
+| baseline-h2 | 256 | 7.54M, 7.56M | 7.47M, 7.52M |
+| baseline-h2 | 1024 | 7.17M, 7.15M | 7.10M, 7.17M |
+| baseline-h2c | 256 | 8.28M, 8.24M | 8.28M, 8.22M |
+| baseline-h2c | 1024 | 8.07M, 8.10M | 7.95M, 8.01M |
+| baseline-h2c | 4096 | 7.18M, 7.13M | 7.02M, 6.79M |
+
+async-db's 3% was the night, not the code (both builds gave 120k, where the
+old one had given 115k and 117k). One setting was lower both times.
+
+### A flag in the wrong place
+
+baseline-h2c at 4,096 connections: 3% lower over five runs each (7.08M against
+6.86M). The only change on that path since `e50c8e3` is one `Bool` in the
+connection's record (`settled`, for a gRPC call answered at its deadline), put
+among the other flags, where it moved the fields after them. An HTTP/2 stream
+has such a record too, so 4,096 connections of streams is where a record's
+layout shows. With the flag at the record's end, and every older field back
+where it was:
+
+| baseline-h2c | 256 connections | 1024 | 4096 |
+|---|---|---|---|
+| `e50c8e3` (five runs) | 8.28M | 8.05M | 7.08M (6.90 to 7.25) |
+| `af714df` (five) | 8.22M | 8.01M | 6.86M (6.76 to 7.02) |
+| the flag last (three, turn about with the other two) | 8.25M | 8.01M | 7.06M (6.95 to 7.12) |
+
+In each of the three rounds the build with the flag last was ahead of the one
+without, by 1.2 to 5.3%. A field added to a record that every connection has
+goes at its end unless it is measured elsewhere.
+

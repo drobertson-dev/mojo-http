@@ -687,9 +687,6 @@ struct Conn(Movable):
     """The response is abandoned (`Response.abort`): when the handler
     returns, nothing is sent and the connection (an HTTP/2 stream) is
     reset."""
-    var settled: Bool
-    """The response stands as it is (`Response.settle`), whatever its
-    async handler returns."""
     var after_write: Bool
     """The request ends only once its response is written
     (`request_ends_after_write`): it isn't coalesced with a pipelined
@@ -728,6 +725,11 @@ struct Conn(Movable):
     var zlevel: Int
     var zcrc: UInt32
     var zsize: Int
+    var settled: Bool
+    """The response stands as it is (`Response.settle`), whatever its
+    async handler returns. (Last on purpose: among the flags above it moved
+    the fields after them, and baseline-h2c at 4,096 connections lost 3%:
+    bench/README.md, 2026-11-19.)"""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
