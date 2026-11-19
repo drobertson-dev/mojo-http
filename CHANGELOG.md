@@ -210,6 +210,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - Pub/sub: `subscribe`, `psubscribe` (a `Subscription` with its own
   connection, awaited message by message, subscribing again after a lost
   connection) and `publish`.
+- Transactions: `redis.multi()`, `add`, and `exec`, which sends `MULTI`,
+  the commands and `EXEC` as one piece; `watch` for optimistic locking, on
+  a connection set aside for the transaction, with `ERR_REDIS_CHANGED`
+  when a watched key changed and nothing ran.
 - `mojo_http.cache.MemoryCache`: a process-wide cache with a time to
   live, shared by every worker.
 

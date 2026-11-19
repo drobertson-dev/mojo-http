@@ -45,8 +45,32 @@ meanwhile are lost; it subscribes again on a new one, at most once a
 second), ERR_CLOSED once closed. `publish` is PUBLISH on the pool. A
 subscription is its worker's: `next` from another worker fails.
 
-Not done yet: RESP3, MULTI across commands (the connections are shared),
-cluster and sentinel.
+Transactions: `redis.multi()` gives a `RedisTransaction`. `add` queues a
+command in it (nothing is sent), and `__await tx.exec()` sends MULTI, the
+commands and EXEC as one piece, so nothing of anyone else's comes between
+them even on a shared connection; its reply is the array of the
+commands' replies (one that failed while running is an error element:
+Redis runs the rest). A command Redis refuses to queue fails the whole
+EXEC (ERR_REDIS, with Redis's reason), and nothing runs.
+
+    var tx = redis.multi()
+    _ = __await tx.watch("stock:7")                    # optional
+    var got = __await tx.run(Cmd("GET").arg("stock:7"))  # read what was watched
+    tx.add(Cmd("DECR").arg("stock:7"))
+    var done = __await tx.exec()   # ERR_REDIS_CHANGED: stock:7 changed, nothing ran
+
+`watch` is optimistic locking, and from the first one the transaction has
+a connection of its own (WATCH is the connection's): `run` reads on it,
+and `exec` fails with ERR_REDIS_CHANGED, nothing run, if a watched key
+changed since. Such connections are apart from the pool, kept for the
+next transaction, at most `max_conns` held at once on a worker (a
+`watch` past that waits its turn, within its deadline). A transaction
+dropped, or `discard()`ed, before `exec` runs nothing, and its watches
+are forgotten (UNWATCH). If its connection is lost before EXEC went out,
+nothing ran; after, it may have (ERR_REDIS_LOST). A transaction is its
+worker's.
+
+Not done yet: RESP3, cluster and sentinel.
 """
 
 from std.atomic import Atomic, Ordering
@@ -101,6 +125,8 @@ comptime ERR_REDIS_LIMIT = 7604
 """A reply larger than `max_reply`."""
 comptime ERR_REDIS_CONNECT = 7605
 """The server couldn't be reached."""
+comptime ERR_REDIS_CHANGED = 7606
+"""A key the transaction watched changed before its EXEC: nothing ran."""
 
 comptime DEFAULT_DEADLINE_NS = 30_000_000_000
 comptime SUB_MAX_PENDING = 10_000
@@ -316,6 +342,13 @@ struct _Worker(Movable):
     var draining: Bool
     var watcher: RawTask
     var holders: Int
+    var spares: List[Int]
+    """Connections transactions have had, idle until the next needs one:
+    never the pool's."""
+    var leased: Int
+    """Connections transactions hold now."""
+    var tx_waiters: List[Int]
+    """Transactions waiting for a connection, the oldest first."""
 
     def __init__(out self, shared: Int, executor: Int):
         self.shared = shared
@@ -328,6 +361,9 @@ struct _Worker(Movable):
         self.draining = False
         self.watcher = RawTask(0, 0)
         self.holders = 0
+        self.spares = List[Int]()
+        self.leased = 0
+        self.tx_waiters = List[Int]()
 
 
 comptime _WorkerPtr = Pointer[_Worker, MutUntrackedOrigin]
@@ -386,6 +422,8 @@ def _watch_end(worker: Int, code: Int):
         w[].draining = True
     for i in range(len(w[].conns)):
         _wake_driver(w[].conns[i])
+    for i in range(len(w[].spares)):
+        _wake_driver(w[].spares[i])
     _worker_unhold(worker)
 
 
@@ -415,12 +453,20 @@ struct _Call(Movable):
     var code: Int
     var message: String
     var reply: Reply
+    var skip: Int
+    """Replies that come before its own: a transaction's MULTI and the
+    QUEUED of each of its commands, before its EXEC's."""
+    var pinned: Bool
+    """A watching transaction's: it runs on the connection it was queued
+    on or not at all (never moved to another when that one dies)."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
         self.conn = 0
         self.msg = List[UInt8]()
         self.ctl = False
+        self.skip = 0
+        self.pinned = False
         self.deadline = deadline
         self.waiter = WaitToken(0, 0, 0)
         self.state = _Q_DONE
@@ -601,6 +647,8 @@ struct _Conn(Movable):
     """The connection's TLS session (`rediss://`), or 0."""
     var sub: Int
     """A subscription's (its `_Sub`), outside the pool; 0 for the pool's."""
+    var tx: Int
+    """The transaction that holds it now (its `_Tx`), or 0."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -624,6 +672,7 @@ struct _Conn(Movable):
         self.counted_connecting = True
         self.tls = 0
         self.sub = 0
+        self.tx = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -652,9 +701,10 @@ def _ctl_call(w_addr: Int, cmd: Cmd) -> Int:
     return addr
 
 
-def _conn_new(w_addr: Int, sub: Int = 0) -> Int:
-    """A connection for the pool, or for subscription `sub` (not in the
-    pool's list, so commands never go to it)."""
+def _conn_new(w_addr: Int, sub: Int = 0, apart: Bool = False) -> Int:
+    """A connection for the pool, or for subscription `sub`, or `apart` for
+    a transaction (those two not in the pool's list, so commands never go
+    to them)."""
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
@@ -691,6 +741,8 @@ def _conn_new(w_addr: Int, sub: Int = 0) -> Int:
         _call(Int(mem))[].msg = _SubPtr(unsafe_from_address=sub)[].cmd.copy()
         w[].holders += 1
         c[].queue.append(Int(mem))
+    elif apart:
+        c[].counted_connecting = False
     else:
         w[].conns.append(addr)
         w[].connecting += 1
@@ -740,6 +792,11 @@ def _remove_conn(c: _ConnPtr, addr: Int):
             w[].conns[i] = w[].conns[len(w[].conns) - 1]
             _ = w[].conns.pop()
             break
+    for i in range(len(w[].spares)):
+        if w[].spares[i] == addr:
+            w[].spares[i] = w[].spares[len(w[].spares) - 1]
+            _ = w[].spares.pop()
+            break
     if c[].counted_connecting:
         w[].connecting -= 1
         c[].counted_connecting = False
@@ -780,11 +837,17 @@ def _die(addr: Int, code: Int, var message: String):
             _deliver(qa)
         elif q[].state == _Q_ABANDONED:
             _call_free(qa)
-        elif (c[].was_ready or others) and not w[].closed and code != ERR_CANCELLED and code != ERR_REDIS_AUTH:
+        elif (
+            not q[].pinned and (c[].was_ready or others) and not w[].closed and code != ERR_CANCELLED and code != ERR_REDIS_AUTH
+        ):
             _route(c[].worker, qa, addr)
         else:
             q[].fail(code, message.copy())
             _deliver(qa)
+    if c[].tx != 0:
+        var tx = c[].tx
+        c[].tx = 0
+        _tx_lost(tx, code, message)
 
 
 # ---------------------------------------------------------------- the driver
@@ -880,7 +943,9 @@ def _idle_end(c: _ConnPtr) -> Bool:
     var w = _worker(c[].worker)
     if c[].sub != 0 and _SubPtr(unsafe_from_address=c[].sub)[].closed:
         return True  # its subscription was closed: no UNSUBSCRIBE needed, it just goes
-    return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or w[].draining)
+    # A transaction between its WATCH and its EXEC keeps its connection
+    # through a graceful stop (not through `close()`).
+    return c[].state == _C_READY and len(c[].queue) == 0 and (w[].closed or (w[].draining and c[].tx == 0))
 
 
 def _encode(c: _ConnPtr):
@@ -1027,6 +1092,10 @@ def _recv_failed(addr: Int, n: Int) -> Int:
     return -1
 
 
+def _is_error(p: Int) -> Bool:
+    return Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] == 45  # '-'
+
+
 def _process(addr: Int) -> Bool:
     """Each whole reply goes to the command at the head of the queue."""
     var c = _conn(addr)
@@ -1051,10 +1120,18 @@ def _process(addr: Int) -> Bool:
             _die(addr, ERR_REDIS_PROTOCOL, "a reply nothing asked for")
             return False
         var qa = c[].queue[0]
+        var q = _call(qa)
+        if q[].skip > 0:
+            # A transaction's MULTI, or a command of its queued: what Redis
+            # refused to queue is why its EXEC will fail.
+            q[].skip -= 1
+            c[].in_start += k
+            if _is_error(p) and q[].message.byte_length() == 0:
+                q[].message = String(Reply.parse(p, k).text())
+            continue
         _ = c[].queue.pop(0)
         c[].sent -= 1
         c[].in_start += k
-        var q = _call(qa)
         if q[].ctl:
             var bad = Reply.parse(p, k)
             var failed = bad.kind() == R_ERROR
@@ -1069,7 +1146,13 @@ def _process(addr: Int) -> Bool:
             continue
         q[].reply = Reply.parse(p, k)
         if q[].reply.kind() == R_ERROR:
-            q[].fail(ERR_REDIS, String(q[].reply.text()))
+            var why = String(q[].reply.text())
+            if q[].message.byte_length() > 0:
+                why = String(why, " (", q[].message, ")")
+            q[].message = String()
+            q[].fail(ERR_REDIS, why^)
+        else:
+            q[].message = String()
         _deliver(qa)
     return True
 
@@ -1240,6 +1323,9 @@ struct Redis(ImplicitlyCopyable):
             raw_cancel(w[].watcher)
         for i in range(len(w[].conns)):
             _wake_driver(w[].conns[i])
+        for i in range(len(w[].spares)):
+            _wake_driver(w[].spares[i])
+        _tx_refuse_waiting(w_addr)
 
     def connections(self) -> Int:
         var w_addr = _slot(self._shared)
@@ -1274,6 +1360,11 @@ struct Redis(ImplicitlyCopyable):
         var code = __await _CallWait(q)
         return _call_finish(q, code)
 
+    def multi(self) -> RedisTransaction:
+        """A transaction (module docs): `add` its commands, `exec` runs them
+        as one; `watch` first for optimistic locking."""
+        return RedisTransaction(_tx_new(self._shared))
+
     def subscribe(self, channels: List[String], max_pending: Int = SUB_MAX_PENDING) -> Subscription:
         """SUBSCRIBE to `channels`, on a connection of the subscription's
         own (module docs); `ok()` is False outside a task or once closed."""
@@ -1301,6 +1392,422 @@ struct Redis(ImplicitlyCopyable):
         var q = _call_del(self._shared, key, deadline_ns)
         var code = __await _CallWait(q)
         return _call_finish(q, code)
+
+
+# ------------------------------------------------------------- transactions
+
+
+struct _Tx(Movable):
+    """A transaction: its commands until EXEC, and, once it watches, its
+    hold on a connection of its own."""
+
+    var worker: Int
+    var conn: Int
+    """Its connection: 0 until one is set aside, and again once that has
+    gone back to the spares or been lost."""
+    var pending: List[Int]
+    """Its commands, until there is a connection to queue them on."""
+    var asked: Bool
+    """A connection has been asked for (it has one, or waits its turn)."""
+    var block: List[UInt8]
+    """The commands `add`ed, encoded."""
+    var count: Int
+    var over: Bool
+    """EXEC has been queued, or it was discarded: no more commands."""
+    var lost: Bool
+    var code: Int
+    var message: String
+    """Why it can't go on: its connection lost, or the client closed."""
+
+    def __init__(out self, worker: Int):
+        self.worker = worker
+        self.conn = 0
+        self.pending = List[Int]()
+        self.asked = False
+        self.block = List[UInt8]()
+        self.count = 0
+        self.over = False
+        self.lost = False
+        self.code = 0
+        self.message = String()
+
+
+comptime _TxPtr = Pointer[_Tx, MutUntrackedOrigin]
+
+
+def _tx(addr: Int) -> _TxPtr:
+    return _TxPtr(unsafe_from_address=addr)
+
+
+@no_inline
+def _tx_new(shared: Int) -> Int:
+    """A transaction's record (never 0)."""
+    var mem = unsafe_alloc[_Tx](1)
+    mem.unsafe_write(_Tx(0))
+    var addr = Int(mem)
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed:
+        _tx(addr)[].lost = True
+        _tx(addr)[].code = ERR_CLOSED
+        _tx(addr)[].message = String("the Redis client is closed")
+        return addr
+    _tx(addr)[].worker = w_addr
+    _worker(w_addr)[].holders += 1
+    return addr
+
+
+def _tx_grant(tx: Int):
+    """Set a connection aside for the transaction: a spare, else a new one.
+    Past the worker's cap it waits for another transaction's end."""
+    var t = _tx(tx)
+    var w_addr = t[].worker
+    var w = _worker(w_addr)
+    t[].asked = True
+    if w[].leased >= w[].max_conns:
+        w[].tx_waiters.append(tx)
+        return
+    var target: Int
+    if len(w[].spares) > 0:
+        target = w[].spares.pop()
+    else:
+        target = _conn_new(w_addr, 0, True)
+    var c = _conn(target)
+    c[].tx = tx
+    w[].leased += 1
+    t[].conn = target
+    for i in range(len(t[].pending)):
+        var qa = t[].pending[i]
+        _call(qa)[].conn = target
+        c[].queue.append(qa)
+    t[].pending.clear()
+    _wake_driver(target)
+    if t[].over:
+        _tx_return(tx)  # its EXEC is queued: what comes next there comes after it
+
+
+def _tx_serve(w_addr: Int):
+    """A transaction let go of its connection: the next ones waiting."""
+    var w = _worker(w_addr)
+    while len(w[].tx_waiters) > 0 and w[].leased < w[].max_conns:
+        var tx = w[].tx_waiters.pop(0)
+        _tx_grant(tx)
+
+
+def _tx_return(tx: Int):
+    """The transaction's connection, to the spares: its EXEC or UNWATCH is
+    queued there, and Redis answers in order, so the next transaction's
+    commands come after it."""
+    var t = _tx(tx)
+    var a = t[].conn
+    var w_addr = t[].worker
+    var w = _worker(w_addr)
+    t[].conn = 0
+    _conn(a)[].tx = 0
+    w[].leased -= 1
+    w[].spares.append(a)
+    _wake_driver(a)  # a closed or draining client's idle connection ends
+    _tx_serve(w_addr)
+
+
+def _tx_lost(tx: Int, code: Int, message: String):
+    """The transaction's connection died (`_die`, which has failed what it
+    had there): Redis has forgotten its watches."""
+    var t = _tx(tx)
+    var w_addr = t[].worker
+    t[].conn = 0
+    t[].lost = True
+    if t[].code == 0:
+        t[].code = code
+        t[].message = message.copy()
+    _worker(w_addr)[].leased -= 1
+    _tx_serve(w_addr)
+
+
+def _tx_refuse_waiting(w_addr: Int):
+    """The client closed: the transactions still waiting for a connection
+    fail."""
+    var w = _worker(w_addr)
+    if len(w[].tx_waiters) == 0:
+        return
+    w[].holders += 1  # the last command freed mustn't take the worker with it
+    var waiting = List[Int]()
+    swap(waiting, w[].tx_waiters)
+    for i in range(len(waiting)):
+        var t = _tx(waiting[i])
+        t[].lost = True
+        t[].asked = False
+        t[].code = ERR_CLOSED
+        t[].message = String("the Redis client is closed")
+        var pending = List[Int]()
+        swap(pending, t[].pending)
+        for k in range(len(pending)):
+            var qa = pending[k]
+            if _call(qa)[].state == _Q_ABANDONED:
+                _call_free(qa)
+            else:
+                _call(qa)[].fail(ERR_CLOSED, "the Redis client is closed")
+                _deliver(qa)
+    _worker_unhold(w_addr)
+
+
+def _tx_release(tx: Int):
+    """Let go of whatever the transaction holds, short of its EXEC: its
+    watches forgotten (an UNWATCH nobody waits for) and the connection to
+    the spares, or its place in the line given up."""
+    var t = _tx(tx)
+    var w_addr = t[].worker
+    if w_addr == 0:
+        return
+    var w = _worker(w_addr)
+    if t[].conn != 0:
+        var mem = unsafe_alloc[_Call](1)
+        mem.unsafe_write(_Call(w_addr, -1))
+        var qa = Int(mem)
+        w[].holders += 1
+        _call(qa)[].state = _Q_ABANDONED
+        _call(qa)[].pinned = True
+        _call(qa)[].conn = t[].conn
+        Cmd("UNWATCH").encode(_call(qa)[].msg)
+        _conn(t[].conn)[].queue.append(qa)
+        _tx_return(tx)
+        return
+    if t[].asked and not t[].lost:
+        for i in range(len(w[].tx_waiters)):
+            if w[].tx_waiters[i] == tx:
+                _ = w[].tx_waiters.pop(i)
+                break
+        t[].asked = False
+    # Nobody waits for what it had queued: its owner is the one letting go.
+    for i in range(len(t[].pending)):
+        _call_free(t[].pending[i])
+    t[].pending.clear()
+
+
+@no_inline
+def _tx_discard(tx: Int):
+    var t = _tx(tx)
+    t[].block = List[UInt8]()
+    t[].count = 0
+    if t[].over:
+        return
+    t[].over = True
+    _tx_release(tx)
+
+
+@no_inline
+def _tx_drop(tx: Int):
+    """The transaction's owner let go of it."""
+    if tx == 0:
+        return
+    var t = _tx(tx)
+    if not t[].over:
+        _tx_release(tx)
+    else:
+        # Its EXEC may still wait for a connection (given up on, then).
+        var w_addr = t[].worker
+        if w_addr != 0 and t[].asked and t[].conn == 0 and not t[].lost:
+            var w = _worker(w_addr)
+            for i in range(len(w[].tx_waiters)):
+                if w[].tx_waiters[i] == tx:
+                    _ = w[].tx_waiters.pop(i)
+                    break
+            for i in range(len(t[].pending)):
+                _call_free(t[].pending[i])
+            t[].pending.clear()
+    var worker = t[].worker
+    t.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[_Tx].single()))
+    if worker != 0:
+        _worker_unhold(worker)
+
+
+@no_inline
+def _tx_add(tx: Int, cmd: Cmd):
+    var t = _tx(tx)
+    if t[].over:
+        return
+    cmd.encode(t[].block)
+    t[].count += 1
+
+
+def _tx_admit(tx: Int, deadline_ns: Int) -> Int:
+    """A command of the transaction's (never 0): failed already if the
+    transaction can't take it."""
+    var mem = unsafe_alloc[_Call](1)
+    mem.unsafe_write(_Call(0, -1))
+    var addr = Int(mem)
+    var q = _call(addr)
+    var t = _tx(tx)
+    var ex = current_executor()
+    if Int(ex) == 0:
+        q[].fail(ERR_CLOSED, "a Redis command runs in a task, on a worker")
+        return addr
+    var now = ex[].now()
+    q[].deadline = now + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    if q[].deadline <= now:
+        q[].fail(ERR_TIMED_OUT, "the command's deadline passed")
+        return addr
+    if t[].lost:
+        if t[].code == ERR_CLOSED:
+            q[].fail(ERR_CLOSED, t[].message.copy())
+        else:
+            q[].fail(ERR_REDIS_LOST, String("the transaction's connection was lost; nothing it queued ran (", t[].message, ")"))
+        return addr
+    if t[].worker == 0 or _worker(t[].worker)[].closed:
+        q[].fail(ERR_CLOSED, "the Redis client is closed")
+        return addr
+    if _worker(t[].worker)[].executor != Int(ex):
+        q[].fail(ERR_CLOSED, "a transaction is used on the worker that began it")
+        return addr
+    if t[].over:
+        q[].fail(ERR_CLOSED, "the transaction is over")
+        return addr
+    q[].worker = t[].worker
+    _worker(t[].worker)[].holders += 1
+    return addr
+
+
+def _tx_queue(tx: Int, q_addr: Int):
+    """The command onto the transaction's connection (or held until it has
+    one)."""
+    var t = _tx(tx)
+    var q = _call(q_addr)
+    q[].state = _Q_QUEUED
+    q[].pinned = True
+    if t[].conn != 0:
+        q[].conn = t[].conn
+        _conn(t[].conn)[].queue.append(q_addr)
+        _wake_driver(t[].conn)
+        return
+    t[].pending.append(q_addr)
+    if not t[].asked:
+        _tx_grant(tx)
+
+
+@no_inline
+def _tx_call(tx: Int, cmd: Cmd, deadline_ns: Int, watch: Bool) -> Int:
+    """A command run now: on the transaction's connection if it has one (a
+    WATCH gets it one), else on the pool."""
+    var qa = _tx_admit(tx, deadline_ns)
+    var q = _call(qa)
+    if q[].code != 0:
+        return qa
+    var t = _tx(tx)
+    cmd.encode(q[].msg)
+    if watch or t[].asked:
+        _tx_queue(tx, qa)
+    else:
+        q[].state = _Q_QUEUED
+        _route(t[].worker, qa, 0)
+    return qa
+
+
+@no_inline
+def _tx_watch(tx: Int, key: StringSpan, deadline_ns: Int) -> Int:
+    return _tx_call(tx, Cmd("WATCH").arg(key), deadline_ns, True)
+
+
+@no_inline
+def _tx_watch_all(tx: Int, keys: List[String], deadline_ns: Int) -> Int:
+    var cmd = Cmd("WATCH")
+    for i in range(len(keys)):
+        cmd = cmd^.arg(keys[i])
+    return _tx_call(tx, cmd, deadline_ns, True)
+
+
+@no_inline
+def _tx_exec(tx: Int, deadline_ns: Int) -> Int:
+    """MULTI, the commands and EXEC as one command of many replies: one
+    piece on the wire, and one piece if its connection dies unsent."""
+    var qa = _tx_admit(tx, deadline_ns)
+    var q = _call(qa)
+    if q[].code != 0:
+        return qa
+    var t = _tx(tx)
+    Cmd("MULTI").encode(q[].msg)
+    q[].msg.extend(Span(t[].block))
+    Cmd("EXEC").encode(q[].msg)
+    q[].skip = t[].count + 1
+    t[].block = List[UInt8]()
+    t[].over = True
+    if t[].asked:
+        _tx_queue(tx, qa)
+        if t[].conn != 0:
+            _tx_return(tx)
+    else:
+        q[].state = _Q_QUEUED
+        _route(t[].worker, qa, 0)
+    return qa
+
+
+@no_inline
+def _exec_finish(addr: Int, code: Int) -> TaskOutcome[Reply]:
+    """EXEC's outcome: nil is a watched key that changed."""
+    if code == 0 and _call(addr)[].code == 0 and _call(addr)[].reply.is_nil():
+        _call_free(addr)
+        return TaskOutcome[Reply].failed(ERR_REDIS_CHANGED, "a watched key changed: nothing ran")
+    return _call_finish(addr, code)
+
+
+struct RedisTransaction(Movable):
+    """A transaction (`Redis.multi`, module docs), on the worker that made
+    it. Dropped before `exec`, it runs nothing."""
+
+    var _tx: Int
+
+    def __init__(out self, tx: Int):
+        self._tx = tx
+
+    def __deinit__(deinit self):
+        _tx_drop(self._tx)
+
+    def add(self, cmd: Cmd):
+        """Queue `cmd` for `exec`: nothing is sent, and its reply is an
+        element of EXEC's. Ignored once the transaction is over."""
+        _tx_add(self._tx, cmd)
+
+    def queued(self) -> Int:
+        """Commands `add`ed and not yet run."""
+        return _tx(self._tx)[].count if not _tx(self._tx)[].over else 0
+
+    @always_inline
+    __async def watch(self, key: StringSpan, deadline_ns: Int = -1) -> TaskOutcome[Reply]:
+        """WATCH `key`: `exec` runs nothing (ERR_REDIS_CHANGED) if it has
+        changed by then. From here the transaction has a connection of its
+        own; the wait for one is within the deadline."""
+        var q = _tx_watch(self._tx, key, deadline_ns)
+        var code = __await _CallWait(q)
+        return _call_finish(q, code)
+
+    @always_inline
+    __async def watch(self, keys: List[String], deadline_ns: Int = -1) -> TaskOutcome[Reply]:
+        var q = _tx_watch_all(self._tx, keys, deadline_ns)
+        var code = __await _CallWait(q)
+        return _call_finish(q, code)
+
+    @always_inline
+    __async def run(self, cmd: Cmd, deadline_ns: Int = -1) -> TaskOutcome[Reply]:
+        """Run `cmd` now, outside the transaction: on its connection once
+        it watches (so what was watched can be read there), else on the
+        pool."""
+        var q = _tx_call(self._tx, cmd, deadline_ns, False)
+        var code = __await _CallWait(q)
+        return _call_finish(q, code)
+
+    @always_inline
+    __async def exec(self, deadline_ns: Int = -1) -> TaskOutcome[Reply]:
+        """Run what was `add`ed, as one: the array of the commands'
+        replies, in order. Failed with ERR_REDIS_CHANGED if a watched key
+        changed, with ERR_REDIS if Redis refused to queue a command;
+        nothing ran in either case. The transaction is over afterwards."""
+        var q = _tx_exec(self._tx, deadline_ns)
+        var code = __await _CallWait(q)
+        return _exec_finish(q, code)
+
+    def discard(self):
+        """Run nothing: what was `add`ed is dropped, the watches forgotten,
+        the connection let go."""
+        _tx_discard(self._tx)
 
 
 # ---------------------------------------------------------------- pub/sub

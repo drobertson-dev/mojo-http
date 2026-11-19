@@ -138,7 +138,8 @@ it as one, failures, cancellations and concurrency included.
   Buffers codec and bindings generated from `.proto` files.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256,
   pipelined and interactive transactions and LISTEN/NOTIFY for
-  PostgreSQL; pub/sub for Redis; TLS to both), a process-wide cache,
+  PostgreSQL; pub/sub and `MULTI`/`WATCH` transactions for Redis; TLS to
+  both), a process-wide cache,
   messages between workers, and a reverse proxy to HTTP/1.1 upstreams,
   plain or HTTPS, one or a balanced group, that passes long bodies,
   event streams and WebSockets through as they come.

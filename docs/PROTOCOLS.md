@@ -901,8 +901,24 @@ what's queued on each.
   handle closes its connection. `publish(channel, message)` is PUBLISH on
   the pool.
 
-**Not implemented:** RESP3, `MULTI` across commands (the connections are
-shared), cluster and sentinel.
+- **Transactions:** `redis.multi()` gives a `RedisTransaction`: `add`
+  queues a command in it, and `__await tx.exec()` sends `MULTI`, the
+  commands and `EXEC` as one piece (nothing of another task's comes
+  between them, even on a shared connection) and gives the array of
+  their replies. A command that fails while running is an error element,
+  and the rest run, as Redis does it; one Redis refuses to queue fails
+  the `EXEC` (`ERR_REDIS`, with both reasons) and nothing runs.
+  `__await tx.watch(key)` is optimistic locking: from the first one the
+  transaction has a connection of its own (apart from the pool, kept
+  for the next, at most `max_conns` held at once on a worker; a `watch`
+  past that waits its turn, within its deadline), `tx.run(cmd)` reads on
+  it, and `exec` fails with `ERR_REDIS_CHANGED`, nothing run, if a
+  watched key changed. Dropped or `discard()`ed before `exec`, it runs
+  nothing and its watches are forgotten. Its connection lost before
+  `EXEC` went out: nothing ran (`ERR_REDIS_LOST` says so); after, it may
+  have.
+
+**Not implemented:** RESP3, cluster and sentinel.
 
 **Checked by:** `pixi run redis-check` (redis:7 in Docker, open, with a
 password, and over TLS only: every reply type, an error, a time to live, a
@@ -910,6 +926,12 @@ deadline, 500 commands at once, AUTH and SELECT, handlers on two workers;
 pub/sub: 100 messages in order, a deadline, 100 KB, a pattern, both
 subscriptions' connections killed (`CLIENT KILL TYPE pubsub`) and back,
 closing, the inbox's bound;
+transactions: a batch as one, a command that fails while running, one
+Redis won't queue, `WATCH` with the key unchanged and changed, a
+transaction dropped and one discarded, its connection killed before
+`EXEC`, a `WATCH` whose deadline passes waiting its turn, 50 tasks
+raising one counter by watching it, 200 batches among 200 single commands
+on one connection with none split;
 TLS verified for its chain, unverified, refused for its name and for an
 unknown root, 500 commands at once over it; also under ASAN);
 `tests/redis/test_resp.mojo`.
