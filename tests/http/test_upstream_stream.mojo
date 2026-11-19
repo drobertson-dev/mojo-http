@@ -15,7 +15,9 @@
 # that reads slowly slows the client's writes; a client that leaves part
 # way stops the upstream's handler; an upstream that isn't there is a 502.
 # And a request that is whole, its client gone while the upstream still
-# works on it: the upstream's handler is told.
+# works on it: the upstream's handler is told. And one pipelined behind a
+# response that turns out to be a stream: it goes to another connection
+# when the first is lent, and is answered long before the stream ends.
 
 from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
@@ -28,7 +30,7 @@ from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
 from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams
-from mojo_http.runtime import Runtime, now_ns, sleep_ms
+from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.tls.client import VERIFY_CA
 
 
@@ -36,14 +38,14 @@ from mojo_http.tls.client import VERIFY_CA
 
 
 def _no_counts() -> List[Int]:
-    return List[Int](length=6, fill=0)
+    return List[Int](length=8, fill=0)
 
 
 @no_inline
 def counts() -> Pointer[List[Int], MutUntrackedOrigin]:
     """0: pieces the flood sent; 1: floods stopped early; 2: other
     handlers stopped early; 3: bytes of request bodies read; 4: request
-    bodies that broke off."""
+    bodies that broke off; 6: ticks."""
     try:
         return _Global["test_upstream_stream.counts", _no_counts].get_or_create_ptr()
     except:
@@ -72,6 +74,12 @@ def moved() -> Bool:
 def hello(req: Request, res: Response):
     res.header("Content-Type", "text/plain")
     res.text("hello")
+
+
+def tick(req: Request, res: Response):
+    """Counted: how many times the upstream was asked."""
+    bump(6)
+    res.text("tick")
 
 
 __async def big(req: Request, res: Response) -> Int:
@@ -225,6 +233,7 @@ __async def wait(req: Request, res: Response) -> Int:
 def back_routes() -> Router:
     var r = Router()
     r.get[wait]("/wait")
+    r.get("/tick", tick)
     r.post[sum]("/sum")
     r.get("/hello", hello)
     r.get[big]("/big")
@@ -297,6 +306,35 @@ def _make_nowhere() -> Upstream:
         return Upstream(String("http://127.0.0.1:", _ports()[].tls), max_conns=4)
     except e:
         abort(String(e))
+
+
+def _make_queued() -> Upstream:
+    """One connection, and a body held 300 ms before it is passed on as
+    it comes: long enough for a request to be pipelined behind it."""
+    try:
+        var cfg = UpstreamConfig(String("http://127.0.0.1:", _ports()[].back), max_conns=1)
+        cfg.stream_after_ms = 300
+        return Upstream(cfg^)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def _queued() -> Pointer[Upstream, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream_stream.queued", _make_queued].get_or_create_ptr()
+    except:
+        abort("no upstream")
+
+
+__async def forward_queued(req: Request, res: Response) -> Int:
+    return __await _queued()[].forward(req, res)
+
+
+def front_queued() -> Router:
+    var r = Router()
+    r.fallback[forward_queued]()
+    return r^
 
 
 def _make_leaver() -> Upstream:
@@ -921,6 +959,57 @@ def test_request_bodies_passed_on_as_they_come() raises:
     assert_true(out[3].startswith(slow), out[3])
     assert_equal(out[4], "0 1")
     assert_true(out[5].startswith("502|502 Bad Gateway"), out[5])
+
+
+__async def dripped(port: Int, dest: Int) -> Int:
+    """Read the upstream's eight pieces (640 ms of them) to their end."""
+    var client = make_client()
+    var drip_req = make(port, "/drip?n=8")
+    _ = __await read_all(client, drip_req, dest)
+    return 0
+
+
+__async def behind(port: Int, dest: Int) -> Int:
+    """A request sent while the pool's one connection is still gathering a
+    response that will turn out to be a stream: pipelined behind it. When
+    the connection is lent, the request (a GET: it may be repeated) goes
+    to a connection of its own, and the copy already on the wire leaves a
+    stand-in, whose answer is read and dropped after the stream."""
+    var h = spawn(dripped(port, dest))
+    _ = __await sleep_ms(60)
+    var client = make_client()
+    var tick_req = make(port, "/tick")
+    var t0 = now_ns()
+    var o = __await client.request(tick_req)
+    var took = now_ns() - t0
+    note(dest, String(whole(o^), " ", took > 100_000_000, " ", took < 520_000_000))  # 0: it waited for the lending, not for the stream
+    _ = __await h^.join()  # 1: the stream, whole
+    var waited = 0
+    while count(6) < 2 and waited < 100:
+        _ = __await sleep_ms(20)
+        waited += 1
+    var again = __await client.request(tick_req)
+    note(dest, String(whole(again^), " ", count(6)))  # 2: in step still; the upstream was asked three times in all
+    return 0
+
+
+def test_a_request_behind_a_response_that_becomes_a_stream() raises:
+    var back = start_back()
+    var front = HttpServer.start(front_queued(), "127.0.0.1", 0, workers=1)
+    counts()[][6] = 0
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(behind(front.port(), Int(Pointer(to=out))))
+    _ = rt^
+    front.shutdown(2000)
+    _ = front.join()
+    back.stop()
+    _ = back.join()
+    while len(out) < 3:
+        out.append("missing")
+    assert_equal(out[0], "200|tick|4 True True")
+    assert_equal(out[1], "200|d0;d1;d2;d3;d4;d5;d6;d7;|-1|True|True|end")
+    assert_equal(out[2], "200|tick|4 3")
 
 
 __async def left(port: Int, dest: Int) -> Int:

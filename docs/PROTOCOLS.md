@@ -1019,7 +1019,9 @@ streams beside a pool of one; the same through a group and to a TLS
 upstream; request bodies of 12 MiB with a length and 3 MiB in chunks, a
 64 MiB one held back by an upstream that reads slowly, a client leaving
 part way, an upstream that isn't there; a client giving up on a whole
-request, and the upstream's handler told), plain and under ASAN.
+request, and the upstream's handler told; a request pipelined behind a
+response that becomes a stream, moved to a connection of its own and
+answered long before the stream ends), plain and under ASAN.
 WebSockets: `tests/http/test_upstream_ws.mojo` (text, binary and 300 KiB
 there and back, fifty messages in order, the subprotocol, the forwarded
 fields, each side's close reaching the other with its code and reason, a
