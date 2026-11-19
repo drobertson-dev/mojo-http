@@ -3128,7 +3128,8 @@ One more thing in those logs. An entry's first run of three is unlike its others
 most of them: ours has a mean of 128 to 172 us and a p99.9 of 24 to 35 ms in every
 pair, as it had before this month's work; plod's and ktron's first runs are worse than
 that; httparena-io_uring's is like its second and third. HttpArena scores the best run
-of three, so it costs nothing there.
+of three, so it costs nothing there. What it was is below ("A server's first thousand
+connections").
 
 ### Where they go
 
@@ -3263,3 +3264,64 @@ On the TLS profiles, the keys' change with the ring's (above), two rounds: stati
 +2.1% and +1.1%, unary-grpc-tls +0.8% and +0.4% at 256 connections and +1.5% and
 +3.5% at 1,024, json-tls +0.1% and -1.4% (its load generator is the limit), on 180 to
 430 fewer instructions a request.
+
+### A server's first thousand connections
+
+The first run of ours after it starts, traced (`longcalls.sh`: bpftrace on every
+system call of the server's threads that takes over 3 ms): as the load generator's
+1,024 connections arrive, all sixteen workers stand in `accept` for 8 to 16 ms, four
+times one after another, and two in `io_uring_setup` for 14. A listening socket that
+doesn't block can't make `accept` wait. The kernel's table of the process's
+descriptors can: it doubles as descriptors are taken, and in a process with several
+threads each doubling waits out an RCU grace period, with every thread that wants a
+descriptor meanwhile waiting behind it. So four times, for some 50 ms in all, no
+worker accepted or answered anything, at a million requests a second. The second and
+third runs find the table already grown. httparena-io_uring's accepted sockets go
+into its rings' own tables (direct accept), which is why its first run is like its
+others.
+
+The server now has the kernel make that room once, as it starts and before a worker
+exists (`reserve_descriptors`: a descriptor copied to the far end of the room and
+closed): for `max_connections` and 1,024 more, or 65,536 without a limit, which is
+half a megabyte of the kernel's memory. The same hour, a fresh server's three runs:
+
+| | Run 1: mean, p99.9, the generator's worst lag | Run 2 | Run 3 |
+|---|---|---|---|
+| Before | 132 us, 23.1 ms, 78 ms | 84 us, 3.4 ms, 61 ms | 76 us, 1.9 ms, 52 ms |
+| With the room made at the start | 74 us, 2.4 ms, 46 ms | 87 us, 3.7 ms, 51 ms | 80 us, 2.6 ms, 44 ms |
+
+Traced again, no `accept` and no `io_uring_setup` takes 3 ms. It scores nothing on
+HttpArena, which keeps the best of three runs; it is what a server that has just
+started, or one whose connections have just outgrown a power of two, does to the
+requests it already has.
+
+### Against the leaders again (2026-11-18, night)
+
+The tree at `bf15a67` (HttpArena's validation: 122 of 122), two rounds against each
+leader, ours first in the first and the leader first in the second. The box changed
+pace several times during these (the same entry delivered 439,000 and 382,000
+requests a second on latency-500k-8cpu an hour apart, and baseline ran at 1.57M in
+one round and 1.8M in the next for both entries), so a pair is only as good as the
+minutes it was run in.
+
+| Profile | Leader | Ours of the leader | Yesterday |
+|---|---|---|---|
+| latency-10k | plod | 105.9%, 108.5% | 105.8, 108.1 |
+| latency-1m | httparena-io_uring | 98.6%, 94.8% | 97.5, 96.7 |
+| latency-500k-8cpu | plod | (77.0%: the pace changed between the two runs), 98.9% | 97.3, 97.9 |
+| baseline | aegon | 100.2%, 102.9% | 97.3, 97.9 |
+| unary-grpc | aegon | 105.6, 100.9; 101.5, 99.6 | 98.6, 95.4; 98.0, 96.9 |
+| unary-grpc-tls | aegon | 100.6, 97.9; 99.9, 101.0 | 99.9 |
+| limited-conn | viltrum | 100.1%, 98.7% | 98.6, 98.6 |
+| echo-ws-limited | viltrum | 99.1, 99.2; 99.3, 99.7 | 98.8, 98.3; 98.9, 98.5 |
+| baseline-h3 | aegon | 98.1%, 99.6% | 99.2, 97.7 |
+| echo-ws | aegon | 97.9, 98.7, 96.7; 95.3, 100.1, 97.6 | 97.4, 99.3, 96.3; 98.7, 96.9, 97.7 |
+
+Read with the day's own comparison above, which is the same code both sides: today's
+changes moved pipelined, latency-10k and the TLS profiles, and nothing else by more
+than the box moves it. So baseline and unary-grpc reading 2 to 4 points higher than
+yesterday is not this code. What the two days together say is that seven of these
+are level with their leaders to within what this box can tell (baseline, unary-grpc,
+unary-grpc-tls, limited-conn, echo-ws-limited, baseline-h3, latency-500k-8cpu), and
+two are behind: echo-ws by 2 to 3%, and latency-1m by 3 to 4%, which is 2.4 to 4.6%
+more CPU a request and the latency that follows it.
