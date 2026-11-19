@@ -163,6 +163,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   (the oldest two packets'), not a PING alone, so a lost response goes again at each
   timeout. 1-RTT packets that come before the client's Finished are kept, unread and
   unacknowledged, and read once it comes.
+- A request its client cancels with STOP_SENDING (one already sent whole)
+  stops its async handler, as a reset of the client's side does.
+- gRPC over HTTP/3 (deadlines, streams both ways, cancellation) and
+  WebSockets through the reverse proxy from an HTTP/3 client are checked
+  with aioquic (`pixi run h3-grpc-ws-check`).
 
 **gRPC**
 - Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per

@@ -1012,6 +1012,14 @@ def h3_turn(env_addr: Int, conn: Int):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].producing and hs[].ctx != 0 and raw_done(_conn(hs[].ctx)[].stream_task):
             _reap(h, q, hs)
+        if hs[].kind == _KIND_REQUEST and hs[].producing and hs[].ctx != 0 and not hs[].finished:
+            var si = _qstream(q, hs[].id)
+            if si >= 0 and q[].streams[si].stopped:
+                # The client wants none of the response (STOP_SENDING: how a
+                # request already sent whole is cancelled, RFC 9114 4.1.1).
+                # Given up as one whose own side was reset is: the handler
+                # is stopped, not left to find out at its next send.
+                _abandon(h, q, hs, H3_REQUEST_CANCELLED)
         if hs[].ctx != 0:
             var i = _qstream(q, hs[].id)
             # A sender waiting for room: a response's, or a WebSocket's.

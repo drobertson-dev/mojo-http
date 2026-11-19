@@ -188,9 +188,20 @@ with it.
 **Not implemented:** server push, CONNECT tunnels, the QPACK dynamic
 table.
 
+- **A request given up:** a client's RESET_STREAM of its side, or
+  STOP_SENDING of ours (how a request already sent whole is cancelled,
+  RFC 9114 4.1.1), abandons the request: an async handler is stopped
+  there, not left to find out at its next send.
+
 **Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
 against `tests/h3/h3_server.mojo`, plain and under ASAN, WebSockets
 included; unit tests for QPACK (RFC 9204 B.1) and the framing.
+`pixi run h3-grpc-ws-check`, aioquic again: gRPC over HTTP/3 (a unary
+call, deadlines kept by the server, a stream cut by its deadline, ten
+rounds both ways each answered before the next is sent, a call its
+client cancels and the handler stopped); the same asked of a gateway over
+HTTP/3 whose upstream speaks HTTP/2 over TLS; and WebSockets through the
+reverse proxy (below). Plain and under ASAN.
 
 ## QUIC (RFC 9000, 9001, 9002), server side
 
@@ -741,6 +752,8 @@ reply), and the server keeping a deadline itself (curl sends
 would run five seconds answered DEADLINE_EXCEEDED when their time is up,
 their handlers stopped there, calls within their deadline untouched;
 `tests/grpc/test_proto.mojo`.
+Over HTTP/3, `pixi run h3-grpc-ws-check` (aioquic): a unary call, the
+same deadline checks, both ways at once, and a cancelled call.
 `pixi run grpc-codegen-check`: `tests/grpc/codegen/kitchen.proto` (every
 kind of field, a service with each kind of method) through
 `tools/proto_to_mojo.py`, served, and called with the Python that
@@ -1086,7 +1099,10 @@ to the echo server, sections 1 to 7 and 10 (247 cases: 233 OK, 3
 INFORMATIONAL, 11 NON-STRICT, which are the server's own four and seven
 where an echo and the close that follows it arrive in either order
 through two hops; none FAILED), then one WebSocket over HTTP/2 with
-hyper-h2. Both under ASAN.
+hyper-h2. Both under ASAN. From an HTTP/3 client (`pixi run
+h3-grpc-ws-check`, aioquic's extended CONNECT): text, 300 KB of binary,
+fifty messages in order, a ping, the subprotocol, closes both ways with
+their codes, a 403 for a handshake, five at once.
 HTTP/2 upstreams: `tests/http/test_upstream_h2.mojo` (asked over HTTP/2
 and HTTP/1.1: fields, a body echoed with trailers after it, a response of
 fields and trailers alone, 4 MiB sent while its echo is read, a chunked

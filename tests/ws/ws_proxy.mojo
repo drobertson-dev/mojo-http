@@ -2,7 +2,9 @@
 # WebSocket checks through `Upstream.forward` (scripts/ws-proxy-check.sh):
 # everything is forwarded to the upstream given.
 #
-#   ws_proxy [--deflate] PORT UPSTREAM_URL [CERT.pem KEY.pem]
+#   ws_proxy [--deflate] [--h3] PORT UPSTREAM_URL [CERT.pem KEY.pem]
+#
+# `--h3` (with a certificate): HTTP/3 too, on the same port over UDP.
 #
 # Its message limit is 64 MiB each way, so the upstream's own limit is the
 # one the checks meet.
@@ -51,10 +53,12 @@ def main() raises:
         var a = String(args[i])
         if a == "--deflate":
             config.ws_deflate = True
+        elif a == "--h3":
+            config.h3 = True
         else:
             pos.append(a)
     if len(pos) < 2:
-        abort("usage: ws_proxy [--deflate] PORT UPSTREAM_URL [CERT.pem KEY.pem]")
+        abort("usage: ws_proxy [--deflate] [--h3] PORT UPSTREAM_URL [CERT.pem KEY.pem]")
     _ = setenv("WS_PROXY_UPSTREAM", pos[1])
     var r = Router()
     r.fallback[forward]()

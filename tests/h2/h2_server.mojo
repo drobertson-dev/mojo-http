@@ -599,6 +599,9 @@ def main() raises:
     config.idle_timeout_ms = 2000
     config.request_timeout_ms = 1500
     config.write_timeout_ms = 1500
+    # A fifth argument, `h3`: HTTP/3 too, on the same port over UDP (the
+    # gRPC routes over HTTP/3: scripts/h3-grpc-ws-check.sh).
+    config.h3 = len(args) > 4 and String(args[4]) == "h3"
     var server: HttpServer
     if len(args) > 3:
         server = HttpServer.start_tls(
