@@ -222,6 +222,12 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection, 502 and 504; `https://` upstreams over TLS.
 - `Upstreams`: a group of upstreams, each request to the least busy one
   that's up, the next if it can't be reached (down for 5 s).
+- Bodies passed on as they come: a response longer than `max_body`
+  (1 MiB), an event stream, or a body with no length that pauses part
+  way goes to the client a piece at a time; so does a request body that
+  is long or has no length, to the upstream. Only the piece in hand is
+  held, the slower side sets the pace, and either side leaving ends the
+  other. Short bodies still go whole, over the pipelined pool.
 
 **TLS 1.3**
 - The protocol is written in Mojo; cryptographic primitives come from

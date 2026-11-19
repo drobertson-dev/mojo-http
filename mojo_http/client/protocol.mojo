@@ -178,12 +178,17 @@ struct Request(Movable):
     var method: String
     var headers: List[Header]
     var body: List[UInt8]
+    var host: String
+    """The Host field to send, where it isn't the URL's authority (a
+    server reached by address, a proxy passing its client's on); "" for
+    the URL's."""
 
     def __init__(out self, url: StringSpan, method: StringSpan = "GET", body: StringSpan = "") raises:
         self.url = URL(url)
         self.method = String(method)
         self.headers = List[Header]()
         self.body = List[UInt8](body.as_bytes())
+        self.host = String()
 
     def __init__(out self, url: URL, var method: String, var headers: List[Header], var body: List[UInt8]):
         """A request from its parts (a redirect's next one)."""
@@ -191,6 +196,7 @@ struct Request(Movable):
         self.method = method^
         self.headers = headers^
         self.body = body^
+        self.host = String()
 
     def header(mut self, name: StringSpan, value: StringSpan):
         self.headers.append(Header(name, value))
@@ -234,10 +240,14 @@ comptime _REFUSED_FIELDS: List[StaticString] = [
 ]
 
 
-def encode_request(request: Request, max_body: Int, mut out: List[UInt8], streamed: Bool = False) -> Tuple[Int, String]:
+def encode_request(
+    request: Request, max_body: Int, mut out: List[UInt8], streamed: Bool = False, length: Int = -1, upgrade: StringSpan = ""
+) -> Tuple[Int, String]:
     """`request` as HTTP/1.1 bytes, appended to `out`: (0, "") or an error
     code and why, with nothing appended. `streamed`: the head only, its
-    body to follow in chunks (`request.body` must be empty)."""
+    body to follow (`request.body` must be empty), in chunks, or as
+    `length` bytes with a Content-Length if that is given. `upgrade`: the
+    head asks to switch to that protocol (`Connection: Upgrade`)."""
     var m = request.method.as_bytes()
     if not is_token(Int(request.method.unsafe_ptr()), len(m)):
         return (ERR_HTTP_CLIENT, String("invalid request method"))
@@ -256,7 +266,14 @@ def encode_request(request: Request, max_body: Int, mut out: List[UInt8], stream
         for refused in materialize[_REFUSED_FIELDS]():
             if lower == refused:
                 return (ERR_HTTP_CLIENT, String("the client writes ", h.name, " itself, or refuses it"))
-    var head = String(request.method, " ", request.url.target, " HTTP/1.1\r\nHost: ", request.url.authority, "\r\n")
+    var host = request.url.authority.copy()
+    if request.host.byte_length() > 0:
+        if not field_value_ok(Int(request.host.unsafe_ptr()), request.host.byte_length()):
+            return (ERR_HTTP_CLIENT, String("invalid Host"))
+        host = request.host.copy()
+    if upgrade.byte_length() > 0 and not is_token(Int(upgrade.unsafe_ptr()), upgrade.byte_length()):
+        return (ERR_HTTP_CLIENT, String("invalid protocol to upgrade to"))
+    var head = String(request.method, " ", request.url.target, " HTTP/1.1\r\nHost: ", host, "\r\n")
     out.extend(head.as_bytes())
     for h in request.headers:
         out.extend(h.name.as_bytes())
@@ -264,7 +281,11 @@ def encode_request(request: Request, max_body: Int, mut out: List[UInt8], stream
         out.extend(Span(h.value))
         out.extend(StringSlice("\r\n").as_bytes())
     var body_method = request.method == "POST" or request.method == "PUT" or request.method == "PATCH"
-    if streamed:
+    if upgrade.byte_length() > 0:
+        out.extend(String("Connection: Upgrade\r\nUpgrade: ", upgrade, "\r\n").as_bytes())
+    if streamed and length >= 0:
+        out.extend(String("Content-Length: ", length, "\r\n").as_bytes())
+    elif streamed:
         out.extend(StringSlice("Transfer-Encoding: chunked\r\n").as_bytes())
     elif len(request.body) > 0 or body_method:
         out.extend(String("Content-Length: ", len(request.body), "\r\n").as_bytes())

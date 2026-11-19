@@ -20,16 +20,37 @@ Proxy-Connection, TE, Trailer, Transfer-Encoding, Upgrade) and Expect;
 Host as the client sent it (`preserve_host`, the default) or the
 upstream's; `X-Forwarded-For` with the client's address appended,
 `X-Forwarded-Host`, and `X-Forwarded-Proto` if `forwarded_proto` says;
-the body, read whole first (the server's limits apply), with its length.
-What comes back: the status, the fields less the hop-by-hop ones and
-Date (the server writes its own), the body (decoded from chunked). A HEAD
-keeps the upstream's Content-Length.
+the body, with its length. What comes back: the status, the fields less
+the hop-by-hop ones and Date (the server writes its own), the body
+(decoded from chunked). A HEAD keeps the upstream's Content-Length.
 
 A connection lost with requests on it: the idempotent ones that weren't
 retried yet go again on another connection; the rest are 502. One that
 can't be reached is 502, one that answers too late (the deadline, 30 s by
-default) 504. No WebSocket or other upgrade, no streaming either way:
-bodies are whole, up to `max_body`.
+default) 504.
+
+Bodies that are short and all there go whole, which is what the pool is
+fast at. The rest are passed on as they come, with nothing held but the
+piece in hand, so the slower side sets the pace and either side going
+away ends the other:
+
+- **A response** longer than `max_body` (1 MiB), or one with no length
+  whose body has paused part way for `stream_after_ms` (10 ms; at once
+  if it says it is a stream: `text/event-stream`, or `X-Accel-Buffering:
+  no`). Its connection is lent to the handler's task, which reads a piece
+  and sends it to its client before reading the next ("a response passed
+  on as it comes", below). A client that leaves closes the connection;
+  an upstream that breaks off, or sends nothing for `stream_idle_ms`
+  (60 s), cuts the client's response short. A lent connection is outside
+  `max_conns` while it is, and the requests queued behind it go elsewhere.
+- **A request** whose body isn't here yet and is longer than `max_body`,
+  or has no length. It goes on a connection of its own through the
+  worker's outbound client (relay.mojo), a piece read from the client and
+  written to the upstream before the next, and its response comes back
+  the same way. It isn't pipelined or retried, and a group gives it to
+  one member.
+
+No WebSocket or other upgrade yet.
 
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions (mojo_http/tls/client.mojo), verified
@@ -62,9 +83,20 @@ from std.ffi import c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 
-from mojo_http.client.client import _ip_bytes
+from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
-from mojo_http.client.protocol import FRAME_CHUNKED, FRAME_EOF, FRAME_LENGTH, FRAME_NONE, MAX_INTERIM, Response as UpResponse, URL, parse_response_head
+from mojo_http.client.protocol import (
+    FRAME_CHUNKED,
+    FRAME_EOF,
+    FRAME_LENGTH,
+    FRAME_NONE,
+    Header as OutHeader,
+    MAX_INTERIM,
+    Request as OutRequest,
+    Response as UpResponse,
+    URL,
+    parse_response_head,
+)
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
 from mojo_http.platform.tls import pthread_key_t
@@ -93,7 +125,8 @@ from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
-from .parser import ChunkedDecoder, eq_ignore_case
+from .parser import ChunkedDecoder, eq_ignore_case, parse_decimal
+from .relay import hop_by_hop, relay_exchange
 from .server import Request, Response
 
 comptime ERR_UPSTREAM = 7500
@@ -114,7 +147,15 @@ struct UpstreamConfig(Copyable, Movable):
     var max_conns: Int
     """Connections per worker."""
     var max_body: Int
-    """Bytes of a response body."""
+    """Bytes of a response body held whole: a longer one is passed on as
+    it comes."""
+    var stream_after_ms: Int
+    """A body with no length that has paused this long part way is passed
+    on as it comes rather than held for its end (10 ms; an event stream
+    at once)."""
+    var stream_idle_ms: Int
+    """A response being passed on as it comes may go this long without a
+    byte before it is cut (60 s; 0: no limit)."""
     var connect_timeout_ms: Int
     var preserve_host: Bool
     var forwarded_proto: String
@@ -140,7 +181,9 @@ struct UpstreamConfig(Copyable, Movable):
         self.port = u.port
         self.authority = u.authority.copy()
         self.max_conns = max_conns
-        self.max_body = 64 * 1024 * 1024
+        self.max_body = 1024 * 1024
+        self.stream_after_ms = 10
+        self.stream_idle_ms = 60000
         self.connect_timeout_ms = 5000
         self.preserve_host = True
         self.forwarded_proto = String()
@@ -213,10 +256,18 @@ struct _Worker(Movable):
     var holders: Int
     var down_until: Int
     """An `Upstreams` member found unreachable: passed over until then."""
+    var lent: Int
+    """Connections busy with a response being passed on as it comes: the
+    pool's `max_conns` doesn't count them."""
+    var client: List[OutClient]
+    """The outbound client (one, made when first needed) for exchanges on
+    a connection of their own: a request body passed on as it comes."""
 
     def __init__(out self, shared: Int, executor: Int):
         self.shared = shared
         self.down_until = 0
+        self.lent = 0
+        self.client = List[OutClient]()
         self.executor = executor
         self.config = _SharedPtr(unsafe_from_address=shared)[].config.copy()
         self.conns = List[Int]()
@@ -299,6 +350,10 @@ __async def _watch(worker: Int) -> Int:
 comptime _Q_DONE = 0
 comptime _Q_QUEUED = 1
 comptime _Q_ABANDONED = 2
+comptime _Q_STREAM = 3
+"""Its response's head is in and its body comes as it comes: the
+connection is lent to the call's task, which reads it (below, "a response
+passed on as it comes")."""
 
 
 struct _Call(Movable):
@@ -317,6 +372,11 @@ struct _Call(Movable):
     var max_body: Int
     var unreached: Bool
     """It failed unsent, its upstream unreachable: another may take it."""
+    var waited: Int
+    """What the wait for the response ended with (0, or a deadline or a
+    cancellation)."""
+    var gone: Bool
+    """Its client went away mid-stream."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
@@ -333,6 +393,8 @@ struct _Call(Movable):
         self.response = UpResponse()
         self.max_body = 0
         self.unreached = False
+        self.waited = 0
+        self.gone = False
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0:
@@ -368,31 +430,7 @@ def _deliver(addr: Int):
 
 
 def _hop_by_hop(p: Int, n: Int, connection: StringSpan) -> Bool:
-    """A field that is the connection's, not the message's: never
-    forwarded either way."""
-    if (
-        eq_ignore_case(p, n, "connection")
-        or eq_ignore_case(p, n, "keep-alive")
-        or eq_ignore_case(p, n, "proxy-connection")
-        or eq_ignore_case(p, n, "te")
-        or eq_ignore_case(p, n, "trailer")
-        or eq_ignore_case(p, n, "transfer-encoding")
-        or eq_ignore_case(p, n, "upgrade")
-        or eq_ignore_case(p, n, "http2-settings")
-    ):
-        return True
-    # The fields Connection names.
-    var b = connection.as_bytes()
-    var i = 0
-    while i < len(b):
-        while i < len(b) and (b[i] == 32 or b[i] == 44 or b[i] == 9):
-            i += 1
-        var start = i
-        while i < len(b) and b[i] != 44 and b[i] != 32 and b[i] != 9:
-            i += 1
-        if i > start and eq_ignore_case(p, n, connection[byte=start:i]):
-            return True
-    return False
+    return hop_by_hop(p, n, connection)
 
 
 def _put(mut out: List[UInt8], s: StringSpan):
@@ -487,14 +525,14 @@ def _call_new(shared: Int, req: Request, got_body: Int, deadline_ns: Int) -> Int
 @no_inline
 def _call_wait_step(addr: Int, resumed: Bool) -> Int:
     var q = _call(addr)
-    if q[].state == _Q_DONE:
+    if q[].state == _Q_DONE or q[].state == _Q_STREAM:
         return 0
     var ex = current_executor()
     var why = 0
     if resumed:
         q[].waiter = WaitToken(0, 0, 0)
         why = io_wake_check(Int(ex))
-        if q[].state == _Q_DONE:
+        if q[].state == _Q_DONE or q[].state == _Q_STREAM:
             return 0
     if why == 0 and rec_at(ex[].current)[].cancel_requested:
         why = ERR_CANCELLED
@@ -609,9 +647,27 @@ struct _Conn(Movable):
     var counted_connecting: Bool
     var tls: Int
     """The connection's TLS session (`https://`), or 0."""
+    var lent: Bool
+    """Its first call's task reads it (a response passed on as it comes);
+    the driver waits to have it back."""
+    var left: Int
+    """That response's bytes still to give, when it has a length."""
+    var piece_at: Int
+    var piece_len: Int
+    """The piece to pass on now, in `inbuf`."""
+    var eof: Bool
+    var grace: Int
+    """When a body that has paused part way stops being waited for whole
+    (0: none has)."""
 
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
+        self.grace = 0
+        self.lent = False
+        self.left = 0
+        self.piece_at = 0
+        self.piece_len = 0
+        self.eof = False
         self.state = _C_CONNECT
         self.lookup = 0
         self.ips = List[Int]()
@@ -689,7 +745,7 @@ def _route(w_addr: Int, q_addr: Int, avoid: Int):
     for i in range(len(w[].conns)):
         var a = w[].conns[i]
         var c = _conn(a)
-        if a == avoid or c[].closing:
+        if a == avoid or c[].closing or c[].lent:
             continue
         var depth = len(c[].queue)
         if c[].state == _C_READY:
@@ -702,7 +758,7 @@ def _route(w_addr: Int, q_addr: Int, avoid: Int):
                 waiting_depth = depth
     var target = best
     if best == 0 or best_depth > 0:
-        var room = len(w[].conns) < w[].max_conns and w[].connecting < _MAX_CONNECTING
+        var room = len(w[].conns) - w[].lent < w[].max_conns and w[].connecting < _MAX_CONNECTING
         if room and not (w[].draining and len(w[].conns) > 0):
             var fresh = _conn_new(w_addr)
             if best == 0 and (waiting == 0 or waiting_depth > 0):
@@ -732,6 +788,9 @@ def _die(addr: Int, code: Int, var message: String):
     var c = _conn(addr)
     if c[].state == _C_DEAD:
         return
+    if c[].lent:
+        c[].lent = False
+        _worker(c[].worker)[].lent -= 1
     # Over TLS, ready once the handshake is done: one that failed was never
     # reached, and what it held wasn't sent.
     var was_ready = c[].state == _C_READY and (c[].tls == 0 or tls_open(c[].tls))
@@ -763,6 +822,12 @@ def _die(addr: Int, code: Int, var message: String):
         if q[].state == _Q_ABANDONED:
             _call_free(qa)
             continue
+        if q[].state == _Q_STREAM:
+            # Part of its response has gone on: it ends here, its task told.
+            q[].fail(code, message.copy())
+            q[].conn = 0
+            _deliver(qa)
+            continue
         var again = (i >= sent and (was_ready or others)) or (i < sent and q[].idempotent and not q[].retried)
         if again and not shutting:
             if i < sent:
@@ -773,6 +838,7 @@ def _die(addr: Int, code: Int, var message: String):
             q[].fail(code, message.copy())
             q[].unreached = not was_ready and i >= sent and not others
             _deliver(qa)
+    _wake_driver(addr)  # (parked while its connection was lent)
 
 
 # ---------------------------------------------------------------- the driver
@@ -781,6 +847,8 @@ comptime _STEP_DONE = 0
 comptime _STEP_LOOKUP = 1
 comptime _STEP_CONNECT = 2
 comptime _STEP_WAIT = 3
+comptime _STEP_PARK = 4
+"""The connection is lent: wait to be given it back."""
 
 
 @no_inline
@@ -974,8 +1042,12 @@ def _fill(addr: Int) -> Int:
         _compact(c)
     if c[].tls != 0:
         # Records into the session; what they carry, into `inbuf`.
+        # (The room first: making it is what says how much there is. Asked
+        # the other way round, a full buffer read as no room, and a
+        # receive of nothing as the upstream's close.)
+        var tptr = tls_room(c[].tls)
         var troom = tls_room_len(c[].tls)
-        var tn = sys_recv(Int32(s[].fd), tls_room(c[].tls), troom)
+        var tn = sys_recv(Int32(s[].fd), tptr, troom)
         if tn > 0:
             if tn < troom and not s[].hup and not s[].err:
                 s[].readable = False
@@ -1018,6 +1090,7 @@ def _complete(addr: Int, end: Int):
     c[].in_start = end
     c[].phase = _P_HEAD
     c[].interim = 0
+    c[].grace = 0
     if not _call(qa)[].response.reusable:
         c[].closing = True
     _deliver(qa)
@@ -1032,7 +1105,8 @@ def _process(addr: Int) -> Bool:
         if c[].phase == _P_HEAD:
             q[].response = UpResponse()
             var b = Span(c[].inbuf)[c[].in_start : c[].in_end]
-            var head = parse_response_head(b, q[].head_request, q[].max_body, q[].response)
+            # (No bound on the length here: a long body is passed on as it comes.)
+            var head = parse_response_head(b, q[].head_request, Int.MAX, q[].response)
             if head[0] == 0:
                 return True
             if head[0] < 0:
@@ -1060,6 +1134,8 @@ def _process(addr: Int) -> Bool:
         elif c[].framing == FRAME_LENGTH:
             var n = q[].response.length
             if have < n:
+                if n > q[].max_body:
+                    return _lend(addr)
                 if len(c[].inbuf) - c[].body_start < n:
                     _compact(c)
                     if len(c[].inbuf) - c[].body_start < n:
@@ -1068,20 +1144,21 @@ def _process(addr: Int) -> Bool:
             q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].body_start + n])
             _complete(addr, c[].body_start + n)
         elif c[].framing == FRAME_CHUNKED:
-            var at = c[].chunk.feed(Int(c[].inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].in_end, q[].max_body)
+            var at = c[].chunk.feed(Int(c[].inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].in_end, Int.MAX)
             if at < 0:
                 _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
                 return False
             c[].pos = at
             if not c[].chunk.done():
+                if c[].chunk.body_len > q[].max_body:
+                    return _lend(addr)
                 return True
             q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].body_start + c[].chunk.body_len])
             _complete(addr, at)
         else:
             # Until the connection closes: `_on_eof` finishes it.
             if have > q[].max_body:
-                _die(addr, ERR_UPSTREAM, "the upstream's response is larger than the limit")
-                return False
+                return _lend(addr)
             return True
         if c[].closing:
             return True
@@ -1116,6 +1193,8 @@ def _drive(addr: Int) -> Int:
     if not c[].stream.is_valid():
         _die(addr, ERR_UPSTREAM, "the connection closed")
         return _STEP_DONE
+    if c[].lent:
+        return _STEP_PARK
     for _ in range(4):
         if _idle_end(c):
             _die(addr, ERR_CLOSED, "the upstream is closed")
@@ -1132,11 +1211,28 @@ def _drive(addr: Int) -> Int:
             return _STEP_DONE
         if not _process(addr):
             return _STEP_DONE
+        if c[].lent:
+            return _STEP_PARK
         if c[].closing and c[].sent == 0:
             # Calls queued after the close go to another connection.
             _die(addr, ERR_UPSTREAM, "the upstream closed the connection")
             return _STEP_DONE
         if got == 0:
+            # Nothing more for now. A body with no length that has paused
+            # part way isn't held for its end: what there is goes on.
+            # (One nobody waits for is read out where it is, up to the bound.)
+            var unbounded = c[].framing == FRAME_CHUNKED or c[].framing == FRAME_EOF
+            if c[].sent > 0 and c[].phase == _P_BODY and unbounded and _call(c[].queue[0])[].state == _Q_QUEUED:
+                # Not at the first pause, unless it says it is a stream: a
+                # body in two packets is still one answer.
+                var w = _worker(c[].worker)
+                var now = exec_at(w[].executor)[].now()
+                if c[].grace == 0:
+                    c[].grace = now if _is_stream(_call(c[].queue[0])) else now + w[].config.stream_after_ms * 1_000_000
+                if c[].grace <= now:
+                    if not _lend(addr):
+                        return _STEP_DONE
+                    return _STEP_PARK
             break
     return _STEP_WAIT
 
@@ -1164,6 +1260,8 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
     s[].set_reader(tok)
     if pending:
         s[].set_writer(tok)
+    if c[].grace != 0:
+        ex[].arm_timer(c[].grace, tok)
     c[].notify = tok
     return IO_PENDING
 
@@ -1180,6 +1278,39 @@ struct _Wait:
         while code == IO_PENDING:
             suspend_into(io_slot(_worker(_conn(self.addr)[].worker)[].executor))
             code = _wait_step(self.addr, True)
+        return code
+
+
+@no_inline
+def _park_step(addr: Int, resumed: Bool) -> Int:
+    var c = _conn(addr)
+    var ex = exec_at(_worker(c[].worker)[].executor)
+    if resumed:
+        c[].notify = WaitToken(0, 0, 0)
+        return io_wake_check(Int(ex))
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if not c[].lent or c[].state == _C_DEAD:
+        return 0
+    c[].notify = ex[].begin_wait()
+    return IO_PENDING
+
+
+struct _Park:
+    """The driver's wait while its connection is lent: for `_wake_driver`
+    (it is given back, or it died), or the worker stopping."""
+
+    var addr: Int
+
+    def __init__(out self, addr: Int):
+        self.addr = addr
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _park_step(self.addr, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_worker(_conn(self.addr)[].worker)[].executor))
+            code = _park_step(self.addr, True)
         return code
 
 
@@ -1212,11 +1343,411 @@ __async def _driver(addr: Int) -> Int:
             var op = _conn_connect(addr)
             var r = __await op
             _conn_connected(addr, r)
+        elif step == _STEP_PARK:
+            var parked = __await _Park(addr)
+            _conn_woke(addr, parked)
         else:
             var code = __await _Wait(addr)
             _conn_woke(addr, code)
     _conn_end(addr)
     return 0
+
+
+# ------------------------------------------- a response passed on as it comes
+#
+# A response that is longer than `max_body`, or whose body has no length
+# and pauses part way (an event stream, a slow download), isn't gathered.
+# Its connection is lent to the call's own task, the handler's: the driver
+# parks, and the task reads the socket itself, a piece at a time, sending
+# each to its client before it reads the next. So the client's pace is the
+# upstream's (nothing is held but the piece in hand), a client that leaves
+# closes the upstream connection, and an upstream that breaks off aborts
+# the client's response. At the body's end the connection goes back to the
+# driver, and to the pool.
+
+comptime _L_WHOLE = 0
+"""The call ended the ordinary way: its response whole, or none."""
+comptime _L_SEND = 1
+comptime _L_READ = 2
+comptime _L_END = 3
+comptime _L_FAILED = 4
+comptime _L_GONE = 5
+"""The client went away, or the task was cancelled."""
+
+
+def _is_stream(q: _CallPtr) -> Bool:
+    """A response that says it comes over time: an event stream, or one
+    marked `X-Accel-Buffering: no` (the convention nginx began)."""
+    ref r = q[].response
+    for i in range(len(r.headers)):
+        ref h = r.headers[i]
+        var v = Int(h.value.unsafe_ptr())
+        if h.name == "content-type" and len(h.value) >= 17 and eq_ignore_case(v, 17, "text/event-stream"):
+            return True
+        if h.name == "x-accel-buffering" and eq_ignore_case(v, len(h.value), "no"):
+            return True
+    return False
+
+
+def _lend(addr: Int) -> Bool:
+    """Lend the connection to its first call's task, with what has come
+    of the body as the first piece. False if the connection died instead
+    (nobody waits for the response any more)."""
+    var c = _conn(addr)
+    var qa = c[].queue[0]
+    var q = _call(qa)
+    if q[].state != _Q_QUEUED:
+        _die(addr, ERR_UPSTREAM, "a response nobody waits for is too long to read out")
+        return False
+    var w = _worker(c[].worker)
+    c[].lent = True
+    w[].lent += 1
+    c[].grace = 0
+    c[].eof = False
+    c[].piece_at = c[].body_start
+    if c[].framing == FRAME_LENGTH:
+        c[].piece_len = min(c[].in_end - c[].body_start, q[].response.length)
+        c[].left = q[].response.length - c[].piece_len
+        c[].pos = c[].body_start + c[].piece_len
+    elif c[].framing == FRAME_CHUNKED:
+        c[].piece_len = c[].chunk.body_len  # decoded in place; `pos` is past what was read
+    else:
+        c[].piece_len = c[].in_end - c[].body_start
+        c[].pos = c[].in_end
+    # The calls behind it wait for this response's end, which may be long
+    # in coming. Those not sent go elsewhere now; so do the sent ones that
+    # may be repeated, each leaving a stand-in whose response is read and
+    # dropped when it comes.
+    var i = len(c[].queue) - 1
+    while i >= 1:
+        var fa = c[].queue[i]
+        var f = _call(fa)
+        if f[].state == _Q_QUEUED and i >= c[].sent:
+            _ = c[].queue.pop(i)
+            _route(c[].worker, fa, addr)
+        elif f[].state == _Q_QUEUED and f[].idempotent and not f[].retried:
+            var mem = unsafe_alloc[_Call](1)
+            mem.unsafe_write(_Call(0, -1))
+            mem[].state = _Q_ABANDONED
+            mem[].head_request = f[].head_request
+            mem[].max_body = f[].max_body
+            c[].queue[i] = Int(mem)
+            f[].retried = True
+            _route(c[].worker, fa, addr)
+        i -= 1
+    q[].state = _Q_STREAM
+    if q[].waiter.rec != 0:
+        _ = exec_at(w[].executor)[].wake(q[].waiter, WAKE_NOTIFY)
+        q[].waiter = WaitToken(0, 0, 0)
+    return True
+
+
+def _lent_take(q: _CallPtr) -> Int:
+    """What the task does next with what the connection holds: a piece to
+    send, more to read, the body's end, or a failure (the connection has
+    died then)."""
+    var addr = q[].conn
+    var c = _conn(addr)
+    c[].piece_len = 0
+    var have = c[].in_end - c[].pos
+    if c[].framing == FRAME_LENGTH:
+        if c[].left == 0:
+            return _L_END
+        if have > 0:
+            var n = min(have, c[].left)
+            c[].piece_at = c[].pos
+            c[].piece_len = n
+            c[].pos += n
+            c[].left -= n
+            return _L_SEND
+    elif c[].framing == FRAME_EOF:
+        if have > 0:
+            c[].piece_at = c[].pos
+            c[].piece_len = have
+            c[].pos = c[].in_end
+            return _L_SEND
+        if c[].eof:
+            q[].response.reusable = False
+            return _L_END
+    else:
+        if have > 0 and not c[].chunk.done():
+            c[].chunk.body_len = 0
+            var at = c[].chunk.feed(Int(c[].inbuf.unsafe_ptr()), c[].pos, c[].pos, c[].in_end, Int.MAX)
+            if at < 0:
+                _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
+                return _L_FAILED
+            c[].piece_at = c[].pos
+            c[].piece_len = c[].chunk.body_len
+            c[].pos = at
+            if c[].piece_len > 0:
+                return _L_SEND
+        if c[].chunk.done():
+            return _L_END
+    if c[].eof:
+        _die(addr, ERR_UPSTREAM, "the upstream closed the connection before its response's end")
+        return _L_FAILED
+    return _L_READ
+
+
+@no_inline
+def _lent_begin(addr: Int, code: Int, res: Response) -> Int:
+    """The wait for the response is over. `_L_WHOLE` if it ended the
+    ordinary way (`_lent_end` answers); else the head goes to the client
+    and the first piece is ready."""
+    var q = _call(addr)
+    q[].waited = code
+    if code != 0 or q[].state != _Q_STREAM:
+        return _L_WHOLE
+    ref r = q[].response
+    res.status(r.status)
+    for i in range(len(r.headers)):
+        ref h = r.headers[i]
+        var p = Int(h.name.unsafe_ptr())
+        var n = h.name.byte_length()
+        if _hop_by_hop(p, n, "") or eq_ignore_case(p, n, "date") or eq_ignore_case(p, n, "content-length"):
+            continue
+        res.header_bytes(h.name, Span(h.value))
+    if r.length >= 0:
+        res.content_length(r.length)
+    var c = _conn(q[].conn)
+    if c[].piece_len > 0:
+        return _L_SEND
+    return _lent_take(q)
+
+
+@no_inline
+def _lent_piece(addr: Int) -> Int:
+    var q = _call(addr)
+    if q[].conn == 0:
+        return 0
+    var c = _conn(q[].conn)
+    return Int(c[].inbuf.unsafe_ptr()) + c[].piece_at
+
+
+@no_inline
+def _lent_piece_len(addr: Int) -> Int:
+    var q = _call(addr)
+    return _conn(q[].conn)[].piece_len if q[].conn != 0 else 0
+
+
+@no_inline
+def _lent_sent(addr: Int, code: Int) -> Int:
+    """The piece went to the client (or didn't: it has gone)."""
+    var q = _call(addr)
+    if q[].code != 0 or q[].conn == 0:
+        return _L_FAILED
+    if code != 0:
+        q[].gone = True
+        return _L_GONE
+    return _lent_take(q)
+
+
+@no_inline
+def _lent_wait_step(addr: Int, resumed: Bool) -> Int:
+    """Wait for the upstream to send more: 0 (look again), or what ended
+    the wait instead (the idle limit, a cancellation)."""
+    var q = _call(addr)
+    var ex = current_executor()
+    var why = 0
+    if resumed:
+        q[].waiter = WaitToken(0, 0, 0)
+        why = io_wake_check(Int(ex))
+    if q[].code != 0 or q[].conn == 0:
+        return 0  # the connection died meanwhile: `_lent_read` finds the call failed
+    if why == 0 and rec_at(ex[].current)[].cancel_requested:
+        why = ERR_CANCELLED
+    if why != 0:
+        return why
+    var c = _conn(q[].conn)
+    var s = src_at(c[].stream.src)
+    if s[].readable:
+        return 0
+    if resumed and q[].deadline > 0 and q[].deadline <= ex[].now():
+        return ERR_TIMED_OUT
+    if not resumed:
+        var idle = _worker(q[].worker)[].config.stream_idle_ms
+        q[].deadline = ex[].now() + idle * 1_000_000 if idle > 0 else 0
+    var tok = ex[].begin_wait()
+    s[].set_reader(tok)
+    if q[].deadline > 0:
+        ex[].arm_timer(q[].deadline, tok)
+    q[].waiter = tok
+    return IO_PENDING
+
+
+struct _LentWait:
+    var addr: Int
+
+    def __init__(out self, addr: Int):
+        self.addr = addr
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _lent_wait_step(self.addr, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(Int(current_executor())))
+            code = _lent_wait_step(self.addr, True)
+        return code
+
+
+@no_inline
+def _lent_read(addr: Int, why: Int) -> Int:
+    """The wait ended: read what has come, and see what to do with it."""
+    var q = _call(addr)
+    if q[].code != 0 or q[].conn == 0:
+        return _L_FAILED
+    var conn = q[].conn
+    if why == ERR_TIMED_OUT:
+        _die(conn, ERR_TIMED_OUT, "the upstream's response stopped coming")
+        return _L_FAILED
+    if why != 0:
+        q[].gone = True
+        return _L_GONE
+    var c = _conn(conn)
+    # Every byte read so far has been given: read from the buffer's start.
+    c[].in_start = 0
+    c[].in_end = 0
+    c[].pos = 0
+    c[].body_start = 0
+    var got = _fill(conn)
+    if q[].code != 0 or q[].conn == 0:
+        return _L_FAILED  # (TLS failed in the read)
+    if got < 0:
+        c[].eof = True
+    return _lent_take(q)
+
+
+@no_inline
+def _lent_end(addr: Int, step: Int, res: Response) -> Int:
+    """The handler's return: 0, or 1 for a response given up part way (the
+    server then cuts its client's short). The connection goes back to its
+    driver (the body ended), or is closed (anything else), and the call is
+    freed."""
+    var q = _call(addr)
+    if step == _L_WHOLE:
+        return _call_finish(addr, q[].waited, res)
+    var status = 1
+    if step == _L_END and q[].conn != 0:
+        var conn = q[].conn
+        var c = _conn(conn)
+        c[].lent = False
+        _worker(c[].worker)[].lent -= 1
+        _complete(conn, c[].pos)
+        _wake_driver(conn)
+        status = 0
+    elif q[].conn != 0:
+        var gone = q[].conn
+        _die(gone, ERR_CLOSED, "the client went away" if q[].gone else "the response was given up")
+    _call_free(addr)
+    return status
+
+
+@always_inline
+__async def _answer(call: Int, code: Int, res: Response) -> Int:
+    """Answer from the call: its response whole, or passed on as it comes."""
+    var step = _lent_begin(call, code, res)
+    while step == _L_SEND or step == _L_READ:
+        if step == _L_SEND:
+            var sent = __await res.send_bytes(_lent_piece(call), _lent_piece_len(call))
+            step = _lent_sent(call, sent)
+        else:
+            var why = __await _LentWait(call)
+            step = _lent_read(call, why)
+    return _lent_end(call, step, res)
+
+
+# ------------------------------------------- a request passed on as it comes
+#
+# A request whose body isn't here yet, and is longer than `max_body` or
+# has no length, isn't read whole first. It goes on a connection of its
+# own, through the worker's outbound client, piece by piece as its client
+# sends it (relay.mojo), and its response comes back the same way. Such a
+# request isn't pipelined behind others, isn't retried, and a group gives
+# it to one member only: its body can be sent once.
+
+comptime _M_WHOLE = 0
+comptime _M_STREAM = 1
+
+
+@no_inline
+def _mode(shared: Int, req: Request) -> Int:
+    """How the request goes: whole over the pool (its body is here, or
+    short), or as it comes."""
+    if req.body_complete():
+        return _M_WHOLE
+    var declared = req.header("content-length")
+    if declared.byte_length() > 0:
+        var ok = False
+        var n = parse_decimal(Int(declared.unsafe_ptr()), declared.byte_length(), ok)
+        if ok and n <= _SharedPtr(unsafe_from_address=shared)[].config.max_body:
+            return _M_WHOLE
+    return _M_STREAM
+
+
+@no_inline
+def _idle_ms(shared: Int) -> Int:
+    return _SharedPtr(unsafe_from_address=shared)[].config.stream_idle_ms
+
+
+@no_inline
+def _x_begin(shared: Int, req: Request, deadline_ns: Int) -> Int:
+    """The request begun on the worker's outbound client: its head as
+    `_call_new` writes one for the pool, its body to follow. The client's
+    call (0 if it can't be made: a 502)."""
+    var w_addr = _worker_for(shared)
+    if w_addr == 0 or _worker(w_addr)[].closed:
+        return 0
+    var w = _worker(w_addr)
+    ref cfg = w[].config
+    if len(w[].client) == 0:
+        var sh = _SharedPtr(unsafe_from_address=shared)
+        try:
+            w[].client.append(OutClient(ClientTlsConfig(sh[].trust, sh[].identity, cfg.verify), capacity=1024, per_origin=cfg.max_conns))
+        except:
+            return 0
+    var method = req.method()
+    var host = req.header("host")
+    var connection = req.header("connection")
+    var headers = List[OutHeader]()
+    var xff = String()
+    var length = -1
+    for i in range(req.header_count()):
+        var name = req.header_name(i)
+        var p = Int(name.unsafe_ptr())
+        var n = name.byte_length()
+        if eq_ignore_case(p, n, "content-length"):
+            var v = req.header_value(i)
+            var ok = False
+            var declared = parse_decimal(Int(v.unsafe_ptr()), v.byte_length(), ok)
+            if ok:
+                length = declared
+            continue
+        if hop_by_hop(p, n, connection) or eq_ignore_case(p, n, "host"):
+            continue
+        if eq_ignore_case(p, n, "expect") or eq_ignore_case(p, n, "x-forwarded-host") or eq_ignore_case(p, n, "x-forwarded-proto"):
+            continue
+        if eq_ignore_case(p, n, "x-forwarded-for"):
+            if xff.byte_length() > 0:
+                xff += ", "
+            xff += req.header_value(i)
+            continue
+        headers.append(OutHeader(String(name).lower(), List[UInt8](req.header_value_bytes(i))))
+    if xff.byte_length() > 0:
+        xff += ", "
+    xff += req.peer_host()
+    headers.append(OutHeader("x-forwarded-for", xff))
+    if host.byte_length() > 0:
+        headers.append(OutHeader("x-forwarded-host", host))
+    if cfg.forwarded_proto.byte_length() > 0:
+        headers.append(OutHeader("x-forwarded-proto", cfg.forwarded_proto))
+    try:
+        var url = URL(String("https" if cfg.tls else "http", "://", cfg.authority, req.target()))
+        var request = OutRequest(url, String(method), headers^, List[UInt8]())
+        if cfg.preserve_host and host.byte_length() > 0:
+            request.host = String(host)
+        return _out_new(w[].client[0]._state, request, deadline_ns, _UPLOADED, length)
+    except:
+        return 0  # a target the client's URL doesn't take
 
 
 # --------------------------------------------------------------- the handle
@@ -1285,13 +1816,20 @@ struct Upstream(ImplicitlyCopyable):
     @always_inline
     __async def forward(self, req: Request, res: Response, deadline_ns: Int = -1) -> Int:
         """Forward the request and answer with the upstream's response (502
-        or 504 if there's none), by `deadline_ns` (absolute, the executor's
-        clock; -1 for 30 s from now). 0, or 1 if the request was given up
-        (its body failed, or the task was cancelled)."""
-        var got = __await req.read_body()
-        var call = _call_new(self._shared, req, got, deadline_ns)
-        var code = __await _CallWait(call)
-        return _call_finish(call, code, res)
+        or 504 if there's none), its head by `deadline_ns` (absolute, the
+        executor's clock; -1 for 30 s from now). 0, or 1 if the request
+        was given up (its body failed, the task was cancelled, or a
+        response passed on as it came broke off)."""
+        var shared = self._shared
+        var status = 0
+        if _mode(shared, req) == _M_WHOLE:
+            var got = __await req.read_body()
+            var call = _call_new(shared, req, got, deadline_ns)
+            var code = __await _CallWait(call)
+            status = __await _answer(call, code, res)
+        else:
+            status = __await relay_exchange(_x_begin(shared, req, deadline_ns), req, res, _idle_ms(shared), deadline_ns)
+        return status
 
 
 # ------------------------------------------------------------- a group of them
@@ -1321,8 +1859,11 @@ struct _Plan(Movable):
     var deadline: Int
     var tried: List[Bool]
     var member: Int
+    var call: Int
+    """The call that settled it."""
 
     def __init__(out self, group: Int, got: Int, deadline: Int, n: Int):
+        self.call = 0
         self.group = group
         self.got = got
         self.deadline = deadline
@@ -1409,15 +1950,18 @@ def _plan_call(plan: Int, req: Request) -> Int:
 
 @no_inline
 def _plan_settled(plan: Int, call: Int, code: Int) -> Bool:
-    """Whether the request's answer is this call's: True unless the member
-    couldn't be reached and another is left to try (then the member is
-    down here for DOWN_NS, and the call is dropped)."""
+    """Whether the request's answer is this call's (the plan keeps it
+    then): True unless the member couldn't be reached and another is left
+    to try (then the member is down here for DOWN_NS, and the call is
+    dropped)."""
+    var q = _call(call)
+    var pl = _PlanPtr(unsafe_from_address=plan)
+    pl[].call = call
+    q[].waited = code
     if code != 0:
         return True
-    var q = _call(call)
     if not (q[].unreached and q[].code == ERR_UPSTREAM):
         return True
-    var pl = _PlanPtr(unsafe_from_address=plan)
     var g = _GroupPtr(unsafe_from_address=pl[].group)
     if pl[].member >= 0:
         var w = _member_worker(g[].members[pl[].member])
@@ -1435,12 +1979,42 @@ def _plan_settled(plan: Int, call: Int, code: Int) -> Bool:
 
 
 @no_inline
-def _plan_finish(plan: Int, call: Int, code: Int, res: Response) -> Int:
-    var status = _call_finish(call, code, res)
+def _pick(group: Int) -> Int:
+    """The member a request passed on as it comes goes to: one that is up
+    (not found unreachable lately) with the fewest in flight here, the
+    scan starting where the group's turn is; the first if none is up."""
+    var g = _GroupPtr(unsafe_from_address=group)
+    var n = len(g[].members)
+    var start = g[].next.fetch_add(1) % n
+    var ex = current_executor()
+    var now = ex[].now() if Int(ex) != 0 else 0
+    var best = -1
+    var best_load = 0
+    for k in range(n):
+        var i = (start + k) % n
+        var w = _member_worker(g[].members[i])
+        if w != 0 and _worker(w)[].down_until > now:
+            continue
+        var load = _in_flight(g[].members[i])
+        if best < 0 or load < best_load:
+            best = i
+            best_load = load
+    return g[].members[best if best >= 0 else start]
+
+
+@no_inline
+def _call_waited(addr: Int) -> Int:
+    return _call(addr)[].waited
+
+
+@no_inline
+def _plan_end(plan: Int) -> Int:
+    """The plan is done with: the call whose answer is the request's."""
     var p = _PlanPtr(unsafe_from_address=plan)
+    var call = p[].call
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Plan].single()))
-    return status
+    return call
 
 
 struct Upstreams(ImplicitlyCopyable, Sized):
@@ -1492,11 +2066,21 @@ struct Upstreams(ImplicitlyCopyable, Sized):
     @always_inline
     __async def forward(self, req: Request, res: Response, deadline_ns: Int = -1) -> Int:
         """As `Upstream.forward`, through the group: the deadline covers
-        every member tried."""
-        var got = __await req.read_body()
-        var plan = _plan_new(self._group, got, deadline_ns)
-        while True:
-            var call = _plan_call(plan, req)
-            var code = __await _CallWait(call)
-            if _plan_settled(plan, call, code):
-                return _plan_finish(plan, call, code, res)
+        every member tried. A request passed on as it comes goes to one
+        member (the least busy that is up) and no further."""
+        var group = self._group
+        var first = _pick(group)
+        var status = 0
+        if _mode(first, req) == _M_WHOLE:
+            var got = __await req.read_body()
+            var plan = _plan_new(group, got, deadline_ns)
+            var settled = False
+            while not settled:
+                var call = _plan_call(plan, req)
+                var code = __await _CallWait(call)
+                settled = _plan_settled(plan, call, code)
+            var answer = _plan_end(plan)
+            status = __await _answer(answer, _call_waited(answer), res)
+        else:
+            status = __await relay_exchange(_x_begin(first, req, deadline_ns), req, res, _idle_ms(first), deadline_ns)
+        return status

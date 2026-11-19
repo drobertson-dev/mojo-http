@@ -882,10 +882,30 @@ worker's pool of pipelined connections, as the PostgreSQL client pools.
 - **Up:** the method and target; the fields less the hop-by-hop ones (and
   the fields `Connection` names) and Expect; the client's Host (or the
   upstream's: `preserve_host`); `X-Forwarded-For` appended,
-  `X-Forwarded-Host`, `X-Forwarded-Proto` if configured; the body, read
-  whole first, with its length.
+  `X-Forwarded-Host`, `X-Forwarded-Proto` if configured; the body, with
+  its length.
 - **Down:** the status, the fields less the hop-by-hop ones and Date, the
   body (chunked decoded); a HEAD keeps the upstream's length.
+- **Bodies as they come.** What is short and all there goes whole, over
+  the pool. The rest is passed on a piece at a time, the piece in hand
+  all that is held, so the slower side sets the pace:
+  - **a response** longer than `max_body` (1 MiB), or with no length and
+    paused part way for `stream_after_ms` (10 ms; at once for
+    `text/event-stream` or `X-Accel-Buffering: no`): the handler's task
+    reads the upstream connection itself, sending each piece to its
+    client before reading the next. The connection is outside `max_conns`
+    meanwhile, what was queued behind it goes elsewhere, and it returns
+    to the pool at the body's end;
+  - **a request** whose body isn't here yet and is longer than `max_body`
+    or has no length: on a connection of its own, through the outbound
+    client's transport, each piece written to the upstream before the
+    next is read from the client; its response comes back the same way.
+    Not pipelined, not retried; a group gives it to one member.
+  - **Either side leaving ends the other.** A client that goes away
+    closes the upstream connection. An upstream that breaks off, or
+    sends nothing for `stream_idle_ms` (60 s), cuts the client's response
+    short: the deadline is for the response's head, the idle limit for
+    what follows.
 - **Failures:** a lost connection sends its idempotent requests again,
   once, and fails the rest with 502; an unreachable upstream is 502, a
   late one 504. `Connection: close` from the upstream sends what was
@@ -907,8 +927,9 @@ the request goes on to the next member, whatever its method; afterwards
 it's tried again (passive health). A request sent and then lost or
 answered late stays 502 or 504; one deadline covers every member tried.
 
-**Not implemented:** upgrades (WebSockets), streaming either way (bodies
-are whole, up to `max_body`), active health checks, weights.
+**Not implemented:** upgrades (WebSockets), active health checks,
+weights; an upstream's early answer to a request still being sent (the
+answer is a 502).
 
 **Checked by:** `tests/http/test_upstream.mojo` (both servers in the
 test: fields, bodies, chunked, HEAD, an upstream closing after each
@@ -916,8 +937,17 @@ response, 300 requests at once over four connections, 502 and 504; an
 `https://` upstream: forwarded, 300 at once, 502 for a certificate of
 another name; a group of two servers and a closed port: spread over the
 two and none lost, 300 at once, a group of closed ports 502, one server
-stopped and the rest, a POST included, from the other), plain and under
-ASAN.
+stopped and the rest, a POST included, from the other) and
+`tests/http/test_upstream_stream.mojo` (read through the outbound
+client's streams: 4 MiB byte for byte; a chunked response's pieces when
+they were sent; server-sent events; all over one upstream connection,
+back in the pool each time; an upstream that breaks off, with a length
+and chunked, and one cut at the idle limit; a 256 MiB response held back
+by a client that stops, and its handler stopped when the client leaves;
+streams beside a pool of one; the same through a group and to a TLS
+upstream; request bodies of 12 MiB with a length and 3 MiB in chunks, a
+64 MiB one held back by an upstream that reads slowly, a client leaving
+part way, an upstream that isn't there), plain and under ASAN.
 
 ## Static files
 

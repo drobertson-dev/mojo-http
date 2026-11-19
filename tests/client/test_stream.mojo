@@ -42,6 +42,16 @@ def count(at: Int, slot: Int) -> Int:
     return Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at + 8 * slot)[]
 
 
+@no_inline
+def moved(at: Int) -> Bool:
+    """Whether slot 0 has changed since this was last asked (slot 3
+    remembers)."""
+    var p = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at)
+    var changed = p[0] != p[3]
+    p[3] = p[0]
+    return changed
+
+
 def hello(req: ServerRequest, res: ServerResponse):
     res.header("Content-Type", "text/plain")
     res.text("hello")
@@ -563,7 +573,11 @@ __async def held_back(port: Int, at: Int, dest: Int, scheme: StaticString, ca: S
     var o = __await client.open(flood_req)
     var stream = opened(o^, dest)
     var first = __await stream.next()
-    _ = __await sleep_ms(300)
+    # Until the sockets between have filled: then nothing more is sent.
+    var tries = 0
+    while moved(at) and tries < 40:
+        _ = __await sleep_ms(200)
+        tries += 1
     var sent = count(at, 0)
     _ = __await sleep_ms(200)
     var later = count(at, 0)
@@ -590,7 +604,7 @@ __async def held_back(port: Int, at: Int, dest: Int, scheme: StaticString, ca: S
 
 def test_a_slow_reader_holds_the_sender_back() raises:
     var server = start()
-    var counts = List[Int](length=2, fill=0)
+    var counts = List[Int](length=4, fill=0)
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(held_back(server.port(), Int(counts.unsafe_ptr()), Int(Pointer(to=out)), "http", ""))
@@ -636,7 +650,7 @@ __async def cancelled(port: Int, at: Int, dest: Int) -> Int:
 
 def test_a_task_cancelled_mid_stream() raises:
     var server = start()
-    var counts = List[Int](length=2, fill=0)
+    var counts = List[Int](length=4, fill=0)
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(cancelled(server.port(), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
@@ -778,6 +792,36 @@ __async def uploads(port: Int, dest: Int, scheme: StaticString, ca: StaticString
     var whole_req = make(url(port, "/sum", scheme, host), "POST", "a body given whole")
     var o3 = __await client.send(whole_req)
     note(dest, failure(o3))  # 6
+    # With its length declared: a Content-Length, and the pieces as they are.
+    var o4 = __await client.send(sum_req, length=6)
+    var sized = began(o4^, dest)
+    var s1 = __await sized.write("abc")
+    var s2 = __await sized.write("xyz")
+    var done4 = __await sized.finish()
+    note(dest, String(s1, s2, " ", whole(done4^)))  # 7
+    var o5 = __await client.send(sum_req, length=4)
+    var over = began(o5^, dest)
+    var v1 = __await over.write("abc")
+    var v2 = __await over.write("xyz")
+    note(dest, String(v1, " ", v2 == ERR_HTTP_CLIENT))  # 8: more than it declared
+    _ = over^
+    var o6 = __await client.send(sum_req, length=10)
+    var under = began(o6^, dest)
+    _ = __await under.write("abc")
+    var done6 = __await under.finish()
+    note(dest, whole(done6^))  # 9: less than it declared
+    # The response as a stream.
+    var o7 = __await client.send(sum_req)
+    var streamed = began(o7^, dest)
+    _ = __await streamed.write("abcxyz")
+    var o8 = __await streamed.respond()
+    var back = opened(o8^, dest)
+    var t = tally_new()
+    var code = __await back.next()
+    while code == 1:
+        tally_add(t, back)
+        code = __await back.next()
+    tally_end(t, back, code, dest)  # 10
     return 0
 
 
@@ -793,7 +837,7 @@ def test_a_body_sent_in_pieces() raises:
     _ = server.join()
     var total = 300000 * 109 + 97 + 98 + 99 + 120 + 121 + 122
     var finished = String(ERR_HTTP_CLIENT, " failed ", ERR_HTTP_CLIENT, ": the upload was already finished")
-    assert_equal(len(out), 7)
+    assert_equal(len(out), 11)
     assert_equal(out[0], String("0000 200|", SUMMED, total, "|False"))
     assert_equal(out[1], finished)
     assert_equal(out[2], String("0000 200|", SUMMED, total, "|True"))
@@ -801,6 +845,10 @@ def test_a_body_sent_in_pieces() raises:
     assert_equal(out[4], "1 idle, 0 active")
     assert_equal(out[5], "0 idle, 0 active")
     assert_equal(out[6], String("failed ", ERR_HTTP_CLIENT, ": a streamed request's body is written piece by piece, not given with it"))
+    assert_equal(out[7], "00 200|POST||6|657|False")
+    assert_equal(out[8], "0 True")
+    assert_equal(out[9], String("failed ", ERR_HTTP_CLIENT, ": less written than the upload's declared length"))
+    assert_equal(out[10], "200|POST|chunked|6|657|False|True|end")
 
 
 @no_inline
@@ -902,7 +950,7 @@ __async def relayed(port: Int, upstream: Int, at: Int, dest: Int) -> Int:
 def test_a_relay_stops_its_upstream() raises:
     var upstream = start()
     var server = start()
-    var counts = List[Int](length=3, fill=0)
+    var counts = List[Int](length=4, fill=0)
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(relayed(server.port(), upstream.port(), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
@@ -965,6 +1013,25 @@ def test_a_streamed_request_head() raises:
     var named = Request("http://example.test/up", "POST")
     named.header("Transfer-Encoding", "chunked")
     assert_equal(encode_request(named, 1 << 20, out2, True)[0], ERR_HTTP_CLIENT)  # the client's to write
+    # With a length; with another Host; asking to switch protocols.
+    var sized = Request("http://10.0.0.7:8080/up", "PUT")
+    sized.host = "files.example.test"
+    var out3 = List[UInt8]()
+    assert_equal(encode_request(sized, 1 << 20, out3, True, 12345)[0], 0)
+    assert_equal(
+        String(StringSlice(unsafe_from_utf8=Span(out3))),
+        "PUT /up HTTP/1.1\r\nHost: files.example.test\r\nContent-Length: 12345\r\n\r\n",
+    )
+    sized.host = "bad\r\nhost"
+    assert_equal(encode_request(sized, 1 << 20, out3, True, 12345)[0], ERR_HTTP_CLIENT)
+    var ws = Request("http://example.test/feed")
+    var out4 = List[UInt8]()
+    assert_equal(encode_request(ws, 1 << 20, out4, upgrade="websocket")[0], 0)
+    assert_equal(
+        String(StringSlice(unsafe_from_utf8=Span(out4))),
+        "GET /feed HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    assert_equal(encode_request(ws, 1 << 20, out4, upgrade="not a token")[0], ERR_HTTP_CLIENT)
 
 
 __async def secure(port: Int, plain: Int, at: Int, dest: Int) -> Int:
@@ -990,7 +1057,7 @@ __async def secure(port: Int, plain: Int, at: Int, dest: Int) -> Int:
 def test_streams_over_tls() raises:
     var server = start_tls()
     var plain = start()
-    var counts = List[Int](length=2, fill=0)
+    var counts = List[Int](length=4, fill=0)
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(secure(server.port(), plain.port(), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
@@ -1019,7 +1086,9 @@ def test_streams_over_tls() raises:
     assert_equal(held[1], "1 True True")
     assert_equal(held[2], "1 True 0 idle, 0 active")
     var total = 300000 * 109 + 97 + 98 + 99 + 120 + 121 + 122
-    assert_equal(len(sent), 7)
+    assert_equal(len(sent), 11)
+    assert_equal(sent[7], "00 200|POST||6|657|False")
+    assert_equal(sent[10], "200|POST|chunked|6|657|False|True|end")
     assert_equal(sent[0], String("0000 200|", SUMMED, total, "|False"))
     assert_equal(sent[2], String("0000 200|", SUMMED, total, "|True"))
     assert_equal(sent[5], "0 idle, 0 active")

@@ -287,7 +287,8 @@ def test_forwarding() raises:
         String("200|hello /hello?x=1|content-length=16;x-seen-host=", authority, ";x-seen-xff=203.0.113.9, 127.0.0.1;x-seen-proto=https;"),
     )
     assert_equal(out[1], "200|a posted body|content-length=13;x-method=POST;")
-    assert_equal(out[2], "200|chunk0;chunk1;chunk2;chunk3;|content-length=28;")
+    # (Whole, with a length, when its chunks came together; else as they came.)
+    assert_true(out[2].startswith("200|chunk0;chunk1;chunk2;chunk3;|"), out[2])
     assert_true(out[3].startswith("200||content-length=12;"), out[3])  # "hello /hello", as a GET
     assert_equal(out[4], "200|closing a|content-length=9;")
     assert_equal(out[5], "200|closing b|content-length=9;")

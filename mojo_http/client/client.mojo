@@ -68,6 +68,7 @@ from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.tls.client import (
     ERR_TLS_CLIENT,
     ERR_TLS_TRUNCATED,
+    VERIFY_FULL,
     tls_client_free,
     tls_client_new,
     tls_closed,
@@ -123,11 +124,23 @@ struct ClientTlsConfig(ImplicitlyCopyable):
     var ca_file: String
     var trust: TrustStore
     var identity: TlsIdentity
+    var verify: Int
+    """VERIFY_FULL unless changed (mojo_http/tls/client.mojo: VERIFY_CA
+    checks the chain and not the name, VERIFY_NONE nothing)."""
 
     def __init__(out self, ca_file: String = "", cert_file: String = "", key_file: String = "") raises:
         self.ca_file = ca_file
         self.trust = TrustStore(ca_file)
         self.identity = _identity_files(cert_file, key_file)
+        self.verify = VERIFY_FULL
+
+    def __init__(out self, trust: TrustStore, identity: TlsIdentity, verify: Int = VERIFY_FULL):
+        """From roots and a certificate loaded already (the reverse
+        proxy's, which every worker shares)."""
+        self.ca_file = String()
+        self.trust = trust
+        self.identity = identity
+        self.verify = verify
 
 
 def _identity_files(cert_file: String, key_file: String) raises -> TlsIdentity:
@@ -285,6 +298,9 @@ struct _Call(Movable):
     """The connection's data ended."""
     var interrupted: Int
     """What cut a stream's last read short (a deadline, a cancellation)."""
+    var upload_left: Int
+    """An upload with a declared length: its bytes still to write (-1: it
+    goes in chunks)."""
 
     def __init__(out self, pool: Int):
         self.pool = pool
@@ -323,6 +339,7 @@ struct _Call(Movable):
         self.piece_len = 0
         self.eof = False
         self.interrupted = 0
+        self.upload_left = -1
 
     def fail(mut self, code: Int, var message: String):
         if self.code == 0 and not self.cancelled:
@@ -349,7 +366,7 @@ def _io_failure(code: Int) -> String:
 
 
 @no_inline
-def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE) -> Int:
+def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE, length: Int = -1) -> Int:
     """A call for `request`: encoded, its connection taken from the pool or
     its addresses to connect to known (or a lookup started). Its address;
     a call that failed here goes straight to `_call_finish`."""
@@ -377,11 +394,12 @@ def _call_new(pool: Int, request: Request, deadline_ns: Int, mode: Int = _WHOLE)
     if c[].deadline <= now:
         c[].fail(ERR_TIMED_OUT, "the request's deadline passed")
         return addr
-    var e = encode_request(request, p[].max_body, c[].out, mode == _UPLOADED)
+    var e = encode_request(request, p[].max_body, c[].out, mode == _UPLOADED, length)
     if e[0] != 0:
         c[].fail(e[0], e[1].copy())
         return addr
     c[].sending = mode == _UPLOADED
+    c[].upload_left = length if mode == _UPLOADED else -1
     var i = _take_idle(p, c[].secure, c[].host, c[].port, now)
     if i >= 0:
         c[].stream = p[].idle[i].stream
@@ -511,7 +529,9 @@ def _call_connected(addr: Int, result: ConnectResult):
         c[].connected = True
         if c[].secure:
             var p = _PoolPtr(unsafe_from_address=c[].pool)
-            c[].tls = tls_client_new(p[].trust.trust.store, c[].host, _ip_bytes(c[].host), identity=p[].trust.identity.addr)
+            c[].tls = tls_client_new(
+                p[].trust.trust.store, c[].host, _ip_bytes(c[].host), verify=p[].trust.verify, identity=p[].trust.identity.addr
+            )
             if tls_code(c[].tls) != 0:
                 c[].fail(tls_code(c[].tls), tls_why(c[].tls))
     elif result.err == ERR_CANCELLED or result.err == ERR_TIMED_OUT:
@@ -971,6 +991,16 @@ def _stream_drop(addr: Int):
         _ = _call_finish(addr)
 
 
+def _stream_piece(addr: Int) -> Int:
+    """The piece `next` gave: its address (and `_stream_piece_len`)."""
+    var c = _call(addr)
+    return Int(c[].buf.unsafe_ptr()) + c[].piece_at
+
+
+def _stream_piece_len(addr: Int) -> Int:
+    return _call(addr)[].piece_len
+
+
 def _stream_status(addr: Int) -> Int:
     return _call(addr)[].response.status if addr != 0 else 0
 
@@ -1054,6 +1084,8 @@ struct ResponseStream(Movable):
 
 @no_inline
 def _open_finish(addr: Int) -> TaskOutcome[ResponseStream]:
+    if addr == 0:
+        return TaskOutcome[ResponseStream].failed(ERR_HTTP_CLIENT, "the upload was already finished")
     var c = _call(addr)
     if c[].code == 0 and not c[].cancelled:
         c[].response.reused = c[].reused
@@ -1207,9 +1239,18 @@ def _upload_piece(addr: Int, data: Int, n: Int, deadline_ns: Int):
         c[].fail(ERR_HTTP_CLIENT, "the upload is finished")
         return
     c[].deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
+    var piece = Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n)
+    if c[].upload_left >= 0:
+        # A declared length: the bytes as they are, and no more of them.
+        if n > c[].upload_left:
+            c[].fail(ERR_HTTP_CLIENT, "more written than the upload's declared length")
+            return
+        c[].upload_left -= n
+        c[].out.extend(piece)
+        return
     var size = String(hex(n)[byte=2:], "\r\n")
     c[].out.extend(size.as_bytes())
-    c[].out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
+    c[].out.extend(piece)
     c[].out.extend(StringSlice("\r\n").as_bytes())
 
 
@@ -1222,16 +1263,22 @@ def _upload_code(addr: Int) -> Int:
 
 
 @no_inline
-def _upload_end(addr: Int, deadline_ns: Int):
-    """The last chunk; from here the call reads its response."""
+def _upload_end(addr: Int, deadline_ns: Int, streamed: Bool = False):
+    """The last chunk; from here the call reads its response (`streamed`:
+    as a stream, its head only)."""
     if addr == 0:
         return
     var c = _call(addr)
     if c[].code != 0 or c[].cancelled or not c[].sending:
         return
     c[].deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
-    c[].out.extend(StringSlice("0\r\n\r\n").as_bytes())
+    if c[].upload_left > 0:
+        c[].fail(ERR_HTTP_CLIENT, "less written than the upload's declared length")
+        return
+    if c[].upload_left < 0:
+        c[].out.extend(StringSlice("0\r\n\r\n").as_bytes())
     c[].sending = False
+    c[].streaming = streamed
 
 
 struct Upload(Movable):
@@ -1282,6 +1329,16 @@ struct Upload(Movable):
         _upload_end(call, deadline_ns)
         _ = __await _run(call)
         return _call_finish(call)
+
+    @always_inline
+    __async def respond(mut self, deadline_ns: Int = -1) -> TaskOutcome[ResponseStream]:
+        """End the body and read the response's head, by `deadline_ns`:
+        `finish`, with the response as a stream (`Client.open`'s)."""
+        var call = self._call
+        self._call = 0
+        _upload_end(call, deadline_ns, True)
+        _ = __await _run(call)
+        return _open_finish(call)
 
 
 @no_inline
@@ -1474,11 +1531,13 @@ struct Client(ImplicitlyCopyable):
         return _open_finish(call)
 
     @always_inline
-    __async def send(self, request: Request, deadline_ns: Int = -1) -> TaskOutcome[Upload]:
+    __async def send(self, request: Request, deadline_ns: Int = -1, length: Int = -1) -> TaskOutcome[Upload]:
         """Send `request`'s head, its body to follow in pieces
-        (`Upload.write`, then `finish` for the response). The body goes
-        chunked; `request.body` stays empty."""
-        var call = _call_new(self._state, request, deadline_ns, _UPLOADED)
+        (`Upload.write`, then `finish` for the response, or `respond` for
+        it as a stream). The body goes chunked, or, if its `length` is
+        given, with a Content-Length that the pieces must add up to;
+        `request.body` stays empty."""
+        var call = _call_new(self._state, request, deadline_ns, _UPLOADED, length)
         _ = __await _run(call)
         return _send_finish(call)
 

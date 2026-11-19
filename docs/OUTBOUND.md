@@ -35,6 +35,8 @@ struct FetchUpstream(AsyncRoute):
     and bracketed IPv6.
   - **The rest:** a port, and a percent-encoded path and query.
   - **Refused:** userinfo, fragments, raw non-ASCII, and scoped IPv6.
+- **`request.host`** sends another Host than the URL's (a server
+  reached by its address; a proxy passing its client's on).
 - **The client writes Host and the framing fields itself.** A request
   that sets them, a connection-control field (Connection, Keep-Alive,
   Proxy-Connection, TE, Trailer, Upgrade) or Expect fails. So do CONNECT
@@ -110,9 +112,11 @@ while code == 1:                                            # 1: a piece; 0: the
   var result = __await upload.finish()                       # the last chunk, then the response
   ```
 
-  The body goes with chunked transfer coding. `write` returns 0 or the
-  failure's code; an upload dropped before `finish` closes its
-  connection. For a piece made before a loop and written inside it, take
+  The body goes with chunked transfer coding, or, if `send` is given
+  its `length`, with a Content-Length that the pieces must add up to.
+  `write` returns 0 or the failure's code; an upload dropped before
+  `finish` closes its connection. `upload.respond()` is `finish` with the
+  response as a stream. For a piece made before a loop and written inside it, take
   its address and length first and use `write_bytes(addr, n)`: Mojo 1.2
   doesn't build a `String` read after an `__await` in a loop
   ([ASYNC-ENVELOPE.md](ASYNC-ENVELOPE.md), rule 6).

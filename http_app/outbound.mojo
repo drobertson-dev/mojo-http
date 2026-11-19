@@ -65,9 +65,12 @@ struct Client(ImplicitlyCopyable):
         return _settled(context, result^)
 
     @always_inline
-    __async def send(self, context: Context, request: OutboundRequest, deadline_ns: Int = -1) -> TaskOutcome[Upload]:
-        """Send `request`'s head, its body to follow in pieces."""
-        var result = __await self.native.send(request, _capped(context, deadline_ns))
+    __async def send(
+        self, context: Context, request: OutboundRequest, deadline_ns: Int = -1, length: Int = -1
+    ) -> TaskOutcome[Upload]:
+        """Send `request`'s head, its body to follow in pieces (of
+        `length` bytes in all, if that is given)."""
+        var result = __await self.native.send(request, _capped(context, deadline_ns), length)
         return _settled(context, result^)
 
     @always_inline

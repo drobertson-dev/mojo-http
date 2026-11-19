@@ -28,7 +28,7 @@ each milestone's notes, measurements and decisions, in order.
 | 17: HTTP/3 | Working: QUIC and HTTP/3 with QPACK for the same applications, checked against aioquic; off by default (`ServerConfig.h3`); see Next |
 | 18: PostgreSQL | Done: a client in Mojo (`mojo_http.pg`), protocol 3.0 with SCRAM-SHA-256, prepared statements, pipelined worker-local pools, interactive transactions; checked against postgres:18 (`pixi run pg-check`); TLS to the server later |
 | 19: gRPC | Done for unary calls: `mojo_http.grpc` and response trailers on HTTP/1.1, HTTP/2 and HTTP/3; checked with grpcio; streaming calls later |
-| 20: reverse proxy | Done for HTTP/1.1 upstreams: `Upstream`, pipelined worker-local pools, retries of idempotent requests, 502 and 504; TLS upstreams, upgrades and streaming later |
+| 20: reverse proxy | Done for HTTP/1.1 upstreams: `Upstream`, pipelined worker-local pools, retries of idempotent requests, 502 and 504; TLS upstreams; long and unsized bodies passed on as they come, both ways, with backpressure and either side's leaving ending the other |
 | 21: templates | Done: `mojo_http.template`, Vue's template syntax rendered on the server over typed data, checked at load ([TEMPLATES.md](TEMPLATES.md)); the reactive and generative uses of the same syntax come later |
 | 22: Redis | Done: a client in Mojo (`mojo_http.redis`), RESP2 over pipelined worker-local pools, and a process-wide cache (`mojo_http.cache`); TLS, pub/sub and RESP3 later |
 
