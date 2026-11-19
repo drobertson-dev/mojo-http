@@ -961,6 +961,12 @@ worker's pool of pipelined connections, as the PostgreSQL client pools.
   once, and fails the rest with 502; an unreachable upstream is 502, a
   late one 504. `Connection: close` from the upstream sends what was
   queued behind it elsewhere.
+- **A client that goes away** while its request is with the upstream
+  closes that upstream connection, if the request has it to itself: the
+  upstream's handler is cancelled as if the client had been its own (a
+  transaction it holds open is rolled back). With other requests
+  pipelined on the connection it is left to answer them, and the answer
+  nobody waits for is read and dropped.
 
 An `https://` upstream is reached over TLS 1.3 (ALPN http/1.1, SNI) by
 the outbound client's sessions, verified against the system's roots or
@@ -1012,7 +1018,8 @@ by a client that stops, and its handler stopped when the client leaves;
 streams beside a pool of one; the same through a group and to a TLS
 upstream; request bodies of 12 MiB with a length and 3 MiB in chunks, a
 64 MiB one held back by an upstream that reads slowly, a client leaving
-part way, an upstream that isn't there), plain and under ASAN.
+part way, an upstream that isn't there; a client giving up on a whole
+request, and the upstream's handler told), plain and under ASAN.
 WebSockets: `tests/http/test_upstream_ws.mojo` (text, binary and 300 KiB
 there and back, fifty messages in order, the subprotocol, the forwarded
 fields, each side's close reaching the other with its code and reason, a

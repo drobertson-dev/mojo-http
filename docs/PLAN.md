@@ -141,7 +141,31 @@ In order:
    - HttpArena's own 64-core runs, through a pull request once the
      repositories are public.
    - Before that, a 64-vCPU AWS instance (the quota needs raising).
-7. **Release.** The packages exist; linux-64 builds, a channel and the
+7. **The features for 1.0: done, and frozen** (2026-11-19). Six gaps were
+   closed, in the order their parts depend on each other:
+   - PostgreSQL's interactive transactions (`Postgres.begin`);
+   - the API layer's response models, list lengths, times and durations;
+   - messages between workers (`Hub`);
+   - the outbound client's streams, server-sent events, uploads in
+     pieces and redirects;
+   - the reverse proxy passing bodies and event streams through as they
+     come, and WebSockets, on a WebSocket client of the outbound
+     client's;
+   - gRPC's deadlines kept by the server, and bindings generated from
+     `.proto` files.
+
+   The line drawn for the freeze was one application using them
+   together, and its checks: [examples/forms](../examples/forms/README.md)
+   and `pixi run app-check` (what it serves, failures, cancellations,
+   concurrency, a graceful stop). Left out on purpose, and said so where
+   each belongs in [PROTOCOLS.md](PROTOCOLS.md): HTTP/2 server push and
+   the h2c upgrade, CONNECT tunnels, TLS 1.2, OCSP stapling, ECH, 0-RTT,
+   QPACK's dynamic table, Redis Cluster, RESP3 and Sentinel, PostgreSQL's
+   COPY and binary formats, gRPC reflection and a gRPC client, HTTP/3 in
+   the ASGI bridge. Between the freeze and 1.0: the sanitizer, fuzz and
+   soak lanes over all of it, the many-core run, and a reading of the
+   public names.
+8. **Release.** The packages exist; linux-64 builds, a channel and the
    uploads come with the public release.
 
 After 1.0:

@@ -27,7 +27,10 @@ the hop-by-hop ones and Date (the server writes its own), the body
 A connection lost with requests on it: the idempotent ones that weren't
 retried yet go again on another connection; the rest are 502. One that
 can't be reached is 502, one that answers too late (the deadline, 30 s by
-default) 504.
+default) 504. A client that goes away while its request is with the
+upstream closes that connection, if the request has it to itself, so the
+upstream's handler learns of it (with others pipelined behind, the
+answer is read and dropped instead).
 
 Bodies that are short and all there go whole, which is what the pool is
 fast at. The rest are passed on as they come, with nothing held but the
@@ -387,9 +390,6 @@ struct _Call(Movable):
     var max_body: Int
     var unreached: Bool
     """It failed unsent, its upstream unreachable: another may take it."""
-    var waited: Int
-    """What the wait for the response ended with (0, or a deadline or a
-    cancellation)."""
     var gone: Bool
     """Its client went away mid-stream."""
 
@@ -408,7 +408,6 @@ struct _Call(Movable):
         self.response = UpResponse()
         self.max_body = 0
         self.unreached = False
-        self.waited = 0
         self.gone = False
 
     def fail(mut self, code: Int, var message: String):
@@ -555,10 +554,26 @@ def _call_wait_step(addr: Int, resumed: Bool) -> Int:
         why = ERR_TIMED_OUT
     if why != 0:
         q[].state = _Q_ABANDONED
+        if why == ERR_CANCELLED:
+            _left(q)
         return why
     q[].waiter = ex[].begin_wait()
     ex[].arm_timer(q[].deadline, q[].waiter)
     return IO_PENDING
+
+
+def _left(q: _CallPtr):
+    """The call's client went away (its task was cancelled) with the
+    request on the wire. If the request has its connection to itself, the
+    connection is closed, which is how the upstream learns to stop; with
+    others pipelined on it, it is left to answer them, and this call's
+    answer is dropped when it comes."""
+    var addr = q[].conn
+    if addr == 0:
+        return
+    var c = _conn(addr)
+    if c[].state == _C_READY and c[].sent == 1 and len(c[].queue) == 1:
+        _die(addr, ERR_CLOSED, "the client went away")  # (frees the call: it is abandoned)
 
 
 struct _CallWait:
@@ -1508,10 +1523,13 @@ def _lent_take(q: _CallPtr) -> Int:
 def _lent_begin(addr: Int, code: Int, res: Response) -> Int:
     """The wait for the response is over. `_L_WHOLE` if it ended the
     ordinary way (`_lent_end` answers); else the head goes to the client
-    and the first piece is ready."""
+    and the first piece is ready. (A wait that was given up, `code` not
+    0, has left the record to its connection, which may have freed it:
+    it isn't read.)"""
+    if code != 0:
+        return _L_WHOLE
     var q = _call(addr)
-    q[].waited = code
-    if code != 0 or q[].state != _Q_STREAM:
+    if q[].state != _Q_STREAM:
         return _L_WHOLE
     ref r = q[].response
     res.status(r.status)
@@ -1633,14 +1651,14 @@ def _lent_read(addr: Int, why: Int) -> Int:
 
 
 @no_inline
-def _lent_end(addr: Int, step: Int, res: Response) -> Int:
+def _lent_end(addr: Int, step: Int, code: Int, res: Response) -> Int:
     """The handler's return: 0, or 1 for a response given up part way (the
     server then cuts its client's short). The connection goes back to its
     driver (the body ended), or is closed (anything else), and the call is
-    freed."""
-    var q = _call(addr)
+    freed. `code` is what the wait for the response ended with."""
     if step == _L_WHOLE:
-        return _call_finish(addr, q[].waited, res)
+        return _call_finish(addr, code, res)
+    var q = _call(addr)
     var status = 1
     if step == _L_END and q[].conn != 0:
         var conn = q[].conn
@@ -1668,7 +1686,7 @@ __async def _answer(call: Int, code: Int, res: Response) -> Int:
         else:
             var why = __await _LentWait(call)
             step = _lent_read(call, why)
-    return _lent_end(call, step, res)
+    return _lent_end(call, step, code, res)
 
 
 # ------------------------------------------- a request passed on as it comes
@@ -1926,9 +1944,12 @@ struct _Plan(Movable):
     var member: Int
     var call: Int
     """The call that settled it."""
+    var code: Int
+    """What its wait ended with."""
 
     def __init__(out self, group: Int, got: Int, deadline: Int, n: Int):
         self.call = 0
+        self.code = 0
         self.group = group
         self.got = got
         self.deadline = deadline
@@ -2019,12 +2040,12 @@ def _plan_settled(plan: Int, call: Int, code: Int) -> Bool:
     then): True unless the member couldn't be reached and another is left
     to try (then the member is down here for DOWN_NS, and the call is
     dropped)."""
-    var q = _call(call)
     var pl = _PlanPtr(unsafe_from_address=plan)
     pl[].call = call
-    q[].waited = code
+    pl[].code = code
     if code != 0:
-        return True
+        return True  # (given up: the record is its connection's now, and isn't read)
+    var q = _call(call)
     if not (q[].unreached and q[].code == ERR_UPSTREAM):
         return True
     var g = _GroupPtr(unsafe_from_address=pl[].group)
@@ -2068,8 +2089,8 @@ def _pick(group: Int) -> Int:
 
 
 @no_inline
-def _call_waited(addr: Int) -> Int:
-    return _call(addr)[].waited
+def _plan_code(plan: Int) -> Int:
+    return _PlanPtr(unsafe_from_address=plan)[].code
 
 
 @no_inline
@@ -2145,8 +2166,9 @@ struct Upstreams(ImplicitlyCopyable, Sized):
                 var call = _plan_call(plan, req)
                 var code = __await _CallWait(call)
                 settled = _plan_settled(plan, call, code)
+            var waited = _plan_code(plan)
             var answer = _plan_end(plan)
-            status = __await _answer(answer, _call_waited(answer), res)
+            status = __await _answer(answer, waited, res)
         elif mode == _M_STREAM:
             status = __await relay_exchange(_x_begin(first, req, deadline_ns), req, res, _idle_ms(first), deadline_ns)
         else:

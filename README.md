@@ -118,6 +118,12 @@ async streaming, uploads, a WebSocket, access logging and graceful shutdown.
 live metrics and an access log through `App.on_response` and
 `http_app.observe`.
 
+[examples/forms](examples/forms/README.md) is a whole application: a form
+builder's backend on PostgreSQL, behind the reverse proxy, with a
+WebSocket feed, a summary streamed from another service, and a gRPC side
+generated from its `.proto` file. `pixi run app-check` runs it and checks
+it as one, failures, cancellations and concurrency included.
+
 ## Included
 
 - A worker-local runtime with task ownership, join, yielding, cancellation,
@@ -128,11 +134,14 @@ live metrics and an access log through `App.on_response` and
   HTTP/3 (RFC 9220), with permessage-deflate (RFC 7692) when enabled.
 - HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc, Retry),
   response trailers, and gRPC (unary and streaming calls, compressed
-  requests and replies, deadlines) with a Protocol Buffers codec.
-- PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256
-  pipelined transactions and LISTEN/NOTIFY for PostgreSQL; pub/sub for
-  Redis; TLS to both), a process-wide cache, and a reverse proxy
-  to HTTP/1.1 upstreams, plain or HTTPS, one or a balanced group.
+  requests and replies, deadlines the server keeps) with a Protocol
+  Buffers codec and bindings generated from `.proto` files.
+- PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256,
+  pipelined and interactive transactions and LISTEN/NOTIFY for
+  PostgreSQL; pub/sub for Redis; TLS to both), a process-wide cache,
+  messages between workers, and a reverse proxy to HTTP/1.1 upstreams,
+  plain or HTTPS, one or a balanced group, that passes long bodies,
+  event streams and WebSockets through as they come.
 - Server-rendered [templates](docs/TEMPLATES.md) in Vue's syntax over
   typed data, checked when they load.
 - Native Mojo TLS 1.3 protocol state on AWS-LC primitives, including
@@ -144,7 +153,8 @@ live metrics and an access log through `App.on_response` and
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
 - An ASGI bridge for Python applications (FastAPI, Starlette).
 - An outbound HTTP/1.1 client, plain and HTTPS (TLS 1.3, certificates
-  always verified), with a worker-local pool. The database clients and
+  always verified), with a worker-local pool, streamed bodies both ways,
+  server-sent events, redirects when asked, and WebSockets. The database clients and
   the proxy use its TLS sessions, verified unless their configuration says
   otherwise (PostgreSQL's sslmode, `rediss://?verify=`), and present a
   client certificate when a server asks.

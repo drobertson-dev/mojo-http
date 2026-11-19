@@ -14,6 +14,8 @@
 # byte for byte, with the fields a forwarded request has; an upstream
 # that reads slowly slows the client's writes; a client that leaves part
 # way stops the upstream's handler; an upstream that isn't there is a 502.
+# And a request that is whole, its client gone while the upstream still
+# works on it: the upstream's handler is told.
 
 from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
@@ -211,8 +213,18 @@ __async def sum(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def wait(req: Request, res: Response) -> Int:
+    """Three seconds, unless its client goes first."""
+    var st = __await req.context().sleep_ms(3000)
+    if st.code != 0:
+        bump(2)
+    res.text("waited")
+    return 0
+
+
 def back_routes() -> Router:
     var r = Router()
+    r.get[wait]("/wait")
     r.post[sum]("/sum")
     r.get("/hello", hello)
     r.get[big]("/big")
@@ -285,6 +297,31 @@ def _make_nowhere() -> Upstream:
         return Upstream(String("http://127.0.0.1:", _ports()[].tls), max_conns=4)
     except e:
         abort(String(e))
+
+
+def _make_leaver() -> Upstream:
+    try:
+        return Upstream(String("http://127.0.0.1:", _ports()[].back), max_conns=4)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def _leaver() -> Pointer[Upstream, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream_stream.leaver", _make_leaver].get_or_create_ptr()
+    except:
+        abort("no upstream")
+
+
+__async def forward_leaver(req: Request, res: Response) -> Int:
+    return __await _leaver()[].forward(req, res)
+
+
+def front_leaver() -> Router:
+    var r = Router()
+    r.fallback[forward_leaver]()
+    return r^
 
 
 def _make_group() -> Upstreams:
@@ -884,6 +921,42 @@ def test_request_bodies_passed_on_as_they_come() raises:
     assert_true(out[3].startswith(slow), out[3])
     assert_equal(out[4], "0 1")
     assert_true(out[5].startswith("502|502 Bad Gateway"), out[5])
+
+
+__async def left(port: Int, dest: Int) -> Int:
+    """A client gives up on a request the upstream is still working on."""
+    var client = make_client()
+    var before = count(2)
+    var wait_req = make(port, "/wait")
+    var o = __await client.request(wait_req, now_ns() + 200_000_000)
+    note(dest, String(o.is_success()))  # 0: its deadline passed, and it closed its connection
+    var waited = 0
+    while count(2) == before and waited < 60:
+        _ = __await sleep_ms(20)
+        waited += 1
+    note(dest, String(count(2) - before, " ", waited < 60))  # 1: the upstream's handler was told, well inside its three seconds
+    var hello_req = make(port, "/hello")
+    var o2 = __await client.request(hello_req)
+    note(dest, whole(o2^))  # 2: and the proxy goes on, on a new connection
+    return 0
+
+
+def test_a_client_that_leaves_is_told_to_the_upstream() raises:
+    var back = start_back()
+    var front = HttpServer.start(front_leaver(), "127.0.0.1", 0, workers=1)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(left(front.port(), Int(Pointer(to=out))))
+    _ = rt^
+    front.shutdown(2000)
+    _ = front.join()
+    back.stop()
+    _ = back.join()
+    while len(out) < 3:
+        out.append("missing")
+    assert_equal(out[0], "False")
+    assert_equal(out[1], "1 True")
+    assert_equal(out[2], "200|hello|5")
 
 
 def closed_port() raises -> Int:

@@ -148,6 +148,22 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    reassigned under an `if` whose condition was awaited (`if __await
    send(...) != 0: i = last`); compute the next value in a helper.
 
+13. No loop whose condition reads a field of a struct an await returned
+   (found 2026-11-19): `var st = __await box.next()` then `while st.code
+   == 0: ...; st = __await box.next()` never finishes compiling (the
+   compiler runs until it is killed, with no message). Read the field
+   where the value is made and loop on a plain one:
+
+       var more = True
+       while more:
+           var st = __await box.next()
+           more = st.code == 0
+           if more:
+               ...
+
+   An awaitable that returns an `Int` (`stream.next()`, `call.recv()`)
+   has no such trouble.
+
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
 `range(a, b)` and iterating a `List` are still miscompiled, so the rule

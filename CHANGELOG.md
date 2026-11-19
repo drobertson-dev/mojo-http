@@ -230,6 +230,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection, 502 and 504; `https://` upstreams over TLS.
 - `Upstreams`: a group of upstreams, each request to the least busy one
   that's up, the next if it can't be reached (down for 5 s).
+- A client that goes away while its request is with the upstream closes
+  that connection, when the request has it to itself, so the upstream's
+  handler is told (a transaction it holds open is rolled back).
 - Bodies passed on as they come: a response longer than `max_body`
   (1 MiB), an event stream, or a body with no length that pauses part
   way goes to the client a piece at a time; so does a request body that
@@ -301,6 +304,13 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   library and the Autobahn testsuite.
 
 **Applications**
+- `examples/forms`: a whole application, and its checks (`pixi run
+  app-check`). A form builder's backend on PostgreSQL behind the reverse
+  proxy: submissions as interactive transactions, validation and response
+  models, a WebSocket feed across workers, a summary streamed from another
+  service, gRPC from generated bindings. It is checked as one, with
+  PostgreSQL restarted under it, clients leaving mid-request, deadlines,
+  fifty submissions at once to a form that takes ten, and a graceful stop.
 - An `App` interface bound at compile time, with synchronous handlers and
   async handlers. Async handlers await, stream, and read bodies as they
   arrive.
