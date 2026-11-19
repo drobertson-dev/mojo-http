@@ -4,14 +4,17 @@
 # bindings that tests/grpc/codegen/kitchen_server.mojo serves, and
 # grpcio-tools (protoc) makes the Python ones that
 # tests/grpc/codegen/kitchen_check.py calls it with. Also: what the
-# generator refuses, and that it says so.
+# generator refuses, and that it says so. Then the other way round: the
+# client the generator makes (tests/grpc/codegen/kitchen_client.mojo, on
+# mojo_http.grpc's client) calls that server, and grpcio's own
+# (tests/grpc/proxy/py_kitchen_server.py).
 #
 #   pixi run grpc-codegen-check
 #   ASAN=1 pixi run grpc-codegen-check     # the server built with AddressSanitizer
 #
 # grpcio and grpcio-tools (Apache-2.0) are installed into a virtualenv
 # under build/, at pinned versions. Nothing is vendored. GRPC_PORT picks
-# the port (18571).
+# the first of two ports (18571).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -59,6 +62,11 @@ mojo build -I . -I "$OUT" $FLAGS $LINK tests/grpc/codegen/kitchen_server.mojo -o
     echo "FAIL building the generated bindings (see $OUT/build.log)"
     exit 1
 }
+# shellcheck disable=SC2086
+mojo build -I . -I "$OUT" $FLAGS $LINK tests/grpc/codegen/kitchen_client.mojo -o "$OUT/kitchen_client" >"$OUT/client-build.log" 2>&1 || {
+    echo "FAIL building the generated client (see $OUT/client-build.log)"
+    exit 1
+}
 "$OUT/kitchen_server" "$PORT" >"$OUT/server.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null' EXIT
@@ -75,6 +83,32 @@ else
     grep -v '^ok' "$OUT/check.log" | head -20 | cut -c1-600 | sed 's/^/       /'
     bad=1
 fi
+client() { # client NAME PORT [py]
+    name=$1
+    shift
+    if perl -e 'alarm 120; exec @ARGV' "$OUT/kitchen_client" "$@" >"$OUT/client.log" 2>&1; then
+        printf 'ok   %-40s %s checks\n' "$name" "$(grep -c '^ok' "$OUT/client.log")"
+    else
+        echo "FAIL $name:"
+        grep -v '^ok' "$OUT/client.log" | head -20 | cut -c1-600 | sed 's/^/       /'
+        bad=1
+    fi
+    if grep -q "AddressSanitizer" "$OUT/client.log"; then
+        bad=1
+    fi
+}
+client "kitchen_client.mojo, to this server" "$PORT"
+kill $SERVER 2>/dev/null
+wait $SERVER 2>/dev/null
+"$PY" -I tests/grpc/proxy/py_kitchen_server.py "$((PORT + 1))" "$OUT/py" >"$OUT/py_server.log" 2>&1 &
+SERVER=$!
+i=0
+until grep -q "listening" "$OUT/py_server.log" 2>/dev/null; do
+    i=$((i + 1))
+    [ $i -lt 100 ] || { echo "grpcio's server didn't start (see $OUT/py_server.log)"; exit 1; }
+    sleep 0.1
+done
+client "kitchen_client.mojo, to grpcio's server" "$((PORT + 1))" py
 kill $SERVER 2>/dev/null
 wait $SERVER 2>/dev/null
 if grep -q "AddressSanitizer\|ABORT" "$OUT/server.log"; then

@@ -4,13 +4,17 @@ package forms.v1
   message FormRef -> FormRef
   message Stats -> Stats
   message Event -> Event
-  service Forms -> FormsService, add_forms
+  service Forms -> FormsService, add_forms, FormsClient
 """
 
 from mojo_http.grpc import (
+    ERR_GRPC,
     GRPC_INTERNAL,
     GRPC_OK,
     GrpcCall,
+    GrpcChannel,
+    GrpcClientCall,
+    GrpcReply,
     GrpcStream,
     ProtoPacked,
     ProtoReader,
@@ -31,6 +35,7 @@ from mojo_http.grpc import (
     zigzag64,
 )
 from mojo_http.http import Request, Response, Router
+from mojo_http.client.outcome import TaskOutcome
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
@@ -364,3 +369,43 @@ def add_forms[S: FormsService](mut router: Router):
     """Route forms.v1.Forms's methods to `S`."""
     router.post[_forms_get_stats[S]](FORMS_GET_STATS)
     router.post[_forms_watch[S]](FORMS_WATCH)
+
+
+@no_inline
+def _reply_Stats(var o: TaskOutcome[GrpcReply]) -> TaskOutcome[Stats]:
+    """A unary call's reply read as Stats, or the call's failure."""
+    if not o.is_success():
+        if o.kind == TaskOutcome[GrpcReply].CANCELLED:
+            return TaskOutcome[Stats].cancelled()
+        return TaskOutcome[Stats].failed(o.error.code, o.error.message.copy())
+    var reply = o.take_value()
+    var m = Stats()
+    if not m.parse(reply.bytes()):
+        return TaskOutcome[Stats].failed(ERR_GRPC + GRPC_INTERNAL, "the reply doesn't read as Stats")
+    return TaskOutcome[Stats].success(m^)
+
+
+struct FormsClient(Copyable, Movable):
+    """forms.v1.Forms, called through a `GrpcChannel`: a unary method gives its reply
+    (or the call's failure: `grpc_status(o.error.code)`), a streaming one
+    the call (`send`, `finish`, `recv`). Deadlines are absolute, on the
+    executor's clock (-1: none)."""
+
+    var channel: GrpcChannel
+
+    def __init__(out self, channel: GrpcChannel):
+        self.channel = channel
+
+    @always_inline
+    __async def get_stats(self, request: FormRef, deadline_ns: Int = -1) -> TaskOutcome[Stats]:
+        """rpc GetStats(FormRef) returns (Stats): unary."""
+        var message = request.encode()
+        var o = __await self.channel.unary(FORMS_GET_STATS, message, deadline_ns)
+        return _reply_Stats(o^)
+
+    def watch(self, deadline_ns: Int = -1) -> GrpcClientCall:
+        """rpc Watch(FormRef) returns (stream Event): server streaming. The call, not yet begun:
+        `send` the FormRef (`request.encode()`) and `finish`;
+        `recv` each Event (`m.parse(call.message())`) until it gives 0.
+        """
+        return self.channel.call(FORMS_WATCH, deadline_ns)

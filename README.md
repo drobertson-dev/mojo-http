@@ -134,8 +134,9 @@ it as one, failures, cancellations and concurrency included.
   HTTP/3 (RFC 9220), with permessage-deflate (RFC 7692) when enabled.
 - HTTP/3 over QUIC (off by default; graceful drain, key updates, Alt-Svc, Retry),
   response trailers, and gRPC (unary and streaming calls, compressed
-  requests and replies, deadlines the server keeps) with a Protocol
-  Buffers codec and bindings generated from `.proto` files.
+  requests and replies, deadlines the server keeps; a client for calling
+  other services) with a Protocol Buffers codec and bindings, server and
+  client, generated from `.proto` files.
 - PostgreSQL and Redis clients (pipelined worker-local pools; SCRAM-SHA-256,
   pipelined and interactive transactions and LISTEN/NOTIFY for
   PostgreSQL; pub/sub and `MULTI`/`WATCH` transactions for Redis; TLS to

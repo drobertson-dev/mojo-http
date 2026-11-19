@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate mojo_http.grpc bindings from a proto3 file: a struct per message
 (its fields, `write`/`encode` and `parse`), constants per enum, and per
-service a trait to implement, the handlers that call it, and the routes.
+service a trait to implement, the handlers that call it and the routes,
+and a client to call it with.
 
     python3 tools/proto_to_mojo.py greeter.proto -o greeter_pb.mojo
 
@@ -29,6 +30,21 @@ fails the call with it (`call.fail(code, "why")` first, for a message):
     rpc Down(Req) returns (stream Resp)            down(request: Req, call: GrpcStream) -> Int        # __await call.send(reply.encode())
     rpc Up(stream Req) returns (Resp)              up(call: GrpcStream, mut reply: Resp) -> Int       # __await call.recv(), m.parse(call.message())
     rpc Both(stream Req) returns (stream Resp)     both(call: GrpcStream) -> Int
+
+To call a service, its client over a `GrpcChannel`:
+
+    from greeter_pb import GreeterClient, HelloRequest
+
+    var greeter = GreeterClient(GrpcChannel("http://127.0.0.1:50051"))
+    var request = HelloRequest()
+    request.name = "Mojo"
+    var o = __await greeter.say_hello(request)        # TaskOutcome[HelloReply]
+
+A unary method takes the request and gives the reply, or the call's
+failure (`grpc_status(o.error.code)`, `o.error.message`). A streaming
+method gives the call itself (`GrpcClientCall`: `send`, `finish`, `recv`),
+its messages encoded and parsed with the generated types
+(`request.encode()`, `reply.parse(call.message())`).
 
 What maps: every scalar type (the integers are `Int`; a uint64 past 2^63
 keeps its bits), string (`String`, checked as UTF-8), bytes
@@ -931,6 +947,72 @@ def gen_service(s, package, messages, enums, out, out_helpers):
         out.append("    pass")
     out.append("")
     out.append("")
+    gen_client(s, name, full, plans, out, out_helpers)
+
+
+def gen_client(s, name, full, plans, out, out_helpers):
+    """The service's client: a unary method takes the request and gives the
+    reply's outcome; a streaming one gives the call."""
+    for rpc, req, rep, method in plans:
+        if rpc["up"] or rpc["down"] or ("reply", rep) in out_helpers:
+            continue
+        out_helpers.add(("reply", rep))
+        out.append("@no_inline")
+        out.append("def _reply_%s(var o: TaskOutcome[GrpcReply]) -> TaskOutcome[%s]:" % (rep, rep))
+        out.append('    """A unary call\'s reply read as %s, or the call\'s failure."""' % rep)
+        out.append("    if not o.is_success():")
+        out.append("        if o.kind == TaskOutcome[GrpcReply].CANCELLED:")
+        out.append("            return TaskOutcome[%s].cancelled()" % rep)
+        out.append("        return TaskOutcome[%s].failed(o.error.code, o.error.message.copy())" % rep)
+        out.append("    var reply = o.take_value()")
+        out.append("    var m = %s()" % rep)
+        out.append("    if not m.parse(reply.bytes()):")
+        out.append('        return TaskOutcome[%s].failed(ERR_GRPC + GRPC_INTERNAL, "the reply doesn\'t read as %s")' % (rep, rep))
+        out.append("    return TaskOutcome[%s].success(m^)" % rep)
+        out.append("")
+        out.append("")
+    out.append("struct %sClient(Copyable, Movable):" % name)
+    out.append('    """%s, called through a `GrpcChannel`: a unary method gives its reply' % full)
+    out.append("    (or the call's failure: `grpc_status(o.error.code)`), a streaming one")
+    out.append("    the call (`send`, `finish`, `recv`). Deadlines are absolute, on the")
+    out.append('    executor\'s clock (-1: none)."""')
+    out.append("")
+    out.append("    var channel: GrpcChannel")
+    out.append("")
+    out.append("    def __init__(out self, channel: GrpcChannel):")
+    out.append("        self.channel = channel")
+    for rpc, req, rep, method in plans:
+        const = "%s_%s" % (snake(name).upper().rstrip("_"), snake(rpc["name"]).upper().rstrip("_"))
+        shape = {(False, False): "unary", (False, True): "server streaming", (True, False): "client streaming",
+                 (True, True): "bidirectional streaming"}[(rpc["up"], rpc["down"])]
+        head = "rpc %s(%s%s) returns (%s%s): %s." % (
+            rpc["name"], "stream " if rpc["up"] else "", rpc["request"], "stream " if rpc["down"] else "", rpc["reply"], shape)
+        out.append("")
+        if not rpc["up"] and not rpc["down"]:
+            out.append("    @always_inline")
+            out.append("    __async def %s(self, request: %s, deadline_ns: Int = -1) -> TaskOutcome[%s]:" % (method, req, rep))
+            out.append('        """%s"""' % head)
+            out.append("        var message = request.encode()")
+            out.append("        var o = __await self.channel.unary(%s, message, deadline_ns)" % const)
+            out.append("        return _reply_%s(o^)" % rep)
+        else:
+            out.append("    def %s(self, deadline_ns: Int = -1) -> GrpcClientCall:" % method)
+            out.append('        """%s The call, not yet begun:' % head)
+            if rpc["up"]:
+                out.append("        `send` each %s (`m.encode()`), then `finish`;" % req)
+            else:
+                out.append("        `send` the %s (`request.encode()`) and `finish`;" % req)
+            if rpc["down"]:
+                out.append("        `recv` each %s (`m.parse(call.message())`) until it gives 0." % rep)
+            else:
+                out.append("        then `recv` once for the %s (`m.parse(call.message())`)." % rep)
+            out.append('        """')
+            out.append("        return self.channel.call(%s, deadline_ns)" % const)
+    if not plans:
+        out.append("")
+        out.append("    pass")
+    out.append("")
+    out.append("")
 
 
 def generate(text, source="a .proto file"):
@@ -972,17 +1054,19 @@ def generate(text, source="a .proto file"):
     for name in enums:
         out.append("  enum %s -> %s_*" % (name, mojo_name(name)))
     for s in doc["services"]:
-        out.append("  service %s -> %sService, add_%s" % (s["name"], s["name"], snake(s["name"]).rstrip("_")))
+        out.append("  service %s -> %sService, add_%s, %sClient" % (s["name"], s["name"], snake(s["name"]).rstrip("_"), s["name"]))
     out.append('"""')
     out.append("")
     out.append("from mojo_http.grpc import (")
-    for item in ("GRPC_INTERNAL", "GRPC_OK", "GrpcCall", "GrpcStream", "ProtoPacked", "ProtoReader", "ProtoWriter",
+    for item in ("ERR_GRPC", "GRPC_INTERNAL", "GRPC_OK", "GrpcCall", "GrpcChannel", "GrpcClientCall", "GrpcReply", "GrpcStream",
+                 "ProtoPacked", "ProtoReader", "ProtoWriter",
                  "WIRE_I32", "WIRE_I64", "WIRE_LEN", "WIRE_VARINT", "as_double", "as_float", "as_int32", "as_sint32",
                  "as_sint64", "double_bits", "float_bits", "grpc_body_failed", "zigzag32", "zigzag64"):
         out.append("    %s," % item)
     out.append(")")
     out.append("from mojo_http.http import Request, Response, Router")
     if doc["services"]:
+        out.append("from mojo_http.client.outcome import TaskOutcome")
         out.append("from std.memory import dealloc, Layout, ThinAllocation")
         out.append("from std.memory.alloc import unsafe_alloc")
     out.append("")

@@ -344,6 +344,22 @@ def h2_pool_drain(addr: Int):
 
 
 @no_inline
+def h2_pool_release(addr: Int):
+    """Let go of the pool at a graceful stop: the streams under way
+    finish, each connection closes once it carries none, and the pool
+    goes with the last. Nothing more is asked of it."""
+    if addr == 0:
+        return
+    var p = _pool(addr)
+    if p[].closed:
+        return
+    p[].draining = True
+    for i in range(len(p[].conns)):
+        _wake_driver(p[].conns[i])
+    _pool_unhold(addr)
+
+
+@no_inline
 def h2_pool_close(addr: Int):
     """Close the pool: its connections go now, with the streams on them
     (ERR_CLOSED), and requests made later fail the same way."""
@@ -1047,6 +1063,17 @@ def _send_data(addr: Int):
                     i -= 1  # another stream took its place in the list
 
 
+def _is_status(p: Int, n: Int) -> Bool:
+    """Whether the field's name is `:status`."""
+    var want = ":status".as_bytes()
+    if n != len(want):
+        return False
+    for i in range(n):
+        if _b(p + i) != Int(want[i]):
+            return False
+    return True
+
+
 def _status_of(p: Int, n: Int) -> Int:
     if n != 3:
         return -1
@@ -1098,7 +1125,7 @@ def _block_done(addr: Int, sid: Int, end_stream: Bool, blk: Int, n: Int) -> Bool
     var count = len(c[].fields) // 4
     if s[].status == 0:
         var status = -1
-        if count > 0 and c[].fields[1] == 7 and _b(base + c[].fields[0]) == 0x3A:
+        if count > 0 and _is_status(base + c[].fields[0], c[].fields[1]):
             status = _status_of(base + c[].fields[2], c[].fields[3])
         if status < 100:
             _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "a response with no status")
@@ -1682,6 +1709,8 @@ def _take(s: _StreamPtr) -> Int:
 
 @no_inline
 def _stream_step(addr: Int, what: Int, deadline: Int, resumed: Bool) -> Int:
+    if addr == 0:
+        return H2_FAILED  # no stream: nothing to wait on
     var s = _stream(addr)
     var ex = current_executor()
     var why = 0

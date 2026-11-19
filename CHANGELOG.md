@@ -185,6 +185,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   packed fields, unknown fields kept), and a trait per service whose
   methods the generated handlers call. Checked against the Python that
   protoc generates from the same file.
+- A client (`GrpcChannel`): unary calls and streams either way or both,
+  metadata, deadlines sent and kept, statuses as failures, a dropped
+  call cancelled. The generator makes a service's client too (unary
+  methods typed by its messages). Checked against this server and
+  grpcio's.
 - A reply's HEADERS carry the status, the date and the content type; no
   content-length (a response with trailers ends where its stream does, on
   HTTP/2 and HTTP/3), and `grpc-accept-encoding` only for a client whose
@@ -704,8 +709,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - HTTP/2: no server push, no h2c upgrade (prior knowledge only). HTTP/3:
   no QPACK dynamic table, not in the ASGI bridge. No CONNECT tunnels.
 - TLS 1.3 only; no OCSP stapling, ECH or 0-RTT.
-- gRPC: no client (the HTTP/2 client it would sit on is there), no
-  reflection.
+- gRPC: no reflection; the client sends and takes messages uncompressed,
+  and doesn't retry or balance.
 - The reverse proxy: no active health checks or weights, no request
   trailers, no upgrades other than WebSockets.
 - Redis: no RESP3, cluster or sentinel. PostgreSQL: no COPY, text formats

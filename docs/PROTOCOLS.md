@@ -732,11 +732,37 @@ route a method (`POST /package.Service/Method`), with no generated code.
     The methods are `@always_inline __async def`s, which is what Mojo 1.2
     can await, and keep to [the async envelope](ASYNC-ENVELOPE.md).
   - **Not generated for:** proto2, imports, groups, extensions (each
-    reported); and no client stubs: there is no gRPC client here.
+    reported).
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
   HTTP/3.
 
-**Not implemented:** reflection, a gRPC client.
+- **A client** (`GrpcChannel`, client.mojo), on the HTTP/2 client
+  ([OUTBOUND.md](OUTBOUND.md)): a handle any worker calls through, each
+  with its own connections (`http://` with prior knowledge, `https://`
+  by ALPN `h2`).
+  - `__await channel.unary(path, message, deadline_ns)` gives the reply
+    (`GrpcReply`), or fails with the call's status: `ERR_GRPC + status`
+    as the outcome's code (`grpc_status` takes it back out), the
+    server's message, %-decoded, as its text.
+  - `channel.call(path, deadline_ns)` is a streaming call
+    (`GrpcClientCall`): `metadata` before anything is sent, `__await
+    send(message)`, `finish()`, `__await recv()` (1: a message; 0: over
+    with OK; -1: over with `status()`), `header` and `trailer` for the
+    server's metadata. Sending and receiving don't wait for each other.
+    A call dropped before it is over is cancelled (RST_STREAM), so the
+    server's handler is told.
+  - A deadline is absolute; it goes as `grpc-timeout`, and every wait
+    here keeps it too (DEADLINE_EXCEEDED). A server that can't be
+    reached is UNAVAILABLE; an answer that isn't gRPC's takes the status
+    gRPC's mapping gives its HTTP status.
+  - From a `.proto` file the generator also makes a service's client
+    (`GreeterClient(channel)`): a unary method takes the request struct
+    and gives the reply's (`TaskOutcome[HelloReply]`), a streaming one
+    gives the call.
+  - Messages go and come uncompressed (`grpc-accept-encoding: identity`);
+    no retries, no balancing over several addresses, no keepalive pings.
+
+**Not implemented:** reflection.
 
 **Checked by:** `pixi run h2-check`, with gRPC's own client (grpcio, its C
 core): sums, zero and negative values, an error and its message,
@@ -763,7 +789,16 @@ random and 200 calls at once all come back equal; a packed field sent
 unpacked and the reverse; unknown fields kept; six kinds of bytes that
 aren't a message, and eighty levels of nesting, refused; a status with
 its message, each kind of stream, deadlines; and what the generator
-refuses. Plain and under ASAN.
+refuses. Then the generated client (`tests/grpc/codegen/kitchen_client.mojo`)
+calls that server, and grpcio's own: a unary call, a status and its
+message, each kind of stream (both ways with each message answered
+before the next is sent), deadlines kept and sent, an unknown method, a
+stream cut by its deadline, 600 KB each way, 200 calls at once, a server
+that isn't there; and to grpcio's, a megabyte each way, metadata there
+and back, and a dropped call reaching the handler.
+`tests/grpc/test_client.mojo`: a channel over TLS (ALPN `h2`), answers
+that aren't gRPC's, a task cancelled while its call waits (the server's
+handler stopped), a closed channel. Plain and under ASAN.
 
 ## PostgreSQL (protocol 3.0), client side
 

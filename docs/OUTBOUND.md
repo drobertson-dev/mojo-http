@@ -168,7 +168,8 @@ while kind > 0:
 
 `mojo_http.client.h2` speaks HTTP/2 to one origin: the transport under
 the reverse proxy's HTTP/2 upstreams ([PROTOCOLS.md](PROTOCOLS.md),
-"Reverse proxy"), which is how gRPC passes through it. It is a lower
+"Reverse proxy"), which is how gRPC passes through it, and under the
+gRPC client (`mojo_http.grpc`'s `GrpcChannel`). It is a lower
 layer than `Client`: a pool of connections, and on each a stream per
 request, whose two halves are used apart.
 

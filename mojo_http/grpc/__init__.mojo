@@ -1,5 +1,6 @@
-"""gRPC over mojo_http's HTTP/2 server: unary and streaming calls
-(call.mojo) and Protocol Buffers' wire format (proto.mojo)."""
+"""gRPC over mojo_http's HTTP/2: a server's unary and streaming calls
+(call.mojo), a client's (client.mojo), and Protocol Buffers' wire format
+(proto.mojo)."""
 
 from .call import (
     GRPC_ABORTED,
@@ -27,6 +28,15 @@ from .call import (
     grpc_body_failed,
     grpc_message_text,
     grpc_timeout_ns,
+)
+from .client import (
+    ERR_GRPC,
+    GrpcChannel,
+    GrpcChannelConfig,
+    GrpcClientCall,
+    GrpcReply,
+    grpc_message_decode,
+    grpc_status,
 )
 from .proto import (
     WIRE_I32,

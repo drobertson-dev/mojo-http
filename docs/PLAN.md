@@ -27,7 +27,7 @@ each milestone's notes, measurements and decisions, in order.
 | 16: packaging | Done locally: the conda package `mojo-http` (the packages as `.mojoc`, beside the standard library) and the `mojo-http-asgi` wheel (the launcher, the server and its libraries; any CPython 3.12+), each tested from a fresh environment ([BUILDING.md](BUILDING.md#depending-on-it-without-the-source)). linux-64 builds need an x86 host; no channel or upload yet |
 | 17: HTTP/3 | Working: QUIC and HTTP/3 with QPACK for the same applications, checked against aioquic; off by default (`ServerConfig.h3`); see Next |
 | 18: PostgreSQL | Done: a client in Mojo (`mojo_http.pg`), protocol 3.0 with SCRAM-SHA-256, prepared statements, pipelined worker-local pools, interactive transactions; checked against postgres:18 (`pixi run pg-check`); TLS to the server later |
-| 19: gRPC | Done: `mojo_http.grpc`, unary and streaming calls, response trailers on HTTP/1.1, HTTP/2 and HTTP/3; a call's deadline kept by the server (answered and its handler cancelled when it passes); bindings generated from `.proto` files (`tools/proto_to_mojo.py`); checked with grpcio and protoc's own stubs, over HTTP/3 with aioquic, and through the reverse proxy |
+| 19: gRPC | Done: `mojo_http.grpc`, unary and streaming calls, response trailers on HTTP/1.1, HTTP/2 and HTTP/3; a call's deadline kept by the server (answered and its handler cancelled when it passes); bindings generated from `.proto` files (`tools/proto_to_mojo.py`); checked with grpcio and protoc's own stubs, over HTTP/3 with aioquic, and through the reverse proxy; a client (`GrpcChannel`) and generated service clients, checked against this server and grpcio's |
 | 20: reverse proxy | Done: `Upstream`, to HTTP/1.1 upstreams over pipelined worker-local pools (retries of idempotent requests, 502 and 504, TLS, long and unsized bodies passed on as they come, both ways, with backpressure and either side's leaving ending the other, WebSockets by their messages), and to HTTP/2 upstreams as streams carried both ways at once with their trailers, which is gRPC through the proxy |
 | 21: templates | Done: `mojo_http.template`, Vue's template syntax rendered on the server over typed data, checked at load ([TEMPLATES.md](TEMPLATES.md)); the reactive and generative uses of the same syntax come later |
 | 22: Redis | Done: a client in Mojo (`mojo_http.redis`), RESP2 over pipelined worker-local pools, TLS, pub/sub, `MULTI` and `WATCH` transactions, and a process-wide cache (`mojo_http.cache`); RESP3, cluster and sentinel later |
@@ -161,15 +161,14 @@ In order:
    each belongs in [PROTOCOLS.md](PROTOCOLS.md): HTTP/2 server push and
    the h2c upgrade, CONNECT tunnels, TLS 1.2, OCSP stapling, ECH, 0-RTT,
    QPACK's dynamic table, Redis Cluster, RESP3 and Sentinel, PostgreSQL's
-   COPY and binary formats, gRPC reflection and a gRPC client, HTTP/3 in
-   the ASGI bridge. Between the freeze and 1.0: the sanitizer, fuzz and
+   COPY and binary formats, gRPC reflection, HTTP/3 in the ASGI bridge. Between the freeze and 1.0: the sanitizer, fuzz and
    soak lanes over all of it, the many-core run, and a reading of the
    public names.
 
    What the freeze's own report listed as limits was closed the same day
    (2026-11-19), since each was a hole in something already there rather
    than a new feature: gRPC through the reverse proxy (HTTP/2 upstreams,
-   on a new HTTP/2 client); Redis transactions (`MULTI`, `WATCH`); the
+   on a new HTTP/2 client), and a gRPC client on the same; Redis transactions (`MULTI`, `WATCH`); the
    server's count of a WebSocket message's fragments (Autobahn: none
    FAILED of 517 now); gRPC's deadlines and proxied WebSockets checked
    over HTTP/3, where a cancelled request now stops its handler; the
