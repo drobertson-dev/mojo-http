@@ -11,6 +11,9 @@
 #   E3  `__await` of an `__async def` that isn't `@always_inline`: a child
 #       coroutine that isn't inlined leaks its frame, crashes the compiler
 #       or makes it loop (rule 3). Inline it, or `spawn` it and `join`.
+#       (A call through a dot is judged against the methods of that name
+#       in the files given, a bare call against the functions: a handler
+#       named `get` says nothing about `redis.get`.)
 #   E4  Two or more values changed in a `while` loop that awaits and read
 #       after it: one of them comes back wrong (rule 7). Leave the loop
 #       with `return`, or keep all but one in memory.
@@ -196,7 +199,8 @@ struct Source(Movable):
         var in_text = False
         for raw in whole.split("\n"):
             var line = String(raw)
-            var marks = line.count('"""')
+            # (A triple quote inside single quotes is a character, not a mark.)
+            var marks = line.count(_TRIPLE) - line.count(_QUOTED_TRIPLE)
             var texty = in_text or marks > 0
             if marks % 2 == 1:
                 in_text = not in_text
@@ -216,6 +220,9 @@ struct Source(Movable):
         return j
 
 
+comptime _TRIPLE = "\"\"\""
+comptime _QUOTED_TRIPLE = "'\"\"\"'"
+
 comptime _PLAIN = 2
 """A name has a definition that may be awaited: a plain `def` (it returns
 an awaitable), or an inlined `__async def`."""
@@ -224,6 +231,8 @@ comptime _LOOSE = 1
 
 
 def collect_defs(src: Source, mut defs: Dict[String, Int]) raises:
+    """What each name defines: functions under their name, methods (a
+    `def` inside something) under `.name`."""
     var inlined = False
     for i in range(len(src.code)):
         if src.blank[i]:
@@ -236,7 +245,8 @@ def collect_defs(src: Source, mut defs: Dict[String, Int]) raises:
         var name = def_name(t)
         if name.byte_length() > 0:
             var bit = _LOOSE if is_async_def(t) and not inlined else _PLAIN
-            defs[name] = defs.get(name, 0) | bit
+            var key = name.copy() if src.ind[i] == 0 else String(".", name)
+            defs[key] = defs.get(key, 0) | bit
         inlined = False
 
 
@@ -275,7 +285,10 @@ def lint_awaited(src: Source, defs: Dict[String, Int], mut problems: Int) raises
             var paren = code.find("(", at)
             if paren != -1:
                 var name = ident_ending_at(code, paren)
-                if name.byte_length() > 0 and defs.get(name, 0) == _LOOSE:
+                var before = paren - name.byte_length()
+                var dotted = before > 0 and code.as_bytes()[before - 1] == 46
+                var key = String(".", name) if dotted else name.copy()
+                if name.byte_length() > 0 and defs.get(key, 0) == _LOOSE:
                     report(
                         src,
                         i,

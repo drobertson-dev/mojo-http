@@ -263,7 +263,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   while its response comes back, neither waiting for the other, and the
   response's trailers passed on as trailers. Unary and streaming calls,
   metadata, deadlines and cancellations pass as they are; a client that
-  leaves resets its stream. Checked with grpcio's client against this
+  leaves resets its stream. The response's head is due by the deadline
+  given, or 30 s after the request's body has gone, and a response with
+  nothing to say is waited for while its request is still going up.
+  Checked with grpcio's client against this
   project's gRPC server and grpcio's own (`pixi run grpc-proxy-check`).
 
 **HTTP/2, client side**

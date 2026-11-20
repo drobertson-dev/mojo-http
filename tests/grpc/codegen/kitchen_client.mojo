@@ -314,7 +314,7 @@ __async def calls(addr: Int, gone: Int, py: Bool, dest: Int) -> Int:
     if py:
         # Metadata there and back.
         var tagged = chan_at(addr)[].call("/kitchen.v1.Kitchen/Echo", in_five())
-        tagged.metadata("x-tag", "kept")
+        _ = tagged.metadata("x-tag", "kept")
         var w11 = num_writer(0)
         _ = __await tagged.send(w11)
         tagged.finish()

@@ -29,7 +29,7 @@ outcome, as from any awaited call here (the call itself is cancelled).
 **A streaming call** is a `GrpcClientCall`:
 
     var call = channel.call("/pkg.Service/Chat", deadline_ns)
-    call.metadata("x-request-id", "7")     # before anything is sent
+    _ = call.metadata("x-request-id", "7") # before anything is sent
     _ = __await call.send(w)               # a message; 0, or the call is over
     call.finish()                          # no more of ours
     var got = __await call.recv()          # 1: a message (call.reader()),
@@ -195,6 +195,31 @@ def _encoding_named(name: StringSpan) -> Int:
     if name == "deflate":
         return _DEFLATE
     return _UNKNOWN
+
+
+def _metadata_ok(name: StringSpan, value: StringSpan) -> Bool:
+    """Whether a caller may send this field with a call: a name of
+    letters, digits, `_`, `-` and `.` that neither HTTP/2 nor gRPC keeps
+    for itself, and a value of visible ASCII and spaces."""
+    var nb = name.as_bytes()
+    if len(nb) == 0:
+        return False
+    for i in range(len(nb)):
+        var c = Int(nb[i])
+        var letter = (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+        if not (letter or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46):
+            return False
+    var lower = String(name).lower()
+    if lower.startswith("grpc-"):
+        return False
+    for kept in ["te", "content-type", "content-length", "host", "connection", "transfer-encoding", "upgrade", "keep-alive", "proxy-connection"]:
+        if lower == kept:
+            return False
+    var vb = value.as_bytes()
+    for i in range(len(vb)):
+        if vb[i] < 32 or vb[i] > 126:
+            return False
+    return True
 
 
 def _status_of_http(status: Int) -> Int:
@@ -890,12 +915,18 @@ struct GrpcClientCall(Movable):
     def __deinit__(deinit self):
         _call_free(self._c)
 
-    def metadata(self, name: StringSpan, value: StringSpan):
+    def metadata(self, name: StringSpan, value: StringSpan) -> Bool:
         """A field to send with the call's head (`-bin` names carry
-        base64, as gRPC has it). Before the first `send` or `finish`."""
+        base64, as gRPC has it). Before the first `send` or `finish`.
+        False, and nothing added, for a name that isn't the caller's to
+        set (one beginning `:` or `grpc-`, or a field HTTP/2 and gRPC use
+        themselves: `te`, `content-type`, `host`...), for a name or value
+        with bytes a field can't hold, or once the call has begun."""
         var c = _call(self._c)
-        if c[].stream == 0 and not c[].over:
-            c[].extra.add(name, value)
+        if c[].stream != 0 or c[].over or not _metadata_ok(name, value):
+            return False
+        c[].extra.add(name, value)
+        return True
 
     def compress(self, encoding: StringSpan):
         """How this call's messages are sent, whatever the channel's

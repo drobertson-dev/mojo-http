@@ -727,9 +727,10 @@ struct Conn(Movable):
     var zsize: Int
     var settled: Bool
     """The response stands as it is (`Response.settle`), whatever its
-    async handler returns. (Last on purpose: among the flags above it moved
-    the fields after them, and baseline-h2c at 4,096 connections lost 3%:
-    bench/README.md, 2026-11-19.)"""
+    async handler returns. (Last on purpose: among the flags above,
+    baseline-h2c at 4,096 connections ran 3% lower: bench/README.md,
+    2026-11-19. New fields go here, at the end; a test holds the offsets
+    of the parts before: tests/http/test_server.mojo.)"""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src

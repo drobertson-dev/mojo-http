@@ -25,7 +25,9 @@ finish building, and those are what the lint reports
 | E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 |
 
 It reads lines and indentation, not types, so E3 to E6 are judgements by
-name: a line that is right as it stands is silenced with `# lint: ok`. On
+name (E3 takes a call through a dot for a method and a bare one for a
+function, so a handler named `get` says nothing about `redis.get`): a
+line that is right as it stands is silenced with `# lint: ok`. On
 the probes it reports the shapes they were written to show (p01 to p04,
 p08, p14, p17). An application that writes only synchronous handlers, or
 `mojo_http.api` routes with a plain `def handle`, never meets rules 1 to

@@ -745,8 +745,11 @@ route a method (`POST /package.Service/Method`), with no generated code.
     as the outcome's code (`grpc_status` takes it back out), the
     server's message, %-decoded, as its text.
   - `channel.call(path, deadline_ns)` is a streaming call
-    (`GrpcClientCall`): `metadata` before anything is sent, `__await
-    send(message)`, `finish()`, `__await recv()` (1: a message; 0: over
+    (`GrpcClientCall`): `metadata(name, value)` before anything is sent
+    (False, and nothing added, for a name that isn't the caller's to set:
+    one beginning `:` or `grpc-`, `te`, `content-type` and the other
+    fields HTTP/2 and gRPC use themselves, or bytes a field can't hold),
+    `__await send(message)`, `finish()`, `__await recv()` (1: a message; 0: over
     with OK; -1: over with `status()`), `header` and `trailer` for the
     server's metadata. Sending and receiving don't wait for each other.
     A call dropped before it is over is cancelled (RST_STREAM), so the
@@ -1102,11 +1105,19 @@ answered late stays 502 or 504; one deadline covers every member tried.
     where its client looks for it; the client's `te: trailers` is kept.
   - **Ends.** A client that leaves, or whose body breaks off, resets its
     stream (the upstream's handler is cancelled, as for a deadline the
-    client gave up on). An upstream that resets the stream or stops
-    sending for `stream_idle_ms` cuts the client's response short, or is
-    a 502 if none of it had come. An upstream that can't be reached is a
-    502 (UNAVAILABLE to a gRPC client), one with no head by the deadline
-    a 504.
+    client gave up on). An upstream that resets the stream cuts the
+    client's response short, or is a 502 if none of it had come. An
+    upstream that can't be reached is a 502 (UNAVAILABLE to a gRPC
+    client).
+  - **Two clocks.** The response's head is due by the deadline `forward`
+    was given (absolute: a 504 the moment it passes); with none given,
+    30 s after the request's body has gone, so an upload isn't late for
+    being long. And the exchange may not stand still for longer than
+    `stream_idle_ms`: a response with nothing to say is waited for while
+    the request's body is still going up, and cut once neither has moved
+    for that long. A call that may be silent both ways for longer (a
+    long-lived gRPC stream with no keepalive messages) needs the limit
+    raised, or 0 for none.
   - Nothing is held whole, retried or pipelined. A group's members speak
     one protocol, all HTTP/2 or none. A WebSocket to such an upstream is
     still asked for over HTTP/1.1.

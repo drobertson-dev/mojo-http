@@ -111,9 +111,23 @@ __async def slow(req: Request, res: Response) -> Int:
     return 0
 
 
+def meta(req: Request, res: Response):
+    """t.T/Meta: the message back, and some of the fields the request came
+    with."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    res.header(
+        "x-saw",
+        String(req.header("x-tag"), "|", req.header("trace-bin"), "|", req.header("te"), "|", req.header("content-type"), "|", req.header("x-late"), "|", req.header("x-injected")),
+    )
+    call.reply_bytes(call.message())
+
+
 def routes() -> Router:
     var r = Router()
     r.post("/t.T/Echo", echo)
+    r.post("/t.T/Meta", meta)
     r.post("/t.T/Page", page)
     r.post("/t.T/Odd", odd)
     r.post("/t.T/Broken", broken)
@@ -394,6 +408,59 @@ def test_messages_coded_both_ways() raises:
     assert_equal(out[6], "True")
     assert_equal(out[7], String(GRPC_INTERNAL))
     assert_equal(out[8], String(GRPC_INTERNAL))
+
+
+# ------------------------------------------------- fields that aren't the caller's
+
+
+@no_inline
+def taken(call: GrpcClientCall, name: StringSpan, value: StringSpan) -> String:
+    return String("1" if call.metadata(name, value) else "0")
+
+
+@no_inline
+def refusals(call: GrpcClientCall) -> String:
+    """Which of these the call takes as metadata: a 1 for each."""
+    var t = taken(call, "x-tag", "kept")
+    t += taken(call, "trace-bin", "AAEC")
+    t += taken(call, ":path", "/t.T/Other")
+    t += taken(call, "grpc-timeout", "1n")
+    t += taken(call, "GRPC-Encoding", "snappy")
+    t += taken(call, "te", "gzip")
+    t += taken(call, "Content-Type", "text/plain")
+    t += taken(call, "x bad", "v")
+    t += taken(call, "", "v")
+    t += taken(call, "x-split", "a\r\nx-injected: 1")
+    return t^
+
+
+__async def fields(addr: Int, dest: Int) -> Int:
+    var call = chan_at(addr)[].call("/t.T/Meta", in_five())
+    note(dest, refusals(call))  # 0
+    var m = text_message("m")
+    _ = __await call.send(m)
+    note(dest, taken(call, "x-late", "1"))  # 1: the call has begun
+    call.finish()
+    var got = __await call.recv()
+    note(dest, String(got, " ", call.header("x-saw")))  # 2
+    close_chan(addr)
+    return 0
+
+
+def test_metadata_that_isnt_the_callers_to_set_is_refused() raises:
+    var server = start()
+    var channel = GrpcChannel(String("http://127.0.0.1:", server.port()))
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(fields(Int(Pointer(to=channel)), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    _ = channel^
+    while len(out) < 3:
+        out.append("missing")
+    assert_equal(out[0], "1100000000")
+    assert_equal(out[1], "0")
+    assert_equal(out[2], "1 kept|AAEC|trailers|application/grpc||")
 
 
 def test_a_coding_the_client_doesnt_have_is_refused_when_made() raises:

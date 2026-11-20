@@ -21,6 +21,7 @@ from mojo_http.client.h2 import (
     H2_FAILED,
     H2_HEAD,
     H2_NEXT,
+    H2_OWN,
     H2_SENT,
     H2Fields,
     H2Origin,
@@ -36,7 +37,9 @@ from mojo_http.client.h2 import (
     h2_pool_new,
     h2_release,
     h2_request,
+    h2_request_take,
     h2_send,
+    h2_set_due,
     h2_status,
     h2_trailers,
 )
@@ -612,6 +615,89 @@ def test_deadlines_resets_and_origins_that_dont_answer() raises:
     assert_equal(out[4], "True True")
     assert_equal(out[5], "True True")
     assert_equal(counts[1], 1)  # (and the list lives until here)
+
+
+# ------------------------------- ended by its fields, a body taken, a deadline moved
+
+
+@no_inline
+def taken(pool: Int, port: Int, dest: Int) -> Int:
+    """A request whose whole body is a list, handed over: how much of it
+    the caller is left with."""
+    var body = List[UInt8](length=70000, fill=UInt8(97))
+    var s = h2_request_take(pool, fields_for("POST", port, "/echo"), body)
+    note(dest, String(len(body)))
+    return s
+
+
+@no_inline
+def taken_said(s: Int, n: Int, acc: Int) -> String:
+    var text = String(n, " ", h2_status(s), " ", bytes_text(acc).byte_length(), " ", h2_trailers(s)[].get("x-count"))
+    h2_release(s)
+    return text^
+
+
+__async def set_later(s: Int, after_ms: Int, due_ms: Int) -> Int:
+    _ = __await sleep_ms(after_ms)
+    h2_set_due(s, now_ns() + due_ms * 1_000_000)
+    h2_release(s)
+    return 0
+
+
+@no_inline
+def start_setter(s: Int, after_ms: Int, due_ms: Int):
+    h2_hold(s)
+    spawn(set_later(s, after_ms, due_ms)).detach()
+
+
+__async def edges(port: Int, at: Int, dest: Int) -> Int:
+    var pool = pool_for(port)
+    # A request that ends with its fields: a wait for its end is over once
+    # they have gone, not at its deadline.
+    var first = now_ns()
+    var s0 = get(pool, port, "/hello")
+    var c0 = __await H2Wait(s0, H2_SENT, now_ns() + 2_000_000_000)
+    var soon = now_ns() - first < 1_000_000_000
+    var a0 = bytes_new()
+    var n0 = __await read_whole(s0, a0)
+    note(dest, String(c0, " ", soon, " ", said(s0, n0, a0)))  # 0
+    # A body handed over rather than copied.
+    var s1 = taken(pool, port, dest)  # 1
+    var a1 = bytes_new()
+    var n1 = __await read_whole(s1, a1)
+    note(dest, taken_said(s1, n1, a1))  # 2
+    # The stream's own deadline: none when the wait begins, set 200 ms in
+    # for 150 ms on.
+    var s2 = get(pool, port, String("/slow?at=", at))
+    var began = now_ns()
+    start_setter(s2, 200, 150)
+    var c2 = __await H2Wait(s2, H2_HEAD, H2_OWN)
+    var took = (now_ns() - began) // 1_000_000
+    note(dest, String(c2 == ERR_TIMED_OUT, " ", took >= 300, " ", took < 2000))  # 3
+    h2_release(s2)
+    var waited = 0
+    while count(at, 1) == 0 and waited < 100:
+        _ = __await sleep_ms(20)
+        waited += 1
+    h2_pool_close(pool)
+    return 0
+
+
+def test_a_request_ended_by_its_fields_a_body_taken_and_a_deadline_moved() raises:
+    var server = start()
+    var counts = List[Int](length=4, fill=0)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(edges(server.port(), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    while len(out) < 4:
+        out.append("missing")
+    assert_equal(out[0], "0 True 0 200 5 text/plain hello")
+    assert_equal(out[1], "0")
+    assert_equal(out[2], "0 200 70000 70000")
+    assert_equal(out[3], "True True True")
+    assert_equal(counts[1], 1)  # (the handler was stopped; and the list lives until here)
 
 
 # ----------------------------------------------------------------- GOAWAY

@@ -20,8 +20,16 @@ Ends: the client leaving, or its body failing, resets the stream, which
 is how the upstream's handler learns of it. The upstream resetting the
 stream, or its connection going, cuts the client's response short. A
 response that ends while the body is still going up stops the body. An
-upstream with no head by the deadline is a 504, one that can't be
-reached or breaks off before its head a 502.
+upstream that can't be reached or breaks off before its head is a 502.
+
+Two clocks. The response's head is due by the deadline its caller gave
+(absolute: a 504 when it passes, whatever has gone by then); with none
+given, 30 s after the request's body has gone, so a long upload isn't
+late for being long. And the exchange may not stand still for longer
+than the idle limit: the request's body stalled that long is given up,
+and so is a response that has sent nothing for that long while nothing
+of the request's body went up either. A response quiet while the body is
+still moving is waited for.
 
 The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers.
@@ -34,6 +42,7 @@ from mojo_http.client.h2 import (
     ERR_H2_CONNECT,
     H2_HEAD,
     H2_NEXT,
+    H2_OWN,
     H2_SENT,
     H2Wait,
     h2_buffered,
@@ -47,6 +56,8 @@ from mojo_http.client.h2 import (
     h2_release,
     h2_request_ended,
     h2_send,
+    h2_sent_at,
+    h2_set_due,
     h2_status,
     h2_trailers,
 )
@@ -84,8 +95,13 @@ def _until(ms: Int) -> Int:
 
 
 @no_inline
-def _head_by(deadline_ns: Int) -> Int:
-    return deadline_ns if deadline_ns != -1 else current_executor()[].now() + 30_000_000_000
+def _until_ns(ns: Int) -> Int:
+    return current_executor()[].now() + ns
+
+
+comptime HEAD_NS = 30_000_000_000
+"""How long after the request's body has gone the response's head may
+take, when its caller gave no deadline."""
 
 
 # ------------------------------------------------------- the request's body
@@ -110,18 +126,22 @@ def _up_next(st: Int, n: Int, sent: Int) -> Int:
 
 
 @no_inline
-def _up_done(st: Int, n: Int):
-    """The body's end (`n` 0) is the request's. A body that failed (the
-    client went, or broke its framing) can't be finished: the request is
-    given up. Told to stop, or stopped by the upstream: nothing more."""
+def _up_done(st: Int, n: Int, head_ns: Int):
+    """The body's end (`n` 0) is the request's, and the response's head is
+    due `head_ns` from here (0: its deadline was set at the start). A body
+    that failed (the client went, or broke its framing) can't be finished:
+    the request is given up. Told to stop, or stopped by the upstream:
+    nothing more."""
     if n == 0:
         h2_send(st, 0, 0, True)
+        if head_ns > 0:
+            h2_set_due(st, _until_ns(head_ns))
     elif n != _UP_STOP and n != ERR_CANCELLED:
         h2_cancel(st)
     h2_release(st)
 
 
-__async def _pump(st: Int, h: Int, g: Int, idle_ms: Int) -> Int:
+__async def _pump(st: Int, h: Int, g: Int, idle_ms: Int, head_ns: Int) -> Int:
     """The request's body, from the client to the upstream."""
     var n = 1
     while n > 0:
@@ -130,20 +150,27 @@ __async def _pump(st: Int, h: Int, g: Int, idle_ms: Int) -> Int:
             _up_piece(st, h, g, n)
             var sent = __await H2Wait(st, H2_SENT, _until(idle_ms))
             n = _up_next(st, n, sent)
-    _up_done(st, n)
+    _up_done(st, n, head_ns)
     return 0
 
 
 @no_inline
-def _pump_begin(st: Int, req: Request, idle_ms: Int) -> Int:
+def _pump_begin(st: Int, req: Request, idle_ms: Int, deadline_ns: Int, head_ns: Int) -> Int:
     """Start the task that carries the request's body up, if there is any
     still to carry: its handle, kept on the heap for `_pump_stop` (0 for
-    none)."""
-    if h2_request_ended(st) or h2_code(st) != 0:
+    none). The response's head is due by the deadline given; with none,
+    `head_ns` from now if there is no body to carry, else from when it has
+    gone (`_up_done`)."""
+    var carried = h2_request_ended(st) or h2_code(st) != 0
+    if deadline_ns != -1:
+        h2_set_due(st, deadline_ns)
+    elif carried:
+        h2_set_due(st, _until_ns(head_ns))
+    if carried:
         return 0
     h2_hold(st)
     var p = unsafe_alloc[JoinHandle[Int]](1)
-    p.unsafe_write(spawn(_pump(st, req._h, req._g, idle_ms)))
+    p.unsafe_write(spawn(_pump(st, req._h, req._g, idle_ms, head_ns if deadline_ns == -1 else 0)))
     return Int(p)
 
 
@@ -201,9 +228,14 @@ def _down_sent(sent: Int) -> Int:
 
 
 @no_inline
-def _down_end(st: Int, n: Int, res: Response) -> Int:
+def _down_end(st: Int, n: Int, res: Response, idle_ms: Int) -> Int:
     """The body ended (`n` 0): its trailers, for the client. Or it broke
-    off, or stopped coming."""
+    off, or stopped coming: but a response that is only quiet while the
+    request's body is still going up is waited for (`_GO`)."""
+    if n == ERR_TIMED_OUT and idle_ms > 0:
+        var moved = h2_sent_at(st)
+        if moved != 0 and moved + idle_ms * 1_000_000 > current_executor()[].now():
+            return _GO
     if n != 0:
         return _GONE
     var t = h2_trailers(st)
@@ -224,13 +256,16 @@ def _end(st: Int, step: Int) -> Int:
 
 
 @always_inline
-__async def relay_h2(st: Int, req: Request, res: Response, idle_ms: Int, deadline_ns: Int) -> Int:
+__async def relay_h2(
+    st: Int, req: Request, res: Response, idle_ms: Int, deadline_ns: Int, head_ns: Int = HEAD_NS
+) -> Int:
     """Carry the exchange through on stream `st` (the HTTP/2 client's,
-    begun with the request's head; never 0). `idle_ms`: how long either
-    way may go without a byte moving (0: no limit); `deadline_ns`: when the
-    response's head is due (-1: 30 s)."""
-    var pump = _pump_begin(st, req, idle_ms)
-    var code = __await H2Wait(st, H2_HEAD, _head_by(deadline_ns))
+    begun with the request's head; never 0). `idle_ms`: how long the
+    exchange may stand still (0: no limit); `deadline_ns`: when the
+    response's head is due (absolute; -1: `head_ns` after the request's
+    body has gone)."""
+    var pump = _pump_begin(st, req, idle_ms, deadline_ns, head_ns)
+    var code = __await H2Wait(st, H2_HEAD, H2_OWN)
     var step = _down_head(st, code, res)
     if step == _COMMIT:
         var committed = __await res.send_bytes(0, 0)
@@ -241,7 +276,7 @@ __async def relay_h2(st: Int, req: Request, res: Response, idle_ms: Int, deadlin
             var sent = __await res.send_bytes(h2_piece(st), n)
             step = _down_sent(sent)
         else:
-            step = _down_end(st, n, res)
+            step = _down_end(st, n, res, idle_ms)
     if pump != 0:
         var stopped = _pump_stop(pump)
         _ = __await stopped^.join()

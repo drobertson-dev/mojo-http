@@ -3,6 +3,9 @@
 
 from std.bit import pop_count
 from std.ffi import external_call, c_int
+from std.memory import dealloc, Layout, ThinAllocation
+from std.memory.alloc import unsafe_alloc
+from std.sys import size_of
 from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep
@@ -10,6 +13,7 @@ from std.time import sleep
 from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
+from mojo_http.http.server import Conn
 from mojo_http.net import TcpStream, connect
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 
@@ -1026,6 +1030,42 @@ def test_client_disconnect_mid_stream() raises:
     server.stop()  # also exercises stopping with producers running/finished
     _ = server.join()
     assert_equal(ok, 1)
+
+
+@no_inline
+def conn_layout() -> String:
+    """Where the parts of a connection's record begin, and its size:
+    `response flags last-flag decoder rest size`, in bytes. (Addresses in
+    memory that is never read or written.)"""
+    var p = unsafe_alloc[Conn](1)
+    var base = Int(p)
+    var text = String(
+        Int(Pointer(to=p[].status)) - base,
+        " ",
+        Int(Pointer(to=p[].keep_alive)) - base,
+        " ",
+        Int(Pointer(to=p[].shut)) - base,
+        " ",
+        Int(Pointer(to=p[].dec)) - base,
+        " ",
+        Int(Pointer(to=p[].peer)) - base,
+        " ",
+        size_of[Conn](),
+    )
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Conn].single()))
+    return text^
+
+
+def test_the_connections_record_is_laid_out_as_measured() raises:
+    # `Conn` is laid out by use: what every request touches first and
+    # together, the flags in one place, what few requests need last
+    # (bench/README.md, "The connection's record"). Its layout is measured,
+    # not obvious: one Bool put among the flags ran 3% lower on
+    # baseline-h2c at 4,096 connections than the same Bool at the record's
+    # end (bench/README.md, 2026-11-19). So a new field goes at the end.
+    # If one has to go earlier, measure (baseline-h2c and async at
+    # thousands of connections), and then change these numbers.
+    assert_equal(conn_layout(), "552 688 712 720 808 976", "Conn's layout changed: see the comment above this line")
 
 
 def main() raises:

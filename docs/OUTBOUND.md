@@ -195,6 +195,13 @@ h2_release(s)
 - **A request's body** goes with the call, or in pieces after it
   (`h2_send`, then `H2_SENT` to wait until the piece is in frames, within
   the peer's windows: a slow peer holds the sender back).
+  `h2_request_take` hands over a whole body in a list rather than
+  copying it. `h2_sent_at` says when some of the body last went into
+  frames.
+- **Deadlines** are each wait's own. `H2_OWN` in place of one is the
+  stream's (`h2_set_due`: none until it is set), which another task may
+  set or move while the wait is under way: the proxy's response isn't
+  due until its request's body has gone.
 - **A response** is taken as it comes: `H2_HEAD` (interim 1xx responses
   are passed over), then `H2_NEXT` for each piece, then its trailers. A
   stream holds at most `H2Origin.window` bytes untaken (256 KiB) and

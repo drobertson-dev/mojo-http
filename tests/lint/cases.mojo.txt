@@ -49,14 +49,33 @@ def awaitable_maker(x: Int) -> SomeWait:
     return SomeWait(x)
 
 
-__async def e3_awaits(x: Int) -> Int:
+struct Store:
+    __async def loose_method(self, x: Int) -> Int:
+        _ = __await sleep_ms(x)
+        return x
+
+    @always_inline
+    __async def get(self, key: Int) -> Int:
+        _ = __await sleep_ms(key)
+        return key
+
+
+__async def get(req: Request, res: Response) -> Int:
+    """A handler: never awaited, and named as a method elsewhere is."""
+    res.text("got")
+    return 0
+
+
+__async def e3_awaits(x: Int, store: Store) -> Int:
     var a = __await loose_helper(x)  # want: E3
     var b = __await inlined_helper(x)
     var c = __await awaitable_maker(x)
     var d = __await SomeWait(x)
-    var e = __await obj.loose_helper(x)  # want: E3
+    var e = __await store.loose_method(x)  # want: E3
+    var f = __await store.get(x)
+    var g = __await other.loose_helper(x)
     var h = spawn(loose_helper(x))
-    return a + b + c + d + e + __await h^.join()
+    return a + b + c + d + e + f + g + __await h^.join()
 
 
 __async def e3_silenced(x: Int) -> Int:
@@ -240,6 +259,18 @@ def e6_field_of_another(a: Thing, source: Source) -> Int:
 
 
 # ------------------------------------------------------------ not code
+
+
+def a_mark_in_quotes(line: String) -> Int:
+    return line.count('"""')
+
+
+__async def after_the_mark(items: List[Int]) -> Int:
+    var total = 0
+    for x in items:
+        total += __await work(x)  # want: E1
+    return total
+
 
 
 def in_a_string() -> String:

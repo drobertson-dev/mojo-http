@@ -9,8 +9,11 @@
 # upstream connection. An upstream that resets the stream, and one that
 # stops sending, cut the client's response short. A client that stops
 # reading stops the upstream, and one that leaves stops its handler. An
-# upstream that isn't there is a 502, one that is late a 504. 300 requests
-# at once. And a group, one member gone.
+# upstream that isn't there is a 502, one that is late a 504. The two
+# clocks: a head due some time after an upload however long the upload
+# took, a deadline given kept to the moment, and a response that is quiet
+# while its request's body is still going up left alone. 300 requests at
+# once. And a group, one member gone.
 
 from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
@@ -45,7 +48,8 @@ from mojo_http.client.h2 import (
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams
+from mojo_http.http.relay_h2 import relay_h2
+from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams, _h2x_begin, _h2x_done, _h2x_worker
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 
 
@@ -170,6 +174,21 @@ __async def stall(req: Request, res: Response) -> Int:
     return 0
 
 
+__async def quiet(req: Request, res: Response) -> Int:
+    """A piece at once, then nothing until the request's body has all
+    come: how much there was."""
+    _ = __await res.send("q0;")
+    var total = 0
+    var n = 1
+    while n > 0:
+        n = __await req.read()
+        total += max(n, 0)
+    var text = String(total)
+    _ = __await res.send_bytes(Int(text.unsafe_ptr()), text.byte_length())
+    _ = text^
+    return 0
+
+
 def back_routes() -> Router:
     var r = Router()
     r.get("/hello", hello)
@@ -179,6 +198,8 @@ def back_routes() -> Router:
     r.post[tally_body]("/count")
     r.get[flood]("/flood")
     r.get[slow]("/slow")
+    r.post[slow]("/slow")
+    r.post[quiet]("/quiet")
     r.get[cut]("/cut")
     r.get[stall]("/stall")
     return r^
@@ -246,6 +267,15 @@ def _make_late() -> Upstream:
         abort(String(e))
 
 
+def _make_clock() -> Upstream:
+    try:
+        var cfg = UpstreamConfig(String("http://127.0.0.1:", _ports()[].back), max_conns=4, http2=True)
+        cfg.stream_idle_ms = 400
+        return Upstream(cfg^)
+    except e:
+        abort(String(e))
+
+
 def _make_many() -> Upstream:
     try:
         return Upstream(String("http://127.0.0.1:", _ports()[].back), max_conns=4, http2=True)
@@ -288,6 +318,14 @@ def _late() -> Pointer[Upstream, MutUntrackedOrigin]:
 
 
 @no_inline
+def _clock() -> Pointer[Upstream, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream_h2.clock", _make_clock].get_or_create_ptr()
+    except:
+        abort("no upstream")
+
+
+@no_inline
 def _many() -> Pointer[Upstream, MutUntrackedOrigin]:
     try:
         return _Global["test_upstream_h2.many", _make_many].get_or_create_ptr()
@@ -318,6 +356,27 @@ def soon() -> Int:
 
 __async def forward_late(req: Request, res: Response) -> Int:
     return __await _late()[].forward(req, res, soon())
+
+
+@no_inline
+def clock_worker() -> Int:
+    return _h2x_worker(_clock()[]._shared)
+
+
+__async def forward_clock(req: Request, res: Response) -> Int:
+    """As `forward` with no deadline given, but the head is due 300 ms
+    after the request's body has gone where `forward` allows 30 s."""
+    var w = clock_worker()
+    var relayed = __await relay_h2(_h2x_begin(w, req), req, res, 400, -1, 300_000_000)
+    return _h2x_done(w, relayed)
+
+
+__async def forward_due(req: Request, res: Response) -> Int:
+    return __await _clock()[].forward(req, res, soon())
+
+
+__async def forward_idle(req: Request, res: Response) -> Int:
+    return __await _clock()[].forward(req, res)
 
 
 __async def forward_many(req: Request, res: Response) -> Int:
@@ -353,6 +412,24 @@ def front_flow() -> Router:
 def front_late() -> Router:
     var r = Router()
     r.fallback[forward_late]()
+    return r^
+
+
+def front_clock() -> Router:
+    var r = Router()
+    r.fallback[forward_clock]()
+    return r^
+
+
+def front_due() -> Router:
+    var r = Router()
+    r.fallback[forward_due]()
+    return r^
+
+
+def front_idle() -> Router:
+    var r = Router()
+    r.fallback[forward_idle]()
     return r^
 
 
@@ -800,6 +877,118 @@ def test_an_upstream_that_is_late_or_not_there() raises:
     assert_equal(out[1], "200|5|h2|127.0.0.1||kept")
     assert_equal(out2[0], "502|16|")
     assert_equal(out2[1], "502|16|")
+
+
+# ------------------------------------------------------------ the two clocks
+
+
+@no_inline
+def send_small(s: Int, last: Bool):
+    var p = List[UInt8](length=1024, fill=UInt8(120))
+    h2_send(s, Int(p.unsafe_ptr()), len(p), last)
+    _ = p^
+
+
+__async def trickle(s: Int, pieces: Int, gap_ms: Int) -> Int:
+    """A kilobyte of the request's body every `gap_ms`, until it has all
+    gone or the stream takes no more."""
+    var i = 0
+    while i < pieces:
+        _ = __await sleep_ms(gap_ms)
+        send_small(s, i == pieces - 1)
+        var code = __await H2Wait(s, H2_SENT, in_five())
+        i = i + 1 if code == 0 else pieces
+    h2_release(s)
+    bump(5)
+    return 0
+
+
+@no_inline
+def start_trickle(s: Int, pieces: Int, gap_ms: Int):
+    h2_hold(s)
+    spawn(trickle(s, pieces, gap_ms)).detach()
+
+
+@no_inline
+def ms_since(began: Int) -> Int:
+    return (now_ns() - began) // 1_000_000
+
+
+__async def clocks(clock_port: Int, late_port: Int, main_port: Int, dest: Int) -> Int:
+    # No deadline given: the head is due 300 ms after the body has gone,
+    # and the body takes three times that.
+    var pool = pool_for(clock_port)
+    var s0 = post(pool, clock_port, "/count", "", False)
+    start_trickle(s0, 6, 150)
+    var a0 = bytes_new()
+    var n0 = __await read_whole(s0, a0)
+    note(dest, said(s0, n0, a0))  # 0
+    # The body gone, and no head 300 ms after: a 504 then.
+    var began = now_ns()
+    var s1 = post(pool, clock_port, "/slow", "", False)
+    start_trickle(s1, 4, 150)
+    var a1 = bytes_new()
+    _ = __await read_whole(s1, a1)
+    var took = ms_since(began)
+    note(dest, String(h2_status(s1), " ", bytes_text(a1), took >= 850, " ", took < 2500))  # 1
+    h2_release(s1)
+    # A deadline given (200 ms here) is kept to the moment, the body still
+    # going up or not.
+    var pool2 = pool_for(late_port)
+    began = now_ns()
+    var s2 = post(pool2, late_port, "/count", "", False)
+    start_trickle(s2, 6, 150)
+    var a2 = bytes_new()
+    _ = __await read_whole(s2, a2)
+    took = ms_since(began)
+    note(dest, String(h2_status(s2), " ", bytes_text(a2), took < 700))  # 2
+    h2_release(s2)
+    # A response with nothing to say for three idle limits (400 ms each)
+    # while its request's body is still going up.
+    var pool3 = pool_for(main_port)
+    var s3 = post(pool3, main_port, "/quiet", "", False)
+    start_trickle(s3, 8, 150)
+    var a3 = bytes_new()
+    var n3 = __await read_whole(s3, a3)
+    note(dest, String(n3, " ", h2_status(s3), " ", bytes_text(a3)))  # 3
+    h2_release(s3)
+    var waited = 0
+    while count(5) < 4 and waited < 150:
+        _ = __await sleep_ms(20)
+        waited += 1
+    note(dest, String(count(5)))  # 4: every upload's task is done
+    h2_pool_close(pool)
+    h2_pool_close(pool2)
+    h2_pool_close(pool3)
+    return 0
+
+
+def test_the_head_is_due_after_the_body_and_a_quiet_response_is_waited_for() raises:
+    var back = start_back()
+    var clock = HttpServer.start(front_clock(), "127.0.0.1", 0, workers=1)
+    var late = HttpServer.start(front_due(), "127.0.0.1", 0, workers=1)
+    var front = HttpServer.start(front_idle(), "127.0.0.1", 0, workers=1)
+    for i in range(8):
+        counts()[][i] = 0
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(clocks(clock.port(), late.port(), front.port(), Int(Pointer(to=out))))
+    _ = rt^
+    clock.shutdown(2000)
+    _ = clock.join()
+    late.shutdown(2000)
+    _ = late.join()
+    front.shutdown(2000)
+    _ = front.join()
+    back.stop()
+    _ = back.join()
+    while len(out) < 5:
+        out.append("missing")
+    assert_equal(out[0], "0 200 9  6144|||h2")
+    assert_equal(out[1], "504 504 Gateway Timeout\nTrue True")
+    assert_equal(out[2], "504 504 Gateway Timeout\nTrue")
+    assert_equal(out[3], "0 200 q0;8192")
+    assert_equal(out[4], "4")
 
 
 # ----------------------------------------------------------- many at once

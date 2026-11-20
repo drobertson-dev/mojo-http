@@ -111,7 +111,17 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_me
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
-from mojo_http.client.h2 import H2Fields, H2Origin, h2_pool_close, h2_pool_conns, h2_pool_drain, h2_pool_new, h2_pool_streams, h2_request
+from mojo_http.client.h2 import (
+    H2Fields,
+    H2Origin,
+    h2_pool_close,
+    h2_pool_conns,
+    h2_pool_drain,
+    h2_pool_new,
+    h2_pool_streams,
+    h2_request,
+    h2_request_take,
+)
 from mojo_http.client.websocket import ws_begin
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.protocol import (
@@ -187,7 +197,9 @@ struct UpstreamConfig(Copyable, Movable):
     at once)."""
     var stream_idle_ms: Int
     """A response being passed on as it comes may go this long without a
-    byte before it is cut (60 s; 0: no limit)."""
+    byte before it is cut (60 s; 0: no limit). To an HTTP/2 upstream, the
+    exchange: a response is waited for while its request's body is still
+    going up, and cut when neither has moved for this long."""
     var ws_max_message: Int
     """The longest WebSocket message taken from the upstream (16 MiB; the
     client's are bounded by `ServerConfig.ws_max_message`)."""
@@ -1946,9 +1958,7 @@ def _h2x_begin(w_addr: Int, req: Request) -> Int:
             n = _body_step(req._h, req._g, False, False)
         if n != 0:
             return h2_request(0, H2Fields())
-        var st = h2_request(w[].h2, fields, Int(body.unsafe_ptr()), len(body), True)
-        _ = body^
-        return st
+        return h2_request_take(w[].h2, fields, body)
     except:
         return h2_request(0, H2Fields())  # a target the client's URL doesn't take
 
@@ -2041,9 +2051,10 @@ struct Upstream(ImplicitlyCopyable):
     __async def forward(self, req: Request, res: Response, deadline_ns: Int = -1) -> Int:
         """Forward the request and answer with the upstream's response (502
         or 504 if there's none), its head by `deadline_ns` (absolute, the
-        executor's clock; -1 for 30 s from now). 0, or 1 if the request
-        was given up (its body failed, the task was cancelled, or a
-        response passed on as it came broke off)."""
+        executor's clock; -1 for 30 s from now, or from when the request's
+        body has gone if that is passed on as it comes). 0, or 1 if the
+        request was given up (its body failed, the task was cancelled, or
+        a response passed on as it came broke off)."""
         var shared = self._shared
         var mode = _mode(shared, req)
         var status = 0

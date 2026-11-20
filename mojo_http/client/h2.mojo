@@ -156,6 +156,9 @@ comptime H2_SENT = 2
 `H2_STOPPED`."""
 comptime H2_FAILED = -100
 """`H2Wait`: the stream failed (`h2_code`, `h2_message`)."""
+comptime H2_OWN = -2
+"""`H2Wait`'s deadline: the stream's own (`h2_set_due`), which may be
+set, or moved, while the wait is under way."""
 comptime H2_STOPPED = 1
 """`H2Wait` for `H2_SENT`: the peer has answered in full and wants no more
 of the request's body."""
@@ -415,6 +418,9 @@ struct _Stream(Movable):
     """The peer wants no more of it (NO_ERROR after its whole response)."""
     var send_window: Int
     var up_waiter: WaitToken
+    var up_at: Int
+    """When some of the request's body last went into frames (the
+    executor's clock), or 0."""
     # The response.
     var status: Int
     var length: Int
@@ -431,6 +437,9 @@ struct _Stream(Movable):
     var unacked: Int
     """Bytes taken that the peer hasn't been given room for again."""
     var down_waiter: WaitToken
+    var due: Int
+    """The deadline of a wait that asks for the stream's own (`H2_OWN`):
+    -1 for none."""
     var code: Int
     var message: String
     var reset_code: Int
@@ -449,6 +458,7 @@ struct _Stream(Movable):
         self.up_closed = False
         self.send_window = 0
         self.up_waiter = WaitToken(0, 0, 0)
+        self.up_at = 0
         self.status = 0
         self.length = -1
         self.head = H2Fields()
@@ -459,6 +469,7 @@ struct _Stream(Movable):
         self.recv_window = 0
         self.unacked = 0
         self.down_waiter = WaitToken(0, 0, 0)
+        self.due = -1
         self.code = 0
         self.message = String()
         self.reset_code = -1
@@ -1008,6 +1019,7 @@ def _begin_streams(addr: Int):
             at += n
         if end_stream:
             s[].up_ended = True
+            _wake_up(s)  # (a wait for the request's end is over)
         s[].request.clear()
     if c[].next_id < 0 and len(c[].pending) > 0:
         # No identifiers left here: what waits goes to another connection.
@@ -1051,6 +1063,7 @@ def _send_data(addr: Int):
                 s[].up_sent += n
                 s[].send_window -= n
                 c[].send_window -= n
+                s[].up_at = exec_at(c[].executor)[].now()
             progressed = True
             if s[].up_sent == len(s[].up):
                 s[].up.clear()
@@ -1602,12 +1615,10 @@ __async def _driver(addr: Int) -> Int:
 # ------------------------------------------------------- a request's handle
 
 
-@no_inline
-def h2_request(pool: Int, fields: H2Fields, body: Int = 0, body_len: Int = 0, end: Bool = True) -> Int:
-    """Begin a request: its stream (never 0; failed already if the pool is
-    closed or this isn't its worker). `fields` are the pseudo-header fields
-    and the rest, in order; `body` is the body's first piece (copied), and
-    `end` says that is all of it."""
+def _request_new(pool: Int, fields: H2Fields) -> Int:
+    """A request's stream, with its fields and not yet on a connection
+    (`_route`); failed already if the pool is closed or this isn't its
+    worker."""
     var ex = current_executor()
     var mem = unsafe_alloc[_Stream](1)
     mem.unsafe_write(_Stream(Int(ex)))
@@ -1618,11 +1629,54 @@ def h2_request(pool: Int, fields: H2Fields, body: Int = 0, body_len: Int = 0, en
         s[].message = String("the HTTP/2 client is closed, or this isn't its worker")
         return addr
     s[].request = fields.copy()
+    return addr
+
+
+@no_inline
+def h2_request(pool: Int, fields: H2Fields, body: Int = 0, body_len: Int = 0, end: Bool = True) -> Int:
+    """Begin a request: its stream (never 0; failed already if the pool is
+    closed or this isn't its worker). `fields` are the pseudo-header fields
+    and the rest, in order; `body` is the body's first piece (copied), and
+    `end` says that is all of it."""
+    var addr = _request_new(pool, fields)
+    var s = _stream(addr)
+    if s[].code != 0:
+        return addr
     if body_len > 0:
         s[].up.extend(_span(body, body_len))
     s[].up_end = end
     _route(pool, addr, 0)
     return addr
+
+
+@no_inline
+def h2_request_take(pool: Int, fields: H2Fields, mut body: List[UInt8]) -> Int:
+    """`h2_request` with the whole body, taken rather than copied (`body`
+    is left empty)."""
+    var addr = _request_new(pool, fields)
+    var s = _stream(addr)
+    if s[].code != 0:
+        return addr
+    swap(s[].up, body)
+    s[].up_end = True
+    _route(pool, addr, 0)
+    return addr
+
+
+@no_inline
+def h2_set_due(addr: Int, due: Int):
+    """Set the stream's own deadline (`H2_OWN`: absolute, -1 for none). A
+    wait under way on the response takes it up at once."""
+    var s = _stream(addr)
+    s[].due = due
+    _wake_down(s)
+
+
+@no_inline
+def h2_sent_at(addr: Int) -> Int:
+    """When some of the request's body last went into frames (the
+    executor's clock), or 0 if none has."""
+    return _stream(addr)[].up_at
 
 
 @no_inline
@@ -1714,6 +1768,7 @@ def _stream_step(addr: Int, what: Int, deadline: Int, resumed: Bool) -> Int:
     var s = _stream(addr)
     var ex = current_executor()
     var why = 0
+    var due = deadline if deadline != H2_OWN else s[].due
     if resumed:
         if what == H2_SENT:
             s[].up_waiter = WaitToken(0, 0, 0)
@@ -1738,13 +1793,13 @@ def _stream_step(addr: Int, what: Int, deadline: Int, resumed: Bool) -> Int:
             return 0
     if why == 0 and rec_at(ex[].current)[].cancel_requested:
         why = ERR_CANCELLED
-    if why == 0 and deadline >= 0 and deadline <= ex[].now():
+    if why == 0 and due >= 0 and due <= ex[].now():
         why = ERR_TIMED_OUT
     if why != 0:
         return why
     var tok = ex[].begin_wait()
-    if deadline >= 0:
-        ex[].arm_timer(deadline, tok)
+    if due >= 0:
+        ex[].arm_timer(due, tok)
     if what == H2_SENT:
         s[].up_waiter = tok
     else:
@@ -1754,7 +1809,8 @@ def _stream_step(addr: Int, what: Int, deadline: Int, resumed: Bool) -> Int:
 
 struct H2Wait:
     """Awaitable: wait on a stream for `what` (H2_HEAD, H2_NEXT, H2_SENT),
-    until `deadline` (absolute, the executor's clock; -1 for none). What
+    until `deadline` (absolute, the executor's clock; -1 for none; H2_OWN
+    for the stream's own, which `h2_set_due` sets and moves). What
     it gives is `what`'s; or H2_FAILED, ERR_TIMED_OUT, ERR_CANCELLED. One
     task waits for the response, and one for the request's body."""
 
