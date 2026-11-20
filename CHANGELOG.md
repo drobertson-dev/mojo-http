@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+Fixes from an independent review of 0.0.1 (nine findings, each with a test
+that fails on 0.0.1).
+
+- **A Unix listener no longer removes an ordinary file at its path.** Only a
+  socket that refuses a connection (a server that stopped without removing
+  it) is replaced; anything else there is an error and is left as it was.
+- **A runtime that ends with tasks unfinished stops them first** (a stalled
+  run, a failed poll, a host that stopped driving): they are cancelled and
+  resumed so that what they hold is destroyed, where their frames were
+  freed as they stood. A task has to return when it is cancelled, as at a
+  stop.
+- **HTTP/2 client:** `h2_pool_close` no longer frees the pool, so a request
+  on it afterwards fails with `ERR_CLOSED` as documented, where it could
+  read freed memory. `h2_pool_release` lets go of the pool, once for each
+  `h2_pool_new` (a change for callers of the low-level client: release what
+  you close).
+- **The worker's clock (x86-64 Linux, TSC):** two readings more than nine
+  minutes apart overflowed the rate's arithmetic; a worker with no rate yet
+  took the result, and its timers ran slow until the next look. Readings
+  that far apart now give no rate.
+- **A group of upstreams** sent every request of a two-member group to the
+  same member when requests came one after another. They take turns.
+- **Channels:** a receive given up at its deadline, or cancelled, left an
+  entry behind until the next send; a task polling a quiet channel grew
+  the list by one each time.
+- **Generated protobuf bindings:** a message-valued `oneof` member met
+  again after another member was set is read on its own, as protobuf's
+  readers do, not merged with what it held before.
+- **`start_tls` and `start_driven_tls`** free their TLS configurations when
+  the start fails (an address in use, a setting refused).
+- **The candidate-compiler lane** (`pixi run test-candidate`) ends with
+  PASSED, FAILED or SKIPPED; a candidate that can't build was reported as
+  skipped with success. A crasher probe that builds is run, and its output
+  checked.
+
 ## 0.0.1 (2026-11-19)
 
 The first release. It runs on the stock Mojo 1.2.0 release, and is
