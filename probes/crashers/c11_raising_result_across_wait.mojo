@@ -1,4 +1,5 @@
 # EXPECT: build failure "'pop.store' op failed to verify that pointer element type"
+# FIXED: 10
 # (Mojo 1.2.0, found 2026-11-01.) In a raising coroutine, an `Int` returned
 # by a raising call and still live after a later `__await`, before the first
 # suspension or after one. A raising call has two results, its error flag

@@ -176,7 +176,7 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
 13. No loop whose condition reads a field of a struct an await returned
    (found 2026-11-19): `var st = __await box.next()` then `while st.code
    == 0: ...; st = __await box.next()` never finishes compiling (the
-   compiler runs until it is killed, with no message). Read the field
+   compiler runs until it is killed, with no message; crasher c14). Read the field
    where the value is made and loop on a plain one:
 
        var more = True

@@ -75,35 +75,66 @@ if [ "${_CANDIDATE_LOCKED:-}" = "" ]; then
     fi
 fi
 
+# Three outcomes, each said in the last line and by the exit status: PASSED
+# (0), FAILED (1), SKIPPED (0: there was no candidate to run, which only the
+# default discovery may say; a candidate named with MOJO_CANDIDATE that isn't
+# there, or that can't build, is a failure).
 if [ -n "${MOJO_CANDIDATE:-}" ]; then
     CAND=$MOJO_CANDIDATE
+    if [ ! -x "$CAND" ]; then
+        echo "== candidate lane: FAILED (MOJO_CANDIDATE names no compiler: $CAND)"
+        exit 1
+    fi
 else
     if [ ! -f "$MANIFEST" ]; then
-        echo "no validated candidate ($MANIFEST); set MOJO_CANDIDATE. Skipping."
+        echo "no validated candidate ($MANIFEST); set MOJO_CANDIDATE."
+        echo "== candidate lane: SKIPPED (nothing was built or run)"
         exit 0
     fi
-    CAND=$(verify) || exit 1
-fi
-if [ ! -x "$CAND" ]; then
-    echo "candidate compiler not found ($CAND); set MOJO_CANDIDATE. Skipping."
-    exit 0
+    CAND=$(verify) || { echo "== candidate lane: FAILED (the selected candidate's files don't match its manifest)"; exit 1; }
+    if [ ! -x "$CAND" ]; then
+        echo "== candidate lane: FAILED (the manifest's compiler isn't there: $CAND)"
+        exit 1
+    fi
 fi
 echo "== candidate: $CAND ($("$CAND" --version 2>/dev/null | tail -1))"
-# The sources use the __async/__await keywords (Mojo 1.2+; upstream source
-# from 2026-10-02 on). An older candidate cannot parse them: skip, don't fail.
 mkdir -p "$ROOT/build"
+# Can it build anything? A compiler that fails here is broken (a linker that
+# isn't there, a damaged install), not old: its diagnostic is shown.
+printf 'def main():\n    print("ok")\n' > "$ROOT/build/plain-check.mojo"
+if ! "$CAND" build "$ROOT/build/plain-check.mojo" -o "$ROOT/build/plain-check" >"$ROOT/build/plain-check.log" 2>&1; then
+    sed 's/^/    /' "$ROOT/build/plain-check.log" | tail -20
+    echo "== candidate lane: FAILED (the candidate doesn't build a plain program)"
+    exit 1
+fi
+# The sources use the __async/__await keywords (Mojo 1.2+; upstream source
+# from 2026-10-02 on). A candidate that builds a plain program and not this
+# one is older than them: nothing here can be built with it.
 printf '__async def _f() -> Int:\n    return 1\n\n\ndef main():\n    _ = _f\n' > "$ROOT/build/keyword-check.mojo"
-if ! "$CAND" build "$ROOT/build/keyword-check.mojo" -o "$ROOT/build/keyword-check" >/dev/null 2>&1; then
+if ! "$CAND" build "$ROOT/build/keyword-check.mojo" -o "$ROOT/build/keyword-check" >"$ROOT/build/keyword-check.log" 2>&1; then
+    sed 's/^/    /' "$ROOT/build/keyword-check.log" | tail -5
     echo "candidate predates the __async/__await keywords (built from Mojo source"
-    echo "before 2026-10-02); rebuild it from a newer revision. Skipping."
+    echo "before 2026-10-02); rebuild it from a newer revision."
+    if [ -n "${MOJO_CANDIDATE:-}" ]; then
+        echo "== candidate lane: FAILED (the candidate named can't build this code)"
+        exit 1
+    fi
+    echo "== candidate lane: SKIPPED (nothing was built or run)"
     exit 0
 fi
 status=0
 MOJO="$CAND" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
-MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" \
-    | grep -E "^p[0-9]|^c0|BROKEN|-> OK|BUILT|failed as|EXIT" || true
+# The probes: what the candidate fixes, and (`probes/run.sh`'s status) whether
+# a crasher that builds now also prints what it should.
+MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
+grep -E "^p[0-9]|^c[0-9]|BROKEN|-> OK|BUILT|failed as|EXIT|WRONG" "$ROOT/build/candidate-probes.log" || true
 if [ -z "${MOJO_CANDIDATE:-}" ]; then
-    verify >/dev/null || { echo "candidate changed during the run: results invalid"; exit 1; }
+    verify >/dev/null || { echo "== candidate lane: FAILED (the candidate changed during the run: results invalid)"; exit 1; }
     echo "== candidate artifacts unchanged after the run"
+fi
+if [ $status -eq 0 ]; then
+    echo "== candidate lane: PASSED"
+else
+    echo "== candidate lane: FAILED"
 fi
 exit $status

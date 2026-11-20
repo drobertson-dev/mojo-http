@@ -1,4 +1,5 @@
 # EXPECT: build failure "use of uninitialized value 'h.value'"
+# FIXED: ana
 # (Mojo 1.2.0, found 2026-11-02 designing Depends for dependencies with
 # inputs; fails at -O0 and -O3, and on mojo-native-http's toolchain
 # bd144c0f too, which plans a repair.) A struct field typed by a trait's

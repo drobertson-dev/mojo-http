@@ -1,6 +1,7 @@
 # EXPECT: compiler crash (with an awaitable of mojo_http's request context in
 # the body instead: "cannot guarantee tail call due to mismatched return
 # types", "failed to lower module to LLVM IR")
+# FIXED: c13 42 0
 # (Mojo 1.2.0, found 2026-11-03 building async dependency cleanup.) An
 # `__async` trait method with a parameter of the trait's associated type,
 # `value: Self.Out`, called from generic code, where the conforming type's
