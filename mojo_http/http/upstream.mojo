@@ -115,6 +115,7 @@ from mojo_http.client.h2 import (
     H2Fields,
     H2Origin,
     h2_pool_close,
+    h2_pool_release,
     h2_pool_conns,
     h2_pool_drain,
     h2_pool_new,
@@ -373,6 +374,7 @@ def _worker_unhold(addr: Int):
     if _slot(shared) == addr:
         _set_slot(shared, _GONE if w[].closed else 0)
     h2_pool_close(w[].h2)
+    h2_pool_release(w[].h2)
     w.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=w).unsafe_with_layout(Layout[_Worker].single()))
     _release_shared(shared)
@@ -2038,6 +2040,7 @@ struct Upstream(ImplicitlyCopyable):
         for i in range(len(w[].conns)):
             _wake_driver(w[].conns[i])
         h2_pool_close(w[].h2)
+        h2_pool_release(w[].h2)  # (no request reaches it again: the worker is closed)
         w[].h2 = 0
 
     def connections(self) -> Int:

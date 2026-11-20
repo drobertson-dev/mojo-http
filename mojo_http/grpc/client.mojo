@@ -382,6 +382,7 @@ def _watch_end(addr: Int, code: Int):
             _set_slot(shared, 0)
     else:
         h2_pool_close(w[].pool)
+        h2_pool_release(w[].pool)
         if _slot(shared) == addr:
             _set_slot(shared, _GONE)
     if w[].coder != 0:

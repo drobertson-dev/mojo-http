@@ -218,6 +218,10 @@ h2_release(s)
   (`ERR_H2`); requests it hadn't started go to another. An origin that
   can't be reached, or answers as something other than HTTP/2, is
   `ERR_H2_CONNECT`.
+- **The pool's own end:** `h2_pool_close` ends its connections now, and
+  a request made on it afterwards fails with `ERR_CLOSED`;
+  `h2_pool_release` lets go of the pool (once for each `h2_pool_new`),
+  gracefully if it wasn't closed, and its address isn't used again.
 - **Not done:** server push (refused in SETTINGS), priorities, the
   extended CONNECT. `Client` itself still speaks HTTP/1.1 to every
   origin: it doesn't choose HTTP/2 by ALPN.

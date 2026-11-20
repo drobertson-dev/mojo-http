@@ -35,6 +35,7 @@ from mojo_http.client.h2 import (
     h2_pool_close,
     h2_pool_conns,
     h2_pool_new,
+    h2_pool_release,
     h2_release,
     h2_request,
     h2_request_take,
@@ -302,6 +303,7 @@ __async def basics(port: Int, dest: Int) -> Int:
     note(dest, said(s5, n5, a5, "x-seen"))  # 5
     note(dest, String(h2_pool_conns(pool)))  # 6
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -367,6 +369,7 @@ __async def many(port: Int, count: Int, max_conns: Int, tally: Int) -> Int:
         _ = __await sleep_ms(1)
     high_water(pool, tally)  # (idle connections stay)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -460,6 +463,7 @@ __async def both_ways(port: Int, tally: Int, dest: Int) -> Int:
     note(dest, String(n, " ", h2_status(s), " ", h2_trailers(s)[].get("x-count")))
     h2_release(s)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -510,6 +514,7 @@ __async def held_back(port: Int, at: Int, dest: Int) -> Int:
         waited += 1
     note(dest, String(count(at, 1), " ", count(at, 0) < 4096))  # 2: the sender ended early
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -568,6 +573,7 @@ __async def ends(port: Int, closed: Int, plain: Int, at: Int, dest: Int) -> Int:
     note(dest, String(c3, " ", p3 > 0, " ", t3 == ERR_TIMED_OUT, " ", q3 > 0))  # 3
     h2_release(s3)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     # Nothing there.
     var gone = pool_for(closed)
     var s4 = get(gone, closed, "/hello")
@@ -575,14 +581,30 @@ __async def ends(port: Int, closed: Int, plain: Int, at: Int, dest: Int) -> Int:
     note(dest, String(c4 == H2_FAILED, " ", h2_code(s4) == ERR_H2_CONNECT))  # 4
     h2_release(s4)
     h2_pool_close(gone)
+    h2_pool_release(gone)
     # A server that speaks HTTP/1.1 only.
     var old = pool_for(plain)
     var s5 = get(old, plain, "/hello")
     var c5 = __await H2Wait(s5, H2_HEAD, in_five())
     note(dest, String(c5 == H2_FAILED, " ", h2_code(s5) == ERR_H2_CONNECT))  # 5
     h2_release(s5)
-    # A closed pool.
+    # A closed pool, for as long as it is held: one whose connection failed
+    # and whose driver is gone, closed twice; and one never used.
     h2_pool_close(old)
+    h2_pool_close(old)
+    _ = __await sleep_ms(20)
+    var s6 = get(old, plain, "/hello")
+    var c6 = __await H2Wait(s6, H2_HEAD, in_five())
+    note(dest, String(c6 == H2_FAILED, " ", h2_code(s6) == ERR_CLOSED))  # 6
+    h2_release(s6)
+    h2_pool_release(old)
+    var unused = pool_for(port)
+    h2_pool_close(unused)
+    var s7 = get(unused, port, "/hello")
+    var c7 = __await H2Wait(s7, H2_HEAD, in_five())
+    note(dest, String(c7 == H2_FAILED, " ", h2_code(s7) == ERR_CLOSED))  # 7
+    h2_release(s7)
+    h2_pool_release(unused)
     return 0
 
 
@@ -607,13 +629,15 @@ def test_deadlines_resets_and_origins_that_dont_answer() raises:
     _ = server.join()
     plain.stop()
     _ = plain.join()
-    assert_equal(len(out), 6)
+    assert_equal(len(out), 8)
     assert_equal(out[0], "True 1")
     assert_equal(out[1], "0 200 5 text/plain hello 1")
     assert_equal(out[2], "True True")
     assert_equal(out[3], "0 True True True")
     assert_equal(out[4], "True True")
     assert_equal(out[5], "True True")
+    assert_equal(out[6], "True True")
+    assert_equal(out[7], "True True")
     assert_equal(counts[1], 1)  # (and the list lives until here)
 
 
@@ -680,6 +704,7 @@ __async def edges(port: Int, at: Int, dest: Int) -> Int:
         _ = __await sleep_ms(20)
         waited += 1
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -729,6 +754,7 @@ __async def going_away(port: Int, server: Int, dest: Int) -> Int:
     note(dest, String(c2 == H2_FAILED, " ", h2_code(s2) == ERR_H2_CONNECT or h2_code(s2) == ERR_H2_REFUSED))  # 1
     h2_release(s2)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -757,6 +783,7 @@ __async def over_tls(port: Int, trust: Int, dest: Int) -> Int:
     var n1 = __await read_whole(s1, a1)
     note(dest, said(s1, n1, a1, "content-type", "x-count"))  # 1
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 

@@ -348,24 +348,26 @@ def h2_pool_drain(addr: Int):
 
 @no_inline
 def h2_pool_release(addr: Int):
-    """Let go of the pool at a graceful stop: the streams under way
-    finish, each connection closes once it carries none, and the pool
-    goes with the last. Nothing more is asked of it."""
+    """Let go of the pool: its address isn't to be used again. One that
+    wasn't closed stops gracefully: the streams under way finish, each
+    connection closes once it carries none, and the pool goes with the
+    last. Once for each `h2_pool_new`."""
     if addr == 0:
         return
     var p = _pool(addr)
-    if p[].closed:
-        return
-    p[].draining = True
-    for i in range(len(p[].conns)):
-        _wake_driver(p[].conns[i])
+    if not p[].closed:
+        p[].draining = True
+        for i in range(len(p[].conns)):
+            _wake_driver(p[].conns[i])
     _pool_unhold(addr)
 
 
 @no_inline
 def h2_pool_close(addr: Int):
     """Close the pool: its connections go now, with the streams on them
-    (ERR_CLOSED), and requests made later fail the same way."""
+    (ERR_CLOSED), and requests made later fail the same way, for as long
+    as the pool is held: `h2_pool_release` is still owed, when no task can
+    ask it for anything more."""
     if addr == 0:
         return
     var p = _pool(addr)
@@ -374,7 +376,6 @@ def h2_pool_close(addr: Int):
     p[].closed = True
     for i in range(len(p[].conns)):
         _wake_driver(p[].conns[i])
-    _pool_unhold(addr)
 
 
 @no_inline

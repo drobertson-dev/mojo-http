@@ -39,6 +39,7 @@ from mojo_http.client.h2 import (
     h2_piece_len,
     h2_pool_close,
     h2_pool_new,
+    h2_pool_release,
     h2_release,
     h2_request,
     h2_send,
@@ -686,6 +687,7 @@ __async def through(port: Int, tally: Int, dest: Int) -> Int:
     note(dest, String(n6 == H2_FAILED, " ", bytes_text(a6), " ", now_ns() - began < 2_000_000_000))  # 6
     h2_release(s6)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     # Asked over HTTP/1.1.
     var client = make_client()
     var hello_req = make(port, "/hello")
@@ -802,6 +804,7 @@ __async def flows(port: Int, dest: Int) -> Int:
         waited += 1
     note(dest, String(c2 != 0, " ", count(2)))  # 3: the waiting handler was stopped
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
@@ -958,8 +961,11 @@ __async def clocks(clock_port: Int, late_port: Int, main_port: Int, dest: Int) -
         waited += 1
     note(dest, String(count(5)))  # 4: every upload's task is done
     h2_pool_close(pool)
+    h2_pool_release(pool)
     h2_pool_close(pool2)
+    h2_pool_release(pool2)
     h2_pool_close(pool3)
+    h2_pool_release(pool3)
     return 0
 
 
@@ -1033,6 +1039,7 @@ __async def many(port: Int, n: Int, tally: Int, dest: Int) -> Int:
     note(dest, String(code, " ", bytes_text(acc)))
     h2_release(s)
     h2_pool_close(pool)
+    h2_pool_release(pool)
     return 0
 
 
