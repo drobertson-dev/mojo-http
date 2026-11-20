@@ -1,4 +1,5 @@
 # EXPECT: build failure "TODO: indirect calls to async functions not yet supported"
+# FIXED: direct 12 (expect 12) table 3 30 (expect 3 30) loop 68 (expect 68)
 # Calling an `__async def` through a runtime function value (compiler finding
 # C8; Modular's TODO(MOCO-788) in MojoParser/UncheckedCallEmission.cpp).
 # Acceptance test for an implementation: a value picked at runtime from a

@@ -169,9 +169,10 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    a message of three `Int`s parsed, then read after an `__await`). Keep
    such a struct on the heap and hold its address, as the handlers
    `tools/proto_to_mojo.py` generates do, or do the reading in a
-   `@no_inline` helper. Related, and also not built: a loop's counter
-   reassigned under an `if` whose condition was awaited (`if __await
-   send(...) != 0: i = last`); compute the next value in a helper.
+   `@no_inline` helper. (A loop's counter reassigned under an `if` whose
+   condition was awaited, `if __await send(...) != 0: i = last`, was
+   blamed with it at first. That was this same failure: with the struct
+   on the heap the loop builds and runs as written.)
 
 13. No loop whose condition reads a field of a struct an await returned
    (found 2026-11-19): `var st = __await box.next()` then `while st.code
@@ -211,6 +212,16 @@ Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
 (`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
 Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
 Rule 12 is fixed by its patch 0005, in its series since the first build.
+
+On linux-64 (the same recipe, 34 patches and the Linux one, built and
+validated on the WSL machine on 2026-11-20): 81 of 81 test files build and
+pass; every probe gives the right answer, p16 and p21 included; all 14
+crashers build, and the 13 whose output is fixed print it (`probes/run.sh`
+checks). So rule 13 (c14, the build that never ends) and c13 are fixed
+there too. Not fixed: upstream report 10 (`while len(list) > 0:` around
+`list.pop(i)` under `--sanitize address`), which fails as on the release.
+Not known: rule 12's half without `raises`, which has no reduction of its
+own yet (the generated handlers avoid it).
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.

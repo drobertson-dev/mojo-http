@@ -1,5 +1,5 @@
 # EXPECT: compiler crash, e.g. "parsed use-list orders were invalid" (Mojo 1.2.0)
-# FIXED: 13
+# FIXED: result 13 (expect 13)
 # List indexing through a pointer before a `while` loop that awaits
 # stdlib AsyncRT tasks, and again after it: the release compiler crashes at
 # the default optimization level (the message varies between runs). The

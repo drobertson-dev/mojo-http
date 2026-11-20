@@ -1,5 +1,5 @@
 # EXPECT: compiler crash, e.g. "failed to lower module to LLVM IR" (Mojo 1.2.0)
-# FIXED: 3
+# FIXED: result 3 (expect 3)
 # An `Optional[Int]` used in a coroutine before its first `__await` (here
 # only to compute an Int; nothing Optional lives across the suspension).
 # The same line after the `__await`, or in a `@no_inline` helper, builds.

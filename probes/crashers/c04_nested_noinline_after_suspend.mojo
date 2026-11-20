@@ -1,4 +1,5 @@
 # EXPECT: compiler crash (Mojo 1.1.0 and 1.2.0)
+# FIXED: root -> @no_inline middle -> @no_inline leaf (expect 3, 3): result 3 resumes 3
 # Nested non-inlined awaits: root -> middle (@no_inline) -> leaf (@no_inline),
 # where middle awaits leaf after its own first suspension. A variant that does
 # build (probes/p08_nested_noinline_loop.mojo) loops forever instead: middle's

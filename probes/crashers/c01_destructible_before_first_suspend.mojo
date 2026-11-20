@@ -1,4 +1,5 @@
 # EXPECT: compiler crash (Mojo 1.1.0 and 1.2.0)
+# FIXED: c01 result 102 resumes 1 (expect 102, 1) -> OK
 # An awaited child that creates *and destroys* a destructible value before its
 # first suspension point crashes the compiler while generating its hot ramp.
 # The same code after the first `await`, or moved into a plain `def`, works.

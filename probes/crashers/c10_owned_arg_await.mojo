@@ -1,4 +1,5 @@
 # EXPECT: build failure "use of uninitialized value"
+# FIXED: non-inlined child, owned String and List (expect 129333, 3): result 129333 resumes 3
 # Awaiting a coroutine that takes an owned, memory-only argument (`var String`,
 # `var List`), inlined or not, with the argument a temporary, a local moved in
 # with `^`, or a default: Mojo 1.2.0 rejects it. mojo-native-http's patches

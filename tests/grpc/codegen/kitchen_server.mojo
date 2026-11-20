@@ -35,14 +35,6 @@ def add_to(mut total: Total, call: GrpcStream):
 
 
 @no_inline
-def after(i: Int, last: Int, sent: Int) -> Int:
-    """The next number to send: none, once the client has gone. (A
-    function for it: Mojo 1.2 doesn't build a loop's counter reassigned
-    under an `if` whose condition was awaited.)"""
-    return last + 1 if sent != 0 else i + 1
-
-
-@no_inline
 def set_value(mut m: Num, value: Int):
     m.value = value
 
@@ -67,9 +59,10 @@ struct Kitchen(KitchenService):
         var last = request.to
         var delay = request.delay_ms
         while i <= last:
-            var sent = __await call.send(num(i))
+            if __await call.send(num(i)) != 0:
+                i = last  # the client has gone: no more
             _ = __await sleep_ms(delay)
-            i = after(i, last, sent)
+            i += 1
         return GRPC_OK
 
     @staticmethod

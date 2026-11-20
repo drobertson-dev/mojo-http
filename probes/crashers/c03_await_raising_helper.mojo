@@ -1,4 +1,5 @@
 # EXPECT: build failure "'pop.cast_from_builtin' op cannot convert to scalar dtype bool"
+# FIXED: c03 value 1 raised True (expect 1, True) -> OK
 # Awaiting any `__async def ... raises`, even an @always_inline one, from a
 # raising root that is actually run (an earlier version never resumed the
 # coroutine and started building on 1.2.0 without being fixed). Same failure

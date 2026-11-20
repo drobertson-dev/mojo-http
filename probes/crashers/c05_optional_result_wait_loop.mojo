@@ -1,4 +1,5 @@
 # EXPECT: build failure "'pop.store' op failed to verify that pointer element type"
+# FIXED: result 5 log 6 100 -2 (expect 5, 6, 100, -2)
 # A channel-receive-shaped inline awaitable (a suspending wait loop with early
 # returns, then an optional second suspension) whose result struct carries an
 # Optional, awaited in a loop: Mojo 1.1.0 emits a frame store of an index

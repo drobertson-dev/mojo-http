@@ -1,4 +1,5 @@
 # EXPECT: build failure "cannot guarantee tail call due to mismatched return types"
+# FIXED: c02 result 42 (expect 42) -> OK
 # A non-inlined awaited child with a path that completes without suspending:
 # its hot ramp (returns ptr) musttail-calls the parent's resume (returns void).
 from std.builtin._coroutine import _coro_resume_fn
