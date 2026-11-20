@@ -5,6 +5,8 @@ from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
+from mojo_http.platform.clock import monotonic_ns
+
 from mojo_http.runtime import (
     Channel,
     Runtime,
@@ -379,6 +381,84 @@ def test_poll_failure_stops_run() raises:
     assert_false(rt.run())
     assert_equal(ex[].io_error, 9)  # EBADF
     _ = rt^
+
+
+struct Owner(Movable):
+    """Counts its destruction at an address."""
+
+    var at: Int
+
+    def __init__(out self, at: Int):
+        self.at = at
+
+    def __deinit__(deinit self):
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=self.at)[] += 1
+
+
+__async def nap_owning(at: Int) -> Int:
+    var o = Owner(at)
+    _ = __await sleep_ms(50)
+    _ = o^
+    return 1
+
+
+__async def wait_owning(ch: Channel[Int], at: Int) -> Int:
+    """Waits for an item nobody sends."""
+    var o = Owner(at)
+    var st = __await ch.ready()
+    _ = o^
+    return 1 if st.ok() else 0
+
+
+__async def deaf_owning(at: Int) -> Int:
+    """Told to stop, it goes round again: a task that never returns."""
+    var o = Owner(at)
+    var turns = 0
+    while turns >= 0:
+        _ = __await sleep_ms(1)
+        _ = __await yield_now()
+        turns += 1
+    _ = o^
+    return turns
+
+
+def test_tasks_left_at_a_runtimes_end_are_stopped_and_their_locals_destroyed() raises:
+    # A poll that fails ends `run` with a task asleep: the runtime's end
+    # stops the task, and what it held is destroyed, once.
+    var counts = List[Int](length=3, fill=0)
+    var at = Int(counts.unsafe_ptr())
+    var rt = Runtime()
+    var ex = rt.executor()
+    var fd = ex[].io.poller.release_descriptor()
+    _ = external_call["close", c_int](c_int(fd))
+    rt.spawn(nap_owning(at)).detach()
+    assert_false(rt.run())
+    assert_equal(counts[0], 0)
+    _ = rt^
+    assert_equal(counts[0], 1)
+    # A run that stalls (a task waiting for what never comes): the same.
+    var rt2 = Runtime(manual_clock=True)
+    var ch = Channel[Int].create_on(rt2.executor(), 1)
+    rt2.spawn(wait_owning(ch, at + 8)).detach()
+    assert_false(rt2.run())
+    assert_equal(counts[1], 0)
+    _ = rt2^
+    assert_equal(counts[1], 1)
+    ch.free()
+    # A task that doesn't stop when told, but does give way, is given up
+    # on after `WIND_DOWN_RESUMES`: the runtime's end returns, and that
+    # task's locals are left. (One that never gives way either keeps
+    # running here, as it would at a stop.)
+    var rt3 = Runtime()
+    var ex3 = rt3.executor()
+    var fd3 = ex3[].io.poller.release_descriptor()
+    _ = external_call["close", c_int](c_int(fd3))
+    rt3.spawn(deaf_owning(at + 16)).detach()
+    assert_false(rt3.run())
+    var began = monotonic_ns()
+    _ = rt3^
+    assert_true(monotonic_ns() - began < 2_000_000_000)
+    assert_equal(counts[2], 0)
 
 
 __async def wait_far_items(ch: Channel[Int], n: Int) -> Int:

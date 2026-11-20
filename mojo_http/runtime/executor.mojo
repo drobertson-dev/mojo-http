@@ -524,8 +524,9 @@ struct Executor(Movable):
     # ------------------------------------------------------------ teardown
 
     def _teardown(mut self):
-        """Free every record. Frames of unfinished tasks are freed without
-        running destructors of their live locals (they are leaked)."""
+        """Free every record. `wind_down` has run first: a task still
+        unfinished here ignored it, and its frame is freed without running
+        the destructors of its live locals (they are leaked)."""
         # A post that claimed one of our notices may still be waking it.
         while self.remote_users.load[ordering=Ordering.ACQUIRE]() != 0:
             _ = external_call["sched_yield", c_int]()
@@ -662,6 +663,42 @@ def run_executor(ex: ExecPtr) -> Bool:
         ex[].io.uring_settle()  # closed connections' last bytes, on this thread
     set_current_executor(prev)
     return not ex[].stalled
+
+
+comptime WIND_DOWN_RESUMES = 4096
+"""`wind_down`: the resumes the tasks left at a runtime's end are given, all
+together, to return."""
+
+
+def wind_down(ex: ExecPtr):
+    """A runtime ending with tasks unfinished: its run stalled, its poll
+    failed, or the host that drove it stopped. Each task is asked to stop, as
+    at `request_stop`, and resumed, so that it returns and what it holds is
+    destroyed. Nothing is polled and no time passes: a task comes back from
+    whatever it waited on with CANCELLED. One that hasn't returned when
+    `WIND_DOWN_RESUMES` are used up, or that waits where a cancellation
+    doesn't reach, is left for `_teardown` to free as it stands. (A task
+    that ignores the cancellation and never gives way keeps running, here
+    as at a stop: a wait on a cancelled task returns at once.)
+
+    A free function over a raw pointer, as `run_executor` is, and for its
+    reason."""
+    if ex[].live == 0:
+        return
+    var prev = current_executor_addr()
+    set_current_executor(Int(ex))
+    ex[].stop_handled = True
+    var resumes = 0
+    while ex[].live > 0 and resumes < WIND_DOWN_RESUMES:
+        ex[].cancel_all()  # wakes the waiting; a task made since is told too
+        if ex[].ready.is_empty():
+            break
+        while not ex[].ready.is_empty() and resumes < WIND_DOWN_RESUMES:
+            _run_one(ex, ex[].ready.pop())
+            resumes += 1
+    if ex[].io.ring > 0:
+        ex[].io.uring_settle()
+    set_current_executor(prev)
 
 
 comptime DRIVE_DONE = -2
@@ -1275,6 +1312,7 @@ struct Runtime(Movable):
 
     def __deinit__(deinit self):
         var p = self._ex.unsafe_ptr()
+        wind_down(exec_at(Int(p)))
         p[]._teardown()
         p.unsafe_deinit_pointee()
         dealloc(self._ex^.unsafe_with_layout(Layout[Executor].single()))
