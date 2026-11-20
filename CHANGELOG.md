@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.2 (2026-11-20)
 
 Fixes from an independent review of 0.0.1 (nine findings, each with a test
 that fails on 0.0.1).
