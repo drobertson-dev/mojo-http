@@ -205,6 +205,10 @@ struct Executor(Movable):
     var crowd_tasks: Int
     """While the group shares cores: the tasks this worker's waits have woken
     since `crowd_since` (0: none counted), for `_share_woke`."""
+    var wound_down: Bool
+    """`wind_down` has run: it isn't run again (a worker's thread does it as
+    it ends, the runtime's destructor would otherwise do it once more, on
+    another thread)."""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -219,6 +223,7 @@ struct Executor(Movable):
         self.share = 0
         self.crowd_since = 0
         self.crowd_tasks = 0
+        self.wound_down = False
         self._now = 0 if manual_clock else self.clock.now()
         self.budget = COOP_BUDGET
         self._next_id = 1
@@ -666,8 +671,8 @@ def run_executor(ex: ExecPtr) -> Bool:
 
 
 comptime WIND_DOWN_RESUMES = 4096
-"""`wind_down`: the resumes the tasks left at a runtime's end are given, all
-together, to return."""
+"""`wind_down`: once every task left at a runtime's end has had its turn, the
+resumes those that still haven't returned are given, all together."""
 
 
 def wind_down(ex: ExecPtr):
@@ -675,19 +680,37 @@ def wind_down(ex: ExecPtr):
     failed, or the host that drove it stopped. Each task is asked to stop, as
     at `request_stop`, and resumed, so that it returns and what it holds is
     destroyed. Nothing is polled and no time passes: a task comes back from
-    whatever it waited on with CANCELLED. One that hasn't returned when
-    `WIND_DOWN_RESUMES` are used up, or that waits where a cancellation
+    whatever it waited on with CANCELLED. Every task gets one turn, however
+    many there are: one that returns when it is cancelled always gets to.
+    Those that gave way instead get `WIND_DOWN_RESUMES` more between them;
+    one that still hasn't returned, or that waits where a cancellation
     doesn't reach, is left for `_teardown` to free as it stands. (A task
     that ignores the cancellation and never gives way keeps running, here
     as at a stop: a wait on a cancelled task returns at once.)
 
+    On the thread that ran the executor, where there is one: a worker's
+    thread calls this as it ends (`_worker_thread`), since what a task's
+    cleanup reaches through the thread's own state isn't there on another.
+    It runs once (`wound_down`).
+
     A free function over a raw pointer, as `run_executor` is, and for its
     reason."""
+    if ex[].wound_down:
+        return
+    ex[].wound_down = True
     if ex[].live == 0:
         return
     var prev = current_executor_addr()
     set_current_executor(Int(ex))
     ex[].stop_handled = True
+    # Each task's turn: `cancel_all` has every unfinished one ready (the
+    # waiting are woken, the rest were ready already), and one that gives way
+    # goes to the back, behind the turns still owed.
+    ex[].cancel_all()
+    var turns = len(ex[].ready)
+    while turns > 0 and not ex[].ready.is_empty():
+        _run_one(ex, ex[].ready.pop())
+        turns -= 1
     var resumes = 0
     while ex[].live > 0 and resumes < WIND_DOWN_RESUMES:
         ex[].cancel_all()  # wakes the waiting; a task made since is told too

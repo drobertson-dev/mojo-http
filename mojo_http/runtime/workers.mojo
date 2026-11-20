@@ -19,7 +19,7 @@ from std.os import abort
 
 from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.tls import current_executor_addr
-from .executor import DRIVE_DONE, JoinHandle, Runtime, drive_executor, exec_at, request_drain, request_stop
+from .executor import DRIVE_DONE, JoinHandle, Runtime, drive_executor, exec_at, request_drain, request_stop, wind_down
 
 comptime WorkerMain = __async def(Int, Int) thin -> Int
 """A worker's root task: `(worker_id, arg) -> exit code` (0 = success)."""
@@ -85,6 +85,10 @@ def _worker_thread[main: WorkerMain](slot_addr: Int):
     slot.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=slot).unsafe_with_layout(Layout[_Slot].single()))
     var code = g[].runtime(id)[].block_on(main(id, g[].arg))
+    # Tasks the root left behind (its run stalled with them parked) are
+    # stopped here, on the thread they ran on: the group frees the runtime
+    # from another, where this thread's own state isn't.
+    wind_down(g[].runtime(id)[].executor())
     g[].results[id] = code
 
 

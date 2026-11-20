@@ -8,6 +8,7 @@ from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from mojo_http.platform.clock import monotonic_ns
 
 from mojo_http.runtime import (
+    WorkerGroup,
     Channel,
     Runtime,
     Status,
@@ -459,6 +460,64 @@ def test_tasks_left_at_a_runtimes_end_are_stopped_and_their_locals_destroyed() r
     _ = rt3^
     assert_true(monotonic_ns() - began < 2_000_000_000)
     assert_equal(counts[2], 0)
+    # More tasks than `WIND_DOWN_RESUMES`, each of which returns when it is
+    # told to: every one has its turn.
+    var many = List[Int](length=1, fill=0)
+    var rt4 = Runtime(manual_clock=True)
+    var ch4 = Channel[Int].create_on(rt4.executor(), 1)
+    spawn_waiters(rt4, ch4, Int(many.unsafe_ptr()), 5000)
+    assert_false(rt4.run())
+    assert_equal(many[0], 0)
+    _ = rt4^
+    assert_equal(many[0], 5000)
+    ch4.free()
+
+
+@no_inline
+def spawn_waiters(mut rt: Runtime, ch: Channel[Int], at: Int, n: Int):
+    for _ in range(n):
+        rt.spawn(wait_owning(ch, at)).detach()
+
+
+@no_inline
+def thread_id() -> Int:
+    return external_call["pthread_self", Int]()
+
+
+@no_inline
+def put(at: Int, slot: Int, value: Int):
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at + 8 * slot)[] = value
+
+
+__async def parked_child(at: Int) -> Int:
+    """Waits for what never comes; says which thread it is on before, and
+    when it is told to stop."""
+    var ch = Channel[Int].create(1)
+    put(at, 0, thread_id())
+    _ = __await ch.ready()
+    put(at, 1, thread_id())
+    ch.free()
+    return 0
+
+
+__async def root_leaving_a_child(worker: Int, at: Int) -> Int:
+    spawn(parked_child(at)).detach()
+    _ = __await yield_now()
+    return 0
+
+
+def test_a_workers_leftover_tasks_are_stopped_on_its_own_thread() raises:
+    # A worker's root returns with a child parked for good: the worker's run
+    # stalls and its thread ends. The child is stopped before that, on the
+    # thread it ran on, not later on the thread that frees the group.
+    var seen = List[Int](length=2, fill=0)
+    var group = WorkerGroup.start[root_leaving_a_child](1, Int(seen.unsafe_ptr()))
+    var failures = group.join()
+    var here = thread_id()
+    _ = group^
+    assert_equal(failures, 0)
+    assert_true(seen[0] != 0 and seen[0] != here)
+    assert_equal(seen[1], seen[0])
 
 
 __async def wait_far_items(ch: Channel[Int], n: Int) -> Int:
