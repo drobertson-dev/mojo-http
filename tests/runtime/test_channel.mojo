@@ -202,6 +202,56 @@ __async def data_beats_deadline() -> Int:
     return got
 
 
+@no_inline
+def parked(ch: Channel[Int]) -> Int:
+    """The receivers the channel holds an entry for."""
+    return len(ch._st()[].recv_waiters) // 3
+
+
+__async def poll(ch: Channel[Int], times: Int) -> Int:
+    """`times` waits, each given up at its deadline: how many were."""
+    var i = 0
+    var timed_out = 0
+    while i < times:
+        var st = __await ch.ready_until(now_ns() + 1_000_000)
+        if st.code == Status.TIMED_OUT.code:
+            timed_out += 1
+        i += 1
+    return timed_out
+
+
+__async def take_one(ch: Channel[Int]) -> Int:
+    if (__await ch.ready()).ok():
+        return ch.pop()
+    return -1
+
+
+__async def waits_given_up() -> Int:
+    """A wait that ends at its deadline leaves nothing behind in the
+    channel: alone, and behind a receiver that is still waiting."""
+    var ch = Channel[Int].create(1)
+    var alone = spawn(poll(ch, 8))
+    var polled = __await alone^.join()
+    var left = parked(ch)
+    var waiting = spawn(take_one(ch))
+    _ = __await yield_now()
+    var behind = spawn(poll(ch, 8))
+    polled += __await behind^.join()
+    var left_behind = parked(ch)
+    ch.push(7)
+    var got = __await waiting^.join()
+    var at_end = parked(ch)
+    ch.free()
+    return polled * 100000 + left * 10000 + left_behind * 1000 + at_end * 100 + got
+
+
+def test_a_wait_given_up_leaves_no_entry() raises:
+    var rt = Runtime(manual_clock=True)
+    # 16 timed out; none left alone; one (the receiver still waiting) with
+    # the others behind it; none at the end; and that receiver got its 7.
+    assert_equal(rt.block_on(waits_given_up()), 16 * 100000 + 0 + 1000 + 0 + 7)
+
+
 def test_recv_data_before_deadline() raises:
     var rt = Runtime(manual_clock=True)
     assert_equal(rt.block_on(data_beats_deadline()), 77)

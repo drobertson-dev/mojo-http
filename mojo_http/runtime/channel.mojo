@@ -104,6 +104,18 @@ def _park_token(mut q: IntRing, tok: WaitToken):
     q.push(tok.seq)
 
 
+@no_inline
+def _drop_stale(mut q: IntRing):
+    """Take out the entries of waits that are over: one that ended at its
+    deadline or by cancellation was not taken out by a wake. The waiters
+    still waiting keep their order."""
+    var n = len(q) // 3
+    for _ in range(n):
+        var tok = _pop_token(q)
+        if tok.is_current():
+            _park_token(q, tok)
+
+
 def _wake_one(mut q: IntRing, ex: ExecPtr) -> Bool:
     """Wake the first still-current waiter; drop stale ones on the way."""
     while len(q) >= 3:
@@ -248,6 +260,8 @@ def _wait_for_item[T: Movable & Deinitable](state: Int, deadline: Int) -> Status
         if deadline >= 0:
             ex[].arm_timer(deadline, tok)
         suspend_into(_cont_slot(cur))
+        if rec_at(cur)[].wake_reason != WAKE_NOTIFY:
+            _drop_stale(st[].recv_waiters)  # woken by the clock or a cancellation: this wait's entry is still there
         if rec_at(cur)[].wake_reason == WAKE_CANCEL and st[].len == 0:
             return Status.CANCELLED
 
@@ -271,6 +285,7 @@ def _wait_for_space[T: Movable & Deinitable](state: Int) -> Status:
         _park_token(st[].send_waiters, tok)
         suspend_into(_cont_slot(cur))
         if rec_at(cur)[].wake_reason == WAKE_CANCEL:
+            _drop_stale(st[].send_waiters)
             return Status.CANCELLED
 
 
