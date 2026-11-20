@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.0.1 (2026-11-19)
 
-The first public release. It runs on the stock Mojo 1.2.0 release, and is
+The first release. It runs on the stock Mojo 1.2.0 release, and is
 tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 
 **Runtime**

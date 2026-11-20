@@ -6,7 +6,7 @@
 #   pixi run package-conda        # build/conda; see scripts/package-conda.sh
 
 context:
-  version: "0.1.0"
+  version: "0.0.1"
 
 package:
   name: mojo-http
