@@ -126,8 +126,8 @@ status=0
 MOJO="$CAND" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
 # The probes: what the candidate fixes, and (`probes/run.sh`'s status) whether
 # a crasher that builds now also prints what it should.
-MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
-grep -E "^p[0-9]|^c[0-9]|BROKEN|-> OK|BUILT|failed as|EXIT|WRONG" "$ROOT/build/candidate-probes.log" || true
+PROBES_LANE=candidate MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
+grep -E "^p[0-9]|^c[0-9]|BROKEN|-> OK|BUILT|failed as|EXIT|WRONG|unexpected" "$ROOT/build/candidate-probes.log" || true
 if [ -z "${MOJO_CANDIDATE:-}" ]; then
     verify >/dev/null || { echo "== candidate lane: FAILED (the candidate changed during the run: results invalid)"; exit 1; }
     echo "== candidate artifacts unchanged after the run"
