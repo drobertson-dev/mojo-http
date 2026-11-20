@@ -34,6 +34,7 @@ comptime _DIRENT_NAME_AT = platform_map["DIRENT_NAME_AT", linux=19, macos=21]()
 comptime _S_IFMT = 0o170000
 comptime S_IFDIR = 0o040000
 comptime S_IFREG = 0o100000
+comptime S_IFSOCK = 0o140000
 
 
 @fieldwise_init
@@ -150,6 +151,22 @@ def path_info(path: StringSpan, mut info: FileInfo) -> Bool:
         return False
     var buf = Array[Int, _STAT_WORDS](fill=0)
     var rc = external_call["stat", c_int](_bytes_at(Int(z.unsafe_ptr())), _bytes_at(Int(buf.unsafe_ptr())))
+    _ = z^
+    if rc != 0:
+        return False
+    info = _info_at(Int(buf.unsafe_ptr()))
+    _ = buf^  # alive while read (runtime finding R3)
+    return True
+
+
+def link_info(path: StringSpan, mut info: FileInfo) -> Bool:
+    """lstat(2): as `path_info`, of the name itself (a symbolic link isn't
+    followed); False if it fails."""
+    var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+    if not _put_cstr(path, Int(z.unsafe_ptr())):
+        return False
+    var buf = Array[Int, _STAT_WORDS](fill=0)
+    var rc = external_call["lstat", c_int](_bytes_at(Int(z.unsafe_ptr())), _bytes_at(Int(buf.unsafe_ptr())))
     _ = z^
     if rc != 0:
         return False

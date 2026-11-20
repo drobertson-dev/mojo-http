@@ -110,6 +110,28 @@ def test_stale_socket_file_and_one_in_use() raises:
     assert_true(again.startswith("HTTP/1.1 200 "), again)
 
 
+def test_a_file_that_isnt_a_socket_is_left_alone() raises:
+    # Something else at the path (a mistyped --uds): the start fails, and
+    # what was there is as it was.
+    var kept = "/tmp/mojo-http-test-unix-not-a-socket"
+    with open(kept, "w") as f:
+        f.write("not a socket")
+    var refused = False
+    try:
+        var server = HttpServer.start(ShowPeer(), "unix:" + kept, 0, workers=1)
+        server.stop()
+        _ = server.join()
+    except:
+        refused = True
+    var still = String()
+    if exists(kept):
+        with open(kept, "r") as f:
+            still = f.read()
+        remove(kept)
+    assert_true(refused)
+    assert_equal(still, "not a socket")
+
+
 def test_relative_path_refused() raises:
     var refused = False
     try:

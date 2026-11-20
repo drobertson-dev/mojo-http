@@ -24,6 +24,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import getenv
 from std.sys.info import CompilationTarget
 
+from mojo_http.platform.fs import FileInfo, S_IFSOCK, link_info
 from mojo_http.platform.socket import (
     AF_INET,
     AF_INET6,
@@ -401,8 +402,10 @@ def unix_path(host: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
 def bind_unix(path: StringSpan, backlog: Int) raises -> c_int:
     """A listening Unix-domain socket on `path`, an absolute path, mode 0666
     (as uvicorn's). A socket file nothing listens on any more is replaced;
-    one in use is an error. Blocking: `_listen_socket` makes it nonblocking
-    where it's used. The caller removes the file when done (`unbind_unix`)."""
+    one in use is an error, and so is anything at `path` that isn't a
+    socket (a file, a directory, a link): it is left as it was. Blocking:
+    `_listen_socket` makes it nonblocking where it's used. The caller
+    removes the file when done (`unbind_unix`)."""
     if not path.startswith("/"):
         raise Error("a Unix socket's path must be absolute: ", path)
     var addr = List[UInt8]()
@@ -414,13 +417,25 @@ def bind_unix(path: StringSpan, backlog: Int) raises -> c_int:
         raise Error("socket() failed: errno ", errno())
     var rc = sys_bind_unix(fd, addr, n)
     if rc != 0 and errno() == EADDRINUSE:
-        # A server that stopped without removing it, or one still running.
+        # Something is there. Only a socket that refuses a connection (a
+        # server that stopped without removing it) is this call's to remove.
+        var what = FileInfo(0, 0, 0, 0, 0, 0)
+        if not link_info(path, what) or what.kind != S_IFSOCK:
+            _ = sys_close(fd)
+            raise Error(path, " exists and isn't a socket: not replaced")
         var probe = sys_socket(AF_UNIX)
-        var live = sys_connect_unix(probe, addr, n) == 0
+        if probe < 0:
+            _ = sys_close(fd)
+            raise Error("bind(", path, ") failed: the address is in use, and it couldn't be asked whether a server is there")
+        var answer = sys_connect_unix(probe, addr, n)
+        var why = errno()
         _ = sys_close(probe)
-        if live:
+        if answer == 0:
             _ = sys_close(fd)
             raise Error("a server is already listening on ", path)
+        if why != ECONNREFUSED:
+            _ = sys_close(fd)
+            raise Error("bind(", path, ") failed: the address is in use (asking it gave errno ", why, ")")
         _ = sys_unlink(path)
         rc = sys_bind_unix(fd, addr, n)
     if rc != 0:
