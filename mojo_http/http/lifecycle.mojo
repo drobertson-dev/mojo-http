@@ -740,23 +740,30 @@ struct HttpServer(Movable):
             _free_tls_config(tls)
             _free_tls_config(h3_tls)
             raise Error("HTTP/3: no random bytes for the token key")
-        var server = HttpServer._start(
-            app^,
-            host,
-            port,
-            workers,
-            config,
-            transport_ops[TlsTransport](),
-            tls,
-            h3_tls=h3_tls,
-            h3_start=_h3_start,
-            h3_token_key=token_key,
-            client_cert=tls_client_certificate,
-        )
-        server._tls_free = _free_tls_config
-        server._h3_tls = h3_tls
-        server._tls_reload = _reload_tls_configs
-        return server^
+        # The configurations are this call's until a server has them: a start
+        # that fails (an address in use, a setting refused) frees them.
+        try:
+            var server = HttpServer._start(
+                app^,
+                host,
+                port,
+                workers,
+                config,
+                transport_ops[TlsTransport](),
+                tls,
+                h3_tls=h3_tls,
+                h3_start=_h3_start,
+                h3_token_key=token_key,
+                client_cert=tls_client_certificate,
+            )
+            server._tls_free = _free_tls_config
+            server._h3_tls = h3_tls
+            server._tls_reload = _reload_tls_configs
+            return server^
+        except e:
+            _free_tls_config(tls)
+            _free_tls_config(h3_tls)
+            raise e^
 
     @staticmethod
     def start_driven_tls[A: App](
@@ -771,12 +778,16 @@ struct HttpServer(Movable):
         """`start_driven` over TLS 1.3, with `start_tls`'s certificate, key
         and client certificates."""
         var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
-        var server = HttpServer._start(
-            app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate
-        )
-        server._tls_free = _free_tls_config
-        server._tls_reload = _reload_tls_configs
-        return server^
+        try:
+            var server = HttpServer._start(
+                app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate
+            )
+            server._tls_free = _free_tls_config
+            server._tls_reload = _reload_tls_configs
+            return server^
+        except e:
+            _free_tls_config(tls)
+            raise e^
 
     def reload_tls(self, cert_pem: StringSpan, key_pem: StringSpan) raises:
         """Replace the certificate chain and key (as `start_tls` takes
@@ -985,6 +996,8 @@ def _no_tls_reload(tls: Int, h3_tls: Int, cert_pem: StringSpan, key_pem: StringS
     raise Error("reload_tls: this server isn't serving TLS")
 
 def _free_tls_config(addr: Int):
+    if addr == 0:
+        return
     var t = Pointer[TlsConfig, MutUntrackedOrigin](unsafe_from_address=addr)
     t.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=t).unsafe_with_layout(Layout[TlsConfig].single()))
