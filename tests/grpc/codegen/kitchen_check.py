@@ -221,6 +221,14 @@ def main():
     twice = tag(17, 2) + varint(3) + tag(1, 2) + varint(1) + b"a" + tag(17, 2) + varint(2) + tag(2, 0) + varint(8)
     got = pb.Everything.FromString(raw(twice, timeout=5))
     check("a message field met twice: merged", got.inner.label == "a" and got.inner.weight == 4, got)
+    first = tag(31, 2) + varint(3) + tag(1, 2) + varint(1) + b"a"
+    again = tag(31, 2) + varint(2) + tag(2, 0) + varint(8)
+    got = pb.Everything.FromString(raw(first + again, timeout=5))
+    check("a oneof's message member met twice: merged", got.boxed.label == "a" and got.boxed.weight == 4, got)
+    switched = first + tag(29, 2) + varint(1) + b"n" + again
+    got = pb.Everything.FromString(raw(switched, timeout=5))
+    check("a oneof's message member, another member, then the first again: it starts anew",
+          same(got, pb.Everything.FromString(switched)) and got.boxed.label == "" and got.boxed.weight == 4, got)
     for name, data in (
         ("a varint cut short", tag(1, 0) + b"\xff"),
         ("a length past the end", tag(12, 2) + varint(50) + b"short"),

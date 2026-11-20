@@ -645,6 +645,22 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
     out.append("        self.write(w)")
     out.append("        return w^")
     # ---- reading
+    for oneof in m["oneofs"]:
+        # A oneof holds one member: when another is met, what the others
+        # held is gone (a message met after it starts anew, as protobuf's
+        # own readers have it), not merged with what is met later.
+        out.append("")
+        out.append("    def _reset_%s(mut self):" % oneof)
+        out.append('        """The members of `%s` as they are with none set."""' % oneof)
+        for f, kind, fn in fields:
+            if f["oneof"] != oneof:
+                continue
+            if kind[0] == "encoded":
+                out.append("        self.%s = List[UInt8]()" % fn)
+            elif kind[0] == "message":
+                out.append("        self.%s = %s()" % (fn, mojo_name(kind[1])))
+            else:
+                out.append("        self.%s = %s" % (fn, spec(f["type"], kind[0])[1]))
     out.append("")
     out.append("    def parse(mut self, data: Span[UInt8, _], depth: Int = 0) -> Bool:")
     out.append('        """Take the fields in `data` (a field met again replaces, or')
@@ -708,6 +724,9 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
             if f["label"] == "repeated":
                 out.append("                %s.append(List[UInt8](r.bytes()))" % v)
             else:
+                if f["oneof"]:
+                    out.append("                if self.which_%s != %d:" % (f["oneof"], n))
+                    out.append("                    self._reset_%s()" % f["oneof"])
                 # (Met again, a message merges: its encodings, one after another, are that.)
                 out.append("                %s.extend(r.bytes())" % v)
                 if f["oneof"]:
@@ -723,6 +742,9 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
                 out.append("                    return False")
                 out.append("                %s.append(item^)" % v)
             else:
+                if f["oneof"]:
+                    out.append("                if self.which_%s != %d:" % (f["oneof"], n))
+                    out.append("                    self._reset_%s()" % f["oneof"])
                 out.append("                if not %s.parse(r.bytes(), depth + 1):" % v)
                 out.append("                    return False")
                 if f["oneof"]:
@@ -749,6 +771,9 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
                 if f["label"] == "repeated":
                     out.append("                %s.append(%s)" % (v, s[3]))
                 else:
+                    if f["oneof"]:
+                        out.append("                if self.which_%s != %d:" % (f["oneof"], n))
+                        out.append("                    self._reset_%s()" % f["oneof"])
                     out.append("                %s = %s" % (v, s[3]))
                     if f["oneof"]:
                         out.append("                self.which_%s = %d" % (f["oneof"], n))
