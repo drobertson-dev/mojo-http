@@ -52,6 +52,48 @@ def test_a_counter_serves_between_looks_at_the_systems_clock() raises:
         assert_true(c.span != 0 and abs(c.rate - rate) * 2000 <= rate)
 
 
+def test_readings_far_apart_give_no_rate() raises:
+    # `_pair` works on any build: it is arithmetic on the readings it is given.
+    # A counter of 2.5 for each nanosecond; the second reading 1.5 s after the
+    # first: the rate is 0.4 ns a count.
+    var near = WorkerClock(True)
+    near._pair(1_000_000_000, 5_000_000_000, 20)
+    near._pair(2_500_000_000, 8_750_000_000, 20)
+    assert_equal(near.rate, 6710886)
+    assert_true(near.span != 0)
+    # The second reading twenty minutes after the first, as a worker that slept
+    # that long gives: no rate from that pair (the shift that makes one would
+    # overflow past nine minutes, and gave a twelfth of the rate here: a clock
+    # running at a twelfth of its speed until the next look). The pair is the
+    # base of the next one.
+    var far = WorkerClock(True)
+    far._pair(1_000_000_000, 5_000_000_000, 20)
+    far._pair(1_201_000_000_000, 3_005_000_000_000, 20)
+    assert_equal(far.rate, 0)
+    assert_equal(far.span, 0)
+    far._pair(1_202_500_000_000, 3_008_750_000_000, 20)
+    assert_equal(far.rate, 6710886)
+    # With a rate already: it is kept for the next pair to be compared with,
+    # nothing is struck, and the system's clock is read until then.
+    near._pair(3_602_500_000_000, 9_008_750_000_000, 20)
+    assert_equal(near.rate, 6710886)
+    assert_equal(near.span, 0)
+    assert_equal(near.strikes, 0)
+    near._pair(3_604_000_000_000, 9_012_500_000_000, 20)
+    assert_equal(near.rate, 6710886)
+    assert_true(near.span != 0)
+    # Every gap from just under a minute to a day: a rate that is right, or none.
+    var gap = 50_000_000_000
+    while gap < 86_400_000_000_000:
+        var c = WorkerClock(True)
+        c._pair(1_000_000_000, 5_000_000_000, 20)
+        c._pair(1_000_000_000 + gap, 5_000_000_000 + gap * 5 // 2, 20)
+        assert_true(c.rate == 0 or abs(c.rate - 6710886) <= 1, String("gap ", gap, " rate ", c.rate))
+        gap += gap // 7
+    _ = near^
+    _ = far^
+
+
 def test_a_clock_not_trusted_reads_the_systems() raises:
     var c = WorkerClock(False)
     for _ in range(1000):

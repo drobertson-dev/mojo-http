@@ -50,6 +50,12 @@ comptime _SPAN_NS = 1_000_000_000
 """How long a rate is used before the system's clock is read again."""
 comptime _FIRST_NS = 100_000_000
 """The least time between the two readings a first rate comes from."""
+comptime _LAST_NS = 60_000_000_000
+"""The most time between the two readings a rate comes from. A worker that
+slept longer measures nothing from the pair that spans its sleep: the reading
+is only the next one's base. (The rate's arithmetic holds 2^39 ns, nine
+minutes; past that it overflowed, and a first rate so made was a fraction of
+the true one: a clock running slow until the next look.)"""
 comptime _WIDTH_NS = 2_000
 """A reading that took longer than this was interrupted part-way: its time and
 its count may not belong together, and no rate is measured from it. With
@@ -163,7 +169,13 @@ struct WorkerClock(Movable):
             return
         if dns < _FIRST_NS:
             return  # too close to the base to measure from: the clock is read until it isn't
+        if dns > _LAST_NS:
+            self._base(ns, count, width)  # too far: the next pair is measured from this one
+            return
         var rate = (dns << _SHIFT) // dc
+        if rate <= 0:
+            self._base(ns, count, width)  # a counter that fast isn't one to keep time by
+            return
         if (width * rate) >> _SHIFT > _WIDTH_NS:
             return  # this reading was interrupted: the next one, then
         if (self.base_width * rate) >> _SHIFT > _WIDTH_NS:
