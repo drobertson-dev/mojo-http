@@ -418,6 +418,7 @@ def who_b(req: Request, res: Response):
 def who_routes(a: Bool) -> Router:
     var r = Router()
     r.get("/who", who_a if a else who_b)
+    r.get("/pair/who", who_a if a else who_b)
     r.post[echo]("/echo")
     return r^
 
@@ -447,6 +448,8 @@ struct _Groups(Movable):
     """A, a closed port, B."""
     var dead: Upstreams
     """Two closed ports."""
+    var pair: Upstreams
+    """A and B, nothing between them."""
 
     def __init__(out self) raises:
         var p = _gports()
@@ -459,6 +462,10 @@ struct _Groups(Movable):
         dead.append(String("http://127.0.0.1:", p[].dead1))
         dead.append(String("http://127.0.0.1:", p[].dead2))
         self.dead = Upstreams(dead)
+        var pair = List[String]()
+        pair.append(String("http://127.0.0.1:", p[].a))
+        pair.append(String("http://127.0.0.1:", p[].b))
+        self.pair = Upstreams(pair, max_conns=4)
 
 
 def _make_groups() -> _Groups:
@@ -481,10 +488,17 @@ def _is_dead_path(req: Request) -> Bool:
     return req.path().startswith("/dead")
 
 
+@no_inline
+def _is_pair_path(req: Request) -> Bool:
+    return req.path().startswith("/pair")
+
+
 __async def forward_group(req: Request, res: Response) -> Int:
     var g = _groups()
     if _is_dead_path(req):
         return __await g[].dead.forward(req, res)
+    if _is_pair_path(req):
+        return __await g[].pair.forward(req, res)
     return __await g[].mixed.forward(req, res)
 
 
@@ -510,11 +524,11 @@ def count_who(dest: Int, var o: TaskOutcome[OutResponse]):
     c[][2] += 1
 
 
-__async def who_seq(port: Int, n: Int, dest: Int) -> Int:
+__async def who_seq(port: Int, n: Int, dest: Int, path: StaticString = "/who") -> Int:
     var client = make_client()
     var i = 0
     while i < n:
-        var r = make(port, "/who")
+        var r = make(port, path)
         var o = __await client.request(r)
         count_who(dest, o^)
         i += 1
@@ -574,6 +588,8 @@ def test_group() raises:
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(who_seq(front.port(), 40, Int(Pointer(to=seq))))
+    var pair = List[Int](length=3, fill=0)
+    _ = rt.block_on(who_seq(front.port(), 40, Int(Pointer(to=pair)), "/pair/who"))
     _ = rt.block_on(who_many(front.port(), 300, Int(Pointer(to=lots))))
     _ = rt.block_on(group_misc(front.port(), Int(Pointer(to=out))))
     a.stop()
@@ -589,6 +605,8 @@ def test_group() raises:
     # Spread over A and B, none lost to the closed port between them.
     assert_equal(seq[2], 0)
     assert_true(seq[0] >= 10 and seq[1] >= 10, String("A ", seq[0], ", B ", seq[1]))
+    # Two members and nothing between them, one request after another: turn about.
+    assert_equal(String("A ", pair[0], ", B ", pair[1], ", bad ", pair[2]), "A 20, B 20, bad 0")
     assert_equal(String(lots[0] + lots[1], " ok, ", lots[2], " bad"), "300 ok, 0 bad")
     while len(out) < 2:
         out.append("missing")

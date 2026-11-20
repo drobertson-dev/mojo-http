@@ -2104,12 +2104,16 @@ struct _Plan(Movable):
     var deadline: Int
     var tried: List[Bool]
     var member: Int
+    var first: Int
+    """The member the group's turn gave this request (`_pick`), for its
+    first try; 0 once that is made."""
     var call: Int
     """The call that settled it."""
     var code: Int
     """What its wait ended with."""
 
-    def __init__(out self, group: Int, got: Int, deadline: Int, n: Int):
+    def __init__(out self, group: Int, got: Int, deadline: Int, n: Int, first: Int):
+        self.first = first
         self.call = 0
         self.code = 0
         self.group = group
@@ -2144,32 +2148,40 @@ def _in_flight(shared: Int) -> Int:
 
 
 @no_inline
-def _plan_new(group: Int, got: Int, deadline_ns: Int) -> Int:
+def _plan_new(group: Int, got: Int, deadline_ns: Int, first: Int) -> Int:
     var g = _GroupPtr(unsafe_from_address=group)
     var deadline = deadline_ns
     var ex = current_executor()
     if deadline == -1 and Int(ex) != 0:
         deadline = ex[].now() + DEFAULT_DEADLINE_NS  # one deadline for every try
     var p = unsafe_alloc[_Plan](1)
-    p.unsafe_write(_Plan(group, got, deadline, len(g[].members)))
+    p.unsafe_write(_Plan(group, got, deadline, len(g[].members), first))
     return Int(p)
 
 
 @no_inline
 def _plan_call(plan: Int, req: Request) -> Int:
-    """The request, sent to the next member: one up (not found unreachable
-    lately) with the fewest in flight here, the scan starting where the
-    group's turn is; or, if every one left is down, the first of those."""
+    """The request, sent to the next member. The first try goes to the
+    member the group's turn gave it (`_pick`: taking another turn here sent
+    every request of two members' group to the same one). A later try: one
+    not tried that is up (not found unreachable lately) with the fewest in
+    flight here, the scan starting where the group's turn is; or, if every
+    one left is down, the first of those."""
     var pl = _PlanPtr(unsafe_from_address=plan)
     var g = _GroupPtr(unsafe_from_address=pl[].group)
     var n = len(g[].members)
-    var start = g[].next.fetch_add(1) % n if n > 0 else 0
-    var ex = current_executor()
-    var now = ex[].now() if Int(ex) != 0 else 0
     var best = -1
     var best_load = 0
     var fallback = -1
-    for k in range(n):
+    var picked = pl[].first
+    pl[].first = 0
+    for i in range(n):
+        if picked != 0 and g[].members[i] == picked:
+            best = i
+    var start = g[].next.fetch_add(1) % n if n > 0 and best < 0 else 0
+    var ex = current_executor()
+    var now = ex[].now() if Int(ex) != 0 else 0
+    for k in range(n if best < 0 else 0):
         var i = (start + k) % n
         if pl[].tried[i]:
             continue
@@ -2327,7 +2339,7 @@ struct Upstreams(ImplicitlyCopyable, Sized):
         var status = 0
         if mode == _M_WHOLE:
             var got = __await req.read_body()
-            var plan = _plan_new(group, got, deadline_ns)
+            var plan = _plan_new(group, got, deadline_ns, first)
             var settled = False
             while not settled:
                 var call = _plan_call(plan, req)
