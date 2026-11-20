@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Fixes from the review of 0.0.2 (four findings, all in 0.0.2's own fixes).
+
+- **A runtime's end** gives every unfinished task a turn to return, however
+  many there are (0.0.2 shared 4,096 resumes between them), and a worker
+  stops its leftover tasks on its own thread before the thread ends (they
+  were stopped later, on the thread that freed the group).
+- **Generated protobuf bindings:** a field named like the `oneof` reset
+  helper 0.0.2 added (`_reset_<oneof>`) made bindings that don't build. The
+  helper takes a free name.
+- **`probes/run.sh` and the candidate lane** fail on a probe that doesn't
+  build or run, and on a crasher that builds and then fails; the two probes
+  the stock compiler doesn't run say so in their files.
+
 ## 0.0.2 (2026-11-20)
 
 Fixes from an independent review of 0.0.1 (nine findings, each with a test
