@@ -54,6 +54,39 @@ refuse "a type that isn't there" 'syntax = "proto3"; message M { Other a = 1; }'
 refuse "a field number used twice" 'syntax = "proto3"; message M { int32 a = 1; int32 b = 1; }' "used twice"
 refuse "a map keyed by a float" 'syntax = "proto3"; message M { map<double, int32> a = 1; }' "a map's key"
 refuse "an enum that doesn't start at 0" 'syntax = "proto3"; enum E { A = 1; }' "first value is 0"
+# A schema whose field has the name the generator would give a helper of its
+# own (a oneof's reset): the field keeps its name, and the bindings build and
+# read. The bytes: the field, then the oneof's `number`, its `word`, and
+# `number` again, which is then the member set, alone.
+mkdir -p "$OUT/names"
+cat >"$OUT/names/names.proto" <<'PROTO'
+syntax = "proto3";
+message Choice {
+  int32 _reset_value = 1;
+  oneof value {
+    int32 number = 2;
+    string word = 3;
+  }
+}
+PROTO
+cat >"$OUT/names/names_test.mojo" <<'MOJO'
+from names_pb import Choice
+
+
+def main():
+    var data: List[UInt8] = [8, 5, 16, 7, 26, 1, 119, 16, 9]
+    var c = Choice()
+    var ok = c.parse(Span(data))
+    print(ok, c._reset_value, c.which_value, c.number, c.word.byte_length())
+MOJO
+if python3 -I tools/proto_to_mojo.py "$OUT/names/names.proto" -o "$OUT/names/names_pb.mojo" 2>"$OUT/names/gen.log" &&
+    mojo build -I . -I "$OUT/names" "$OUT/names/names_test.mojo" -o "$OUT/names/names_test" >"$OUT/names/build.log" 2>&1 &&
+    [ "$("$OUT/names/names_test")" = "True 5 2 9 0" ]; then
+    echo "ok   a field named as a generated helper would be: kept, and read"
+else
+    echo "FAIL a field named as a generated helper would be (see $OUT/names)"
+    bad=1
+fi
 python3 -I tools/proto_to_mojo.py tests/grpc/codegen/kitchen.proto -o "$OUT/kitchen_pb.mojo" || { echo "FAIL generating the Mojo bindings"; exit 1; }
 "$PY" -m grpc_tools.protoc -I tests/grpc/codegen --python_out="$OUT/py" --grpc_python_out="$OUT/py" tests/grpc/codegen/kitchen.proto ||
     { echo "FAIL generating the Python bindings"; exit 1; }

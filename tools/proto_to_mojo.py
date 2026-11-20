@@ -507,6 +507,14 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
             raise Unsupported("message %s: two members would be named which_%s" % (name, oneof))
     if "unknown_fields" in members:
         raise Unsupported("message %s: `unknown_fields` is the generated code's own" % name)
+    # Each oneof's reset helper has a name no member has (a schema may well
+    # call a field `_reset_x`: the field keeps its name, the helper moves).
+    resets = {}
+    for oneof in m["oneofs"]:
+        helper = "_reset_" + oneof
+        while helper in members or helper in resets.values():
+            helper += "_"
+        resets[oneof] = helper
     out.append("struct %s(Copyable, Movable):" % mojo)
     # ---- the fields
     for f, kind, fn in fields:
@@ -650,7 +658,7 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
         # held is gone (a message met after it starts anew, as protobuf's
         # own readers have it), not merged with what is met later.
         out.append("")
-        out.append("    def _reset_%s(mut self):" % oneof)
+        out.append("    def %s(mut self):" % resets[oneof])
         out.append('        """The members of `%s` as they are with none set."""' % oneof)
         for f, kind, fn in fields:
             if f["oneof"] != oneof:
@@ -726,7 +734,7 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
             else:
                 if f["oneof"]:
                     out.append("                if self.which_%s != %d:" % (f["oneof"], n))
-                    out.append("                    self._reset_%s()" % f["oneof"])
+                    out.append("                    self.%s()" % resets[f["oneof"]])
                 # (Met again, a message merges: its encodings, one after another, are that.)
                 out.append("                %s.extend(r.bytes())" % v)
                 if f["oneof"]:
@@ -744,7 +752,7 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
             else:
                 if f["oneof"]:
                     out.append("                if self.which_%s != %d:" % (f["oneof"], n))
-                    out.append("                    self._reset_%s()" % f["oneof"])
+                    out.append("                    self.%s()" % resets[f["oneof"]])
                 out.append("                if not %s.parse(r.bytes(), depth + 1):" % v)
                 out.append("                    return False")
                 if f["oneof"]:
@@ -773,7 +781,7 @@ def gen_message(name, m, messages, enums, kinds, boxed, out):
                 else:
                     if f["oneof"]:
                         out.append("                if self.which_%s != %d:" % (f["oneof"], n))
-                        out.append("                    self._reset_%s()" % f["oneof"])
+                        out.append("                    self.%s()" % resets[f["oneof"]])
                     out.append("                %s = %s" % (v, s[3]))
                     if f["oneof"]:
                         out.append("                self.which_%s = %d" % (f["oneof"], n))
