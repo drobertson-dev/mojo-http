@@ -883,6 +883,37 @@ With `/docs`, the Api serves Swagger UI's OAuth2 redirect page at
 it. The page is this layer's own implementation of Swagger UI's redirect
 protocol, so it isn't byte for byte FastAPI's.
 
+## Testing an API
+
+`mojo_http.testing.TestClient` is FastAPI's `TestClient` for this layer
+(and for any other `App`): build the application, hand it over, and call it
+from ordinary synchronous tests.
+
+```mojo
+from mojo_http.testing import TestClient
+
+
+def test_items() raises:
+    var client = TestClient(make_api())
+    var made = client.post("/items", '{"name":"pen","price":1.5,"tags":[]}', content_type="application/json")
+    assert_equal(made.status, 201)
+    assert_equal(client.get("/items/1").status, 200)
+    assert_equal(client.get("/items?limit=x").status, 422)
+```
+
+The application runs on a server of its own inside the test process (one
+worker, an ephemeral loopback port) and stops with the client, so each call
+is real HTTP/1.1 through the real server: nothing to start beforehand, and
+nothing the test sees that a client wouldn't. Methods: `get`, `post`,
+`put`, `patch`, `delete`, `head`, `options`, `request`, `request_bytes`;
+each takes a path (with its query), and the body ones a body and a
+`content_type`; all take extra `headers`. A `TestResponse` has `status`,
+`headers`, `body`, `header(name)`, `header_all(name)` and `text()`.
+Cookies a response sets are kept and sent back (`cookie`, `set_cookie`,
+`clear_cookies`); redirects are followed unless `follow_redirects` is
+False. [tests/testing/test_api_with_test_client.mojo](../tests/testing/test_api_with_test_client.mojo)
+tests the routes of `examples/api_server.mojo` this way.
+
 ## Compatibility with FastAPI
 
 The aim is FastAPI's contract, not its accidents:

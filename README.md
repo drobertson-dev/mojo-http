@@ -89,8 +89,9 @@ def main() raises:
 An endpoint's fields are its inputs. Compile-time reflection fills and
 validates them, encodes the result as JSON, and generates the OpenAPI
 document (`/openapi.json`, Swagger UI at `/docs`). Errors come back as
-FastAPI's 422s. [The API layer](docs/API.md) covers models, inputs,
-dependencies, state and limits; `pixi run api-check` compares
+FastAPI's 422s, and `mojo_http.testing.TestClient` tests it as FastAPI's
+`TestClient` does. [The API layer](docs/API.md) covers models, inputs,
+dependencies, state, testing and limits; `pixi run api-check` compares
 [api_server.mojo](examples/api_server.mojo) with the same API written in
 FastAPI.
 

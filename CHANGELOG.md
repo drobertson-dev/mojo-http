@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **`mojo_http.testing.TestClient`:** FastAPI's `TestClient` for any
+  application (a `Router`, an `Api`, your own `App`): called from ordinary
+  synchronous tests, it runs the application on a server of its own in the
+  test process and sends real HTTP/1.1 through it, keeping cookies and
+  following redirects.
+- **One copy of the client connections' transport.** Redis, PostgreSQL,
+  the reverse proxy's upstreams and the HTTP/2 client each had their own
+  copy of the code below their protocol (the name lookup, each address
+  tried, TLS, reading and writing), most of it word for word: now
+  `mojo_http/client/link.mojo`, which each calls and none repeats. No
+  change in behaviour; about 300 fewer lines.
+
 ## 0.0.3 (2026-11-21)
 
 Fixes from two reviews of 0.0.2: four findings in 0.0.2's own fixes, and
