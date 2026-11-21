@@ -63,6 +63,7 @@ applied when the worker wakes, before any task runs. A send that found the
 socket's buffer full is finished by one that waits.
 """
 
+from std.ffi import c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys.info import CompilationTarget
@@ -71,7 +72,7 @@ from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
-from mojo_http.platform.socket import SHUT_WR, Ipv6, sys_close, sys_shutdown
+from mojo_http.platform.socket import PEEK_EOF, PEEK_ERROR, PEEK_NONE, SHUT_WR, Ipv6, sys_close, sys_peek, sys_shutdown
 from mojo_http.platform.uring import (
     OP_ASYNC_CANCEL,
     OP_POLL_ADD,
@@ -163,8 +164,14 @@ struct IoSource(Movable):
     | its port; 0 if unknown. An IPv6 peer has only its port here, and its
     address in `peer6` (an IPv4-mapped one is IPv4)."""
     var peer6: Ipv6
+    var g_rec: Int
+    var g_gen: Int
+    """A guard (`guard_on_hangup`): the task cancelled if the peer closes or
+    the connection fails, unless bytes come first; 0 for none."""
 
     def __init__(out self):
+        self.g_rec = 0
+        self.g_gen = 0
         self.gen = 1
         self.fd = -1
         self.open = False
@@ -467,6 +474,7 @@ struct IoDriver(Movable):
         s[].w_done = 0
         s[].peer = 0
         s[].peer6 = Ipv6(0, 0)
+        s[].g_rec = 0
         s[].executor = executor
         s[].uring = uring
         s[].is_ring = False
@@ -1197,6 +1205,15 @@ struct IoDriver(Movable):
         if not more and s[].rx_op == i + 1:
             s[].rx_op = 0
             s[].rx_stop = False
+        if s[].g_rec != 0:
+            # Bytes first (a further request): the guard is off. The end of
+            # input, or an error, with nothing queued before it: the client
+            # left.
+            if res > 0 or len(s[].rx_q) > 0:
+                s[].g_rec = 0
+            elif res == 0 or (res < 0 and res != -_ENOBUFS and res != -_ECANCELED and res != -_EINVAL):
+                woken.append(WaitToken(s[].g_rec, s[].g_gen, GUARD_SEQ))
+                s[].g_rec = 0
         if res > 0 and (flags & CQE_F_BUFFER) != 0:
             s[].rx_q.append(((flags >> 16) << 32) | res)
             if more and len(s[].rx_q) > _RX_QMAX and not s[].rx_stop:
@@ -1350,6 +1367,37 @@ struct IoDriver(Movable):
         self.open_sources = 0
 
 
+comptime GUARD_SEQ = -7
+"""A woken token with this wait sequence is a guard's (`guard_on_hangup`):
+its task is to be cancelled, not woken (`wake_io` in the executor)."""
+
+
+def guard_on_hangup(src: Int, rec: Int, gen: Int):
+    """While a task works for a connection without waiting on its socket (an
+    async handler in the connection's own task): if the peer closes its side
+    or the connection fails, cancel the task, as a watching connection
+    cancels its handler's task (`mojo_http/http/server.mojo`). Bytes that
+    arrive first take the guard off: they are a further request, answered in
+    turn. `rec` 0 takes it off."""
+    var s = src_at(src)
+    s[].g_rec = rec
+    s[].g_gen = gen
+
+
+@no_inline
+def _guard_check(s: SrcPtr, mut woken: List[WaitToken]):
+    """The socket of a guarded source is ready (epoll): a peek tells a
+    further request's bytes (the guard off) from the end of input or a
+    failure (the task cancelled). Over TLS the bytes may be a close_notify:
+    those take the guard off too, and the handler runs to its end."""
+    var p = sys_peek(c_int(s[].fd))
+    if p == PEEK_NONE:
+        return
+    if p == PEEK_EOF or p == PEEK_ERROR:
+        woken.append(WaitToken(s[].g_rec, s[].g_gen, GUARD_SEQ))
+    s[].g_rec = 0
+
+
 def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
     """Apply `n` polled events to their sources; collect tokens to wake."""
     var io = Pointer[IoDriver, MutUntrackedOrigin](unsafe_from_address=io_addr)
@@ -1362,6 +1410,8 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
             var s = src_at(token)
             if s[].open:
                 var r = io[].poller.readiness(i)
+                if s[].g_rec != 0 and (r & (READABLE | HANGUP | ERROR)) != 0:
+                    _guard_check(s, woken)
                 if (r & (HANGUP | ERROR)) != 0:
                     s[].hup = s[].hup or (r & HANGUP) != 0
                     s[].err = s[].err or (r & ERROR) != 0

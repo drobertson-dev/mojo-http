@@ -113,8 +113,10 @@ from mojo_http.runtime.io import (
     ERR_CLOSED,
     ERR_TIMED_OUT,
     IO_PENDING,
+    guard_on_hangup,
     src_at,
 )
+from mojo_http_toolchain import DIRECT_HANDLERS, TaskRef, run_direct
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
 from .app import App, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
@@ -529,6 +531,9 @@ comptime S_TASK_WAIT = 12
 comptime S_WS_CLOSE = 13
 """A WebSocket's handler returned: the closing handshake
 (`websocket.mojo`)."""
+comptime S_HANDLER = 14
+"""An async handler runs in the connection's own task (`DIRECT_HANDLERS`,
+the patched toolchain): `_serve_conn` awaits it."""
 
 comptime EXT_WEBSOCKET = 1
 """`Conn.ext_connect`: an extended CONNECT with `:protocol websocket`."""
@@ -1308,7 +1313,13 @@ def _nudge_joiner(c: ConnPtr):
     for the async handler to return, so that it starts watching for the
     client leaving (S_TASK_WAIT). The handler's task is usually the one
     that read it (the running task), but another task may read a request's
-    body for it (the reverse proxy's, relay_h2.mojo)."""
+    body for it (the reverse proxy's, relay_h2.mojo). A handler running in
+    the connection's own task (S_HANDLER) has the socket's guard set now
+    instead."""
+    comptime if DIRECT_HANDLERS:
+        if c[].state == S_HANDLER:
+            _guard_arm(c)
+            return
     var ex = exec_at(_ctx(c[].ctx)[].executor)
     var rec = ex[].current
     if c[].stream_task.rec != 0 and rec_at(c[].stream_task.rec)[].gen == c[].stream_task.gen:
@@ -2303,7 +2314,11 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
         elif st == S_FLUSH:
             r = _in_flush(c)
         elif st == S_SPAWN:
-            c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
+            comptime if DIRECT_HANDLERS:
+                if not c[].watch_off:  # (not a WebSocket's: it keeps its task)
+                    c[].state = S_HANDLER
+                    return _RUN_HANDLER
+            c[].stream_task = c[].endpoint._task.spawn(_req(ca), _res(ca))
             task_hint(c[].stream_task, ca)
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
@@ -2373,12 +2388,73 @@ def _conn_free(addr: Int):
     _ctx_release(ctx)
 
 
+comptime _RUN_HANDLER = -77
+"""`_conn_step`: the request's async handler is to be awaited now, by the
+connection's task (`DIRECT_HANDLERS`)."""
+
+
+@no_inline
+def _handler_begin(ca: Int) -> TaskRef:
+    """The request's async handler starts in the connection's task: the
+    connection watches for the client leaving through the socket's guard
+    (`_guard_arm`), as it would while waiting for the handler's task."""
+    var c = _conn(ca)
+    _guard_arm(c)
+    return c[].endpoint._task
+
+
+@no_inline
+def _guard_arm(c: ConnPtr):
+    """Once the request's body is all read (now, or when `_nudge_joiner`
+    says so): a client that has left cancels the handler now; one that
+    leaves later does, through the socket's guard. Bytes first are a
+    further request: no guard."""
+    if not (c[].h2_slot < 0 and c[].h3 == 0 and c[].body_done and not c[].watch_off and not c[].peer_eof and c[].ws == 0):
+        return
+    if c[].inbuf.readable() > c[].req_end:
+        return  # pipelined: answered in turn
+    var ex = exec_at(_ctx(c[].ctx)[].executor)
+    if _client_left(c):
+        c[].peer_eof = True
+        c[].keep_alive = False
+        ex[].cancel(ex[].current, rec_at(ex[].current)[].gen)
+        return
+    if c[].watch_off:
+        return
+    guard_on_hangup(c[].src, ex[].current, rec_at(ex[].current)[].gen)
+
+
+@no_inline
+def _handler_end(ca: Int, code: Int) -> Int:
+    """The handler returned `code`: its response is finished, and the
+    connection goes on (`_conn_step`)."""
+    var c = _conn(ca)
+    guard_on_hangup(c[].src, 0, 0)
+    var s = src_at(c[].src)
+    if s[].hup or s[].err:
+        # The guard cancelled the handler for the client leaving: as a
+        # watching connection marks it.
+        c[].peer_eof = True
+        c[].keep_alive = False
+    _task_done(c, code == 0 or c[].settled)
+    return _conn_step(ca, False)
+
+
 __async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
     var c = _conn_new(src, gen, ctx)
     var code = _conn_step(c, False)
-    while code == IO_PENDING:
-        suspend_into(io_slot(_ctx(ctx)[].executor))
-        code = _conn_step(c, True)
+    comptime if DIRECT_HANDLERS:
+        while code == IO_PENDING or code == _RUN_HANDLER:
+            if code == _RUN_HANDLER:
+                var r = __await run_direct(_handler_begin(c), _req(c), _res(c))
+                code = _handler_end(c, r)
+            else:
+                suspend_into(io_slot(_ctx(ctx)[].executor))
+                code = _conn_step(c, True)
+    else:
+        while code == IO_PENDING:
+            suspend_into(io_slot(_ctx(ctx)[].executor))
+            code = _conn_step(c, True)
     _conn_free(c)
     return 0
 

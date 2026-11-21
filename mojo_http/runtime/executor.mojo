@@ -30,7 +30,7 @@ from ._coro import (
     resume_frame,
     suspend_into,
 )
-from .io import IoDriver, TURN_SEND_MAX, dispatch_events
+from .io import GUARD_SEQ, IoDriver, TURN_SEND_MAX, dispatch_events
 from .queue import IntRing
 from .share import CROWD_WINDOW_NS, core_share_spread, core_share_sharing, core_share_turn, crowded
 from .task import (
@@ -797,6 +797,16 @@ def _run_pre_poll(ex: ExecPtr):
     ex[].pre_poll_args.clear()
 
 
+@always_inline
+def wake_io(ex: ExecPtr, tok: WaitToken):
+    """A token the I/O driver collected: a wait to wake, or a guard's task
+    to cancel (`guard_on_hangup`)."""
+    if tok.seq == GUARD_SEQ:
+        ex[].cancel(tok.rec, tok.gen)
+    else:
+        _ = ex[].wake(tok, WAKE_NOTIFY)
+
+
 def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int = -1) -> Bool:
     """Wait for I/O (or just the timeout) and wake tasks whose fd is ready,
     once the `before_poll` hooks have run. False when the poll itself failed
@@ -815,7 +825,7 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int 
         if ex[].io.uring_before_poll(woken):
             timeout = 0
             for tok in woken:
-                _ = ex[].wake(tok, WAKE_NOTIFY)
+                wake_io(ex, tok)
     var n = ex[].io.poller.wait(timeout)
     if n < 0:
         ex[].io_error = ex[].io.poller.last_error()
@@ -827,7 +837,7 @@ def _poll_io(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: Int 
     if ex[].share != 0 and len(woken) > 0 and core_share_sharing(ex[].share):
         _share_woke(ex, len(woken))
     for tok in woken:
-        _ = ex[].wake(tok, WAKE_NOTIFY)
+        wake_io(ex, tok)
     return True
 
 
@@ -864,7 +874,7 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: In
     if ex[].share != 0 and len(woken) > 0 and core_share_sharing(ex[].share):
         _share_woke(ex, len(woken))
     for tok in woken:
-        _ = ex[].wake(tok, WAKE_NOTIFY)
+        wake_io(ex, tok)
     if not ex[].io.epoll_ready:
         return True
     ex[].io.epoll_ready = False
@@ -879,7 +889,7 @@ def _poll_ring(ex: ExecPtr, timeout_ns: Int, mut woken: List[WaitToken], due: In
     woken.clear()
     dispatch_events(Int(Pointer(to=ex[].io)), n, woken)
     for tok in woken:
-        _ = ex[].wake(tok, WAKE_NOTIFY)
+        wake_io(ex, tok)
     return True
 
 

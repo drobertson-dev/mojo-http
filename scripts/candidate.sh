@@ -123,7 +123,13 @@ if ! "$CAND" build "$ROOT/build/keyword-check.mojo" -o "$ROOT/build/keyword-chec
     exit 0
 fi
 status=0
-MOJO="$CAND" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
+# The patched toolchain's own `mojo_http_toolchain` (its async seam: handlers
+# awaited in the connection's task) goes first on the include path, unless
+# SEAM=stock asks for the stock release's seam on this compiler.
+SEAM_FLAGS="-I $ROOT/toolchain/patched"
+[ "${SEAM:-patched}" = stock ] && SEAM_FLAGS=""
+echo "== seam: ${SEAM:-patched}"
+MOJO="$CAND" MOJO_FLAGS="$SEAM_FLAGS ${MOJO_FLAGS:-}" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
 # The probes: what the candidate fixes, and (`probes/run.sh`'s status) whether
 # a crasher that builds now also prints what it should.
 PROBES_LANE=candidate MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1

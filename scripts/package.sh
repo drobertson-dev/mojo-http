@@ -1,6 +1,6 @@
 #!/bin/sh
 # The library as precompiled Mojo packages, for depending on it without its
-# source: mojo_http, http_client and http_app as `.mojoc` files, built by the
+# source: mojo_http, mojo_http_toolchain (its stock seam), http_client and http_app as `.mojoc` files, built by the
 # pinned compiler (a `.mojoc` works only with the compiler that built it).
 # They go into a prefix laid out as a conda environment is: PREFIX/lib/mojo/,
 # beside the standard library, and PREFIX/share/mojo-http/MANIFEST, with the
@@ -30,7 +30,7 @@ done
 LIB=$PREFIX_DIR/lib/mojo
 SHARE=$PREFIX_DIR/share/mojo-http
 BIN=$PREFIX_DIR/bin
-for p in mojo_http http_client http_app; do
+for p in mojo_http mojo_http_toolchain http_client http_app; do
     rm -f "$LIB/$p.mojoc"
 done
 mkdir -p "$LIB" "$SHARE" "$BIN"
@@ -42,15 +42,15 @@ cd "$ROOT"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mojo-http-package.XXXXXX")
 SRC=$WORK/src
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git ls-files -- mojo_http http_client http_app
+    git ls-files -- mojo_http mojo_http_toolchain http_client http_app
 else
-    find mojo_http http_client http_app -name '*.mojo' ! -name '._*'
+    find mojo_http mojo_http_toolchain http_client http_app -name '*.mojo' ! -name '._*'
 fi | while IFS= read -r f; do
     [ -f "$f" ] || continue
     mkdir -p "$SRC/$(dirname "$f")"
     cp "$f" "$SRC/$f"
 done
-for p in mojo_http http_client http_app; do
+for p in mojo_http mojo_http_toolchain http_client http_app; do
     mojo package "$SRC/$p" -I "$SRC" -o "$LIB/$p.mojoc" >"$WORK/$p.log" 2>&1 || {
         echo "FAIL packaging $p (see $WORK/$p.log)"
         exit 1
@@ -66,13 +66,13 @@ sha256() {
 {
     echo "mojo-http $(sed -n 's/^version = "\(.*\)"/\1/p' pixi.toml | head -1)"
     COMMIT=${MOJO_HTTP_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}
-    if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet HEAD -- mojo_http http_client http_app; then
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet HEAD -- mojo_http mojo_http_toolchain http_client http_app; then
         COMMIT="$COMMIT-dirty"
     fi
     echo "commit $COMMIT"
     echo "compiler $(mojo --version 2>&1 | head -1)"
     echo "platform $(uname -s)-$(uname -m)"
-    for p in http_app http_client mojo_http; do
+    for p in http_app http_client mojo_http_toolchain mojo_http; do
         echo "sha256 $(sha256 "$LIB/$p.mojoc") $p.mojoc"
     done
 } >"$SHARE/MANIFEST"

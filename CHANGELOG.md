@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Two toolchains, one tree.** The patched toolchain builds the same code
+  with `-I toolchain/patched` first; what differs is one package,
+  `mojo_http_toolchain` (the stock release's at the repository's root). On
+  the patched toolchain an HTTP/1.1 connection's own task awaits its
+  request's async handler instead of spawning a task for it, and a client
+  that leaves still cancels the handler (a guard on the socket,
+  `guard_on_hangup`). HttpArena's `async` shape (10 ms delays, 16,000
+  connections) on this machine: +3.6% requests a second and -3.8% CPU a
+  request over six alternating rounds. Every test passes on both
+  toolchains; on the stock release nothing changes, the connection's record
+  included.
 - **`mojo_http.testing.TestClient`:** FastAPI's `TestClient` for any
   application (a `Router`, an `Api`, your own `App`): called from ordinary
   synchronous tests, it runs the application on a server of its own in the

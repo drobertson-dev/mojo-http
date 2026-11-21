@@ -3440,3 +3440,22 @@ In each of the three rounds the build with the flag last was ahead of the one
 without, by 1.2 to 5.3%. A field added to a record that every connection has
 goes at its end unless it is measured elsewhere.
 
+## The patched toolchain's direct handlers (2026-11-21)
+
+On the patched toolchain an HTTP/1.1 connection's task awaits its async
+handler instead of spawning a task per request (`mojo_http_toolchain`,
+docs/BUILDING.md "Two toolchains"). The HttpArena entry's server built both
+ways at the same commit, natively on the WSL machine, server on CPUs 0-3 with
+four workers, `build/httpload` on CPUs 8-15, turn about:
+
+| Endpoint | Connections | Stock | Patched | |
+|---|---|---|---|---|
+| `/delay/10` (HttpArena's `async`) | 16,000 | 414.4k req/s, 8.92 us/req | 429.4k req/s, 8.58 us/req | +3.6%, -3.8% CPU (6 rounds; patched ahead in 5) |
+| `/delay/0` | 256 | 643k req/s, 6.07 us/req | 643k req/s, 6.09 us/req | level (3 rounds) |
+| `/baseline11` (no async handler) | 256 | 652k req/s | 653k req/s | level (3 rounds) |
+
+The saving is a task per request in flight, so it shows where thousands are
+(each one's frame and record no longer allocated, scheduled and joined),
+not with a few hundred connections answered at once. An earlier version
+measured +4.8 and +5.1% on `async` on the AWS box (2026-11-18).
+

@@ -46,8 +46,8 @@ modified in a waiting loop used after it, and helper coroutines only as
 `@always_inline async def`.
 """
 
-from mojo_http.runtime import spawn
-from mojo_http.runtime.executor import RawTask, exec_at
+
+from mojo_http_toolchain import TaskRef
 
 from .server import Handler, Request, Response
 
@@ -56,23 +56,6 @@ comptime AsyncHandler = __async def(Request, Response) thin -> Int
 """An asynchronous handler (see the module docs). Returns 0, or nonzero to
 abort the response."""
 
-comptime _TaskSpawner = def(Request, Response) thin -> RawTask
-"""Mojo 1.2 cannot call an async function through a runtime pointer, so an
-endpoint holds a synchronous thunk, instantiated per handler at compile
-time, that spawns the handler's task."""
-
-
-def _spawn_handler[h: AsyncHandler](req: Request, res: Response) -> RawTask:
-    """On the request's own worker, found from its connection rather than by the
-    thread's lookup (`spawn`'s)."""
-    var ex = req._executor()
-    if ex == 0:
-        return spawn(h(req, res)).into_raw()
-    return exec_at(ex)[].spawn(h(req, res)).into_raw()
-
-
-def _no_spawn(req: Request, res: Response) -> RawTask:
-    return RawTask(0, 0)
 
 
 def _no_handler(req: Request, res: Response):
@@ -85,18 +68,22 @@ struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
     task (see the module docs)."""
 
     var _call: Handler
-    var _spawn: _TaskSpawner
+    var _task: TaskRef
+    """The async handler: spawned as a task of its own, or awaited in the
+    connection's (`mojo_http_toolchain`: what it keeps depends on the
+    toolchain)."""
     var _is_task: Bool
 
     @staticmethod
     def call(h: Handler) -> Endpoint:
         """Read the whole body, then call `h`."""
-        return Endpoint(h, _no_spawn, False)
+        return Endpoint(h, TaskRef.none(), False)
 
     @staticmethod
     def task[h: AsyncHandler]() -> Endpoint:
-        """Start `h` as a task as soon as the head has arrived."""
-        return Endpoint(_no_handler, _spawn_handler[h], True)
+        """Start `h` as soon as the head has arrived: as a task of its own,
+        or (`DIRECT_HANDLERS`) in the connection's task."""
+        return Endpoint(_no_handler, TaskRef.of[h](), True)
 
     @always_inline
     def is_task(self) -> Bool:
