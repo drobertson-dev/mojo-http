@@ -12,7 +12,7 @@
 From the application's own Python environment, as uvicorn is run:
 
 ```sh
-pip install mojo_http_asgi-0.0.2-py3-none-macosx_13_0_arm64.whl   # once, into the application's environment
+pip install mojo_http_asgi-0.0.3-py3-none-macosx_13_0_arm64.whl   # once, into the application's environment
 mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
 ```
 

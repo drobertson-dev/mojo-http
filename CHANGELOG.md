@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.0.3 (2026-11-21)
 
-Fixes from the review of 0.0.2 (four findings, all in 0.0.2's own fixes).
+Fixes from two reviews of 0.0.2: four findings in 0.0.2's own fixes, and
+a race between servers on one Unix socket path.
 
 - **A runtime's end** gives every unfinished task a turn to return, however
   many there are (0.0.2 shared 4,096 resumes between them), and a worker
