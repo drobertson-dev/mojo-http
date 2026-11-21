@@ -111,6 +111,33 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_me
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
+from mojo_http.client.link import (
+    LINK_CANCELLED,
+    LINK_LATE,
+    LINK_NO_NAME,
+    LINK_OK,
+    LINK_REFUSED,
+    LINK_TLS,
+    Link,
+    LinkPtr,
+    link_begin,
+    link_close,
+    link_compact,
+    link_connect,
+    link_connected,
+    link_has_address,
+    link_looked,
+    link_lookup_notice,
+    link_readable,
+    link_records_pending,
+    link_recv,
+    link_room,
+    link_seal,
+    link_send,
+    link_send_records,
+    link_wait,
+    link_writable,
+)
 from mojo_http.client.h2 import (
     H2Fields,
     H2Origin,
@@ -693,17 +720,12 @@ comptime _P_BODY = 1
 struct _Conn(Movable):
     var worker: Int
     var state: Int
-    var lookup: Int
-    var ips: List[Int]
-    var v6s: List[Ipv6]
-    var next_addr: Int
-    var stream: TcpStream
+    var link: Link
+    """The connection below the protocol: lookup, stream, TLS, bytes in
+    (`mojo_http/client/link.mojo`)."""
     var deadline: Int
     var out: List[UInt8]
     var out_sent: Int
-    var inbuf: List[UInt8]
-    var in_start: Int
-    var in_end: Int
     var queue: List[Int]
     var sent: Int
     var notify: WaitToken
@@ -717,8 +739,6 @@ struct _Conn(Movable):
     var closing: Bool
     """The upstream said Connection: close: nothing more is sent."""
     var counted_connecting: Bool
-    var tls: Int
-    """The connection's TLS session (`https://`), or 0."""
     var lent: Bool
     """Its first call's task reads it (a response passed on as it comes);
     the driver waits to have it back."""
@@ -741,17 +761,10 @@ struct _Conn(Movable):
         self.piece_len = 0
         self.eof = False
         self.state = _C_CONNECT
-        self.lookup = 0
-        self.ips = List[Int]()
-        self.v6s = List[Ipv6]()
-        self.next_addr = 0
-        self.stream = TcpStream(0, 0)
+        self.link = Link()
         self.deadline = deadline
         self.out = List[UInt8]()
         self.out_sent = 0
-        self.inbuf = List[UInt8]()
-        self.in_start = 0
-        self.in_end = 0
         self.queue = List[Int]()
         self.sent = 0
         self.notify = WaitToken(0, 0, 0)
@@ -764,7 +777,6 @@ struct _Conn(Movable):
         self.chunk = ChunkedDecoder(unfold=True)
         self.closing = False
         self.counted_connecting = True
-        self.tls = 0
 
 
 comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
@@ -772,6 +784,11 @@ comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
 
 def _conn(addr: Int) -> _ConnPtr:
     return _ConnPtr(unsafe_from_address=addr)
+
+
+@always_inline
+def _link(c: _ConnPtr) -> LinkPtr:
+    return LinkPtr(to=c[].link)
 
 
 def _wake_driver(addr: Int):
@@ -788,16 +805,7 @@ def _conn_new(w_addr: Int) -> Int:
     mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
     var addr = Int(mem)
     var c = _conn(addr)
-    var host = w[].config.host.copy()
-    var v6 = Ipv6(0, 0)
-    if parse_ipv6(host, v6):
-        c[].ips.append(IPV6)
-        c[].v6s.append(v6)
-    elif parse_ipv4(host) >= 0:
-        c[].ips.append(parse_ipv4(host))
-        c[].v6s.append(v6)
-    else:
-        c[].lookup = start_lookup(host)
+    if link_begin(_link(c), w[].config.host):
         c[].state = _C_LOOKUP
     w[].conns.append(addr)
     w[].connecting += 1
@@ -865,18 +873,11 @@ def _die(addr: Int, code: Int, var message: String):
         _worker(c[].worker)[].lent -= 1
     # Over TLS, ready once the handshake is done: one that failed was never
     # reached, and what it held wasn't sent.
-    var was_ready = c[].state == _C_READY and (c[].tls == 0 or tls_open(c[].tls))
+    var was_ready = c[].state == _C_READY and (c[].link.tls == 0 or tls_open(c[].link.tls))
     if not was_ready:
         c[].sent = 0
     c[].state = _C_DEAD
-    if c[].stream.is_valid():
-        c[].stream.close()
-    if c[].tls != 0:
-        tls_client_free(c[].tls)
-        c[].tls = 0
-    if c[].lookup != 0:
-        release_lookup(c[].lookup)
-        c[].lookup = 0
+    link_close(_link(c))
     _remove_conn(c, addr)
     var w = _worker(c[].worker)
     var queue = List[Int]()
@@ -932,8 +933,7 @@ def _driver_begin(addr: Int):
 
 @no_inline
 def _conn_lookup(addr: Int) -> Int:
-    var lk = _conn(addr)[].lookup
-    return lookup_notice(lk) if lk != 0 else 0
+    return link_lookup_notice(_link(_conn(addr)))
 
 
 @no_inline
@@ -944,21 +944,14 @@ def _conn_deadline(addr: Int) -> Int:
 @no_inline
 def _conn_looked(addr: Int, status: Int):
     var c = _conn(addr)
-    var lk = c[].lookup
-    c[].lookup = 0
-    var host = _worker(c[].worker)[].config.host.copy()
-    if status == 0 and lookup_failed(lk) == 0:
-        for i in range(lookup_count(lk)):
-            c[].ips.append(lookup_ip(lk, i))
-            c[].v6s.append(lookup_v6(lk, i))
+    var failed = lookup_failed(c[].link.lookup) if status == 0 else 0
+    var r = link_looked(_link(c), status)
+    ref host = _worker(c[].worker)[].config.host
+    if r == LINK_OK:
         c[].state = _C_CONNECT
-        release_lookup(lk)
-        return
-    var failed = lookup_failed(lk) if status == 0 else 0
-    release_lookup(lk)
-    if status == 1:
+    elif r == LINK_CANCELLED:
         _die(addr, ERR_CANCELLED, "the worker stopped")
-    elif status == 0:
+    elif r == LINK_NO_NAME:
         _die(addr, ERR_UPSTREAM, String("can't resolve ", host, " (", failed, ")"))
     else:
         _die(addr, ERR_TIMED_OUT, String("looking up ", host, " took too long"))
@@ -967,9 +960,7 @@ def _conn_looked(addr: Int, status: Int):
 @no_inline
 def _conn_connect(addr: Int) -> Connect:
     var c = _conn(addr)
-    var i = c[].next_addr
-    c[].next_addr += 1
-    return connect_address(c[].ips[i], c[].v6s[i], _worker(c[].worker)[].config.port, c[].deadline)
+    return link_connect(_link(c), _worker(c[].worker)[].config.port, c[].deadline)
 
 
 @no_inline
@@ -979,8 +970,8 @@ def _conn_connected(addr: Int, result: ConnectResult):
         if result.ok():
             result.stream.close()
         return
-    if result.ok():
-        c[].stream = result.stream
+    var r = link_connected(_link(c), result)
+    if r == LINK_OK:
         c[].state = _C_READY
         c[].deadline = -1
         if c[].counted_connecting:
@@ -989,18 +980,18 @@ def _conn_connected(addr: Int, result: ConnectResult):
         ref cfg = _worker(c[].worker)[].config
         if cfg.tls:
             var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
-            c[].tls = tls_client_new(
+            c[].link.tls = tls_client_new(
                 shared[].trust.store, cfg.host, _ip_bytes(cfg.host), verify=cfg.verify, identity=shared[].identity.addr
             )
-            if tls_code(c[].tls) != 0:
-                _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
-    elif result.err == ERR_CANCELLED:
+            if tls_code(c[].link.tls) != 0:
+                _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].link.tls)))
+    elif r == LINK_CANCELLED:
         _die(addr, ERR_CANCELLED, "the worker stopped")
-    elif result.err == ERR_TIMED_OUT:
+    elif r == LINK_LATE:
         _die(addr, ERR_TIMED_OUT, "connecting to the upstream took too long")
-    elif c[].next_addr >= len(c[].ips):
+    elif r == LINK_REFUSED:
         ref cfg = _worker(c[].worker)[].config
-        _die(addr, ERR_UPSTREAM, String("can't connect to ", cfg.host, ":", cfg.port, " (", result.err, ")"))
+        _die(addr, ERR_UPSTREAM, String("can't connect to ", cfg.host, ":", cfg.port, " (", c[].link.errno, ")"))
 
 
 def _idle_end(c: _ConnPtr) -> Bool:
@@ -1029,127 +1020,60 @@ def _encode(c: _ConnPtr):
 
 
 def _flush(addr: Int) -> Bool:
+    """Write what can be written now (over TLS: sealed, once the handshake
+    is done, then the records); False if the connection died."""
     var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if c[].tls != 0:
-        return _flush_tls(addr)
-    while len(c[].out) - c[].out_sent > 0 and s[].writable:
-        var want = len(c[].out) - c[].out_sent
-        var n = sys_send(Int32(s[].fd), Int(c[].out.unsafe_ptr()) + c[].out_sent, want)
-        if n >= 0:
-            if n < want and not s[].hup and not s[].err:
-                s[].writable = False
-            c[].out_sent += n
-        else:
-            var e = Int(errno())
-            if e == EAGAIN:
-                s[].writable = False
-            elif e != EINTR:
-                _die(addr, ERR_UPSTREAM, String("writing to the upstream failed (errno ", e, ")"))
-                return False
+    var l = _link(c)
+    if c[].link.tls != 0:
+        var took = link_seal(l, Int(c[].out.unsafe_ptr()), len(c[].out))
+        if took == LINK_TLS:
+            _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].link.tls)))
+            return False
+        if took > 0:
+            c[].out.clear()
+            c[].out_sent = 0
+        if link_send_records(l) != LINK_OK:
+            _die(addr, ERR_UPSTREAM, String("writing to the upstream failed (errno ", c[].link.errno, ")"))
+            return False
+        return True
+    var n = link_send(l, Int(c[].out.unsafe_ptr()) + c[].out_sent, len(c[].out) - c[].out_sent)
+    if n < 0:
+        _die(addr, ERR_UPSTREAM, String("writing to the upstream failed (errno ", c[].link.errno, ")"))
+        return False
+    c[].out_sent += n
     if len(c[].out) == c[].out_sent:
         c[].out.clear()
         c[].out_sent = 0
     return True
 
 
-def _flush_tls(addr: Int) -> Bool:
-    """Over TLS: the queued requests sealed (once the handshake is done),
-    then the session's records written."""
-    var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if len(c[].out) > 0 and tls_open(c[].tls):
-        if not tls_seal(c[].tls, Int(c[].out.unsafe_ptr()), len(c[].out)):
-            _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
-            return False
-        c[].out.clear()
-        c[].out_sent = 0
-    while tls_out_len(c[].tls) > 0 and s[].writable:
-        var want = tls_out_len(c[].tls)
-        var n = sys_send(Int32(s[].fd), tls_out(c[].tls), want)
-        if n >= 0:
-            if n < want and not s[].hup and not s[].err:
-                s[].writable = False
-            tls_sent_part(c[].tls, n)
-        else:
-            var e = Int(errno())
-            if e == EAGAIN:
-                s[].writable = False
-            elif e != EINTR:
-                _die(addr, ERR_UPSTREAM, String("writing to the upstream failed (errno ", e, ")"))
-                return False
-    return True
+def _shifted(c: _ConnPtr, shift: Int):
+    """The unread bytes moved `shift` to the front: the offsets into them
+    follow."""
+    if shift > 0:
+        c[].body_start = max(c[].body_start - shift, 0)
+        c[].pos = max(c[].pos - shift, 0)
 
 
 def _compact(c: _ConnPtr):
     """Move what's unread to the front (offsets follow), and leave room."""
-    var shift = c[].in_start
-    var live = c[].in_end - shift
-    if shift > 0:
-        if live > 0:
-            unsafe_memmove(
-                dest=c[].inbuf.unsafe_ptr(),
-                src=c[].inbuf.unsafe_ptr().unsafe_offset(shift),
-                count=live,
-            )
-        c[].in_start = 0
-        c[].in_end = live
-        c[].body_start = max(c[].body_start - shift, 0)
-        c[].pos = max(c[].pos - shift, 0)
-    if len(c[].inbuf) - c[].in_end < _ROOM // 4:
-        c[].inbuf.resize(max(len(c[].inbuf) * 2, c[].in_end + _ROOM), 0)
+    _shifted(c, link_compact(_link(c)))
 
 
 def _fill(addr: Int) -> Int:
     """Read what's there: bytes read, 0 for nothing now, -1 at EOF or an
     error (`_on_eof` decides then)."""
     var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if not s[].readable:
+    var l = _link(c)
+    if not link_readable(l):
         return 0
-    if c[].in_start == c[].in_end and c[].phase == _P_HEAD:
-        c[].in_start = 0
-        c[].in_end = 0
-    if len(c[].inbuf) - c[].in_end < _ROOM // 4:
-        _compact(c)
-    if c[].tls != 0:
-        # Records into the session; what they carry, into `inbuf`.
-        # (The room first: making it is what says how much there is. Asked
-        # the other way round, a full buffer read as no room, and a
-        # receive of nothing as the upstream's close.)
-        var tptr = tls_room(c[].tls)
-        var troom = tls_room_len(c[].tls)
-        var tn = sys_recv(Int32(s[].fd), tptr, troom)
-        if tn > 0:
-            if tn < troom and not s[].hup and not s[].err:
-                s[].readable = False
-            var before = c[].in_end
-            if tls_received(c[].tls, tn, c[].inbuf, c[].in_end) != 0:
-                _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].tls)))
-                return -1
-            return max(c[].in_end - before, 1)  # a handshake record counts as progress
-        if tn == 0:
-            return -1
-        var te = Int(errno())
-        if te == EAGAIN:
-            s[].readable = False
-            return 0
-        return 0 if te == EINTR else -1
-    var room = len(c[].inbuf) - c[].in_end
-    var n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
-    if n > 0:
-        if n < room and not s[].hup and not s[].err:
-            s[].readable = False
-        c[].in_end += n
+    _shifted(c, link_room(l, c[].phase == _P_HEAD))
+    var n = link_recv(l)
+    c[].link.opened = False
+    if n >= 0:
         return n
-    if n == 0:
-        return -1
-    var e = Int(errno())
-    if e == EAGAIN:
-        s[].readable = False
-        return 0
-    if e == EINTR:
-        return 0
+    if n == LINK_TLS:
+        _die(addr, ERR_UPSTREAM, String("TLS to the upstream failed: ", tls_why(c[].link.tls)))
     return -1
 
 
@@ -1159,7 +1083,7 @@ def _complete(addr: Int, end: Int):
     var qa = c[].queue[0]
     _ = c[].queue.pop(0)
     c[].sent -= 1
-    c[].in_start = end
+    c[].link.in_start = end
     c[].phase = _P_HEAD
     c[].interim = 0
     c[].grace = 0
@@ -1176,7 +1100,7 @@ def _process(addr: Int) -> Bool:
         var q = _call(c[].queue[0])
         if c[].phase == _P_HEAD:
             q[].response = UpResponse()
-            var b = Span(c[].inbuf)[c[].in_start : c[].in_end]
+            var b = Span(c[].link.inbuf)[c[].link.in_start : c[].link.in_end]
             # (No bound on the length here: a long body is passed on as it comes.)
             var head = parse_response_head(b, q[].head_request, Int.MAX, q[].response)
             if head[0] == 0:
@@ -1192,15 +1116,15 @@ def _process(addr: Int) -> Bool:
                 if c[].interim > MAX_INTERIM:
                     _die(addr, ERR_UPSTREAM, "too many interim responses")
                     return False
-                c[].in_start += head[0]
+                c[].link.in_start += head[0]
                 continue
-            c[].in_start += head[0]
+            c[].link.in_start += head[0]
             c[].framing = head[1]
-            c[].body_start = c[].in_start
-            c[].pos = c[].in_start
+            c[].body_start = c[].link.in_start
+            c[].pos = c[].link.in_start
             c[].chunk.reset()
             c[].phase = _P_BODY
-        var have = c[].in_end - c[].body_start
+        var have = c[].link.in_end - c[].body_start
         if c[].framing == FRAME_NONE:
             _complete(addr, c[].body_start)
         elif c[].framing == FRAME_LENGTH:
@@ -1208,15 +1132,15 @@ def _process(addr: Int) -> Bool:
             if have < n:
                 if n > q[].stream_over_bytes:
                     return _lend(addr)
-                if len(c[].inbuf) - c[].body_start < n:
+                if len(c[].link.inbuf) - c[].body_start < n:
                     _compact(c)
-                    if len(c[].inbuf) - c[].body_start < n:
-                        c[].inbuf.resize(c[].body_start + n + _ROOM, 0)
+                    if len(c[].link.inbuf) - c[].body_start < n:
+                        c[].link.inbuf.resize(c[].body_start + n + _ROOM, 0)
                 return True
-            q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].body_start + n])
+            q[].response.body = List[UInt8](Span(c[].link.inbuf)[c[].body_start : c[].body_start + n])
             _complete(addr, c[].body_start + n)
         elif c[].framing == FRAME_CHUNKED:
-            var at = c[].chunk.feed(Int(c[].inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].in_end, Int.MAX)
+            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].link.in_end, Int.MAX)
             if at < 0:
                 _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
                 return False
@@ -1225,7 +1149,7 @@ def _process(addr: Int) -> Bool:
                 if c[].chunk.body_len > q[].stream_over_bytes:
                     return _lend(addr)
                 return True
-            q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].body_start + c[].chunk.body_len])
+            q[].response.body = List[UInt8](Span(c[].link.inbuf)[c[].body_start : c[].body_start + c[].chunk.body_len])
             _complete(addr, at)
         else:
             # Until the connection closes: `_on_eof` finishes it.
@@ -1243,9 +1167,9 @@ def _on_eof(addr: Int):
     var c = _conn(addr)
     if c[].sent > 0 and c[].phase == _P_BODY and c[].framing == FRAME_EOF:
         var q = _call(c[].queue[0])
-        q[].response.body = List[UInt8](Span(c[].inbuf)[c[].body_start : c[].in_end])
+        q[].response.body = List[UInt8](Span(c[].link.inbuf)[c[].body_start : c[].link.in_end])
         q[].response.reusable = False
-        _complete(addr, c[].in_end)
+        _complete(addr, c[].link.in_end)
     _die(addr, ERR_UPSTREAM, "the upstream closed the connection")
 
 
@@ -1257,12 +1181,12 @@ def _drive(addr: Int) -> Int:
     if c[].state == _C_LOOKUP:
         return _STEP_LOOKUP
     if c[].state == _C_CONNECT:
-        if c[].next_addr < len(c[].ips):
+        if link_has_address(_link(c)):
             return _STEP_CONNECT
         ref cfg = _worker(c[].worker)[].config
         _die(addr, ERR_UPSTREAM, String("can't connect to ", cfg.host, ":", cfg.port))
         return _STEP_DONE
-    if not c[].stream.is_valid():
+    if not c[].link.stream.is_valid():
         _die(addr, ERR_UPSTREAM, "the connection closed")
         return _STEP_DONE
     if c[].lent:
@@ -1318,20 +1242,18 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
         return io_wake_check(Int(ex))
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
-    if c[].state == _C_DEAD or not c[].stream.is_valid():
+    if c[].state == _C_DEAD or not c[].link.stream.is_valid():
         return 0
-    var s = src_at(c[].stream.src)
+    var l = _link(c)
     # Over TLS, what waits for the socket is the session's records.
-    var pending = tls_out_len(c[].tls) > 0 if c[].tls != 0 else len(c[].out) - c[].out_sent > 0
-    var more = s[].readable or (pending and s[].writable) or (c[].sent < len(c[].queue) and not c[].closing) or _idle_end(c)
+    var pending = link_records_pending(l) if c[].link.tls != 0 else len(c[].out) - c[].out_sent > 0
+    var more = link_readable(l) or (pending and link_writable(l)) or (c[].sent < len(c[].queue) and not c[].closing) or _idle_end(c)
     if more:
         if io_budget_yield(Int(ex)):
             return IO_PENDING
         return 0
     var tok = ex[].begin_wait()
-    s[].set_reader(tok)
-    if pending:
-        s[].set_writer(tok)
+    link_wait(l, tok, pending)
     if c[].grace != 0:
         ex[].arm_timer(c[].grace, tok)
     c[].notify = tok
@@ -1478,14 +1400,14 @@ def _lend(addr: Int) -> Bool:
     c[].eof = False
     c[].piece_at = c[].body_start
     if c[].framing == FRAME_LENGTH:
-        c[].piece_len = min(c[].in_end - c[].body_start, q[].response.length)
+        c[].piece_len = min(c[].link.in_end - c[].body_start, q[].response.length)
         c[].left = q[].response.length - c[].piece_len
         c[].pos = c[].body_start + c[].piece_len
     elif c[].framing == FRAME_CHUNKED:
         c[].piece_len = c[].chunk.body_len  # decoded in place; `pos` is past what was read
     else:
-        c[].piece_len = c[].in_end - c[].body_start
-        c[].pos = c[].in_end
+        c[].piece_len = c[].link.in_end - c[].body_start
+        c[].pos = c[].link.in_end
     # The calls behind it wait for this response's end, which may be long
     # in coming. Those not sent go elsewhere now; so do the sent ones that
     # may be repeated, each leaving a stand-in whose response is read and
@@ -1521,7 +1443,7 @@ def _lent_take(q: _CallPtr) -> Int:
     var addr = q[].conn
     var c = _conn(addr)
     c[].piece_len = 0
-    var have = c[].in_end - c[].pos
+    var have = c[].link.in_end - c[].pos
     if c[].framing == FRAME_LENGTH:
         if c[].left == 0:
             return _L_END
@@ -1536,7 +1458,7 @@ def _lent_take(q: _CallPtr) -> Int:
         if have > 0:
             c[].piece_at = c[].pos
             c[].piece_len = have
-            c[].pos = c[].in_end
+            c[].pos = c[].link.in_end
             return _L_SEND
         if c[].eof:
             q[].response.reusable = False
@@ -1544,7 +1466,7 @@ def _lent_take(q: _CallPtr) -> Int:
     else:
         if have > 0 and not c[].chunk.done():
             c[].chunk.body_len = 0
-            var at = c[].chunk.feed(Int(c[].inbuf.unsafe_ptr()), c[].pos, c[].pos, c[].in_end, Int.MAX)
+            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].pos, c[].pos, c[].link.in_end, Int.MAX)
             if at < 0:
                 _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
                 return _L_FAILED
@@ -1596,7 +1518,7 @@ def _lent_piece(addr: Int) -> Int:
     if q[].conn == 0:
         return 0
     var c = _conn(q[].conn)
-    return Int(c[].inbuf.unsafe_ptr()) + c[].piece_at
+    return Int(c[].link.inbuf.unsafe_ptr()) + c[].piece_at
 
 
 @no_inline
@@ -1634,7 +1556,7 @@ def _lent_wait_step(addr: Int, resumed: Bool) -> Int:
     if why != 0:
         return why
     var c = _conn(q[].conn)
-    var s = src_at(c[].stream.src)
+    var s = src_at(c[].link.stream.src)
     if s[].readable:
         return 0
     if resumed and q[].deadline > 0 and q[].deadline <= ex[].now():
@@ -1680,8 +1602,8 @@ def _lent_read(addr: Int, why: Int) -> Int:
         return _L_GONE
     var c = _conn(conn)
     # Every byte read so far has been given: read from the buffer's start.
-    c[].in_start = 0
-    c[].in_end = 0
+    c[].link.in_start = 0
+    c[].link.in_end = 0
     c[].pos = 0
     c[].body_start = 0
     var got = _fill(conn)

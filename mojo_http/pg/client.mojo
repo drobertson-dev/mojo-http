@@ -120,6 +120,33 @@ from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import _ip_bytes
+from mojo_http.client.link import (
+    LINK_CANCELLED,
+    LINK_EOF,
+    LINK_LATE,
+    LINK_NO_NAME,
+    LINK_OK,
+    LINK_REFUSED,
+    LINK_TLS,
+    Link,
+    LinkPtr,
+    link_begin,
+    link_close,
+    link_connect,
+    link_connected,
+    link_has_address,
+    link_looked,
+    link_lookup_notice,
+    link_readable,
+    link_records_pending,
+    link_recv,
+    link_room,
+    link_seal,
+    link_send,
+    link_send_records,
+    link_wait,
+    link_writable,
+)
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
@@ -901,20 +928,15 @@ comptime _MAX_MESSAGE = 1 << 30
 struct _Conn(Movable):
     var worker: Int
     var state: Int
-    var lookup: Int
-    var ips: List[Int]
-    var v6s: List[Ipv6]
-    var next_addr: Int
-    var stream: TcpStream
+    var link: Link
+    """The connection below the protocol: lookup, stream, TLS, bytes in
+    (`mojo_http/client/link.mojo`)."""
     var deadline: Int
     """Connecting and the startup exchange end by then."""
     var ctl: List[UInt8]
     """Startup and authentication messages to send."""
     var out: List[UInt8]
     var out_sent: Int
-    var inbuf: List[UInt8]
-    var in_start: Int
-    var in_end: Int
     var queue: List[Int]
     """Queries, in order: the first `sent` are on the wire."""
     var sent: Int
@@ -931,8 +953,6 @@ struct _Conn(Movable):
     """Why it died."""
     var was_ready: Bool
     var counted_connecting: Bool
-    var tls: Int
-    """The connection's TLS session, or 0."""
     var listen: Int
     """A listener's (its `_Listen`), outside the pool; 0 for the pool's."""
     var lease: Int
@@ -949,18 +969,11 @@ struct _Conn(Movable):
     def __init__(out self, worker: Int, deadline: Int):
         self.worker = worker
         self.state = _C_CONNECT
-        self.lookup = 0
-        self.ips = List[Int]()
-        self.v6s = List[Ipv6]()
-        self.next_addr = 0
-        self.stream = TcpStream(0, 0)
+        self.link = Link()
         self.deadline = deadline
         self.ctl = List[UInt8]()
         self.out = List[UInt8]()
         self.out_sent = 0
-        self.inbuf = List[UInt8]()
-        self.in_start = 0
-        self.in_end = 0
         self.queue = List[Int]()
         self.sent = 0
         self.prepared = List[UInt8]()
@@ -974,7 +987,6 @@ struct _Conn(Movable):
         self.message = String()
         self.was_ready = False
         self.counted_connecting = True
-        self.tls = 0
         self.listen = 0
         self.lease = 0
         self.txn = 73
@@ -987,6 +999,11 @@ comptime _ConnPtr = Pointer[_Conn, MutUntrackedOrigin]
 
 def _conn(addr: Int) -> _ConnPtr:
     return _ConnPtr(unsafe_from_address=addr)
+
+
+@always_inline
+def _link(c: _ConnPtr) -> LinkPtr:
+    return LinkPtr(to=c[].link)
 
 
 def _wake_driver(addr: Int):
@@ -1006,16 +1023,7 @@ def _conn_new(w_addr: Int, listen: Int = 0, lease: Int = 0) -> Int:
     mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
     var addr = Int(mem)
     var c = _conn(addr)
-    var host = w[].config.host.copy()
-    var v6 = Ipv6(0, 0)
-    if parse_ipv6(host, v6):
-        c[].ips.append(IPV6)
-        c[].v6s.append(v6)
-    elif parse_ipv4(host) >= 0:
-        c[].ips.append(parse_ipv4(host))
-        c[].v6s.append(v6)
-    else:
-        c[].lookup = start_lookup(host)
+    if link_begin(_link(c), w[].config.host):
         c[].state = _C_LOOKUP
     if listen != 0:
         c[].listen = listen
@@ -1115,14 +1123,7 @@ def _die(addr: Int, code: Int, var message: String):
     c[].state = _C_DEAD
     c[].code = code
     c[].message = message.copy()
-    if c[].stream.is_valid():
-        c[].stream.close()
-    if c[].tls != 0:
-        tls_client_free(c[].tls)
-        c[].tls = 0
-    if c[].lookup != 0:
-        release_lookup(c[].lookup)
-        c[].lookup = 0
+    link_close(_link(c))
     _remove_conn(c, addr)
     var w = _worker(c[].worker)
     var queue = List[Int]()
@@ -1200,8 +1201,7 @@ def _driver_begin(addr: Int):
 
 @no_inline
 def _conn_lookup(addr: Int) -> Int:
-    var lk = _conn(addr)[].lookup
-    return lookup_notice(lk) if lk != 0 else 0
+    return link_lookup_notice(_link(_conn(addr)))
 
 
 @no_inline
@@ -1212,33 +1212,22 @@ def _conn_deadline(addr: Int) -> Int:
 @no_inline
 def _conn_looked(addr: Int, status: Int):
     var c = _conn(addr)
-    var lk = c[].lookup
-    c[].lookup = 0
-    var host = _worker(c[].worker)[].config.host.copy()
-    if status == 0:
-        if lookup_failed(lk) != 0:
-            release_lookup(lk)
-            _die(addr, ERR_PG_CONNECT, String("can't resolve ", host))
-            return
-        for i in range(lookup_count(lk)):
-            c[].ips.append(lookup_ip(lk, i))
-            c[].v6s.append(lookup_v6(lk, i))
+    var r = link_looked(_link(c), status)
+    ref host = _worker(c[].worker)[].config.host
+    if r == LINK_OK:
         c[].state = _C_CONNECT
-        release_lookup(lk)
+    elif r == LINK_NO_NAME:
+        _die(addr, ERR_PG_CONNECT, String("can't resolve ", host))
+    elif r == LINK_CANCELLED:
+        _die(addr, ERR_CANCELLED, "the worker stopped")
     else:
-        release_lookup(lk)
-        if status == 1:
-            _die(addr, ERR_CANCELLED, "the worker stopped")
-        else:
-            _die(addr, ERR_TIMED_OUT, String("looking up ", host, " took too long"))
+        _die(addr, ERR_TIMED_OUT, String("looking up ", host, " took too long"))
 
 
 @no_inline
 def _conn_connect(addr: Int) -> Connect:
     var c = _conn(addr)
-    var i = c[].next_addr
-    c[].next_addr += 1
-    return connect_address(c[].ips[i], c[].v6s[i], _worker(c[].worker)[].config.port, c[].deadline)
+    return link_connect(_link(c), _worker(c[].worker)[].config.port, c[].deadline)
 
 
 @no_inline
@@ -1248,8 +1237,8 @@ def _conn_connected(addr: Int, result: ConnectResult):
         if result.ok():
             result.stream.close()
         return
-    if result.ok():
-        c[].stream = result.stream
+    var r = link_connected(_link(c), result)
+    if r == LINK_OK:
         ref cfg = _worker(c[].worker)[].config
         if cfg.sslmode >= SSL_PREFER:
             # SSLRequest: length 8, code 80877103 (1234.5679).
@@ -1259,13 +1248,13 @@ def _conn_connected(addr: Int, result: ConnectResult):
             return
         c[].state = _C_STARTUP
         put_startup(c[].ctl, cfg.user, cfg.database, cfg.application)
-    elif result.err == ERR_CANCELLED:
+    elif r == LINK_CANCELLED:
         _die(addr, ERR_CANCELLED, "the worker stopped")
-    elif result.err == ERR_TIMED_OUT:
+    elif r == LINK_LATE:
         _die(addr, ERR_TIMED_OUT, "connecting to the database took too long")
-    elif c[].next_addr >= len(c[].ips):
+    elif r == LINK_REFUSED:
         ref cfg = _worker(c[].worker)[].config
-        _die(addr, ERR_PG_CONNECT, String("can't connect to ", cfg.host, ":", cfg.port, " (", result.err, ")"))
+        _die(addr, ERR_PG_CONNECT, String("can't connect to ", cfg.host, ":", cfg.port, " (", c[].link.errno, ")"))
 
 
 def _idle_end(c: _ConnPtr) -> Bool:
@@ -1310,75 +1299,55 @@ def _encode(c: _ConnPtr):
 def _pending(c: _ConnPtr) -> Int:
     """Bytes waiting to be written (over TLS, the session's records: what
     isn't sealed yet waits for the handshake, not for the socket)."""
-    if c[].tls != 0:
-        return tls_out_len(c[].tls)
+    if c[].link.tls != 0:
+        return 1 if link_records_pending(_link(c)) else 0
     if c[].state == _C_READY:
         return len(c[].out) - c[].out_sent
     return len(c[].ctl) - c[].out_sent
 
 
+def _lost(c: _ConnPtr) -> Int:
+    """A failure's code: the connection lost with queries on the wire, or
+    one that never got that far."""
+    return ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT
+
+
+def _sent_all(c: _ConnPtr):
+    """What was to be written has gone (or been sealed): the buffer it was
+    in (the startup's before the connection is ready) starts again."""
+    if c[].state == _C_READY:
+        c[].out.clear()
+    else:
+        c[].ctl.clear()
+    c[].out_sent = 0
+
+
 def _flush(addr: Int) -> Bool:
-    """Write what can be written now; False if the connection died."""
+    """Write what can be written now (over TLS: sealed, once the handshake
+    is done, then the records); False if the connection died."""
     var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if c[].tls != 0:
-        return _flush_tls(addr)
-    while _pending(c) > 0 and s[].writable:
-        var base = Int(c[].out.unsafe_ptr()) if c[].state == _C_READY else Int(c[].ctl.unsafe_ptr())
-        var want = _pending(c)
-        var n = sys_send(Int32(s[].fd), base + c[].out_sent, want)
-        if n >= 0:
-            if n < want and not s[].hup and not s[].err:
-                s[].writable = False
-            c[].out_sent += n
-        else:
-            var e = Int(errno())
-            if e == EAGAIN:
-                s[].writable = False
-            elif e != EINTR:
-                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("writing to the database failed (errno ", e, ")"))
-                return False
-    if _pending(c) == 0:
-        if c[].state == _C_READY:
-            c[].out.clear()
-        else:
-            c[].ctl.clear()
-        c[].out_sent = 0
-    return True
-
-
-def _flush_tls(addr: Int) -> Bool:
-    """Over TLS: what's to send sealed (once the handshake is done), then
-    the session's records written."""
-    var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if tls_open(c[].tls):
-        var ready = c[].state == _C_READY
-        var n = len(c[].out) if ready else len(c[].ctl)
-        if n > 0:
-            var base = Int(c[].out.unsafe_ptr()) if ready else Int(c[].ctl.unsafe_ptr())
-            if not tls_seal(c[].tls, base, n):
-                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
-                return False
-            if ready:
-                c[].out.clear()
-            else:
-                c[].ctl.clear()
-            c[].out_sent = 0
-    while tls_out_len(c[].tls) > 0 and s[].writable:
-        var want = tls_out_len(c[].tls)
-        var n = sys_send(Int32(s[].fd), tls_out(c[].tls), want)
-        if n >= 0:
-            if n < want and not s[].hup and not s[].err:
-                s[].writable = False
-            tls_sent_part(c[].tls, n)
-        else:
-            var e = Int(errno())
-            if e == EAGAIN:
-                s[].writable = False
-            elif e != EINTR:
-                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("writing to the database failed (errno ", e, ")"))
-                return False
+    var l = _link(c)
+    var ready = c[].state == _C_READY
+    var base = Int(c[].out.unsafe_ptr()) if ready else Int(c[].ctl.unsafe_ptr())
+    var size = len(c[].out) if ready else len(c[].ctl)
+    if c[].link.tls != 0:
+        var took = link_seal(l, base, size)
+        if took == LINK_TLS:
+            _die(addr, _lost(c), String("TLS to the database failed: ", tls_why(c[].link.tls)))
+            return False
+        if took > 0:
+            _sent_all(c)
+        if link_send_records(l) != LINK_OK:
+            _die(addr, _lost(c), String("writing to the database failed (errno ", c[].link.errno, ")"))
+            return False
+        return True
+    var n = link_send(l, base + c[].out_sent, size - c[].out_sent)
+    if n < 0:
+        _die(addr, _lost(c), String("writing to the database failed (errno ", c[].link.errno, ")"))
+        return False
+    c[].out_sent += n
+    if c[].out_sent == size:
+        _sent_all(c)
     return True
 
 
@@ -1386,59 +1355,18 @@ def _fill(addr: Int) -> Int:
     """Read what's there: bytes read, 0 for nothing now, -1 if the
     connection died (EOF or an error)."""
     var c = _conn(addr)
-    var s = src_at(c[].stream.src)
-    if not s[].readable:
-        return 0
-    if c[].in_start == c[].in_end:
-        c[].in_start = 0
-        c[].in_end = 0
-    var cap = len(c[].inbuf)
-    if cap - c[].in_end < _ROOM // 4:
-        var live = c[].in_end - c[].in_start
-        if c[].in_start > 0 and live > 0:
-            unsafe_memmove(
-                dest=c[].inbuf.unsafe_ptr(),
-                src=c[].inbuf.unsafe_ptr().unsafe_offset(c[].in_start),
-                count=live,
-            )
-        c[].in_start = 0
-        c[].in_end = live
-        if cap - live < _ROOM // 4:
-            c[].inbuf.resize(max(cap * 2, live + _ROOM), 0)
-    var room = len(c[].inbuf) - c[].in_end
-    var n: Int
-    if c[].tls != 0:
-        # Records into the session; what they carry, into `inbuf`.
-        # (The room first: making it is what says how much there is. A full
-        # buffer read as no room, and a receive of nothing as a close.)
-        var tptr = tls_room(c[].tls)
-        room = tls_room_len(c[].tls)
-        n = sys_recv(Int32(s[].fd), tptr, room)
-        if n > 0:
-            if n < room and not s[].hup and not s[].err:
-                s[].readable = False
-            var before = c[].in_end
-            if tls_received(c[].tls, n, c[].inbuf, c[].in_end) != 0:
-                _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
-                return -1
-            return max(c[].in_end - before, 1)  # a handshake record counts as progress
+    var l = _link(c)
+    _ = link_room(l)
+    var n = link_recv(l)
+    c[].link.opened = False
+    if n >= 0:
+        return n
+    if n == LINK_TLS:
+        _die(addr, _lost(c), String("TLS to the database failed: ", tls_why(c[].link.tls)))
+    elif n == LINK_EOF:
+        _die(addr, _lost(c), "the database closed the connection")
     else:
-        n = sys_recv(Int32(s[].fd), Int(c[].inbuf.unsafe_ptr()) + c[].in_end, room)
-        if n > 0:
-            if n < room and not s[].hup and not s[].err:
-                s[].readable = False
-            c[].in_end += n
-            return n
-    if n == 0:
-        _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, "the database closed the connection")
-        return -1
-    var e = Int(errno())
-    if e == EAGAIN:
-        s[].readable = False
-        return 0
-    if e == EINTR:
-        return 0
-    _die(addr, ERR_PG_LOST if c[].sent > 0 else ERR_PG_CONNECT, String("reading from the database failed (errno ", e, ")"))
+        _die(addr, _lost(c), String("reading from the database failed (errno ", c[].link.errno, ")"))
     return -1
 
 
@@ -1448,10 +1376,10 @@ def _ssl_answer(addr: Int) -> Bool:
     connection died."""
     var c = _conn(addr)
     ref cfg = _worker(c[].worker)[].config
-    var b = Int(c[].inbuf[c[].in_start])
-    c[].in_start += 1
+    var b = Int(c[].link.inbuf[c[].link.in_start])
+    c[].link.in_start += 1
     if b == 83:  # 'S'
-        if c[].in_end > c[].in_start:
+        if c[].link.in_end > c[].link.in_start:
             _die(addr, ERR_PG_PROTOCOL, "the database sent bytes after accepting TLS, before it")
             return False
         var mode = VERIFY_NONE
@@ -1460,11 +1388,11 @@ def _ssl_answer(addr: Int) -> Bool:
         elif cfg.sslmode == SSL_VERIFY_CA or (cfg.sslmode == SSL_REQUIRE and cfg.sslrootcert.byte_length() > 0):
             mode = VERIFY_CA
         var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
-        c[].tls = tls_client_new(
+        c[].link.tls = tls_client_new(
             shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="postgresql", verify=mode, identity=shared[].identity.addr
         )
-        if tls_code(c[].tls) != 0:
-            _die(addr, ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].tls)))
+        if tls_code(c[].link.tls) != 0:
+            _die(addr, ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].link.tls)))
             return False
     elif b == 78:  # 'N'
         if cfg.sslmode > SSL_PREFER:
@@ -1482,32 +1410,32 @@ def _process(addr: Int) -> Bool:
     """Handle every whole message read; False if the connection died."""
     var c = _conn(addr)
     if c[].state == _C_SSL:
-        if c[].in_end == c[].in_start:
+        if c[].link.in_end == c[].link.in_start:
             return True
         if not _ssl_answer(addr):
             return False
-    while c[].in_end - c[].in_start >= HEADER:
-        var p = Int(c[].inbuf.unsafe_ptr()) + c[].in_start
+    while c[].link.in_end - c[].link.in_start >= HEADER:
+        var p = Int(c[].link.inbuf.unsafe_ptr()) + c[].link.in_start
         var t = 0
         var n = 0
-        _ = message_header(p, c[].in_end - c[].in_start, t, n)
+        _ = message_header(p, c[].link.in_end - c[].link.in_start, t, n)
         if n < 0 or n > _MAX_MESSAGE:
             _die(addr, ERR_PG_PROTOCOL, "a malformed message from the database")
             return False
-        if c[].in_end - c[].in_start < HEADER + n:
-            if len(c[].inbuf) < HEADER + n:
+        if c[].link.in_end - c[].link.in_start < HEADER + n:
+            if len(c[].link.inbuf) < HEADER + n:
                 # A big message: room for all of it.
-                var live = c[].in_end - c[].in_start
+                var live = c[].link.in_end - c[].link.in_start
                 unsafe_memmove(
-                    dest=c[].inbuf.unsafe_ptr(),
-                    src=c[].inbuf.unsafe_ptr().unsafe_offset(c[].in_start),
+                    dest=c[].link.inbuf.unsafe_ptr(),
+                    src=c[].link.inbuf.unsafe_ptr().unsafe_offset(c[].link.in_start),
                     count=live,
                 )
-                c[].in_start = 0
-                c[].in_end = live
-                c[].inbuf.resize(HEADER + n + _ROOM, 0)
+                c[].link.in_start = 0
+                c[].link.in_end = live
+                c[].link.inbuf.resize(HEADER + n + _ROOM, 0)
             return True
-        c[].in_start += HEADER + n
+        c[].link.in_start += HEADER + n
         var ok = _on_startup(addr, t, p + HEADER, n) if c[].state == _C_STARTUP else _on_message(addr, t, p + HEADER, n)
         if not ok:
             return False
@@ -1709,12 +1637,12 @@ def _drive(addr: Int) -> Int:
     if c[].state == _C_LOOKUP:
         return _STEP_LOOKUP
     if c[].state == _C_CONNECT:
-        if c[].next_addr < len(c[].ips):
+        if link_has_address(_link(c)):
             return _STEP_CONNECT
         ref cfg = _worker(c[].worker)[].config
         _die(addr, ERR_PG_CONNECT, String("can't connect to ", cfg.host, ":", cfg.port))
         return _STEP_DONE
-    if not c[].stream.is_valid():
+    if not c[].link.stream.is_valid():
         _die(addr, ERR_PG_LOST, "the connection closed")
         return _STEP_DONE
     if c[].doomed:
@@ -1751,10 +1679,10 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
         return io_wake_check(Int(ex))
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
-    if c[].state == _C_DEAD or not c[].stream.is_valid():
+    if c[].state == _C_DEAD or not c[].link.stream.is_valid():
         return 0
-    var s = src_at(c[].stream.src)
-    var more = s[].readable or (_pending(c) > 0 and s[].writable)
+    var l = _link(c)
+    var more = link_readable(l) or (_pending(c) > 0 and link_writable(l))
     more = more or (c[].state == _C_READY and c[].sent < len(c[].queue)) or _idle_end(c) or c[].doomed
     if more:
         if io_budget_yield(Int(ex)):
@@ -1764,9 +1692,7 @@ def _wait_step(addr: Int, resumed: Bool) -> Int:
     if due >= 0 and due <= ex[].now():
         return ERR_TIMED_OUT
     var tok = ex[].begin_wait()
-    s[].set_reader(tok)
-    if _pending(c) > 0:
-        s[].set_writer(tok)
+    link_wait(l, tok, _pending(c) > 0)
     c[].notify = tok
     if due >= 0:
         ex[].arm_timer(due, tok)
