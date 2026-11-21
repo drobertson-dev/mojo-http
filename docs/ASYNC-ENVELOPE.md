@@ -25,8 +25,9 @@ finish building, and those are what the lint reports
 | E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 |
 | E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 |
 | E8 | an iterator whose `__next__` stops on `==` | 15 |
+| E9 | a `for` over a `range(...)` with an `else:` clause | 16 |
 
-It reads lines and indentation, not types, so E3 to E8 are judgements by
+It reads lines and indentation, not types, so E3 to E9 are judgements by
 name (E3 takes a call through a dot for a method and a bare one for a
 function, so a handler named `get` says nothing about `redis.get`): a
 line that is right as it stands is silenced with `# lint: ok`. On
@@ -230,6 +231,25 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    as written. This code base has no iterator of its own. The lint reports
    the shape (E8).
 
+16. No `else` clause on a `for` over a range (found 2026-11-21; synchronous
+   code, probe p26). The `else` clause of a `for` runs once, when the
+   iterator ends, and not after a `break`:
+
+       for i in range(len(xs)):
+           if xs[i] == target:
+               break
+       else:
+           missed.append(target)
+
+   Over `range(n)` or `range(0, n)` what the clause does never runs: the
+   append above is dropped, with no diagnostic. The same pass as rules 14
+   and 15 rewrites the loop's StopIteration handler, where the clause
+   stands, and erases what is in it. A value the clause only assigns
+   survives, and so does the clause over a start that isn't 0, over a list,
+   or of a `while`; none of that is worth relying on. Set a flag where the
+   loop breaks and test it after the loop. This code base has no such
+   clause. The lint reports the shape (E9).
+
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
 `range(a, b)` and iterating a `List` are still miscompiled, so the rule
@@ -255,10 +275,10 @@ Rule 12 is fixed by its patch 0005, in its series since the first build.
 
 On linux-64 (the same recipe, 35 patches and the Linux one, built and
 validated on the WSL machine on 2026-11-21): 84 of 84 test files build and
-pass; every probe gives the right answer, p16, p21 and p23 to p25
+pass; every probe gives the right answer, p16, p21 and p23 to p26
 included; all 16 crashers build, and the 15 whose output is fixed print it
 (`probes/run.sh` checks). So rule 13 (c14, the build that never ends) and
-c13 are fixed there too. Rules 14 and 15 are fixed by patch 0035 (this
+c13 are fixed there too. Rules 14 to 16 are fixed by patch 0035 (this
 project's first), and with them upstream report 10 (`while len(list) > 0:`
 around `list.pop(i)` under `--sanitize address`) and the zero-step crash
 (c16): one pass, upstream report 11. Rule 12's half without `raises` has

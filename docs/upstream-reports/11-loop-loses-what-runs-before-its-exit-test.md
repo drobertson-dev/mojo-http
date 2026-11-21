@@ -123,11 +123,38 @@ def passes() -> Int:
     return len(seen)
 ```
 
+A sixth: the `else` clause of a `for` over `range(n)` or `range(0, n)`
+never runs what it does. This prints `missed: 0`:
+
+```mojo
+@no_inline
+def search(xs: List[Int], target: Int, mut missed: List[Int]) -> Int:
+    var at = -1
+    for i in range(len(xs)):
+        if xs[i] == target:
+            at = i
+            break
+    else:
+        missed.append(target)
+    return at
+
+
+def main():
+    var xs: List[Int] = [3, 1, 4]
+    var missed = List[Int]()
+    _ = search(xs, 9, missed)
+    print("missed:", len(missed))
+```
+
+The same without the `break` (a plain `for ... else`). A clause that only
+assigns a value keeps it; the clause over `range(a, b)` with a start that
+is not 0, over a list, or of a `while` runs.
+
 ### Expected behavior
 
 Five appends; the second program builds and `run(3, 10)` returns 10;
-`passes(-3)` returns 10; the last program builds and its `passes()` returns
-0.
+`passes(-3)` returns 10; the zero-step program builds and its `passes()`
+returns 0; `missed: 1`.
 
 ### Cause
 
@@ -167,11 +194,13 @@ any `pop.add` on the counter is taken) and an `n` that is not negative (not
 checked: `range` clamps its end with `max(end, 0)`, another iterator need
 not). That is the fourth symptom. The rewrite runs before the pass looks at
 how many exits the loop has, so the loop need not be one it would raise. It
-also erases the `lit.try` it matches, with whatever else is in it: an op
-with an effect in the except region, in the guard's other branch or after
-the guard goes too, and a leading op's nested use of a loop value is missed
-as in (3). Those were confirmed with hand-written IR; the shapes the front
-end makes for `range` today have nothing there.
+also erases the `lit.try` it matches, with whatever else is in it. The
+except region is where the front end puts the `else` clause of a `for`,
+before the break: that is the sixth symptom. An op with an effect in the
+guard's other branch or after the guard goes too, and a leading op's nested
+use of a loop value is missed as in (3); those two were confirmed with
+hand-written IR, and the shapes the front end makes for `range` today have
+nothing there.
 
 `ForOp::getTripCount` (`Mojo/lib/HLCFDialect/HLCFOps.cpp`), which
 `LoopUnrolling` asks for every for-loop, divides the distance between the
@@ -230,6 +259,7 @@ mojo run docs/upstream-reports/repros/loop_exit_effect.mojo
 mojo run docs/upstream-reports/repros/loop_nested_exit_test.mojo
 mojo run docs/upstream-reports/repros/iterator_stops_on_equal.mojo
 mojo run docs/upstream-reports/repros/loop_step_zero.mojo
+mojo run docs/upstream-reports/repros/for_else_over_range.mojo
 ```
 
 ### System information

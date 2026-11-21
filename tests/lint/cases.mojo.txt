@@ -460,6 +460,82 @@ def e8_not_an_iterator(at: Int, end: Int) raises -> Int:
     return at + 1
 
 
+# -------------------------------------------------------------------- E9
+
+
+def e9_else_after_range(n: Int, mut log: List[Int]) -> Int:
+    var total = 0
+    for i in range(n):
+        total += i
+    else:  # want: E9
+        log.append(total)
+    return total
+
+
+def e9_search(xs: List[Int], target: Int, mut log: List[Int]) -> Int:
+    var at = -1
+    for i in range(0, len(xs)):
+        if xs[i] == target:
+            at = i
+            break
+    else:  # want: E9
+        log.append(target)
+    return at
+
+
+def e9_flag(xs: List[Int], target: Int, mut log: List[Int]) -> Int:
+    var at = -1
+    var missed = True
+    for i in range(len(xs)):
+        if xs[i] == target:
+            at = i
+            missed = False
+            break
+    if missed:
+        log.append(target)
+    return at
+
+
+def e9_over_a_list(xs: List[Int], mut log: List[Int]) -> Int:
+    var total = 0
+    for x in xs:
+        total += x
+    else:
+        log.append(total)
+    return total
+
+
+def e9_if_else_in_the_body(n: Int, mut log: List[Int]) -> Int:
+    var total = 0
+    for i in range(n):
+        if i % 2 == 0:
+            total += i
+        else:
+            log.append(i)
+    return total
+
+
+def e9_if_else_after(n: Int, mut log: List[Int]) -> Int:
+    var total = 0
+    if n > 0:
+        for i in range(n):
+            total += i
+    else:
+        log.append(n)
+    return total
+
+
+def e9_silenced(n: Int) -> Int:
+    var found = 7
+    for i in range(n):
+        if i == 100:
+            found = i
+            break
+    else:  # lint: ok
+        found = -1
+    return found
+
+
 # ------------------------------------------------------------ not code
 
 

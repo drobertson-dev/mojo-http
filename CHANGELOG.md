@@ -5,26 +5,29 @@
 - **A miscompiling compiler pass: fixed in the patched toolchain, reported
   by the lint on the stock one.** Mojo 1.2.0 turns a loop that counts into
   a counted loop that tests first (`raise-for-loops`), without checking
-  that the loop means the same afterwards. Two results are silently wrong:
-  a `while True:` that does something and then leaves by
+  that the loop means the same afterwards. Three results are silently
+  wrong. A `while True:` that does something and then leaves by
   `if tries > 3: break` does that something one time fewer than written
-  (four sends for five), and an iterator of one's own that stops on `==`,
-  as the standard range does, is cut short when its end is below zero or
-  its step passes the end. Three shapes don't build: that exit test inside
-  another `if`; under `--sanitize address`, a `while len(xs) > 0:` around
-  `xs.pop(i)` (upstream report 10, open since 0.0.1); and a counting loop
-  whose step is a constant zero, which crashes the compiler. Upstream
-  report 11 has the one cause. Patch 0035 of the patched toolchain, this
-  project's first, makes the pass convert a loop only when the conversion
-  is exact, and corrects two faults in what later passes did with a
-  counted loop (the pass count when the test and the step disagree, and
-  unrolling by a factor against an inclusive bound). On the stock release
-  the lint reports the two silent shapes (E7 and E8; envelope rules 14
-  and 15), and probes p23 to p25 and crasher c16 show each shape on
-  either toolchain. Nothing here had either: all 131
-  programs of this repository (tests, examples, benchmarks, tools) were
-  compiled with the pass as released and as fixed, and both convert the
-  same 30,518 loops. Every test passes on the new toolchain.
+  (four sends for five). An iterator of one's own that stops on `==`, as
+  the standard range does, is cut short when its end is below zero or its
+  step passes the end. And the `else` clause of a `for` over `range(n)`
+  never runs what it does: the search loop that misses appends nothing.
+  Three shapes don't build: that exit test inside another `if`; under
+  `--sanitize address`, a `while len(xs) > 0:` around `xs.pop(i)` (upstream
+  report 10, open since 0.0.1); and a counting loop whose step is a
+  constant zero, which crashes the compiler. Upstream report 11 has the
+  one cause. Patch 0035 of the patched toolchain, this project's first,
+  makes the pass convert a loop only when the conversion is exact, and
+  corrects two faults in what later passes did with a counted loop (the
+  pass count when the test and the step disagree, and unrolling by a
+  factor against an inclusive bound). On the stock release the lint
+  reports the three silent shapes (E7, E8 and E9; envelope rules 14 to
+  16), and probes p23 to p26 and crasher c16 show each shape on either
+  toolchain. Nothing here had any of them: all 131 programs of this
+  repository (tests, examples, benchmarks, tools) were compiled with the
+  pass as released and as fixed, and both convert the same 30,518 loops;
+  and no `for` in the repository has an `else`. Every test passes on the
+  new toolchain.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

@@ -38,13 +38,17 @@
 #       and stops its loop as soon as the counter is not below the end,
 #       which an end below zero or a step that passes the end makes too
 #       early (rule 15). Stop with `>=`.
+#   E9  A `for` over a `range(...)` with an `else:` clause (`for i in
+#       range(n):` ... `else: log.append(n)`): when Mojo 1.2 counts the
+#       loop it drops what the clause does (rule 16). Set a flag where the
+#       loop breaks and test it after the loop.
 #
 # With no PATH: this repository's source directories if run in it, else the
 # current directory. Directories are searched for `.mojo` files (not hidden
 # ones, nor `crashers`, `build`).
 #
 # It reads lines and indentation, not Mojo: it can be fooled by multi-line
-# strings and statements, and it doesn't know types, so E3 to E8 are
+# strings and statements, and it doesn't know types, so E3 to E9 are
 # judgements by name. A line that is right as it stands is silenced with a
 # trailing `# lint: ok`. Both spellings of the keywords are recognised:
 # `__async`/`__await` and the bare `async`/`await` that 1.2 still takes.
@@ -491,6 +495,24 @@ def lint_next(src: Source, a: Int, b: Int, mut problems: Int):
             )
 
 
+def lint_for_else(src: Source, a: Int, b: Int, mut problems: Int):
+    """E9, over the function whose body is lines [a, b)."""
+    for i in range(a, b):
+        ref t = src.text[i]
+        if src.blank[i] or src.quiet[i] or not (t.startswith("for ") and t.endswith(":")):
+            continue
+        if t.find(" in range(") == -1:
+            continue
+        var end = src.block_end(i)
+        if end < b and src.ind[end] == src.ind[i] and src.text[end] == "else:" and not src.quiet[end]:
+            report(
+                src,
+                end,
+                "E9 the `else:` of a `for` over a range is dropped on Mojo 1.2 when it counts the loop: set a flag where the loop breaks and test it after the loop",
+                problems,
+            )
+
+
 def lint_loops(src: Source, a: Int, b: Int, is_async: Bool, mut problems: Int):
     """E4, E6 and E7, over the function whose body is lines [a, b)."""
     for i in range(a, b):
@@ -659,6 +681,7 @@ def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
         lint_loops(src, i + 1, end, is_async_def(t), problems)
         if def_name(t) == "__next__":
             lint_next(src, i + 1, end, problems)
+        lint_for_else(src, i + 1, end, problems)
         lint_addresses(src, i + 1, end, problems)
 
 
@@ -679,7 +702,7 @@ def main() raises:
     while i < len(args):
         var arg = String(args[i])
         if arg == "-h" or arg == "--help":
-            print("usage: lint [PATH...]   (E1-E8: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
+            print("usage: lint [PATH...]   (E1-E9: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
             return
         roots.append(arg^)
         i += 1
