@@ -17,7 +17,7 @@ aws-lc = "==5.12.0"
 [tasks]
 check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
-lint = { cmd = "sh scripts/lint.sh", description = "What Mojo 1.2 gets wrong without saying so (tools/lint.mojo, E1-E6: an await in a for, an awaited helper that isn't inlined, two values out of a suspending loop, an address at a value's last use, a loop's condition on a field of what its body replaces), over the repository or the paths given; then the lint's own cases" }
+lint = { cmd = "sh scripts/lint.sh", description = "What Mojo 1.2 gets wrong without saying so (tools/lint.mojo, E1-E8: an await in a for, an awaited helper that isn't inlined, two values out of a suspending loop, an address at a value's last use, a loop's condition on a field of what its body replaces, work before a counting loop's exit test, an iterator that stops on equality), over the repository or the paths given; then the lint's own cases" }
 probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
 hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", description = "Check mojo_http/h2/tables.mojo and the HPACK test vectors against RFC 7541's text" }
 qpack-table = { cmd = "python3 scripts/gen-qpack-table.py --check", description = "Check mojo_http/h3/tables.mojo against RFC 9204's text" }

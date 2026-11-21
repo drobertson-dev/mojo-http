@@ -28,13 +28,23 @@
 #       is destroyed twice an iteration (rule 9), and if the replacement
 #       comes from an `__await` the compiler never finishes (rule 13).
 #       Read the field into a local first.
+#   E7  A `while True:` that does something and then leaves by one `break`
+#       under a `<` or `>` test of a counter it steps (`send()`, `if tries
+#       > 3: break`, `tries += 1`): Mojo 1.2 counts such a loop and tests
+#       first, so what comes before the test runs one time fewer (rule
+#       14). Test with `>=` or `<=`, or put the test first.
+#   E8  An iterator whose `__next__` stops on `==` (`if self.at ==
+#       self.end: raise StopIteration()`): Mojo 1.2 takes it for a range
+#       and stops its loop as soon as the counter is not below the end,
+#       which an end below zero or a step that passes the end makes too
+#       early (rule 15). Stop with `>=`.
 #
 # With no PATH: this repository's source directories if run in it, else the
 # current directory. Directories are searched for `.mojo` files (not hidden
 # ones, nor `crashers`, `build`).
 #
 # It reads lines and indentation, not Mojo: it can be fooled by multi-line
-# strings and statements, and it doesn't know types, so E3 to E6 are
+# strings and statements, and it doesn't know types, so E3 to E8 are
 # judgements by name. A line that is right as it stands is silenced with a
 # trailing `# lint: ok`. Both spellings of the keywords are recognised:
 # `__async`/`__await` and the bare `async`/`await` that 1.2 still takes.
@@ -331,13 +341,165 @@ def read_later(src: Source, name: String, loop: Int, start: Int, stop: Int) -> B
     return False
 
 
+def path_starting_at(s: String, start: Int) -> String:
+    """The name at `start` with the fields after it (`box.left`)."""
+    var b = s.as_bytes()
+    var i = start
+    while i < len(b) and (is_ident(b[i]) or (b[i] == 46 and i + 1 < len(b) and is_ident(b[i + 1]))):
+        i += 1
+    return String(s[byte=start:i])
+
+
+def strict_test(t: String, mut left: String, mut right: String) -> Bool:
+    """Whether `t` is `if A < B:` or `if A > B:` and nothing more; the names
+    (with their fields) that A and B start with."""
+    if not (t.startswith("if ") and t.endswith(":")):
+        return False
+    var cond = String(t[byte = 3 : t.byte_length() - 1])
+    if cond.find(" and ") != -1 or cond.find(" or ") != -1 or cond.find("not ") != -1:
+        return False
+    var b = cond.as_bytes()
+    var at = -1
+    for k in range(len(b)):
+        if b[k] != 60 and b[k] != 62 and b[k] != 61 and b[k] != 33:
+            continue
+        # One `<` or `>` standing alone: `<=`, `>=`, `==`, `!=`, `<<`, `>>`
+        # and `->` are something else.
+        if at != -1 or b[k] == 61 or b[k] == 33:
+            return False
+        if k + 1 < len(b) and (b[k + 1] == 61 or b[k + 1] == 60 or b[k + 1] == 62):
+            return False
+        if k > 0 and b[k - 1] == 45:
+            return False
+        at = k
+    if at == -1:
+        return False
+    left = path_starting_at(String(cond[byte=0:at].strip()), 0)
+    right = path_starting_at(String(cond[byte = at + 1 :].strip()), 0)
+    return True
+
+
+def steps_itself(src: Source, name: String, a: Int, b: Int) -> Bool:
+    """Whether lines [a, b) step `name` (a variable, or a field of one) from
+    its own value (`name += 1`, `name = name - 1`) and none of them declares
+    the variable."""
+    var n = name.byte_length()
+    if n == 0:
+        return False
+    var owner = ident_starting_at(name, 0)
+    var stepped = False
+    for j in range(a, b):
+        if src.blank[j]:
+            continue
+        ref t = src.text[j]
+        if declared_name(t) == owner:
+            return False
+        if not t.startswith(name):
+            continue
+        var rest = String(t[byte=n:].strip())
+        if rest.startswith("+=") or rest.startswith("-="):
+            stepped = True
+        elif rest.startswith("=") and not rest.startswith("==") and t.find(name, n) != -1:
+            stepped = True
+    return stepped
+
+
+def lint_exit_test(src: Source, i: Int, end: Int, mut problems: Int):
+    """E7, over the `while True:` on line `i`, whose block is lines
+    (i, end)."""
+    var level = -1
+    var at_break = -1
+    var j = i + 1
+    while j < end:
+        if src.blank[j]:
+            j += 1
+            continue
+        if level < 0:
+            level = src.ind[j]
+        ref t = src.text[j]
+        if (t.startswith("while ") or t.startswith("for ")) and t.endswith(":"):
+            # An inner loop's `break` and `continue` are its own.
+            j = min(src.block_end(j), end)
+            continue
+        if t == "continue" or (t == "break" and at_break != -1):
+            return
+        if t == "break":
+            at_break = j
+        j += 1
+    if at_break == -1:
+        return
+    # The line the break is under: an `if` of the loop's body, or its `else`.
+    var p = at_break - 1
+    while p > i and (src.blank[p] or src.ind[p] >= src.ind[at_break]):
+        p -= 1
+    if p <= i or src.ind[p] != level:
+        return
+    var test = p
+    if src.text[p] == "else:":
+        test = p - 1
+        while test > i and (src.blank[test] or src.ind[test] > level):
+            test -= 1
+    var left = String()
+    var right = String()
+    if test <= i or src.quiet[test] or not strict_test(src.text[test], left, right):
+        return
+    # Something of the body comes before the test.
+    var first = i + 1
+    while first < test and src.blank[first]:
+        first += 1
+    if first == test:
+        return
+    var counter: String
+    if steps_itself(src, left, i + 1, end):
+        counter = left.copy()
+    elif steps_itself(src, right, i + 1, end):
+        counter = right.copy()
+    else:
+        return
+    ref line = src.text[test]
+    report(
+        src,
+        test,
+        String(
+            "E7 what this loop runs before `",
+            line[byte = 0 : line.byte_length() - 1],
+            "` runs one time fewer on Mojo 1.2, which counts the loop by `",
+            counter,
+            "` and tests first: test with `>=` or `<=`, or put the test first",
+        ),
+        problems,
+    )
+
+
+def lint_next(src: Source, a: Int, b: Int, mut problems: Int):
+    """E8, over the `__next__` whose body is lines [a, b)."""
+    for i in range(a, b):
+        ref t = src.text[i]
+        if src.blank[i] or src.quiet[i] or not (t.startswith("if ") and t.endswith(":")):
+            continue
+        if t.find(" == ") == -1 or t.find(" and ") != -1 or t.find(" or ") != -1:
+            continue
+        var j = i + 1
+        while j < b and src.blank[j]:
+            j += 1
+        if j < b and src.ind[j] > src.ind[i] and src.text[j].startswith("raise StopIteration"):
+            report(
+                src,
+                i,
+                "E8 an iterator that stops on `==` is taken for a range on Mojo 1.2, which stops its loop as soon as the counter is not below the end: stop with `>=`",
+                problems,
+            )
+
+
 def lint_loops(src: Source, a: Int, b: Int, is_async: Bool, mut problems: Int):
-    """E4 and E6, over the function whose body is lines [a, b)."""
+    """E4, E6 and E7, over the function whose body is lines [a, b)."""
     for i in range(a, b):
         ref t = src.text[i]
         if src.blank[i] or not (t.startswith("while ") and t.endswith(":")):
             continue
         var end = min(src.block_end(i), b)
+        if t == "while True:" or t == "while 1:":
+            lint_exit_test(src, i, end, problems)
         # E6: a field of NAME in the condition, NAME replaced in the body.
         if not src.quiet[i]:
             var cb = t.as_bytes()
@@ -495,6 +657,8 @@ def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
             continue
         var end = src.block_end(i)
         lint_loops(src, i + 1, end, is_async_def(t), problems)
+        if def_name(t) == "__next__":
+            lint_next(src, i + 1, end, problems)
         lint_addresses(src, i + 1, end, problems)
 
 
@@ -515,7 +679,7 @@ def main() raises:
     while i < len(args):
         var arg = String(args[i])
         if arg == "-h" or arg == "--help":
-            print("usage: lint [PATH...]   (E1-E6: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
+            print("usage: lint [PATH...]   (E1-E8: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
             return
         roots.append(arg^)
         i += 1

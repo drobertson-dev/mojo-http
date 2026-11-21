@@ -23,13 +23,15 @@ finish building, and those are what the lint reports
 | E4 | two or more values changed in a `while` loop that awaits and read after it | 7 |
 | E5 | a local's address taken where the local is last mentioned, when the address outlives the statement or is the value's own | 8 |
 | E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 |
+| E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 |
+| E8 | an iterator whose `__next__` stops on `==` | 15 |
 
-It reads lines and indentation, not types, so E3 to E6 are judgements by
+It reads lines and indentation, not types, so E3 to E8 are judgements by
 name (E3 takes a call through a dot for a method and a bare one for a
 function, so a handler named `get` says nothing about `redis.get`): a
 line that is right as it stands is silenced with `# lint: ok`. On
 the probes it reports the shapes they were written to show (p01 to p04,
-p08, p14, p17). An application that writes only synchronous handlers, or
+p08, p14, p17, p23, p25). An application that writes only synchronous handlers, or
 `mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
 7 at all.
 
@@ -166,7 +168,8 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    changes a struct of plain values (`mut self`, a `mut` argument) hands
    every field back as a result of its own, and those kept across a later
    suspension get the first one's slot (the same `'pop.store'` failure:
-   a message of three `Int`s parsed, then read after an `__await`). Keep
+   a message of three `Int`s parsed, then read after an `__await`; crasher
+   c15, which the patched toolchain builds). Keep
    such a struct on the heap and hold its address, as the handlers
    `tools/proto_to_mojo.py` generates do, or do the reading in a
    `@no_inline` helper. (A loop's counter reassigned under an `if` whose
@@ -189,6 +192,43 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
 
    An awaitable that returns an `Int` (`stream.next()`, `call.recv()`)
    has no such trouble. The lint reports the shape (E6).
+
+14. Nothing with an effect before a counting loop's exit test (found
+   2026-11-21; synchronous code, probe p23). In a `while True:` whose only
+   `break` is under a `<` or `>` test of a counter the loop steps,
+
+       while True:
+           link.send(probe)
+           if tries > 3:
+               break
+           tries += 1
+
+   what comes before the test runs one time fewer than written: five sends
+   become four, with no diagnostic, at any optimization level. The compiler
+   turns such a loop into a counted loop, which tests first, and the work
+   of the pass that leaves goes with the change. The counter may be a
+   variable, a field or a tuple's element, may count down, and the test may
+   be written `if i < n: ... else: break`; a `return` elsewhere in the loop
+   changes nothing. A test with `>=`, `<=`, `==` or `not (a < b)`, a second
+   `break`, or a `continue` leaves the loop as written: so test with `>=` or
+   `<=`, or put the test first. The same pass fails the build when the test
+   sits inside another `if` (probe p24: "'sccp' can only be run on
+   operations with all single block regions"), and under `--sanitize
+   address` when a value destroyed at the loop's exit reads the counter
+   (upstream report 10), and the compiler crashes on a counting loop whose
+   step is a constant zero (crasher c16). Upstream report 11 has the cause.
+   The lint reports the shape (E7).
+
+15. An iterator's `__next__` stops with `>=`, not `==` (found 2026-11-21;
+   synchronous code, probe p25). An iterator written as the standard range
+   is, a counter from 0 and `if curr == self.end: raise StopIteration()`,
+   is taken for a range, and its loop rewritten to stop when the counter is
+   not below the end. `range` clamps its end at 0 and counts by one; an
+   iterator that doesn't (an end below 0, a step of two that passes its end)
+   then stops where the program as written goes on: `for _ in UpTo(-3)` makes
+   no pass at all. No diagnostic. With `>=` in `__next__` the loop is left
+   as written. This code base has no iterator of its own. The lint reports
+   the shape (E8).
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
@@ -213,15 +253,17 @@ Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
 Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
 Rule 12 is fixed by its patch 0005, in its series since the first build.
 
-On linux-64 (the same recipe, 34 patches and the Linux one, built and
-validated on the WSL machine on 2026-11-20): 81 of 81 test files build and
-pass; every probe gives the right answer, p16 and p21 included; all 14
-crashers build, and the 13 whose output is fixed print it (`probes/run.sh`
-checks). So rule 13 (c14, the build that never ends) and c13 are fixed
-there too. Not fixed: upstream report 10 (`while len(list) > 0:` around
-`list.pop(i)` under `--sanitize address`), which fails as on the release.
-Not known: rule 12's half without `raises`, which has no reduction of its
-own yet (the generated handlers avoid it).
+On linux-64 (the same recipe, 35 patches and the Linux one, built and
+validated on the WSL machine on 2026-11-21): 84 of 84 test files build and
+pass; every probe gives the right answer, p16, p21 and p23 to p25
+included; all 16 crashers build, and the 15 whose output is fixed print it
+(`probes/run.sh` checks). So rule 13 (c14, the build that never ends) and
+c13 are fixed there too. Rules 14 and 15 are fixed by patch 0035 (this
+project's first), and with them upstream report 10 (`while len(list) > 0:`
+around `list.pop(i)` under `--sanitize address`) and the zero-step crash
+(c16): one pass, upstream report 11. Rule 12's half without `raises` has
+its reduction now (c15) and builds there; the patches before 0035 already
+fixed it.
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.

@@ -1,0 +1,241 @@
+# [BUG] A `while True:` loop that counts loses what it runs before its exit test on the last pass
+
+Suggested labels: `mojo`, `compiler`.
+
+### Bug description
+
+### Actual behavior
+
+This program prints `sends: 4 tries: 4`:
+
+```mojo
+def main():
+    var sent = List[Int]()
+    var tries = 0
+    while True:
+        sent.append(tries)
+        if tries > 3:
+            break
+        tries += 1
+    print("sends:", len(sent), "tries:", tries)
+```
+
+The loop appends on every pass, the pass that leaves included: `tries` is
+0, 1, 2, 3 and then 4, so five appends. Four are made. There is no
+diagnostic, and the optimization level makes no difference. `tries` itself
+is right after the loop.
+
+The same happens with the test written the other way round (`if i < n: pass`
+/ `else: break`), with a count that goes down (`if left < 1: break`,
+`left -= 1`), with the counter a field of a small struct or a tuple, and with
+a `return` elsewhere in the loop. It does not happen with `>=`, `<=`, `==`
+or `not (a < b)` in the test, with a second `break`, or with a `continue`.
+
+A second symptom of the same cause: when the one exit test sits inside
+another `if`, the build fails.
+
+```mojo
+@no_inline
+def run(limit: Int, gate: Int) -> Int:
+    var i = 0
+    var work = 0
+    while True:
+        if work >= gate:
+            if i < limit:
+                pass
+            else:
+                break
+        work += 1
+        i += 1
+    return work
+```
+
+```
+error: 'sccp' can only be run on operations with all single block regions
+            if i < limit:
+            ^
+note: see current operation:
+"hlcf.if"(%3) ({
+  "hlcf.yield"() : () -> ()
+}, {
+}) : (!kgen.scalar<bool>) -> ()
+```
+
+A third is [report 10](10-asan-while-len-pop.md) (`while len(list) > 0:`
+around `list.pop(i)` under `--sanitize address`).
+
+A fourth: an iterator written as the standard range is, without range's
+clamp. `__next__` raises `StopIteration` when the counter equals the end;
+the loop over it stops as soon as the counter is not below the end.
+
+```mojo
+struct UpTo(ImplicitlyCopyable, Iterable, Iterator, TrivialRegisterPassable):
+    comptime IteratorType[
+        iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
+    ]: Iterator = Self
+    comptime Element = Int
+    var curr: Int
+    var end: Int
+
+    @inline(.always)
+    def __init__(out self, end: Int):
+        self.curr = 0
+        self.end = end
+
+    @inline(.always)
+    def __iter__(ref self) -> Self.IteratorType[origin_of(self)]:
+        return self
+
+    @inline(.always)
+    def __next__(mut self) raises StopIteration -> Int:
+        var curr = self.curr
+        if curr == self.end:
+            raise StopIteration()
+        self.curr = curr + 1
+        return curr
+
+
+@no_inline
+def passes(end: Int) -> Int:
+    var count = 0
+    for _ in UpTo(end):
+        count += 1
+        if count >= 10:
+            break
+    return count
+```
+
+`passes(-3)` returns 0; the counter never equals -3 in ten passes, so it
+should return 10. The same iterator counting by two returns 3 for an end of
+5 (0, 2, 4, then 6 is "not below").
+
+A fifth: a counting loop whose step is a constant zero crashes the compiler
+(a segmentation fault, no message of its own).
+
+```mojo
+def passes() -> Int:
+    var seen = List[Int]()
+    var i = 5
+    var step = 0
+    while i < 3:
+        seen.append(i)
+        i += step
+    return len(seen)
+```
+
+### Expected behavior
+
+Five appends; the second program builds and `run(3, 10)` returns 10;
+`passes(-3)` returns 10; the last program builds and its `passes()` returns
+0.
+
+### Cause
+
+`RaiseForLoops` (`Mojo/lib/Transforms/RaiseForLoops.cpp`) turns an
+`hlcf.loop` with one `hlcf.break` and one `hlcf.continue` into an `hlcf.for`
+when the break is under an `hlcf.if` on a `<` or `>` compare of a loop
+argument that the continue steps by an invariant. `LowerLoops` later puts the
+for-loop's bound test at the top of its body. Four things the pass does not
+check:
+
+1. **What the loop has before its exit test.** Every op of the body other
+   than the exit `if` is moved into the for-loop's body, so an op that stood
+   before the test now runs only on the passes that stay. An op with an
+   effect (the append above) loses its last run.
+2. **Where the exit test is.** The break's parent `if` is taken for the
+   loop's exit test wherever it is. Under another op it is not reached on
+   every pass; the pass then moves the outer op into the for-loop and inlines
+   the break's block after it, leaving the inner `if` with an empty region.
+3. **Uses nested in the break branch.** `hasComplexExitLogic` rejects a
+   break branch whose ops use a value of the loop, but looks at each op's own
+   operands only. An op with regions (an `hlcf.if` from an inlined
+   destructor) can use the loop's arguments inside them; the branch is moved
+   after the loop and those uses are left pointing into it. That is report
+   10: with the sanitizer on, `List.__deinit__` annotates its buffer with the
+   length the loop counts down, under `if capacity > 0`.
+4. **What the break carries, and what the step is taken from.** Any
+   `BlockArgument` among the break's operands is taken for an argument of
+   this loop (an argument of the function or of an enclosing loop has a
+   number too); and the step is read from `add(x, c)` for any block argument
+   `x`, not only the tested one. Both were confirmed with hand-written IR
+   through `kgen-opt -raise-for-loops`; neither was reached from Mojo source.
+
+The range-for rewrite in the same file (`normalizeRangeForIdiom`) replaces
+the iterator's `counter == n` guard with `counter < n`. That is the same
+only for a counter that starts at 0 (checked), goes up by one (not checked:
+any `pop.add` on the counter is taken) and an `n` that is not negative (not
+checked: `range` clamps its end with `max(end, 0)`, another iterator need
+not). That is the fourth symptom. The rewrite runs before the pass looks at
+how many exits the loop has, so the loop need not be one it would raise. It
+also erases the `lit.try` it matches, with whatever else is in it: an op
+with an effect in the except region, in the guard's other branch or after
+the guard goes too, and a leading op's nested use of a loop value is missed
+as in (3). Those were confirmed with hand-written IR; the shapes the front
+end makes for `range` today have nothing there.
+
+`ForOp::getTripCount` (`Mojo/lib/HLCFDialect/HLCFOps.cpp`), which
+`LoopUnrolling` asks for every for-loop, divides the distance between the
+bounds by the step without looking at which way the loop's test points: a
+step of zero divides by zero (the fifth symptom), and a loop whose test
+fails at once but whose step goes away from the bound is counted as one
+pass and unrolled into one.
+
+`LoopUnrolling::unrollForLoopN` (`Mojo/lib/Transforms/LoopUnrolling.cpp`),
+unrolling by a factor, gives the unrolled loop the original's test against
+the value its tail starts at. For a loop that runs up to and including its
+bound (`sle`, `sge`: what the raise pass makes of a break in the `then`
+branch) that is one unrolled pass too many: four passes unrolled by two
+call the body six times. `@unroll_factor_inclusive_cmp` in
+`Mojo/test/kgen/transforms/loop-unrolling.mlir` has that output as its
+expectation.
+
+More of the same kind, each confirmed with hand-written IR through
+`kgen-opt` and not reached from Mojo source:
+
+- an exit `if` that yields a value the body uses is erased with the loop
+  while still in use;
+- an exit `if` whose other branch returns, or jumps to an enclosing loop, is
+  raised as if that branch only yielded, and the other way out is dropped;
+- a break that carries the loop's arguments out of their order gets its
+  results back in argument order, and one that carries the same argument
+  twice gets a for-loop one result short;
+- a body that ends with an enclosing loop's continue has that continue
+  turned into the for-loop's yield;
+- in the range-for rewrite: a guard whose other branch returns, a raise
+  that is for a `lit.try` around the loop, a counter whose next value is
+  not the increment (another continue, another select), a break carrying a
+  value the body defines, an increment standing after the `lit.try`, and a
+  guard compare inside the `lit.try` (erased twice: a use after free).
+
+A fix is in this project's patched toolchain. The pass raises a loop only
+when it is a counted loop in the form the for-loop has (the exit test an
+operation of the body with nothing that has an effect before it, its other
+branch only yielding, the step the tested variable's own, the body ending
+with the loop's own continue); a loop that is not stays `hlcf.loop`, which
+is what `LowerLoops` would have turned the for-loop back into. Where the
+loop is such a loop and the pass lost track of something, it now keeps
+track: results in the break's order, a value from outside the loop as the
+result it is, the exit test's yielded values forwarded. The range-for
+rewrite applies to what is provably a range. The trip count reads the
+test's direction, and a loop unrolled by a factor stops before its tail's
+first value. One limit stays as designed: a loop whose exit path reads
+the loop's own values is not raised (the existing check now looks inside
+nested regions). There is a case for each of the above in
+`Mojo/test/kgen/transforms/raise-for-loops.mlir` and `loop-unrolling.mlir`.
+
+### Steps to reproduce
+
+```sh
+mojo run docs/upstream-reports/repros/loop_exit_effect.mojo
+mojo run docs/upstream-reports/repros/loop_nested_exit_test.mojo
+mojo run docs/upstream-reports/repros/iterator_stops_on_equal.mojo
+mojo run docs/upstream-reports/repros/loop_step_zero.mojo
+```
+
+### System information
+
+- Mojo 1.2.0 (the release this project is pinned to), linux-64 (x86-64,
+  Ubuntu under WSL2). The pass is not specific to a platform.
+
+Found on 2026-11-21 while tracing report 10 to its pass: the loop above is
+the first shape tried after reading how the for-loop is lowered.

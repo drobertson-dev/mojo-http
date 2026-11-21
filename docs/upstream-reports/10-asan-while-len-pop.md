@@ -42,6 +42,24 @@ Two neighbours of the program build with the sanitizer:
 
 The sanitizer build succeeds, as the plain build does.
 
+### Cause
+
+The `raise-for-loops` pass ([report 11](11-loop-loses-what-runs-before-its-exit-test.md)
+has the whole of it). The loop counts `len(want)` down, so the pass turns
+it into a counted loop and moves the loop's exit path after it. On that path
+is the list's destructor, inlined; with the sanitizer on it annotates the
+buffer with the list's length, under `if capacity > 0`. The pass checks the
+exit path's ops for uses of the loop's values, but not the ops nested under
+them, so that use is left behind, pointing at an argument of a loop that is
+no longer there. The verifier before LLVM lowering reports it. Without the
+sanitizer the destructor of a `List[Int]` reads no length, and the two
+neighbours that build don't count the list's own length down.
+
+The IR is already invalid when the elaboration pipeline ends (its passes
+run unverified in a release build): a second build against the same cache
+directory fails reading it back, "parsed use-list orders were invalid and
+could not be applied".
+
 ### Steps to reproduce
 
 ```sh

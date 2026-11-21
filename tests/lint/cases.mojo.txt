@@ -258,6 +258,208 @@ def e6_field_of_another(a: Thing, source: Source) -> Int:
     return 0
 
 
+# -------------------------------------------------------------------- E7
+
+
+def e7_retry(link: Link) -> Int:
+    var tries = 0
+    while True:
+        link.send()
+        if tries > 3:  # want: E7
+            break
+        tries += 1
+    return tries
+
+
+def e7_else_break(link: Link, n: Int):
+    var i = 0
+    while True:
+        link.send()
+        if i < n:  # want: E7
+            i += 1
+        else:
+            break
+
+
+def e7_counts_down(link: Link, n: Int):
+    var left = n
+    while True:
+        link.send()
+        if left < 1:  # want: E7
+            break
+        left = left - 1
+
+
+def e7_with_a_return(link: Link, n: Int) -> Int:
+    var i = 0
+    while True:
+        var got = link.send()
+        if n < i:  # want: E7
+            break
+        if got < 0:
+            return -1
+        i += 1
+    return i
+
+
+def e7_counter_in_a_field(link: Link) -> Int:
+    var state = State()
+    while True:
+        link.send()
+        if state.tries > 3:  # want: E7
+            break
+        state.tries += 1
+    return state.tries
+
+
+def e7_another_field_steps(link: Link) -> Int:
+    var state = State()
+    while True:
+        link.send()
+        if state.limit > 3:
+            break
+        state.tries += 1
+    return state.tries
+
+
+def e7_at_least(link: Link) -> Int:
+    var tries = 0
+    while True:
+        link.send()
+        if tries >= 3:
+            break
+        tries += 1
+    return tries
+
+
+def e7_test_first(link: Link) -> Int:
+    var tries = 0
+    while True:
+        if tries > 3:
+            break
+        link.send()
+        tries += 1
+    return tries
+
+
+def e7_value_of_this_pass(b: Bytes, at: Int) -> Int:
+    var pos = at
+    var v = 0
+    while True:
+        var c = digit(b, pos)
+        if c < 0:
+            break
+        v = v * 10 + c
+        pos += 1
+    return v
+
+
+def e7_two_ways_out(link: Link) -> Int:
+    var tries = 0
+    while True:
+        var got = link.send()
+        if tries > 3:
+            break
+        if got < 0:
+            break
+        tries += 1
+    return tries
+
+
+def e7_continues(link: Link) -> Int:
+    var tries = 0
+    while True:
+        var got = link.send()
+        if tries > 3:
+            break
+        tries += 1
+        if got < 0:
+            continue
+        link.note()
+    return tries
+
+
+def e7_two_tests(link: Link, n: Int) -> Int:
+    var tries = 0
+    while True:
+        link.send()
+        if tries > 3 and n > 0:
+            break
+        tries += 1
+    return tries
+
+
+def e7_inner_loop_breaks(link: Link) -> Int:
+    var tries = 0
+    while True:
+        link.send()
+        if tries > 3:  # want: E7
+            break
+        var k = 0
+        while k < 4:
+            if link.ready():
+                break
+            k += 1
+        tries += 1
+    return tries
+
+
+def e7_known_to_be_fine(link: Link) -> Int:
+    var tries = 0
+    while True:
+        link.poll()
+        if tries > 3:  # lint: ok
+            break
+        tries += 1
+    return tries
+
+
+# -------------------------------------------------------------------- E8
+
+
+struct E8UpTo(Iterator):
+    var at: Int
+    var end: Int
+
+    def __next__(mut self) raises StopIteration -> Int:
+        var at = self.at
+        if at == self.end:  # want: E8
+            raise StopIteration()
+        self.at = at + 1
+        return at
+
+
+struct E8AtLeast(Iterator):
+    var at: Int
+    var end: Int
+
+    def __next__(mut self) raises StopIteration -> Int:
+        var at = self.at
+        if at >= self.end:
+            raise StopIteration()
+        self.at = at + 1
+        return at
+
+
+struct E8Words(Iterator):
+    var at: Int
+    var text: String
+
+    def __next__(mut self) raises StopIteration -> Int:
+        if self.at == self.text.byte_length() or self.text.byte_length() == 0:
+            raise StopIteration()
+        if self.at == 3:
+            self.at += 1
+        self.at += 1
+        return self.at
+
+
+def e8_not_an_iterator(at: Int, end: Int) raises -> Int:
+    if at == end:
+        raise StopIteration()
+    return at + 1
+
+
 # ------------------------------------------------------------ not code
 
 
