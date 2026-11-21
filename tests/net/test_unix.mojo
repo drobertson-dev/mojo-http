@@ -1,12 +1,19 @@
 # Unix-domain listeners (host "unix:/absolute/path", port ignored): requests
 # over one, a peer without an address, and the socket file's life: a stale
-# one replaced, one in use an error, removed when the server stops.
+# one replaced, one in use an error, removed when the server stops. Servers
+# starting at once on one path: one has it. A stop leaves alone a socket
+# that isn't its own, and a lock file a crashed server left is reused.
 
+from std.atomic import Atomic, Ordering
 from std.ffi import c_int, external_call
+from std.memory.alloc import unsafe_alloc
 from std.os import remove
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, Request, Response
+from mojo_http.net.tcp import UNIX_LOCK_SUFFIX, bind_unix, unbind_unix
+from mojo_http.platform.fs import FileInfo, link_info
+from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.socket import (
     AF_UNIX,
     c_path,
@@ -16,6 +23,7 @@ from mojo_http.platform.socket import (
     sys_recv,
     sys_send,
     sys_socket,
+    sys_unlink,
     unix_address,
 )
 
@@ -130,6 +138,120 @@ def test_a_file_that_isnt_a_socket_is_left_alone() raises:
         remove(kept)
     assert_true(refused)
     assert_equal(still, "not a socket")
+
+
+comptime RACERS = 8
+
+
+struct _Race(Movable):
+    var ready: Atomic[Int]
+    var go: Atomic[Int]
+    var won: Atomic[Int]
+    var fds: List[Int]
+
+    def __init__(out self):
+        self.ready = Atomic[Int](0)
+        self.go = Atomic[Int](0)
+        self.won = Atomic[Int](0)
+        self.fds = List[Int](length=RACERS, fill=-1)
+
+
+def _racer(arg: Int):
+    var r = Pointer[_Race, MutUntrackedOrigin](unsafe_from_address=arg)
+    var me = r[].ready.fetch_add(1)
+    while r[].go.load[ordering=Ordering.ACQUIRE]() == 0:
+        pass
+    try:
+        r[].fds[me] = Int(bind_unix(PATH, 16))
+        _ = r[].won.fetch_add(1)
+    except:
+        pass
+
+
+@no_inline
+def stale_socket(path: StringSpan):
+    """A socket file nothing listens on: a server that died."""
+    _ = sys_unlink(path)
+    var addr = List[UInt8]()
+    var n = unix_address(path, addr)
+    var fd = sys_socket(AF_UNIX)
+    _ = sys_bind_unix(fd, addr, n)
+    _ = sys_close(fd)
+
+
+@no_inline
+def race_round() -> Int:
+    """Eight threads take the path at once, a stale socket there: how many
+    came away with a listener."""
+    stale_socket(PATH)
+    var p = unsafe_alloc[_Race](1)
+    p.unsafe_write(_Race())
+    var threads = List[Thread]()
+    for _ in range(RACERS):
+        threads.append(spawn_thread(_racer, Int(p)))
+    while p[].ready.load() < RACERS:
+        pass
+    p[].go.store[ordering=Ordering.RELEASE](1)
+    for t in threads:
+        t.join()
+    var won = p[].won.load()
+    for fd in p[].fds:
+        if fd >= 0:
+            _ = sys_close(c_int(fd))
+    unbind_unix(PATH)
+    p.unsafe_deinit_pointee()
+    return won
+
+
+def test_servers_starting_at_once_on_one_path() raises:
+    # Each one used to find nobody listening, remove the file and bind: most
+    # rounds ended with several, each sure the path was its own.
+    var other = 0
+    for _ in range(200):
+        if race_round() != 1:
+            other += 1
+    assert_equal(other, 0)
+    assert_false(exists(PATH))
+    assert_false(exists(PATH + UNIX_LOCK_SUFFIX))
+
+
+@no_inline
+def ino_of(path: StringSpan) -> Int:
+    var info = FileInfo(0, 0, 0, 0, 0, 0)
+    return info.ino if link_info(path, info) else -1
+
+
+def test_a_stop_leaves_a_socket_that_isnt_its_own() raises:
+    # The server's file is removed while it runs and something else binds a
+    # socket there: the server's stop removes nothing of it.
+    var server = HttpServer.start(ShowPeer(), "unix:" + PATH, 0, workers=1)
+    assert_true(exists(PATH + UNIX_LOCK_SUFFIX))
+    _ = sys_unlink(PATH)
+    stale_socket(PATH)
+    var theirs = ino_of(PATH)
+    server.stop()
+    _ = server.join()
+    var after = ino_of(PATH)
+    var lock_left = exists(PATH + UNIX_LOCK_SUFFIX)
+    _ = sys_unlink(PATH)
+    assert_true(theirs > 0)
+    assert_equal(after, theirs)
+    assert_false(lock_left)
+
+
+def test_a_lock_file_left_by_a_crash_is_reused() raises:
+    # A server that died left its lock file (nothing holds it now) and its
+    # socket file: the next one starts, and both go at its stop.
+    with open(PATH + UNIX_LOCK_SUFFIX, "w") as f:
+        f.write("")
+    stale_socket(PATH)
+    var server = HttpServer.start(ShowPeer(), "unix:" + PATH, 0, workers=1)
+    var resp = fetch(PATH)
+    server.stop()
+    _ = server.join()
+    assert_true(resp.startswith("HTTP/1.1 200 "), resp)
+    assert_false(exists(PATH))
+    assert_false(exists(PATH + UNIX_LOCK_SUFFIX))
 
 
 def test_relative_path_refused() raises:

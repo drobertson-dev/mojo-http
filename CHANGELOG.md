@@ -14,6 +14,14 @@ Fixes from the review of 0.0.2 (four findings, all in 0.0.2's own fixes).
 - **`probes/run.sh` and the candidate lane** fail on a probe that doesn't
   build or run, and on a crasher that builds and then fails; the two probes
   the stock compiler doesn't run say so in their files.
+- **Unix-domain listeners: a race between servers on one path.** Each
+  checked that nobody listened, then removed the socket file and bound: two
+  starting at once on a stale file could both "win" (eight at once did in
+  344 of 400 rounds), one of them listening where nobody could reach it,
+  and a server bound but not yet listening could lose its file to a second.
+  The path is now held by an `flock` on `PATH.lock` from before the bind to
+  the stop (as PostgreSQL does beside its socket). And a stop removes the
+  socket file only if it is still the one it made. Found by Daybreak Blue.
 
 ## 0.0.2 (2026-11-20)
 

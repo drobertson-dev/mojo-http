@@ -36,7 +36,10 @@ options:
   The host is IPv4 or IPv6 (`::1`, brackets optional); `::` takes IPv4
   clients too, whose `client` is then their IPv4 address.
 - **`--uds PATH`:** a Unix-domain socket instead, as uvicorn's: mode 0666,
-  replacing a stale socket file, removed at the stop. The scope's
+  replacing a stale socket file, removed at the stop. While it serves,
+  the server holds `PATH.lock` beside it (an `flock`, removed at the stop
+  too), so a second server on the same path is refused even while the
+  first is still starting. The scope's
   `client` is None and its `server` `(PATH, None)`; proxy headers count
   from it only with `--forwarded-allow-ips '*'`, as in uvicorn. With
   `--workers N`, the supervisor binds it and every process shares it.

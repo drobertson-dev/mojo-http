@@ -19,12 +19,13 @@ EAGAIN, so data that is already there never goes through the scheduler, and
 the only value an awaitable keeps across its suspension is an Int status.
 """
 
-from std.ffi import c_int
+from std.atomic import Atomic, Ordering
+from std.ffi import _Global, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
-from std.os import getenv
+from std.os import abort, getenv
 from std.sys.info import CompilationTarget
 
-from mojo_http.platform.fs import FileInfo, S_IFSOCK, link_info
+from mojo_http.platform.fs import FileInfo, S_IFSOCK, close_file, file_info, link_info, open_lock_file, try_lock
 from mojo_http.platform.socket import (
     AF_INET,
     AF_INET6,
@@ -398,20 +399,121 @@ def unix_path(host: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
     return view[byte=0:0]
 
 
+# A Unix socket's path is held, for as long as a server has it, by an flock on
+# a file beside it (`PATH.lock`, as PostgreSQL keeps one beside its socket).
+# Without it, two servers starting at once on a path with a stale socket file
+# could each find nobody listening, and each remove the file and bind: both
+# then believed they had the path, and one listened where nobody could reach
+# it (a server bound but not yet listening refuses a connection too, so it
+# could lose its file the same way). The lock file is removed at the stop,
+# while still held; one a crashed server left holds nothing and is reused.
+comptime UNIX_LOCK_SUFFIX = ".lock"
+
+
+struct _UnixHeld(Movable):
+    """The Unix socket paths this process holds: each one's lock file's
+    descriptor, and the socket file's inode as bound (for `unbind_unix`)."""
+
+    var busy: Atomic[Int]
+    var paths: List[String]
+    var locks: List[Int]
+    var inos: List[Int]
+
+    def __init__(out self):
+        self.busy = Atomic[Int](0)
+        self.paths = List[String]()
+        self.locks = List[Int]()
+        self.inos = List[Int]()
+
+
+def _no_unix_held() -> _UnixHeld:
+    return _UnixHeld()
+
+
+@no_inline
+def _unix_held() -> Pointer[_UnixHeld, MutUntrackedOrigin]:
+    try:
+        return _Global["mojo_http.unix_held", _no_unix_held].get_or_create_ptr()
+    except:
+        abort("mojo_http: no room for the Unix socket table")
+
+
+def _held_enter(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
+    while True:
+        var expected = 0
+        if h[].busy.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+            return
+
+
+def _held_leave(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
+    h[].busy.store[ordering=Ordering.RELEASE](0)
+
+
+def _take_unix_lock(path: StringSpan, lock_path: StringSpan) raises -> Int:
+    """The lock on `path` (its lock file's descriptor), or an error if a
+    server holds it. A holder that stops removes the file it locked: one
+    opened just before that is locked in vain, so the file locked must
+    still be the one at `lock_path`."""
+    for _ in range(100):
+        var fd = open_lock_file(lock_path)
+        if fd < 0:
+            raise Error("couldn't open ", lock_path, " (errno ", errno(), ")")
+        if not try_lock(fd):
+            var e = errno()
+            close_file(fd)
+            if e == EAGAIN:
+                raise Error("a server is already listening on ", path, " (", lock_path, " is held)")
+            raise Error("couldn't lock ", lock_path, " (errno ", e, ")")
+        var mine = FileInfo(0, 0, 0, 0, 0, 0)
+        var there = FileInfo(0, 0, 0, 0, 0, 0)
+        if file_info(fd, mine) and link_info(lock_path, there) and mine.ino == there.ino:
+            return fd
+        close_file(fd)
+    raise Error("couldn't lock ", lock_path, ": it kept being replaced")
+
+
+def _release_unix_lock(lock_path: StringSpan, fd: Int):
+    _ = sys_unlink(lock_path)  # (held still: nobody locks it in between)
+    close_file(fd)
+
+
 @no_inline
 def bind_unix(path: StringSpan, backlog: Int) raises -> c_int:
     """A listening Unix-domain socket on `path`, an absolute path, mode 0666
     (as uvicorn's). A socket file nothing listens on any more is replaced;
     one in use is an error, and so is anything at `path` that isn't a
-    socket (a file, a directory, a link): it is left as it was. Blocking:
-    `_listen_socket` makes it nonblocking where it's used. The caller
-    removes the file when done (`unbind_unix`)."""
+    socket (a file, a directory, a link): it is left as it was. The path is
+    held (`PATH.lock`, above) until `unbind_unix`, which the caller calls
+    when done: a second server is refused even before the first listens.
+    Blocking: `_listen_socket` makes it nonblocking where it's used."""
     if not path.startswith("/"):
         raise Error("a Unix socket's path must be absolute: ", path)
     var addr = List[UInt8]()
     var n = unix_address(path, addr)
     if n < 0:
         raise Error("a Unix socket's path is too long: ", path)
+    var lock_path = String(path, UNIX_LOCK_SUFFIX)
+    var lock = _take_unix_lock(path, lock_path)
+    var fd: c_int
+    try:
+        fd = _bind_unix_held(path, addr, n, backlog)
+    except e:
+        _release_unix_lock(lock_path, lock)
+        raise e^
+    var made = FileInfo(0, 0, 0, 0, 0, 0)
+    var ino = made.ino if link_info(path, made) else -1
+    var h = _unix_held()
+    _held_enter(h)
+    h[].paths.append(String(path))
+    h[].locks.append(lock)
+    h[].inos.append(ino)
+    _held_leave(h)
+    return fd
+
+
+def _bind_unix_held(path: StringSpan, addr: List[UInt8], n: Int, backlog: Int) raises -> c_int:
+    """`bind_unix`'s work, with the path's lock held: no other server
+    taking it in the same way can be part way through starting."""
     var fd = sys_socket(AF_UNIX)
     if fd < 0:
         raise Error("socket() failed: errno ", errno())
@@ -452,8 +554,29 @@ def bind_unix(path: StringSpan, backlog: Int) raises -> c_int:
 
 
 def unbind_unix(path: StringSpan):
-    """Remove the socket file `bind_unix` made."""
-    _ = sys_unlink(path)
+    """Remove the socket file `bind_unix` made, and let go of the path. A
+    file there now that isn't the one it made (removed, and another bound
+    in its place by something that doesn't take the lock) is left alone.
+    Nothing, for a path this process doesn't hold."""
+    var h = _unix_held()
+    var lock = -1
+    var ino = -1
+    _held_enter(h)
+    for i in range(len(h[].paths)):
+        if h[].paths[i] == path:
+            lock = h[].locks[i]
+            ino = h[].inos[i]
+            _ = h[].paths.pop(i)
+            _ = h[].locks.pop(i)
+            _ = h[].inos.pop(i)
+            break
+    _held_leave(h)
+    if lock < 0:
+        return
+    var there = FileInfo(0, 0, 0, 0, 0, 0)
+    if link_info(path, there) and there.kind == S_IFSOCK and there.ino == ino:
+        _ = sys_unlink(path)
+    _release_unix_lock(String(path, UNIX_LOCK_SUFFIX), lock)
 
 
 @no_inline

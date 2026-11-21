@@ -15,6 +15,10 @@ from std.memory import unsafe_memcpy
 from std.sys.info import CompilationTarget, platform_map
 
 comptime _O_RDONLY = c_int(0)
+comptime _O_RDWR = c_int(2)
+comptime _O_CREAT = c_int(platform_map["O_CREAT", linux=0o100, macos=0x200]())
+comptime _LOCK_EX = c_int(2)
+comptime _LOCK_NB = c_int(4)
 comptime _O_CLOEXEC = c_int(platform_map["O_CLOEXEC", linux=0x80000, macos=0x1000000]())
 comptime _X86 = CompilationTarget.is_x86()
 comptime _STAT_SIZE = 144 if _X86 else platform_map["STAT_SIZE", linux=128, macos=144]()
@@ -157,6 +161,26 @@ def path_info(path: StringSpan, mut info: FileInfo) -> Bool:
     info = _info_at(Int(buf.unsafe_ptr()))
     _ = buf^  # alive while read (runtime finding R3)
     return True
+
+
+def open_lock_file(path: StringSpan) -> Int:
+    """Open `path` for a lock (`try_lock`), made if it isn't there (mode
+    0600, closed on exec): its fd, or -1."""
+    var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+    if not _put_cstr(path, Int(z.unsafe_ptr())):
+        return -1
+    var fd = external_call["open", c_int, num_fixed_args=2](
+        _bytes_at(Int(z.unsafe_ptr())), _O_RDWR | _O_CREAT | _O_CLOEXEC, c_int(0o600)
+    )
+    _ = z^
+    return Int(fd)
+
+
+def try_lock(fd: Int) -> Bool:
+    """flock(2), exclusive, without waiting: False if another open file
+    holds it (errno EWOULDBLOCK) or the call fails. The lock goes with the
+    last descriptor of that open file, or the process."""
+    return external_call["flock", c_int](c_int(fd), _LOCK_EX | _LOCK_NB) == 0
 
 
 def link_info(path: StringSpan, mut info: FileInfo) -> Bool:

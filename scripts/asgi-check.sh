@@ -152,6 +152,10 @@ launched_uds() { # label log-name path app app_dir launcher-option... -- checker
         echo "FAIL $label: the socket file is still there after the stop"
         failed=$((failed + 1))
     fi
+    if [ -e "$path.lock" ]; then
+        echo "FAIL $label: its lock file is still there after the stop"
+        failed=$((failed + 1))
+    fi
 }
 refused() { # label log-name env expected-message app app_dir launcher-option...: must not serve
     label=$1 name=$2 envs=$3 expect=$4 app=$5 dir=$6
