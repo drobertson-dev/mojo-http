@@ -11,8 +11,9 @@
 #
 # MOJO names the compiler (default `mojo`; `mojo-patched` for the patched
 # package), PACKAGE_SEAM=patched says which seam the packages must carry
-# (default: the stock one), and PACKAGE_LINT=0 leaves the lint out (the
-# patched package has none).
+# (default: the stock one), and PACKAGE_LINT names the lint (default
+# `mojo-http-lint`; `mojo-http-patched-lint` for the patched package, whose
+# lint must say that it lints for the patched toolchain).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ENV_PREFIX=${CONDA_PREFIX:-${PREFIX:?run in an environment with mojo}}
@@ -67,20 +68,18 @@ if [ "$("$CHECK/seam")" != "$WANT" ]; then
     exit 1
 fi
 echo "ok   consumer: the packages carry the ${PACKAGE_SEAM:-stock} seam ($WANT)"
-if [ "${PACKAGE_LINT:-1}" = 0 ]; then
-    rm -rf "$CHECK"
-    exit 0
-fi
 # The lint, as an application would run it on its own sources: beside an
 # import directory (PREFIX/lib/mojo -> PREFIX/bin), or on the PATH.
-LINT=mojo-http-lint
-if [ $# -gt 0 ] && [ -x "$1/../../bin/mojo-http-lint" ]; then
+LINT=${PACKAGE_LINT:-mojo-http-lint}
+if [ -z "${PACKAGE_LINT:-}" ] && [ $# -gt 0 ] && [ -x "$1/../../bin/mojo-http-lint" ]; then
     LINT=$1/../../bin/mojo-http-lint
 fi
-if "$LINT" "$CHECK/api_server.mojo" "$CHECK/outbound_app.mojo" >"$CHECK/lint.log" 2>&1 && grep -q "lint: ok" "$CHECK/lint.log"; then
-    echo "ok   consumer: mojo-http-lint over the two examples: nothing to report"
+SAYS="lint: ok"
+[ "${PACKAGE_SEAM:-stock}" = patched ] && SAYS="for the patched toolchain"
+if "$LINT" "$CHECK/api_server.mojo" "$CHECK/outbound_app.mojo" >"$CHECK/lint.log" 2>&1 && grep -q "lint: ok" "$CHECK/lint.log" && grep -q "$SAYS" "$CHECK/lint.log"; then
+    echo "ok   consumer: $(basename "$LINT") over the two examples: nothing to report ($(sed -n 's/^lint: ok (\(.*\))$/\1/p' "$CHECK/lint.log"))"
     rm -rf "$CHECK"
 else
-    echo "FAIL consumer: mojo-http-lint (see $CHECK/lint.log)"
+    echo "FAIL consumer: $(basename "$LINT") (see $CHECK/lint.log)"
     exit 1
 fi

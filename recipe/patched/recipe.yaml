@@ -29,6 +29,12 @@ build:
       MOJO_HTTP_COMMIT: ${{ env.get("MOJO_HTTP_COMMIT", default="unknown") }}
     content:
       - sh scripts/package.sh --patched --prefix "$PREFIX" --no-check
+  dynamic_linking:
+    # The lint is a program built by the patched compiler: the runtime
+    # library it loads is the toolchain's, under opt/, not one in the
+    # environment's lib/ (where rattler-build would point it).
+    rpaths:
+      - opt/mojo-http-toolchain/lib/
 
 requirements:
   build:
@@ -39,7 +45,7 @@ requirements:
 
 tests:
   - script:
-      - MOJO=mojo-patched PACKAGE_SEAM=patched PACKAGE_LINT=0 sh scripts/package-check.sh
+      - MOJO=mojo-patched PACKAGE_SEAM=patched PACKAGE_LINT=mojo-http-patched-lint sh scripts/package-check.sh
     files:
       source:
         - scripts/package-check.sh
@@ -55,6 +61,7 @@ about:
     mojo-http (HTTP/1.1, HTTP/2, TLS 1.3 and WebSockets, an outbound client,
     and mojo_http.api) precompiled by mojo-http-toolchain: Mojo 1.2.0 with
     this project's compiler patches, on which a connection awaits its
-    handlers itself. Build an application with `mojo-patched`.
+    handlers itself. Build an application with `mojo-patched`;
+    `mojo-http-patched-lint` reports what that compiler does not repair.
   license: Apache-2.0 WITH LLVM-exception
   license_file: LICENSE

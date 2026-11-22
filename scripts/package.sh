@@ -19,8 +19,10 @@
 # archive `pixi run toolchain-install` unpacked), into
 # PREFIX/opt/mojo-http-toolchain/lib/mojo: beside that compiler's standard
 # library, where the conda package of the toolchain has it, so the two
-# builds of the library can share an environment. No lint goes with it: the
-# lint reports what the stock compiler gets wrong.
+# builds of the library can share an environment. Its lint is
+# PREFIX/bin/mojo-http-patched-lint: the same lint built for the patched
+# toolchain, which by default reports only what that compiler does not
+# repair (tools/lint.mojo).
 #
 # Installed into an environment's lib/mojo, the packages import with no -I.
 # A consumer that serves TLS links AWS-LC's libcrypto, as the tests do:
@@ -101,13 +103,15 @@ for p in mojo_http mojo_http_toolchain http_client http_app; do
         exit 1
     }
 done
-if [ "$PATCHED" = 0 ]; then
-    mkdir -p "$BIN"
-    "$MOJO" build -I "$SRC" "$ROOT/tools/lint.mojo" -o "$BIN/mojo-http-lint" >"$WORK/lint.log" 2>&1 || {
-        echo "FAIL building mojo-http-lint (see $WORK/lint.log)"
-        exit 1
-    }
-fi
+# The lint, built for this toolchain (its seam says which, and that is the
+# lint's default): mojo-http-lint, or mojo-http-patched-lint beside it.
+LINT=mojo-http-lint
+[ "$PATCHED" = 1 ] && LINT=mojo-http-patched-lint
+mkdir -p "$BIN"
+"$MOJO" build -I "$SRC" "$ROOT/tools/lint.mojo" -o "$BIN/$LINT" >"$WORK/lint.log" 2>&1 || {
+    echo "FAIL building $LINT (see $WORK/lint.log)"
+    exit 1
+}
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
@@ -141,7 +145,7 @@ rm -rf "$WORK"
 
 if [ "$CHECK" = 1 ]; then
     if [ "$PATCHED" = 1 ]; then
-        MOJO="$MOJO" PACKAGE_SEAM=patched PACKAGE_LINT=0 sh "$ROOT/scripts/package-check.sh" "$LIB"
+        MOJO="$MOJO" PACKAGE_SEAM=patched PACKAGE_LINT="$BIN/$LINT" sh "$ROOT/scripts/package-check.sh" "$LIB"
     else
         MOJO="$MOJO" sh "$ROOT/scripts/package-check.sh" "$LIB"
     fi

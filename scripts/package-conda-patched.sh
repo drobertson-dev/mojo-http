@@ -39,11 +39,14 @@ case "$(uname -s)-$(uname -m)" in
     Linux-aarch64) SUBDIR=linux-aarch64 ;;
     *) echo "the patched build is packaged on Linux for now" >&2; exit 1 ;;
 esac
-# An earlier build of the same version goes first: rattler-build keeps the
-# index entry of a package it finds under the same file name, and the
-# channel would then describe a file that is no longer there.
+# An earlier build of the same version goes first, from the channel and
+# from rattler's package cache: rattler-build keeps the index entry of a
+# package it finds under the same file name (the channel would describe a
+# file that is no longer there), and may test the copy it unpacked before
+# (an old test, on new files).
 rm -f "build/conda/$SUBDIR/mojo-http-toolchain-$TOOLCHAIN_VERSION-r${TOOLCHAIN_RECIPE}_0.conda" \
     "build/conda/$SUBDIR"/mojo-http-patched-"$MOJO_HTTP_VERSION"-*.conda
+sh scripts/conda-cache-forget.sh "mojo-http-toolchain-$TOOLCHAIN_VERSION-r${TOOLCHAIN_RECIPE}_0" "mojo-http-patched-$MOJO_HTTP_VERSION-"
 echo "== mojo-http-toolchain $TOOLCHAIN_VERSION r${TOOLCHAIN_RECIPE}_0"
 rattler-build build --recipe recipe/toolchain/recipe.yaml --output-dir build/conda \
     -c conda-forge "$@"

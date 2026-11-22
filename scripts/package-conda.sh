@@ -21,8 +21,10 @@ case "$(uname -s)-$(uname -m)" in
 esac
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pixi.toml | head -1)
 # An earlier build of this version goes first, or the channel's index would
-# keep describing it (scripts/conda-channel-check.py).
+# keep describing it (scripts/conda-channel-check.py), and rattler's cache
+# might hand its unpacked copy to the test (scripts/conda-cache-forget.sh).
 rm -f "build/conda/$SUBDIR"/mojo-http-"$VERSION"-*.conda
+sh scripts/conda-cache-forget.sh "mojo-http-$VERSION-"
 rattler-build build --recipe recipe/recipe.yaml --output-dir build/conda \
     -c https://conda.modular.com/max -c conda-forge "$@"
 python3 scripts/conda-channel-check.py "build/conda/$SUBDIR"

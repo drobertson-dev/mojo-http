@@ -155,7 +155,7 @@ uploaded.
 | Package | |
 |---|---|
 | `mojo-http-toolchain` (`recipe/toolchain/`) | the pinned archive's tree under `opt/mojo-http-toolchain`, and `bin/mojo-patched`, a link to its launcher. Version: Mojo's with the pin's revision (`1.2.0.1`); the build string carries the recipe's hash. rattler-build is told to relocate nothing, and the package's test holds the installed files to the archive's own `SHA256SUMS` |
-| `mojo-http-patched` (`recipe/patched/`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, with the patched seam, in the toolchain's own `lib/mojo`, beside its standard library. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, and reads the seam back |
+| `mojo-http-patched` (`recipe/patched/`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, with the patched seam, in the toolchain's own `lib/mojo`, beside its standard library; and `mojo-http-patched-lint`. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, reads the seam back, and runs the lint |
 
 So a project gets the patched build with one dependency:
 
@@ -173,10 +173,14 @@ installed (their files are apart). The package states no `__glibc`
 requirement, as Modular's does not: pixi takes glibc 2.28 as the system's
 unless a project says otherwise, and the requirement would make `pixi add`
 fail for everyone; on a system that is too old the compiler says which
-library it misses. No lint goes with the patched package (the lint reports
-what the stock compiler gets wrong). The names (`mojo-http-toolchain`,
-`mojo-http-patched`, `mojo-patched`) and the version scheme are working
-ones: nothing has been published under them.
+library it misses. The patched package's lint is `mojo-http-patched-lint`:
+the lint built for the patched toolchain, which by default reports the
+one rule of ten that its compiler does not repair (`--toolchain stock`
+gives the rest, for code meant for both;
+[the envelope](../docs/ASYNC-ENVELOPE.md) has the table). The names
+(`mojo-http-toolchain`, `mojo-http-patched`, `mojo-patched`,
+`mojo-http-patched-lint`) and the version scheme are working ones:
+nothing has been published under them.
 
 ## What validation runs
 

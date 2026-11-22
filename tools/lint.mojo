@@ -4,6 +4,16 @@
 #
 #   mojo run -I . tools/lint.mojo [PATH...]       (pixi run lint)
 #   mojo-http-lint [PATH...]                      (the packaged binary)
+#   mojo-http-lint --toolchain patched [PATH...]  (what still applies there)
+#
+# Two toolchains build this code (docs/BUILDING.md), and the rules are not
+# the same for both. E1 to E4 and E6 to E10 are faults of the stock
+# compiler, which the patched toolchain's compiler has repaired: for code
+# that only it builds they say nothing, and `--toolchain patched` leaves
+# them out. E5 is the language's own rule and holds on both. The default is
+# the toolchain the lint was built for (the stock one for `pixi run lint`
+# and the package `mojo-http`; the patched one for `mojo-http-patched-lint`).
+# Code meant for both compilers is linted for the stock one.
 #
 #   E1  `__await` inside a `for` loop body: the loop's state is corrupted
 #       after the first resumption (rule 1). Use `while`.
@@ -22,7 +32,12 @@
 #       Int(x.unsafe_ptr())`, or one given to `spawn`) or is the value's
 #       own (`Int(Pointer(to=x))`): Mojo ends `x` there, so it is freed, or
 #       the stores that filled it are dropped, before the address is read
-#       (rule 8). Keep it alive after (`_ = x^`).
+#       (rule 8). Keep it alive after (`_ = x^`). On the stock compiler
+#       that is not enough for the value's own address given to a
+#       function that isn't inlined: the call is marked as one that
+#       cannot reach the caller's stack, and reads the value wrongly
+#       however long it lives (finding C16, `pixi run tail-scan`). Keep
+#       such a value in heap memory there.
 #   E6  A `while` whose condition reads a field of a value its body
 #       replaces (`while not chunk.done:` ... `chunk = next()`): the value
 #       is destroyed twice an iteration (rule 9), and if the replacement
@@ -74,6 +89,18 @@ from std.os.path import isdir
 from std.sys import argv, exit
 
 from mojo_http.platform.fs import list_dir
+from mojo_http_toolchain import TOOLCHAIN
+
+comptime RETIRED_BY_PATCHED = (
+    (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
+)
+"""The rules (bit n: E<n>) whose fault the patched toolchain's compiler has
+repaired. Each has probes that give the wrong answer, or don't build, on
+the stock release and are right on the patched toolchain, where
+`pixi run test-candidate` runs them: E1 p03; E2 and E3 p04, p08, c01,
+c02, c04, c10; E4 p14; E6 p17, c14; E7 p23, p24; E8 p25; E9 p26; E10 p27.
+E5 is not among them: a value ends where it is last mentioned on every
+compiler (p31)."""
 
 
 def is_ident(b: UInt8) -> Bool:
@@ -213,9 +240,12 @@ struct Source(Movable):
     var ind: List[Int]
     var blank: List[Bool]
     var quiet: List[Bool]
+    var retired: Int
+    """The rules not to report (bit n: E<n>), for the toolchain linted for."""
 
-    def __init__(out self, path: String) raises:
+    def __init__(out self, path: String, retired: Int = 0) raises:
         self.path = path.copy()
+        self.retired = retired
         self.code = List[String]()
         self.text = List[String]()
         self.ind = List[Int]()
@@ -298,7 +328,20 @@ def collect_defs(src: Source, mut defs: Dict[String, Int]) raises:
         inlined = False
 
 
+def rule_number(what: StringSpan) -> Int:
+    """The n of a message that starts `E<n> `."""
+    var bytes = what.as_bytes()
+    var n = 0
+    var k = 1
+    while k < len(bytes) and bytes[k] >= 48 and bytes[k] <= 57:
+        n = n * 10 + Int(bytes[k]) - 48
+        k += 1
+    return n
+
+
 def report(src: Source, i: Int, what: StringSpan, mut problems: Int):
+    if (src.retired >> rule_number(what)) & 1 != 0:
+        return  # repaired in the compiler linted for
     print(src.path, ":", i + 1, ": ", what, sep="")
     problems += 1
 
@@ -946,17 +989,15 @@ def lint_addresses(src: Source, a: Int, b: Int, mut problems: Int):
                     later = True
                     break
             if not later:
-                report(
-                    src,
-                    j,
-                    String("E5 the address of `", name, "` is taken where it is last mentioned: keep it alive after (`_ = ", name, "^`)"),
-                    problems,
-                )
+                var what = String("E5 the address of `", name, "` is taken where it is last mentioned: keep it alive after (`_ = ", name, "^`)")
+                if of_value and src.retired == 0:
+                    what += "; on the stock compiler, if a function that isn't inlined reads it there, keep it in heap memory (finding C16)"
+                report(src, j, what, problems)
                 break
 
 
-def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
-    var src = Source(path)
+def lint_file(path: String, defs: Dict[String, Int], retired: Int, mut problems: Int) raises:
+    var src = Source(path, retired)
     lint_for_and_no_inline(src, problems)
     lint_awaited(src, defs, problems)
     var consts = file_constants(src)
@@ -994,14 +1035,32 @@ def walk(path: String, mut files: List[String]) raises:
 def main() raises:
     var args = argv()
     var roots = List[String]()
+    var toolchain = String(TOOLCHAIN)
     var i = 1
     while i < len(args):
         var arg = String(args[i])
         if arg == "-h" or arg == "--help":
-            print("usage: lint [PATH...]   (E1-E10: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
+            print(
+                "usage: lint [--toolchain stock|patched] [PATH...]   (E1-E10: see docs/ASYNC-ENVELOPE.md;"
+                " `# lint: ok` silences a line; the default toolchain here: ",
+                TOOLCHAIN,
+                ")",
+                sep="",
+            )
             return
-        roots.append(arg^)
-        i += 1
+        if arg == "--toolchain" and i + 1 < len(args):
+            toolchain = String(args[i + 1])
+            i += 2
+        elif arg.startswith("--toolchain="):
+            toolchain = String(arg[byte=12:])
+            i += 1
+        else:
+            roots.append(arg^)
+            i += 1
+    if toolchain != "stock" and toolchain != "patched":
+        print("lint: --toolchain is `stock` or `patched`, not `", toolchain, "`", sep="")
+        exit(2)
+    var retired = RETIRED_BY_PATCHED if toolchain == "patched" else 0
     if len(roots) == 0:
         if isdir("mojo_http") and isdir("tests"):
             roots = ["mojo_http", "http_app", "http_client", "tests", "bench", "examples", "tools"]
@@ -1019,8 +1078,11 @@ def main() raises:
         collect_defs(Source(f), defs)
     var problems = 0
     for f in files:
-        lint_file(f, defs, problems)
+        lint_file(f, defs, retired, problems)
     if problems > 0:
         print(problems, "problem(s) in", len(files), "file(s)")
         exit(1)
-    print("lint: ok (", len(files), " files)", sep="")
+    if toolchain == "patched":
+        print("lint: ok (", len(files), " files; for the patched toolchain: E5, the one rule its compiler does not retire)", sep="")
+    else:
+        print("lint: ok (", len(files), " files)", sep="")

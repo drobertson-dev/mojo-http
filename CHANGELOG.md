@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **An encrypted private key is refused without asking for its
+  passphrase.** `PrivateKey` gave the TLS library neither a passphrase nor
+  a callback, and the library then asks for one itself: `Enter PEM pass
+  phrase:` on the terminal, or a read of standard input, which waits for
+  as long as that stays open. A server given an encrypted key from a
+  shell, or with a pipe for its input, sat there instead of failing. The
+  loader now gives the empty passphrase outright, which opens no encrypted
+  key, and says in the error that the key is encrypted and how to decrypt
+  it. Found when a full test run happened to have a pipe for its input and
+  one test waited 159 seconds at the prompt; with an empty input, as every
+  run before had, the read ends at once and the test passed. The new test
+  gives the loader a pipe nobody writes to and requires the refusal at
+  once: without the fix it fails every time.
 - **A rearmed notice could lose a post: fixed.** A notice that its waiter
   rearms for each next post (`rearm_notice`: the ASGI bridge's streams, the
   hub's subscriptions) rests on two sides that each write one thing and
@@ -28,6 +41,30 @@
   once in 3,700 here. The new test
   (`test_rearmed_notice_is_told_of_every_burst`) fails every time without
   the barrier.
+- **The lint knows which toolchain it lints for** (`--toolchain
+  stock|patched`; `tools/lint.mojo`, `docs/ASYNC-ENVELOPE.md`). Nine of its
+  ten rules are faults of the stock compiler that the patched toolchain's
+  compiler has repaired: each has probes that are wrong, or don't build,
+  on the stock release and right on the patched toolchain, where the
+  patched lane runs them on every run. For code that only the patched
+  toolchain builds those rules say nothing, and `--toolchain patched`
+  leaves them out. One rule holds on both, E5 (the address of a local
+  taken where it is last mentioned): a value ends there on every compiler,
+  which the new probe p31 shows with the same wrong read on both. The
+  default is the toolchain the lint was built for: the stock one for
+  `pixi run lint` and the package's `mojo-http-lint`, the patched one for
+  `mojo-http-patched-lint`, which now goes with the patched package. This
+  repository, meant for both compilers, is linted for the stock one as
+  before. The lint's own cases are checked both ways (36 reports for the
+  stock toolchain, the 3 of E5 for the patched one). On the way, the
+  advice E5 gives was found to be incomplete on the stock release: with
+  the local kept alive as it says, a function that isn't inlined still
+  reads a value on the stack wrongly there, because the call is emitted
+  as one that cannot reach its caller's stack (finding C16, which
+  `pixi run tail-scan` looks for in this repository's builds; p31 has the
+  shape, right on the patched toolchain). E5's message and envelope rule 8
+  now say so, and say what works there: heap memory, or an inlined
+  function.
 - **A miscompiling compiler pass: fixed in the patched toolchain, reported
   by the lint on the stock one.** Mojo 1.2.0 turns a loop that counts into
   a counted loop that tests first (`raise-for-loops`), without checking

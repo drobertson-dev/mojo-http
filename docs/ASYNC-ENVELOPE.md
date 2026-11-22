@@ -15,25 +15,39 @@ finish building, and those are what the lint reports
 (`tools/lint.mojo`; `mojo-http-lint PATH...` from the conda package,
 `pixi run lint PATH...` in a checkout):
 
-| | Reports | Rule |
-|---|---|---|
-| E1 | `__await` inside a `for` loop | 1 |
-| E2 | `@no_inline` on an `__async def` | 3 |
-| E3 | `__await` of an `__async def` that isn't `@always_inline` | 3 |
-| E4 | two or more values changed in a `while` loop that awaits and read after it | 7 |
-| E5 | a local's address taken where the local is last mentioned, when the address outlives the statement or is the value's own | 8 |
-| E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 |
-| E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 |
-| E8 | an iterator whose `__next__` stops on `==` | 15 |
-| E9 | a `for` over a `range(...)` with an `else:` clause | 16 |
-| E10 | an `if` that leaves, in an arm of an `if`/`elif` chain, a block of a `try` or a `comptime if`: by `break` or `continue` (or `return`, in an `@always_inline` function) on a test of what the optimizer can know, or by `break` on one side and `continue` on the other in a loop it follows to its end | 17 |
+| | Reports | Rule | On the patched toolchain |
+|---|---|---|---|
+| E1 | `__await` inside a `for` loop | 1 | fixed (p03) |
+| E2 | `@no_inline` on an `__async def` | 3 | fixed (p04, p08, c01, c02, c04, c10) |
+| E3 | `__await` of an `__async def` that isn't `@always_inline` | 3 | fixed (the same) |
+| E4 | two or more values changed in a `while` loop that awaits and read after it | 7 | fixed (p14) |
+| E5 | a local's address taken where the local is last mentioned, when the address outlives the statement or is the value's own | 8 | **applies** (p31) |
+| E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 | fixed (p17, c14) |
+| E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 | fixed (p23, p24) |
+| E8 | an iterator whose `__next__` stops on `==` | 15 | fixed (p25) |
+| E9 | a `for` over a `range(...)` with an `else:` clause | 16 | fixed (p26) |
+| E10 | an `if` that leaves, in an arm of an `if`/`elif` chain, a block of a `try` or a `comptime if`: by `break` or `continue` (or `return`, in an `@always_inline` function) on a test of what the optimizer can know, or by `break` on one side and `continue` on the other in a loop it follows to its end | 17 | fixed (p27) |
 
 It reads lines and indentation, not types, so E3 to E10 are judgements by
 name (E3 takes a call through a dot for a method and a bare one for a
 function, so a handler named `get` says nothing about `redis.get`): a
 line that is right as it stands is silenced with `# lint: ok`. On
 the probes it reports the shapes they were written to show (p01 to p04,
-p08, p14, p17, p23, p25 to p27). An application that writes only synchronous handlers, or
+p08, p14, p17, p23, p25 to p27, p31).
+
+**Which rules, for which toolchain.** Nine of the ten are faults of the
+stock compiler, and the patched toolchain's compiler has repaired each:
+the probes named in the table give a wrong answer, or don't build, on the
+stock release and are right on the patched toolchain, where `pixi run
+test-candidate` runs them. For code that only the patched toolchain
+builds, those rules say nothing, and `--toolchain patched` leaves them
+out. E5 holds on both: a value ends where it is last mentioned on every
+compiler, and an address kept as an `Int` does not extend it (p31 shows
+the same read on both). The lint's default is the toolchain it was built
+for: the stock one for `pixi run lint` and the package's `mojo-http-lint`,
+the patched one for the patched package's `mojo-http-patched-lint`. Code
+meant for both compilers, as this repository's is, is linted for the
+stock one. An application that writes only synchronous handlers, or
 `mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
 7 at all.
 
@@ -123,6 +137,14 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    ends a local's lifetime at its last *typed* use, so the stores that filled
    it can be dropped before the call reads them. Keep such locals alive
    explicitly (`_ = local^` after the call). Seen with `kevent` change lists.
+   This is the language's rule, the same on the patched toolchain (probe
+   p31, part A). On the stock release, keeping the local alive is not
+   enough when it is the address of a value on the stack and a Mojo
+   function that isn't inlined reads it: the call is emitted as one that
+   cannot reach the caller's stack, and the callee reads something else
+   however the value is kept (p31, part B; finding C16; `pixi run
+   tail-scan` finds such calls in a build). There the value goes in heap
+   memory, or the function is inlined.
    For a trivial register type such as `UInt64`, the transfer draws a "has
    no effect" warning; a plain read (`_ = local`) keeps it alive as well
    (the WebSocket unmask's `_xor8`, checked by a control build). Or pass
