@@ -2,22 +2,19 @@ name: CI
 
 # Every check here also runs locally before a commit (docs/BUILDING.md), so
 # this is a second machine's word on it, arranged to spend few of a private
-# repository's minutes:
+# repository's minutes. Everything is built with the project's own toolchain
+# (Mojo 1.2 with its patches), whose pinned archive each job fetches from
+# its release (toolchain/dist.lock.json): Linux x86-64, the one platform it
+# is built for so far.
 #
 #   a push to main, a pull request     quick: hygiene, lint, generated tables
-#                                        (20 seconds)
-#   a pull request; by hand            tests: the suite and the FastAPI
-#                                        comparison, on Linux x86-64 (38
-#                                        minutes: the runner, two CPUs, takes
-#                                        25 to compile the 84 test programs,
-#                                        one at a time or two)
-#   weekly, if main moved since the    those tests; the suite, probes and
-#     last weekly run; by hand           crashers on the patched toolchain (its
-#                                        pinned archive, from its release: 36
-#                                        minutes); the suite under
-#                                        AddressSanitizer
-#   by hand only                       the tests on Linux ARM64 and macOS
-#                                        (macOS minutes count ten times)
+#   a pull request; by hand            tests: the toolchain's files, the
+#                                        suite, the probes and crashers, and
+#                                        the FastAPI comparison (the runner,
+#                                        two CPUs, takes 25 minutes to
+#                                        compile the test programs alone)
+#   weekly, if main moved since the    those tests, and the suite under
+#     last weekly run; by hand           AddressSanitizer
 #
 # (A job is billed by the whole minute, so a push starts one job, not two.)
 on:
@@ -28,15 +25,6 @@ on:
     - cron: "17 8 * * 0"
   workflow_dispatch:
     inputs:
-      hosts:
-        description: Which hosts run the tests
-        type: choice
-        options: [linux-64, all]
-        default: linux-64
-      patched:
-        description: Also run the tests on the patched toolchain
-        type: boolean
-        default: false
       sanitize:
         description: Also run the tests under AddressSanitizer
         type: boolean
@@ -70,6 +58,10 @@ jobs:
           curl -fsSL https://pixi.sh/install.sh | bash
           echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
       - run: pixi install --locked
+      - name: The pinned toolchain, from its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pixi run toolchain-install
       - run: pixi run lint
       - run: pixi run hpack-tables
       - run: pixi run qpack-table
@@ -83,9 +75,7 @@ jobs:
       actions: read
     outputs:
       tests: ${{ steps.decide.outputs.tests }}
-      patched: ${{ steps.decide.outputs.patched }}
       sanitize: ${{ steps.decide.outputs.sanitize }}
-      hosts: ${{ steps.decide.outputs.hosts }}
     steps:
       - id: decide
         env:
@@ -93,22 +83,16 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD: ${{ github.sha }}
           EVENT: ${{ github.event_name }}
-          HOSTS: ${{ inputs.hosts }}
-          PATCHED: ${{ inputs.patched }}
           SANITIZE: ${{ inputs.sanitize }}
         run: |
           tests=false
-          patched=false
           sanitize=false
-          hosts='["ubuntu-24.04"]'
           case "$EVENT" in
               pull_request)
                   tests=true ;;
               workflow_dispatch)
                   tests=true
-                  if [ "$PATCHED" = true ]; then patched=true; fi
-                  if [ "$SANITIZE" = true ]; then sanitize=true; fi
-                  if [ "$HOSTS" = all ]; then hosts='["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]'; fi ;;
+                  if [ "$SANITIZE" = true ]; then sanitize=true; fi ;;
               schedule)
                   # A week in which main stayed where the last weekly run
                   # that ran found it has nothing new to test. (If the
@@ -119,61 +103,23 @@ jobs:
                   echo "the last weekly run that ran: $last; main: $HEAD"
                   if [ "$last" != "$HEAD" ]; then
                       tests=true
-                      patched=true
                       sanitize=true
                   fi ;;
           esac
           {
               echo "tests=$tests"
-              echo "patched=$patched"
               echo "sanitize=$sanitize"
-              echo "hosts=$hosts"
           } >> "$GITHUB_OUTPUT"
-          echo "tests=$tests patched=$patched sanitize=$sanitize hosts=$hosts"
+          echo "tests=$tests sanitize=$sanitize"
 
   tests:
-    name: Tests (${{ matrix.os }})
+    name: Tests
     needs: plan
     if: needs.plan.outputs.tests == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.plan.outputs.hosts) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
     env:
       OUT: ${{ github.workspace }}/build/tests
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install pixi
-        run: |
-          curl -fsSL https://pixi.sh/install.sh | bash
-          echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
-      - run: pixi install --locked
-      - name: Lint, generated tables and tests
-        run: pixi run check
-      - name: FastAPI compatibility of the API layer
-        # (Also after a failing test: one run then says everything.)
-        if: success() || failure()
-        run: pixi run api-check
-      - name: Keep the logs of a failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: logs-${{ matrix.os }}
-          path: |
-            build/tests/*.log
-            build/conformance/logs
-          retention-days: 7
-
-  patched:
-    name: Tests on the patched toolchain
-    needs: plan
-    if: needs.plan.outputs.patched == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,22 +133,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: pixi run toolchain-install
-      - name: Tests, probes and crashers on it
-        # (The lane ends with status 0 when it found no compiler and ran
-        # nothing; here that is a failure.)
+      - name: The toolchain's files, lint, generated tables and tests
+        run: pixi run check
+      - name: The reproductions of Modular's compiler faults, all repaired
+        # (Also after a failing test: one run then says everything.)
+        if: success() || failure()
         shell: bash
-        run: |
-          pixi run test-candidate 2>&1 | tee build/candidate-lane.log
-          grep -q '^== candidate lane: PASSED' build/candidate-lane.log
+        env:
+          OUT: ${{ github.workspace }}/build/probes
+        run: pixi run probes 2>&1 | tee build/probes.log
+      - name: FastAPI compatibility of the API layer
+        if: success() || failure()
+        run: pixi run api-check
+      - name: The toolchain's files, unchanged by the run
+        run: pixi run toolchain-check
       - name: Keep the logs of a failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-patched
+          name: logs-tests
           path: |
-            build/candidate-lane.log
-            build/candidate-tests/*.log
-            build/candidate-probes.log
+            build/tests/*.log
+            build/probes.log
+            build/probes/*.log
+            build/conformance/logs
           retention-days: 7
 
   sanitize:
@@ -220,6 +174,10 @@ jobs:
           curl -fsSL https://pixi.sh/install.sh | bash
           echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
       - run: pixi install --locked
+      - name: The pinned toolchain, from its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pixi run toolchain-install
       - run: pixi run sanitize
       - name: Keep the logs of a failure
         if: failure()

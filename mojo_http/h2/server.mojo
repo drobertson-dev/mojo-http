@@ -1294,7 +1294,7 @@ def _start_task(h: H2Ptr, i: Int, end_stream: Bool):
     s[].producing = True
     sc[].wait_since = -1
     sc[].body_start = _now(h)
-    sc[].stream_task = sc[].endpoint._task.spawn(_req(s[].ctx), _res(s[].ctx))
+    sc[].stream_task = sc[].endpoint._spawn(_req(s[].ctx), _res(s[].ctx))
 
 
 def _request_done(h: H2Ptr, i: Int):

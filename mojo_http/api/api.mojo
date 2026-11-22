@@ -77,9 +77,7 @@ from mojo_http.http.server import (
     request_ends_after_write,
     worker_drain_deadline,
 )
-from mojo_http.runtime.executor import JoinHandle, current_executor, spawn
 from mojo_http.runtime.ops import cancel_requested
-from mojo_http_toolchain import await_raising
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 
 from .json import (
@@ -452,9 +450,8 @@ trait AsyncDependency(_DependencyValue):
     resolve in the order of its fields, after the body has arrived; a client
     that leaves cancels one at its next wait.
 
-    On Mojo 1.2 each runs as a task of its own, joined, as
-    `AsyncRoute.handle` does; a `Route` with one is served as an async
-    route."""
+    Each is awaited in the request's own task, as `AsyncRoute.handle` is;
+    a `Route` with one is served as an async route."""
 
     @staticmethod
     __async def resolve(req: Request) raises -> Self:
@@ -482,10 +479,9 @@ trait Resolver(_DependencyValue):
 
 trait AsyncResolver(_DependencyValue):
     """A `Resolver` whose `resolve` waits: `__async def resolve(self) raises
-    -> Self.Out`, as mojo-native-http's. On Mojo 1.2 it runs as a task of
-    its own, joined, as `AsyncDependency.resolve` does, and keeps to the
-    async envelope; a route with one, at any depth, is served as an async
-    route."""
+    -> Self.Out`, as mojo-native-http's. It is awaited in the request's own
+    task, as `AsyncDependency.resolve` is; a route with one, at any depth,
+    is served as an async route."""
 
     __async def resolve(self) raises -> Self.Out:
         ...
@@ -640,12 +636,8 @@ trait AsyncRoute(_RouteMetadata):
     HTTPException as `Route.handle` does. The request's body has arrived
     before it runs. A client that leaves cancels it at its next wait.
 
-    On the stock Mojo 1.2 only a task's root coroutine may raise, so
-    `handle` runs as a task of its own, joined (`await_raising`, whose join
-    passes the request's cancellation on), and its code keeps to the async
-    envelope (docs/ASYNC-ENVELOPE.md: `while`, not `for`, around an await).
-    On the patched toolchain it is awaited in the request's own task: no
-    task for it, and the envelope does not bind code built only there."""
+    It is awaited in the request's own task: no task of its own, and the
+    request's cancellation is its own."""
 
     __async def handle(self) raises -> Self.Out:
         ...
@@ -731,20 +723,19 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     """What an AsyncRoute's requests run, and a Route's with an async
     dependency (at any depth) or a Form or File input: the body (a
     multipart one streamed, its files spooled); the dependencies, an async
-    one's `resolve` through `await_raising` (a task of its own, joined, on
-    the stock release; awaited here on the patched toolchain); R built from
-    the request; the error or the 422; then `handle` (an AsyncRoute's the
-    same way) and its result as JSON. The frame holds Ints only; a single
-    return (the envelope's rule 6)."""
+    one's `resolve` awaited here; R built from the request; the error or
+    the 422; then `handle` (an AsyncRoute's awaited here too) and its
+    result as JSON. The frame holds Ints only."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
     var ctx = _prepare_async(req, res, code, spool, _plan_embed[R](req), _plan_bodied[R](req))
     if ctx != 0:
-        # Its app and router dependencies first, each in a task of its own.
+        # Its app and router dependencies first, each awaited through the
+        # table (the index lives on the `_Deps`).
         var k = _next_extra(ctx)
         while k >= 0:
-            var h = _spawn_extra(req, res, ctx, k)
-            _ = __await h^.join_linked()
+            var extra = _extra_run(ctx, k)
+            _ = __await extra(req, res, ctx)
             k = _next_extra(ctx)
         _ = __await _walk_async[R](req, res, ctx)
     var addr = _conclude_async[R](req, res, ctx, code)
@@ -752,7 +743,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     if addr > 0:
         comptime if conforms_to(R, AsyncRoute):
             try:
-                var out = __await await_raising(Pointer[R, ImmUntrackedOrigin](unsafe_from_address=addr)[].handle())
+                var out = __await Pointer[R, ImmUntrackedOrigin](unsafe_from_address=addr)[].handle()
                 result = _finish_async[R](req, res, addr, out^)
             except e:
                 result = _fail_async[R](req, res, addr, String(e))
@@ -767,7 +758,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
         while i >= 0:
             if _hook_async(rec, i):
                 var h = _start_function_hook(res, rec, i)
-                _ = __await h^.join_linked()
+                _ = __await h.wait(h.node, h.value, h.ending, h.context, h.error)
                 _function_hook_done(req, res, rec, i)
             else:
                 _run_function_hook(req, res, rec, i)
@@ -1192,9 +1183,9 @@ def _fill_node_d[D: _DependencyValue](req: Request, res: Response, ctx: Int, t: 
 @always_inline
 __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> Int:
     """T's dependencies, depth-first in field order, the ones that wait
-    awaited. An async one's `resolve` runs as a task of its own, joined
-    (Mojo 1.2 can't await a raising function); one with an async dependency
-    in its tree is walked here, and the rest by `_node`. The frame holds
+    awaited: an async one's `resolve` here, in the request's own task; one
+    with an async dependency in its tree is walked here, and the rest by
+    `_node`. The frame holds
     Ints only (the scopes are on the `_Deps`' stack: no String is kept
     across a wait)."""
     comptime types = reflect[T].field_types()
@@ -1204,19 +1195,18 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
             comptime D = FT.Dep
             var mode = _mode[FT](ctx)
             if mode == 1:
-                # Overridden: its replacement, in a task of its own (Mojo
-                # 1.2 can't call an async function through a pointer).
+                # Overridden: its replacement, awaited through the table.
                 if _enter[FT](req, ctx):
                     var t = _push_target[FT](ctx)
-                    var h = _ov(_deps(ctx)[].overrides, _override_of[FT](ctx)).spawn(req, res, ctx, t)
-                    _ = __await h^.join_linked()
+                    var replacement = _ov(_deps(ctx)[].overrides, _override_of[FT](ctx)).run
+                    _ = __await replacement(req, res, ctx, t)
                     _pop_target(ctx)
                 _leave(ctx)
             else:
                 comptime if conforms_to(D, AsyncDependency):
                     if _enter[FT](req, ctx):
                         try:
-                            var value = __await await_raising(D.resolve(req))
+                            var value = __await D.resolve(req)
                             _store[FT](ctx, rebind_var[FT.Value](value^))
                             _register[FT](req, ctx, 0)
                         except e:
@@ -1239,7 +1229,7 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
 __async def _walk_node_async[FT: _Depending](req: Request, res: Response, ctx: Int) -> Int:
     """A dependency with inputs whose tree waits: its own dependencies
     awaited (`_walk_async`), then its fields, then its value (an
-    `AsyncResolver`'s `resolve` in a task of its own, joined)."""
+    `AsyncResolver`'s `resolve`, awaited)."""
     comptime D = FT.Dep
     if _enter[FT](req, ctx):
         _ = __await _walk_async[D](req, res, ctx)
@@ -1247,7 +1237,7 @@ __async def _walk_node_async[FT: _Depending](req: Request, res: Response, ctx: I
         comptime if conforms_to(D, AsyncResolver):
             if slot != 0:
                 try:
-                    var value = __await await_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
+                    var value = __await Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve()
                     _store[FT](ctx, rebind_var[FT.Value](value^))
                     _keep_node[FT](req, ctx, slot)
                 except e:
@@ -1333,7 +1323,7 @@ struct _One[U: _Depending & Copyable & Deinitable]:
 
 
 comptime _ExtraWalk = def(Request, Response, Int) thin -> None
-comptime _ExtraSpawn = def(Request, Response, Int) thin -> JoinHandle[Int]
+comptime _ExtraRun = __async def(Request, Response, Int) thin -> Int
 comptime _ExtraMaker = def(mut Schemas) thin -> _Extra
 
 
@@ -1341,8 +1331,8 @@ struct _Extra(Copyable):
     var name: StaticString
     var walk: _ExtraWalk
     """Resolved without waiting (`_walk`)."""
-    var spawn: _ExtraSpawn
-    """Resolved in a task of its own (`_walk_async`)."""
+    var run: _ExtraRun
+    """Resolved by a route that waits, awaited (`_walk_async`)."""
     var free: _Free
     var waits: _OvQuery
     """With the overrides, whether it makes a route wait (or has an async
@@ -1376,7 +1366,7 @@ struct _Extra(Copyable):
         out self,
         name: StaticString,
         walk: _ExtraWalk,
-        spawn: _ExtraSpawn,
+        run: _ExtraRun,
         free: _Free,
         waits: _OvQuery,
         check: _RouteCheck,
@@ -1385,7 +1375,7 @@ struct _Extra(Copyable):
     ):
         self.name = name
         self.walk = walk
-        self.spawn = spawn
+        self.run = run
         self.free = free
         self.waits = waits
         self.check = check
@@ -1418,7 +1408,7 @@ def _extra_of[U: _Depending & Copyable & Deinitable](mut s: Schemas) -> _Extra:
     var e = _Extra(
         reflect[U.Dep].base_name(),
         _extra_walk[U],
-        _extra_spawn[U],
+        _extra_task[U],
         _free_deps[T],
         _eff_needs_async[T],
         _eff_check_tree[T],
@@ -1461,15 +1451,11 @@ def _no_forms(reg: Int) -> Bool:
 
 def _extra_walk[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int):
     """`_walk`, for one that doesn't wait (a route with one that does is
-    served async, which spawns it)."""
+    served async, which awaits it: `_extra_task`)."""
     comptime if _async_tree[_One[U]]():
         _fail(ctx, String("mojo_http.api: ", reflect[U.Dep].base_name(), " waits, but was resolved without waiting"))
     else:
         _walk[_One[U]](req, res, ctx)
-
-
-def _extra_spawn[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int) -> JoinHandle[Int]:
-    return spawn(_extra_task[U](req, res, ctx))
 
 
 __async def _extra_task[U: _Depending & Copyable & Deinitable](req: Request, res: Response, ctx: Int) -> Int:
@@ -1517,8 +1503,9 @@ def _next_extra(ctx: Int) -> Int:
 
 
 @no_inline
-def _spawn_extra(req: Request, res: Response, ctx: Int, k: Int) -> JoinHandle[Int]:
-    return _ExtrasPtr(unsafe_from_address=_deps(ctx)[].extras)[][k].spawn(req, res, ctx)
+def _extra_run(ctx: Int, k: Int) -> _ExtraRun:
+    """The app or router dependency `k`, to await."""
+    return _ExtrasPtr(unsafe_from_address=_deps(ctx)[].extras)[][k].run
 
 
 @no_inline
@@ -1553,8 +1540,8 @@ def _free_route_deps[R: AnyType](ctx: Int):
 comptime _OvResolve = def(Request, Response, Int, Int) thin -> None
 """The replacement, resolved without waiting: (req, res, the `_Deps`, the
 target its value goes to)."""
-comptime _OvSpawn = def(Request, Response, Int, Int) thin -> JoinHandle[Int]
-"""The replacement, resolved in a task of its own."""
+comptime _OvRun = __async def(Request, Response, Int, Int) thin -> Int
+"""The replacement, resolved by a route that waits, awaited."""
 comptime _OvQuery = def(Int) thin -> Bool
 """Something of the replacement's effective tree: (the overrides) -> it."""
 comptime _OvFree = def(Int) thin -> None
@@ -1572,7 +1559,7 @@ struct _Override(Copyable):
     var original: StaticString
     var replacement: StaticString
     var resolve: _OvResolve
-    var spawn: _OvSpawn
+    var run: _OvRun
     var waits: _OvQuery
     var async_cleanup: _OvQuery
     var uses_scopes: _OvQuery
@@ -1587,7 +1574,7 @@ struct _Override(Copyable):
         original: StaticString,
         replacement: StaticString,
         resolve: _OvResolve,
-        spawn: _OvSpawn,
+        run: _OvRun,
         waits: _OvQuery,
         async_cleanup: _OvQuery,
         uses_scopes: _OvQuery,
@@ -1600,7 +1587,7 @@ struct _Override(Copyable):
         self.original = original
         self.replacement = replacement
         self.resolve = resolve
-        self.spawn = spawn
+        self.run = run
         self.waits = waits
         self.async_cleanup = async_cleanup
         self.uses_scopes = uses_scopes
@@ -1913,16 +1900,12 @@ def _ov_resolve[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: I
         _fail(ctx, String("mojo_http.api: ", reflect[U].base_name(), " waits, but was resolved without waiting"))
 
 
-def _ov_spawn[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int) -> JoinHandle[Int]:
-    return spawn(_ov_task[U](req, res, ctx, t))
-
-
 __async def _ov_task[U: _DependencyValue](req: Request, res: Response, ctx: Int, t: Int) -> Int:
-    """`_walk_async`'s field, for U, into target `t`: a task the walk joins.
-    Ints only across waits."""
+    """`_walk_async`'s field, for U, into target `t`: awaited by the walk,
+    through the overrides' table."""
     comptime if conforms_to(U, AsyncDependency):
         try:
-            var value = __await await_raising(U.resolve(req))
+            var value = __await U.resolve(req)
             _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
             _register_d[U](req, ctx, 0, _function_at(ctx, t))
         except e:
@@ -1933,7 +1916,7 @@ __async def _ov_task[U: _DependencyValue](req: Request, res: Response, ctx: Int,
         comptime if conforms_to(U, AsyncResolver):
             if slot != 0:
                 try:
-                    var value = __await await_raising(Pointer[U, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
+                    var value = __await Pointer[U, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve()
                     _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
                     _keep_node_d[U](req, ctx, slot, _function_at(ctx, t))
                 except e:
@@ -3770,7 +3753,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
             reflect[T].name(),
             reflect[U].name(),
             _ov_resolve[U],
-            _ov_spawn[U],
+            _ov_task[U],
             _ov_waits[U],
             _ov_async_cleanup[U],
             _ov_uses_scopes[U],

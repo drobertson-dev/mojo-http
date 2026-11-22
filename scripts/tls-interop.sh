@@ -23,13 +23,7 @@ mkdir -p "$OUT"
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
 RUN_ENV=""
 if [ "${ASAN:-0}" = 1 ]; then
-    if [ "$(uname -s)" = Linux ]; then
-        FLAGS="-g1 --sanitize address"
-    else
-        RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        FLAGS="-g1 --sanitize address -Xlinker $RT"
-        RUN_ENV="DYLD_LIBRARY_PATH=$(dirname "$RT")"
-    fi
+    FLAGS="-g1 --sanitize address"
     RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
     echo "== server built with AddressSanitizer"
 else

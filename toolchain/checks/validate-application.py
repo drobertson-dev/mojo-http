@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run this project's own gates against an unselected frozen candidate.
 
-The candidate lane (every test with the patched seam, every probe, every
-crasher: scripts/candidate.sh), the tests again with the stock seam on the
-candidate, and the tests under AddressSanitizer with the locked compiler-rt.
+The candidate lane (every test, every probe, every crasher:
+scripts/candidate.sh), and the tests under AddressSanitizer with the locked
+compiler-rt.
 """
 import argparse
 import datetime
@@ -69,17 +69,13 @@ def save():
 
 
 save()
-seam = '-I ' + str(ROOT / 'toolchain/patched')
 library_path = 'DYLD_LIBRARY_PATH' if sys.platform == 'darwin' else 'LD_LIBRARY_PATH'
 commands = [
-    # Tests with the patched seam, probes and crashers.
+    # Tests, probes and crashers.
     ('candidate-lane', ['sh', 'scripts/candidate.sh'], {'MOJO_CANDIDATE': str(launcher)}),
-    # The same tests with the stock release's seam on this compiler.
-    ('stock-seam', ['sh', 'tests/run.sh'],
-     {'MOJO': str(launcher), 'OUT': str(ROOT / 'build/candidate-stock-seam-tests')}),
     ('asan', ['sh', 'tests/run.sh'],
      {'MOJO': str(launcher),
-      'MOJO_FLAGS': ' '.join([seam, '-g1', '--sanitize', 'address', *link_flags(asan_runtime)]),
+      'MOJO_FLAGS': ' '.join(['-g1', '--sanitize', 'address', *link_flags(asan_runtime)]),
       'RUN_ENV': library_path + '=' + str(asan_runtime.parent) +
                  ' ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1',
       'OUT': str(ROOT / 'build/candidate-asan-tests')}),

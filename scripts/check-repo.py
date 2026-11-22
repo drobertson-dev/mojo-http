@@ -23,7 +23,7 @@ FORBIDDEN_NAMES = {".DS_Store"}
 HOME_PATH = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 TASK_USE = re.compile(r"pixi run ([a-z0-9][a-z0-9-]*)")
-COMMANDS = {"mojo", "sh", "bash", "env", "python", "python3", "go"}
+COMMANDS = {"mojo", "mojo-patched", "sh", "bash", "env", "python", "python3", "go"}
 """Executables `pixi run` may name instead of a task."""
 TEXT_SUFFIXES = {".md", ".mojo", ".py", ".sh", ".toml", ".txt", ".go", ".c", ".yml", ".yaml", ".json", ".html", ".css", ".log"}
 INLINE_CODE = re.compile(r"`[^`]*`")

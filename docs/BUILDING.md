@@ -2,34 +2,42 @@
 
 ## Hosts
 
-Tested on macOS (Apple silicon), and on Linux ARM64 and x86-64 (Ubuntu 24.04).
+Linux x86-64 (Ubuntu 24.04 is what the lanes run on). That is the one
+platform the project's compiler is built for so far
+([the toolchain](#the-toolchain)); Linux ARM64 and macOS (Apple silicon)
+built and passed every lane with Modular's own compiler up to 0.0.3, and
+come back when the toolchain is built for them.
+
+glibc 2.35 and GCC 12's libstdc++ or later are needed (Ubuntu 22.04,
+Debian 12 or later): this code uses nothing newer than glibc 2.34, but the
+compiler and Mojo's runtime library need 2.35. `epoll_pwait2` needs a 5.11
+kernel; older ones fall back to `epoll_wait`.
+
 CI (`.github/workflows/ci.yml`) checks every push to main and every pull
-request for hygiene, lint and the generated tables; runs the tests and the
-FastAPI comparison on Linux x86-64 for a pull request (38 minutes on the
-runner's two CPUs, most of it compiling); once a week, when main has moved
-since the last weekly run, those and the tests, probes and crashers on the
-patched toolchain and the tests under AddressSanitizer; and any of these,
-or the tests on the other two hosts, when started by hand. Every lane has also passed on AWS: Graviton4
-(ARM64) and an Intel Xeon Platinum 8488C (x86-64). On Linux, glibc 2.35 or
-later is needed (Ubuntu 22.04, Debian 12 or later): this code uses nothing
-newer than 2.34, but Mojo's runtime library `libAsyncRTRuntimeGlobals.so`
-needs 2.35. `epoll_pwait2` needs a 5.11 kernel; older ones fall back to
-`epoll_wait`.
+request for hygiene, lint and the generated tables; runs the tests, the
+probes and the FastAPI comparison for a pull request; once a week, when
+main has moved since the last weekly run, those and the tests under
+AddressSanitizer; and any of these when started by hand.
 
 ## Prerequisites
 
-- **[Pixi](https://pixi.sh/latest/installation/).** It installs the pinned
-  toolchain: Mojo 1.2.0 and AWS-LC 5.12.0 (`pixi.toml`, `pixi.lock`).
-- **On Linux,** the system C toolchain (`build-essential` on Ubuntu), which
-  Mojo links through.
+- **[Pixi](https://pixi.sh/latest/installation/).** It installs Python and
+  AWS-LC 5.12.0 (`pixi.toml`, `pixi.lock`).
+- **The compiler,** which is not a conda package: Mojo 1.2 with this
+  project's patches, installed into the checkout by `pixi run
+  toolchain-install` ([the toolchain](#the-toolchain)).
+- **The system C toolchain** (`build-essential` on Ubuntu), which Mojo
+  links through.
 - **Only for some lanes:**
+  - the GitHub CLI (`gh`), signed in: `toolchain-install` fetches the
+    compiler's archive with it from this repository's release (not needed
+    when the archive is already in `build/toolchain/dist/`);
   - Go, to build h2spec, BoringSSL's test runner and the benchmark tools;
   - Python 3, for the checkers (lanes that need packages make their own
     virtualenv under `build/`);
   - curl, used by `tls-interop` and `h2-check` if present;
   - Docker, for `pg-check` (postgres:18), `redis-check` (redis:7) and
-    `ws-autobahn` (crossbario/autobahn-testsuite);
-  - [OrbStack](https://orbstack.dev), for the Linux lanes run from macOS.
+    `ws-autobahn` (crossbario/autobahn-testsuite).
 
   Each script's header lists what it needs.
 
@@ -37,12 +45,16 @@ needs 2.35. `epoll_pwait2` needs a 5.11 kernel; older ones fall back to
 
 ```sh
 pixi install --locked
+pixi run toolchain-install   # once: the compiler, into build/toolchain/installed
 pixi run build-examples      # build/hello_server, echo_server, app_server, portable_app
 ./build/app_server 8080 2    # then open http://127.0.0.1:8080/
 ```
 
-To build your own program against the library, pass the repository root as
-an import path. A program that serves TLS also links AWS-LC:
+`mojo` in the pixi environment is the project's compiler
+(`toolchain/bin/mojo` runs the installed one, and says what to do when
+there is none). To build your own program against the library, pass the
+repository root as an import path. A program that serves TLS also links
+AWS-LC:
 
 ```sh
 pixi run mojo build -I . my_server.mojo -o build/my_server
@@ -52,71 +64,73 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
 
 ### Depending on it without the source
 
-The conda package `mojo-http` holds the three packages, `mojo_http`,
-`http_client` and `http_app`, as precompiled `.mojoc` files in the
-environment's `lib/mojo/`, beside the standard library, so they import with
-no `-I`. A `.mojoc` works only with the compiler that built it, so the
-package depends on exactly `mojo-compiler ==1.2.0`, and on `aws-lc`. It
-can't be installed beside mojo-native-http's package: both provide
-`http_app`.
+Two conda packages. `mojo-http-toolchain` is the compiler: the pinned
+archive's tree, unchanged, under the environment's
+`opt/mojo-http-toolchain`, with the command `mojo-patched` (it can share an
+environment with Modular's release, whose `mojo` stays what it is).
+`mojo-http` is the library: the three packages, `mojo_http`, `http_client`
+and `http_app`, as precompiled `.mojoc` files in that toolchain's own
+`lib/mojo/`, beside its standard library, so they import with no `-I`. A
+`.mojoc` works only with the compiler that built it, so `mojo-http`
+depends on exactly the toolchain that built it, and on `aws-lc`.
 
-`pixi run package-conda` builds it for this platform into `build/conda/`
-with rattler-build ([recipe/recipe.yaml](../recipe/recipe.yaml)), then tests
-it: two examples, `api_server` and `outbound_app`, built in a fresh
-environment against the installed package alone, the first serving a
-request. Nothing is uploaded. Until it's published, a project uses that
-directory as a channel:
+`pixi run package-conda` builds both for this platform into `build/conda/`
+with rattler-build ([recipe/](../recipe/recipe.yaml)), then tests each: the
+toolchain's installed files against the archive's own list, and two
+examples, `api_server` and `outbound_app`, built in a fresh environment
+against the installed packages alone, the first serving a request. Nothing
+is uploaded. Until they are published, a project uses that directory as a
+channel:
 
 ```toml
 [workspace]
-channels = ["file:///path/to/mojo-http/build/conda", "https://conda.modular.com/max", "conda-forge"]
+channels = ["file:///path/to/mojo-http/build/conda", "conda-forge"]
 
 [dependencies]
 mojo-http = "*"
 ```
 
-`pixi run mojo build main.mojo` then builds it. A program that serves TLS
-links AWS-LC, as above. The package also puts `mojo-http-lint` on the
-environment's path: `mojo-http-lint src/`, run in the environment,
-reports in the application's own sources the shapes the stock compiler
-gets wrong without an error ([the async envelope](ASYNC-ENVELOPE.md)).
+`pixi run mojo-patched build main.mojo` then builds it. A program that
+serves TLS links AWS-LC, as above. The package also puts `mojo-http-lint`
+on the environment's path: `mojo-http-lint src/`, run in the environment,
+reports in the application's own sources an address taken where its value
+is last mentioned ([the lint](ASYNC-ENVELOPE.md#the-rule-that-remains)).
 
 `pixi run package-wheel` builds the other package, for Python
 applications: the `mojo-http-asgi` wheel ([the ASGI bridge](ASGI.md)), in
 `build/wheel/`. It holds the launcher and `examples/asgi_server.mojo` built
-for a baseline machine, not the host: Apple silicon from the M1 on macOS 13,
-ARMv8.2 (Graviton2-class) or x86-64-v3 on Linux (`WHEEL_TARGET` overrides).
-Beside the server are the libraries it loads (Mojo's runtime, AWS-LC's
-libcrypto) and their license files; delocate or auditwheel bundles them, so
-the wheel runs with no Mojo or Pixi. It's tagged `py3-none-<platform>`,
-since the server loads whichever CPython runs the launcher. On Linux,
-Modular's runtime needs glibc 2.35 and GCC 12's libstdc++ (Ubuntu 22.04,
+for a baseline machine, not the host: x86-64-v3 on Linux (`WHEEL_TARGET`
+overrides). Beside the server are the libraries it loads (the toolchain's
+Mojo runtime, AWS-LC's libcrypto) and their license files; auditwheel
+bundles them, so the wheel runs with no Mojo or Pixi. It's tagged
+`py3-none-<platform>`, since the server loads whichever CPython runs the
+launcher. It needs glibc 2.35 and GCC 12's libstdc++ (Ubuntu 22.04,
 Debian 12). The script then installs the wheel into a fresh uv venv and,
 with an environment emptied of Pixi's paths, serves an ASGI application on
 CPython 3.14 and 3.14t, checking that every library the server loaded came
 from the wheel.
 
 `pixi run package` is the quicker loop: the same `.mojoc` files in
-`build/package/lib/mojo/`, a `MANIFEST` of the version, commit, compiler,
-platform and digests in `build/package/share/mojo-http/`, and the same two
-examples built against them with `-I`:
+`build/package/opt/mojo-http-toolchain/lib/mojo/`, a `MANIFEST` of the
+version, commit, compiler, toolchain, platform and digests in
+`build/package/share/mojo-http/`, and the same two examples built against
+them with `-I`:
 
 ```sh
-mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
-    -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_server.mojo -o my_server
+mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_PREFIX/lib \
+    -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_server.mojo -o my_server
 ```
 
 ## Tasks
 
 | Command | What it does |
 |---|---|
-| `pixi run check` | The lint, the generated HPACK tables check, and every test (`tests/`) |
-| `pixi run lint [PATH...]` | What Mojo 1.2 gets wrong without saying so, reported (`tools/lint.mojo`, E1 to E10: [the async envelope](ASYNC-ENVELOPE.md)), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`). `--toolchain patched` reports only the rule the patched toolchain's compiler does not repair (E5) |
+| `pixi run check` | The installed toolchain's files against the pin, the lint, the generated HPACK and QPACK tables checks, and every test (`tests/`) |
+| `pixi run lint [PATH...]` | What the compiler accepts and the program then gets wrong, reported (`tools/lint.mojo`: an address taken where its value is last mentioned), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
-| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (see below for macOS) |
+| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
-| `pixi run probes` | Re-checks the compiler behaviour the runtime relies on (`probes/`) |
-| `pixi run tail-scan` | Scans the examples' LLVM IR for two known compiler bugs (C16, C17) |
+| `pixi run probes` | The reproductions of what Modular's Mojo 1.2.0 gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS; gRPC with grpcio (pinned, in a virtualenv); trailers through curl |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic (pinned) |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker, seeded from `tests/pg/data` |
@@ -144,81 +158,66 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run bench-linux` | The standard HTTP benchmark in the OrbStack Linux machine |
 | `pixi run build-tools` | Go load generators and reference servers and, on macOS, a C syscall benchmark |
 | `pixi run build-examples` | The example servers, into `build/` |
-| `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
-| `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |
+| `pixi run package` | The packages as `.mojoc` files in `build/package`, laid out as the conda package is, and a consumer built against them alone |
+| `pixi run package-conda` | The two conda packages for this platform in `build/conda`, each built by rattler-build and tested: `mojo-http-toolchain` (the pinned archive, as `mojo-patched`) and `mojo-http` (the library precompiled by it); no upload |
 | `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
-| `pixi run toolchain-setup` | The patched toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
+| `pixi run toolchain-setup` | The toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
 | `pixi run toolchain-pack` | The selected toolchain as an archive that installs by unpacking (`build/toolchain/dist/`), tried from an empty environment; `--pin` records it in `toolchain/dist.lock.json` |
-| `pixi run toolchain-install` | The pinned archive (or the one named), fetched from its release if it is not on disk, checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried |
-| `pixi run package --patched` | The library precompiled by the patched toolchain, with its seam, in `build/package-patched`, then a consumer built against it alone |
-| `pixi run package-conda-patched` | The patched build as two conda packages in `build/conda`, each built by rattler-build and tested: `mojo-http-toolchain` (the pinned archive, as `mojo-patched`) and `mojo-http-patched` (the library precompiled by it); no upload |
-| `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with the patched compiler this checkout selected, or the pinned archive it installed (`MOJO_HTTP_TOOLCHAIN=` an unpacked archive elsewhere, `COMPILER_LAB=` another checkout's selection, `MOJO_CANDIDATE=` any launcher); ends PASSED, FAILED or SKIPPED |
+| `pixi run toolchain-install` | The pinned archive (or the one named), fetched from its release if it is not on disk, checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried: the compiler everything here is built with |
+| `pixi run toolchain-check` | The installed toolchain's files against the pin; prints its compiler's path |
+| `pixi run test-candidate` | Tests and probes with one build of the toolchain, its files checked before and after: the one this checkout built and selected (`toolchain-setup`), else the pinned archive it installed (`MOJO_HTTP_TOOLCHAIN=` an unpacked archive elsewhere, `MOJO_CANDIDATE=` any launcher); ends PASSED, FAILED or SKIPPED. What a new build of the toolchain has to pass before it is pinned |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
 lanes), building the server under test with AddressSanitizer. Generated
 output goes to the ignored `build/` directory, and lane logs to
 `build/conformance/logs`.
 
-## Two toolchains
+## The toolchain
 
-One source tree builds with either compiler. The stock Mojo release is the
-default and needs nothing. The patched toolchain (Mojo 1.2 with this
-project's compiler patches) is built from its recipe by `pixi run
-toolchain-setup` ([toolchain/README.md](../toolchain/README.md): what it
-needs, how long it takes, what it checks), or downloaded and unpacked as
-an archive of that build by `pixi run toolchain-install` (a minute; the
-same page), and builds the same code with one more include path, put first:
+Everything here is built with one compiler: Mojo 1.2 with this project's
+patches ([toolchain/README.md](../toolchain/README.md): what the patches
+repair, how the toolchain is built and validated, how it is packed). A
+checkout pins one build of it by the SHA-256 of its archive
+(`toolchain/dist.lock.json`), and `pixi run toolchain-install` fetches that
+archive from this repository's release, checks it, and unpacks it under
+`build/toolchain/installed/` (a minute, 43 MiB). In the pixi environment
+`mojo` is `toolchain/bin/mojo`, which runs that compiler and no other.
 
-```sh
-mojo build -I toolchain/patched -I . app.mojo -o app      # with the patched compiler
-```
+- `MOJO_HTTP_TOOLCHAIN=DIR` makes `mojo` an unpacked archive somewhere
+  else, for one command: a new build on trial.
+- `python3 toolchain/dist.py installed` (`pixi run toolchain-check`) checks
+  the installed files against the pin and prints the compiler's path. An
+  unpacked archive's `bin/mojo` is the compiler itself, wherever it is put.
+- Building the toolchain from its recipe (`pixi run toolchain-setup`) is
+  only needed to change the compiler: Bazel, a C++ toolchain and most of
+  an hour.
 
-What differs lives in one package, `mojo_http_toolchain`: the stock
-release's at the repository's root (found by `-I .`), the patched
-toolchain's in `toolchain/patched/` (found first when that path comes
-first). The rest of the code imports its names and branches on them with
-`comptime if`. It has to be a package of its own: the stock compiler
-rejects code it can't build even in a branch that is switched off, and
-crashes on some it accepts, so patched-only code may live only in the
-patched copy.
+Modular's own Mojo 1.2.0 does not build this code: it rejects, or
+miscompiles, what the patches make work (awaiting a function that raises,
+calling an async function through a value, and the shapes in
+[the record of its faults](ASYNC-ENVELOPE.md)). It was the default
+compiler up to 0.0.3; the last commit that builds with it is `000ffe6`.
+`pixi run -e stock probes-stock` installs it in an environment of its own
+and runs the reproductions with it.
 
-| | Stock | Patched |
-|---|---|---|
-| An HTTP/1.1 request's async handler | a task of its own, spawned per request, which the connection waits for | awaited in the connection's own task (`DIRECT_HANDLERS`): no task per request |
-| A client that leaves while its handler runs | the connection, watching its socket, cancels the handler's task | the socket's guard (`guard_on_hangup`, runtime/io.mojo) cancels the connection's task, which is running the handler |
-| HTTP/2 and HTTP/3 streams, WebSockets | a task per handler | the same |
-| `mojo_http.api`: an async route's `handle`, an async dependency's `resolve`, an async cleanup | a task of its own each, joined (only a task's root may raise) | awaited where it is called, in the request's own task (`DIRECT_AWAITS`, `await_raising`): no task for any of them |
+## AddressSanitizer
 
-`pixi run test-candidate` runs the tests and the probes with the patched
-compiler and the patched seam. `toolchain/checks/candidate-mojo.py` is that
-compiler for a build by hand: `python3 toolchain/checks/candidate-mojo.py
-build -I toolchain/patched -I . app.mojo -o app`. An unpacked archive's
-`bin/mojo` is the compiler itself, wherever it is put (`python3
-toolchain/dist.py installed` prints the installed one's path).
-
-## AddressSanitizer on macOS
-
-On Linux, `pixi run sanitize` uses the toolchain's own ASAN runtime. On
-macOS, Mojo needs an upstream compiler-rt build of
-`libclang_rt.asan_osx_dynamic.dylib`, because Apple's has a different ABI
-marker. Point `ASAN_RT` at one; `scripts/sanitize.sh` explains which
-versions work and where it looks by default.
+The toolchain carries no ASAN runtime of its own. For `--sanitize
+address`, `mojo` (toolchain/bin/mojo) links the locked compiler-rt of
+`toolchain/sanitizer.toml`, which it installs under
+`build/toolchain/sanitizer` on first use (a pixi environment of its own),
+and gives the program a run path to it. So `pixi run sanitize` and
+`ASAN=1` on a check lane need nothing set.
 
 ## Linux from macOS
 
 `scripts/linux.sh CMD...` runs a command in an OrbStack Linux machine
 (`mojo-http-linux` by default, Ubuntu 24.04 ARM64), after copying the
-working tree onto the machine's own disk:
-
-```sh
-sh scripts/linux.sh pixi run check
-sh scripts/linux.sh env ASAN=1 pixi run ws-check
-```
-
-The script's header has the one-time machine setup. OrbStack forwards the
-machine's ports to the Mac, so don't run network lanes on both at once.
-`scripts/h2-check-linux.sh` and `scripts/bogo-linux.sh` cross-build the Go
-tools for those lanes.
+working tree onto the machine's own disk. Until the toolchain is built for
+Linux ARM64 there is no compiler for that machine, so these scripts
+(`scripts/linux.sh`, `h2-check-linux.sh`, `bogo-linux.sh`,
+`bench-linux.sh`) wait for it; an x86-64 machine works as any Linux host
+does.
 
 ## Benchmarks
 
@@ -229,7 +228,11 @@ limits. Loopback results on one machine are not deployment estimates.
 instances in one cluster placement group: a server and a load generator, on
 the private network, with Go `net/http` as the reference. It creates and
 deletes everything it uses (the instances also terminate themselves after
-90 minutes), and writes `build/aws-bench/<time>/results.md`:
+90 minutes), and writes `build/aws-bench/<time>/results.md`. The server is
+built on its instance with the toolchain's archive, sent from this machine,
+so its type must be x86-64 until the toolchain is built for ARM64
+(`SERVER_TYPE=`; the script checks before it starts anything, and its
+toolchain steps have not been run on AWS yet):
 
 ```sh
 AWS_PROFILE=name sh scripts/aws-bench.sh

@@ -1,4 +1,5 @@
-"""Record the Optional-before-await behavior on the unchanged release compiler."""
+"""Record the Optional-before-await behavior on the unchanged release compiler
+(Modular's Mojo 1.2.0, in the pixi environment `stock`)."""
 import hashlib
 import json
 from pathlib import Path
@@ -12,11 +13,11 @@ out = ROOT/'build/toolchain/results'/sys.argv[1]
 work = ROOT/'build/toolchain/work'/sys.argv[1]
 out.mkdir(exist_ok=False)
 work.mkdir(exist_ok=False)
-mojo = ROOT/'.pixi/envs/default/bin/mojo'
+mojo = ROOT/'.pixi/envs/stock/bin/mojo'
 binary = work/'release-control'
 # Pixi supplies the release stdlib search paths. Invoking the bare binary
 # outside its environment would only test a broken launcher setup.
-command = ['pixi','run','mojo','build','-O3',str(source),'-o',str(binary)]
+command = ['pixi','run','-e','stock',str(mojo),'build','-O3',str(source),'-o',str(binary)]
 try:
     result = subprocess.run(command,cwd=ROOT,capture_output=True,text=True,timeout=90)
     code = result.returncode

@@ -1,7 +1,7 @@
 [workspace]
 name = "mojo-http"
 version = "0.0.3"
-description = "Native Mojo HTTP server and runtime on the stock Mojo release: HTTP/1.1, HTTP/2, TLS 1.3, WebSockets"
+description = "Native Mojo HTTP server and runtime: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3, WebSockets"
 authors = ["David Robertson <info@drobertson.pro>"]
 license = "Apache-2.0 WITH LLVM-exception"
 license-file = "LICENSE"
@@ -9,24 +9,40 @@ channels = ["https://conda.modular.com/max", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
-# Pinned toolchain (1.2.0: the __async/__await keyword spelling). Everything
-# else is Mojo stdlib + OS libraries via FFI.
-mojo = "==1.2.0"
+# The compiler is not a conda package: it is this project's patched build of
+# Mojo 1.2 (toolchain/README.md), pinned by toolchain/dist.lock.json and
+# unpacked by `pixi run toolchain-install`; `mojo` in this environment is
+# toolchain/bin/mojo, which runs it ([activation] below). Everything else is
+# Mojo stdlib + OS libraries via FFI.
+python = "3.14.*"
 aws-lc = "==5.12.0"
+
+[activation]
+scripts = ["toolchain/activate.sh"]
+
+[feature.stock.dependencies]
+# Modular's own Mojo 1.2.0, which nothing here is built with: for showing
+# what it gets wrong (`pixi run -e stock probes-stock`: the reproductions behind
+# the toolchain's patches and the upstream reports).
+mojo = "==1.2.0"
+
+[feature.stock.tasks]
+probes-stock = { cmd = "MOJO=$CONDA_PREFIX/bin/mojo PROBES_LANE=stock sh probes/run.sh", description = "The reproductions with Modular's own Mojo 1.2.0: what it gets wrong (`pixi run -e stock probes-stock`)" }
 
 [tasks]
 check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
-lint = { cmd = "sh scripts/lint.sh", description = "What Mojo 1.2 gets wrong without saying so (tools/lint.mojo, E1-E10: an await in a for, an awaited helper that isn't inlined, two values out of a suspending loop, an address at a value's last use, a loop's condition on a field of what its body replaces, work before a counting loop's exit test, an iterator that stops on equality, a `for` over a range with an `else`, an exit the optimizer can tell is taken in a place that may not run), over the repository or the paths given; then the lint's own cases. `--toolchain patched PATH...` reports only what the patched toolchain's compiler does not repair (E5)" }
-probes = { cmd = "sh probes/run.sh", description = "Re-run the compiler probes and crashers" }
+lint = { cmd = "sh scripts/lint.sh", description = "What the compiler accepts and the program then gets wrong (tools/lint.mojo: an address taken where its value is last mentioned), over the repository or the paths given; then the lint's own cases" }
+probes = { cmd = "sh probes/run.sh", description = "The reproductions of what Modular's Mojo 1.2.0 gets wrong, with this project's compiler: every one must give the right answer (`pixi run -e stock probes-stock` shows the faults themselves)" }
 hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", description = "Check mojo_http/h2/tables.mojo and the HPACK test vectors against RFC 7541's text" }
 qpack-table = { cmd = "python3 scripts/gen-qpack-table.py --check", description = "Check mojo_http/h3/tables.mojo against RFC 9204's text" }
-check = { depends-on = ["lint", "hpack-tables", "qpack-table", "test"], description = "Lint, generated tables, tests" }
-sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }
-toolchain-setup = { cmd = "python3 toolchain/setup.py", description = "Build, validate and select the patched Mojo 1.2 toolchain from its recipe (toolchain/README.md): --prepare-only, --build-only, --validate-only, --source-checkout PATH, --jobs N, --memory-mib M" }
+check = { depends-on = ["toolchain-check", "lint", "hpack-tables", "qpack-table", "test"], description = "The pinned toolchain's files, lint, generated tables, tests" }
+sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer; see scripts/sanitize.sh" }
+toolchain-setup = { cmd = "python3 toolchain/setup.py", description = "Build, validate and select the toolchain (Mojo 1.2 with this project's patches) from its recipe (toolchain/README.md): --prepare-only, --build-only, --validate-only, --source-checkout PATH, --jobs N, --memory-mib M" }
 toolchain-pack = { cmd = "python3 toolchain/dist.py pack", description = "Pack the selected toolchain as an archive that installs by unpacking (build/toolchain/dist/; --pin records it in toolchain/dist.lock.json; --keep-debug)" }
-toolchain-install = { cmd = "python3 toolchain/dist.py install", description = "Check an archive of the patched toolchain against toolchain/dist.lock.json, unpack it under build/toolchain/installed and try it: [ARCHIVE] [--prefix DIR] [--sha256 HEX]" }
-test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with a candidate (patched) compiler; see scripts/candidate.sh" }
+toolchain-install = { cmd = "python3 toolchain/dist.py install", description = "Fetch the archive of the toolchain that toolchain/dist.lock.json pins, check it, unpack it under build/toolchain/installed and try it; `mojo` in this environment is then that compiler: [ARCHIVE] [--prefix DIR] [--sha256 HEX]" }
+toolchain-check = { cmd = "python3 toolchain/dist.py installed", description = "Check the installed toolchain's files against what toolchain/dist.lock.json pins, and print its compiler's path" }
+test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with one build of the toolchain (by default this checkout's own build, else the pinned one), its files checked before and after; see scripts/candidate.sh" }
 bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }
 bench-linux = { cmd = "sh scripts/bench-linux.sh", description = "HTTP benchmark in the OrbStack Linux machine, with the host load recorded (needs go, orb)" }
 tls-interop = { cmd = "sh scripts/tls-interop.sh", description = "TLS 1.3 interop: the hello server over TLS against openssl, bssl and curl (ASAN=1 for an ASAN build)" }
@@ -55,7 +71,6 @@ ws-autobahn = { cmd = "sh scripts/ws-autobahn.sh", description = "The Autobahn t
 ws-client-autobahn = { cmd = "sh scripts/ws-client-autobahn.sh", description = "The Autobahn testsuite's fuzzing server (Docker) against the WebSocket client (mojo_http/client/websocket.mojo, through tests/ws/ws_client.mojo): sections 1 to 10, or the patterns given; ASAN=1 for an ASAN build" }
 ws-proxy-check = { cmd = "sh scripts/ws-proxy-check.sh", description = "WebSockets through the reverse proxy: the Autobahn testsuite (Docker) against tests/ws/ws_proxy.mojo forwarding to tests/ws/ws_server.mojo, sections 1 to 7 and 10 or the patterns given, then one WebSocket over HTTP/2 (hyper-h2; needs uv); ASAN=1 for ASAN builds" }
 soak = { cmd = "sh scripts/soak.sh", description = "Soak: 30 s of mixed HTTP/1.1 and HTTP/2-over-TLS traffic per profile, memory and descriptor sampling, shutdown under load (ASAN=1 for an ASAN build)" }
-tail-scan = { cmd = "sh scripts/tail-scan.sh", description = "Compiler bug guards (IR of the examples and the BoGo shim): no LLVM tail call may receive a stack address (C16), no stack slot may be used after its lifetime ends (C17)" }
 build-examples = { cmd = "mkdir -p build && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/hello_server.mojo -o build/hello_server && mojo build -I . examples/echo_server.mojo -o build/echo_server && mojo build -I . examples/app_server.mojo -o build/app_server && mojo build -I . examples/portable_app.mojo -o build/portable_app && mojo build -I . examples/portable_api.mojo -o build/portable_api && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/outbound_app.mojo -o build/outbound_app && mojo build -I . examples/observed_app.mojo -o build/observed_app && mojo build -I . examples/api_server.mojo -o build/api_server && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/asgi_server.mojo -o build/asgi_server", description = "Build the example servers into build/" }
 build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go load generators/reference servers and, on macOS, the C syscall benchmark (needs go; clang on macOS)" }
 
@@ -76,9 +91,10 @@ auditwheel = "==6.8.2"
 
 [feature.package.tasks]
 package-wheel = { cmd = "sh scripts/package-wheel.sh", description = "The launcher's wheel, mojo-http-asgi, with the server and its libraries inside, for this platform, in build/wheel; then installed into a fresh uv venv and run (CPython 3.14 and 3.14t); no upload" }
-package-conda-patched = { cmd = "sh scripts/package-conda-patched.sh", description = "The patched build's two conda packages for this platform, built by rattler-build into build/conda and tested there: mojo-http-toolchain (the pinned archive of the patched toolchain, as `mojo-patched`) and mojo-http-patched (the library precompiled by it); no upload" }
-package-conda = { cmd = "sh scripts/package-conda.sh", description = "The conda package (recipe/recipe.yaml) for this platform, built by rattler-build into build/conda and tested there; no upload" }
-package = { cmd = "sh scripts/package.sh", description = "The library as precompiled Mojo packages (mojo_http, http_client, http_app .mojoc) in build/package/lib/mojo, then a consumer built outside the repository against them alone" }
+package-conda = { cmd = "sh scripts/package-conda.sh", description = "The two conda packages for this platform, built by rattler-build into build/conda and tested there: mojo-http-toolchain (the pinned archive of the toolchain, as `mojo-patched`) and mojo-http (the library precompiled by it); no upload" }
+package = { cmd = "sh scripts/package.sh", description = "The library as precompiled Mojo packages (mojo_http, http_client, http_app .mojoc) in build/package, laid out as the conda package is, then a consumer built outside the repository against them alone" }
 
 [environments]
+default = { solve-group = "default" }
 package = { features = ["package"], solve-group = "default" }
+stock = { features = ["stock"] }

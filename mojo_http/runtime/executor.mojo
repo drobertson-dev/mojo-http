@@ -30,7 +30,7 @@ from ._coro import (
     resume_frame,
     suspend_into,
 )
-from .io import GUARD_SEQ, IoDriver, TURN_SEND_MAX, dispatch_events
+from .io import GUARD_ASK_SEQ, GUARD_SEQ, IoDriver, TURN_SEND_MAX, dispatch_events, guard_ask
 from .queue import IntRing
 from .share import CROWD_WINDOW_NS, core_share_spread, core_share_sharing, core_share_turn, crowded
 from .task import (
@@ -799,10 +799,15 @@ def _run_pre_poll(ex: ExecPtr):
 
 @always_inline
 def wake_io(ex: ExecPtr, tok: WaitToken):
-    """A token the I/O driver collected: a wait to wake, or a guard's task
-    to cancel (`guard_on_hangup`)."""
+    """A token the I/O driver collected: a wait to wake, a guard's task to
+    cancel (`guard_on_hangup`), or a guard whose owner is to say what came
+    (`guard_with_check`)."""
     if tok.seq == GUARD_SEQ:
         ex[].cancel(tok.rec, tok.gen)
+    elif tok.seq == GUARD_ASK_SEQ:
+        var left = guard_ask(tok.rec, tok.gen)
+        if left.rec != 0:
+            ex[].cancel(left.rec, left.gen)
     else:
         _ = ex[].wake(tok, WAKE_NOTIFY)
 

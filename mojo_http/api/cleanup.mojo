@@ -30,7 +30,6 @@ from mojo_http.http.server import (
 )
 from mojo_http.runtime.executor import JoinHandle, current_executor, spawn
 from mojo_http.runtime.ops import cancel_requested
-from mojo_http_toolchain import await_raising
 from .json import quote, span
 
 from .api import (
@@ -113,10 +112,10 @@ trait Cleanup(_DependencyValue):
 
 trait AsyncCleanup(_DependencyValue):
     """A `Cleanup` whose `cleanup` waits (on its `CleanupContext`: a
-    connection returned over the network, say). On Mojo 1.2 it runs as a
-    task of its own, joined; a request-scope one runs in a task the server
-    supervises (after the response, or before a failing request's), even
-    when the client has left. The
+    connection returned over the network, say). A function-scope one is
+    awaited in the request's own task; a request-scope one runs in a task
+    the server supervises (after the response, or before a failing
+    request's), even when the client has left. The
     value is taken by `ref`, in the conformance too (`ref value: Int`): with
     a plain borrowed one, Mojo 1.2 can't build a generic call when the value
     is register-passable (probes/crashers/c13)."""
@@ -130,9 +129,22 @@ comptime _CleanupRun = def(Int, Int, Int) thin -> String
 error, or ""."""
 
 
-comptime _CleanupSpawn = def(Int, Int, Int, Context, Int) thin -> JoinHandle[Int]
-"""An async cleanup, spawned as a task of its own: (its `self`, its value,
-the `Ending`, its context, where its error goes)."""
+comptime _CleanupWait = __async def(Int, Int, Int, Context, Int) thin -> Int
+"""An async cleanup, to await: (its `self`, its value, the `Ending`, its
+context, where its error goes)."""
+
+
+@fieldwise_init
+struct _AsyncHook(Copyable):
+    """An async cleanup about to be awaited, and what to call it with
+    (`_start_function_hook`, `_start_request_hook`)."""
+
+    var wait: _CleanupWait
+    var node: Int
+    var value: Int
+    var ending: Int
+    var context: Context
+    var error: Int
 
 
 comptime _Free = def(Int) thin -> None
@@ -150,7 +162,7 @@ struct _Hook(Copyable, Movable):
     """The cleanup's `self`: a resolver's filled struct, or the value."""
     var value: Int
     var run: _CleanupRun
-    var spawn: _CleanupSpawn
+    var wait: _CleanupWait
     var free_node: _Free
     var free_value: _Free
     var done: Bool
@@ -245,23 +257,15 @@ def _run_cleanup[D: _DependencyValue](node: Int, value: Int, ending: Int) -> Str
     return String()
 
 
-def _spawn_cleanup[D: _DependencyValue](node: Int, value: Int, ending: Int, context: Context, error: Int) -> JoinHandle[Int]:
-    return spawn(_cleanup_task[D](node, value, ending, context, error))
-
-
 __async def _cleanup_task[D: _DependencyValue](node: Int, value: Int, ending: Int, context: Context, error: Int) -> Int:
-    """An async cleanup: its `cleanup` through `await_raising` (on the stock
-    release a task of its own, since Mojo 1.2 can't await a raising
-    function, joined linked: a cancellation of this task reaches it; on
-    the patched toolchain awaited here); its error, if any, to `error`."""
+    """An async cleanup: its `cleanup`, awaited here; its error, if any,
+    to `error`."""
     comptime if conforms_to(D, AsyncCleanup):
         try:
-            __await await_raising(
-                Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
-                    Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
-                    Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
-                    CleanupContext(context),
-                )
+            __await Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
+                Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
+                Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
+                CleanupContext(context),
             )
         except e:
             _put_error(error, String(e))
@@ -298,7 +302,7 @@ def _register_d[D: _DependencyValue](req: Request, ctx: Int, node: Int, function
                 node if node != 0 else value,
                 value,
                 _run_cleanup[D],
-                _spawn_cleanup[D],
+                _cleanup_task[D],
                 free_node,
                 _destroy[D.Out],
                 False,
@@ -425,14 +429,14 @@ def _run_function_hook(req: Request, res: Response, rec: Int, i: Int):
 
 
 @no_inline
-def _start_function_hook(res: Response, rec: Int, i: Int) -> JoinHandle[Int]:
-    """A function-scope async cleanup, spawned: its context is the
-    request's own (cancelled with it)."""
+def _start_function_hook(res: Response, rec: Int, i: Int) -> _AsyncHook:
+    """A function-scope async cleanup, to await in the request's own task:
+    its context is the request's own (cancelled with it)."""
     var r = _record(rec)
     r[].ending.committed = res.committed()
     r[].error = String()
     ref h = r[].hooks[i]
-    return h.spawn(h.node, h.value, Int(Pointer(to=r[].ending)), r[].request, Int(Pointer(to=r[].error)))
+    return _AsyncHook(h.wait, h.node, h.value, Int(Pointer(to=r[].ending)), r[].request, Int(Pointer(to=r[].error)))
 
 
 @no_inline
@@ -600,9 +604,10 @@ def _phase_begin(rec: Int):
 
 
 @no_inline
-def _start_request_hook(rec: Int, i: Int) -> JoinHandle[Int]:
-    """A request-scope async cleanup, spawned with a fresh cleanup context
-    under the phase deadline (expired already once the phase is cancelled)."""
+def _start_request_hook(rec: Int, i: Int) -> _AsyncHook:
+    """A request-scope async cleanup, to await in the phase's task, with a
+    fresh cleanup context under the phase deadline (expired already once
+    the phase is cancelled)."""
     var r = _record(rec)
     var deadline = r[].deadline
     if cancel_requested():
@@ -610,7 +615,7 @@ def _start_request_hook(rec: Int, i: Int) -> JoinHandle[Int]:
     r[].context = cleanup_context(r[].worker, deadline)
     r[].error = String()
     ref h = r[].hooks[i]
-    return h.spawn(h.node, h.value, Int(Pointer(to=r[].ending)), r[].context, Int(Pointer(to=r[].error)))
+    return _AsyncHook(h.wait, h.node, h.value, Int(Pointer(to=r[].ending)), r[].context, Int(Pointer(to=r[].error)))
 
 
 @no_inline
@@ -625,13 +630,13 @@ def _request_hook_done(rec: Int, i: Int):
 
 __async def _request_phase(rec: Int) -> Int:
     """The request-scope cleanups, in reverse order, the async ones awaited
-    (a cancellation of this task reaches theirs). Ints only across waits."""
+    here (a cancellation of this task is theirs)."""
     _phase_begin(rec)
     var i = _next_hook(rec, False)
     while i >= 0:
         if _hook_async(rec, i):
             var h = _start_request_hook(rec, i)
-            _ = __await h^.join_linked()
+            _ = __await h.wait(h.node, h.value, h.ending, h.context, h.error)
             _request_hook_done(rec, i)
         else:
             _run_request_hook(rec, i)

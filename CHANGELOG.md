@@ -2,25 +2,103 @@
 
 ## Unreleased
 
-- **On the patched toolchain the API layer awaits its async routes and
-  dependencies, with no task for any of them.** On the stock compiler only
-  a task's root coroutine may raise, so `mojo_http.api` runs an
-  `AsyncRoute`'s `handle`, each `AsyncDependency`'s or `AsyncResolver`'s
-  `resolve` and each async cleanup as a task of its own, joined. The
-  toolchain's seam now has the one call both builds make,
-  `await_raising`: the stock release's is that task and its join, as
-  before; the patched toolchain's awaits the coroutine where it is called,
-  in the request's own task. An async route with one async dependency
-  costs two tasks a request on the stock release (three with the request's
-  own handler) and none on the patched toolchain, which
-  `tests/api/test_api_seam.mojo` counts on both. Measured on the patched
-  build before and after (bench/README.md): with 16,000 requests in flight
+- **One build, on the project's own toolchain** (2026-11-22). mojo-http is
+  now built by one compiler: Mojo 1.2 with this project's 46 patches
+  (`toolchain/`), pinned by `toolchain/dist.lock.json`. Modular's own
+  1.2.0, the default until now, no longer builds it: `000ffe6` is the last
+  commit that builds with both, and 0.0.3 the last release built with
+  Modular's. Until now every fault of that compiler was worked around in
+  this code, held in mind by a lint and proved on two compilers; repaired
+  in the compiler, a fault needs none of that. What changed:
+  - **The compiler.** `mojo` in the pixi environment is
+    `toolchain/bin/mojo`, which runs the pinned toolchain that `pixi run
+    toolchain-install` unpacks (a 43 MiB archive from this repository's
+    release) and nothing else; without it, it says what to run. Modular's
+    compiler has left the environment. `pixi run -e stock probes-stock`
+    installs it apart, to show its faults (the reproductions behind the
+    patches and the reports upstream).
+  - **No seam.** `mojo_http_toolchain`, the package the two builds
+    differed in, is gone, with its stock half: an HTTP/1.1 connection's
+    task awaits its request's async handler, and `mojo_http.api` awaits
+    async routes, dependencies and cleanups where they are called (the two
+    entries below).
+  - **The lint has one rule.** Nine of its ten were faults of Modular's
+    compiler, each repaired in the toolchain (every probe gives the right
+    answer there, and all 16 crashers build). What is left is the
+    language's own rule, now named `last-use-address` (it was E5): the
+    address of a local taken where the local is last mentioned.
+    `tools/lint.mojo` went from 1,088 lines to 331; `--toolchain` is gone.
+  - **The `tail-scan` task is gone**, with its two IR scanners in `tools/`:
+    the toolchain's compiler emits neither shape they looked for (the
+    servers scan clean, and so do the three probes that were the scans'
+    own controls). The toolchain's validation keeps both scans.
+  - **One library package.** `mojo-http` (conda) is the library precompiled
+    by the toolchain, depending on `mojo-http-toolchain`, which brings the
+    compiler as `mojo-patched`; `mojo-http-patched` is that package's
+    earlier name. The ASGI wheel's server is built by the toolchain and
+    carries its runtime libraries; installing it is unchanged.
+  - **AddressSanitizer** builds need no setup of their own: `mojo` links
+    the locked compiler-rt for `--sanitize address` and tells the program
+    where it is, so `ASAN=1` on any check script, and `pixi run sanitize`,
+    are the same on every machine. (`toolchain/sanitizer.lock` is rewritten
+    in the lock format CI's pixi reads; the packages are the same ones.)
+  - **Platforms.** Linux x86-64 only, until the toolchain is built for
+    Linux ARM64 and macOS (`toolchain/README.md`). The Dockerfiles install
+    the toolchain from its archive in the build context.
+  - **CI** is one lane on the pinned toolchain (below).
+  - The environment's Python moved from 3.14.7 to 3.14.10 with the relock
+    (AWS-LC is unchanged at 5.12.0).
+- **The API layer awaits its async routes and dependencies: no task for
+  any of them.** Modular's 1.2.0 cannot await a function that raises, so
+  `mojo_http.api` ran an `AsyncRoute`'s `handle`, each `AsyncDependency`'s
+  or `AsyncResolver`'s `resolve` and each async cleanup as a task of its
+  own, joined. They are now awaited where they are called, in the
+  request's own task: an async route with an async dependency spawns
+  nothing (`tests/api/test_api_tasks.mojo` counts). Measured before and
+  after on the toolchain (bench/README.md): with 16,000 requests in flight
   on such a route, 170k to 207k requests a second (+22%), 15% less CPU a
   request and 19% less memory; level at 64 connections, where a request is
-  mostly its two system calls. Nothing changes on the stock build. The
-  FastAPI comparison (`pixi run api-check`) can now be run on the patched
-  build too (`MOJO=`, `MOJO_FLAGS=`), and passes there as on the stock
-  one: every suite matches FastAPI.
+  mostly its two system calls. The application's and a router's own
+  dependencies, an override's replacement and a function-scope async
+  cleanup are awaited the same way: they were tasks too, started through
+  tables of spawning functions, since Modular's compiler cannot call an
+  async function through a value (not measured apart). What is still a
+  task is so by design: request-scope cleanups that wait run after the
+  response, in one task the server supervises, so that a client leaving
+  does not cancel them.
+- **A connection awaits its async handler.** An HTTP/1.1 connection's own
+  task awaits its request's async handler instead of spawning a task for
+  it (`tests/http/test_handler_tasks.mojo` counts: five pipelined requests,
+  no task), and a client that leaves still cancels the handler (a guard on
+  the socket, `guard_on_hangup`). HttpArena's `async` shape (10 ms delays,
+  16,000 connections) on this machine: +3.6% requests a second and -3.8%
+  CPU a request over six alternating rounds. HTTP/2 and HTTP/3 streams
+  and WebSockets keep a task each.
+- **A client that leaves a TLS connection by a close_notify cancels its
+  handler again.** Over TLS a client that leaves sends a record, and may
+  keep its side of the connection open: the socket shows bytes, not an
+  end. While a handler ran as a task of its own the connection read them
+  and saw the close_notify; with the handler in the connection's own task
+  nothing was reading, and the socket's guard took any bytes for a further
+  request, so the handler ran on to its end (contract case A22; the
+  toolchain's build had this gap from its first day, behind a comment, and
+  the ASGI checks had never been run on it). The guard of a TLS connection
+  now asks the connection's transport what came (`guard_with_check`,
+  runtime/io.mojo: nothing to tell yet, a further request's bytes, or the
+  client leaving), on epoll and on io_uring. Found by `pixi run asgi-check`
+  the first time it ran on this build. `tests/tls/test_departure.mojo`
+  holds it in the ordinary suite, with the TLS client session driven by
+  hand (it gained `tls_close_notify`): 192 ms to notice; without the fix
+  the handler is still waiting three seconds later.
+- **The socket's guard is for the connection's task, whichever task read
+  the last of the body.** It was set for the task running at that moment,
+  which with the reverse proxy to an HTTP/2 upstream is the proxy's own
+  task, carrying the body up: a client that then left cancelled nothing,
+  and the upstream's handler ran on. (The same gap as the one above: in
+  the toolchain's build since its first day, on no path a test took.)
+  Found by an independent review of this change, by reading;
+  `tests/http/test_upstream_h2.mojo` has the case, which fails without the
+  fix.
 - **An encrypted private key is refused without asking for its
   passphrase.** `PrivateKey` gave the TLS library neither a passphrase nor
   a callback, and the library then asks for one itself: `Enter PEM pass
@@ -60,32 +138,7 @@
   once in 3,700 here. The new test
   (`test_rearmed_notice_is_told_of_every_burst`) fails every time without
   the barrier.
-- **The lint knows which toolchain it lints for** (`--toolchain
-  stock|patched`; `tools/lint.mojo`, `docs/ASYNC-ENVELOPE.md`). Nine of its
-  ten rules are faults of the stock compiler that the patched toolchain's
-  compiler has repaired: each has probes that are wrong, or don't build,
-  on the stock release and right on the patched toolchain, where the
-  patched lane runs them on every run. For code that only the patched
-  toolchain builds those rules say nothing, and `--toolchain patched`
-  leaves them out. One rule holds on both, E5 (the address of a local
-  taken where it is last mentioned): a value ends there on every compiler,
-  which the new probe p31 shows with the same wrong read on both. The
-  default is the toolchain the lint was built for: the stock one for
-  `pixi run lint` and the package's `mojo-http-lint`, the patched one for
-  `mojo-http-patched-lint`, which now goes with the patched package. This
-  repository, meant for both compilers, is linted for the stock one as
-  before. The lint's own cases are checked both ways (36 reports for the
-  stock toolchain, the 3 of E5 for the patched one). On the way, the
-  advice E5 gives was found to be incomplete on the stock release: with
-  the local kept alive as it says, a function that isn't inlined still
-  reads a value on the stack wrongly there, because the call is emitted
-  as one that cannot reach its caller's stack (finding C16, which
-  `pixi run tail-scan` looks for in this repository's builds; p31 has the
-  shape, right on the patched toolchain). E5's message and envelope rule 8
-  now say so, and say what works there: heap memory, or an inlined
-  function.
-- **A miscompiling compiler pass: fixed in the patched toolchain, reported
-  by the lint on the stock one.** Mojo 1.2.0 turns a loop that counts into
+- **A miscompiling compiler pass: fixed in the toolchain.** Mojo 1.2.0 turns a loop that counts into
   a counted loop that tests first (`raise-for-loops`), without checking
   that the loop means the same afterwards. Three results are silently
   wrong. A `while True:` that does something and then leaves by
@@ -222,57 +275,40 @@
   and refused to start, as it must, on Rocky Linux 9, whose libraries are
   older than it needs (glibc 2.35, GCC 12's libstdc++); and this
   repository's whole suite, probes and crashers pass on the unpacked
-  archive. linux-64 only so far, and the archive is kept nowhere but where
-  it was packed.
+  archive. linux-64 only so far.
 - **CI runs again, sparingly** (`.github/workflows/ci.yml`; it had been
   manual-only since 2026-11-09, to save a private repository's minutes).
-  A push to main or a pull request starts one short job: repository
-  hygiene, the lint, the generated tables. Once a week, and only when main
-  is not where the last weekly run found it: the tests and the FastAPI
-  comparison on Linux x86-64 (38 minutes on the runner's two CPUs, 25 of
-  them compiling the 84 test programs), the patched lane on the pinned
-  archive from its release (36 minutes), and the tests under
-  AddressSanitizer. A pull request runs the tests and the comparison;
-  Linux ARM64 and macOS run only when started by hand (macOS minutes count
-  ten times). The test jobs keep the logs of a failure for a week. The
-  first full run by hand passed on both compilers.
-- **The patched build as conda packages, and its toolchain one command
-  away.** `pixi run toolchain-install` now downloads the pinned archive of
-  the patched toolchain when it is not on disk: the pin
-  (`toolchain/dist.lock.json`) names the release of this repository that
-  holds it, and what comes down is held to the pinned SHA-256 like any
-  archive. So a fresh checkout has the patched compiler in a minute, and
-  CI runs the patched lane on it. `pixi run package-conda-patched` builds
-  two conda packages into `build/conda` and tests each, uploading nothing:
+  Every job fetches the pinned toolchain from its release. A push to main
+  or a pull request starts one short job: repository hygiene, the lint,
+  the generated tables. Once a week, and only when main is not where the
+  last weekly run found it: the toolchain's files, the tests, the probes
+  and crashers and the FastAPI comparison, and the tests under
+  AddressSanitizer. A pull request runs the tests; a run by hand does,
+  with AddressSanitizer if asked. The test jobs keep the logs of a failure
+  for a week.
+- **Conda packages, and the toolchain one command away.** `pixi run
+  toolchain-install` downloads the pinned archive of the toolchain when it
+  is not on disk: the pin (`toolchain/dist.lock.json`) names the release of
+  this repository that holds it, and what comes down is held to the pinned
+  SHA-256 like any archive. So a fresh checkout has its compiler in a
+  minute, and so has CI. `pixi run package-conda` builds two conda packages
+  into `build/conda` and tests each, uploading nothing:
   `mojo-http-toolchain`, the archive's tree unchanged under
   `opt/mojo-http-toolchain` with the command `mojo-patched` (its test holds
-  the installed files to the archive's own list), and `mojo-http-patched`,
-  the library precompiled by that compiler with the patched seam, in the
-  toolchain's own `lib/mojo`, depending on exactly that toolchain. A new
-  project needs one line, `pixi add mojo-http-patched`, and then builds
-  with `mojo-patched` and no include path; the toolchain shares an
-  environment with Modular's release, and the stock and patched library
-  packages can be installed together. `pixi run package --patched` is the
-  same library build without conda, and the consumer check of both builds
-  now reads back which seam the packages carry. The package names and the
-  toolchain's version (`1.2.0.1`: Mojo's, and a revision that goes up with
-  each recipe pinned) are working ones; nothing is published.
+  the installed files to the archive's own list), and `mojo-http`, the
+  library precompiled by that compiler, in the toolchain's own `lib/mojo`,
+  depending on exactly that toolchain, with `mojo-http-lint`. A new project
+  needs one line, `pixi add mojo-http`, and then builds with `mojo-patched`
+  and no include path; the toolchain can share an environment with
+  Modular's release. `pixi run package` is the same library build without
+  conda. The package names and the toolchain's version (`1.2.0.1`: Mojo's,
+  and a revision that goes up with each recipe pinned) are working ones;
+  nothing is published.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already
   builds it, and the handler written that way serves the Kitchen checks
   there; on the stock release the generator keeps its heap records.
-- **Two toolchains, one tree.** The patched toolchain builds the same code
-  with `-I toolchain/patched` first; what differs is one package,
-  `mojo_http_toolchain` (the stock release's at the repository's root). On
-  the patched toolchain an HTTP/1.1 connection's own task awaits its
-  request's async handler instead of spawning a task for it, and a client
-  that leaves still cancels the handler (a guard on the socket,
-  `guard_on_hangup`). HttpArena's `async` shape (10 ms delays, 16,000
-  connections) on this machine: +3.6% requests a second and -3.8% CPU a
-  request over six alternating rounds. Every test passes on both
-  toolchains; on the stock release nothing changes, the connection's record
-  included.
 - **`mojo_http.testing.TestClient`:** FastAPI's `TestClient` for any
   application (a `Router`, an `Api`, your own `App`): called from ordinary
   synchronous tests, it runs the application on a server of its own in the

@@ -601,7 +601,7 @@ def parse_complete_head(p: Int, end: Int, mut h: RequestHead) -> Int:
 @no_inline
 def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
     """`parse_complete_head` into the head at `h`: for one in a record of its own,
-    as a connection's is. By its address, because the stock compiler hands a struct
+    as a connection's is. By its address, because Mojo 1.2 hands a struct
     that a function changes over one field at a time and takes it back the same way:
     fifteen values each way for a head, on both sides of the call, every request."""
     h[].reset()

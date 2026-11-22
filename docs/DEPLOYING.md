@@ -110,11 +110,14 @@ found in a header it controls.
 ## A container
 
 The [Dockerfile](../Dockerfile) builds an application with the pinned
-toolchain. The image holds only the binary, the shared libraries it loads
-from the Pixi environment, and `examples/public`. It runs as `nobody` and is
-about 130 MB.
+toolchain, which it installs from the archive in `build/toolchain/dist/`
+(`pixi run toolchain-install` leaves it there). The image holds only the
+binary, the shared libraries it loads from the toolchain and the Pixi
+environment, and `examples/public`. It runs as `nobody` and is about
+130 MB.
 
 ```sh
+pixi run toolchain-install                                             # once: the compiler's archive
 docker build -t mojo-http-app .                                        # examples/app_server.mojo
 docker build --build-arg APP=examples/hello_server.mojo -t hello .     # another program
 docker run --rm --init -p 8080:8080 mojo-http-app
@@ -133,9 +136,8 @@ docker run --rm --init -p 8080:8080 mojo-http-app
 - **TLS:** mount the certificate and key, and pass their paths. For
   example, `examples/hello_server.mojo` takes `PORT WORKERS CERT.pem
   KEY.pem`.
-- **Architecture.** The image is built for the builder's architecture,
-  Linux ARM64 or x86-64; both are tested. Use `docker buildx` to build the
-  other.
+- **Architecture.** Linux x86-64, the platform the toolchain is built for
+  so far ([building](BUILDING.md#the-toolchain)).
 
 ## A systemd service
 
@@ -180,8 +182,10 @@ written out when the workers stop.
   refuses it: run with `--security-opt seccomp=unconfined` (or a profile
   allowing `io_uring_setup`, `io_uring_enter` and `io_uring_register`) to
   have it. `MOJO_HTTP_IO_URING=0` turns it off.
-- **Copying binaries:** a binary built with Pixi loads the Mojo runtime
-  libraries (and AWS-LC, for TLS) from the Pixi environment it was built in.
+- **Copying binaries:** a binary built here loads the Mojo runtime
+  libraries from the toolchain's directory in the checkout
+  (`build/toolchain/installed/`), and AWS-LC, for TLS, from the Pixi
+  environment.
   To run it elsewhere, copy those libraries along (`ldd` lists them) and set
   `LD_LIBRARY_PATH`, as the Dockerfile does.
 - **Ports below 1024** need `CAP_NET_BIND_SERVICE` (or a proxy in front).

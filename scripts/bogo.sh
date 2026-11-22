@@ -48,14 +48,7 @@ fi
 LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib"
 FLAGS=""
 if [ "${ASAN:-0}" = 1 ]; then
-    if [ "$(uname -s)" = Linux ]; then
-        FLAGS="-g1 --sanitize address"
-    else
-        RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        FLAGS="-g1 --sanitize address -Xlinker $RT"
-        export DYLD_LIBRARY_PATH
-        DYLD_LIBRARY_PATH=$(dirname "$RT")
-    fi
+    FLAGS="-g1 --sanitize address"
     # Exit code 90 makes the runner fail the test whatever it expected, so
     # a memory error can't pass as one of the failures a test asks for.
     export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0:exitcode=90:detect_stack_use_after_return=1

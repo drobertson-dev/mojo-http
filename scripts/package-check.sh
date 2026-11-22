@@ -3,21 +3,21 @@
 # and outbound_app.mojo, copied to a temporary directory and built against
 # the packages alone; the first serves a request. With an import directory
 # (scripts/package.sh's lib/mojo), it is passed with -I; without one, the
-# packages are the installed ones, beside the standard library (the conda
-# package's test). Then the package's lint, mojo-http-lint, over the two
-# examples: it must run, and find nothing.
+# packages are the installed ones, beside the toolchain's standard library
+# (the conda package's test). Then the package's lint, mojo-http-lint, over
+# the two examples: it must run, and find nothing.
 #
 #   sh scripts/package-check.sh [IMPORT_DIR]
 #
-# MOJO names the compiler (default `mojo`; `mojo-patched` for the patched
-# package), PACKAGE_SEAM=patched says which seam the packages must carry
-# (default: the stock one), and PACKAGE_LINT names the lint (default
-# `mojo-http-lint`; `mojo-http-patched-lint` for the patched package, whose
-# lint must say that it lints for the patched toolchain).
+# MOJO names the compiler (default: `mojo-patched`, the toolchain's conda
+# package, if it is on the PATH, else `mojo`); PACKAGE_LINT names the lint
+# (default `mojo-http-lint`).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-ENV_PREFIX=${CONDA_PREFIX:-${PREFIX:?run in an environment with mojo}}
-MOJO=${MOJO:-mojo}
+ENV_PREFIX=${CONDA_PREFIX:-${PREFIX:?run in an environment with the toolchain}}
+if [ -z "${MOJO:-}" ]; then
+    if command -v mojo-patched >/dev/null 2>&1; then MOJO=mojo-patched; else MOJO=mojo; fi
+fi
 INCLUDE=
 if [ $# -gt 0 ]; then
     INCLUDE="-I $1"
@@ -54,31 +54,11 @@ if [ "$STATUS" != 200 ]; then
     exit 1
 fi
 echo "ok   consumer: api_server and outbound_app built from the packages alone; GET /items -> 200"
-# Which seam the packages carry: the one of the compiler they were built for.
-printf 'from mojo_http_toolchain import DIRECT_HANDLERS\n\n\ndef main():\n    print("direct handlers:", DIRECT_HANDLERS)\n' >"$CHECK/seam.mojo"
-# shellcheck disable=SC2086
-"$MOJO" build $INCLUDE "$CHECK/seam.mojo" -o "$CHECK/seam" >"$CHECK/seam.log" 2>&1 || {
-    echo "FAIL building the seam check (see $CHECK/seam.log)"
-    exit 1
-}
-WANT="direct handlers: False"
-[ "${PACKAGE_SEAM:-stock}" = patched ] && WANT="direct handlers: True"
-if [ "$("$CHECK/seam")" != "$WANT" ]; then
-    echo "FAIL consumer: the packaged seam says '$("$CHECK/seam")', want '$WANT'"
-    exit 1
-fi
-echo "ok   consumer: the packages carry the ${PACKAGE_SEAM:-stock} seam ($WANT)"
-# The lint, as an application would run it on its own sources: beside an
-# import directory (PREFIX/lib/mojo -> PREFIX/bin), or on the PATH.
+# The lint, as an application would run it on its own sources.
 LINT=${PACKAGE_LINT:-mojo-http-lint}
-if [ -z "${PACKAGE_LINT:-}" ] && [ $# -gt 0 ] && [ -x "$1/../../bin/mojo-http-lint" ]; then
-    LINT=$1/../../bin/mojo-http-lint
-fi
-SAYS="lint: ok"
-[ "${PACKAGE_SEAM:-stock}" = patched ] && SAYS="for the patched toolchain"
-if "$LINT" "$CHECK/api_server.mojo" "$CHECK/outbound_app.mojo" >"$CHECK/lint.log" 2>&1 && grep -q "lint: ok" "$CHECK/lint.log" && grep -q "$SAYS" "$CHECK/lint.log"; then
+if "$LINT" "$CHECK/api_server.mojo" "$CHECK/outbound_app.mojo" >"$CHECK/lint.log" 2>&1 && grep -q "lint: ok" "$CHECK/lint.log"; then
     echo "ok   consumer: $(basename "$LINT") over the two examples: nothing to report ($(sed -n 's/^lint: ok (\(.*\))$/\1/p' "$CHECK/lint.log"))"
-    rm -rf "$CHECK"
+    rm -rf "${CHECK:?}"
 else
     echo "FAIL consumer: $(basename "$LINT") (see $CHECK/lint.log)"
     exit 1

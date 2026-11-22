@@ -9,7 +9,7 @@
 # field of a register-passable owner, two field stores, a field store in a
 # branch, and a field store in the loop (without `steps` that one never
 # ends). A reader inside a non-register-passable owner is right. `-O0` is
-# right everywhere. `tools/lifetime_scan.py` flags exactly the four broken
+# right everywhere. `toolchain/checks/lifetime_scan.py` flags exactly the four broken
 # functions; the lab's patch 0021 (23-patch candidate) fixes all of them.
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int

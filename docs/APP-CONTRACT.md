@@ -1,8 +1,8 @@
 # Application contract, v1.1
 
 What an application may rely on, whichever server core runs it: mojo-http
-(release Mojo) or mojo-native-http (its patched compiler; formerly
-http-mojo, "the lab" below). Each core
+or mojo-native-http (formerly http-mojo, "the lab" below; both are built
+with the patched Mojo 1.2). Each core
 implements it its own way; the user-visible behaviour, and the behaviour
 cases at the end, are shared.
 

@@ -7,8 +7,7 @@
 - the **OpenAPI document** and Swagger UI are generated.
 
 Compile-time reflection (`reflect[T]`) does the work FastAPI gets from
-Python's type hints and Pydantic, on the stock Mojo release. No Python is
-involved.
+Python's type hints and Pydantic. No Python is involved.
 
 [examples/api_server.mojo](../examples/api_server.mojo) is a complete
 application. [tests/api/fastapi_app.py](../tests/api/fastapi_app.py) is the
@@ -528,9 +527,8 @@ struct ListItems(Route):
   (`ArcPointer`), or lives in `State`.
 - **Async ones, at any depth:** an `AsyncResolver` or `AsyncDependency`
   anywhere in the tree serves the route as an async one. Each `resolve`
-  runs as a task of its own, joined, on the stock release, and is awaited
-  in the request's own task on the patched toolchain; either way a client
-  that leaves cancels it at its next wait.
+  is awaited in the request's own task; a client that leaves cancels it at
+  its next wait.
 - **In the document:** dependencies' parameters join the route's, the
   route's own first, then each dependency's once, grouped by source.
   Their form fields join the route's form body.
@@ -794,13 +792,8 @@ struct Caller(AsyncDependency):
   order with the sync dependencies, and `handle` then runs.
 - **A client that leaves cancels it** at its next wait; `handle` doesn't
   run.
-- **How:** as an async `handle` does: on Mojo 1.2 each runs as a task of
-  its own, joined. A route with one is served as an async route, whatever
-  its `handle`.
-- **Its code keeps to the async envelope,** as an async `handle`'s does.
-  One rule bites here: a number parsed by a raising call (`Int(text)`)
-  can't be kept across a wait. Parse it after the wait, or in a helper
-  that doesn't raise (rule 12).
+- **How:** as an async `handle` does: awaited in the request's own task.
+  A route with one is served as an async route, whatever its `handle`.
 
 **State** is given to the `Api`: `Api[Store](Store())`. The compiler checks
 that every `State[...]` field names the same type.
@@ -836,18 +829,17 @@ struct Later(AsyncRoute):
   500.
 - **A client that leaves cancels it:** its next wait returns
   `Status.CANCELLED`, and nothing is sent.
-- **How:** on the stock Mojo 1.2 only a task's root coroutine may raise,
-  so `handle` runs as a task of its own, which the request joins. The join
-  passes the request's cancellation on (`RaisingJoinHandle.join_linked`).
-  On the patched toolchain it is awaited directly, in the request's own
-  task (`mojo_http_toolchain.await_raising` is the one call both builds
-  make): no task for the route, for an async dependency or for an async
-  cleanup. The application code is the same.
-- **On the stock release its code keeps to the async envelope**
-  (docs/ASYNC-ENVELOPE.md): a `while`, not a `for`, around an await; no
-  `Optional` held across one; and no value from a raising call held across
-  one (rule 12). Code built only by the patched toolchain is not bound by
-  it.
+- **How:** `handle` is awaited in the request's own task, and so are an
+  async dependency (the route's own, the application's or a router's, or
+  an override's replacement) and a function-scope async cleanup: no task
+  for any of them, and the request's cancellation is their own.
+  Request-scope cleanups that wait are the exception, by design: they run
+  after the response, in one task the server supervises, so that a client
+  leaving does not cancel them.
+- **Its code is plain Mojo:** a `for` around an await, an `Optional` or a
+  value from a raising call held across one are all fine. (They were not
+  on Modular's 1.2.0 compiler, which this project no longer uses:
+  docs/ASYNC-ENVELOPE.md.)
 
 ## Errors
 
@@ -1091,8 +1083,8 @@ it too. What the two share, as of 2026-11-02:
 |---|---|---|
 | `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
 | Models, validation errors, the OpenAPI document | this guide | adapted from it |
-| `AsyncRoute` | yes (2026-11-01): `handle` runs as a task of its own, joined | yes: awaited directly (its patched compiler) |
-| `AsyncDependency` | yes (2026-11-01): each `resolve` runs as a task of its own, joined | yes: awaited directly |
+| `AsyncRoute` | yes (2026-11-01): `handle` awaited directly (since 2026-11-22) | yes: awaited directly |
+| `AsyncDependency` | yes (2026-11-01): each `resolve` awaited directly (since 2026-11-22) | yes: awaited directly |
 | `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
 | `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
 | `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
@@ -1168,9 +1160,8 @@ CPU per request.
 ## Limits
 
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
-  or async; a multipart body with files streams into its spool first. On
-  the stock release an async `handle` or dependency costs a task of its
-  own per request; on the patched toolchain neither does.
+  or async; a multipart body with files streams into its spool first. An
+  async `handle` or dependency costs no task of its own.
 - **Bounds are integers,** and dates, times and durations can't be
   bounded. A map's keys are strings, as JSON's are.
 - **A spooled upload is written on the worker,** a blocking write per

@@ -729,8 +729,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
             return GRPC_OK
     ```
 
-    The methods are `@always_inline __async def`s, which is what Mojo 1.2
-    can await, and keep to [the async envelope](ASYNC-ENVELOPE.md).
+    The methods are `@always_inline __async def`s.
   - **Not generated for:** proto2, imports, groups, extensions (each
     reported).
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over

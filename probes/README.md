@@ -1,14 +1,25 @@
 # Compiler probes: the compiler/runtime boundary
 
+What Modular's Mojo compiler does with coroutines, and where it goes wrong:
+the reproductions behind this project's compiler patches
+([toolchain/](../toolchain/README.md)) and its reports upstream
+([docs/upstream-reports/](../docs/upstream-reports/README.md)).
+
 Written against **Mojo 1.1.0 (8189361e)** and rechecked on **1.2.0
 (2016d0cd)**, macOS 27 arm64 (Apple M4) and, since 2026-10-25, Linux arm64
 (Ubuntu 24.04), where every probe and crasher behaves the same; the
 "Findings" tables describe 1.1.0 and "Rechecked on Mojo 1.2.0" lists what
-changed. Re-run everything with
-`pixi run probes` after any toolchain change. Crashers in `crashers/` are
-expected to *fail to build*; the runner flags any that start building (then
-check that they also run correctly). `repros/` holds runtime-level
-reproductions that need `-I <repo root>`.
+changed. Two ways to run them:
+
+```sh
+pixi run probes                    # this project's compiler: every answer must be right
+pixi run -e stock probes-stock     # Modular's 1.2.0: the faults, as the tables say
+```
+
+On this project's compiler every probe gives the right answer and every
+crasher in `crashers/` builds and prints what it should (the runner fails
+otherwise); on Modular's, the crashers are expected to *fail to build*.
+`repros/` holds runtime-level reproductions that need `-I <repo root>`.
 
 ## How coroutines lower (from `--emit llvm`, probe p00)
 
@@ -55,7 +66,7 @@ frame = { i32 state, ptr resume_fn, ptr ctx_cb, ptr ctx_payload,
 | p18_stack_slot_after_resume | `List` indexing through a struct pointer before a suspending loop and again inside it (Mojo 1.2.0) | **Silent stale read**: correct output, but under ASAN (`detect_stack_use_after_return`) the resumed coroutine reads a stack slot of an earlier resume: the bounds check's `Optional[SourceLocation]` temporary, whose address was saved in the frame. Clean with `-D ASSERT=none` or with the indexing in a `@no_inline` helper. Found by the Linux ASAN lane in `tests/net/test_workers.mojo` |
 | p19_var_arg_second_call | A register-passable `var` argument mutated by one method call, a loop, then a second call (Mojo 1.2.0) | **Silent miscompile**: with optimization the second call works on a stale copy (the argument doesn't advance, the result is garbage); `-O0` is right. Workaround: borrowed argument copied into a local. Found in the TLS ClientHello parser; also on the lab's `indirect19e` candidate |
 | p20_field_store_after_mutating_call | A register-passable local: a `mut self` call, a field store, then a loop calling a `mut self` method returning the same type (Mojo 1.2.0) | **Silent miscompile**: the loop never runs; Mojo ends the local's stack-slot lifetime before the field store (C17). `-O0` is right. Workaround: assign a whole new value. Found by the http-mojo lab (its HelloRetryRequest check); also on its 20-patch candidate |
-| p21_field_store_variants | Five more C17 shapes: the reader in a `Movable` owner, in a register-passable owner, two field stores, a field store in a branch, one in the loop (Mojo 1.2.0) | **Silent miscompile** in all but the `Movable` owner; `-O0` is right. `tools/lifetime_scan.py` flags exactly the four broken functions |
+| p21_field_store_variants | Five more C17 shapes: the reader in a `Movable` owner, in a register-passable owner, two field stores, a field store in a branch, one in the loop (Mojo 1.2.0) | **Silent miscompile** in all but the `Movable` owner; `-O0` is right. `toolchain/checks/lifetime_scan.py` flags exactly the four broken functions |
 | p22_raising_result_across_suspend | Register values from raising calls kept across a suspension in a raising root: a struct bound in a re-raising `try` with another value live; straight from the call; from a non-raising helper; computed after the wait; a String (Mojo 1.2.0) | **Silent miscompile** in the first (the struct's Bool reads False); the others are right. With an `Int` straight from the call it doesn't build (c11). A raising call's error flag is spilled into the value's frame slot; mojo-native-http's patch 0005 fixes it. Envelope rule 12. Found writing the API layer's AsyncDependency tests |
 | p23_effect_before_exit_test | A `while True:` that does something, then leaves by one `break` under a `<` or `>` test of a counter it steps; synchronous code (Mojo 1.2.0) | **Silent miscompile**: what comes before the test runs one time fewer (4 sends for 5). `>=` is right. The `raise-for-loops` pass; upstream report 11, envelope rule 14, lint E7 |
 | p24_nested_exit_test | The same loop with its one exit test inside another `if` (Mojo 1.2.0) | **Build failure** `'sccp' can only be run on operations with all single block regions` (the same pass) |

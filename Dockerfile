@@ -1,13 +1,18 @@
 # syntax=docker/dockerfile:1
 # A container image for a mojo-http application: by default
-# examples/app_server.mojo. Linux ARM64 or x86-64, whichever the builder runs.
+# examples/app_server.mojo. For Linux x86-64 (the platform the toolchain is
+# built for so far: toolchain/README.md).
 #
+#   pixi run toolchain-install        # once: leaves the archive the image needs
+#                                     # in build/toolchain/dist
 #   docker build -t mojo-http-app .
 #   docker build --build-arg APP=examples/hello_server.mojo -t hello .
 #   docker run --rm --init -p 8080:8080 mojo-http-app
 #
-# The build stage installs the pinned toolchain with Pixi and builds APP. The
-# runtime stage holds only the binary, the shared libraries it loads from the
+# The build stage installs the environment with Pixi and this project's
+# toolchain from its archive (toolchain/dist.lock.json pins it; .dockerignore
+# lets it into the build context), and builds APP. The runtime stage holds
+# only the binary, the shared libraries it loads from the toolchain and the
 # Pixi environment, and examples/public (app_server's files). `docker stop`
 # sends SIGTERM, which `serve` turns into a graceful drain; see
 # docs/DEPLOYING.md, also for why `--init` is worth passing.
@@ -23,10 +28,11 @@ WORKDIR /src
 COPY pixi.toml pixi.lock LICENSE ./
 RUN pixi install --locked
 COPY . .
+RUN pixi run toolchain-install
 RUN mkdir -p /out/lib \
     && pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib "$APP" -o /out/server' \
-    && ldd /out/server | awk '$3 ~ /^\/src\/\.pixi\// { print $3 }' | xargs -r cp -L -t /out/lib/
+    && ldd /out/server | awk '$3 ~ /^\/src\// { print $3 }' | xargs -r cp -L -t /out/lib/
 
 FROM ubuntu:24.04
 COPY --from=build /out/server /app/server

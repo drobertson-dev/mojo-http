@@ -51,6 +51,7 @@ from mojo_http.client.protocol import Request as OutRequest, Response as OutResp
 from mojo_http.http import HttpServer, Request, Response, Router
 from mojo_http.http.relay_h2 import relay_h2
 from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams, _h2x_begin, _h2x_done, _h2x_worker
+from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 
 
@@ -827,6 +828,81 @@ def test_a_slow_reader_holds_the_upstream_back_and_leaving_stops_it() raises:
     assert_equal(out[1], "True")
     assert_equal(out[2], "1 True")
     assert_equal(out[3], "True 1")
+
+
+# ------------------------- a body carried up by another task, then leaving
+
+
+def _make_left() -> Upstream:
+    try:
+        return Upstream(String("http://127.0.0.1:", _ports()[].back), max_conns=4, http2=True)
+    except e:
+        abort(String(e))
+
+
+@no_inline
+def _left() -> Pointer[Upstream, MutUntrackedOrigin]:
+    try:
+        return _Global["test_upstream_h2.left", _make_left].get_or_create_ptr()
+    except:
+        abort("no upstream")
+
+
+__async def forward_left(req: Request, res: Response) -> Int:
+    return __await _left()[].forward(req, res)
+
+
+def front_left() -> Router:
+    var r = Router()
+    r.fallback[forward_left]()
+    return r^
+
+
+__async def post_then_leave(port: Int, dest: Int) -> Int:
+    """An HTTP/1.1 POST whose body comes after its head, so that the task
+    carrying it upstream reads its last byte, not the request's handler;
+    then the client leaves. Whether the upstream's handler was stopped
+    (its counter), within two seconds."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        note(dest, String("no connection"))
+        return 0
+    var head = String("POST /slow HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
+    _ = __await c.stream.write_all(Int(head.unsafe_ptr()), head.byte_length())
+    _ = __await sleep_ms(100)
+    var body = String("hello")
+    _ = __await c.stream.write_all(Int(body.unsafe_ptr()), body.byte_length())
+    _ = __await sleep_ms(100)
+    c.stream.close()
+    var waited = 0
+    while count(2) == 0 and waited < 100:
+        _ = __await sleep_ms(20)
+        waited += 1
+    note(dest, String(count(2), " ", waited < 100))
+    _ = head^
+    _ = body^
+    return 0
+
+
+def test_a_client_that_leaves_after_its_body_was_carried_up_stops_the_upstream() raises:
+    """The socket's guard is for the connection's task, which runs the
+    handler, whichever task read the body's last byte (here the proxy's
+    pump): a client that leaves then cancels the handler, and with it the
+    upstream's."""
+    var back = start_back()
+    var front = HttpServer.start(front_left(), "127.0.0.1", 0, workers=1)
+    for i in range(8):
+        counts()[][i] = 0
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(post_then_leave(front.port(), Int(Pointer(to=out))))
+    _ = rt^
+    front.shutdown(2000)
+    _ = front.join()
+    back.stop()
+    _ = back.join()
+    assert_equal(len(out), 1)
+    assert_equal(out[0], "1 True")
 
 
 # ------------------------------------------------------- late, and not there

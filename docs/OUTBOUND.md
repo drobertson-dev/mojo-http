@@ -116,13 +116,10 @@ while code == 1:                                            # 1: a piece; 0: the
   its `length`, with a Content-Length that the pieces must add up to.
   `write` returns 0 or the failure's code; an upload dropped before
   `finish` closes its connection. `upload.respond()` is `finish` with the
-  response as a stream. For a piece made before a loop and written inside it, take
-  its address and length first and use `write_bytes(addr, n)`: Mojo 1.2
-  doesn't build a `String` read after an `__await` in a loop
-  ([ASYNC-ENVELOPE.md](ASYNC-ENVELOPE.md), rule 6).
-- **These are pull-style on purpose.** The stock compiler can't await a
-  function passed as a value, so nothing here takes a callback: the
-  caller's own loop asks for the next piece.
+  response as a stream. For a piece made before a loop and written inside it, `write_bytes(addr, n)` takes its address and length.
+- **These are pull-style.** Modular's 1.2.0 compiler, which this was
+  written for, can't await a function passed as a value, so nothing here
+  takes a callback: the caller's own loop asks for the next piece.
 
 ## WebSockets
 

@@ -1,64 +1,58 @@
-# The async envelope (Mojo 1.2.0)
+# What Modular's Mojo 1.2.0 gets wrong in async code, and the rule that remains
 
-Mojo's async support is experimental, and the release compiler lowers some
-coroutine shapes wrongly. This is the subset of the language that mojo-http
-stays inside on the stock release, and the rules that follow from it. The
-probes in [`probes/`](../probes/README.md) keep each claim executable: rerun
-them (`pixi run probes`) on every toolchain change. Code contributed here
-must stay inside this envelope, and `pixi run lint` and `pixi run tail-scan`
-check part of it.
+Until 22 November 2026 this page was "the async envelope": the subset of
+Mojo that mojo-http stayed inside, because Modular's 1.2.0 compiler lowers
+some coroutine shapes (and a few synchronous ones) wrongly, and the rules
+that followed from it. mojo-http is now built with its own toolchain, Mojo
+1.2 with this project's patches ([toolchain/](../toolchain/README.md)),
+whose compiler repairs the faults listed here (the status paragraphs at
+the end say what was checked for each). So **rules 1 to 7 and 9 to 19
+below no longer bind this project's code, nor an application built with
+the project's toolchain.** (Rule 4, `-O0` builds, has the one open note:
+this project's test programs build and pass at `-O0`, four of them
+checked on 22 November 2026, and an older paragraph below records a suite
+of the lab's that did not at the time.) They are kept for two reasons:
+they are the record behind the patches and the reports upstream
+([upstream-reports/](upstream-reports/README.md)), and they still hold for
+any code built with Modular's own 1.2.0.
 
-**The lint, for an application's code too.** Most of the rules below fail
-a build with an error: tiresome, but nothing wrong gets built. The ones
-that matter most are the ones that build and then misbehave, or never
-finish building, and those are what the lint reports
-(`tools/lint.mojo`; `mojo-http-lint PATH...` from the conda package,
-`pixi run lint PATH...` in a checkout):
+The probes in [`probes/`](../probes/README.md) keep each claim executable:
+`pixi run probes` runs them with the project's compiler, where every one
+must give the right answer, and `pixi run -e stock probes-stock` runs them
+with Modular's, where they show the faults.
 
-| | Reports | Rule | On the patched toolchain |
-|---|---|---|---|
-| E1 | `__await` inside a `for` loop | 1 | fixed (p03) |
-| E2 | `@no_inline` on an `__async def` | 3 | fixed (p04, p08, c01, c02, c04, c10) |
-| E3 | `__await` of an `__async def` that isn't `@always_inline` | 3 | fixed (the same) |
-| E4 | two or more values changed in a `while` loop that awaits and read after it | 7 | fixed (p14) |
-| E5 | a local's address taken where the local is last mentioned, when the address outlives the statement or is the value's own | 8 | **applies** (p31) |
-| E6 | a `while` whose condition reads a field of a value its body replaces | 9, 13 | fixed (p17, c14) |
-| E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 | fixed (p23, p24) |
-| E8 | an iterator whose `__next__` stops on `==` | 15 | fixed (p25) |
-| E9 | a `for` over a `range(...)` with an `else:` clause | 16 | fixed (p26) |
-| E10 | an `if` that leaves, in an arm of an `if`/`elif` chain, a block of a `try` or a `comptime if`: by `break` or `continue` (or `return`, in an `@always_inline` function) on a test of what the optimizer can know, or by `break` on one side and `continue` on the other in a loop it follows to its end | 17 | fixed (p27) |
+## The rule that remains
 
-It reads lines and indentation, not types, so E3 to E10 are judgements by
-name (E3 takes a call through a dot for a method and a bare one for a
-function, so a handler named `get` says nothing about `redis.get`): a
-line that is right as it stands is silenced with `# lint: ok`. On
-the probes it reports the shapes they were written to show (p01 to p04,
-p08, p14, p17, p23, p25 to p27, p31).
+One rule is the language's own, and holds on every compiler (rule 8
+below): **an address kept as an `Int` does not keep its value alive.** Mojo
+ends a value where it is last mentioned, so the address of a local taken
+at that last mention, when the address outlives the statement (`var p =
+Int(x.unsafe_ptr())`, or one given to `spawn`) or is the value's own
+(`Int(Pointer(to=x))`), is read after the value is freed, or after the
+stores that filled it were dropped. Keep the value alive past the read
+(`_ = x^`). Probe p31 shows the same wrong read on both compilers.
 
-**Which rules, for which toolchain.** Nine of the ten are faults of the
-stock compiler, and the patched toolchain's compiler has repaired each:
-the probes named in the table give a wrong answer, or don't build, on the
-stock release and are right on the patched toolchain, where `pixi run
-test-candidate` runs them. For code that only the patched toolchain
-builds, those rules say nothing, and `--toolchain patched` leaves them
-out. E5 holds on both: a value ends where it is last mentioned on every
-compiler, and an address kept as an `Int` does not extend it (p31 shows
-the same read on both). The lint's default is the toolchain it was built
-for: the stock one for `pixi run lint` and the package's `mojo-http-lint`,
-the patched one for the patched package's `mojo-http-patched-lint`. Code
-meant for both compilers, as this repository's is, is linted for the
-stock one. An application that writes only synchronous handlers, or
-`mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
-7 at all.
+The lint reports it (`tools/lint.mojo`, rule `last-use-address`; `pixi run
+lint PATH...` in a checkout, `mojo-http-lint PATH...` from the conda
+package). It reads lines and indentation, not types, so it judges by name;
+a line that is right as it stands is silenced with `# lint: ok`. The lint
+once had ten rules, E1 to E10: the other nine reported faults in the list
+below, and went when the compiler was repaired.
 
-The patched toolchain ([toolchain/](../toolchain/README.md)) fixes most of
-these defects (the status sections below say which); the default build
-doesn't depend on it.
+## The record
+
+The rest of this page is as it stood while Modular's release was this
+project's compiler, with the status of each fault on the project's
+toolchain. "The stock release" is Modular's Mojo 1.2.0; "the patched
+toolchain" is the project's own. Where it says the lint reports a shape
+(E1 to E10), or that the `tail-scan` task finds one, that was so then: of
+the lint's rules only rule 8's is left, and the two IR scans now run in
+the toolchain's validation, on its compiler, where they must find nothing.
 
 **Three toolchains, the same probes and tests (17 November 2026).** The stock
-release is this project's default; the patched 1.2 is a second build of the
-same code (`pixi run test-candidate`), unchanged; a nightly is checked now and
-then to see what upstream has fixed (`probes/README.md`).
+release was then this project's default; the patched 1.2 was a second build
+of the same code, unchanged; a nightly is checked now and then to see what
+upstream has fixed (`probes/README.md`).
 
 | | Stock 1.2.0 | Nightly 1.3.0.dev2026111705 | Patched 1.2 (mojo-native-http) |
 |---|---|---|---|
@@ -76,8 +70,7 @@ then to see what upstream has fixed (`probes/README.md`).
 The nightly's failing test files don't fail on the compiler: its standard
 library has renamed or changed what they call (`String.find` returns an
 `Optional`, `Layout(count=)` is `Layout(length=)`, a raising call may not be
-written as another call's argument). The rules below stay in force for code
-here until the pin moves to a release that fixes them.
+written as another call's argument).
 
 Milestone 0 established what the 1.1.0 compiler lowers correctly; every rule
 was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
@@ -97,7 +90,7 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
 - Running and resuming coroutines on native pthreads, including resuming on a
   different thread than the one that created the coroutine.
 
-**Broken (avoid):**
+**Broken on Modular's 1.2.0:**
 1. `await` inside a `for` loop body: loop state is silently corrupted after
    resumption. Use `while`. Enforced by `pixi run lint` (`tools/lint.mojo`).
 2. Awaiting an `async def ... raises` (even inlined): fails to lower. Raising
@@ -142,8 +135,8 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    enough when it is the address of a value on the stack and a Mojo
    function that isn't inlined reads it: the call is emitted as one that
    cannot reach the caller's stack, and the callee reads something else
-   however the value is kept (p31, part B; finding C16; `pixi run
-   tail-scan` finds such calls in a build). There the value goes in heap
+   however the value is kept (p31, part B; finding C16; the tail-call scan
+   finds such calls in a build). There the value goes in heap
    memory, or the function is inlined.
    For a trivial register type such as `UInt64`, the transfer draws a "has
    no effect" warning; a plain read (`_ = local`) keeps it alive as well
@@ -391,11 +384,15 @@ beside them that only hand-written IR reaches. Upstream's own test suites
 `raises` has its reduction now (c15) and builds there; the patches before
 0035 already fixed it.
 
-**Runtime rules that follow:**
+**How the runtime is built (what followed from the rules, and still holds as design):**
 - Tasks are always root coroutines owned by an executor.
-- Raising async code that a task must wait for (rule 2) runs as a task of
-  its own: `spawn_raising`, then `join_linked`, which also passes the
-  joiner's cancellation on. The API layer's `AsyncRoute.handle` runs so.
+- On Modular's 1.2.0, raising async code that a task must wait for (rule 2)
+  had to run as a task of its own: `spawn_raising`, then `join_linked`,
+  which also passes the joiner's cancellation on. With the project's
+  toolchain it is awaited where it is called (`AsyncRoute.handle`, an
+  async dependency's `resolve`, a function-scope async cleanup). What
+  `mojo_http.api` still runs as a task is so by design: request-scope
+  cleanups, after the response.
 - Every runtime operation that can wait is an inline awaitable built from a
   `@no_inline` synchronous *step* function (pattern adopted from the parallel
   mojo-native-http runtime). The step makes one attempt and, if it would block,

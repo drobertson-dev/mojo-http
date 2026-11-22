@@ -67,11 +67,11 @@ for probe in known-exits loop-exit loop-bounds; do
     ./\$probe > \$probe.out
     cut -c1-60 \$probe.out
 done
-"$mojo" build -I /repo/toolchain/patched -I /repo /repo/tests/http/test_parser.mojo -o test_parser
+"$mojo" build -I /repo /repo/tests/http/test_parser.mojo -o test_parser
 ./test_parser > test_parser.out
 grep Summary test_parser.out
 for server in examples/hello_server.mojo examples/app_server.mojo tests/ws/ws_server.mojo; do
-    "$mojo" build --emit object -I /repo/toolchain/patched -I /repo /repo/\$server -o server.o
+    "$mojo" build --emit object -I /repo /repo/\$server -o server.o
     echo "compiled \$server"
 done
 echo DONE

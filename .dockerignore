@@ -1,12 +1,22 @@
-# The image needs pixi.toml, pixi.lock, mojo_http/, http_app/ and examples/.
+# The image needs pixi.toml, pixi.lock, mojo_http/, http_app/, examples/,
+# toolchain/ (the compiler's pin, its installer with the probe it tries the
+# compiler on, and its launcher) and, of build/, only the toolchain's
+# archive.
 .git
 .pixi
 .claude
-build
+build/*
+!build/toolchain
+build/toolchain/*
+!build/toolchain/dist
+build/toolchain/dist/*
+!build/toolchain/dist/*.tar.xz
 handoffs
 bench
 docs
 probes
 tests
 tools
+toolchain/fixtures
+toolchain/fuzz
 *.dSYM

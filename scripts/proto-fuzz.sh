@@ -7,9 +7,8 @@
 #   pixi run proto-fuzz 1000000 7 hpack qpack  # ITERATIONS SEED [TARGET...]
 #   ASAN=0 pixi run proto-fuzz                 # without the sanitizer (faster)
 #
-# ASAN's runtime is found as scripts/sanitize.sh finds it: the toolchain's on
-# Linux; on macOS an upstream compiler-rt build (ASAN_RT, by default the
-# lab's in a sibling ../http-mojo checkout).
+# ASAN's runtime is the locked compiler-rt that `mojo` links for
+# `--sanitize address` (toolchain/bin/mojo).
 set -u
 : "${CONDA_PREFIX:?run through pixi}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,18 +23,7 @@ ENV_RT=""
 BIN=$OUT/proto
 if [ "${ASAN:-1}" = 1 ]; then
     BIN=$OUT/proto-asan
-    if [ "$(uname -s)" = "Linux" ]; then
-        FLAGS="$FLAGS -g1 --sanitize address"
-    else
-        LAB=${COMPILER_LAB:-$(cd "$ROOT/.." && pwd)/http-mojo}
-        RT=${ASAN_RT:-$LAB/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        if [ ! -f "$RT" ]; then
-            echo "ASAN runtime not found ($RT); set ASAN_RT, or ASAN=0 to fuzz without it."
-            exit 1
-        fi
-        FLAGS="$FLAGS -g1 --sanitize address -Xlinker $RT"
-        ENV_RT="DYLD_LIBRARY_PATH=$(dirname "$RT")"
-    fi
+    FLAGS="$FLAGS -g1 --sanitize address"
 fi
 # shellcheck disable=SC2086
 if ! mojo build $FLAGS "$ROOT/tests/fuzz/proto.mojo" -o "$BIN" >"$OUT/proto.build.log" 2>&1; then

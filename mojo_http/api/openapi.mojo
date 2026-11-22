@@ -18,7 +18,6 @@ from mojo_http.http.server import (
     request_ends_after_write,
     worker_drain_deadline,
 )
-from mojo_http.runtime.executor import JoinHandle, current_executor, spawn, spawn_raising
 from mojo_http.runtime.ops import cancel_requested
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 from .json import (

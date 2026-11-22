@@ -5,7 +5,8 @@
 # serves tests/asgi/asgi_app.py (a raw ASGI application that also imports
 # hashlib, so Python's OpenSSL loads beside the bundled AWS-LC) on CPython
 # 3.14 with a worker process, and on 3.14t with worker threads. Fails if a
-# library the server loaded came from a Pixi environment.
+# library the server loaded came from a Pixi environment or from the
+# toolchain's own directory.
 #
 #   sh scripts/package-wheel-check.sh build/wheel/mojo_http_asgi-*.whl
 set -eu
@@ -51,12 +52,12 @@ print(r.status, json.loads(r.read())['http_version'])" "$PORT" 2>/dev/null || ec
     fi
     kill "$server" 2>/dev/null
     wait "$server" 2>/dev/null || true
-    stray=$(printf '%s\n' "$libs" | grep -e '/\.pixi/' -e 'conda' || true)
+    stray=$(printf '%s\n' "$libs" | grep -e '/\.pixi/' -e 'conda' -e '/build/toolchain/' -e 'mojo-http-toolchain' || true)
     bundled=$(printf '%s\n' "$libs" | grep -c -e 'mojo_http_asgi' || true)
     if [ "$answer" = "200 1.1" ] && [ -z "$stray" ] && [ "$bundled" -gt 0 ]; then
-        echo "ok   wheel on CPython $python ($mode): GET /scope -> 200; $bundled libraries from the wheel, none from Pixi"
+        echo "ok   wheel on CPython $python ($mode): GET /scope -> 200; $bundled libraries from the wheel, none from Pixi or the toolchain"
     else
-        echo "FAIL wheel on CPython $python: GET /scope -> $answer; from Pixi: ${stray:-none}; from the wheel: $bundled (see $CHECK)"
+        echo "FAIL wheel on CPython $python: GET /scope -> $answer; from Pixi or the toolchain: ${stray:-none}; from the wheel: $bundled (see $CHECK)"
         status=1
     fi
 done

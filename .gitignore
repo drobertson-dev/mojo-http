@@ -27,3 +27,4 @@ __pycache__/
 *.egg-info/
 /python/build/
 tests/quic/interop/mojo-http.tar
+tests/quic/interop/mojo-http-toolchain-*.tar.xz

@@ -586,7 +586,7 @@ HTTP/1.1 share a port and TLS picks the protocol during the handshake
   or off, largest record), and sessions gained accessors (SNI, group,
   HelloRetryRequest), the RFC 8446 exporter, a half close and a KeyUpdate.
   The KeyUpdate exposed a second form of compiler bug C16; all 14 such call
-  sites in the TLS code are fixed and `pixi run tail-scan` now guards it.
+  sites in the TLS code are fixed and the `tail-scan` task now guards it.
 - *From the lab's M8 (2026-10-26):* the server rekeys by itself (KeyUpdate)
   before a key has sent `TlsConfig.rekey_after` records, 2^24 by default
   (RFC 8446 5.5's AES-GCM limit is about 2^24.5), checked with tlslite-ng

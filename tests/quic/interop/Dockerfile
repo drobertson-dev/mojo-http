@@ -1,5 +1,6 @@
 # mojo-http's server for the QUIC Interop Runner, built from the repository's root:
 #   git archive --format=tar -o tests/quic/interop/mojo-http.tar HEAD
+#   cp build/toolchain/dist/mojo-http-toolchain-*.tar.xz tests/quic/interop/
 #   docker build -t mojo-http-interop tests/quic/interop
 # It takes the simulator's endpoint setup from the image the runner's endpoints
 # start from, then installs the pinned toolchain as bench/httparena/Dockerfile does.
@@ -16,6 +17,10 @@ RUN curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VER
 WORKDIR /src
 COPY mojo-http.tar /tmp/mojo-http.tar
 RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install --locked
+# The compiler: this project's toolchain, from the archive that the source's
+# toolchain/dist.lock.json pins for this platform.
+COPY mojo-http-toolchain-*.tar.xz /src/build/toolchain/dist/
+RUN pixi run toolchain-install
 RUN pixi run mojo build -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \

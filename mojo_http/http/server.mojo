@@ -112,14 +112,17 @@ from mojo_http.runtime.io import (
     ERR_CANCELLED,
     ERR_CLOSED,
     ERR_TIMED_OUT,
+    GUARD_KEEP,
+    GUARD_LEFT,
+    GUARD_OFF,
     IO_PENDING,
     guard_on_hangup,
+    guard_with_check,
     src_at,
 )
-from mojo_http_toolchain import DIRECT_HANDLERS, TaskRef, run_direct
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
-from .app import App, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
+from .app import App, AsyncHandler, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
 from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
@@ -532,8 +535,8 @@ comptime S_WS_CLOSE = 13
 """A WebSocket's handler returned: the closing handshake
 (`websocket.mojo`)."""
 comptime S_HANDLER = 14
-"""An async handler runs in the connection's own task (`DIRECT_HANDLERS`,
-the patched toolchain): `_serve_conn` awaits it."""
+"""An async handler runs in the connection's own task: `_serve_conn`
+awaits it."""
 
 comptime EXT_WEBSOCKET = 1
 """`Conn.ext_connect`: an extended CONNECT with `:protocol websocket`."""
@@ -1303,12 +1306,12 @@ def _body_step(h: Int, g: Int, all: Bool, resumed: Bool) -> Int:
         var before = c[].body_done
         r = _h1_body_step(c, all, resumed)
         if c[].body_done and not before:
-            _nudge_joiner(c)
+            _nudge_joiner(ca)
     c[].read_busy = r == IO_PENDING
     return r
 
 
-def _nudge_joiner(c: ConnPtr):
+def _nudge_joiner(ca: Int):
     """The request's body is all read: wake its connection, which waits
     for the async handler to return, so that it starts watching for the
     client leaving (S_TASK_WAIT). The handler's task is usually the one
@@ -1316,10 +1319,10 @@ def _nudge_joiner(c: ConnPtr):
     body for it (the reverse proxy's, relay_h2.mojo). A handler running in
     the connection's own task (S_HANDLER) has the socket's guard set now
     instead."""
-    comptime if DIRECT_HANDLERS:
-        if c[].state == S_HANDLER:
-            _guard_arm(c)
-            return
+    var c = _conn(ca)
+    if c[].state == S_HANDLER:
+        _guard_arm(ca)
+        return
     var ex = exec_at(_ctx(c[].ctx)[].executor)
     var rec = ex[].current
     if c[].stream_task.rec != 0 and rec_at(c[].stream_task.rec)[].gen == c[].stream_task.gen:
@@ -2314,11 +2317,10 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
         elif st == S_FLUSH:
             r = _in_flush(c)
         elif st == S_SPAWN:
-            comptime if DIRECT_HANDLERS:
-                if not c[].watch_off:  # (not a WebSocket's: it keeps its task)
-                    c[].state = S_HANDLER
-                    return _RUN_HANDLER
-            c[].stream_task = c[].endpoint._task.spawn(_req(ca), _res(ca))
+            if not c[].watch_off:  # (not a WebSocket's: it keeps its task)
+                c[].state = S_HANDLER
+                return _RUN_HANDLER
+            c[].stream_task = c[].endpoint._spawn(_req(ca), _res(ca))
             task_hint(c[].stream_task, ca)
             c[].state = S_TASK_WAIT
         elif st == S_TASK_WAIT:
@@ -2390,25 +2392,30 @@ def _conn_free(addr: Int):
 
 comptime _RUN_HANDLER = -77
 """`_conn_step`: the request's async handler is to be awaited now, by the
-connection's task (`DIRECT_HANDLERS`)."""
+connection's task."""
 
 
 @no_inline
-def _handler_begin(ca: Int) -> TaskRef:
+def _handler_begin(ca: Int) -> AsyncHandler:
     """The request's async handler starts in the connection's task: the
     connection watches for the client leaving through the socket's guard
     (`_guard_arm`), as it would while waiting for the handler's task."""
-    var c = _conn(ca)
-    _guard_arm(c)
-    return c[].endpoint._task
+    _guard_arm(ca)
+    return _conn(ca)[].endpoint._run
 
 
 @no_inline
-def _guard_arm(c: ConnPtr):
+def _guard_arm(ca: Int):
     """Once the request's body is all read (now, or when `_nudge_joiner`
     says so): a client that has left cancels the handler now; one that
     leaves later does, through the socket's guard. Bytes first are a
-    further request: no guard."""
+    further request: no guard. Over TLS the socket cannot tell the two
+    apart (a client that leaves sends a close_notify, and may keep its
+    side open), so the guard asks `_guard_records`, which has the
+    transport read what came. The task is the connection's, which runs
+    the handler: the running task may be another (`_nudge_joiner`: the
+    reverse proxy's, carrying the body upstream)."""
+    var c = _conn(ca)
     if not (c[].h2_slot < 0 and c[].h3 == 0 and c[].body_done and not c[].watch_off and not c[].peer_eof and c[].ws == 0):
         return
     if c[].inbuf.readable() > c[].req_end:
@@ -2417,11 +2424,31 @@ def _guard_arm(c: ConnPtr):
     if _client_left(c):
         c[].peer_eof = True
         c[].keep_alive = False
-        ex[].cancel(ex[].current, rec_at(ex[].current)[].gen)
+        ex[].cancel(c[].task.rec, c[].task.gen)
         return
     if c[].watch_off:
         return
-    guard_on_hangup(c[].src, ex[].current, rec_at(ex[].current)[].gen)
+    if c[].tx_state != 0:
+        guard_with_check(c[].src, c[].task.rec, c[].task.gen, _guard_records, ca)
+    else:
+        guard_on_hangup(c[].src, c[].task.rec, c[].task.gen)
+
+
+@no_inline
+def _guard_records(ca: Int) -> Int:
+    """Bytes came for a TLS connection whose handler runs in its task
+    (`guard_with_check`; the handler is waiting, not running): the
+    transport reads them. A close_notify, or the end of input, is the
+    client leaving; plaintext is a further request's, kept in the input
+    buffer for its turn; part of a record is neither yet."""
+    var c = _conn(ca)
+    if _client_left(c):
+        c[].peer_eof = True
+        c[].keep_alive = False
+        return GUARD_LEFT
+    if c[].watch_off:
+        return GUARD_OFF
+    return GUARD_KEEP
 
 
 @no_inline
@@ -2443,16 +2470,12 @@ def _handler_end(ca: Int, code: Int) -> Int:
 __async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
     var c = _conn_new(src, gen, ctx)
     var code = _conn_step(c, False)
-    comptime if DIRECT_HANDLERS:
-        while code == IO_PENDING or code == _RUN_HANDLER:
-            if code == _RUN_HANDLER:
-                var r = __await run_direct(_handler_begin(c), _req(c), _res(c))
-                code = _handler_end(c, r)
-            else:
-                suspend_into(io_slot(_ctx(ctx)[].executor))
-                code = _conn_step(c, True)
-    else:
-        while code == IO_PENDING:
+    while code == IO_PENDING or code == _RUN_HANDLER:
+        if code == _RUN_HANDLER:
+            var handler = _handler_begin(c)
+            var r = __await handler(_req(c), _res(c))
+            code = _handler_end(c, r)
+        else:
             suspend_into(io_slot(_ctx(ctx)[].executor))
             code = _conn_step(c, True)
     _conn_free(c)

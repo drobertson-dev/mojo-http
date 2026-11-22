@@ -1,33 +1,29 @@
 #!/bin/sh
-# Run the test suite and probes with a candidate (e.g. source-built, patched)
-# Mojo compiler, alongside the pinned release lane. The release toolchain
-# stays the project default; this lane shows which envelope rules a candidate
-# relaxes and catches regressions in either direction.
+# The test suite and the probes with one build of the toolchain, its files
+# checked before and after the run: what a new build has to pass before it
+# is packed and pinned (toolchain/README.md). (`pixi run check` and
+# `pixi run probes` are the same tests and probes with the pinned
+# compiler: what CI runs.)
 #
 #   pixi run test-candidate [FILTER]
 #   MOJO_HTTP_TOOLCHAIN=/path/to/unpacked-archive pixi run test-candidate
 #   MOJO_CANDIDATE=/path/to/mojo-launcher pixi run test-candidate
 #
 # Default: the toolchain this checkout built and validated itself
-# (`pixi run toolchain-setup`, toolchain/README.md: build/toolchain/selected.json);
-# where it has built none, the archive of it that `pixi run toolchain-install`
-# unpacked (build/toolchain/installed/). MOJO_HTTP_TOOLCHAIN names an unpacked
-# archive anywhere. Either way the archive must be the one this checkout pins
-# (toolchain/dist.lock.json), and its files are checked against its own list
-# before and after the run. MOJO_CANDIDATE names any compiler, unchecked.
-# COMPILER_LAB=path names another checkout's selection; with none of these, a
-# sibling ../mojo-native-http or ../http-mojo (the lab the recipe came from) is
-# used if it is there. This lane checks the frozen compiler, runtime libraries
-# and stdlib against the selected manifest before and after
-# the run, and holds a shared lock on the lock file the manifest names
-# (`lock_file`: the frozen snapshot's use.lock since the lab's M3; older
-# manifests: source-work.lock) so a rebuild or re-freeze cannot swap the
-# toolchain mid-run. If one is in progress, the lane skips instead of waiting.
+# (`pixi run toolchain-setup`: build/toolchain/selected.json); where it has
+# built none, the pinned archive that `pixi run toolchain-install` unpacked
+# (build/toolchain/installed/). MOJO_HTTP_TOOLCHAIN names an unpacked
+# archive anywhere; it must be the one this checkout pins
+# (toolchain/dist.lock.json). MOJO_CANDIDATE names any compiler, unchecked.
+# A build of this checkout's own is checked against its manifest (the
+# frozen compiler, runtime libraries and stdlib), and a shared lock is held
+# on the lock file the manifest names so that a rebuild or re-freeze cannot
+# swap the toolchain mid-run. If one is in progress, the lane skips instead
+# of waiting.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 UNPACKED=${MOJO_HTTP_TOOLCHAIN:-}
-if [ -z "$UNPACKED" ] && [ -z "${MOJO_CANDIDATE:-}" ] && [ -z "${COMPILER_LAB:-}" ] \
-        && [ ! -f "$ROOT/build/toolchain/selected.json" ]; then
+if [ -z "$UNPACKED" ] && [ -z "${MOJO_CANDIDATE:-}" ] && [ ! -f "$ROOT/build/toolchain/selected.json" ]; then
     # The pinned archive, if `pixi run toolchain-install` unpacked it here.
     # Nothing installed (status 3), or no python3 to ask with (127): go on
     # to the other places. Something installed that is not what this
@@ -43,24 +39,12 @@ if [ -z "$UNPACKED" ] && [ -z "${MOJO_CANDIDATE:-}" ] && [ -z "${COMPILER_LAB:-}
             exit 1 ;;
     esac
 fi
-if [ -n "${COMPILER_LAB:-}" ]; then
-    LAB=$COMPILER_LAB
-elif [ -f "$ROOT/build/toolchain/selected.json" ]; then
-    LAB=$ROOT
-elif [ -d "$ROOT/../mojo-native-http" ]; then
-    LAB=$(cd "$ROOT/../mojo-native-http" && pwd)
-else
-    LAB=$(cd "$ROOT/.." && pwd)/http-mojo
-fi
-if [ -f "$LAB/build/toolchain/selected.json" ]; then
-    MANIFEST=$LAB/build/toolchain/selected.json
-else
-    MANIFEST=$LAB/compiler-lab/validated-candidate.json
-fi
+LAB=$ROOT
+MANIFEST=$ROOT/build/toolchain/selected.json
 LOCK=$LAB/$(perl -MJSON::PP -e '
     open(my $fh, "<", shift) or exit;
     my $m = decode_json(do { local $/; <$fh> });
-    print $m->{lock_file} // "build/compiler-lab/source-work.lock";
+    print $m->{lock_file} // "build/toolchain/no-lock";
 ' "$MANIFEST" 2>/dev/null)
 
 # Print the launcher named by the manifest after checking every recorded
@@ -95,7 +79,7 @@ if [ "${_CANDIDATE_LOCKED:-}" = "" ]; then
             $^F = 255;  # keep the lock fd open across exec
             open(my $fh, "<", shift) or die "cannot open lock\n";
             flock($fh, LOCK_SH | LOCK_NB) or do {
-                print "compiler-lab is rebuilding or re-freezing the candidate; skipping candidate lane\n";
+                print "the toolchain is being rebuilt or re-frozen; skipping candidate lane\n";
                 exit 75;
             };
             exec @ARGV or die "exec failed\n";
@@ -154,16 +138,11 @@ if ! "$CAND" build "$ROOT/build/keyword-check.mojo" -o "$ROOT/build/keyword-chec
     exit 0
 fi
 status=0
-# The patched toolchain's own `mojo_http_toolchain` (its async seam: handlers
-# awaited in the connection's task) goes first on the include path, unless
-# SEAM=stock asks for the stock release's seam on this compiler.
-SEAM_FLAGS="-I $ROOT/toolchain/patched"
-[ "${SEAM:-patched}" = stock ] && SEAM_FLAGS=""
-echo "== seam: ${SEAM:-patched}"
-MOJO="$CAND" MOJO_FLAGS="$SEAM_FLAGS ${MOJO_FLAGS:-}" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
-# The probes: what the candidate fixes, and (`probes/run.sh`'s status) whether
-# a crasher that builds now also prints what it should.
-PROBES_LANE=candidate MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
+MOJO="$CAND" MOJO_FLAGS="${MOJO_FLAGS:-}" OUT="$ROOT/build/candidate-tests" sh "$ROOT/tests/run.sh" "${1:-}" || status=1
+# The probes: each reproduction of a fault of Modular's release gives the
+# right answer, and (`probes/run.sh`'s status) a crasher that builds also
+# prints what it should.
+PROBES_LANE=fixed MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
 grep -E "^p[0-9]|^c[0-9]|BROKEN|-> OK|BUILT|failed as|EXIT|WRONG|unexpected" "$ROOT/build/candidate-probes.log" || true
 if [ -n "${MOJO_CANDIDATE:-}" ]; then
     :

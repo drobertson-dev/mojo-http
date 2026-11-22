@@ -9,8 +9,6 @@
 #   pixi run api-check               # against the recorded answers
 #   REFERENCE=1 pixi run api-check   # against a live FastAPI as well (needs uv)
 #   ASAN=1 pixi run api-check        # the server built with AddressSanitizer
-#   MOJO=$(python3 toolchain/dist.py installed) MOJO_FLAGS="-I toolchain/patched" pixi run api-check
-#                                    # the patched build (its compiler and seam)
 #
 # The checker uses the Python standard library only. Logs:
 # build/conformance/logs.
@@ -27,17 +25,9 @@ MULTIPART=${MULTIPART:-python-multipart==0.0.33}  # for FastAPI's Form (the inpu
 
 RUN_ENV=""
 MOJO=${MOJO:-mojo}
-# (Before `-I .` on the build lines: the patched seam's include path has to
-# come first.)
 FLAGS=${MOJO_FLAGS:-}
 if [ "${ASAN:-0}" = 1 ]; then
-    if [ "$(uname -s)" = Linux ]; then
-        FLAGS="$FLAGS -g1 --sanitize address"
-    else
-        RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        FLAGS="$FLAGS -g1 --sanitize address -Xlinker $RT"
-        RUN_ENV="DYLD_LIBRARY_PATH=$(dirname "$RT")"
-    fi
+    FLAGS="$FLAGS -g1 --sanitize address"
     RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
     echo "== server built with AddressSanitizer"
 fi

@@ -1,27 +1,45 @@
-# The patched toolchain
+# The toolchain
 
-mojo-http builds on two compilers. The stock release (Mojo 1.2.0, from
-`pixi install`) is the default. The patched toolchain is the same Mojo 1.2.0
-source with this project's compiler and standard-library fixes applied; the
-server built on it awaits a handler in the connection's own task
-(`toolchain/patched/`, the async seam) and may use what the stock compiler
-miscompiles or rejects ([the async envelope](../docs/ASYNC-ENVELOPE.md)).
+mojo-http is built with one compiler, and this is it: Mojo 1.2.0's source
+with this project's compiler and standard-library fixes applied (46
+patches, and one to the Linux driver). Modular's own 1.2.0 release
+miscompiles or rejects what this code is written in
+([the record](../docs/ASYNC-ENVELOPE.md)); it was the project's default
+compiler up to 0.0.3, with every fault worked around in the code, and is
+now used only to show the faults (`pixi run -e stock probes-stock`).
 
-This directory is the recipe for that toolchain and everything that checks
-it. Nothing built is kept here: sources are fetched, and build products,
-results and the selected toolchain stay under the ignored `build/toolchain/`.
+This directory is the recipe for the toolchain and everything that checks
+it, and its launcher for the checkout (`bin/mojo`, which the pixi
+environment puts on the path: [activate.sh](activate.sh)). Nothing built is
+kept here: sources are fetched, and build products, results and the
+selected toolchain stay under the ignored `build/toolchain/`.
 
 ```sh
-pixi run toolchain-setup            # fetch, patch, build, validate, select
-pixi run test-candidate             # this project's tests and probes on it
-pixi run toolchain-pack             # the selected toolchain as an archive
 pixi run toolchain-install          # the pinned archive, fetched, checked and unpacked
-pixi run package-conda-patched      # the patched build as two conda packages
+pixi run toolchain-setup            # fetch, patch, build, validate, select
+pixi run test-candidate             # this project's tests and probes on a new build
+pixi run toolchain-pack             # the selected toolchain as an archive
+pixi run package-conda              # the toolchain and the library as conda packages
 ```
 
-Only the first of these builds a compiler. A checkout that wants to use the
-patched toolchain, not change it, needs `pixi run toolchain-install` and
-nothing else.
+Only `toolchain-setup` builds a compiler. A checkout that wants to use the
+toolchain, not change it, needs `pixi run toolchain-install` and nothing
+else.
+
+**Platforms.** Linux x86-64 so far. Linux ARM64 and macOS (Apple silicon)
+are to come: the same recipe, built and validated on each, then packed and
+pinned (`dist.py` still has to learn macOS's layout, where the libraries
+are found another way). Until then nothing builds there.
+
+**Moving to a new Mojo.** The pin moves at Modular's releases, not with
+its nightlies: at each release the patches it has made unnecessary are
+dropped, the rest are carried over, and the standard-library changes are
+followed in this code (`probes/README.md` has the last look at a nightly).
+
+**A fault in the compiler** is fixed here, as a patch with a reproduction
+(`probes/`, and an IR test where one fits), and reported upstream
+([docs/upstream-reports/](../docs/upstream-reports/README.md)); it is not
+worked around in the server's code.
 
 ## What defines it
 
@@ -69,7 +87,7 @@ by unpacking it anywhere and running its `bin/mojo`.
 
 ```sh
 tar -xJf mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64.tar.xz
-mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64/bin/mojo build -I toolchain/patched -I . app.mojo -o app
+mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64/bin/mojo build -I . app.mojo -o app
 ```
 
 | In it | |
@@ -118,7 +136,8 @@ runs a plain program, three probes and this project's parser tests, and
 compiles three of its servers. On Rocky Linux 9, whose glibc is 2.34, the
 compiler must refuse to start, and its loader names the library that is
 too old. And `MOJO_HTTP_TOOLCHAIN=<unpacked> pixi run test-candidate` runs
-this project's whole suite, probes and crashers on it.
+this project's whole suite, probes and crashers on it (as `pixi run check`
+and `pixi run probes` do every day on the pinned one).
 
 **The pin, and where the archive is.** `pixi run toolchain-pack --pin`
 writes the archive's SHA-256, and that of its list of files, to
@@ -147,40 +166,33 @@ another way: `dist.py` says so and stops).
 
 ## As conda packages
 
-`pixi run package-conda-patched` (`scripts/package-conda-patched.sh`)
-builds the patched build as two conda packages into `build/conda`, a
-channel on disk, and tests each in an environment of its own. Nothing is
-uploaded.
+`pixi run package-conda` (`scripts/package-conda.sh`) builds two conda
+packages into `build/conda`, a channel on disk, and tests each in an
+environment of its own. Nothing is uploaded.
 
 | Package | |
 |---|---|
 | `mojo-http-toolchain` (`recipe/toolchain/`) | the pinned archive's tree under `opt/mojo-http-toolchain`, and `bin/mojo-patched`, a link to its launcher. Version: Mojo's with the pin's revision (`1.2.0.1`); the build string carries the recipe's hash. rattler-build is told to relocate nothing, and the package's test holds the installed files to the archive's own `SHA256SUMS` |
-| `mojo-http-patched` (`recipe/patched/`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, with the patched seam, in the toolchain's own `lib/mojo`, beside its standard library; and `mojo-http-patched-lint`. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, reads the seam back, and runs the lint |
+| `mojo-http` (`recipe/recipe.yaml`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, in the toolchain's own `lib/mojo`, beside its standard library; and `mojo-http-lint`. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, and runs the lint |
 
-So a project gets the patched build with one dependency:
+So a project gets the library and its compiler with one dependency:
 
 ```sh
-pixi add mojo-http-patched          # brings mojo-http-toolchain
+pixi add mojo-http                  # brings mojo-http-toolchain
 mojo-patched build -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
     -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib app.mojo -o app
 ```
 
 The toolchain is under `opt/` with a command of its own, not in the place
-of `mojo`, so that it shares an environment with Modular's release: the
-stock `mojo`, its formatter and its language server stay what they are, and
-the stock package `mojo-http` and `mojo-http-patched` can both be
-installed (their files are apart). The package states no `__glibc`
+of `mojo`, so that it shares an environment with Modular's release:
+Modular's `mojo`, its formatter and its language server stay what they
+are. The package states no `__glibc`
 requirement, as Modular's does not: pixi takes glibc 2.28 as the system's
 unless a project says otherwise, and the requirement would make `pixi add`
 fail for everyone; on a system that is too old the compiler says which
-library it misses. The patched package's lint is `mojo-http-patched-lint`:
-the lint built for the patched toolchain, which by default reports the
-one rule of ten that its compiler does not repair (`--toolchain stock`
-gives the rest, for code meant for both;
-[the envelope](../docs/ASYNC-ENVELOPE.md) has the table). The names
-(`mojo-http-toolchain`, `mojo-http-patched`, `mojo-patched`,
-`mojo-http-patched-lint`) and the version scheme are working ones:
-nothing has been published under them.
+library it misses. The names (`mojo-http-toolchain`, `mojo-patched`) and
+the version scheme are working ones: nothing has been published under
+them.
 
 ## What validation runs
 
@@ -197,7 +209,7 @@ In order (`setup.py`), each writing its record under
 | `owned-debug`, `capture`, `float-format`, `associated-field`, `global-drop`, `global-key`, `global-indexed`, `target-os`, `contextual-conditional` regressions | one compiler or standard-library fix each, at `-O0`, `-O3` and under ASAN |
 | `loop-exit-regressions` | the loop passes (patches 0035 to 0046): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
 | `upstream-tests` | Linux: upstream's own lit suites from the source tree (903 tests). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
-| `validate-application` | this project on the frozen build: every test with the patched seam, every probe and crasher (`scripts/candidate.sh`); every test with the stock seam; every test under ASAN |
+| `validate-application` | this project on the frozen build: every test, every probe and crasher (`scripts/candidate.sh`); every test under ASAN |
 
 ## Layout
 
@@ -210,7 +222,7 @@ In order (`setup.py`), each writing its record under
 | `probes/` | reproducers: Mojo programs and MLIR tests, one per fault fixed |
 | `fixtures/` | frozen inputs: reduced crash cases, and `fixtures/astra/` (below) |
 | `fuzz/` | the differential fuzzers of the loop passes |
-| `patched/` | the patched seam of the server (`mojo_http_toolchain`): source, not part of the recipe |
+| `bin/mojo`, `activate.sh` | `mojo` in the checkout's pixi environment: runs the pinned toolchain that `toolchain-install` unpacked (or `MOJO_HTTP_TOOLCHAIN`), and links the locked ASAN runtime for `--sanitize address` |
 | [NOTES.md](NOTES.md) | what each patch repairs and how each check came about |
 | [PYTHON-ABI.md](PYTHON-ABI.md) | the separate check of the Python module boundary (patch 24) against several interpreters |
 

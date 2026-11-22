@@ -36,9 +36,10 @@ each milestone's notes, measurements and decisions, in order.
 
 ## Principles
 
-- **Stock compiler.** This repository builds on the Mojo release, inside
-  [the async envelope](ASYNC-ENVELOPE.md). Compiler repairs belong to
-  mojo-native-http.
+- **Its own compiler.** This repository builds with Mojo 1.2 and its own
+  patches ([toolchain/](../toolchain/README.md)), since 22 November 2026. A
+  compiler fault is repaired there, not worked around here
+  ([what Modular's release gets wrong](ASYNC-ENVELOPE.md)).
 - **No legacy compatibility** without a concrete need (TLS 1.3 only, for
   example). Every old mode is more surface area.
 - **The fastest option is the default.** When the platform refuses it, the

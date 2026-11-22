@@ -24,14 +24,7 @@ LINK="-Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlin
 FLAGS=""
 RUN_ENV=""
 if [ "${ASAN:-1}" = 1 ]; then
-    if [ "$(uname -s)" = Linux ]; then
-        FLAGS="-g1 --sanitize address"
-    else
-        RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        [ -f "$RT" ] || { echo "ASAN runtime not found ($RT); set ASAN_RT, or ASAN=0"; exit 1; }
-        FLAGS="-g1 --sanitize address -Xlinker $RT"
-        RUN_ENV="DYLD_LIBRARY_PATH=$(dirname "$RT")"
-    fi
+    FLAGS="-g1 --sanitize address"
     RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
 fi
 for s in h2/h2_server ws/ws_server h3/h3_server; do

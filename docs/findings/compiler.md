@@ -254,12 +254,12 @@ the alloca as the argument, and the peer (BoGo's runner, then tlslite-ng)
 couldn't decrypt what followed: the keys came out wrong. The same logic
 with the message as a string constant and the secret in the session's
 heap memory works. This pattern was all over the TLS code (it passes
-buffers as addresses), so `tools/tail_alloca_scan.py` lists every `tail
+buffers as addresses), so `toolchain/checks/tail_alloca_scan.py` (then in `tools/`) lists every `tail
 call` whose arguments derive from a caller alloca (directly, through GEPs,
 or as integers). It found 14 sites, all in `mojo_http/tls`, none in the
 runtime or HTTP code; they're fixed (heap scratch space for the handshake's
 temporaries, string constants for fixed records, static zeros for the key
-schedule, the nonce helper inlined), and `pixi run tail-scan` fails if one
+schedule, the nonce helper inlined), and the `tail-scan` task fails if one
 comes back, with probe p19 as its negative control. Tests passed with most
 of them in place: LLVM exploited only some, which is what makes a guard
 necessary.
@@ -301,13 +301,13 @@ object, so the loads fold to anything. Each part matters: without
 `sub` that reads only a u16, or with `r = Reader(...)` instead of the field
 store, the markers are right. `-O0` is right.
 
-Our code has no such site: `tools/lifetime_scan.py` (a forward
+Our code has no such site: `toolchain/checks/lifetime_scan.py` (then in `tools/`; a forward
 may-analysis over each function's blocks: any load, store or call through
 an alloca, or a pointer derived from it, while that alloca may be past its
 lifetime.end) finds none in the IR of the examples, the BoGo shim, the
 HTTP/2 test server or any test program, out of ~52,000 lifetime markers;
 our `hello_retry_digest` takes the extension list with `r.sub(2)` instead
-of narrowing a reader by hand. `pixi run tail-scan` now runs it too, with
+of narrowing a reader by hand. the `tail-scan` task now runs it too, with
 p20 as its negative control.
 
 It is wider than the lab's shape. Probe p21 has five more: the reader as a

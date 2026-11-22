@@ -1,16 +1,14 @@
-# The toolchain's seam (mojo_http_toolchain): which one this build has, and
-# what it changes. On the stock release every async request is a task of
-# its own; on the patched toolchain an HTTP/1.1 connection's task awaits its
-# handlers itself, so pipelined requests on one connection spawn nothing.
+# What an async handler costs in tasks: an HTTP/1.1 connection's own task
+# awaits its requests' handlers, so pipelined requests on one connection
+# spawn nothing.
 
 from std.memory import dealloc, Layout, ThinAllocation
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, TestSuite
 
 from mojo_http.http import HttpServer, Request, Response, Router
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, current_executor, now_ns
-from mojo_http_toolchain import DIRECT_HANDLERS, TOOLCHAIN
 
 
 __async def spawned(req: Request, res: Response) -> Int:
@@ -95,9 +93,7 @@ def bodies(resp: String) -> List[Int]:
     return out^
 
 
-def test_the_seam_and_what_it_changes() raises:
-    assert_true(TOOLCHAIN == "stock" or TOOLCHAIN == "patched", TOOLCHAIN)
-    assert_equal(DIRECT_HANDLERS, TOOLCHAIN == "patched")
+def test_a_connection_awaits_its_async_handlers() raises:
     var r = Router()
     r.get[spawned]("/spawned")
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
@@ -111,10 +107,8 @@ def test_the_seam_and_what_it_changes() raises:
     _ = server.join()
     var counts = bodies(resp)
     assert_equal(len(counts), 5, resp)
-    # Five requests, one connection: a task each on the stock release (the
-    # count goes up by one a request), none on the patched toolchain.
-    var grew = counts[4] - counts[0]
-    assert_equal(grew, 0 if DIRECT_HANDLERS else 4, resp)
+    # Five requests, one connection: no task for any of them.
+    assert_equal(counts[4] - counts[0], 0, resp)
 
 
 def main() raises:

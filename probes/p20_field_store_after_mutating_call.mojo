@@ -15,7 +15,7 @@
 # Found by the http-mojo lab on 2026-10-26 (its HelloRetryRequest check
 # compared no extensions at all at -O3); this is its reproducer made
 # stdlib-only. Present on Mojo 1.2.0 and on the lab's 20-patch candidate.
-# `pixi run tail-scan` lists such accesses in our programs' IR (C17).
+# toolchain/checks/lifetime_scan.py lists such accesses in a program's IR (C17).
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int
     var pos: Int

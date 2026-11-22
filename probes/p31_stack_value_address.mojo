@@ -17,8 +17,8 @@
 #    callee cannot reach the caller's stack; LLVM then drops the stores, or
 #    forwards old values across the call. Finding C16's second form
 #    (docs/findings/compiler.md), reached here without a `var` argument.
-#    Heap memory is not affected. `pixi run tail-scan` finds such calls in
-#    a build's IR. The lab's patch 0020 (no `tail` marker from the front
+#    Heap memory is not affected. toolchain/checks/tail_alloca_scan.py finds
+#    such calls in a build's IR. The lab's patch 0020 (no `tail` marker from the front
 #    end) fixes it: right on the patched toolchain.
 #
 # Default optimization.

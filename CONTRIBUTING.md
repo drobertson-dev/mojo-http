@@ -12,9 +12,9 @@ and the relevant protocol tests. Run `pixi run sanitize` for lifetime,
 ownership or wait-registration changes. For performance claims, include raw
 before/after measurements and the workload, not only a throughput number.
 
-The stock compiler is this project's default. Preserve the validated source
-shapes described in [the async envelope](docs/ASYNC-ENVELOPE.md).
-An optional candidate-compiler pass does not replace release-compiler checks.
+The compiler is the project's own toolchain (`pixi run toolchain-install`;
+[toolchain/](toolchain/README.md)). A fault in it is fixed in the compiler,
+with a reproduction, not worked around in this code.
 
 Keep generated environments, binaries and local results out of commits.
 Contributions use the repository's license unless explicitly stated otherwise.

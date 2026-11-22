@@ -168,10 +168,16 @@ struct IoSource(Movable):
     var g_gen: Int
     """A guard (`guard_on_hangup`): the task cancelled if the peer closes or
     the connection fails, unless bytes come first; 0 for none."""
+    var g_ctx: Int
+    var g_check: GuardCheck
+    """A guard whose bytes only its owner can read (`guard_with_check`: TLS
+    records): `g_check(g_ctx)` says what they were. `g_ctx` 0 for none."""
 
     def __init__(out self):
         self.g_rec = 0
         self.g_gen = 0
+        self.g_ctx = 0
+        self.g_check = _guard_unasked
         self.gen = 1
         self.fd = -1
         self.open = False
@@ -475,6 +481,7 @@ struct IoDriver(Movable):
         s[].peer = 0
         s[].peer6 = Ipv6(0, 0)
         s[].g_rec = 0
+        s[].g_ctx = 0
         s[].executor = executor
         s[].uring = uring
         s[].is_ring = False
@@ -1206,11 +1213,15 @@ struct IoDriver(Movable):
             s[].rx_op = 0
             s[].rx_stop = False
         if s[].g_rec != 0:
-            # Bytes first (a further request): the guard is off. The end of
-            # input, or an error, with nothing queued before it: the client
-            # left.
+            # Bytes first (a further request): the guard is off, unless its
+            # owner has to read them to tell (`guard_with_check`), which it
+            # is asked to once they are queued. The end of input, or an
+            # error, with nothing queued before it: the client left.
             if res > 0 or len(s[].rx_q) > 0:
-                s[].g_rec = 0
+                if s[].g_ctx != 0:
+                    woken.append(WaitToken(op.src, s[].gen, GUARD_ASK_SEQ))
+                else:
+                    s[].g_rec = 0
             elif res == 0 or (res < 0 and res != -_ENOBUFS and res != -_ECANCELED and res != -_EINVAL):
                 woken.append(WaitToken(s[].g_rec, s[].g_gen, GUARD_SEQ))
                 s[].g_rec = 0
@@ -1370,6 +1381,24 @@ struct IoDriver(Movable):
 comptime GUARD_SEQ = -7
 """A woken token with this wait sequence is a guard's (`guard_on_hangup`):
 its task is to be cancelled, not woken (`wake_io` in the executor)."""
+comptime GUARD_ASK_SEQ = -8
+"""A woken token with this wait sequence asks a guard's owner what the
+bytes that came were (`guard_with_check`); its `rec` and `gen` are the
+source's, not a task's (`guard_ask`)."""
+
+comptime GuardCheck = def(Int) thin -> Int
+"""What a guard's owner makes of the bytes that came (`guard_with_check`),
+given its context: one of the three below."""
+comptime GUARD_KEEP = 0
+"""Nothing to tell yet (part of a record): the guard stays."""
+comptime GUARD_OFF = 1
+"""A further request's bytes: the guard is off."""
+comptime GUARD_LEFT = 2
+"""The end of the peer's input: the task is cancelled."""
+
+
+def _guard_unasked(ctx: Int) -> Int:
+    return GUARD_OFF
 
 
 def guard_on_hangup(src: Int, rec: Int, gen: Int):
@@ -1382,19 +1411,55 @@ def guard_on_hangup(src: Int, rec: Int, gen: Int):
     var s = src_at(src)
     s[].g_rec = rec
     s[].g_gen = gen
+    s[].g_ctx = 0
+
+
+def guard_with_check(src: Int, rec: Int, gen: Int, check: GuardCheck, ctx: Int):
+    """`guard_on_hangup` for a connection whose bytes the socket cannot
+    tell apart: over TLS a peer that leaves sends a record (close_notify),
+    and may leave its side of the connection open. When bytes come,
+    `check(ctx)` reads them and says what they were (`GUARD_KEEP`,
+    `GUARD_OFF`, `GUARD_LEFT`). It is called on the worker, between tasks,
+    once the bytes are there to read; the guarded task is not running."""
+    var s = src_at(src)
+    s[].g_rec = rec
+    s[].g_gen = gen
+    s[].g_check = check
+    s[].g_ctx = ctx
 
 
 @no_inline
-def _guard_check(s: SrcPtr, mut woken: List[WaitToken]):
-    """The socket of a guarded source is ready (epoll): a peek tells a
-    further request's bytes (the guard off) from the end of input or a
-    failure (the task cancelled). Over TLS the bytes may be a close_notify:
-    those take the guard off too, and the handler runs to its end."""
+def guard_ask(src: Int, gen: Int) -> WaitToken:
+    """Bytes came for a source guarded with a check (`GUARD_ASK_SEQ`): ask
+    its owner. The token of the task to cancel, or one with `rec` 0."""
+    var s = src_at(src)
+    if not s[].open or s[].gen != gen or s[].g_rec == 0 or s[].g_ctx == 0:
+        return WaitToken(0, 0, 0)  # closed, or the guard taken off, since
+    var verdict = s[].g_check(s[].g_ctx)
+    if verdict == GUARD_KEEP or s[].g_rec == 0:
+        return WaitToken(0, 0, 0)
+    var tok = WaitToken(s[].g_rec, s[].g_gen, GUARD_SEQ)
+    s[].g_rec = 0
+    if verdict == GUARD_LEFT:
+        return tok
+    return WaitToken(0, 0, 0)
+
+
+@no_inline
+def _guard_check(src: Int, mut woken: List[WaitToken]):
+    """The socket of a guarded source is ready (epoll): a peek tells bytes
+    from the end of input or a failure (the task cancelled). Bytes are a
+    further request's (the guard off), unless the guard has a check: then
+    its owner is asked what they were, once this round's events are in."""
+    var s = src_at(src)
     var p = sys_peek(c_int(s[].fd))
     if p == PEEK_NONE:
         return
     if p == PEEK_EOF or p == PEEK_ERROR:
         woken.append(WaitToken(s[].g_rec, s[].g_gen, GUARD_SEQ))
+    elif s[].g_ctx != 0:
+        woken.append(WaitToken(src, s[].gen, GUARD_ASK_SEQ))
+        return
     s[].g_rec = 0
 
 
@@ -1411,7 +1476,7 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
             if s[].open:
                 var r = io[].poller.readiness(i)
                 if s[].g_rec != 0 and (r & (READABLE | HANGUP | ERROR)) != 0:
-                    _guard_check(s, woken)
+                    _guard_check(token, woken)
                 if (r & (HANGUP | ERROR)) != 0:
                     s[].hup = s[].hup or (r & HANGUP) != 0
                     s[].err = s[].err or (r & ERROR) != 0

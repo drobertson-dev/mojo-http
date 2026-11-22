@@ -1,5 +1,6 @@
 #!/bin/bash
-# Inside the box's mojo-http-base:local image, the tree to measure at /work: instructions per
+# Inside the box's mojo-http-base:local image (pixi's environment in /src, with the project's
+# toolchain installed there: `pixi run toolchain-install`), the tree to measure at /work: instructions per
 # function and per source line (callgrind, one worker, an AVX2 build with line tables), or
 # with CG_CACHE=1 its cache model, with enough connections that each one's state is cold.
 # Valgrind refuses io_uring, so this counts the epoll path.

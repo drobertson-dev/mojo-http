@@ -623,7 +623,7 @@ def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     hs[].producing = True
     sc[].wait_since = -1
     sc[].body_start = exec_at(_ctx(sc[].ctx)[].executor)[].now()
-    sc[].stream_task = sc[].endpoint._task.spawn(_req(hs[].ctx), _res(hs[].ctx))
+    sc[].stream_task = sc[].endpoint._spawn(_req(hs[].ctx), _res(hs[].ctx))
     _join(h, sc[].stream_task)
 
 

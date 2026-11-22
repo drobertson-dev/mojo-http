@@ -482,6 +482,22 @@ def tls_seal(addr: Int, data: Int, n: Int) -> Bool:
     return True
 
 
+def tls_close_notify(addr: Int) -> Bool:
+    """Queue this side's close_notify (RFC 8446 6.1): the end of what it
+    sends. The session still receives, and the connection stays open until
+    it is closed."""
+    var t = _tls(addr)
+    if t[].state != _OPEN and t[].state != _CLOSED:
+        return False
+    var alert = List[UInt8](length=2, fill=UInt8(1))  # (level: warning)
+    alert[1] = UInt8(ALERT_CLOSE_NOTIFY)
+    var ok = t[].write.seal(t[].tx, CT_ALERT, Int(alert.unsafe_ptr()), 2)
+    _ = alert^
+    if not ok:
+        return _bad(t, "sealing a TLS record failed")
+    return True
+
+
 # --------------------------------------------------------------------------
 # The handshake
 # --------------------------------------------------------------------------

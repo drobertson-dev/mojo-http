@@ -3,17 +3,25 @@
 Draft reports of Mojo compiler (and four standard library) bugs this project found, kept here for anyone
 exploring the compiler's async lowering. **They have not been filed
 upstream.** Each has a small reproducer that uses only the standard library;
-the [async envelope](../ASYNC-ENVELOPE.md) has the workarounds this code base
-uses instead.
+[the record](../ASYNC-ENVELOPE.md) has each fault as it shows in code, and
+this project's toolchain ([toolchain/](../../toolchain/README.md)) the patch
+that repairs it.
+
+[INDEX.md](INDEX.md) lists every patch the toolchain carries, the fault it
+repairs, its reproduction here and whether a report below covers it: about
+44 distinct faults, 25 of them written up in the twelve reports and the
+comments, 19 not yet.
 
 None had an upstream issue as of 2026-10-25 (all open and closed
 modular/modular issues mentioning async, coroutines or `await` were checked,
 plus targeted searches). They are written in the format of Modular's Mojo bug
 template, with comments for issues that already exist.
 
-To run a reproducer:
+To run a reproducer with Modular's release, which shows the fault, and
+with this project's compiler, which does not:
 
 ```sh
+pixi run -e stock sh -c '$CONDA_PREFIX/bin/mojo run docs/upstream-reports/repros/loop_values.mojo'
 pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 ```
 

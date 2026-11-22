@@ -2,8 +2,9 @@
 
 How mojo-http is built: what it depends on, how it is layered, and how a
 connection is served. The module docstrings hold the detail; this is the
-map. Several choices here follow from the compiler limits described in
-[the async envelope](ASYNC-ENVELOPE.md).
+map. Several choices here date from the limits of Modular's 1.2.0 compiler
+([the record](ASYNC-ENVELOPE.md)), which this project built with until it
+moved to its own toolchain; where one still shows, it says so.
 
 ## Dependency rule
 
@@ -206,20 +207,22 @@ the entries in it.
    locks. Once a request's head arrives, the application picks an endpoint:
    - **a synchronous handler** runs after the body (up to `max_body`) is
      buffered;
-   - **an async handler** starts at once, as its own task on the same
-     worker. It can await, read the body as it arrives, and stream the
-     response, while the connection waits for it.
+   - **an async handler** starts at once, on the same worker: an
+     HTTP/1.1 connection's own task awaits it; an HTTP/2 or HTTP/3 stream
+     and a WebSocket get a task each. It can await, read the body as it
+     arrives, and stream the response.
 
-   The release compiler shapes this interface. On it:
-   - awaiting a handler as a child coroutine is broken (envelope rule 3),
-     so each async request is its own task;
-   - awaits of raising functions don't lower (rule 2), so handlers return
-     status codes rather than raising;
-   - owned arguments to async functions don't compile, so handlers get
-     handles rather than owned requests;
-   - async functions can't be called through a pointer (compiler C8), so
-     endpoints hold synchronous spawn thunks, instantiated per handler at
-     compile time.
+   Modular's 1.2.0 compiler shaped this interface, and two of its marks
+   remain as the handler contract:
+   - awaits of raising functions didn't lower there (rule 2), so handlers
+     return status codes rather than raising;
+   - owned arguments to async functions didn't compile, so handlers get
+     handles rather than owned requests.
+
+   Two others are gone with it: an async request was a task of its own
+   (awaiting a child coroutine was broken, rule 3), and endpoints held
+   synchronous spawn thunks (an async function could not be called through
+   a pointer). An endpoint now holds the async handler itself.
 
    mojo-native-http's patches lift each of these limits, so its
    implementation of the same [contract](APP-CONTRACT.md) is free to await

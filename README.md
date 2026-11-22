@@ -4,11 +4,12 @@ A native Mojo HTTP server and runtime built around compiler-generated
 coroutines, its own cooperative scheduler, and nonblocking kqueue/epoll I/O.
 Each worker owns its executor and connections.
 
-It runs on the **stock Mojo 1.2.0 release**, using source shapes that work
-with the release compiler. The same source also builds on a patched Mojo 1.2
-whose recipe is in this repository ([toolchain/](toolchain/README.md): the
-compiler and standard-library fixes, and what validates them; `pixi run
-toolchain-install` unpacks a built one).
+It is built with **its own toolchain: Mojo 1.2 with this project's compiler
+and standard-library patches**, whose recipe is in this repository
+([toolchain/](toolchain/README.md): what the patches repair, and what
+validates them). `pixi run toolchain-install` unpacks a built one into the
+checkout; the ASGI wheel and the conda packages bring it with them.
+Modular's own 1.2.0 release does not build this code.
 
 **Experimental and shared as-is.** Development happens when the author has time
 and interest. There is no maintenance or support commitment. Forks and pull
@@ -17,14 +18,16 @@ requests are welcome; review and responses are not guaranteed. See
 
 ## Quick start
 
-Install [Pixi](https://pixi.sh/latest/installation/). Tested hosts are Apple
-Silicon macOS, and Linux ARM64 and x86-64 (Ubuntu 24.04 with a system C
-toolchain).
+Install [Pixi](https://pixi.sh/latest/installation/). The host is Linux
+x86-64 (Ubuntu 24.04 with a system C toolchain; glibc 2.35 or later): the
+one platform the toolchain is built for so far. Linux ARM64 and Apple
+Silicon macOS follow when it is built for them.
 
 From a clone of this repository:
 
 ```sh
 pixi install --locked
+pixi run toolchain-install   # the compiler, fetched from this repository's release (needs gh)
 pixi run check
 pixi run build-examples
 ./build/hello_server 8080 4
@@ -178,7 +181,7 @@ limits; local loopback results are not deployment performance guarantees.
 
 | Command | Purpose |
 |---|---|
-| `pixi run check` | Async-hazard lint, generated-table check and tests |
+| `pixi run check` | The toolchain's files, the lint, generated-table checks and tests |
 | `pixi run check-repo` | Repository hygiene and documentation links |
 | `pixi run test FILTER` | Tests selected by path substring |
 | `pixi run sanitize FILTER` | AddressSanitizer checks; see `scripts/sanitize.sh` |
@@ -186,7 +189,7 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run net-fuzz` | HTTP/1.1, HTTP/2, WebSocket and HTTP/3 conversations fuzzed against AddressSanitizer servers |
 | `pixi run alloc-census` | Heap allocations per request in steady state, HTTP/1.1, HTTP/2 and HTTP/3 |
 | `pixi run fuzz` | The API layer's parsers fuzzed against FastAPI, Starlette and Pydantic |
-| `pixi run probes` | Compiler behavior and retained failure reproducers |
+| `pixi run probes` | The reproductions of Modular's compiler faults, all right on this toolchain |
 | `pixi run tls-interop` | Independent TLS clients |
 | `pixi run mtls-check` | Client certificates and certificate reload against OpenSSL, Python's ssl, curl and aioquic |
 | `pixi run tlsfuzzer` / `pixi run bogo` | Pinned TLS conformance suites |
@@ -204,16 +207,16 @@ limits; local loopback results are not deployment performance guarantees.
 | `pixi run soak SECONDS PROFILES` | Mixed H1 and H2/TLS traffic, resource samples and shutdown |
 | `pixi run bench-runtime` | Runtime microbenchmarks |
 | `pixi run build-tools` | Go reference/load tools and, on macOS, the C syscall benchmark |
-| `pixi run test-candidate` | Optional companion compiler checks; not a release-gate substitute |
+| `pixi run test-candidate` | Tests and probes with a new build of the toolchain, before it is pinned |
 
 [Building and testing](docs/BUILDING.md) has every task and its prerequisites.
 
-Mojo async support is experimental. Code on the stock compiler must respect
-the [async envelope](docs/ASYNC-ENVELOPE.md):
-in particular, awaited helper and ownership shapes need care, and cancellation
-results must be checked in loops. The probes keep those constraints executable,
-and the lint (`pixi run lint PATH`, or `mojo-http-lint` from the package)
-reports, in an application's own code, the ones that build and then misbehave.
+Mojo async support is experimental, and Modular's 1.2.0 compiler gets a
+number of async shapes wrong: [the record of them](docs/ASYNC-ENVELOPE.md)
+is what this project's toolchain repairs, and the probes keep each one
+executable. One rule is the language's own and stays: an address kept as an
+`Int` does not keep its value alive. The lint (`pixi run lint PATH`, or
+`mojo-http-lint` from the package) reports it in an application's own code.
 
 ## Layout and documentation
 
@@ -235,7 +238,7 @@ docs/       design, contracts and findings
 - [Outbound HTTP](docs/OUTBOUND.md)
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
-- [The async envelope](docs/ASYNC-ENVELOPE.md)
+- [What Modular's Mojo 1.2.0 gets wrong in async code](docs/ASYNC-ENVELOPE.md)
 - [Status and next work](docs/PLAN.md)
 - [Portable application contract](docs/APP-CONTRACT.md)
 - [Modularity](docs/MODULARITY.md)

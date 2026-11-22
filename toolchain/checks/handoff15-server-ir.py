@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Retain and check the IR of this project's servers at O0 and O3.
 
-Each program is built with the candidate and its own seam
-(toolchain/patched), and its IR is scanned for the two shapes Mojo 1.2
-miscompiles without saying so: an LLVM tail call that receives an address of
-the caller's stack, and a use of a stack slot after its lifetime ended.
-scripts/tail-scan.sh makes the same scans on the stock release; here no
-finding at all is accepted.
+Each program is built with the candidate, and its IR is scanned for the two
+shapes Modular's Mojo 1.2.0 miscompiles without saying so: an LLVM tail call
+that receives an address of the caller's stack, and a use of a stack slot
+after its lifetime ended. No finding at all is accepted.
 """
 import argparse
 import gzip
@@ -38,7 +36,7 @@ def sha(path):
 
 def inputs():
     files = [ROOT / name for name in PROGRAMS]
-    for folder in ('mojo_http', 'mojo_http_toolchain', 'toolchain/patched', 'examples'):
+    for folder in ('mojo_http', 'examples'):
         files += sorted((ROOT / folder).rglob('*.mojo'))
     return {str(f.relative_to(ROOT)): sha(f) for f in sorted(set(files))}
 
@@ -56,7 +54,7 @@ for program in PROGRAMS:
         stem = Path(program).stem + '-o' + level
         ir = work / (stem + '.ll')
         command = [sys.executable, '-B', str(ROOT / 'toolchain/checks/candidate-mojo.py'), 'build',
-                   '-O' + level, '--num-threads', '2', '-I', str(ROOT / 'toolchain/patched'),
+                   '-O' + level, '--num-threads', '2',
                    '-I', str(ROOT), '--emit', 'llvm', str(ROOT / program), '-o', str(ir)]
         with (out / (stem + '.log')).open('wb') as log:
             built = subprocess.run(command, cwd=ROOT, env=env, stdout=log,

@@ -1,12 +1,13 @@
-# The patched toolchain as a conda package: the pinned archive's tree under
-# opt/mojo-http-toolchain, exactly as it is unpacked (toolchain/dist.py),
-# and bin/mojo-patched, a link to its launcher. It is under opt/, with a
-# command of its own, so that it can share an environment with Modular's
-# release (whose `mojo`, formatter and language server stay what they are).
+# This project's toolchain as a conda package: the pinned archive's tree
+# under opt/mojo-http-toolchain, exactly as it is unpacked
+# (toolchain/dist.py), and bin/mojo-patched, a link to its launcher. It is
+# under opt/, with a command of its own, so that it can share an environment
+# with Modular's release (whose `mojo`, formatter and language server stay
+# what they are).
 # rattler-build is told to leave every byte alone: the tree finds itself
 # from where it is, and its files are the validated ones.
 #
-#   pixi run package-conda-patched   # scripts/package-conda-patched.sh sets the variables
+#   pixi run package-conda   # scripts/package-conda.sh sets the variables
 
 context:
   version: ${{ env.get("TOOLCHAIN_VERSION") }}

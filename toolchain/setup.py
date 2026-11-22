@@ -305,7 +305,7 @@ def bootstrap(args: argparse.Namespace) -> None:
         if host.startswith("linux-"):
             candidate["validation"].append(
                 f"build/toolchain/results/{label}-upstream-tests/status.json")
-        candidate["status"] = "Validated locally: compiler checks; this project's tests on both seams, its probes and crashers, and its tests under ASAN."
+        candidate["status"] = "Validated locally: compiler checks; this project's tests, its probes and crashers, and its tests under ASAN."
         selected = BUILD / "selected.json"
         if selected.exists():
             previous = BUILD / "selections" / (label + "-previous.json")

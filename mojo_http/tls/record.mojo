@@ -95,7 +95,7 @@ struct RecordKeys(Movable):
     """One direction's record protection: the AEAD context, its IV and
     the record sequence number.
 
-    Whole numbers only, and few of them. The stock compiler hands a struct to
+    Whole numbers only, and few of them. Mojo 1.2 hands a struct to
     a method that changes it one field at a time, and takes it back the same
     way, an array's elements each as a field: with the IV and the key kept
     here as arrays of bytes, a record sealed or opened was some fifty

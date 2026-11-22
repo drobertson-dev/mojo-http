@@ -1,8 +1,8 @@
 #!/bin/sh
 # The launcher's wheel, mojo-http-asgi, with the server inside: python/'s
-# launcher, examples/asgi_server.mojo built for this platform, and the
-# libraries the server loads (Mojo's runtime, AWS-LC's libcrypto) beside it,
-# with their license files. One wheel per platform, for any CPython 3.12+
+# launcher, examples/asgi_server.mojo built for this platform by this
+# project's toolchain, and the libraries the server loads (the toolchain's
+# Mojo runtime, AWS-LC's libcrypto) beside it, with their license files. One wheel per platform, for any CPython 3.12+
 # (free-threaded too): the server loads the running interpreter's libpython.
 # delocate (macOS) or auditwheel (Linux) bundles the libraries and drops the
 # paths into this environment, so the wheel needs no Mojo or Pixi to run.
@@ -56,16 +56,22 @@ meta = glob.glob(os.path.join(os.environ['CONDA_PREFIX'], 'conda-meta', sys.argv
 print(json.load(open(meta[0]))['extracted_package_dir'])" "$1"
 }
 cp -R "$(package_dir aws-lc)/info/licenses" "$SERVER/licenses/aws-lc"
-cp -R "$(package_dir mojo-compiler)/info/licenses" "$SERVER/licenses/modular"
+# The toolchain the server is built by, and whose runtime it carries: the
+# unpacked archive the compiler is part of, which holds Modular's license
+# files and says what it was built from.
+TOOLCHAIN=${MOJO_HTTP_TOOLCHAIN:-$(dirname "$(dirname "$(python3 toolchain/dist.py installed)")")}
+cp -R "$TOOLCHAIN/share/licenses/mojo" "$SERVER/licenses/modular"
 cat >"$SERVER/licenses/README" <<EOF
 mojo-http-asgi's server (asgi_server) is mojo-http's own code, under
 Apache-2.0 WITH LLVM-exception (the wheel's LICENSE). Beside it, the wheel
 carries the libraries it loads:
 
-- Modular's Mojo $(mojo --version 2>&1 | head -1 | sed 's/^Mojo //') runtime (libKGENCompilerRTShared and the
-  libraries it loads), built from Apache-2.0 WITH LLVM-exception sources
-  (github.com/modular/modular, tag mojo/v1.2.0: Mojo/lib/CompilerRT,
-  AsyncRT, Support). The license terms Modular's package carries are in
+- The Mojo runtime (libKGENCompilerRTShared and the libraries it loads) of
+  $(sed -n 's/^ *"name": "\(.*\)",$/\1/p' "$TOOLCHAIN/share/mojo-http-toolchain/manifest.json" | head -1): built by this project from
+  Modular's Apache-2.0 WITH LLVM-exception sources (github.com/modular/modular,
+  tag mojo/v1.2.0: Mojo/lib/CompilerRT, AsyncRT, Support) with mojo-http's
+  patches (its repository's toolchain/patches). It is not a release of
+  Modular. Modular's license, notice and third-party notices are in
   modular/.
 - AWS-LC $(python3 -c "
 import glob, json, os

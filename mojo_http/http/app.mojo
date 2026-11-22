@@ -7,8 +7,10 @@ arrived (method, target, fields; no body yet), the server asks it for an
 - **synchronous** (`Handler`, `Endpoint.call(h)`): the server first reads
   the whole body (up to `max_body`; 413 beyond), then calls `h(req, res)`
   on the worker and sends the response it built. The fastest kind.
-- **asynchronous** (`AsyncHandler`, `Endpoint.task[h]()`): started at once
-  as its own task on the connection's worker. It may await anything
+- **asynchronous** (`AsyncHandler`, `Endpoint.task[h]()`): started at once,
+  on the connection's worker: awaited by the connection's own task
+  (HTTP/1.1), or as a task of its own (an HTTP/2 or HTTP/3 stream, a
+  WebSocket). It may await anything
   (sleeps, channels, sockets), read the body as it arrives
   (`__await req.read()`, or all of it with `__await req.read_body()`), and
   send the response body in pieces (`__await res.send(...)`; the first
@@ -39,15 +41,11 @@ Views of the request head (method, target, fields, parameters) and
 `body_bytes()` stay valid until the request is over. A chunk
 (`chunk_bytes()`) is replaced by the next `read` or `read_body`. Handles
 kept past the request fail safely (`docs/APP-CONTRACT.md`, section 6).
-
-On release Mojo, async handlers run within the compiler envelope of
-`docs/ASYNC-ENVELOPE.md`: `while` loops (not `for`) around awaits, at most one value
-modified in a waiting loop used after it, and helper coroutines only as
-`@always_inline async def`.
 """
 
 
-from mojo_http_toolchain import TaskRef
+from mojo_http.runtime import spawn
+from mojo_http.runtime.executor import RawTask, exec_at
 
 from .server import Handler, Request, Response
 
@@ -62,28 +60,42 @@ def _no_handler(req: Request, res: Response):
     pass
 
 
+__async def _no_async_handler(req: Request, res: Response) -> Int:
+    return 0
+
+
 @fieldwise_init
 struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
-    """What runs a request: a synchronous handler, or an async handler's
-    task (see the module docs)."""
+    """What runs a request: a synchronous handler, or an async one (see
+    the module docs)."""
 
     var _call: Handler
-    var _task: TaskRef
-    """The async handler: spawned as a task of its own, or awaited in the
-    connection's (`mojo_http_toolchain`: what it keeps depends on the
-    toolchain)."""
+    var _run: AsyncHandler
+    """The async handler (one word: an `Endpoint` is in every connection's
+    record, laid out by use, and tests/http/test_server.mojo holds its
+    offsets)."""
     var _is_task: Bool
 
     @staticmethod
     def call(h: Handler) -> Endpoint:
         """Read the whole body, then call `h`."""
-        return Endpoint(h, TaskRef.none(), False)
+        return Endpoint(h, _no_async_handler, False)
 
     @staticmethod
     def task[h: AsyncHandler]() -> Endpoint:
-        """Start `h` as soon as the head has arrived: as a task of its own,
-        or (`DIRECT_HANDLERS`) in the connection's task."""
-        return Endpoint(_no_handler, TaskRef.of[h](), True)
+        """Start `h` as soon as the head has arrived: awaited by the
+        connection's own task (HTTP/1.1), or as a task of its own."""
+        return Endpoint(_no_handler, h, True)
+
+    def _spawn(self, req: Request, res: Response) -> RawTask:
+        """Start the async handler as a task of its own (an HTTP/2 or
+        HTTP/3 stream's, a WebSocket's), on the request's worker, found
+        from its connection rather than by the thread's lookup
+        (`spawn`'s)."""
+        var ex = req._executor()
+        if ex == 0:
+            return spawn(self._run(req, res)).into_raw()
+        return exec_at(ex)[].spawn(self._run(req, res)).into_raw()
 
     @always_inline
     def is_task(self) -> Bool:

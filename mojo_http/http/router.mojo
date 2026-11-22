@@ -145,7 +145,7 @@ struct _Tables(Movable):
 
 struct Router(App):
     var _t: Int
-    """Its `_Tables`, in memory of their own. The stock compiler hands a struct to
+    """Its `_Tables`, in memory of their own. Mojo 1.2 hands a struct to
     a method that changes it one field at a time and takes it back the same way:
     with the tables here, `endpoint` was seventeen values each way for every
     request, on both sides of the call (bench/README.md). It is two."""

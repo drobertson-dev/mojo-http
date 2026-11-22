@@ -1,11 +1,12 @@
 #!/bin/sh
 # Build and run every tests/**/test_*.mojo (optionally filtered by substring).
 # Each test file is a plain program using std.testing.TestSuite.
-# MOJO selects the compiler (default: `mojo` on PATH, i.e. the pinned pixi
-# toolchain). All paths are absolute so launcher scripts that change directory
-# (e.g. a source-built candidate compiler) work too. MOJO_FLAGS adds build
-# flags and RUN_ENV (VAR=value ...) sets the test processes' environment;
-# scripts/sanitize.sh uses both for its AddressSanitizer lane.
+# MOJO selects the compiler (default: `mojo` on PATH, which in the pixi
+# environment is this checkout's pinned toolchain: toolchain/bin/mojo). All
+# paths are absolute so launcher scripts that change directory work too.
+# MOJO_FLAGS adds build flags and RUN_ENV (VAR=value ...) sets the test
+# processes' environment; scripts/sanitize.sh uses both for its
+# AddressSanitizer lane.
 # Every test links AWS-LC's libcrypto from the pixi environment (for the TLS
 # code; see mojo_http/tls/crypto.mojo).
 set -u
@@ -30,6 +31,12 @@ if [ "${1:-}" = --build-one ]; then
     exit 0
 fi
 FILTER=${1:-}
+if ! "$MOJO" --version >"$OUT/compiler.txt" 2>&1; then
+    cat "$OUT/compiler.txt"
+    echo "== no compiler: nothing was built or run"
+    exit 1
+fi
+echo "== compiler: $(tail -1 "$OUT/compiler.txt") ($(command -v "$MOJO" || echo "$MOJO"))"
 # Builds run in parallel (TEST_JOBS at a time, half the CPUs by default):
 # they're independent and take most of the time. The tests then run one at
 # a time, in order, since some are timing-sensitive.

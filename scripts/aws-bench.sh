@@ -26,10 +26,16 @@
 #
 # Everything it creates (a key pair, a security group, a placement group, two
 # instances) is deleted when it ends, and the instances terminate themselves
-# after 90 minutes whatever happens. Graviton (ARM64) and x86-64 instance
-# types both work. It needs the AWS CLI signed in (EC2 and SSM in the
-# profile's region), Go (to cross-compile the load tools) and curl. The
-# server builds HEAD, so commit what you want measured.
+# after 90 minutes whatever happens. The server's instance type must be of
+# a platform the project's toolchain is pinned for (toolchain/dist.lock.json:
+# x86-64 so far, so not the Graviton default until an ARM64 toolchain is
+# built), and that archive must be on this machine (`pixi run
+# toolchain-install` leaves this platform's in build/toolchain/dist): it is
+# sent to the server, which builds with it. This is checked before anything
+# is created. It needs the AWS CLI signed in (EC2 and SSM in the profile's
+# region), Go (to cross-compile the load tools) and curl. The server builds
+# HEAD, so commit what you want measured. (The toolchain steps were written
+# on 2026-11-22 and have not been run on AWS yet.)
 #
 # Results: build/aws-bench/<time>/results.md, with each run's raw output.
 # Server CPU per request comes from /proc/<pid>/stat. When every server tops
@@ -62,6 +68,19 @@ goarch() { if [ "$1" = arm64 ]; then echo arm64; else echo amd64; fi; }
 ami() { aws ssm get-parameter --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/$(goarch "$1")/hvm/ebs-gp3/ami-id" --query Parameter.Value --output text; }
 SARCH=$(arch "$SERVER_TYPE")
 CARCH=$(arch "$CLIENT_TYPE")
+# The compiler for the server's platform: the archive HEAD pins, from this
+# machine. Without it there is nothing to build with, so nothing is started.
+if [ "$SARCH" = arm64 ]; then TOOLCHAIN_PLATFORM=linux-aarch64; else TOOLCHAIN_PLATFORM=linux-64; fi
+TOOLCHAIN_ARCHIVE=$(git show HEAD:toolchain/dist.lock.json |
+    sed -n 's/^ *"archive": "\(mojo-http-toolchain-[^"]*-'"$TOOLCHAIN_PLATFORM"'\.tar\.xz\)",\{0,1\}$/\1/p' | head -1)
+if [ -z "$TOOLCHAIN_ARCHIVE" ]; then
+    echo "no toolchain is pinned for $TOOLCHAIN_PLATFORM ($SERVER_TYPE): pick a server type of a pinned platform (toolchain/dist.lock.json)"
+    exit 1
+fi
+if [ ! -f "build/toolchain/dist/$TOOLCHAIN_ARCHIVE" ]; then
+    echo "build/toolchain/dist/$TOOLCHAIN_ARCHIVE is not on this machine: fetch it (python3 toolchain/dist.py fetch, on a machine of that platform, or from the release)"
+    exit 1
+fi
 vcpus() { aws ec2 describe-instance-types --instance-types "$1" --query 'InstanceTypes[0].VCpuInfo.DefaultVCpus' --output text; }
 NEED=$(($(vcpus "$SERVER_TYPE") + $(vcpus "$CLIENT_TYPE")))
 LIMIT=$(aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query 'Quota.Value' --output text 2>/dev/null | cut -d. -f1)
@@ -157,11 +176,13 @@ done
 
 echo "== building the server ($COMMIT) on $SERVER_TYPE"
 git archive --format=tar HEAD | on_srv 'mkdir -p ~/mojo-http && tar -x -C ~/mojo-http'
+on_srv "mkdir -p ~/mojo-http/build/toolchain/dist && cat > ~/mojo-http/build/toolchain/dist/$TOOLCHAIN_ARCHIVE" <"build/toolchain/dist/$TOOLCHAIN_ARCHIVE"
 on_srv 'set -e
     sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
     sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y build-essential >/dev/null 2>&1
     curl -fsSL https://pixi.sh/install.sh | PIXI_VERSION=v0.62.2 bash >/dev/null 2>&1
     cd ~/mojo-http && ~/.pixi/bin/pixi install --locked >/dev/null 2>&1
+    ~/.pixi/bin/pixi run -q toolchain-install >build/toolchain-install.log 2>&1 || { tail -5 build/toolchain-install.log; exit 1; }
     ~/.pixi/bin/pixi run -q build-examples >/dev/null 2>&1 && test -x build/hello_server
     ~/.pixi/bin/pixi run -q mojo build -I . bench/api_server.mojo -o build/api_bench >/dev/null 2>&1 && test -x build/api_bench'
 on_srv 'cat > ~/httpserver && chmod +x ~/httpserver' <"$OUT/httpserver"
