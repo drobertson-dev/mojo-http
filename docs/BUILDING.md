@@ -142,7 +142,9 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |
 | `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
 | `pixi run toolchain-setup` | The patched toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
-| `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with the patched compiler this checkout selected (`COMPILER_LAB=` another checkout's, `MOJO_CANDIDATE=` a launcher); ends PASSED, FAILED or SKIPPED |
+| `pixi run toolchain-pack` | The selected toolchain as an archive that installs by unpacking (`build/toolchain/dist/`), tried from an empty environment; `--pin` records it in `toolchain/dist.lock.json` |
+| `pixi run toolchain-install` | The pinned archive (or the one named) checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried |
+| `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with the patched compiler this checkout selected, or the pinned archive it installed (`MOJO_HTTP_TOOLCHAIN=` an unpacked archive elsewhere, `COMPILER_LAB=` another checkout's selection, `MOJO_CANDIDATE=` any launcher); ends PASSED, FAILED or SKIPPED |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
 lanes), building the server under test with AddressSanitizer. Generated
@@ -155,8 +157,9 @@ One source tree builds with either compiler. The stock Mojo release is the
 default and needs nothing. The patched toolchain (Mojo 1.2 with this
 project's compiler patches) is built from its recipe by `pixi run
 toolchain-setup` ([toolchain/README.md](../toolchain/README.md): what it
-needs, how long it takes, what it checks), and builds the same code with one
-more include path, put first:
+needs, how long it takes, what it checks), or unpacked from an archive of
+that build by `pixi run toolchain-install` (a minute; the same page), and
+builds the same code with one more include path, put first:
 
 ```sh
 mojo build -I toolchain/patched -I . app.mojo -o app      # with the patched compiler
@@ -180,7 +183,9 @@ patched copy.
 `pixi run test-candidate` runs the tests and the probes with the patched
 compiler and the patched seam. `toolchain/checks/candidate-mojo.py` is that
 compiler for a build by hand: `python3 toolchain/checks/candidate-mojo.py
-build -I toolchain/patched -I . app.mojo -o app`.
+build -I toolchain/patched -I . app.mojo -o app`. An unpacked archive's
+`bin/mojo` is the compiler itself, wherever it is put (`python3
+toolchain/dist.py installed` prints the installed one's path).
 
 ## AddressSanitizer on macOS
 

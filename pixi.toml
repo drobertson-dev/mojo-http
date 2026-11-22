@@ -24,6 +24,8 @@ qpack-table = { cmd = "python3 scripts/gen-qpack-table.py --check", description 
 check = { depends-on = ["lint", "hpack-tables", "qpack-table", "test"], description = "Lint, generated tables, tests" }
 sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer (release compiler); see scripts/sanitize.sh" }
 toolchain-setup = { cmd = "python3 toolchain/setup.py", description = "Build, validate and select the patched Mojo 1.2 toolchain from its recipe (toolchain/README.md): --prepare-only, --build-only, --validate-only, --source-checkout PATH, --jobs N, --memory-mib M" }
+toolchain-pack = { cmd = "python3 toolchain/dist.py pack", description = "Pack the selected toolchain as an archive that installs by unpacking (build/toolchain/dist/; --pin records it in toolchain/dist.lock.json; --keep-debug)" }
+toolchain-install = { cmd = "python3 toolchain/dist.py install", description = "Check an archive of the patched toolchain against toolchain/dist.lock.json, unpack it under build/toolchain/installed and try it: [ARCHIVE] [--prefix DIR] [--sha256 HEX]" }
 test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with a candidate (patched) compiler; see scripts/candidate.sh" }
 bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }
 bench-linux = { cmd = "sh scripts/bench-linux.sh", description = "HTTP benchmark in the OrbStack Linux machine, with the host load recorded (needs go, orb)" }

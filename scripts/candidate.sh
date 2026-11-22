@@ -5,13 +5,19 @@
 # relaxes and catches regressions in either direction.
 #
 #   pixi run test-candidate [FILTER]
+#   MOJO_HTTP_TOOLCHAIN=/path/to/unpacked-archive pixi run test-candidate
 #   MOJO_CANDIDATE=/path/to/mojo-launcher pixi run test-candidate
 #
 # Default: the toolchain this checkout built and validated itself
-# (`pixi run toolchain-setup`, toolchain/README.md: build/toolchain/selected.json).
-# COMPILER_LAB=path names another checkout's; without either, a sibling
-# ../mojo-native-http or ../http-mojo (the lab the recipe came from) is used
-# if it is there. This lane checks the frozen compiler, runtime libraries
+# (`pixi run toolchain-setup`, toolchain/README.md: build/toolchain/selected.json);
+# where it has built none, the archive of it that `pixi run toolchain-install`
+# unpacked (build/toolchain/installed/). MOJO_HTTP_TOOLCHAIN names an unpacked
+# archive anywhere. Either way the archive must be the one this checkout pins
+# (toolchain/dist.lock.json), and its files are checked against its own list
+# before and after the run. MOJO_CANDIDATE names any compiler, unchecked.
+# COMPILER_LAB=path names another checkout's selection; with none of these, a
+# sibling ../mojo-native-http or ../http-mojo (the lab the recipe came from) is
+# used if it is there. This lane checks the frozen compiler, runtime libraries
 # and stdlib against the selected manifest before and after
 # the run, and holds a shared lock on the lock file the manifest names
 # (`lock_file`: the frozen snapshot's use.lock since the lab's M3; older
@@ -19,6 +25,24 @@
 # toolchain mid-run. If one is in progress, the lane skips instead of waiting.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+UNPACKED=${MOJO_HTTP_TOOLCHAIN:-}
+if [ -z "$UNPACKED" ] && [ -z "${MOJO_CANDIDATE:-}" ] && [ -z "${COMPILER_LAB:-}" ] \
+        && [ ! -f "$ROOT/build/toolchain/selected.json" ]; then
+    # The pinned archive, if `pixi run toolchain-install` unpacked it here.
+    # Nothing installed (status 3), or no python3 to ask with (127): go on
+    # to the other places. Something installed that is not what this
+    # checkout pins, or whose files changed: say so and fail; running
+    # another compiler in its place would hide it.
+    mkdir -p "$ROOT/build"
+    launcher=$(python3 "$ROOT/toolchain/dist.py" installed 2>"$ROOT/build/candidate-installed.err")
+    case $? in
+        0) UNPACKED=$(dirname "$(dirname "$launcher")") ;;
+        3|127) ;;
+        *)  sed 's/^/    /' "$ROOT/build/candidate-installed.err"
+            echo "== candidate lane: FAILED (the toolchain installed under build/toolchain/installed was refused)"
+            exit 1 ;;
+    esac
+fi
 if [ -n "${COMPILER_LAB:-}" ]; then
     LAB=$COMPILER_LAB
 elif [ -f "$ROOT/build/toolchain/selected.json" ]; then
@@ -64,7 +88,7 @@ verify() {
 }
 
 if [ "${_CANDIDATE_LOCKED:-}" = "" ]; then
-    if [ -z "${MOJO_CANDIDATE:-}" ] && [ -f "$LOCK" ]; then
+    if [ -z "${MOJO_CANDIDATE:-}" ] && [ -z "$UNPACKED" ] && [ -f "$LOCK" ]; then
         # Re-run this script holding a shared lock (the fd stays open across
         # exec). Exit 75 when the lab holds its exclusive build lock.
         _CANDIDATE_LOCKED=1 exec perl -MFcntl=:flock -e '
@@ -89,9 +113,12 @@ if [ -n "${MOJO_CANDIDATE:-}" ]; then
         echo "== candidate lane: FAILED (MOJO_CANDIDATE names no compiler: $CAND)"
         exit 1
     fi
+elif [ -n "$UNPACKED" ]; then
+    CAND=$(python3 "$ROOT/toolchain/dist.py" check --pinned --launcher "$UNPACKED") \
+        || { echo "== candidate lane: FAILED (the unpacked toolchain isn't the one this checkout pins, or its files changed)"; exit 1; }
 else
     if [ ! -f "$MANIFEST" ]; then
-        echo "no validated candidate ($MANIFEST); set MOJO_CANDIDATE."
+        echo "no validated candidate ($MANIFEST); pixi run toolchain-install unpacks the pinned archive, or set MOJO_CANDIDATE."
         echo "== candidate lane: SKIPPED (nothing was built or run)"
         exit 0
     fi
@@ -138,7 +165,13 @@ MOJO="$CAND" MOJO_FLAGS="$SEAM_FLAGS ${MOJO_FLAGS:-}" OUT="$ROOT/build/candidate
 # a crasher that builds now also prints what it should.
 PROBES_LANE=candidate MOJO="$CAND" OUT="$ROOT/build/candidate-probes" sh "$ROOT/probes/run.sh" > "$ROOT/build/candidate-probes.log" 2>&1 || status=1
 grep -E "^p[0-9]|^c[0-9]|BROKEN|-> OK|BUILT|failed as|EXIT|WRONG|unexpected" "$ROOT/build/candidate-probes.log" || true
-if [ -z "${MOJO_CANDIDATE:-}" ]; then
+if [ -n "${MOJO_CANDIDATE:-}" ]; then
+    :
+elif [ -n "$UNPACKED" ]; then
+    python3 "$ROOT/toolchain/dist.py" check --pinned "$UNPACKED" >/dev/null \
+        || { echo "== candidate lane: FAILED (the candidate changed during the run: results invalid)"; exit 1; }
+    echo "== candidate artifacts unchanged after the run"
+else
     verify >/dev/null || { echo "== candidate lane: FAILED (the candidate changed during the run: results invalid)"; exit 1; }
     echo "== candidate artifacts unchanged after the run"
 fi

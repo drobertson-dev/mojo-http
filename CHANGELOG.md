@@ -105,6 +105,43 @@
   result otherwise, and the check now says how many ran; for this unchanged
   compiler all 903 results were the ones from the run that followed the
   last patch.)
+- **The patched toolchain installs by unpacking an archive**
+  (`pixi run toolchain-pack`, `pixi run toolchain-install`;
+  `toolchain/dist.py`, `toolchain/README.md`). Building it takes Bazel, a
+  C++ toolchain and most of an hour; using it now takes a 43 MiB
+  `tar.xz` and no build. The archive holds the validated compiler, its
+  three runtime libraries and its standard library, laid out so that
+  `bin/mojo` finds the rest from where it is: unpack it anywhere, move it,
+  mount it read-only, link to it. The launcher keeps another Mojo
+  installation's settings out (an activated pixi environment sets
+  `MODULAR_HOME`), turns telemetry and crash reporting off, since this is
+  not Modular's build, and keeps the compiler's cache with the user's other
+  caches, so nothing ever writes in the directory. Nothing is rebuilt to
+  make the archive. The binaries lose their debug sections, which are four
+  fifths of the download, and the packer shows that this changes nothing
+  that is used: every segment the system loads has the validated file's
+  bytes, with the same program headers and entry point, and every section
+  a linker reads is the same in name, place, size and contents (the
+  comparison is first shown to refuse four copies with one change each).
+  The manifest inside records the check, the recipe, each patch's hash and
+  the validated build it came from, and Modular's license and notices go
+  with it. The same selection packs to the same bytes.
+  `toolchain/dist.lock.json` pins the archive for a platform by SHA-256;
+  `toolchain-install` installs only that one, after checking and trying it
+  aside; an unpacked toolchain is checked strictly (the listed files, their
+  bytes and permissions, and nothing else there); and `pixi run
+  test-candidate` uses it on a machine that has built no toolchain of its
+  own (`MOJO_HTTP_TOOLCHAIN=` names one elsewhere), failing with the reason
+  for any that is not the pinned one. Checked three ways:
+  packing and installing build and run programs from an empty environment,
+  among them a probe the released compiler gets wrong; the archive was used
+  in stock containers of Ubuntu 22.04 and 24.04, Debian 12 and Fedora 45
+  with only `gcc` and `xz` added (`toolchain/checks/archive-containers.py`),
+  and refused to start, as it must, on Rocky Linux 9, whose libraries are
+  older than it needs (glibc 2.35, GCC 12's libstdc++); and this
+  repository's whole suite, probes and crashers pass on the unpacked
+  archive. linux-64 only so far, and the archive is kept nowhere but where
+  it was packed.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

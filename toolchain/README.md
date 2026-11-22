@@ -14,6 +14,8 @@ results and the selected toolchain stay under the ignored `build/toolchain/`.
 ```sh
 pixi run toolchain-setup            # fetch, patch, build, validate, select
 pixi run test-candidate             # this project's tests and probes on it
+pixi run toolchain-pack             # the selected toolchain as an archive
+pixi run toolchain-install          # the pinned archive, checked and unpacked
 ```
 
 ## What defines it
@@ -52,6 +54,85 @@ its runtime libraries and its standard library with their hashes.
 `toolchain/checks/candidate-mojo.py` is the compiler to call by hand: it
 refuses to run if any of those bytes, or the recipe, has changed since.
 
+## An archive that installs by unpacking
+
+Building the toolchain takes a C++ toolchain, Bazel and most of an hour.
+Using it should take neither: `pixi run toolchain-pack` turns the selected
+toolchain into `build/toolchain/dist/mojo-http-toolchain-<mojo
+version>-<recipe>-<platform>.tar.xz` (43 MiB for linux-64), which is used
+by unpacking it anywhere and running its `bin/mojo`.
+
+```sh
+tar -xJf mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64.tar.xz
+mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64/bin/mojo build -I toolchain/patched -I . app.mojo -o app
+```
+
+| In it | |
+|---|---|
+| `bin/mojo` | a shell script that sets the compiler's paths from where it is itself, so the directory can be moved, mounted read-only or reached through a symbolic link; it also clears the settings of any other Mojo installation (an activated pixi environment's `MODULAR_HOME`), turns telemetry and crash reporting off (this is not Modular's build), and keeps the compiler's cache in `~/.cache/mojo-http-toolchain`, so that nothing ever writes in the directory. It refuses a path with a comma or a colon in it (the compiler's path lists and a built program's run path are split there), and an environment with no home directory and no cache directory named |
+| `libexec/mojo-full`, `lib/` | the compiler, the three runtime libraries and `lib/mojo/std.mojoc` of the validated build |
+| `share/mojo-http-toolchain/` | `manifest.json` (the upstream revision, the recipe's hash, each patch's hash, the validated build's label and file hashes, what the binaries need of the system), `SHA256SUMS` (`sha256sum -c` checks an installation), the patches and the lock they were applied from, and a README for whoever has only the archive |
+| `share/licenses/mojo/` | Modular's `LICENSE` and `Third-Party-Notices` as they are at the pinned revision, and a notice of what was changed |
+
+Nothing is rebuilt to make it. The standard library is the validated file.
+The four binaries are the validated ones without their debug sections,
+which are half of the compiler's 366 MiB and, being compressed already,
+four fifths of what there would be to download. `strip --strip-debug`
+removes them (and the static symbols that describe them), and `dist.py`
+then compares each packed binary with the validated one in the two ways it
+is used. As the system loads it: the same program headers, the same entry
+point, and the same bytes in every segment (the ELF header's three
+section-table fields aside, which nothing reads at run time). As a linker
+reads it (`cc` reads a library's sections when it links a program against
+it): every allocated section under the same name, with the same type,
+flags, address, offset, size, links and contents (`strip` writes an init
+array's entry size as 8 where the linker left 0, and that is let through).
+The comparison is first shown to fail: four copies of each library, with
+one loaded bit, the entry point, a program header's flags or the dynamic
+symbols' size changed, must each be refused. The manifest records the
+check and both sets of hashes. `--keep-debug` packs the validated bytes
+untouched (an archive of 217 MiB, named `...-debug`, which is never the
+pinned one). Packing the same selection twice on one machine gives the
+same archive, byte for byte (the xz library's version decides the
+compressed bytes).
+
+It needs glibc 2.35 and GCC 12's libstdc++ (read from the binaries at
+packing, and stated in the manifest), and a `cc` to link with.
+`mojo run`, `build`, `precompile`, `doc` and `demangle` work; the debugger,
+the REPL, the formatter and the language server are not built here.
+
+**What checks it.** Packing and installing each build and run three
+programs with it from an empty directory and an empty environment (a plain
+one, an async one, and the `known-exits` probe, which the released compiler
+gets wrong: it tells which compiler ran).
+`python3 toolchain/checks/archive-containers.py` uses the archive in stock
+containers of Ubuntu 22.04 and 24.04, Debian 12 and Fedora, as another
+user, on a path with a space in it, with only that distribution's `gcc`
+and `xz` added: `tar` unpacks it, `sha256sum` checks it, and it builds and
+runs a plain program, three probes and this project's parser tests, and
+compiles three of its servers. On Rocky Linux 9, whose glibc is 2.34, the
+compiler must refuse to start, and its loader names the library that is
+too old. And `MOJO_HTTP_TOOLCHAIN=<unpacked> pixi run test-candidate` runs
+this project's whole suite, probes and crashers on it.
+
+**The pin.** `pixi run toolchain-pack --pin` writes the archive's SHA-256,
+and that of its list of files, to `dist.lock.json`. `pixi run
+toolchain-install [ARCHIVE]` installs only the archive with that hash
+(`--sha256` for another): it unpacks it aside, checks it and tries it out
+there, and only then puts it in place. The check of an unpacked toolchain
+(`python3 toolchain/dist.py check DIR`) is strict: every listed file with
+its listed bytes, executable or not as listed, nothing set-id or writable
+by everyone, and nothing else in the directory at all but the lock the
+compiler holds on its settings file while it reads it. `pixi run
+test-candidate` then finds the installed toolchain on a machine that has
+built none of its own, checks it before and after the run, and fails,
+saying why, if what is installed is not the pinned one, has a changed
+file, or was built from another recipe than the checkout now has. So
+wherever the archive is kept, what it must be is in this repository. It
+is kept nowhere but on the machine that packed it so far; macOS and Linux
+ARM64 archives are not made yet (macOS finds its libraries another way:
+`dist.py` says so and stops).
+
 ## What validation runs
 
 In order (`setup.py`), each writing its record under
@@ -74,6 +155,8 @@ In order (`setup.py`), each writing its record under
 | Path | |
 |---|---|
 | `setup.py` | the stages above |
+| `dist.py`, `dist.lock.json` | the archive: `pack`, `install`, `check`, `installed`; and the archive pinned per platform |
+| `checks/archive-containers.py` | the archive used in stock distribution containers (needs docker; not part of `setup.py`) |
 | `checks/` | the checks, and what they share (`candidate-mojo.py`, `controlled-source.py`, `source-build.py`, `freeze-candidate.py`, the sanitizer runtime, the IR scanners) |
 | `probes/` | reproducers: Mojo programs and MLIR tests, one per fault fixed |
 | `fixtures/` | frozen inputs: reduced crash cases, and `fixtures/astra/` (below) |
