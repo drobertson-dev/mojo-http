@@ -4,7 +4,9 @@
 # environment's openssl (self-signed, example.test; test use only), and
 # their DER encodings saved by `openssl x509 -outform DER`.
 
+from std.ffi import c_int, c_uint, external_call
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.time import monotonic
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.tls.crypto import (
@@ -78,13 +80,42 @@ def test_load_keys() raises:
     except:
         failed = True
     assert_true(failed)
-    # An encrypted key is refused at once: no password prompt on a terminal.
-    failed = False
+
+
+def test_encrypted_key_is_refused_without_asking() raises:
+    """With no passphrase given, the library asks for one, on the terminal
+    or by reading standard input, and waits for as long as that stays
+    open: a test run with an empty input never saw it, and one whose input
+    was a pipe sat at `Enter PEM pass phrase:` (found 2026-11-22). Here
+    standard input is a pipe nobody writes to while the key is loaded: a
+    loader that asks waits on it until the alarm interrupts the read (the
+    library takes that for no passphrase, and refuses the key then): so
+    the refusal has to come at once. (This is the process's first
+    encrypted key: once the library's read of standard input has met its
+    end, it does not read again.)"""
+    var pem = read_text("test_ecdsa_key_encrypted.pem")
+    var ends = List[c_int](length=2, fill=0)
+    assert_equal(Int(external_call["pipe", c_int](Int(ends.unsafe_ptr()))), 0)
+    var saved = external_call["dup", c_int](c_int(0))
+    _ = external_call["dup2", c_int](ends[0], c_int(0))
+    _ = external_call["alarm", c_uint](c_uint(5))
+    var began = monotonic()
+    var failed = False
+    var why = String()
     try:
-        _ = PrivateKey(read_text("test_ecdsa_key_encrypted.pem"))
-    except:
+        _ = PrivateKey(pem)
+    except e:
         failed = True
+        why = String(e)
+    var took = monotonic() - began
+    _ = external_call["alarm", c_uint](c_uint(0))
+    _ = external_call["dup2", c_int](saved, c_int(0))
+    _ = external_call["close", c_int](saved)
+    _ = external_call["close", c_int](ends[0])
+    _ = external_call["close", c_int](ends[1])
     assert_true(failed)
+    assert_true(took < 1_000_000_000, String("the key loader waited ", took // 1_000_000, " ms: it asked for a passphrase"))
+    assert_true(why.find("encrypted") != -1, why)
 
 
 def test_certificate_der_matches_openssl() raises:

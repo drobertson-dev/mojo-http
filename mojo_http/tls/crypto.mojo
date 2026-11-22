@@ -425,14 +425,25 @@ struct PrivateKey(Movable):
 
     def __init__(out self, pem: StringSpan) raises:
         """Load an unencrypted PEM private key (PKCS#8, or the traditional
-        EC/RSA forms)."""
+        EC/RSA forms). An encrypted one is refused, and nothing is asked."""
         var bio = _mem_bio(pem)
         if bio == 0:
             raise Error("BIO_new_mem_buf failed")
-        self._pkey = external_call["PEM_read_bio_PrivateKey", Int](bio, 0, 0, 0)
+        # A passphrase is given outright, and it is the empty one. With
+        # neither a passphrase nor a callback the library asks for one:
+        # `Enter PEM pass phrase:` on the terminal, or a read of standard
+        # input, which waits for as long as that stays open (a server
+        # started from a shell, or with a pipe for its input, would sit
+        # there). The empty passphrase opens no encrypted key, so one fails
+        # at once, as any other text that is not a key does.
+        var no_passphrase = List[UInt8](length=1, fill=0)
+        self._pkey = external_call["PEM_read_bio_PrivateKey", Int](bio, 0, 0, Int(no_passphrase.unsafe_ptr()))
+        _ = no_passphrase^
         _free_bio(bio)
         if self._pkey == 0:
             external_call["ERR_clear_error", NoneType]()
+            if pem.find("ENCRYPTED") != -1:
+                raise Error("the private key is encrypted: give it decrypted (`openssl pkey -in key.pem -out plain.pem`)")
             raise Error("not a PEM private key")
 
     def __deinit__(deinit self):
