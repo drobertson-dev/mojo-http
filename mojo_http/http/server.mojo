@@ -122,7 +122,19 @@ from mojo_http.runtime.io import (
 )
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
-from .app import App, AsyncHandler, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
+from .app import (
+    App,
+    AsyncHandler,
+    Endpoint,
+    FnApp,
+    HeadHook,
+    ResponseHook,
+    ResponseInfo,
+    Resolver,
+    _no_head_hook,
+    _on_response,
+    _resolve,
+)
 from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
@@ -161,6 +173,7 @@ from .handles import (
     _live,
     _req,
     _req_begin,
+    app_head,
     _req_end,
     _res,
 )
@@ -450,6 +463,11 @@ struct ServerCtx(Movable):
     var app_drop: def(Int) thin -> None
     """Stops and frees this worker's application instance."""
     var response_hook: ResponseHook
+    var head_hook: HeadHook
+    var head_hooks: Bool
+    """The application's `on_head`, and whether this worker's instance asked
+    for it (`App.head_hook`): then every request it is asked about has
+    `Conn.head_hook` set."""
     var stats: Int
     """This worker's `_Stats` (owned by `_ServeArgs`)."""
     var conn_cap: Int
@@ -501,6 +519,8 @@ struct ServerCtx(Movable):
         self.ctl_pool = 0
         self.app_drop = _no_app_drop
         self.response_hook = _no_hook
+        self.head_hook = _no_head_hook
+        self.head_hooks = False
         self.client_cert = no_client_certificate
         self.stats = 0
         self.conn_cap = 0
@@ -739,6 +759,10 @@ struct Conn(Movable):
     baseline-h2c at 4,096 connections ran 3% lower: bench/README.md,
     2026-11-19. New fields go here, at the end; a test holds the offsets
     of the parts before: tests/http/test_server.mojo.)"""
+    var head_hook: Bool
+    """The application's `on_head` is still to be called for this request's
+    response (`app_head`). (The record's last field: its layout is
+    measured, tests/http/test_server.mojo.)"""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -808,6 +832,7 @@ struct Conn(Movable):
         self.after_write = False
         self.declared_len = -1
         self.head_made = False
+        self.head_hook = False
         self.compress_level = 0
         self.compress_min = 0
         self.streaming = False
@@ -1600,6 +1625,8 @@ comptime _HEAD_ROOM = 256
 
 
 def _assemble(c: ConnPtr):
+    if c[].head_hook:
+        app_head(c)
     _ctx(c[].ctx)[].body_hint = max(256, min(c[].resp_body.readable(), _BODY_HINT_MAX))
     compress_buffered(c)
     var code = c[].status
@@ -1637,6 +1664,8 @@ def _stream_result(t: RawTask) -> Bool:
 def _assemble_stream_head(c: ConnPtr):
     """Head for a streamed body; any body already set becomes the first
     piece. HTTP/1.1 uses chunked coding, 1.0 a close-delimited body."""
+    if c[].head_hook:
+        app_head(c)
     compress_buffered(c)  # `Compress`: gzip as it goes, if allowed
     _begin_response(c, c[].status)
     c[].stream_chunked = c[].head.version_minor == 1
@@ -1687,6 +1716,8 @@ def _begin_streamed_response(c: ConnPtr):
     """An async handler's first `send`: its head (and any body it set) into
     `out`. A response that may have no body (HEAD, 204, 304, 1xx) gets the
     head alone and later sends are dropped."""
+    if c[].head_hook:
+        app_head(c)  # (while the fields can still change)
     c[].head_out = True
     c[].streaming = True
     var code = c[].status
@@ -1800,6 +1831,7 @@ def _resolve_endpoint(ca: Int):
     c[].params.clear()
     c[].resp_overflow = False
     c[].endpoint = ctx[].resolve(ctx[].app, _req(ca))
+    c[].head_hook = ctx[].head_hooks
     if ctx[].draining:
         c[].keep_alive = False
 

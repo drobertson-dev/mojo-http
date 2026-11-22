@@ -40,7 +40,7 @@ from mojo_http.compress import Gzip
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
 from .parser import eq_ignore_case
-from .server import ConnPtr, Request, _ctx
+from .server import ConnPtr, Request, Response, _ctx
 
 comptime DEFAULT_LEVEL = 2
 """A quick lazy match, the measured trade on JSON: level 1 is about a quarter
@@ -69,6 +69,12 @@ struct Compress[A: App](App):
 
     def on_response(mut self, req: Request, info: ResponseInfo):
         self.app.on_response(req, info)
+
+    def head_hook(self) -> Bool:
+        return self.app.head_hook()
+
+    def on_head(mut self, req: Request, res: Response):
+        self.app.on_head(req, res)
 
     def endpoint(mut self, req: Request) -> Endpoint:
         req.compress_response(self.level, self.min_size)

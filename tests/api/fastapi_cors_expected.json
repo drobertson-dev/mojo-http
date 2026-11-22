@@ -1,0 +1,314 @@
+{
+ "no origin": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "vary": "Origin",
+  "json": {
+   "items": [
+    1,
+    2
+   ]
+  }
+ },
+ "a listed origin": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://app.example",
+  "vary": "Origin",
+  "json": {
+   "items": [
+    1,
+    2
+   ]
+  }
+ },
+ "the other listed origin, a POST": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://other.example",
+  "vary": "Origin",
+  "json": {
+   "ok": true
+  }
+ },
+ "an origin that is not listed": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "vary": "Origin",
+  "json": {
+   "items": [
+    1,
+    2
+   ]
+  }
+ },
+ "a listed origin with a cookie": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://app.example",
+  "vary": "Origin",
+  "json": {
+   "items": [
+    1,
+    2
+   ]
+  }
+ },
+ "an error's response has the fields": {
+  "status": 418,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://app.example",
+  "vary": "Origin",
+  "json": {
+   "detail": "no coffee"
+  }
+ },
+ "so has a 404's": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://app.example",
+  "vary": "Origin",
+  "json": {
+   "detail": "Not Found"
+  }
+ },
+ "preflight": {
+  "status": 200,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "access-control-allow-origin": "https://app.example",
+  "body": "OK"
+ },
+ "preflight without request fields": {
+  "status": 200,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "access-control-allow-origin": "https://app.example",
+  "body": "OK"
+ },
+ "preflight, the origin not listed": {
+  "status": 400,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "body": "Disallowed CORS origin"
+ },
+ "preflight, the method not allowed": {
+  "status": 400,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "access-control-allow-origin": "https://app.example",
+  "body": "Disallowed CORS method"
+ },
+ "preflight, a field not allowed": {
+  "status": 400,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "access-control-allow-origin": "https://app.example",
+  "body": "Disallowed CORS headers"
+ },
+ "preflight, all three refused": {
+  "status": 400,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "body": "Disallowed CORS origin, method, headers"
+ },
+ "preflight for a path no route has": {
+  "status": 200,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
+  "access-control-allow-methods": "GET, POST",
+  "access-control-max-age": "120",
+  "access-control-allow-headers": "Accept, Accept-Language, Content-Language, Content-Type, X-Token",
+  "access-control-allow-credentials": "true",
+  "access-control-allow-origin": "https://app.example",
+  "body": "OK"
+ },
+ "OPTIONS that is no preflight": {
+  "status": 405,
+  "content-type": "application/json",
+  "allow": "GET",
+  "location": null,
+  "access-control-allow-credentials": "true",
+  "access-control-expose-headers": "X-Total, X-Page",
+  "access-control-allow-origin": "https://app.example",
+  "vary": "Origin",
+  "json": {
+   "detail": "Method Not Allowed"
+  }
+ },
+ "a preflight's fields without an origin: an ordinary OPTIONS": {
+  "status": 405,
+  "content-type": "application/json",
+  "allow": "GET",
+  "location": null,
+  "vary": "Origin",
+  "json": {
+   "detail": "Method Not Allowed"
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "vary": "Origin",
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "cors",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/items": {
+     "get": {
+      "summary": "Read Items",
+      "operationId": "read_items_items_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Items"
+          }
+         }
+        }
+       }
+      }
+     },
+     "post": {
+      "summary": "Add Item",
+      "operationId": "add_item_items_post",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Ok"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/fail": {
+     "get": {
+      "summary": "Fail",
+      "operationId": "fail_fail_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Ok"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Items": {
+      "properties": {
+       "items": {
+        "items": {
+         "type": "integer"
+        },
+        "type": "array",
+        "title": "Items"
+       }
+      },
+      "type": "object",
+      "required": [
+       "items"
+      ],
+      "title": "Items"
+     },
+     "Ok": {
+      "properties": {
+       "ok": {
+        "type": "boolean",
+        "title": "Ok"
+       }
+      },
+      "type": "object",
+      "required": [
+       "ok"
+      ],
+      "title": "Ok"
+     }
+    }
+   }
+  }
+ }
+}

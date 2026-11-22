@@ -214,6 +214,19 @@ def _req_begin(ca: Int):
     c[].compress_level = 0
     c[].zstream = False
     c[].head_made = False
+    c[].head_hook = False
+
+@no_inline
+def app_head(c: ConnPtr):
+    """The application's `on_head` for this request's response, once
+    (`Conn.head_hook`): called where a head is about to be made, while the
+    response's fields can still change."""
+    c[].head_hook = False
+    if c[].ctl == 0:
+        return
+    var cx = _ctx(c[].ctx)
+    cx[].head_hook(cx[].app, Request(c[].ctl, c[].ctl_gen), Response(c[].ctl, c[].ctl_gen))
+
 
 @no_inline
 def _req_end(ca: Int):
@@ -409,6 +422,13 @@ struct Request(TrivialRegisterPassable):
     def is_http3(self) -> Bool:
         var a = self._c()
         return a != 0 and _conn(a)[].h3 != 0
+
+    def is_secure(self) -> Bool:
+        """Whether the request came over TLS to this server (HTTP/3 always
+        does). A proxy in front that ends TLS is another matter:
+        `ProxyHeaders.resolve` reads what it forwards."""
+        var a = self._c()
+        return a != 0 and _conn(a)[].tls != 0
 
     def body_complete(self) -> Bool:
         """Whether the whole body is already here (or there is none), so
@@ -667,6 +687,37 @@ struct Request(TrivialRegisterPassable):
             c[].params.append(v)
             c[].params.append(n)
 
+    def _note(self, name: StaticString, a: Int, b: Int):
+        """Two words kept with the request under `name`, for an application
+        that wraps another to find again (`_noted`): stored beside the
+        path parameters, as given (`b` not negative)."""
+        var c = self._c()
+        if c == 0 or b < 0:
+            return
+        _conn(c)[].params.append(Int(name.unsafe_ptr()))
+        _conn(c)[].params.append(name.byte_length())
+        _conn(c)[].params.append(a)
+        _conn(c)[].params.append(b)
+
+    def _noted(self, name: StaticString, skip: Int, mut a: Int, mut b: Int) -> Bool:
+        """The words of a `_note` under `name`: the last one made, or with
+        `skip` the one that many before it. False if there is none."""
+        var c = self._c()
+        if c == 0:
+            return False
+        var p = _conn(c)
+        var k = len(p[].params) - 4
+        var left = skip
+        while k >= 0:
+            if p[].params[k + 1] == name.byte_length() and _same_bytes(p[].params[k], Int(name.unsafe_ptr()), p[].params[k + 1]):
+                if left == 0:
+                    a = p[].params[k + 2]
+                    b = p[].params[k + 3]
+                    return True
+                left -= 1
+            k -= 4
+        return False
+
     def context(self) -> Context:
         """Runtime services for this request, from its own worker."""
         return Context(self._h, self._g)
@@ -911,6 +962,28 @@ struct Response(TrivialRegisterPassable):
         if a != 0 and code >= 200 and code <= 999:
             _conn(a)[].status = code
 
+    def has_header(self, name: StringSpan) -> Bool:
+        """Whether a field of this name (case-insensitive) has been added
+        to the response (`header`): not the server's own (Date,
+        Content-Length, Connection)."""
+        var a = _live(self._h, self._g)
+        if a == 0:
+            return False
+        var p = _conn(a)[].resp_headers.read_ptr()
+        var n = _conn(a)[].resp_headers.readable()
+        var i = 0
+        while i < n:
+            # A line: name, ": ", value, CR LF.
+            var j = i
+            while j < n and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + j)[] != 58:
+                j += 1
+            if j - i == name.byte_length() and eq_ignore_case(p + i, j - i, name):
+                return True
+            while j < n and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p + j)[] != 10:
+                j += 1
+            i = j + 1
+        return False
+
     def header(self, name: StringSpan, value: StringSpan):
         """Add a response field (`header_bytes` takes the value as bytes).
         Refused: a name that isn't a token; a value with a control byte
@@ -1072,6 +1145,8 @@ struct Response(TrivialRegisterPassable):
             res.stream[ticker]()
 
         For synchronous handlers; an async handler sends itself (`send`).
+        (So not for a synchronous handler that a middleware which waits
+        has turned into part of an async one: `mojo_http.http.middleware`.)
         """
         var a = self._open()
         if a == 0 or _conn(a)[].endpoint.is_task():

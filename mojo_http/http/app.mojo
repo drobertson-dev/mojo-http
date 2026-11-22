@@ -132,6 +132,22 @@ trait App(Copyable, Deinitable, Movable):
         counters need no locks (contract v1.1)."""
         pass
 
+    def head_hook(self) -> Bool:
+        """Whether `on_head` is to be called: asked once, on the worker,
+        after `start`. Most applications have nothing to do there."""
+        return False
+
+    def on_head(mut self, req: Request, res: Response):
+        """On the worker, once for the response of each request this
+        application was asked about (`endpoint`), just before its head is
+        made: the last moment `res.header` has an effect, the same for a
+        buffered response and one sent in pieces. For fields only (the
+        status and the body's framing are settled by then); synchronous
+        and non-raising. Not called for a WebSocket's handshake, nor for a
+        request the server refused before asking (`mojo_http.http.middleware`
+        is built on it)."""
+        pass
+
 
 struct FnApp(App):
     """A synchronous handler as an application."""
@@ -200,3 +216,23 @@ def _on_response[A: App](app: Int, req: Request, info: ResponseInfo):
 
 def _no_response_hook(app: Int, req: Request, info: ResponseInfo):
     pass
+
+
+comptime HeadHook = def(Int, Request, Response) thin -> None
+"""The server's view of an application's `on_head`."""
+
+
+def _on_head[A: App](app: Int, req: Request, res: Response):
+    Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].on_head(req, res)
+
+
+def _wants_head[A: App](app: Int) -> Bool:
+    return Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].head_hook()
+
+
+def _no_head_hook(app: Int, req: Request, res: Response):
+    pass
+
+
+def _no_wants_head(app: Int) -> Bool:
+    return False

@@ -117,7 +117,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.tests == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       OUT: ${{ github.workspace }}/build/tests
     steps:

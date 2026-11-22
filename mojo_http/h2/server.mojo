@@ -67,6 +67,7 @@ from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.parser import byte, eq_ignore_case, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
+    app_head,
     fresh_response,
     stream_context_ready,
     Conn,
@@ -1440,6 +1441,8 @@ def _respond(h: H2Ptr, i: Int):
 
 
 def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: Bool):
+    if sc[].head_hook:
+        app_head(sc)
     sc[].head_made = True
     var t = _t(h)
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -2644,6 +2647,7 @@ def h2_ws_accept(ca: Int) -> Int:
         return ERR_CLOSED
     sc[].compress_level = 0
     sc[].streaming = True
+    sc[].head_hook = False  # (a handshake is not a response for `on_head`)
     _send_headers(h, s[].id, sc, sc[].status, -1, False)
     s[].head_sent = True
     s[].end_pending = False

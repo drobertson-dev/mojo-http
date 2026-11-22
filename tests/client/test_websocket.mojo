@@ -14,7 +14,16 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request
 from mojo_http.client.websocket import ClientWebSocket, connect_websocket
-from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router
+from mojo_http.http import (
+    AsyncMiddleware,
+    HttpServer,
+    Middleware,
+    Next,
+    Request as ServerRequest,
+    Response as ServerResponse,
+    Router,
+    WithMiddleware,
+)
 from mojo_http.http.websocket import WS_BINARY, WS_TEXT
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
@@ -228,6 +237,44 @@ def expect_talk(notes: List[String]) raises:
 
 def test_a_websocket() raises:
     var server = start()
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(talk(String("ws://127.0.0.1:", server.port()), "", Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    expect_talk(out)
+
+
+struct Passes(Copyable, Middleware):
+    """A middleware with the three hooks, adding a field where it may."""
+
+    def __init__(out self):
+        pass
+
+    def before(mut self, req: ServerRequest, res: ServerResponse) -> Bool:
+        return True
+
+    def on_head(mut self, req: ServerRequest, res: ServerResponse):
+        res.header("X-Middleware", "seen")
+
+
+struct Waits(AsyncMiddleware, Copyable):
+    def __init__(out self):
+        pass
+
+    __async def call(mut self, req: ServerRequest, res: ServerResponse, next: Next) -> Int:
+        _ = __await sleep_ms(1)
+        return __await next.run()
+
+
+def test_a_websocket_under_middleware() raises:
+    """The same conversation with middleware around the routes (the three
+    hooks, and one that waits): a handshake, messages both ways, pings,
+    closes, and the two requests that are refused."""
+    var app = WithMiddleware(routes())
+    app.add(Passes())
+    app.add(Waits())
+    var server = HttpServer.start(app^, "127.0.0.1", 0, workers=1)
     var out = List[String]()
     var rt = Runtime()
     _ = rt.block_on(talk(String("ws://127.0.0.1:", server.port()), "", Int(Pointer(to=out))))

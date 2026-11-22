@@ -71,7 +71,21 @@ from mojo_http.runtime.io import (
 )
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
-from .app import App, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
+from .app import (
+    App,
+    Endpoint,
+    FnApp,
+    HeadHook,
+    ResponseHook,
+    ResponseInfo,
+    Resolver,
+    _no_head_hook,
+    _no_wants_head,
+    _on_head,
+    _on_response,
+    _resolve,
+    _wants_head,
+)
 from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
@@ -145,6 +159,10 @@ struct _ServeArgs(Movable):
     var stats: Int
     """`workers` _Stats, one per worker."""
     var response_hook: ResponseHook
+    var head_hook: HeadHook
+    var wants_head: def(Int) thin -> Bool
+    """The application's `on_head`, and whether a worker's instance wants it
+    called (`App.head_hook`)."""
     var config: ServerConfig
     var tx: TransportOps
     var tx_config: Int
@@ -214,6 +232,8 @@ struct _ServeArgs(Movable):
             st.unsafe_ptr().unsafe_offset(i).unsafe_write(_Stats())
         self.stats = Int(st^.unsafe_leak())
         self.response_hook = _no_hook
+        self.head_hook = _no_head_hook
+        self.wants_head = _no_wants_head
         self.config = config
         self.tx = tx
         self.tx_config = tx_config
@@ -285,6 +305,8 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     cx[].ctl_pool = a[].pools + worker * size_of[_CtlPool]()
     cx[].stats = a[].stats + worker * size_of[_Stats]()
     cx[].response_hook = a[].response_hook
+    cx[].head_hook = a[].head_hook
+    cx[].head_hooks = a[].wants_head(app)
     cx[].client_cert = a[].client_cert
     var cap = a[].config.max_connections
     if cap > 0:
@@ -844,6 +866,8 @@ struct HttpServer(Movable):
             _ServeArgs(listener.fd, app_addr, apps^, _app_start[A], _app_drop[A], _resolve[A], config, tx, tls, workers)
         )
         a.unsafe_ptr()[].response_hook = _on_response[A]
+        a.unsafe_ptr()[].head_hook = _on_head[A]
+        a.unsafe_ptr()[].wants_head = _wants_head[A]
         a.unsafe_ptr()[].client_cert = client_cert
         a.unsafe_ptr()[].own_fds = own_fds^
         if unix.byte_length() > 0 and getenv(LISTEN_FD_ENV).byte_length() == 0:

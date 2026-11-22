@@ -12,7 +12,18 @@
 from std.ffi import c_int, external_call
 from std.sys import argv
 
-from mojo_http.http import WS_TEXT, Compress, HttpServer, Request, Response, Router, ServerConfig, Static
+from mojo_http.http import (
+    WS_TEXT,
+    Compress,
+    HttpServer,
+    Middleware,
+    Request,
+    Response,
+    Router,
+    ServerConfig,
+    Static,
+    WithMiddleware,
+)
 from mojo_http.runtime import sleep_ms
 
 
@@ -132,6 +143,25 @@ def app() -> Router:
     return r^
 
 
+struct Seen(Copyable, Middleware):
+    """A middleware around the routes (under Static and Compress, which
+    pass its hooks on): a field on every response's head, and its own
+    answer for one path."""
+
+    def __init__(out self):
+        pass
+
+    def before(mut self, req: Request, res: Response) -> Bool:
+        if req.path() == "/mw/stop":
+            res.status(403)
+            res.text("stopped by the middleware")
+            return False
+        return True
+
+    def on_head(mut self, req: Request, res: Response):
+        res.header("x-middleware", "seen")
+
+
 def read_file(path: StringSpan) raises -> String:
     with open(path, "r") as f:
         return f.read()
@@ -147,7 +177,9 @@ def main() raises:
     config.h3_retry = len(args) > 4 and String(args[4]) == "retry"
     config.date_header = not (len(args) > 4 and String(args[4]) == "nodate")
     # /s/ from Static's cache, /u/ (no cache) read from the files.
-    var files = Static(Static(app(), "tests/h3/data", prefix="/u/", cache_bytes=0), "tests/h3/data", prefix="/s/")
+    var routes = WithMiddleware(app())
+    routes.add(Seen())
+    var files = Static(Static(routes^, "tests/h3/data", prefix="/u/", cache_bytes=0), "tests/h3/data", prefix="/s/")
     var server = HttpServer.start_tls(
         Compress(files^), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
     )

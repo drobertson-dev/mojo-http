@@ -1261,6 +1261,7 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             return 0
         c[].status = 101
         c[].keep_alive = False
+        c[].head_hook = False  # (a handshake is not a response for `on_head`)
         c[].head_out = True
         _begin_response(c, 101)
         c[].out.append_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")

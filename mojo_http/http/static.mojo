@@ -173,6 +173,12 @@ struct Static[A: App](App):
             shared_release(block)
         self.app.on_response(req, info)
 
+    def head_hook(self) -> Bool:
+        return self.app.head_hook()
+
+    def on_head(mut self, req: Request, res: Response):
+        self.app.on_head(req, res)
+
     def endpoint(mut self, req: Request) -> Endpoint:
         var m = req.method()
         if (m == "GET" or m == "HEAD") and self.cache != 0:

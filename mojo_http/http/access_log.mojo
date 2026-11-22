@@ -23,7 +23,7 @@ from mojo_http.platform.socket import format_ipv4
 
 from .app import App, Endpoint, ResponseInfo
 from .proxy import ProxyHeaders
-from .server import Request
+from .server import Request, Response
 
 comptime _FLUSH_BYTES = 16 * 1024
 comptime _FLUSH_NS = 1_000_000_000
@@ -96,6 +96,12 @@ struct AccessLog[A: App](App):
             self._flush()
             self.flushed_at = now
         self.app.on_response(req, info)
+
+    def head_hook(self) -> Bool:
+        return self.app.head_hook()
+
+    def on_head(mut self, req: Request, res: Response):
+        self.app.on_head(req, res)
 
     def _add(mut self, s: StringSpan):
         for b in s.as_bytes():

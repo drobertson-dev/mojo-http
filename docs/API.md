@@ -861,6 +861,105 @@ and message, and the input:
 status. Any other error from a dependency or a handler is a 500 with
 `Internal Server Error`. The error is printed to stderr.
 
+## Middleware
+
+Code that runs around every request: `api.add_middleware(m)`.
+
+```mojo
+from mojo_http.api import Api
+from mojo_http.middleware import Cors, RequestId, SecurityHeaders, TrustedHost
+
+var api = Api(title="Shop")
+api.add_middleware(RequestId())
+api.add_middleware(SecurityHeaders(hsts_seconds=31536000))
+api.add_middleware(Cors(allow_origins=["https://shop.example"], allow_credentials=True))
+api.add_middleware(TrustedHost(["shop.example", "*.shop.example"]))
+```
+
+**What comes with it** (`mojo_http.middleware`; each module's docs have the
+arguments):
+
+| | FastAPI's | |
+|---|---|---|
+| `Cors` | `CORSMiddleware` | the same arguments and answers (not `allow_origin_regex`) |
+| `TrustedHost` | `TrustedHostMiddleware` | the same |
+| `HttpsRedirect` | `HTTPSRedirectMiddleware` | the same, and `proxy=` for a proxy that ends TLS |
+| `Compress` (an application wrapper, `mojo_http.http`) | `GZipMiddleware` | |
+| `RequestId` | none | an `X-Request-Id` on every response; `request_id(req)` in a handler |
+| `SecurityHeaders` | none | `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and HSTS, CSP and others when asked |
+
+**Writing one.** A middleware is a struct with any of three hooks
+(`Middleware`), or one that waits (`AsyncMiddleware`):
+
+```mojo
+from mojo_http.api import AsyncMiddleware, Middleware, Next, Request, Response, ResponseInfo
+
+struct Maintenance(Copyable, Middleware):
+    var on: Bool
+
+    def before(mut self, req: Request, res: Response) -> Bool:
+        if self.on and not (req.path() == "/health"):
+            res.status(503)
+            res.header("Retry-After", "120")
+            res.text("back soon")
+            return False          # answered here: the route does not run
+        return True
+
+    def on_head(mut self, req: Request, res: Response):
+        res.header("X-Served-By", "shop-1")      # just before the head is sent
+
+    def after(mut self, req: Request, info: ResponseInfo):
+        pass                                     # the response is done: log, count
+
+
+struct Timed(AsyncMiddleware, Copyable):
+    __async def call(mut self, req: Request, res: Response, next: Next) -> Int:
+        var began = req.context().now_ns()
+        var code = __await next.run()            # the rest, and the route
+        record(req.context().now_ns() - began)
+        return code
+```
+
+- **`before(req, res) -> Bool`** runs before the route, in the order the
+  middleware were added. False means it has answered: what it put in `res`
+  is the response.
+- **`on_head(req, res)`** runs once just before the response's head is
+  sent, whether the response is buffered or sent in pieces: where fields
+  and cookies are added. In the reverse order.
+- **`after(req, info)`** runs when the server is done with the request, in
+  the reverse order.
+- **`call(req, res, next)`** takes the place of `before` in a middleware
+  that waits. It makes the requests it wraps async ones (no task is made).
+- **Around everything the Api answers:** routes, its own 404, 405 and 422,
+  the document and the docs page.
+- **Each worker has its own copy** of each middleware; what all workers
+  share, a middleware holds by reference.
+- **The hooks do not raise:** to refuse, set the status and the body and
+  return False.
+- **Any application** takes them, not only an Api: `WithMiddleware(app)`
+  (`mojo_http.http.middleware`, which has the rest of the rules).
+
+**What is not FastAPI's:**
+
+- **The order.** The first middleware added is the outermost: it runs
+  first on the way in and has the last word on the head. In Starlette the
+  last one added is the outermost.
+- **No response object.** `@app.middleware("http")` gets a response back
+  from `call_next` and may change or replace it. Here the response is
+  `res`, which the route fills and may already be sending by the time
+  `next.run()` returns: fields are changed in `on_head`, and a middleware
+  that answers itself does so before the route runs.
+- **Python's ASGI middleware** belongs to an ASGI application, which the
+  [ASGI bridge](ASGI.md) serves as it is.
+
+`pixi run api-check` compares `Cors`, `TrustedHost` and `HttpsRedirect` with
+Starlette's own (four suites, cors, corsany, hosts and https: 45 requests;
+[tests/api/cors_server.mojo](../tests/api/cors_server.mojo) and the three
+beside it against the `fastapi_*_app.py` of the same names). The hooks
+themselves are tested over HTTP/1.1 and HTTP/2
+([tests/http/test_middleware.mojo](../tests/http/test_middleware.mojo)) and
+over HTTP/3 (`pixi run quic-check`).
+
 ## The document
 
 `/openapi.json` serves an OpenAPI 3.1 document, and `/docs` serves Swagger

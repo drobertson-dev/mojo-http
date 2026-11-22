@@ -45,6 +45,12 @@ examples/api_server.mojo, whose answers must be FastAPI's.
         the routers suite: tests/api/routers_server.mojo against
         tests/api/fastapi_routers_app.py (fastapi_routers_expected.json):
         app, router and inclusion dependencies, prefixes and tags
+    python3 tests/api/api_check.py http://127.0.0.1:8000 --suite cors
+        the middleware suites (cors, corsany, hosts, https):
+        tests/api/<suite>_server.mojo (mojo_http.middleware's Cors,
+        TrustedHost and HttpsRedirect) against Starlette's CORSMiddleware,
+        TrustedHostMiddleware and HTTPSRedirectMiddleware in
+        tests/api/fastapi_<suite>_app.py (fastapi_<suite>_expected.json)
 
 Both servers must start empty (the sequence creates, changes and deletes
 items). Compared: the status, the Content-Type, Allow and Location fields,
@@ -615,7 +621,77 @@ MODEL_CASES = [
     ("a response model: a list of them", "GET", "/accounts", {}, None),
 ]
 
+# The middleware suites (--suite cors, corsany, hosts, https):
+# tests/api/{cors,corsany,hosts,https}_server.mojo (mojo_http.middleware)
+# against Starlette's own middleware in tests/api/fastapi_*_app.py. The
+# Access-Control fields and Vary are compared too, and a Location's port
+# is not (each server has its own).
+APP = "https://app.example"
+EVIL = "https://evil.example"
+ACRM = "Access-Control-Request-Method"
+ACRH = "Access-Control-Request-Headers"
+CORS_CASES = [
+    ("no origin", "GET", "/items", {}, None),
+    ("a listed origin", "GET", "/items", {"Origin": APP}, None),
+    ("the other listed origin, a POST", "POST", "/items", {"Origin": "https://other.example"}, ""),
+    ("an origin that is not listed", "GET", "/items", {"Origin": EVIL}, None),
+    ("a listed origin with a cookie", "GET", "/items", {"Origin": APP, "Cookie": "a=b"}, None),
+    ("an error's response has the fields", "GET", "/fail", {"Origin": APP}, None),
+    ("so has a 404's", "GET", "/nowhere", {"Origin": APP}, None),
+    ("preflight", "OPTIONS", "/items", {"Origin": APP, ACRM: "POST", ACRH: "X-Token, content-type"}, None),
+    ("preflight without request fields", "OPTIONS", "/items", {"Origin": APP, ACRM: "GET"}, None),
+    ("preflight, the origin not listed", "OPTIONS", "/items", {"Origin": EVIL, ACRM: "GET"}, None),
+    ("preflight, the method not allowed", "OPTIONS", "/items", {"Origin": APP, ACRM: "DELETE"}, None),
+    ("preflight, a field not allowed", "OPTIONS", "/items", {"Origin": APP, ACRM: "GET", ACRH: "X-Other"}, None),
+    ("preflight, all three refused", "OPTIONS", "/items", {"Origin": EVIL, ACRM: "PUT", ACRH: "X-Token, X-Other"}, None),
+    ("preflight for a path no route has", "OPTIONS", "/nowhere", {"Origin": APP, ACRM: "GET"}, None),
+    ("OPTIONS that is no preflight", "OPTIONS", "/items", {"Origin": APP}, None),
+    ("a preflight's fields without an origin: an ordinary OPTIONS", "OPTIONS", "/items", {ACRM: "GET"}, None),
+]
+CORSANY_CASES = [
+    ("no origin", "GET", "/items", {}, None),
+    ("any origin", "GET", "/items", {"Origin": "https://anyone.example"}, None),
+    ("any origin with a cookie", "GET", "/items", {"Origin": "https://anyone.example", "Cookie": "a=b"}, None),
+    ("preflight: every method, the fields asked for", "OPTIONS", "/items", {"Origin": APP, ACRM: "PATCH", ACRH: "X-Anything, X-Else"}, None),
+    ("preflight without request fields", "OPTIONS", "/items", {"Origin": APP, ACRM: "DELETE"}, None),
+    ("preflight, a method that is none of the seven", "OPTIONS", "/items", {"Origin": APP, ACRM: "PROPFIND"}, None),
+    ("an error's response", "GET", "/fail", {"Origin": APP}, None),
+]
+HOST_CASES = [
+    ("the server's own address", "GET", "/items", {}, None),
+    ("a listed name", "GET", "/items", {"Host": "example.com"}, None),
+    ("a listed name with a port", "GET", "/items", {"Host": "example.com:8443"}, None),
+    ("a subdomain of a wildcard", "GET", "/items", {"Host": "api.example.com"}, None),
+    ("a name that only ends like one", "GET", "/items", {"Host": "notexample.com"}, None),
+    ("a name that is not listed", "GET", "/items", {"Host": "evil.test"}, None),
+    ("a name that is not listed, a POST", "POST", "/items", {"Host": "evil.test"}, ""),
+    ("a name listed with www. in front", "GET", "/items?x=1", {"Host": "other.test"}, None),
+    ("the same, with a port", "GET", "/items", {"Host": "other.test:8000"}, None),
+    ("a path no route has, a listed name", "GET", "/nowhere", {"Host": "example.com"}, None),
+    ("a path no route has, a name not listed", "GET", "/nowhere", {"Host": "evil.test"}, None),
+]
+HTTPS_CASES = [
+    ("a GET", "GET", "/items", {"Host": "example.com"}, None),
+    ("with a query", "GET", "/items?x=1&y=two", {"Host": "example.com"}, None),
+    ("a port is kept", "GET", "/items", {"Host": "example.com:8000"}, None),
+    ("unless it is 80", "GET", "/items", {"Host": "example.com:80"}, None),
+    ("or 443", "GET", "/items", {"Host": "example.com:443"}, None),
+    ("a POST", "POST", "/items", {"Host": "example.com"}, ""),
+    ("a path no route has", "GET", "/nowhere", {"Host": "example.com"}, None),
+]
+MIDDLEWARE_CASES = (CORS_CASES, CORSANY_CASES, HOST_CASES, HTTPS_CASES)
+DIFFERENT_MIDDLEWARE = {
+    "OPTIONS that is no preflight": (
+        {"allow": "GET, HEAD, POST"}, "Allow lists every method of the path, HEAD with GET; Starlette lists the first route's"),
+    "a preflight's fields without an origin: an ordinary OPTIONS": (
+        {"allow": "GET, HEAD, POST"}, "Allow lists every method of the path, HEAD with GET; Starlette lists the first route's"),
+}
+
 SUITES = {
+    "cors": (CORS_CASES, "fastapi_cors_expected.json"),
+    "corsany": (CORSANY_CASES, "fastapi_corsany_expected.json"),
+    "hosts": (HOST_CASES, "fastapi_hosts_expected.json"),
+    "https": (HTTPS_CASES, "fastapi_https_expected.json"),
     "models": (MODEL_CASES, "fastapi_models_expected.json"),
     "items": (CASES, "fastapi_expected.json"),
     "inputs": (INPUT_CASES, "fastapi_inputs_expected.json"),
@@ -647,7 +723,7 @@ def methods(allow):
 def request(base, method, path, headers, body, fields=False):
     u = urllib.parse.urlsplit(base)
     conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
-    conn.putrequest(method, path, skip_accept_encoding=True, skip_host=False)
+    conn.putrequest(method, path, skip_accept_encoding=True, skip_host="Host" in headers)
     for k, v in headers.items():
         if v is not None:
             conn.putheader(k, v)
@@ -659,16 +735,20 @@ def request(base, method, path, headers, body, fields=False):
     conn.endheaders(data if data else None)
     r = conn.getresponse()
     raw = r.read()
+    location = r.getheader("Location")
+    if location and fields == "middleware":
+        location = location.replace(f":{u.port}", ":PORT")  # (each server's own)
     out = {
         "status": r.status,
         "content-type": r.getheader("Content-Type"),
         "allow": methods(r.getheader("Allow")),
-        "location": r.getheader("Location"),
+        "location": location,
     }
     if fields:
         for k, v in r.getheaders():
-            if k.lower() == "www-authenticate" or k.lower().startswith("x-"):
-                out[k.lower()] = v
+            k = k.lower()
+            if k == "www-authenticate" or k.startswith("x-") or (fields == "middleware" and (k.startswith("access-control-") or k == "vary")):
+                out[k] = out[k] + ", " + v if k in out else v
     try:
         out["json"] = json.loads(raw) if raw else None
     except ValueError:
@@ -681,10 +761,11 @@ def run(base, cases):
     results = {}
     for name, method, path, headers, body in cases:
         try:
-            results[name] = request(base, method, path, headers, body, cases is DEP_CASES or cases is AUTH_CASES)
+            fields = "middleware" if any(cases is m for m in MIDDLEWARE_CASES) else cases is DEP_CASES or cases is AUTH_CASES
+            results[name] = request(base, method, path, headers, body, fields)
         except OSError as e:
             raise SystemExit(f"FAIL {name}: {type(e).__name__}: {e}") from e
-    results["openapi"] = request(base, "GET", "/openapi.json", {}, None)
+    results["openapi"] = request(base, "GET", "/openapi.json", {}, None, "middleware" if any(cases is m for m in MIDDLEWARE_CASES) else False)
     return results
 
 
@@ -754,6 +835,10 @@ def main():
             id(CLEANUP_CASES): DIFFERENT_CLEANUP,
             id(OVERRIDE_CASES): DIFFERENT_OVERRIDES,
             id(BODY_CASES): DIFFERENT_BODIES,
+            id(CORS_CASES): DIFFERENT_MIDDLEWARE,
+            id(CORSANY_CASES): {},
+            id(HOST_CASES): {},
+            id(HTTPS_CASES): {},
         }.get(id(cases), DIFFERENT)
         if name in different and "--exact" not in args:
             change = different[name][0]

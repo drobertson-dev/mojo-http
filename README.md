@@ -160,6 +160,9 @@ it as one, failures, cancellations and concurrency included.
 - Routing, bounded request bodies, static-file helpers, logging and server metrics.
 - A FastAPI-shaped layer: endpoint structs, JSON and validation by
   reflection, FastAPI's error format, OpenAPI and Swagger UI.
+- Middleware around any application: hooks before the handler, before the
+  response's head and after the response, or an async wrapper; with CORS,
+  trusted hosts, an https redirect, request ids and security fields.
 - An ASGI bridge for Python applications (FastAPI, Starlette).
 - An outbound HTTP/1.1 client, plain and HTTPS (TLS 1.3, certificates
   always verified), with a worker-local pool, streamed bodies both ways,

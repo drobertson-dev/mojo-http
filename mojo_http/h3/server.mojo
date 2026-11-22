@@ -52,6 +52,7 @@ from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_unaccepted
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
+    app_head,
     fresh_response,
     stream_context_ready,
     stream_borrow_buffers,
@@ -395,6 +396,8 @@ def _connection_specific(p: Int, n: Int) -> Bool:
 def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, length: Int):
     """The response's HEADERS frame: :status, date, content-length (if
     known) and the handler's fields."""
+    if sc[].head_hook:
+        app_head(sc)
     sc[].head_made = True
     var cx = _ctx(sc[].ctx)
     var t = _tables(cx)
@@ -1353,6 +1356,7 @@ def h3_ws_accept(ca: Int) -> Int:
     var h = H3Ptr(unsafe_from_address=hs[].h3)
     sc[].compress_level = 0
     sc[].streaming = True
+    sc[].head_hook = False  # (a handshake is not a response for `on_head`)
     _send_head(h, QuicPtr(unsafe_from_address=q), hs, sc, sc[].status, -1)
     _wake_endpoint(h)
     return 0

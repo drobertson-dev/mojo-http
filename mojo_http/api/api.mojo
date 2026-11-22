@@ -66,7 +66,19 @@ from std.os import abort, remove
 from std.tempfile import NamedTemporaryFile
 from std.sys import stderr
 
-from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
+from mojo_http.http import (
+    App,
+    Context,
+    Endpoint,
+    ERR_TOO_LARGE,
+    Handler,
+    Middleware,
+    MiddlewareStack,
+    Request,
+    Response,
+    ResponseInfo,
+    Router,
+)
 from mojo_http.http.server import (
     app_work_begin,
     app_work_end,
@@ -3466,6 +3478,8 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     var _document: String
     var _page: String
     var _redirect_page: String
+    var _middleware: MiddlewareStack
+    """What `add_middleware` was given, in order."""
 
     def __init__(out self, *, title: String = "Mojo API", version: String = "0.1.0") where conforms_to(Self.S, Defaultable):
         self = Self(Self.S(), title=title, version=version)
@@ -3494,6 +3508,19 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self._document = String()
         self._page = String()
         self._redirect_page = String()
+        self._middleware = MiddlewareStack()
+
+    # -------------------------------------------------- middleware
+
+    def add_middleware[M: Middleware](mut self, var middleware: M):
+        """Run `middleware` around every request (mojo_http.http.middleware:
+        `before`, `on_head` and `after`, or an `AsyncMiddleware`'s `call`),
+        the document's and the docs page's included, and a path no route
+        has. In the order added: the first added is the outermost, so it
+        runs first on the way in and has the last word on the head. (In
+        Starlette the last one added is the outermost.) Each worker has
+        its own copy."""
+        self._middleware.add(middleware^)
 
     # ------------------------------------------------------ routes
 
@@ -3700,6 +3727,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     # --------------------------------------------------------- App
 
     def start(mut self, worker: Int):
+        self._middleware.start(worker)
         self._document = self.openapi()
         self._page = swagger_page(self.title, self.openapi_url, self.swagger_ui_oauth2_redirect_url)
         self._redirect_page = oauth2_redirect_page()
@@ -3780,8 +3808,23 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         var rec = _cleanups(req, False)
         if rec != 0:
             _responded(rec, info)
+        if not self._middleware.is_empty():
+            self._middleware.after(req, info)
+
+    def head_hook(self) -> Bool:
+        return not self._middleware.is_empty()
+
+    def on_head(mut self, req: Request, res: Response):
+        self._middleware.on_head(req, res)
 
     def endpoint(mut self, req: Request) -> Endpoint:
+        var inner = self._endpoint(req)
+        if self._middleware.is_empty():
+            return inner
+        return self._middleware.wrap(req, inner)
+
+    def _endpoint(mut self, req: Request) -> Endpoint:
+        """What serves `req`, before any middleware."""
         comptime if reflect[Self.S].name() != reflect[NoState].name():
             req.add_param("*state", span(Int(Pointer(to=self.state)), 0))
         req.add_param("*upload", span(Int(Pointer(to=self.max_upload)), 0))

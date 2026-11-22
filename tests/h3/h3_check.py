@@ -631,6 +631,18 @@ async def main(port):
         check(r["body"] == b"a;b;" and r["trailers"] == {"x-pieces": "2"}, "trailers after a streamed body")
         r = await c.request(b"GET", b"/nope")
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
+        # Middleware (tests/h3/h3_server.mojo's `Seen`): `on_head` before a
+        # buffered response's HEADERS and before a streamed one's; its own
+        # answer; and nothing on what Static serves, which never reaches it.
+        r = await c.request(b"GET", b"/hello")
+        check(r["headers"].get("x-middleware") == "seen", "middleware: on_head, a buffered response")
+        r = await c.request(b"GET", b"/parts")
+        check(r["headers"].get("x-middleware") == "seen" and r["body"] == parts, "middleware: on_head, a response sent in pieces")
+        r = await c.request(b"GET", b"/mw/stop")
+        check(r["headers"].get(":status") == "403" and r["body"] == b"stopped by the middleware" and "x-middleware" not in r["headers"],
+              "middleware: `before` answers, and its own on_head is not called")
+        r = await c.request(b"GET", b"/s/hello.txt")
+        check("x-middleware" not in r["headers"], "middleware: not around what Static serves")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(bad_qpack(port), 30)

@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **Middleware** (`mojo_http/http/middleware.mojo`; `Api.add_middleware`,
+  `WithMiddleware` for any application; docs/API.md). A middleware is a
+  struct with any of three hooks, each with a default: `before(req, res)`
+  before the handler (False: it has answered, and the handler does not
+  run), `on_head(req, res)` once just before the response's head is sent,
+  and `after(req, info)` when the server is done with the request. One
+  that has to wait implements `AsyncMiddleware.call(req, res, next)` and
+  awaits `next.run()`; no task is made for it. They run in the order
+  added, the first one outermost (in Starlette the last one added is).
+  - **The server tells the application before a head is made**
+    (`App.on_head`, asked for with `App.head_hook`): once per response, on
+    HTTP/1.1, HTTP/2 and HTTP/3, for a buffered response and for one sent
+    in pieces, which is what lets a middleware add fields to a stream.
+    Not for a WebSocket's handshake. Applications that do not ask pay one
+    flag's test a response (the flag is the connection record's last
+    field, beside the one already written each request).
+  - **Hooks only cost what they do:** with no `AsyncMiddleware` among
+    them a synchronous handler stays synchronous. With one, its body is
+    read first, as the server would have.
+  - **What comes with it** (`mojo_http.middleware`): `Cors`, `TrustedHost`
+    and `HttpsRedirect`, with the arguments and answers of Starlette's
+    CORSMiddleware, TrustedHostMiddleware and HTTPSRedirectMiddleware
+    (compared with Starlette 1.10 in four new suites of `pixi run
+    api-check`, 45 requests, all matching; `allow_origin_regex` is not
+    there); `RequestId` (an X-Request-Id on every response, the
+    request's own if it brought one; `request_id(req)` for handlers);
+    and `SecurityHeaders`.
+  - `Request.is_secure()` and `Response.has_header(name)` are new.
+  - Tested natively over HTTP/1.1 and HTTP/2
+    (`tests/http/test_middleware.mojo`, `test_middlewares.mojo`,
+    `tests/api/test_api_middleware.mojo`), with a WebSocket's whole
+    conversation under them (`tests/client/test_websocket.mojo`), over
+    HTTP/3 in `pixi run quic-check`, and under AddressSanitizer.
+  - Limits: a synchronous handler that sends its body with
+    `res.stream[producer]()` cannot be wrapped by an `AsyncMiddleware`
+    (keep to the three hooks, or make the handler async); the hooks do
+    not raise.
 - **One build, on the project's own toolchain** (2026-11-22). mojo-http is
   now built by one compiler: Mojo 1.2 with this project's 46 patches
   (`toolchain/`), pinned by `toolchain/dist.lock.json`. Modular's own

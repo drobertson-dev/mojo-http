@@ -1,0 +1,58 @@
+{
+ "a GET": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/items",
+  "json": null
+ },
+ "with a query": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/items?x=1&y=two",
+  "json": null
+ },
+ "a port is kept": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com:8000/items",
+  "json": null
+ },
+ "unless it is 80": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/items",
+  "json": null
+ },
+ "or 443": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/items",
+  "json": null
+ },
+ "a POST": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/items",
+  "json": null
+ },
+ "a path no route has": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://example.com/nowhere",
+  "json": null
+ },
+ "openapi": {
+  "status": 307,
+  "content-type": null,
+  "allow": null,
+  "location": "https://127.0.0.1:PORT/openapi.json",
+  "json": null
+ }
+}
