@@ -20,12 +20,16 @@ On the stock release:
 - `TaskRef`, what an `Endpoint` keeps of its async handler, is a
   synchronous function made for that handler at compile time, which spawns
   its task; `run_direct` is never called.
+- `DIRECT_AWAITS` is False: `await_raising`, which gives the result or the
+  error of an `__async def ... raises`, runs it as a task of its own and
+  joins it (the envelope's rule 2: only a task's root may raise).
 """
 
 from mojo_http.http.app import AsyncHandler
 from mojo_http.http.server import Request, Response
 from mojo_http.runtime import spawn
-from mojo_http.runtime.executor import RawTask, exec_at
+from mojo_http.runtime._coro import NoOrigins, RaisingCoroutine
+from mojo_http.runtime.executor import RaisingLinkedJoin, RawTask, exec_at, spawn_raising
 
 comptime TOOLCHAIN = "stock"
 """Which toolchain's package this is."""
@@ -33,6 +37,10 @@ comptime TOOLCHAIN = "stock"
 comptime DIRECT_HANDLERS = False
 """Whether an HTTP/1.1 connection's own task awaits its request's async
 handler, rather than spawning a task for it."""
+
+comptime DIRECT_AWAITS = False
+"""Whether `await_raising` awaits its coroutine in the calling task, rather
+than as a task of its own."""
 
 comptime _Spawner = def(Request, Response) thin -> RawTask
 
@@ -78,3 +86,13 @@ struct TaskRef(ImplicitlyCopyable, TrivialRegisterPassable):
 __async def run_direct(t: TaskRef, req: Request, res: Response) -> Int:
     """Await the handler in the calling task (only with `DIRECT_HANDLERS`)."""
     return 0
+
+
+@always_inline
+def await_raising(var coro: RaisingCoroutine[_, NoOrigins]) -> RaisingLinkedJoin[coro.type]:
+    """`__await await_raising(f(...))`, in a `try`: what an `__async def ...
+    raises` returns, or its error. Here the coroutine becomes a task of its
+    own, on the caller's worker, and what is awaited is its join, linked:
+    a cancellation of the caller is passed on to it. (The patched
+    toolchain's `await_raising` awaits it in the caller's task.)"""
+    return spawn_raising(coro^).join_linked()

@@ -28,8 +28,9 @@ from mojo_http.http.server import (
     request_ends_after_write,
     worker_drain_deadline,
 )
-from mojo_http.runtime.executor import JoinHandle, current_executor, spawn, spawn_raising
+from mojo_http.runtime.executor import JoinHandle, current_executor, spawn
 from mojo_http.runtime.ops import cancel_requested
+from mojo_http_toolchain import await_raising
 from .json import quote, span
 
 from .api import (
@@ -249,19 +250,19 @@ def _spawn_cleanup[D: _DependencyValue](node: Int, value: Int, ending: Int, cont
 
 
 __async def _cleanup_task[D: _DependencyValue](node: Int, value: Int, ending: Int, context: Context, error: Int) -> Int:
-    """An async cleanup: its `cleanup` as a task of its own (Mojo 1.2 can't
-    await a raising function), joined linked (a cancellation of this task
-    reaches it); its error, if any, to `error`."""
+    """An async cleanup: its `cleanup` through `await_raising` (on the stock
+    release a task of its own, since Mojo 1.2 can't await a raising
+    function, joined linked: a cancellation of this task reaches it; on
+    the patched toolchain awaited here); its error, if any, to `error`."""
     comptime if conforms_to(D, AsyncCleanup):
-        var t = spawn_raising(
-            Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
-                Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
-                Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
-                CleanupContext(context),
-            )
-        )
         try:
-            __await t^.join_linked()
+            __await await_raising(
+                Pointer[D, ImmUntrackedOrigin](unsafe_from_address=node)[].cleanup(
+                    Pointer[D.Out, ImmUntrackedOrigin](unsafe_from_address=value)[],
+                    Pointer[Ending, ImmUntrackedOrigin](unsafe_from_address=ending)[],
+                    CleanupContext(context),
+                )
+            )
         except e:
             _put_error(error, String(e))
     return 0

@@ -77,8 +77,9 @@ from mojo_http.http.server import (
     request_ends_after_write,
     worker_drain_deadline,
 )
-from mojo_http.runtime.executor import JoinHandle, current_executor, spawn, spawn_raising
+from mojo_http.runtime.executor import JoinHandle, current_executor, spawn
 from mojo_http.runtime.ops import cancel_requested
+from mojo_http_toolchain import await_raising
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 
 from .json import (
@@ -639,10 +640,12 @@ trait AsyncRoute(_RouteMetadata):
     HTTPException as `Route.handle` does. The request's body has arrived
     before it runs. A client that leaves cancels it at its next wait.
 
-    On Mojo 1.2 only a task's root coroutine may raise, so `handle` runs as
-    a task of its own, joined (`join_linked`, which passes the request's
-    cancellation on); its code keeps to the async envelope
-    (docs/ASYNC-ENVELOPE.md: `while`, not `for`, around an await)."""
+    On the stock Mojo 1.2 only a task's root coroutine may raise, so
+    `handle` runs as a task of its own, joined (`await_raising`, whose join
+    passes the request's cancellation on), and its code keeps to the async
+    envelope (docs/ASYNC-ENVELOPE.md: `while`, not `for`, around an await).
+    On the patched toolchain it is awaited in the request's own task: no
+    task for it, and the envelope does not bind code built only there."""
 
     __async def handle(self) raises -> Self.Out:
         ...
@@ -728,10 +731,11 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     """What an AsyncRoute's requests run, and a Route's with an async
     dependency (at any depth) or a Form or File input: the body (a
     multipart one streamed, its files spooled); the dependencies, an async
-    one's `resolve` run as a task of its own, joined; R built from the
-    request; the error or the 422; then `handle` (an AsyncRoute's as a task
-    too) and its result as JSON. The frame holds Ints only; a single return
-    (the envelope's rule 6)."""
+    one's `resolve` through `await_raising` (a task of its own, joined, on
+    the stock release; awaited here on the patched toolchain); R built from
+    the request; the error or the 422; then `handle` (an AsyncRoute's the
+    same way) and its result as JSON. The frame holds Ints only; a single
+    return (the envelope's rule 6)."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
     var ctx = _prepare_async(req, res, code, spool, _plan_embed[R](req), _plan_bodied[R](req))
@@ -747,9 +751,8 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     var result = min(addr, 0)
     if addr > 0:
         comptime if conforms_to(R, AsyncRoute):
-            var h = spawn_raising(Pointer[R, ImmUntrackedOrigin](unsafe_from_address=addr)[].handle())
             try:
-                var out = __await h^.join_linked()
+                var out = __await await_raising(Pointer[R, ImmUntrackedOrigin](unsafe_from_address=addr)[].handle())
                 result = _finish_async[R](req, res, addr, out^)
             except e:
                 result = _fail_async[R](req, res, addr, String(e))
@@ -1212,9 +1215,8 @@ __async def _walk_async[T: AnyType](req: Request, res: Response, ctx: Int) -> In
             else:
                 comptime if conforms_to(D, AsyncDependency):
                     if _enter[FT](req, ctx):
-                        var d = spawn_raising(D.resolve(req))
                         try:
-                            var value = __await d^.join_linked()
+                            var value = __await await_raising(D.resolve(req))
                             _store[FT](ctx, rebind_var[FT.Value](value^))
                             _register[FT](req, ctx, 0)
                         except e:
@@ -1244,9 +1246,8 @@ __async def _walk_node_async[FT: _Depending](req: Request, res: Response, ctx: I
         var slot = _fill_node[FT](req, res, ctx)
         comptime if conforms_to(D, AsyncResolver):
             if slot != 0:
-                var d = spawn_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
                 try:
-                    var value = __await d^.join_linked()
+                    var value = __await await_raising(Pointer[D, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
                     _store[FT](ctx, rebind_var[FT.Value](value^))
                     _keep_node[FT](req, ctx, slot)
                 except e:
@@ -1920,9 +1921,8 @@ __async def _ov_task[U: _DependencyValue](req: Request, res: Response, ctx: Int,
     """`_walk_async`'s field, for U, into target `t`: a task the walk joins.
     Ints only across waits."""
     comptime if conforms_to(U, AsyncDependency):
-        var d = spawn_raising(U.resolve(req))
         try:
-            var value = __await d^.join_linked()
+            var value = __await await_raising(U.resolve(req))
             _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
             _register_d[U](req, ctx, 0, _function_at(ctx, t))
         except e:
@@ -1932,9 +1932,8 @@ __async def _ov_task[U: _DependencyValue](req: Request, res: Response, ctx: Int,
         var slot = _fill_node_d[U](req, res, ctx, t)
         comptime if conforms_to(U, AsyncResolver):
             if slot != 0:
-                var d = spawn_raising(Pointer[U, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
                 try:
-                    var value = __await d^.join_linked()
+                    var value = __await await_raising(Pointer[U, ImmUntrackedOrigin](unsafe_from_address=slot)[].resolve())
                     _store_at[U.Out](ctx, t, rebind_var[U.Out](value^))
                     _keep_node_d[U](req, ctx, slot, _function_at(ctx, t))
                 except e:

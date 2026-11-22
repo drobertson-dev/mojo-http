@@ -187,6 +187,7 @@ patched copy.
 | An HTTP/1.1 request's async handler | a task of its own, spawned per request, which the connection waits for | awaited in the connection's own task (`DIRECT_HANDLERS`): no task per request |
 | A client that leaves while its handler runs | the connection, watching its socket, cancels the handler's task | the socket's guard (`guard_on_hangup`, runtime/io.mojo) cancels the connection's task, which is running the handler |
 | HTTP/2 and HTTP/3 streams, WebSockets | a task per handler | the same |
+| `mojo_http.api`: an async route's `handle`, an async dependency's `resolve`, an async cleanup | a task of its own each, joined (only a task's root may raise) | awaited where it is called, in the request's own task (`DIRECT_AWAITS`, `await_raising`): no task for any of them |
 
 `pixi run test-candidate` runs the tests and the probes with the patched
 compiler and the patched seam. `toolchain/checks/candidate-mojo.py` is that

@@ -9,6 +9,8 @@
 #   pixi run api-check               # against the recorded answers
 #   REFERENCE=1 pixi run api-check   # against a live FastAPI as well (needs uv)
 #   ASAN=1 pixi run api-check        # the server built with AddressSanitizer
+#   MOJO=$(python3 toolchain/dist.py installed) MOJO_FLAGS="-I toolchain/patched" pixi run api-check
+#                                    # the patched build (its compiler and seam)
 #
 # The checker uses the Python standard library only. Logs:
 # build/conformance/logs.
@@ -24,13 +26,16 @@ UVICORN=${UVICORN:-uvicorn==0.54.0}
 MULTIPART=${MULTIPART:-python-multipart==0.0.33}  # for FastAPI's Form (the inputs suite)
 
 RUN_ENV=""
-FLAGS=""
+MOJO=${MOJO:-mojo}
+# (Before `-I .` on the build lines: the patched seam's include path has to
+# come first.)
+FLAGS=${MOJO_FLAGS:-}
 if [ "${ASAN:-0}" = 1 ]; then
     if [ "$(uname -s)" = Linux ]; then
-        FLAGS="-g1 --sanitize address"
+        FLAGS="$FLAGS -g1 --sanitize address"
     else
         RT=${ASAN_RT:-${COMPILER_LAB:-$ROOT/../http-mojo}/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib}
-        FLAGS="-g1 --sanitize address -Xlinker $RT"
+        FLAGS="$FLAGS -g1 --sanitize address -Xlinker $RT"
         RUN_ENV="DYLD_LIBRARY_PATH=$(dirname "$RT")"
     fi
     RUN_ENV="$RUN_ENV ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1"
@@ -38,7 +43,7 @@ if [ "${ASAN:-0}" = 1 ]; then
 fi
 mkdir -p "$LOGS"
 # shellcheck disable=SC2086
-mojo build -I . $FLAGS examples/api_server.mojo -o "$CONF/api_server" >"$LOGS/api-build.log" 2>&1 || {
+"$MOJO" build $FLAGS -I . examples/api_server.mojo -o "$CONF/api_server" >"$LOGS/api-build.log" 2>&1 || {
     echo "build failed (see $LOGS/api-build.log)"
     exit 1
 }
@@ -97,7 +102,7 @@ wait "$SERVER" 2>/dev/null
 # examples/portable_api.mojo: the same API through the portable names
 # (http_app.api), the source mojo-native-http builds too.
 # shellcheck disable=SC2086
-if mojo build -I . $FLAGS examples/portable_api.mojo -o "$CONF/portable_api" >"$LOGS/portable-api-build.log" 2>&1; then
+if "$MOJO" build $FLAGS -I . examples/portable_api.mojo -o "$CONF/portable_api" >"$LOGS/portable-api-build.log" 2>&1; then
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
         "$RUN_ENV" "$CONF/portable_api" $((PORT + 3)) 1 >"$LOGS/portable-api-server.log" 2>&1 &
     PPID_=$!
@@ -120,7 +125,7 @@ fi
 # for tests/api/fastapi_inputs_app.py (defaults and constraints, cookies,
 # forms); live with REFERENCE=1.
 # shellcheck disable=SC2086
-if mojo build -I . $FLAGS tests/api/inputs_server.mojo -o "$CONF/inputs_server" >"$LOGS/inputs-build.log" 2>&1; then
+if "$MOJO" build $FLAGS -I . tests/api/inputs_server.mojo -o "$CONF/inputs_server" >"$LOGS/inputs-build.log" 2>&1; then
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
         "$RUN_ENV" "$CONF/inputs_server" $((PORT + 4)) 1 >"$LOGS/inputs-server.log" 2>&1 &
     IPID=$!
@@ -166,7 +171,7 @@ fi
 n=6
 for suite in deps auth cleanup overrides bodies routers models; do
     # shellcheck disable=SC2086
-    if mojo build -I . $FLAGS tests/api/${suite}_server.mojo -o "$CONF/${suite}_server" >"$LOGS/$suite-build.log" 2>&1; then
+    if "$MOJO" build $FLAGS -I . tests/api/${suite}_server.mojo -o "$CONF/${suite}_server" >"$LOGS/$suite-build.log" 2>&1; then
         perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
             "$RUN_ENV" "$CONF/${suite}_server" $((PORT + n)) 1 >"$LOGS/$suite-server.log" 2>&1 &
         SPID=$!
@@ -206,7 +211,7 @@ for suite in items inputs models; do
     [ "$suite" = inputs ] && DOC=tests/api/fastapi_inputs_expected.json
     [ "$suite" = models ] && DOC=tests/api/fastapi_models_expected.json
     if python3 -I tools/openapi_to_mojo.py "$DOC" -o "$GEN.mojo" >"$LOGS/codegen-$suite.log" 2>&1 &&
-        mojo build -I . $FLAGS "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen-$suite.log" 2>&1; then
+        "$MOJO" build $FLAGS -I . "$GEN.mojo" -o "$GEN" >>"$LOGS/codegen-$suite.log" 2>&1; then
         perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
             "$RUN_ENV" "$GEN" $((PORT + 2)) 1 >"$LOGS/codegen-$suite-server.log" 2>&1 &
         GPID=$!

@@ -528,8 +528,9 @@ struct ListItems(Route):
   (`ArcPointer`), or lives in `State`.
 - **Async ones, at any depth:** an `AsyncResolver` or `AsyncDependency`
   anywhere in the tree serves the route as an async one. Each `resolve`
-  runs as a task of its own, joined, and a client that leaves cancels it
-  at its next wait.
+  runs as a task of its own, joined, on the stock release, and is awaited
+  in the request's own task on the patched toolchain; either way a client
+  that leaves cancels it at its next wait.
 - **In the document:** dependencies' parameters join the route's, the
   route's own first, then each dependency's once, grouped by source.
   Their form fields join the route's form body.
@@ -835,14 +836,18 @@ struct Later(AsyncRoute):
   500.
 - **A client that leaves cancels it:** its next wait returns
   `Status.CANCELLED`, and nothing is sent.
-- **How:** on Mojo 1.2 only a task's root coroutine may raise, so `handle`
-  runs as a task of its own, which the request joins. The join passes the
-  request's cancellation on (`RaisingJoinHandle.join_linked`). The same
-  signature on mojo-native-http is awaited directly; the application code
-  is the same.
-- **Its code keeps to the async envelope** (docs/ASYNC-ENVELOPE.md): a
-  `while`, not a `for`, around an await; no `Optional` held across one;
-  and no value from a raising call held across one (rule 12).
+- **How:** on the stock Mojo 1.2 only a task's root coroutine may raise,
+  so `handle` runs as a task of its own, which the request joins. The join
+  passes the request's cancellation on (`RaisingJoinHandle.join_linked`).
+  On the patched toolchain it is awaited directly, in the request's own
+  task (`mojo_http_toolchain.await_raising` is the one call both builds
+  make): no task for the route, for an async dependency or for an async
+  cleanup. The application code is the same.
+- **On the stock release its code keeps to the async envelope**
+  (docs/ASYNC-ENVELOPE.md): a `while`, not a `for`, around an await; no
+  `Optional` held across one; and no value from a raising call held across
+  one (rule 12). Code built only by the patched toolchain is not bound by
+  it.
 
 ## Errors
 
@@ -1163,8 +1168,9 @@ CPU per request.
 ## Limits
 
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
-  or async; a multipart body with files streams into its spool first. An
-  async `handle` or dependency costs a task of its own per request.
+  or async; a multipart body with files streams into its spool first. On
+  the stock release an async `handle` or dependency costs a task of its
+  own per request; on the patched toolchain neither does.
 - **Bounds are integers,** and dates, times and durations can't be
   bounded. A map's keys are strings, as JSON's are.
 - **A spooled upload is written on the worker,** a blocking write per

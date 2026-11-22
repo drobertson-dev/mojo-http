@@ -3459,3 +3459,31 @@ The saving is a task per request in flight, so it shows where thousands are
 not with a few hundred connections answered at once. An earlier version
 measured +4.8 and +5.1% on `async` on the AWS box (2026-11-18).
 
+### The API layer's direct awaits (2026-11-22)
+
+`mojo_http.api` ran an async route's `handle`, each async dependency's
+`resolve` and each async cleanup as a task of its own, joined, because the
+stock compiler cannot await a function that raises. On the patched
+toolchain each is now awaited where it is called
+(`mojo_http_toolchain.await_raising`): an async route with one async
+dependency went from two tasks a request to none
+(`tests/api/test_api_seam.mojo` counts them). The same server built with
+the patched toolchain before and after the change, on the WSL machine, turn
+about; `h2load --h1` on CPUs 8-15:
+
+| Route | Load | Before | After | |
+|---|---|---|---|---|
+| an async route with an async dependency that waits 10 ms | 16,000 connections, four workers on CPUs 0-3, 10 s | 170.1k req/s, 20.7 us/req, 198 MiB | 207.2k req/s, 17.6 us/req, 160 MiB | +22%, -15% CPU, -19% memory (4 rounds, every one) |
+| the same route, not waiting | 64 connections, one worker | 96.9k req/s, 10.2 us/req | 97.1k req/s, 10.1 us/req | level (4 rounds; the spread is 4%) |
+| an async route alone | 64 connections, one worker | 101.2k req/s, 9.7 us/req | 98.6k req/s, 9.9 us/req | level |
+| a synchronous route (control) | 64 connections, one worker | 100.5k req/s | 98.5k req/s | level |
+
+Memory held by a request in flight, from a fresh server with 10,000
+requests waiting 4 s on that route: 7.25 kB each before, 6.75 kB after (a
+task fewer alive while it waits; the dependency's has ended by then).
+
+As for the direct handlers, the saving shows where thousands of requests
+are in flight and not where a few dozen are answered at once: at 64
+connections a request is two system calls and ten microseconds, of which
+the tasks were a small part.
+

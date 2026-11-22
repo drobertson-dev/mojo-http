@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **On the patched toolchain the API layer awaits its async routes and
+  dependencies, with no task for any of them.** On the stock compiler only
+  a task's root coroutine may raise, so `mojo_http.api` runs an
+  `AsyncRoute`'s `handle`, each `AsyncDependency`'s or `AsyncResolver`'s
+  `resolve` and each async cleanup as a task of its own, joined. The
+  toolchain's seam now has the one call both builds make,
+  `await_raising`: the stock release's is that task and its join, as
+  before; the patched toolchain's awaits the coroutine where it is called,
+  in the request's own task. An async route with one async dependency
+  costs two tasks a request on the stock release (three with the request's
+  own handler) and none on the patched toolchain, which
+  `tests/api/test_api_seam.mojo` counts on both. Measured on the patched
+  build before and after (bench/README.md): with 16,000 requests in flight
+  on such a route, 170k to 207k requests a second (+22%), 15% less CPU a
+  request and 19% less memory; level at 64 connections, where a request is
+  mostly its two system calls. Nothing changes on the stock build. The
+  FastAPI comparison (`pixi run api-check`) can now be run on the patched
+  build too (`MOJO=`, `MOJO_FLAGS=`), and passes there as on the stock
+  one: every suite matches FastAPI.
 - **An encrypted private key is refused without asking for its
   passphrase.** `PrivateKey` gave the TLS library neither a passphrase nor
   a callback, and the library then asks for one itself: `Enter PEM pass
