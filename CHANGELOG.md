@@ -171,14 +171,15 @@
 - **CI runs again, sparingly** (`.github/workflows/ci.yml`; it had been
   manual-only since 2026-11-09, to save a private repository's minutes).
   A push to main or a pull request starts one short job: repository
-  hygiene, the lint, the generated tables. The tests and the FastAPI
-  comparison run on Linux x86-64 for a pull request, and nightly only when
-  main is not where the last nightly found it (half an hour on the runner's
-  two CPUs, 25 minutes of it compiling the 84 test programs); the patched
-  lane, on the pinned archive from its release, and the tests under
-  AddressSanitizer weekly on the same condition; Linux ARM64 and macOS
-  only when started by hand (macOS minutes count ten times). The test jobs
-  keep the logs of a failure for a week.
+  hygiene, the lint, the generated tables. The tests run on Linux x86-64
+  for a pull request, and nightly only when main is not where the last
+  nightly found it (half an hour on the runner's two CPUs, 25 minutes of it
+  compiling the 84 test programs); the FastAPI comparison (10 minutes
+  there), the patched lane on the pinned archive from its release (36
+  minutes), and the tests under AddressSanitizer weekly on the same
+  condition; Linux ARM64 and macOS only when started by hand (macOS
+  minutes count ten times). The test jobs keep the logs of a failure for a
+  week. The first full run by hand passed on both compilers.
 - **The patched build as conda packages, and its toolchain one command
   away.** `pixi run toolchain-install` now downloads the pinned archive of
   the patched toolchain when it is not on disk: the pin

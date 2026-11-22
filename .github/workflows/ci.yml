@@ -5,15 +5,17 @@ name: CI
 # repository's minutes:
 #
 #   a push to main, a pull request     quick: hygiene, lint, generated tables
-#   a pull request; nightly, if main   tests: the suite and the FastAPI
-#     moved since the last nightly;      comparison, on Linux x86-64 (half an
-#     by hand                            hour: the runner, two CPUs, takes 25
-#                                        minutes to compile the 84 test
+#   a pull request; nightly, if main   tests: the suite, on Linux x86-64 (half
+#     moved since the last nightly;      an hour: the runner, two CPUs, takes
+#     by hand                            25 minutes to compile the 84 test
 #                                        programs, one at a time or two)
-#   Sunday's nightly, if main moved    the suite, probes and crashers on the
-#     since the last Sunday's; by hand   patched toolchain (its pinned archive,
-#                                        from its release), and the suite
-#                                        under AddressSanitizer
+#   a pull request; Sunday's nightly,  the FastAPI comparison (10 minutes)
+#     if main moved since the last
+#     Sunday's; by hand
+#   Sunday's nightly, on the same      the suite, probes and crashers on the
+#     condition; by hand                 patched toolchain (its pinned archive,
+#                                        from its release: 36 minutes), and
+#                                        the suite under AddressSanitizer
 #   by hand only                       the tests on Linux ARM64 and macOS
 #                                        (macOS minutes count ten times)
 #
@@ -158,8 +160,9 @@ jobs:
       - name: Lint, generated tables and tests
         run: pixi run check
       - name: FastAPI compatibility of the API layer
-        # (Also after a failing test: one run then says everything.)
-        if: success() || failure()
+        # Not on an ordinary night (it takes the runner ten minutes), and
+        # also after a failing test: one run then says everything.
+        if: (success() || failure()) && (github.event_name != 'schedule' || needs.plan.outputs.sanitize == 'true')
         run: pixi run api-check
       - name: Keep the logs of a failure
         if: failure()
