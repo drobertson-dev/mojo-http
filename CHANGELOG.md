@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Signed sessions** (`mojo_http.middleware.Sessions`, `session(req)`). A
+  few values kept for a browser between its requests, in a cookie signed
+  with HMAC-SHA-256: `get`, `set`, `pop`, `clear`. The cookie is this
+  project's own format (the values, when they were written, the
+  signature), `HttpOnly`, `SameSite=lax`, and sent only when the session
+  changed. A cookie that was altered, signed with another key or older
+  than `max_age` is no session; `fallback_keys` reads sessions signed with
+  earlier keys while the first key signs. At most 3,000 bytes of values
+  (`set` refuses more). SHA-256, HMAC and base64url are in Mojo
+  (`mojo_http/middleware/digest.mojo`, checked against FIPS 180-4's and
+  RFC 4231's vectors), so sessions link nothing: the TLS library is not
+  needed for them. The decoder takes one spelling of each value only, so
+  a signature cannot be written a second way (a test found the first
+  version taking a last character with its spare bits set).
+- **Rate limits** (`mojo_http.middleware.RateLimit`). So many requests a
+  client every so many seconds, evenly, with a burst after a pause (the
+  generic cell rate algorithm: no window edge to slip twice the rate
+  through); over that, a 429 with `Retry-After`. A client is its address
+  (an IPv6 address's /64), what a trusted proxy forwards, or a request
+  field's value. All the workers of a process share one table of atomics
+  (1 MiB by default, no locks): a test of four workers lets exactly the
+  allowance through, with more than one worker serving. Responses carry
+  `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`.
 - **Middleware** (`mojo_http/http/middleware.mojo`; `Api.add_middleware`,
   `WithMiddleware` for any application; docs/API.md). A middleware is a
   struct with any of three hooks, each with a default: `before(req, res)`

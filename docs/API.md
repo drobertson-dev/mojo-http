@@ -885,8 +885,52 @@ arguments):
 | `TrustedHost` | `TrustedHostMiddleware` | the same |
 | `HttpsRedirect` | `HTTPSRedirectMiddleware` | the same, and `proxy=` for a proxy that ends TLS |
 | `Compress` (an application wrapper, `mojo_http.http`) | `GZipMiddleware` | |
+| `Sessions` | `SessionMiddleware` | values kept in a signed cookie: `session(self.req).get("user")`. Its own cookie format (HMAC-SHA-256), and the cookie is sent only when the session changed |
+| `RateLimit` | none | so many requests a client, so often; a 429 with `Retry-After` beyond that. Counted across all the workers of a process |
 | `RequestId` | none | an `X-Request-Id` on every response; `request_id(req)` in a handler |
 | `SecurityHeaders` | none | `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and HSTS, CSP and others when asked |
+
+**Sessions.** `Sessions(secret_key)` keeps a few values for a browser
+between its requests, in a cookie signed with the key; a route reads and
+writes them through its request:
+
+```mojo
+from mojo_http.middleware import Sessions, session
+
+api.add_middleware(Sessions(secret_key, https_only=True))
+
+
+struct Login(Route):
+    comptime Out = Ok
+    var form: Body[Credentials]
+    var req: Request
+
+    def handle(self) raises -> Ok:
+        var user = check(self.form.value)          # raises a 401
+        _ = session(self.req).set("user", user.id)
+        return Ok(True)
+```
+
+- The values are signed, not encrypted: the browser's user can read them
+  and cannot change them. Ids and small settings, nothing secret; 3,000
+  bytes at most.
+- A session lasts `max_age` seconds from when it was last written (14
+  days), and a cookie that does not verify is no session.
+- Changing the key: the new one first, the old ones in `fallback_keys`.
+- Not Starlette's cookie: a session written by one is not read by the
+  other.
+
+**Rate limits.** `RateLimit(100, per_seconds=60)` lets each client make a
+hundred requests a minute, evenly, with its whole allowance at once after
+a pause (`burst` changes that); the rest get a 429 with `Retry-After`.
+
+- A client is its address (an IPv6 address's first 64 bits), the address
+  a trusted proxy forwards (`proxy=`), or a request field's value
+  (`by_header="X-API-Key"`).
+- All the workers of a process count together; separate processes each
+  allow the rate.
+- Responses carry `RateLimit-Limit`, `RateLimit-Remaining` and
+  `RateLimit-Reset`.
 
 **Writing one.** A middleware is a struct with any of three hooks
 (`Middleware`), or one that waits (`AsyncMiddleware`):
