@@ -152,6 +152,27 @@
   only when started by hand (macOS minutes count ten times). The test jobs
   build two programs at a time (the runner's default was one) and keep the
   logs of a failure for a week.
+- **The patched build as conda packages, and its toolchain one command
+  away.** `pixi run toolchain-install` now downloads the pinned archive of
+  the patched toolchain when it is not on disk: the pin
+  (`toolchain/dist.lock.json`) names the release of this repository that
+  holds it, and what comes down is held to the pinned SHA-256 like any
+  archive. So a fresh checkout has the patched compiler in a minute, and
+  CI runs the patched lane on it. `pixi run package-conda-patched` builds
+  two conda packages into `build/conda` and tests each, uploading nothing:
+  `mojo-http-toolchain`, the archive's tree unchanged under
+  `opt/mojo-http-toolchain` with the command `mojo-patched` (its test holds
+  the installed files to the archive's own list), and `mojo-http-patched`,
+  the library precompiled by that compiler with the patched seam, in the
+  toolchain's own `lib/mojo`, depending on exactly that toolchain. A new
+  project needs one line, `pixi add mojo-http-patched`, and then builds
+  with `mojo-patched` and no include path; the toolchain shares an
+  environment with Modular's release, and the stock and patched library
+  packages can be installed together. `pixi run package --patched` is the
+  same library build without conda, and the consumer check of both builds
+  now reads back which seam the packages carry. The package names and the
+  toolchain's version (`1.2.0.1`: Mojo's, and a revision that goes up with
+  each recipe pinned) are working ones; nothing is published.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

@@ -6,8 +6,10 @@ name: CI
 #
 #   a push to main, a pull request     quick: hygiene, lint, generated tables
 #   a pull request; nightly, if main   tests: the suite and the FastAPI
-#     moved since the last nightly;      comparison, on Linux x86-64
-#     by hand
+#     moved since the last nightly;      comparison, on Linux x86-64; and the
+#     by hand                            suite, probes and crashers on the
+#                                        patched toolchain (its pinned
+#                                        archive, from its release)
 #   Sunday's nightly, if main moved    the suite under AddressSanitizer
 #     since the last Sunday's; by hand
 #   by hand only                       the tests on Linux ARM64 and macOS
@@ -152,6 +154,45 @@ jobs:
           path: |
             build/tests/*.log
             build/conformance/logs
+          retention-days: 7
+
+  patched:
+    name: Tests on the patched toolchain
+    needs: plan
+    if: needs.plan.outputs.tests == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TEST_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pixi
+        run: |
+          curl -fsSL https://pixi.sh/install.sh | bash
+          echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
+      - run: pixi install --locked
+      - name: The pinned toolchain, from its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pixi run toolchain-install
+      - name: Tests, probes and crashers on it
+        # (The lane ends with status 0 when it found no compiler and ran
+        # nothing; here that is a failure.)
+        shell: bash
+        run: |
+          pixi run test-candidate 2>&1 | tee build/candidate-lane.log
+          grep -q '^== candidate lane: PASSED' build/candidate-lane.log
+      - name: Keep the logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-patched
+          path: |
+            build/candidate-lane.log
+            build/candidate-tests/*.log
+            build/candidate-probes.log
           retention-days: 7
 
   sanitize:

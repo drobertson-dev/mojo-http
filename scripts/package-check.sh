@@ -8,9 +8,15 @@
 # examples: it must run, and find nothing.
 #
 #   sh scripts/package-check.sh [IMPORT_DIR]
+#
+# MOJO names the compiler (default `mojo`; `mojo-patched` for the patched
+# package), PACKAGE_SEAM=patched says which seam the packages must carry
+# (default: the stock one), and PACKAGE_LINT=0 leaves the lint out (the
+# patched package has none).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ENV_PREFIX=${CONDA_PREFIX:-${PREFIX:?run in an environment with mojo}}
+MOJO=${MOJO:-mojo}
 INCLUDE=
 if [ $# -gt 0 ]; then
     INCLUDE="-I $1"
@@ -20,7 +26,7 @@ cp "$ROOT/examples/api_server.mojo" "$ROOT/examples/outbound_app.mojo" "$CHECK/"
 cd "$CHECK"
 for e in api_server outbound_app; do
     # shellcheck disable=SC2086
-    mojo build $INCLUDE -Xlinker "-L$ENV_PREFIX/lib" -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker "$ENV_PREFIX/lib" \
+    "$MOJO" build $INCLUDE -Xlinker "-L$ENV_PREFIX/lib" -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker "$ENV_PREFIX/lib" \
         "$CHECK/$e.mojo" -o "$CHECK/$e" >"$CHECK/$e.log" 2>&1 || {
         echo "FAIL building $e against the packages (see $CHECK/$e.log)"
         exit 1
@@ -47,6 +53,24 @@ if [ "$STATUS" != 200 ]; then
     exit 1
 fi
 echo "ok   consumer: api_server and outbound_app built from the packages alone; GET /items -> 200"
+# Which seam the packages carry: the one of the compiler they were built for.
+printf 'from mojo_http_toolchain import DIRECT_HANDLERS\n\n\ndef main():\n    print("direct handlers:", DIRECT_HANDLERS)\n' >"$CHECK/seam.mojo"
+# shellcheck disable=SC2086
+"$MOJO" build $INCLUDE "$CHECK/seam.mojo" -o "$CHECK/seam" >"$CHECK/seam.log" 2>&1 || {
+    echo "FAIL building the seam check (see $CHECK/seam.log)"
+    exit 1
+}
+WANT="direct handlers: False"
+[ "${PACKAGE_SEAM:-stock}" = patched ] && WANT="direct handlers: True"
+if [ "$("$CHECK/seam")" != "$WANT" ]; then
+    echo "FAIL consumer: the packaged seam says '$("$CHECK/seam")', want '$WANT'"
+    exit 1
+fi
+echo "ok   consumer: the packages carry the ${PACKAGE_SEAM:-stock} seam ($WANT)"
+if [ "${PACKAGE_LINT:-1}" = 0 ]; then
+    rm -rf "$CHECK"
+    exit 0
+fi
 # The lint, as an application would run it on its own sources: beside an
 # import directory (PREFIX/lib/mojo -> PREFIX/bin), or on the PATH.
 LINT=mojo-http-lint

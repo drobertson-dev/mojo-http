@@ -5,8 +5,9 @@
 Tested on macOS (Apple silicon), and on Linux ARM64 and x86-64 (Ubuntu 24.04).
 CI (`.github/workflows/ci.yml`) checks every push to main and every pull
 request for hygiene, lint and the generated tables; runs the tests and the
-FastAPI comparison on Linux x86-64 for a pull request and nightly, when
-main has moved since the last nightly; the tests under AddressSanitizer
+FastAPI comparison on Linux x86-64, and the tests, probes and crashers on
+the patched toolchain, for a pull request and nightly, when main has moved
+since the last nightly; the tests under AddressSanitizer
 weekly on the same condition; and the tests on the other two hosts when
 started by hand. Every lane has also passed on AWS: Graviton4
 (ARM64) and an Intel Xeon Platinum 8488C (x86-64). On Linux, glibc 2.35 or
@@ -148,7 +149,9 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
 | `pixi run toolchain-setup` | The patched toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
 | `pixi run toolchain-pack` | The selected toolchain as an archive that installs by unpacking (`build/toolchain/dist/`), tried from an empty environment; `--pin` records it in `toolchain/dist.lock.json` |
-| `pixi run toolchain-install` | The pinned archive (or the one named) checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried |
+| `pixi run toolchain-install` | The pinned archive (or the one named), fetched from its release if it is not on disk, checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried |
+| `pixi run package --patched` | The library precompiled by the patched toolchain, with its seam, in `build/package-patched`, then a consumer built against it alone |
+| `pixi run package-conda-patched` | The patched build as two conda packages in `build/conda`, each built by rattler-build and tested: `mojo-http-toolchain` (the pinned archive, as `mojo-patched`) and `mojo-http-patched` (the library precompiled by it); no upload |
 | `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with the patched compiler this checkout selected, or the pinned archive it installed (`MOJO_HTTP_TOOLCHAIN=` an unpacked archive elsewhere, `COMPILER_LAB=` another checkout's selection, `MOJO_CANDIDATE=` any launcher); ends PASSED, FAILED or SKIPPED |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
@@ -162,9 +165,9 @@ One source tree builds with either compiler. The stock Mojo release is the
 default and needs nothing. The patched toolchain (Mojo 1.2 with this
 project's compiler patches) is built from its recipe by `pixi run
 toolchain-setup` ([toolchain/README.md](../toolchain/README.md): what it
-needs, how long it takes, what it checks), or unpacked from an archive of
-that build by `pixi run toolchain-install` (a minute; the same page), and
-builds the same code with one more include path, put first:
+needs, how long it takes, what it checks), or downloaded and unpacked as
+an archive of that build by `pixi run toolchain-install` (a minute; the
+same page), and builds the same code with one more include path, put first:
 
 ```sh
 mojo build -I toolchain/patched -I . app.mojo -o app      # with the patched compiler

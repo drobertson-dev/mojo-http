@@ -13,5 +13,16 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && ! git diff --quiet HEA
     MOJO_HTTP_COMMIT="$MOJO_HTTP_COMMIT-dirty"
 fi
 export MOJO_HTTP_COMMIT
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) SUBDIR=linux-64 ;;
+    Linux-aarch64) SUBDIR=linux-aarch64 ;;
+    Darwin-arm64) SUBDIR=osx-arm64 ;;
+    *) echo "unsupported host" >&2; exit 1 ;;
+esac
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pixi.toml | head -1)
+# An earlier build of this version goes first, or the channel's index would
+# keep describing it (scripts/conda-channel-check.py).
+rm -f "build/conda/$SUBDIR"/mojo-http-"$VERSION"-*.conda
 rattler-build build --recipe recipe/recipe.yaml --output-dir build/conda \
     -c https://conda.modular.com/max -c conda-forge "$@"
+python3 scripts/conda-channel-check.py "build/conda/$SUBDIR"

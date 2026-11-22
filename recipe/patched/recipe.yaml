@@ -1,0 +1,60 @@
+# The conda package of the patched build: mojo_http, http_client and
+# http_app precompiled by the patched toolchain, with its seam
+# (toolchain/patched/mojo_http_toolchain), in that toolchain's own lib/mojo,
+# beside its standard library: `mojo-patched build app.mojo` imports them
+# with no -I. A .mojoc works only with the compiler that built it, so the
+# package pins the toolchain's package exactly. Its files and the stock
+# package's (recipe/recipe.yaml) are apart, so both can be in one
+# environment.
+#
+#   pixi run package-conda-patched   # scripts/package-conda-patched.sh sets the variables
+
+context:
+  version: ${{ env.get("MOJO_HTTP_VERSION") }}
+  toolchain: ${{ env.get("TOOLCHAIN_VERSION") }}
+  toolchain_build: r${{ env.get("TOOLCHAIN_RECIPE") }}_0
+
+package:
+  name: mojo-http-patched
+  version: ${{ version }}
+
+source:
+  path: ../..
+  use_gitignore: true
+
+build:
+  number: 0
+  script:
+    env:
+      MOJO_HTTP_COMMIT: ${{ env.get("MOJO_HTTP_COMMIT", default="unknown") }}
+    content:
+      - sh scripts/package.sh --patched --prefix "$PREFIX" --no-check
+
+requirements:
+  build:
+    - mojo-http-toolchain ==${{ toolchain }} ${{ toolchain_build }}
+  run:
+    - mojo-http-toolchain ==${{ toolchain }} ${{ toolchain_build }}
+    - aws-lc ==5.12.0
+
+tests:
+  - script:
+      - MOJO=mojo-patched PACKAGE_SEAM=patched PACKAGE_LINT=0 sh scripts/package-check.sh
+    files:
+      source:
+        - scripts/package-check.sh
+        - examples/api_server.mojo
+        - examples/outbound_app.mojo
+    requirements:
+      run:
+        - python >=3.12
+
+about:
+  summary: Native Mojo HTTP server and runtime, built for the patched Mojo toolchain it brings with it
+  description: |
+    mojo-http (HTTP/1.1, HTTP/2, TLS 1.3 and WebSockets, an outbound client,
+    and mojo_http.api) precompiled by mojo-http-toolchain: Mojo 1.2.0 with
+    this project's compiler patches, on which a connection awaits its
+    handlers itself. Build an application with `mojo-patched`.
+  license: Apache-2.0 WITH LLVM-exception
+  license_file: LICENSE

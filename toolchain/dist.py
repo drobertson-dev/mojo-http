@@ -3,6 +3,7 @@
 
     pixi run toolchain-pack [--pin]         build/toolchain/dist/<name>.tar.xz
     pixi run toolchain-install [ARCHIVE]    build/toolchain/installed/<name>/
+    python3 toolchain/dist.py fetch         the pinned archive, from its release
     python3 toolchain/dist.py check DIR     an unpacked toolchain's files
     python3 toolchain/dist.py installed     where the pinned one is unpacked
 
@@ -16,7 +17,10 @@ every section a linker reads must be the same, byte for byte.
 
 `install` checks an archive against the SHA-256 this checkout pins for it
 (toolchain/dist.lock.json), unpacks it, checks every file against the list
-inside it and builds and runs three programs with it.
+inside it and builds and runs three programs with it. Where the pinned
+archive is not on disk it is fetched first: the pin names the release of
+this repository that holds it, and `gh` downloads it. What is downloaded
+is held to the pinned hash like any other archive.
 
 toolchain/README.md has the layout and what each check shows.
 """
@@ -617,11 +621,18 @@ def pack(args: argparse.Namespace) -> None:
     digest = sha(archive)
     record = {"archive": archive.name, "sha256": digest, "size": archive.stat().st_size,
               "contents_sha256": sums(stage), "validated_build": label,
-              "recipe_sha256": config["recipe_sha256"]}
+              "recipe_sha256": config["recipe_sha256"],
+              "release": f"toolchain-{version}-{config['recipe_sha256'][:12]}"}
     (DIST / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n")
     print(f"PASS packed {archive.relative_to(ROOT)}: {record['size'] / 1048576:.1f} MiB, sha256 {digest}", flush=True)
     if args.pin:
         pins = json.loads(PIN.read_text()) if PIN.is_file() else {"schema_version": 1, "archives": {}}
+        # The toolchain's revision: one more with each recipe that is pinned
+        # (the fourth part of the conda package's version).
+        toolchain = pins.get("toolchain", {"revision": 0, "recipe_sha256": ""})
+        if toolchain["recipe_sha256"] != config["recipe_sha256"]:
+            toolchain = {"revision": toolchain["revision"] + 1, "recipe_sha256": config["recipe_sha256"]}
+        pins = {"schema_version": 1, "toolchain": toolchain, "archives": pins["archives"]}
         pins["archives"][host] = record
         PIN.write_text(json.dumps(pins, indent=2) + "\n")
         print("Pinned in", PIN.relative_to(ROOT), flush=True)
@@ -662,25 +673,63 @@ def write_archive(stage: Path, name: str, archive: Path, label: str) -> None:
     temporary.replace(archive)
 
 
+# --------------------------------------------------------------------- fetch
+
+
+def pinned(host: str) -> dict | None:
+    return (json.loads(PIN.read_text())["archives"] if PIN.is_file() else {}).get(host)
+
+
+def fetch_pinned(pin: dict) -> Path:
+    """The pinned archive in build/toolchain/dist, downloaded from this
+    repository's release if it is not there (or is not the pinned bytes)."""
+    archive = DIST / pin["archive"]
+    if archive.is_file() and sha(archive) == pin["sha256"]:
+        return archive
+    if "release" not in pin:
+        raise Stop(f"{archive.relative_to(ROOT)} is not there, and the pin names no release to fetch it from.")
+    if shutil.which("gh") is None:
+        raise Stop(f"{archive.relative_to(ROOT)} is not there, and fetching it from the release "
+                   f"{pin['release']} needs the GitHub CLI (gh).")
+    DIST.mkdir(parents=True, exist_ok=True)
+    print(f"Fetching {pin['archive']} from the release {pin['release']}", flush=True)
+    result = subprocess.run(["gh", "release", "download", pin["release"], "--pattern", pin["archive"],
+                             "--dir", str(DIST), "--clobber"], cwd=ROOT, capture_output=True, text=True)
+    if result.returncode != 0 or not archive.is_file():
+        raise Stop(f"The release {pin['release']} did not give {pin['archive']}: "
+                   + (result.stderr.strip() or "no such asset"))
+    if sha(archive) != pin["sha256"]:
+        archive.unlink()
+        raise Stop(f"What the release {pin['release']} holds as {pin['archive']} does not have the pinned "
+                   "SHA-256: it was not kept.")
+    return archive
+
+
+def fetch(args: argparse.Namespace) -> None:
+    pin = pinned(host_platform())
+    if pin is None:
+        raise Stop("toolchain/dist.lock.json pins no archive for this platform.")
+    print(fetch_pinned(pin))
+
+
 # ------------------------------------------------------------------- install
 
 
 def install(args: argparse.Namespace) -> None:
     host = host_platform()
-    pins = json.loads(PIN.read_text())["archives"] if PIN.is_file() else {}
-    pinned = pins.get(host)
+    pin = pinned(host)
     if args.archive:
         archive = Path(args.archive).resolve()
-    elif pinned:
-        archive = DIST / pinned["archive"]
+    elif pin:
+        archive = fetch_pinned(pin)
     else:
         raise Stop(f"toolchain/dist.lock.json names no archive for {host}: give one.")
     if not archive.is_file():
         raise Stop(f"No such archive: {archive}")
-    expected = args.sha256 or (pinned["sha256"] if pinned and pinned["archive"] == archive.name else None)
+    expected = args.sha256 or (pin["sha256"] if pin and pin["archive"] == archive.name else None)
     if expected is None:
         raise Stop(f"{archive.name} is not the archive toolchain/dist.lock.json pins for {host} "
-                   f"({pinned['archive'] if pinned else 'none'}): pass --sha256 to install it anyway.")
+                   f"({pin['archive'] if pin else 'none'}): pass --sha256 to install it anyway.")
     if sha(archive) != expected:
         raise Stop(f"{archive.name} does not have the SHA-256 expected of it: not installed.")
     prefix = Path(args.prefix).resolve() if args.prefix else INSTALLED
@@ -720,7 +769,7 @@ def pinned_here(root: Path, manifest: dict) -> None:
     toolchain/dist.lock.json names for this platform, built from the recipe
     this checkout has."""
     host = host_platform()
-    pin = (json.loads(PIN.read_text())["archives"] if PIN.is_file() else {}).get(host)
+    pin = pinned(host)
     if pin is None:
         raise Stop(f"toolchain/dist.lock.json pins no archive for {host}.")
     if sums(root) != pin["contents_sha256"]:
@@ -735,7 +784,7 @@ def installed(args: argparse.Namespace) -> None:
     build/toolchain/installed, if it is there and as packed. Exit status 3
     if nothing is installed (or nothing pinned), 1 if what is there is not
     what this checkout pins."""
-    pin = (json.loads(PIN.read_text())["archives"] if PIN.is_file() else {}).get(host_platform())
+    pin = pinned(host_platform())
     if pin is None:
         raise Nothing("toolchain/dist.lock.json pins no archive for this platform.")
     root = INSTALLED / pin["archive"].removesuffix(".tar.xz")
@@ -766,8 +815,10 @@ def main() -> int:
     p.add_argument("--pin", action="store_true", help="record the archive in toolchain/dist.lock.json")
     p.add_argument("--keep-debug", action="store_true", help="keep the binaries' debug sections (5 times the size)")
     p.set_defaults(run=pack)
+    p = commands.add_parser("fetch", help="download the pinned archive from its release, if it is not here")
+    p.set_defaults(run=fetch)
     p = commands.add_parser("install", help="check and unpack an archive")
-    p.add_argument("archive", nargs="?", help="default: the pinned archive in build/toolchain/dist")
+    p.add_argument("archive", nargs="?", help="default: the pinned archive, fetched if it is not on disk")
     p.add_argument("--prefix", help="where to unpack (default: build/toolchain/installed)")
     p.add_argument("--sha256", help="the SHA-256 to expect, for an archive this checkout does not pin")
     p.set_defaults(run=install)

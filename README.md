@@ -7,7 +7,8 @@ Each worker owns its executor and connections.
 It runs on the **stock Mojo 1.2.0 release**, using source shapes that work
 with the release compiler. The same source also builds on a patched Mojo 1.2
 whose recipe is in this repository ([toolchain/](toolchain/README.md): the
-compiler and standard-library fixes, and what validates them).
+compiler and standard-library fixes, and what validates them; `pixi run
+toolchain-install` unpacks a built one).
 
 **Experimental and shared as-is.** Development happens when the author has time
 and interest. There is no maintenance or support commitment. Forks and pull

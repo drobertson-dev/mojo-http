@@ -15,8 +15,13 @@ results and the selected toolchain stay under the ignored `build/toolchain/`.
 pixi run toolchain-setup            # fetch, patch, build, validate, select
 pixi run test-candidate             # this project's tests and probes on it
 pixi run toolchain-pack             # the selected toolchain as an archive
-pixi run toolchain-install          # the pinned archive, checked and unpacked
+pixi run toolchain-install          # the pinned archive, fetched, checked and unpacked
+pixi run package-conda-patched      # the patched build as two conda packages
 ```
+
+Only the first of these builds a compiler. A checkout that wants to use the
+patched toolchain, not change it, needs `pixi run toolchain-install` and
+nothing else.
 
 ## What defines it
 
@@ -115,11 +120,17 @@ compiler must refuse to start, and its loader names the library that is
 too old. And `MOJO_HTTP_TOOLCHAIN=<unpacked> pixi run test-candidate` runs
 this project's whole suite, probes and crashers on it.
 
-**The pin.** `pixi run toolchain-pack --pin` writes the archive's SHA-256,
-and that of its list of files, to `dist.lock.json`. `pixi run
-toolchain-install [ARCHIVE]` installs only the archive with that hash
-(`--sha256` for another): it unpacks it aside, checks it and tries it out
-there, and only then puts it in place. The check of an unpacked toolchain
+**The pin, and where the archive is.** `pixi run toolchain-pack --pin`
+writes the archive's SHA-256, and that of its list of files, to
+`dist.lock.json`, with the name of the release of this repository that
+holds the archive (`toolchain-<mojo version>-<recipe>`, one release for a
+recipe, an asset for each platform) and the toolchain's revision, which
+goes up by one with each recipe pinned. `pixi run toolchain-install`
+downloads the pinned archive from that release with `gh` if it is not in
+`build/toolchain/dist` already, and installs only the archive with the
+pinned hash (`toolchain-install ARCHIVE --sha256 HEX` for another): it
+unpacks it aside, checks it and tries it out there, and only then puts it
+in place. The check of an unpacked toolchain
 (`python3 toolchain/dist.py check DIR`) is strict: every listed file with
 its listed bytes, executable or not as listed, nothing set-id or writable
 by everyone, and nothing else in the directory at all but the lock the
@@ -128,10 +139,44 @@ test-candidate` then finds the installed toolchain on a machine that has
 built none of its own, checks it before and after the run, and fails,
 saying why, if what is installed is not the pinned one, has a changed
 file, or was built from another recipe than the checkout now has. So
-wherever the archive is kept, what it must be is in this repository. It
-is kept nowhere but on the machine that packed it so far; macOS and Linux
-ARM64 archives are not made yet (macOS finds its libraries another way:
-`dist.py` says so and stops).
+wherever the archive is kept, what it must be is in this repository.
+After a new pin, the archive is attached to its release by hand (`gh
+release create toolchain-... --latest=false ARCHIVE ARCHIVE.sha256`).
+macOS and Linux ARM64 archives are not made yet (macOS finds its libraries
+another way: `dist.py` says so and stops).
+
+## As conda packages
+
+`pixi run package-conda-patched` (`scripts/package-conda-patched.sh`)
+builds the patched build as two conda packages into `build/conda`, a
+channel on disk, and tests each in an environment of its own. Nothing is
+uploaded.
+
+| Package | |
+|---|---|
+| `mojo-http-toolchain` (`recipe/toolchain/`) | the pinned archive's tree under `opt/mojo-http-toolchain`, and `bin/mojo-patched`, a link to its launcher. Version: Mojo's with the pin's revision (`1.2.0.1`); the build string carries the recipe's hash. rattler-build is told to relocate nothing, and the package's test holds the installed files to the archive's own `SHA256SUMS` |
+| `mojo-http-patched` (`recipe/patched/`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, with the patched seam, in the toolchain's own `lib/mojo`, beside its standard library. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, and reads the seam back |
+
+So a project gets the patched build with one dependency:
+
+```sh
+pixi add mojo-http-patched          # brings mojo-http-toolchain
+mojo-patched build -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
+    -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib app.mojo -o app
+```
+
+The toolchain is under `opt/` with a command of its own, not in the place
+of `mojo`, so that it shares an environment with Modular's release: the
+stock `mojo`, its formatter and its language server stay what they are, and
+the stock package `mojo-http` and `mojo-http-patched` can both be
+installed (their files are apart). The package states no `__glibc`
+requirement, as Modular's does not: pixi takes glibc 2.28 as the system's
+unless a project says otherwise, and the requirement would make `pixi add`
+fail for everyone; on a system that is too old the compiler says which
+library it misses. No lint goes with the patched package (the lint reports
+what the stock compiler gets wrong). The names (`mojo-http-toolchain`,
+`mojo-http-patched`, `mojo-patched`) and the version scheme are working
+ones: nothing has been published under them.
 
 ## What validation runs
 
@@ -155,7 +200,7 @@ In order (`setup.py`), each writing its record under
 | Path | |
 |---|---|
 | `setup.py` | the stages above |
-| `dist.py`, `dist.lock.json` | the archive: `pack`, `install`, `check`, `installed`; and the archive pinned per platform |
+| `dist.py`, `dist.lock.json` | the archive: `pack`, `fetch`, `install`, `check`, `installed`; and the archive pinned per platform, its release and the toolchain's revision |
 | `checks/archive-containers.py` | the archive used in stock distribution containers (needs docker; not part of `setup.py`) |
 | `checks/` | the checks, and what they share (`candidate-mojo.py`, `controlled-source.py`, `source-build.py`, `freeze-candidate.py`, the sanitizer runtime, the IR scanners) |
 | `probes/` | reproducers: Mojo programs and MLIR tests, one per fault fixed |
