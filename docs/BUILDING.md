@@ -105,7 +105,7 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | Command | What it does |
 |---|---|
 | `pixi run check` | The lint, the generated HPACK tables check, and every test (`tests/`) |
-| `pixi run lint [PATH...]` | What Mojo 1.2 gets wrong without saying so, reported (`tools/lint.mojo`, E1 to E9: [the async envelope](ASYNC-ENVELOPE.md)), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
+| `pixi run lint [PATH...]` | What Mojo 1.2 gets wrong without saying so, reported (`tools/lint.mojo`, E1 to E10: [the async envelope](ASYNC-ENVELOPE.md)), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
 | `pixi run sanitize [FILTER]` | Every test under AddressSanitizer (see below for macOS) |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |

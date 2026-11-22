@@ -2,6 +2,36 @@
 
 Suggested labels: `mojo`, `compiler`.
 
+**Status on upstream's main (checked 2026-11-21 against the nightly
+1.3.0.dev2026112105 and its source).** Most of this is fixed there: the pass
+was reworked after 1.2.0. The nightly gives the right result for the first
+four symptoms and the sixth, and builds report 10's program under the
+sanitizer; its `RaiseForLoops.cpp` refuses a loop with an effect before its
+test or with its test under another operation (after a new `rotate-loops`
+pass), looks inside nested regions of the break branch, and no longer has
+the range-for rewrite. Still present there, and so still worth reporting:
+
+- the fifth symptom: a counting loop with a constant zero step crashes the
+  compiler (`ForOp::getTripCount` is unchanged, so it also still counts one
+  pass for a loop whose first test fails while its step goes away from the
+  bound);
+- `LoopUnrolling::unrollForLoopN` is unchanged: unrolling by a factor a loop
+  that runs up to and including its bound makes one unrolled pass too many
+  (found with hand-written IR, not reached from Mojo source);
+- a for-loop whose body ends with a `return` (what canonicalization makes
+  of `if <constant>: return` in the body) is erased, `return` and all, by
+  the `RemoveNoopLoop` canonicalizer when the rest of the body has no
+  effect, and unrolling reads a yield that is not there; `LowerLoops` keeps
+  such a body on main now. Not reached from Mojo source on 1.2.0, where the
+  constant is known before the loop is raised; found with hand-written IR
+  and through this project's own patch;
+- `ForOp::getTripCount` overflows for `i <= ` the largest value (and `>=`
+  the smallest): the count comes out as nothing and unrolling erases a loop
+  that never ends by its test.
+
+The rest of this file describes Mojo 1.2.0, the latest release and the one
+this project is pinned to.
+
 ### Bug description
 
 ### Actual behavior
@@ -247,10 +277,38 @@ track: results in the break's order, a value from outside the loop as the
 result it is, the exit test's yielded values forwarded. The range-for
 rewrite applies to what is provably a range. The trip count reads the
 test's direction, and a loop unrolled by a factor stops before its tail's
-first value. One limit stays as designed: a loop whose exit path reads
-the loop's own values is not raised (the existing check now looks inside
-nested regions). There is a case for each of the above in
+first value. There is a case for each of the above in
 `Mojo/test/kgen/transforms/raise-for-loops.mlir` and `loop-unrolling.mlir`.
+
+A second patch lifts the limit the pass had on a loop's exit path (what the
+loop does between its exit test and its break), which the first kept as it
+found it: such a loop was raised only when nothing there read a value of
+the loop. The for-loop now returns the last value of each loop argument the
+exit path reads; an operation without an effect that the loop has before
+its exit test is done again after the for-loop, for the exit path alone;
+the loop's results are the break's operands read that way. The exit path
+may hold a `lit.try`, and the other branch of the exit test may hold
+operations, which join the for-loop's body. The range-for rewrite carries
+the whole exit path, the except region's operations included, so a `for`
+with an `else` clause is raised with its clause after the for-loop; what
+the except region is given is what the raise carried. The rewrite also
+finds its raise exactly (the one raise to its `lit.try`, at the end of the
+guard's `then` branch) and leaves a `lit.try` with a finally region alone.
+
+A third reads the bounds from a `<=` or `>=` exit test as well as from `<`
+and `>`. The for-loop had the four tests all along; the raise pass took two,
+so `while i <= n:` and `while i >= 0:` were never counted loops.
+
+A fourth keeps a counted loop's early exit in the passes after this one.
+A for-loop's body ends with a `return`, not a yield, once canonicalization
+folds an `if <constant>: return` in it; the canonicalizer that removes
+loops without effect then erased the loop with its return, and unrolling
+and `LowerLoops` read a yield that was not there. The first patch made
+that reachable from source (a loop that leaves with a value from outside it
+now has that value as its result, which can be a constant) and was wrong
+there until this one; an independent review with a differential fuzzer of
+the IR found it. The same patch counts a loop's passes without overflow,
+and only when the loop's variable does not wrap before the loop ends.
 
 ### Steps to reproduce
 

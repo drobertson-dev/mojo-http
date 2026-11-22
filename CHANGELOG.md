@@ -26,8 +26,64 @@
   toolchain. Nothing here had any of them: all 131 programs of this
   repository (tests, examples, benchmarks, tools) were compiled with the
   pass as released and as fixed, and both convert the same 30,518 loops;
-  and no `for` in the repository has an `else`. Every test passes on the
-  new toolchain.
+  and no `for` in the repository has an `else`. Three more patches
+  followed the same day. Patch 0036 lets the pass count a loop whatever
+  stands on its way out (work that reads the loop's values, a `try`, the
+  `else` clause of a `for`): the loops 0035 could only leave alone. Patch
+  0037 lets it count a loop whose test is `<=` or `>=` (`while i <= n:`,
+  `while i >= 0:`), which neither Mojo 1.2.0 nor upstream's main counts:
+  with both, these programs have 32,213 counted loops where the released
+  pass makes 30,518, none fewer in any function. Patch 0038 repairs what
+  0035 by itself got wrong: a `return` that a counted loop takes on its
+  first pass (`if done: return 5` with `done` known) was dropped at `-O1`
+  and above, because three later passes mishandle a counted loop that ends
+  that way and 0035 made such loops reachable. An independent review found
+  it with a differential fuzzer of the compiler's IR, now kept with the
+  toolchain. A second review, of 0036 to 0038, found a fourth pass with the
+  same fault (a variable set in such a loop could come out with another
+  variable's value, or the compiler stopped on an assertion): patch 0039,
+  probe p30. It also found that 0037 had the compiler remove an empty
+  `while i <= n:` that never ends when `n` is the largest `Int`, as the
+  stock compiler already removes `while i < n: i += 2`: patch 0040 removes
+  an empty loop only when it is sure to end. No build with patches 1 to 35
+  or 1 to 38 only was used for a release. Upstream reworked the raise pass
+  after 1.2.0: the nightly of 2026-11-21 has the three silent shapes right
+  and still crashes on the zero step.
+- **Three faults of the stock optimizer, found by that second review**
+  (upstream report 12; the SCCP pass, which follows a function with the
+  values it knows). An `if` that leaves under a condition it knows (`if k
+  == 0: break`, `k` having started at 0) inside an arm of an `if`/`elif`
+  chain, an `except` block, the `else` of a `try` or a `comptime if` makes
+  it drop the code after that arm or block as dead: the function gives one
+  pass's answer for every input (envelope rule 17, probe p27); so does an
+  `if`/`else` there that breaks on one side and continues on the other,
+  whatever it tests, in a loop short enough for the optimizer to follow to
+  its end. An inlined counted loop whose passes set a variable to one
+  value and one of which returns gives that value also when the loop makes
+  no pass (rule 18, probe p28). And a variable set just before such a
+  `return` fails the build more often than not, each time with a different
+  crash or error (rule 19, probe p29). All three are silent or misleading
+  on Mojo 1.2.0 at the default optimization level and right at `-O0`; the
+  nightly of 2026-11-21 has the first and the third right and still gets
+  the loop that makes no pass wrong, in functions that are not inlined
+  too. Patches 0041, 0044 and 0042 fix them, and 0043 and 0045 two holes
+  beside them. The lint reports the first (E10: both shapes, taking
+  for known a local that starts as a literal and is given only literals
+  and arithmetic on such locals before the test). Its one report in this
+  repository, a brace counter in the schema code that the optimizer does
+  not in fact know, now leaves after its chain. All 131 programs of this
+  repository were compiled on the patched toolchain before and after the
+  fixes and every one comes out the same, so nothing here had them.
+- **Upstream's own tests run against the patched toolchain.** The compiler
+  source carries its lit suites; 903 of them (the IR tests of every pass,
+  the integration programs, the parser's, the documentation generator's)
+  now run in the toolchain's validation, with the two reviews' fuzzers (of
+  the IR, and of generated Mojo programs at `-O0` against `-O1` and
+  `-O3`). Three integration tests expected a marker the toolchain's patch
+  0020 had removed and were corrected (patch 0046). The toolchain has 46
+  patches and is validated as
+  `bootstrap-linux-64-20261122T030535536177Z`; every test of this
+  repository passes on it.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

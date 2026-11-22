@@ -2,6 +2,12 @@
 
 Suggested labels: `mojo`, `compiler`.
 
+**Status on upstream's main (checked 2026-11-21 against the nightly
+1.3.0.dev2026112105):** fixed there. The program builds with `--sanitize
+address` and prints 4950; the pass now looks inside the nested regions of
+the break branch ([report 11](11-loop-loses-what-runs-before-its-exit-test.md)
+has the cause). The rest of this file describes Mojo 1.2.0.
+
 ### Bug description
 
 ### Actual behavior

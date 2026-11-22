@@ -26,13 +26,14 @@ finish building, and those are what the lint reports
 | E7 | a `while True:` that does something, then leaves by its one `break` under a `<` or `>` test of a counter it steps | 14 |
 | E8 | an iterator whose `__next__` stops on `==` | 15 |
 | E9 | a `for` over a `range(...)` with an `else:` clause | 16 |
+| E10 | an `if` that leaves, in an arm of an `if`/`elif` chain, a block of a `try` or a `comptime if`: by `break` or `continue` (or `return`, in an `@always_inline` function) on a test of what the optimizer can know, or by `break` on one side and `continue` on the other in a loop it follows to its end | 17 |
 
-It reads lines and indentation, not types, so E3 to E9 are judgements by
+It reads lines and indentation, not types, so E3 to E10 are judgements by
 name (E3 takes a call through a dot for a method and a bare one for a
 function, so a handler named `get` says nothing about `redis.get`): a
 line that is right as it stands is silenced with `# lint: ok`. On
 the probes it reports the shapes they were written to show (p01 to p04,
-p08, p14, p17, p23, p25). An application that writes only synchronous handlers, or
+p08, p14, p17, p23, p25 to p27). An application that writes only synchronous handlers, or
 `mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
 7 at all.
 
@@ -250,6 +251,74 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    loop breaks and test it after the loop. This code base has no such
    clause. The lint reports the shape (E9).
 
+17. No exit the optimizer can tell is taken, in a place that may not run
+   (found 2026-11-21; synchronous code, probe p27). The optimizer
+   follows a loop a few passes at a time with the values it knows. Where it
+   knows the condition of an `if` that leaves (`if k == 0: break` on the
+   first pass, `k` having started at 0), it stops following what comes
+   after. Inside an arm of an `if`/`elif` chain, a `try`, `except` or
+   try-`else` block, or a `comptime if` (straight in it, or in a `with`
+   block in it), that is wrong: the arm or block may not run, and the code
+   after it is then dropped as dead.
+
+       while k < 3:
+           if a:
+               if k == 0:
+                   r = 1
+                   break
+           elif b:
+               r = 2
+           k += 1
+       return r            # 1, whatever a and b are
+
+   No diagnostic; `-O0` is right. What it takes is a counter or flag that
+   starts as a constant and is tested for that value, with a `break` or
+   `continue` under the test (or a `return`, in a function that gets
+   inlined). An `if`/`else` that breaks on one side and continues on the
+   other does it with no such test, in a loop short enough for the
+   optimizer to follow to its end (`for i in range(3):`): both sides
+   leave, so it knows the `if` does. Safe: a plain `if`/`else` without
+   `elif` around the exit; an exit after the chain or block, under a flag
+   set in it; a test of something the optimizer cannot know. The lint
+   reports both shapes (E10), taking for known a local that starts as a
+   literal and is given nothing but literals and arithmetic on such locals
+   before the test. Upstream report 12.
+
+18. No counted loop whose passes all set the same value and one of which
+   leaves, in an inlined function, where the loop may make no pass (found
+   2026-11-21; synchronous code, probe p28).
+
+       @always_inline
+       def seen(n: Int) -> Int:
+           var found = 0
+           for i in range(n):
+               found = 1
+               if i == 2:
+                   return found
+           return found    # 1 for n <= 0, where no pass was made
+
+   The optimizer takes the value after the loop from the passes it
+   followed, and forgets that the loop may make none. It needs every way
+   round the loop it follows to end by leaving, which is what the `return`
+   under a test of the counter does. No diagnostic; `-O0` is right, and so
+   is the function when it is not inlined. The lint does not report this
+   one. Upstream report 12.
+
+19. A variable set just before a `return` under such a known condition can
+   fail the build (found 2026-11-21; probe p29): `if k == 0: v += 1; return
+   0` on the first pass of a loop, with `v` read after the `if`. The
+   optimizer walks on past the `return` and reads a value nothing gave it,
+   from memory that was never written; the build then crashes or reports
+   an error that names something from elsewhere in the program, more often
+   than not and differently each time. When it builds the program is
+   right. If a build fails that way, run it again, or move the assignment.
+   Upstream report 12.
+
+None of rules 17 to 19 is in this code base as it stands: all 131 programs
+of this repository (tests, examples, benchmarks, tools) were compiled on
+the patched toolchain before and after its fixes for them, and every one
+gives the same code.
+
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
 1 is partly fixed (`for i in range(n)` around an `__await` now works;
 `range(a, b)` and iterating a `List` are still miscompiled, so the rule
@@ -273,17 +342,31 @@ Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
 Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
 Rule 12 is fixed by its patch 0005, in its series since the first build.
 
-On linux-64 (the same recipe, 35 patches and the Linux one, built and
-validated on the WSL machine on 2026-11-21): 84 of 84 test files build and
-pass; every probe gives the right answer, p16, p21 and p23 to p26
+On linux-64 (the same recipe, 46 patches and the Linux one, built and
+validated on the WSL machine on 2026-11-22): 84 of 84 test files build and
+pass; every probe gives the right answer, p16, p21 and p23 to p30
 included; all 16 crashers build, and the 15 whose output is fixed print it
 (`probes/run.sh` checks). So rule 13 (c14, the build that never ends) and
 c13 are fixed there too. Rules 14 to 16 are fixed by patch 0035 (this
 project's first), and with them upstream report 10 (`while len(list) > 0:`
 around `list.pop(i)` under `--sanitize address`) and the zero-step crash
-(c16): one pass, upstream report 11. Rule 12's half without `raises` has
-its reduction now (c15) and builds there; the patches before 0035 already
-fixed it.
+(c16): one pass, upstream report 11. Patch 0036 then has the pass count
+the loops 0035 could only leave alone for what stands on their way out, a
+`for` with an `else` clause among them, and patch 0037 has it count loops
+whose test is `<=` or `>=`. Patch 0038 keeps a `return` that a counted
+loop turns out to take on its first pass: three later passes dropped it or
+crashed on it, which patch 0035 by itself had made reachable from source.
+A fourth pass still mishandled such a loop, and patch 0039 corrects it
+(probe p30; a build with patches 1 to 35, or 1 to 38, is wrong there at
+`-O1` and above; no release of this project used one). Patch 0040 has an
+empty loop removed only when it is sure to end: `while i <= n:` with `n`
+the largest `Int` never ends, and 0037 by itself had it removed. Rules 17
+to 19 are fixed by patches 0041, 0044 and 0042, in the optimizer's SCCP
+pass (upstream report 12), and patches 0043 and 0045 close two holes
+beside them that only hand-written IR reaches. Upstream's own test suites
+(903 tests) now run in the toolchain's validation. Rule 12's half without
+`raises` has its reduction now (c15) and builds there; the patches before
+0035 already fixed it.
 
 **Runtime rules that follow:**
 - Tasks are always root coroutines owned by an executor.

@@ -536,6 +536,388 @@ def e9_silenced(n: Int) -> Int:
     return found
 
 
+# ------------------------------------------------------------------- E10
+
+comptime _START = 0
+comptime _TRIES = _START + 3
+
+
+def e10_in_elif_arm(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == 0:  # want: E10
+                r = 1
+                break
+        elif b:
+            r = 2
+        else:
+            r = 0
+        k += 1
+    return r
+
+
+def e10_in_later_arms(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var first = True
+    while more():
+        if a:
+            r = 5
+        elif b:
+            if first:  # want: E10
+                continue
+        else:
+            if not first:  # want: E10
+                r = 1
+                break
+        first = False
+    return r
+
+
+def e10_in_the_blocks_of_a_try(h: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        try:
+            may_raise(h)
+            if k == 0:  # want: E10
+                r = 1
+                break
+        except:
+            if k == 1:  # want: E10
+                r = 2
+                break
+        else:
+            if k == 2:  # want: E10
+                r = 3
+            else:
+                break
+        finally:
+            if k == 3:  # want: E10
+                break
+        k += 1
+    return r
+
+
+def e10_in_comptime_arm[with_exit: Bool]() -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        comptime if with_exit:
+            if k == 0:  # want: E10
+                r = 1
+                break
+        k += 1
+    return r
+
+
+def e10_for_over_literals(a: Bool, b: Bool) -> Int:
+    var r = 0
+    for i in range(3):
+        if a:
+            if i == 0:  # want: E10
+                r = 1
+                break
+        elif b:
+            r = 2
+    return r
+
+
+def e10_constants_of_the_file(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var state = _START
+    var tries = 0
+    while more():
+        if a:
+            if state == _START:  # want: E10
+                r = 1
+                break
+        elif b:
+            if tries == _TRIES:  # want: E10
+                break
+            tries += 1
+        state = next_state(state)
+    return r
+
+
+def e10_given_a_result_after_the_test(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var got = 0
+    while more():
+        if a:
+            if got == 0:  # want: E10
+                r = 1
+                break
+        elif b:
+            r = 2
+        got = read()
+    return r
+
+
+def e10_break_or_continue(a: Bool, b: Bool, x: Int) -> Int:
+    var total = 0
+    for i in range(3):
+        if a:
+            if x > 0:  # want: E10
+                break
+            else:
+                continue
+        elif b:
+            total += 10
+        total += 1
+    return total
+
+
+def e10_continue_or_break_in_except(h: Bool, x: Int) -> Int:
+    var total = 0
+    var k = 0
+    while k < _TRIES:
+        k += 1
+        try:
+            may_raise(h)
+        except:
+            if x > 0:  # want: E10
+                continue
+            else:
+                break
+        total += 1
+    return total
+
+
+@always_inline
+def e10_return_where_inlined(h: Bool) -> Int:
+    var known = False
+    var i = 0
+    while i != 2:
+        i += 1
+        known = True
+    try:
+        may_raise(h)
+    except:
+        if known:  # want: E10
+            return 0
+    return 7
+
+
+def e10_return_where_not_inlined(h: Bool) -> Int:
+    var known = False
+    var i = 0
+    while i != 2:
+        i += 1
+        known = True
+    try:
+        may_raise(h)
+    except:
+        if known:
+            return 0
+    return 7
+
+
+def e10_test_of_an_argument(a: Bool, b: Bool, at: Int) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == at:
+                r = 1
+                break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_given_a_result_before_the_test(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var got = 0
+    while more():
+        got = read()
+        if a:
+            if got == 0:
+                r = 1
+                break
+        elif b:
+            r = 2
+    return r
+
+
+def e10_field_call_subscript(self, a: Bool, b: Bool, xs: List[Int]) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if self.k == 0:
+                break
+            if len(xs) == k:
+                break
+            if xs[k] == 0:
+                break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_no_elif(a: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == 0:
+                r = 1
+                break
+        else:
+            r = 0
+        k += 1
+    return r
+
+
+def e10_under_a_plain_if_in_the_arm(a: Bool, b: Bool, c: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if c:
+                if k == 0:
+                    r = 1
+                    break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_exit_straight_in_the_arm(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            r = 1
+            break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_flag_tested_after_the_chain(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    var done = False
+    while k < 3:
+        if a:
+            done = k == 0
+        elif b:
+            r = 2
+        if done:
+            r = 1
+            break
+        k += 1
+    return r
+
+
+def e10_a_chain_of_its_own(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == 0:
+                break
+            elif k == 1:
+                continue
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_does_not_leave(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == 0:
+                r = 1
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_for_over_a_count_nobody_knows(a: Bool, b: Bool, x: Int, n: Int) -> Int:
+    var total = 0
+    for i in range(n):
+        if a:
+            if i == 0:
+                break
+            if x > 0:
+                break
+            else:
+                continue
+        elif b:
+            total += 10
+        total += 1
+    return total
+
+
+def e10_both_sides_break(a: Bool, b: Bool, x: Int) -> Int:
+    var r = 0
+    for i in range(3):
+        if a:
+            if x > 0:
+                r = 1
+                break
+            else:
+                r = 3
+                break
+        elif b:
+            r = 2
+    return r
+
+
+def e10_through_a_with_block(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            with Guard() as v:
+                if k == 0:  # want: E10
+                    r = 1 + v
+                    break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
+def e10_in_a_with_block_of_a_plain_if(h: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if h:
+            with Guard() as v:
+                if k == 0:
+                    r = 1 + v
+                    break
+        k += 1
+    return r
+
+
+def e10_silenced(a: Bool, b: Bool) -> Int:
+    var r = 0
+    var k = 0
+    while k < 3:
+        if a:
+            if k == 0:  # lint: ok
+                r = 1
+                break
+        elif b:
+            r = 2
+        k += 1
+    return r
+
+
 # ------------------------------------------------------------ not code
 
 

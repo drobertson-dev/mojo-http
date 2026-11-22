@@ -203,6 +203,7 @@ def inject(schema: String, keys: String) -> String:
         var i = 10
         var depth = 0
         var quoted = False
+        var closed = False
         while i < len(b):
             var c = b[i]
             if quoted:
@@ -216,8 +217,10 @@ def inject(schema: String, keys: String) -> String:
                 depth += 1
             elif c == 0x7D:
                 depth -= 1
-                if depth == 0:
-                    break
+                closed = depth == 0
+            # (Left from here, not from the arm: envelope rule 17.)
+            if closed:
+                break
             i += 1
         return String(schema[byte=:i], ",", keys, schema[byte=i:])
     return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")

@@ -42,13 +42,30 @@
 #       range(n):` ... `else: log.append(n)`): when Mojo 1.2 counts the
 #       loop it drops what the clause does (rule 16). Set a flag where the
 #       loop breaks and test it after the loop.
+#   E10 An `if` that leaves, standing in an arm of an `if`/`elif` chain,
+#       in a `try`, `except`, try-`else` or `finally` block, or in a
+#       `comptime if` (straight in it, or in a `with` block in it), where
+#       Mojo 1.2's optimizer can tell that it leaves: it then takes what
+#       comes after the chain or block for dead, though the arm or block
+#       may not run (rule 17). Reported in two shapes. One tests only what
+#       the optimizer can know (`if k == 0: break`): locals that start as
+#       literals and are given nothing but literals and arithmetic on such
+#       locals before the test, constants of the file, and the variable of
+#       a `for` over a range of literals; and it ends in `break` or
+#       `continue`, or in `return` in an `@always_inline` function. The
+#       other is an `if`/`else` that breaks on one side and continues on
+#       the other, in a loop the optimizer follows to its end (`for i in
+#       range(3):`, or a `while` on such locals). Leave after the chain or
+#       block (set a flag in it), or nest plain `if`/`else` in place of
+#       `elif`. (A local that a call changes through a `mut` argument
+#       still counts as known.)
 #
 # With no PATH: this repository's source directories if run in it, else the
 # current directory. Directories are searched for `.mojo` files (not hidden
 # ones, nor `crashers`, `build`).
 #
 # It reads lines and indentation, not Mojo: it can be fooled by multi-line
-# strings and statements, and it doesn't know types, so E3 to E9 are
+# strings and statements, and it doesn't know types, so E3 to E10 are
 # judgements by name. A line that is right as it stands is silenced with a
 # trailing `# lint: ok`. Both spellings of the keywords are recognised:
 # `__async`/`__await` and the bare `async`/`await` that 1.2 still takes.
@@ -232,6 +249,23 @@ struct Source(Movable):
         while j < len(self.code) and (self.blank[j] or self.ind[j] > self.ind[i]):
             j += 1
         return j
+
+    def parent(self, i: Int) -> Int:
+        """The line that opens the block line `i` stands in (-1 if none)."""
+        var p = i - 1
+        while p >= 0 and (self.blank[p] or self.ind[p] >= self.ind[i]):
+            p -= 1
+        return p
+
+    def before(self, i: Int) -> Int:
+        """The line before line `i` in its block, at its indentation (-1 if
+        line `i` is the block's first)."""
+        var p = i - 1
+        while p >= 0 and (self.blank[p] or self.ind[p] > self.ind[i]):
+            p -= 1
+        if p >= 0 and self.ind[p] == self.ind[i]:
+            return p
+        return -1
 
 
 comptime _TRIPLE = "\"\"\""
@@ -513,6 +547,260 @@ def lint_for_else(src: Source, a: Int, b: Int, mut problems: Int):
             )
 
 
+comptime _CHAIN = 1
+comptime _TRY = 2
+comptime _COMPTIME = 3
+
+comptime _BREAK = 1
+comptime _CONTINUE = 2
+comptime _RETURN = 3
+
+
+def is_loop(t: String) -> Bool:
+    return (t.startswith("while ") or t.startswith("for ")) and t.endswith(":")
+
+
+def chain_start(src: Source, i: Int) -> Int:
+    """The line that opens the statement an `elif`, `else`, `except` or
+    `finally` on line `i` belongs to (-1 if none)."""
+    var j = i
+    while j >= 0:
+        ref t = src.text[j]
+        if not (t.startswith("elif ") or t == "else:" or t.startswith("except") or t == "finally:"):
+            return j
+        j = src.before(j)
+    return -1
+
+
+def has_elif(src: Source, head: Int) -> Bool:
+    """Whether the `if` on line `head` is followed by an `elif`."""
+    var k = src.block_end(head)
+    return k < len(src.code) and src.ind[k] == src.ind[head] and src.text[k].startswith("elif ")
+
+
+def unmodelled_place(src: Source, p: Int) -> Int:
+    """Which kind of place the block that line `p` opens is, among those
+    that may not run and that Mojo 1.2's optimizer walks through without
+    modelling: `_CHAIN` (an arm of an `if` chain that has an `elif`),
+    `_TRY` (a `try`, `except`, try-`else` or `finally` block), `_COMPTIME`
+    (an arm of a `comptime if`); 0 if it is none of them."""
+    ref t = src.text[p]
+    if t == "try:" or t == "finally:" or (t.startswith("except") and t.endswith(":")):
+        return _TRY
+    if t.startswith("comptime if "):
+        return _COMPTIME
+    var later_arm = t.startswith("elif ") or t == "else:"
+    var head = chain_start(src, p) if later_arm else p
+    if head < 0:
+        return 0
+    ref h = src.text[head]
+    if h == "try:":
+        return _TRY
+    if h.startswith("comptime if "):
+        return _COMPTIME
+    if h.startswith("if ") and h.endswith(":") and (t.startswith("elif ") or has_elif(src, head)):
+        return _CHAIN
+    return 0
+
+
+def arm_end(src: Source, head: Int) -> Int:
+    """How the block that line `head` opens ends: `_BREAK`, `_CONTINUE`,
+    `_RETURN`, or 0 if it can run off its end."""
+    var end = src.block_end(head)
+    var first = head + 1
+    while first < end and src.blank[first]:
+        first += 1
+    if first >= end:
+        return 0
+    var j = end - 1
+    while src.blank[j] or src.ind[j] > src.ind[first]:
+        j -= 1
+    ref t = src.text[j]
+    if t == "break":
+        return _BREAK
+    if t == "continue":
+        return _CONTINUE
+    if t == "return" or t.startswith("return "):
+        return _RETURN
+    return 0
+
+
+def plain(expr: String, known: Dict[String, Bool], mut names: Int) -> Bool:
+    """Whether `expr` is made of literals and of the names `known` holds as
+    true, and nothing else: no call, field, subscript or string. `names`
+    becomes how many names it reads."""
+    names = 0
+    var b = expr.as_bytes()
+    var i = 0
+    while i < len(b):
+        var c = b[i]
+        if c == 40 or c == 91 or c == 46 or c == 34 or c == 39:  # ( [ . " '
+            return False
+        if not is_ident(c):
+            i += 1
+            continue
+        var word = ident_starting_at(expr, i)
+        i += word.byte_length()
+        if c >= 48 and c <= 57:
+            continue  # a number
+        if word == "not" or word == "and" or word == "or" or word == "True" or word == "False":
+            continue
+        if not known.get(word, False):
+            return False
+        names += 1
+    return True
+
+
+def over_literals(t: String, consts: Dict[String, Bool]) -> Bool:
+    """Whether `t` is a `for NAME in range(...):` over literals."""
+    var name = ident_starting_at(t, 4)
+    var over = String(t[byte = 4 + name.byte_length() : t.byte_length() - 1])
+    if not (over.startswith(" in range(") and over.endswith(")")):
+        return False
+    var names = 0
+    return plain(String(over[byte = 10 : over.byte_length() - 1]), consts, names)
+
+
+def known_at(src: Source, a: Int, i: Int, cond: String, consts: Dict[String, Bool]) -> Bool:
+    """Whether `cond`, at line `i` of the function whose body starts at
+    line `a`, reads only what the optimizer can know there: locals that
+    started as literals and have been given nothing but literals and
+    arithmetic on such locals since (in the order of the lines), the
+    file's constants, and the variable of a `for` over a range of literals
+    that line `i` is in."""
+    var known = consts.copy()
+    var names = 0
+    for j in range(a, i):
+        if src.blank[j]:
+            continue
+        ref t = src.text[j]
+        if t.startswith("for ") and t.endswith(":"):
+            var name = ident_starting_at(t, 4)
+            known[name] = src.block_end(j) > i and over_literals(t, consts)
+            continue
+        var declared = declared_name(t)
+        if declared.byte_length() > 0:
+            var eq = t.find("=")
+            known[declared] = eq != -1 and plain(String(t[byte = eq + 1 :]), known, names)
+            continue
+        var assigned = assigned_name(t)
+        if assigned.byte_length() > 0 and known.get(assigned, False):
+            known[assigned] = plain(String(t[byte = t.find("=") + 1 :]), known, names)
+    return plain(cond, known, names) and names > 0
+
+
+def followed_to_end(src: Source, a: Int, loop: Int, consts: Dict[String, Bool]) -> Bool:
+    """Whether the loop on line `loop` is one the optimizer can follow to
+    its end: a `for` over a range of literals, or a `while` on what it
+    knows."""
+    ref t = src.text[loop]
+    if t.startswith("while "):
+        return known_at(src, a, loop, String(t[byte = 6 : t.byte_length() - 1]), consts)
+    return over_literals(t, consts)
+
+
+def lint_known_exits(src: Source, a: Int, b: Int, inlined: Bool, consts: Dict[String, Bool], mut problems: Int):
+    """E10, over the function whose body is lines [a, b); `inlined` if it
+    is `@always_inline`."""
+    for i in range(a, b):
+        ref t = src.text[i]
+        if src.blank[i] or src.quiet[i] or not (t.startswith("if ") and t.endswith(":")):
+            continue
+        var end = src.block_end(i)
+        var more = end < b and src.ind[end] == src.ind[i]
+        if more and src.text[end].startswith("elif "):
+            continue  # a chain of its own: the optimizer doesn't judge its exits
+        # (A `with` block is no place of its own: what stands in it stands
+        # in what the `with` stands in.)
+        var p = src.parent(i)
+        while p >= a and src.text[p].startswith("with "):
+            p = src.parent(p)
+        if p < a:
+            continue
+        var kind = unmodelled_place(src, p)
+        if kind == 0:
+            continue
+        var loop = src.parent(p)
+        while loop >= a and not is_loop(src.text[loop]):
+            loop = src.parent(loop)
+        var first = arm_end(src, i)
+        var second = arm_end(src, end) if more and src.text[end] == "else:" else 0
+        # The exit that counts: a `break` or `continue` (they are in a
+        # loop), or a `return` where the function is inlined, which makes it
+        # a `break` out of the caller's code.
+        var how = 0
+        if first == _BREAK or first == _CONTINUE or (first == _RETURN and inlined):
+            how = first
+        elif second == _BREAK or second == _CONTINUE or (second == _RETURN and inlined):
+            how = second
+        var after = String("the chain")
+        var place = String("an arm of an `if`/`elif` chain")
+        var advice = String(" (set a flag here), or nest plain `if`/`else` in place of `elif`")
+        if kind == _TRY:
+            after = String("the `try` statement")
+            place = String("a block of a `try` statement")
+            advice = String(" (set a flag here)")
+        elif kind == _COMPTIME:
+            after = String("the `comptime if`")
+            place = String("an arm of a `comptime if`")
+            advice = String(" (set a flag here)")
+        if how != 0 and known_at(src, a, i, String(t[byte = 3 : t.byte_length() - 1]), consts):
+            var word = String("break")
+            if how == _CONTINUE:
+                word = String("continue")
+            elif how == _RETURN:
+                word = String("return")
+            report(
+                src,
+                i,
+                String(
+                    "E10 `",
+                    t[byte = 0 : t.byte_length() - 1],
+                    "` leaves by `",
+                    word,
+                    "` on a condition Mojo 1.2 can know, in ",
+                    place,
+                    ": it then drops what comes after ",
+                    after,
+                    " as dead: leave after ",
+                    after,
+                    advice,
+                ),
+                problems,
+            )
+        elif loop >= a and first != 0 and second != 0 and first + second == _BREAK + _CONTINUE and followed_to_end(src, a, loop, consts):
+            report(
+                src,
+                i,
+                String(
+                    "E10 this `if`/`else` leaves by `break` on one side and `continue` on the other, in ",
+                    place,
+                    ", in a loop Mojo 1.2 follows to its end: it then drops what comes after ",
+                    after,
+                    " as dead: leave after ",
+                    after,
+                    advice,
+                ),
+                problems,
+            )
+
+
+def file_constants(src: Source) -> Dict[String, Bool]:
+    """The file's own constants (`comptime NAME = ...` at its top level),
+    each with whether it is a literal or made of earlier ones that are."""
+    var consts = Dict[String, Bool]()
+    var names = 0
+    for i in range(len(src.code)):
+        ref t = src.text[i]
+        if src.blank[i] or src.ind[i] != 0 or not t.startswith("comptime ") or t.startswith("comptime if "):
+            continue
+        var name = ident_starting_at(t, 9)
+        var eq = t.find("=")
+        if name.byte_length() > 0 and eq != -1:
+            consts[name] = plain(String(t[byte = eq + 1 :]), consts, names)
+    return consts^
+
+
 def lint_loops(src: Source, a: Int, b: Int, is_async: Bool, mut problems: Int):
     """E4, E6 and E7, over the function whose body is lines [a, b)."""
     for i in range(a, b):
@@ -671,11 +959,17 @@ def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
     var src = Source(path)
     lint_for_and_no_inline(src, problems)
     lint_awaited(src, defs, problems)
+    var consts = file_constants(src)
+    var inlined = False
     for i in range(len(src.code)):
         if src.blank[i]:
             continue
         ref t = src.text[i]
+        if t.startswith("@"):
+            inlined = inlined or t.startswith("@always_inline")
+            continue
         if def_name(t).byte_length() == 0:
+            inlined = False
             continue
         var end = src.block_end(i)
         lint_loops(src, i + 1, end, is_async_def(t), problems)
@@ -683,6 +977,8 @@ def lint_file(path: String, defs: Dict[String, Int], mut problems: Int) raises:
             lint_next(src, i + 1, end, problems)
         lint_for_else(src, i + 1, end, problems)
         lint_addresses(src, i + 1, end, problems)
+        lint_known_exits(src, i + 1, end, inlined, consts, problems)
+        inlined = False
 
 
 def walk(path: String, mut files: List[String]) raises:
@@ -702,7 +998,7 @@ def main() raises:
     while i < len(args):
         var arg = String(args[i])
         if arg == "-h" or arg == "--help":
-            print("usage: lint [PATH...]   (E1-E9: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
+            print("usage: lint [PATH...]   (E1-E10: see docs/ASYNC-ENVELOPE.md; `# lint: ok` silences a line)")
             return
         roots.append(arg^)
         i += 1
