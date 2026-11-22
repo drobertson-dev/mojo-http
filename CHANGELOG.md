@@ -142,6 +142,16 @@
   repository's whole suite, probes and crashers pass on the unpacked
   archive. linux-64 only so far, and the archive is kept nowhere but where
   it was packed.
+- **CI runs again, sparingly** (`.github/workflows/ci.yml`; it had been
+  manual-only since 2026-11-09, to save a private repository's minutes).
+  A push to main or a pull request starts one short job: repository
+  hygiene, the lint, the generated tables. The tests and the FastAPI
+  comparison run on Linux x86-64 for a pull request, and nightly only when
+  main is not where the last nightly found it; the tests under
+  AddressSanitizer weekly on the same condition; Linux ARM64 and macOS
+  only when started by hand (macOS minutes count ten times). The test jobs
+  build two programs at a time (the runner's default was one) and keep the
+  logs of a failure for a week.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

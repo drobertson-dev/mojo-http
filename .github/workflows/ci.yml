@@ -1,40 +1,141 @@
 name: CI
 
-# Manual only for now: every check here runs locally before a commit, and these
-# jobs cost private-repo minutes. To turn it back on, add `push:` or `pull_request:`.
+# Every check here also runs locally before a commit (docs/BUILDING.md), so
+# this is a second machine's word on it, arranged to spend few of a private
+# repository's minutes:
+#
+#   a push to main, a pull request     quick: hygiene, lint, generated tables
+#   a pull request; nightly, if main   tests: the suite and the FastAPI
+#     moved since the last nightly;      comparison, on Linux x86-64
+#     by hand
+#   Sunday's nightly, if main moved    the suite under AddressSanitizer
+#     since the last Sunday's; by hand
+#   by hand only                       the tests on Linux ARM64 and macOS
+#                                        (macOS minutes count ten times)
+#
+# (A job is billed by the whole minute, so a push starts one job, not two.)
 on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 8 * * *"
   workflow_dispatch:
+    inputs:
+      hosts:
+        description: Which hosts run the tests
+        type: choice
+        options: [linux-64, all]
+        default: linux-64
+      sanitize:
+        description: Also run the tests under AddressSanitizer
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A newer push or pull-request update replaces the run of the older one; a
+# run started by hand is never cancelled by another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
+  cancel-in-progress: true
+
+env:
+  PIXI_VERSION: v0.62.2
+
 jobs:
-  repository:
-    name: Repository hygiene
+  quick:
+    name: Hygiene, lint, tables
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 scripts/check-repo.py
+      - name: Install pixi
+        run: |
+          curl -fsSL https://pixi.sh/install.sh | bash
+          echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
+      - run: pixi install --locked
+      - run: pixi run lint
+      - run: pixi run hpack-tables
+      - run: pixi run qpack-table
 
-  check:
+  plan:
+    name: What runs
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      tests: ${{ steps.decide.outputs.tests }}
+      sanitize: ${{ steps.decide.outputs.sanitize }}
+      hosts: ${{ steps.decide.outputs.hosts }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          HOSTS: ${{ inputs.hosts }}
+          SANITIZE: ${{ inputs.sanitize }}
+        run: |
+          tests=false
+          sanitize=false
+          hosts='["ubuntu-24.04"]'
+          case "$EVENT" in
+              pull_request)
+                  tests=true ;;
+              workflow_dispatch)
+                  tests=true
+                  if [ "$SANITIZE" = true ]; then sanitize=true; fi
+                  if [ "$HOSTS" = all ]; then hosts='["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]'; fi ;;
+              schedule)
+                  # A night on which main is where the last nightly that ran
+                  # found it has nothing new to test; and on Sundays the
+                  # sanitizer runs if main moved since the last Sunday's
+                  # nightly. (If the question cannot be asked, they run.)
+                  found=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=schedule&status=completed&per_page=30" --jq '
+                      [.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")] as $ran
+                      | "\($ran[0].head_sha // "none") \([$ran[] | select(.run_started_at | fromdateiso8601 | strftime("%u") == "7")][0].head_sha // "none")"
+                      ' || echo "none none")
+                  last=${found% *}
+                  sunday=${found#* }
+                  echo "the last nightly that ran: $last; the last Sunday's: $sunday; main: $HEAD"
+                  if [ "$last" != "$HEAD" ]; then tests=true; fi
+                  if [ "$(date -u +%u)" = 7 ] && [ "$sunday" != "$HEAD" ]; then sanitize=true; fi ;;
+          esac
+          {
+              echo "tests=$tests"
+              echo "sanitize=$sanitize"
+              echo "hosts=$hosts"
+          } >> "$GITHUB_OUTPUT"
+          echo "tests=$tests sanitize=$sanitize hosts=$hosts"
+
+  tests:
     name: Tests (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.tests == 'true'
     strategy:
       fail-fast: false
       matrix:
-        # The tested hosts: Apple silicon macOS, Linux ARM64 and x86-64.
-        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+        os: ${{ fromJSON(needs.plan.outputs.hosts) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
+    env:
+      # (The runner's default is one build at a time: half of two CPUs.)
+      TEST_JOBS: "2"
+      OUT: ${{ github.workspace }}/build/tests
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install pixi
-        env:
-          PIXI_VERSION: v0.62.2
         run: |
           curl -fsSL https://pixi.sh/install.sh | bash
           echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
@@ -43,7 +144,38 @@ jobs:
         run: pixi run check
       - name: FastAPI compatibility of the API layer
         run: pixi run api-check
-      - name: Tests under AddressSanitizer
-        # macOS needs an upstream compiler-rt for ASAN (scripts/sanitize.sh).
-        if: runner.os == 'Linux'
-        run: pixi run sanitize
+      - name: Keep the logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.os }}
+          path: |
+            build/tests/*.log
+            build/conformance/logs
+          retention-days: 7
+
+  sanitize:
+    name: Tests under AddressSanitizer
+    needs: plan
+    if: needs.plan.outputs.sanitize == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TEST_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pixi
+        run: |
+          curl -fsSL https://pixi.sh/install.sh | bash
+          echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
+      - run: pixi install --locked
+      - run: pixi run sanitize
+      - name: Keep the logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-sanitize
+          path: build/asan-tests/*.log
+          retention-days: 7

@@ -3,7 +3,12 @@
 ## Hosts
 
 Tested on macOS (Apple silicon), and on Linux ARM64 and x86-64 (Ubuntu 24.04).
-CI runs the tests on all three. Every lane has also passed on AWS: Graviton4
+CI (`.github/workflows/ci.yml`) checks every push to main and every pull
+request for hygiene, lint and the generated tables; runs the tests and the
+FastAPI comparison on Linux x86-64 for a pull request and nightly, when
+main has moved since the last nightly; the tests under AddressSanitizer
+weekly on the same condition; and the tests on the other two hosts when
+started by hand. Every lane has also passed on AWS: Graviton4
 (ARM64) and an Intel Xeon Platinum 8488C (x86-64). On Linux, glibc 2.35 or
 later is needed (Ubuntu 22.04, Debian 12 or later): this code uses nothing
 newer than 2.34, but Mojo's runtime library `libAsyncRTRuntimeGlobals.so`
