@@ -1,0 +1,1116 @@
+--- a/Mojo/lib/MojoParser/UncheckedCallEmission.cpp
++++ b/Mojo/lib/MojoParser/UncheckedCallEmission.cpp
+@@ -1277,7 +1277,7 @@
+                      IREmitter &emitter)
+       : SharedStateUser(emitter.shared), callee(callee), callExpr(callExpr),
+         syntax(syntax), argumentValues(argumentValues),
+-        builder(emitter.builder), declScope(emitter.declScope) {
++        builder(emitter.builder) {
+ 
+     // Handle __unsafe_nested_origins_read_only.
+     originsAccessesAreReadOnly = getCalleeType().getIsNestedOriginsReadOnly();
+@@ -1289,11 +1289,6 @@
+   /// As each argument is emitted, check against previous arguments for
+   /// exclusivity violations.
+   void checkArgument(Value val, unsigned argIdx, FnTypeGeneratorType signature);
+-
+-  /// This method takes a look at the origins accessed by the call.  If any of
+-  /// them might be to the current caller's stack frame, it returns true. This
+-  /// allows us to set the LLVM tailcall marker.
+-  bool mayAccessCallerStack() const;
+ 
+   /// Return the type of the callee.
+   FnTypeGeneratorType getCalleeType() const {
+@@ -1307,13 +1302,10 @@
+   /// These are the arguments that are being emitted.
+   ArrayRef<ASTExprAnd<AnyValue>> argumentValues;
+   std::optional<OpBuilder> builder;
+-  ASTDecl &declScope;
+ 
+   /// True if the __unsafe_nested_origins_read_only decorator is
+   /// on the callee. Nested type-embedded origins are treated as read-only.
+   bool originsAccessesAreReadOnly = false;
+-  /// True if the call accesses AnyOriginAttr.
+-  bool hasAnyOriginAccess = false;
+ 
+   /// For each origin that is referenced, we keep track of what argIdx it came
+   /// from, and whether it was potentially mutated.
+@@ -1342,76 +1334,6 @@
+ };
+ } // end anonymous namespace
+ 
+-/// This method takes a look at the origins accessed by the call.  If any of
+-/// them might be to the current caller's stack frame, it returns true. This
+-/// allows us to set the LLVM tailcall marker.
+-bool ExclusivityChecker::mayAccessCallerStack() const {
+-  // Conservatively handle AnyOriginAttr.
+-  if (hasAnyOriginAccess)
+-    return true;
+-
+-  auto isParamDeclOutsideFunction = [&](ParamDeclRefAttr paramDecl) {
+-    // Walk up the decl hierarchy to find the one that contains the parameter.
+-    for (auto *curDecl = &declScope; curDecl;
+-         curDecl = curDecl->getParentDecl()) {
+-      Operation *declOp = curDecl->getIfOperation();
+-      if (!declOp)
+-        continue;
+-
+-      PogListAttr paramListAttr;
+-      ArrayRef<ParamDeclAttr> paramDecls;
+-      [[maybe_unused]] size_t numImplicitOrigins = 0;
+-      // TODO: we need a decl interface to do this!
+-      if (auto fnDecl = dyn_cast<LIT::FnOp>(declOp)) {
+-        paramListAttr = fnDecl.getFuncTypeGenerator().getParamListAttrs();
+-        paramDecls = fnDecl.getParams();
+-        numImplicitOrigins =
+-            fnDecl.getFuncTypeGenerator().getNumImplicitOriginDecls();
+-      } else if (auto structDecl = dyn_cast<LIT::StructDeclOp>(declOp)) {
+-        paramListAttr = structDecl.getSignature().getParamListAttrs();
+-        paramDecls = structDecl.getParams();
+-        numImplicitOrigins = 0;
+-      } else
+-        continue;
+-
+-      assert(paramListAttr.size() + numImplicitOrigins == paramDecls.size() &&
+-             "Unexpected number of parameters");
+-
+-      for (auto [idx, param] : llvm::enumerate(paramDecls)) {
+-        if (param.getName() == paramDecl.getName())
+-          return true;
+-      }
+-    }
+-    // Couldn't find it in a parent decl.
+-    return false;
+-  };
+-
+-  // At this point all the origins have been collected, just see if any are
+-  // local references. When an access to "x.y" happens we'll see both "x" and
+-  // "x.y" here.
+-  for (const auto &[origin, info] : originAccesses) {
+-    // Static origins and subfields are ignorable.  Fields will have their bases
+-    // included.
+-    if (isa<StaticOriginAttr, OriginFieldAttr, ComptimeOriginAttr,
+-            InteriorOriginAttr, OriginSubtreeAttr>(origin) ||
+-        // FIXME: Why are we getting UnboundAttr's here?
+-        isa<UnboundAttr>(origin))
+-      continue;
+-
+-    // Scan up our decl hierarchy to see if this parameter is defined on a
+-    // function or struct.  If so, it can't be local to this function.
+-    // This seems unfortunate, there should be a better way to do this.
+-    auto paramDecl = dyn_cast<ParamDeclRefAttr>(origin);
+-    if (!paramDecl)
+-      origin.dump();
+-    assert(paramDecl && "Unknown origin in mayAccessCallerStack");
+-    if (!isParamDeclOutsideFunction(paramDecl))
+-      return true;
+-  }
+-  // If we can't find any local accesses, then we're good to go.
+-  return false;
+-}
+-
+ void ExclusivityChecker::checkCaptureOrigins() {
+   TypedAttr captureOrigins = getCalleeType().getCaptureOrigins();
+   for (TypedAttr origin : shared.cachedOriginFinder.findOriginsIn(
+@@ -1441,7 +1363,6 @@
+   // FIXME(MOCO-3241): Closures are capturing things too aggressively causing
+   // false exclusivity errors.
+   if (!argIdx) {
+-    hasAnyOriginAccess = true;
+     return;
+   }
+ 
+@@ -1453,7 +1374,6 @@
+ 
+   // Accesses to the global origin never conflict.
+   if (sugarIsa<AnyOriginAttr>(origin)) {
+-    hasAnyOriginAccess = true;
+     return;
+   }
+ 
+@@ -2030,6 +1950,12 @@
+          "All mojo functions return one value");
+   Type resultType = expectedCalleeType.getResults()[0];
+   CValue callResult;
++  // Exclusivity origins do not prove that a call cannot access caller stack
++  // storage. Owned arguments may be spilled later, and untracked pointers or
++  // integer addresses can hide local allocations entirely. Leave ordinary
++  // direct and indirect calls unmarked; LLVM can infer safe tail calls after
++  // storage lowering and escape analysis. Coroutine musttail transfers are
++  // emitted separately under their frame-lifetime contract.
+   if (auto target = callee.getIfPValue()) {
+     if (calleeSig.isAsync()) {
+       // If the callee is an async function, emit an async call. Then wrap the
+@@ -2047,12 +1973,6 @@
+                                  implicitOrigins, callArgs);
+       callResult = SRValue(call.getResult(0));
+ 
+-      // Set the LLVM "tail" marker if the call may not access the caller's
+-      // stack.  This flag doesn't force a tail call, it says the call is
+-      // eligible because it doesn't access the current stack frame.
+-      if (!exclusivityChecker.mayAccessCallerStack())
+-        call.setTailKind(TailKind::Tail);
+-
+       // If there are any callee-specific warnings to emit, do so after
+       // successfully emitting the call.
+       callEmitter.emitDirectCallWarnings(call, callOperands);
+@@ -2072,8 +1992,6 @@
+       auto call = CallIndirectOp::create(*builder, loc, resultType, calleeVal,
+                                          implicitOrigins, callArgs);
+       callResult = SRValue(call.getResult(0));
+-      if (!exclusivityChecker.mayAccessCallerStack())
+-        call.setTailKind(TailKind::Tail);
+     }
+   }
+ 
+diff --git a/Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo b/Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo
+index 8447c97cfa..2b973991b8 100644
+--- a/Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo
++++ b/Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo
+@@ -28,7 +28,7 @@ comptime FnT = def[a: MutOrigin](ref [a] arg: Int) thin abi("C") -> Int
+ # CHECK-LABEL: lit.fn @"__call__{{.*}}PackWrapper
+ # CHECK: %[[FP:[0-9]+]] = kgen.rebind {{.*}}sugar_member_alias
+ # CHECK-NEXT: %[[BP:[0-9]+]] = lit.bind_params %[[FP]]
+-# CHECK-NEXT: lit.call_indirect tail %[[BP]]
++# CHECK-NEXT: lit.call_indirect %[[BP]]
+ struct PackWrapper[*Args: AnyType, Ret: AnyType]:
+     comptime T = def(*args: *Self.Args) thin abi("C") -> Self.Ret
+     var ptr: Self.T
+@@ -43,7 +43,7 @@ struct PackWrapper[*Args: AnyType, Ret: AnyType]:
+ # CHECK-LABEL: lit.fn @"__call__{{.*}}RefWrapper
+ # CHECK: %[[FP2:[0-9]+]] = kgen.rebind {{.*}}sugar_member_alias
+ # CHECK-NEXT: %[[BP2:[0-9]+]] = lit.bind_params %[[FP2]]
+-# CHECK-NEXT: lit.call_indirect tail %[[BP2]]
++# CHECK-NEXT: lit.call_indirect %[[BP2]]
+ struct RefWrapper[Arg: AnyType, Ret: AnyType]:
+     comptime T = def[a: MutOrigin](ref [a] arg: Self.Arg) thin abi("C") -> Self.Ret
+     var ptr: Self.T
+@@ -59,7 +59,7 @@ struct RefWrapper[Arg: AnyType, Ret: AnyType]:
+ # CHECK-LABEL: lit.fn @"call_through_alias
+ # CHECK: %[[FP3:[0-9]+]] = kgen.rebind {{.*}} : !alias_FnT
+ # CHECK-NEXT: %[[BP3:[0-9]+]] = lit.bind_params %[[FP3]]
+-# CHECK-NEXT: lit.call_indirect tail %[[BP3]]
++# CHECK-NEXT: lit.call_indirect %[[BP3]]
+ def call_through_alias(p: FnT, mut x: Int) -> Int:
+     return p(x)
+ 
+@@ -70,7 +70,7 @@ def call_through_alias(p: FnT, mut x: Int) -> Int:
+ # CHECK-LABEL: lit.fn @"__call__{{.*}}PlainAliasWrapper
+ # CHECK: %[[FP4:[0-9]+]] = kgen.rebind {{.*}} : !alias_FnT
+ # CHECK-NEXT: %[[BP4:[0-9]+]] = lit.bind_params %[[FP4]]
+-# CHECK-NEXT: lit.call_indirect tail %[[BP4]]
++# CHECK-NEXT: lit.call_indirect %[[BP4]]
+ struct PlainAliasWrapper:
+     var ptr: FnT
+ 
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure.mojo b/Mojo/test/mojo-parser/closures/unified_closure.mojo
+index 550d1b8b71..83dd340869 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure.mojo
+@@ -180,7 +180,7 @@ def s6_make_closure(x: Int, mem: String):
+ # COM: the call goes through that trait's `__call__` witness.
+ # S7: lit.fn @"s7_take_closure{{.*}}"<f: trait<@"##__mojo_closure__##"<:param_list<type> [], :param_list<type> [#kgen.quote<!Int{{[0-9]*}}>], :type #kgen.quote<!Int{{[0-9]*}}>
+ # S7-SAME: @{{.*}}::@AnyType, @{{.*}}::@Deinitable, @{{.*}}::@Movable>>[imm *"myFunc`"](%myFunc:
+-# S7-NEXT: lit.call tail[!lit.generator<[1](!lit.ref<:trait<@"##__mojo_closure__##"
++# S7-NEXT: lit.call[!lit.generator<[1](!lit.ref<:trait<@"##__mojo_closure__##"
+ # S7-SAME: capturing -> !Int{{[0-9]*}}>: #kgen.get_witness<:trait<@"##__mojo_closure__##"
+ # S7-NEXT: lit.ownership.use %0
+ # S7-NEXT: %none = kgen.param.constant: none = <#kgen.none>
+@@ -446,7 +446,7 @@ def star_args_throughWrapper() -> Int:
+ # COM: separately.
+ 
+ # KWARGS_FN_PTR: lit.fn @"__call__(inflated$def(var **kwargs: ::SIMD[DType.int, 1]) thin -> ::SIMD[DType.int, 1]|{{.*}}[$0],kwargs:::SIMD[DType.int, 1]**)"
+-# KWARGS_FN_PTR: lit.call tail{{.*}}: *"#__CALL__#"]{{.*}}(%{{[0-9]+}})
++# KWARGS_FN_PTR: lit.call{{.*}}: *"#__CALL__#"]{{.*}}(%{{[0-9]+}})
+ # KWARGS_FN_PTR: lit.fn @"kwargs_fn_ptr_useFnWrapper()"
+ 
+ 
+@@ -525,7 +525,7 @@ def mixed_kwargs_duplicateSignature() -> Int:
+ # COM: closure-typed value.
+ 
+ # MIXED_KWARGS_FN_PTR: lit.fn @"__call__(inflated$def(x: ::SIMD[DType.int, 1], *, named: ::SIMD[DType.int, 1], var **kwargs: ::SIMD[DType.int, 1]) thin -> ::SIMD[DType.int, 1]|{{.*}}[$0],::SIMD[DType.int, 1],named:::SIMD[DType.int, 1],kwargs:::SIMD[DType.int, 1]**)"
+-# MIXED_KWARGS_FN_PTR: lit.call tail{{.*}}: *"#__CALL__#"]{{.*}}(%x, %named, %{{[0-9]+}})
++# MIXED_KWARGS_FN_PTR: lit.call{{.*}}: *"#__CALL__#"]{{.*}}(%x, %named, %{{[0-9]+}})
+ # MIXED_KWARGS_FN_PTR: lit.fn @"mixed_kwargs_fn_ptr_useFnBinding()"
+ 
+ 
+@@ -547,7 +547,7 @@ def mixed_kwargs_fn_ptr_useFnBinding() -> Int:
+ # COM: the fn-pointer wrapper as well.
+ 
+ # STAR_ARGS_KWARGS_FN_PTR: lit.fn @"__call__{{.*}}(inflated$def{{.*}}(*args: ::SIMD[DType.int, 1], var **kwargs: ::SIMD[DType.int, 1]) thin -> ::SIMD[DType.int, 1]|{{.*}}[$0],::SIMD[DType.int, 1]*,kwargs:::SIMD[DType.int, 1]**)"
+-# STAR_ARGS_KWARGS_FN_PTR: lit.call tail{{.*}}(%{{[0-9]+}}, %{{[0-9]+}})
++# STAR_ARGS_KWARGS_FN_PTR: lit.call{{.*}}(%{{[0-9]+}}, %{{[0-9]+}})
+ # STAR_ARGS_KWARGS_FN_PTR: lit.fn @"star_args_kwargs_fn_ptr_useFnWrapper()"
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo b/Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo
+index 2be5d5bdc3..674981075e 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo
+@@ -70,7 +70,7 @@ def repro_stencil_indirect_call[
+ # COM: parameter (dtype) and a free wildcard (alignment) are promoted to a
+ # COM: top-level fn whose call site binds the captured params directly.
+ # S1-LABEL: lit.fn @"outer
+-# S1-DAG: lit.call tail @{{.*}}::@"inner{{.*}}"<:!DType dtype, :!Int *"a.alignment{{.*}}">(%a)
++# S1-DAG: lit.call @{{.*}}::@"inner{{.*}}"<:!DType dtype, :!Int *"a.alignment{{.*}}">(%a)
+ 
+ 
+ def _current_target() -> __mlir_type.`!kgen.target`:
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure_fn_ptrs.mojo b/Mojo/test/mojo-parser/closures/unified_closure_fn_ptrs.mojo
+index 2d6c057266..1646b5dec1 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure_fn_ptrs.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure_fn_ptrs.mojo
+@@ -21,7 +21,7 @@
+ 
+ # CHECK: lit.fn @"__call__
+ # CHECK-SAME: kgen.transparent_thunk_callee_expr = #kgen.param.decl.ref<"#__CALL__#">
+-# CHECK: %1 = lit.call tail[!lit.generator<("x": !Int) -> !Int>: *"#__CALL__#"](%x)
++# CHECK: %1 = lit.call[!lit.generator<("x": !Int) -> !Int>: *"#__CALL__#"](%x)
+ # CHECK: lit.return %1 : !Int
+ # CHECK: lit.end_fn
+ 
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure_promotion.mojo b/Mojo/test/mojo-parser/closures/unified_closure_promotion.mojo
+index bab3f6194c..f77fb78f51 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure_promotion.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure_promotion.mojo
+@@ -96,7 +96,7 @@ def trigger_dtype_implicit_origin[n: Int]():
+ # COM: Verify promoted stateless closures can bind captured params
+ # COM: before satisfying thin function generic constraints.
+ # S4-LABEL: lit.fn @"trigger_promoted_params{{.*}}"<n: !Int>() -> !kgen.none
+-# S4-DAG: lit.call tail @{{.*}}::@"takesThin{{.*}}"<:!lit.generator<<"U": !AnyType, +>[1]("impl": !lit.ref<:!AnyType *(0,0), imm *[0,0]> imm_mem) -> !DType> @{{.*}}::@"nonsense{{.*}}"<:!Int n, :!AnyType ?>
++# S4-DAG: lit.call @{{.*}}::@"takesThin{{.*}}"<:!lit.generator<<"U": !AnyType, +>[1]("impl": !lit.ref<:!AnyType *(0,0), imm *[0,0]> imm_mem) -> !DType> @{{.*}}::@"nonsense{{.*}}"<:!Int n, :!AnyType ?>
+ # S4-DAG: lit.fn @"nonsense{{.*}}"<n: !Int, U: !AnyType, +>[imm *{{.*}}](%impl:
+ 
+ #
+@@ -179,7 +179,7 @@ def s6_trigger[xx: Int, func: def(Int) capturing -> Int]() -> Int:
+ # COM: symbol's native parameter ordering.
+ # S7-DAG: lit.struct.decl @"inflated$def[::SIMD[DType.int, 1]]() thin -> ::SIMD[dtype, $0._mlir_value]|{{[0-9a-f]+}}"<dtype: !DType, *"#__CALL__#":
+ # S7-DAG: lit.fn @"__call__[::SIMD[DType.int, 1]](inflated$def[::SIMD[DType.int, 1]]() thin -> ::SIMD[dtype, $0._mlir_value]|{{[0-9a-f]+}}[$0, $1])"
+-# S7-DAG: {{.*}} = lit.call tail[!lit.generator<() -> !lit.struct<#SIMD {{.*}}: bind_params{{.*}}*"#__CALL__#", :!Int *"Closure_Syn#0")]()
++# S7-DAG: {{.*}} = lit.call[!lit.generator<() -> !lit.struct<#SIMD {{.*}}: bind_params{{.*}}*"#__CALL__#", :!Int *"Closure_Syn#0")]()
+ # S7-LABEL: lit.fn @"s7_trigger[::SIMD[DType.int, 1],::DType]()"
+ # S7: %[[S7_WRAP:.*]] = lit.var.decl "__call_result_tmp__" synth : !lit.ref<!lit.struct
+ # S7-SAME: @{{.*}}::@"compute_init2[::SIMD[DType.int, 1]](){{.*}}"<:!DType dtype, :!Int ?>
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure_rebind.mojo b/Mojo/test/mojo-parser/closures/unified_closure_rebind.mojo
+index d1a6b2cb07..f623f705ac 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure_rebind.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure_rebind.mojo
+@@ -257,7 +257,7 @@ def main() raises:
+ # S8: lit.fn @"__call__[::SIMD[DType.int, 1]](inflated$def{{.*}} -> unified_closure_rebind::V{{.*}})"
+ # COM: `bind_params` is what re-binds the trait's `width` onto the promoted
+ # COM: function's own parameter, so the result needs no separate rebind.
+-# S8: lit.call tail[!lit.generator<() -> !lit.struct<#V <:!Int {:scalar<index> 42}, :!Int *"Closure_Syn#0">>>: bind_params(
++# S8: lit.call[!lit.generator<() -> !lit.struct<#V <:!Int {:scalar<index> 42}, :!Int *"Closure_Syn#0">>>: bind_params(
+ # S8-NEXT: lit.return %{{.*}} : !lit.struct<#V <:!Int {:scalar<index> 42}, :!Int *"Closure_Syn#0">>
+ # S8: kgen.conformance @"##__mojo_closure__##"{{.*}}:type #kgen.quote<!lit.struct<#V <:!Int {:scalar<index> 42}, :!Int *(0,1)>>>
+ # S8-NEXT: kgen.witness "__call__" : !lit.generator
+diff --git a/Mojo/test/mojo-parser/closures/unified_closure_traits.mojo b/Mojo/test/mojo-parser/closures/unified_closure_traits.mojo
+index 1aa29f85d4..c41d1b6321 100644
+--- a/Mojo/test/mojo-parser/closures/unified_closure_traits.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_closure_traits.mojo
+@@ -326,7 +326,7 @@ def s9(var t: s9_MiniTuple[String, Int]):
+ # COM: needs a stateless extension struct: the two parametric trait instances
+ # COM: match, so the closure parameter forwards unwrapped.
+ # S10: lit.fn @"s10_forward
+-# S10-NEXT: lit.call tail @unified_closure_traits::@"s10_sink
++# S10-NEXT: lit.call @unified_closure_traits::@"s10_sink
+ # S10-SAME: > G, imm
+ # S10-NOT: #kgen.extension<
+ 
+diff --git a/Mojo/test/mojo-parser/closures/unified_lifting.mojo b/Mojo/test/mojo-parser/closures/unified_lifting.mojo
+index 77fe93594b..3ff1c900a2 100644
+--- a/Mojo/test/mojo-parser/closures/unified_lifting.mojo
++++ b/Mojo/test/mojo-parser/closures/unified_lifting.mojo
+@@ -35,9 +35,9 @@ def outer() -> Int:
+ # COM: Verify that stateless closures with the same name in different functions don't collide.
+ 
+ # CHECK: lit.fn @"one()"() -> !alias_Int1
+-# CHECK: %0 = lit.call tail @{{.*}}::@"[[STATELESS1:stateless.*]]"()
++# CHECK: %0 = lit.call @{{.*}}::@"[[STATELESS1:stateless.*]]"()
+ # CHECK: lit.fn @"two()"() -> !alias_Int1
+-# CHECK-NOT: %0 = lit.call tail @{{.*}}::@"[[STATELESS1]]"()
++# CHECK-NOT: %0 = lit.call @{{.*}}::@"[[STATELESS1]]"()
+ 
+ 
+ def one() -> Int:
+diff --git a/Mojo/test/mojo-parser/debuginfo/debuginfo_raise_hook.mojo b/Mojo/test/mojo-parser/debuginfo/debuginfo_raise_hook.mojo
+index 0b8a30f1a1..e10913e664 100644
+--- a/Mojo/test/mojo-parser/debuginfo/debuginfo_raise_hook.mojo
++++ b/Mojo/test/mojo-parser/debuginfo/debuginfo_raise_hook.mojo
+@@ -13,7 +13,7 @@
+ 
+ # RUN: %parse-mojo-isolated -debug-level full -O0 -mlir-print-debuginfo %s | FileCheck %s
+ 
+-# CHECK: %2 = lit.call tail @std::@builtin::@error::@"__mojo_debugger_raise_hook()"()
++# CHECK: %2 = lit.call @std::@builtin::@error::@"__mojo_debugger_raise_hook()"()
+ # CHECK-NEXT: debuginfo.line_table_loc
+ # CHECK-NEXT: lit.raise
+ 
+diff --git a/Mojo/test/mojo-parser/decls/alias/parametric_alias.mojo b/Mojo/test/mojo-parser/decls/alias/parametric_alias.mojo
+index 38a11f3d46..7bf8e72c27 100644
+--- a/Mojo/test/mojo-parser/decls/alias/parametric_alias.mojo
++++ b/Mojo/test/mojo-parser/decls/alias/parametric_alias.mojo
+@@ -365,15 +365,15 @@ def where_callee_explicit[n: Int](p: WhereTag[n]) where n > 0:
+ 
+ 
+ # CHECK-LABEL: lit.fn @"where_arg_body_use
+-# CHECK: lit.call tail @parametric_alias::@"where_arg
+-# CHECK: lit.call tail @parametric_alias::@"where_callee_explicit
++# CHECK: lit.call @parametric_alias::@"where_arg
++# CHECK: lit.call @parametric_alias::@"where_callee_explicit
+ def where_arg_body_use(p: WherePositive):
+     where_arg(p)
+     where_callee_explicit(p)
+ 
+ 
+ # CHECK-LABEL: lit.fn @"where_param_body_use
+-# CHECK: lit.call tail @parametric_alias::@"where_param
++# CHECK: lit.call @parametric_alias::@"where_param
+ def where_param_body_use[p: WherePositive]():
+     where_param[p]()
+ 
+diff --git a/Mojo/test/mojo-parser/decls/decls.mojo b/Mojo/test/mojo-parser/decls/decls.mojo
+index ca6d637382..7618789f47 100644
+--- a/Mojo/test/mojo-parser/decls/decls.mojo
++++ b/Mojo/test/mojo-parser/decls/decls.mojo
+@@ -1056,7 +1056,7 @@ def coroutine_origins():
+ 
+     # CHECK: lit.async.call[!lit.generator<[2]("x": !lit.ref<!lit.struct<#LifetimeAccess <:origin<true> [[Y_LT]]>>,
+     # CHECK-SAME: mut *[0,0]{{.*}}) async -> !kgen.none>: {{.*}}lifetime_access{{.*}}<:origin<true> [[Y_LT]]>]
+-    # CHECK: #Coroutine <:!AnyType [{{.*}}@__MLIRType<:non_struct_type none>, none], :origin.set {{{.*}}, mut [[Y_LT]]}>
++    # CHECK: #Coroutine <:!AnyType [{{.*}}@__MLIRType<:non_struct_type none>, none], :origin.set {mut [[Y_LT]]}>
+     var access = lifetime_access(LifetimeAccess[origin_of(y)._mlir_origin]())
+ 
+ 
+@@ -1266,7 +1266,7 @@ def topLevelParamFn[a_param: __mlir_type.index]():
+ 
+     # CHECK: lit.alias.decl *"thinref{{.*}}": !lit.generator<<"b_param": index>
+     comptime thinref = nestedFunction
+-    # CHECK: lit.call tail @decls::@"nestedFunction[index](){{.*}}"<2>()
++    # CHECK: lit.call @decls::@"nestedFunction[index](){{.*}}"<2>()
+     nestedFunction[Int(2).__mlir_index__()]()
+ 
+     var value = 0
+@@ -1288,7 +1288,7 @@ struct SomeParamStruct[c_param: Int](Movable where False):
+ 
+         # CHECK: lit.alias.decl *"reff{{.*}}": !lit.generator<<"b_param": !Int>
+         comptime reff = nestedFunction
+-        # CHECK: lit.call tail @decls::@"nestedFunction[::SIMD[DType.int, 1]](){{.*}}"<{{.*}}2{{.*}}>()
++        # CHECK: lit.call @decls::@"nestedFunction[::SIMD[DType.int, 1]](){{.*}}"<{{.*}}2{{.*}}>()
+         nestedFunction[2]()
+ 
+ 
+@@ -1317,7 +1317,7 @@ struct MyStruct(Movable where False):
+ # CHECK-SAME: [mut *"__result__`"](?, %__result__:
+ def getThing() -> MyStruct:
+     # result slot parameter should get a different name to avoid conflict.
+-    # CHECK: lit.call tail @decls::@"localTest(){{.*}}"[mut *"__result__`"]
++    # CHECK: lit.call @decls::@"localTest(){{.*}}"[mut *"__result__`"]
+     def localTest() -> MyStruct:
+         return MyStruct()
+ 
+diff --git a/Mojo/test/mojo-parser/decls/decorators/decorators.mojo b/Mojo/test/mojo-parser/decls/decorators/decorators.mojo
+index 8a0a4218b2..28d2784de0 100644
+--- a/Mojo/test/mojo-parser/decls/decorators/decorators.mojo
++++ b/Mojo/test/mojo-parser/decls/decorators/decorators.mojo
+@@ -124,7 +124,7 @@ def math(a: __mlir_type.index, b: __mlir_type.index) -> __mlir_type.index:
+ # CHECK-LABEL: lit.fn @"use_math
+ def use_math(a: __mlir_type.index) -> __mlir_type.index:
+     # CHECK: %index3 = kgen.param.constant = <3>
+-    # CHECK: %0 = lit.call tail @decorators::@"math(
++    # CHECK: %0 = lit.call @decorators::@"math(
+     # CHECK: lit.return %0 : index
+     return math(
+         a,
+diff --git a/Mojo/test/mojo-parser/decls/enum_synthesis.mojo b/Mojo/test/mojo-parser/decls/enum_synthesis.mojo
+index a2f36a7ac6..bd5a4d4521 100644
+--- a/Mojo/test/mojo-parser/decls/enum_synthesis.mojo
++++ b/Mojo/test/mojo-parser/decls/enum_synthesis.mojo
+@@ -33,12 +33,12 @@
+ # and passing it on in a pack.
+ # CHECK: lit.fn @"ident(::String$)"{{.*}}(%payload: !lit.ref<!String, {{.*}}> owned_in_mem, |, ?, %__result__: !lit.ref<!Token, {{.*}}> byref_result) {{.*}} attributes {isStatic, sourceName = "ident"
+ # CHECK-NEXT: lit.ref.pack.create(%payload) : !lit.ref.pack<:param_list<!AnyType_Movable> [!String], {{.*}}>
+-# CHECK: lit.call tail @enum_synthesis::@Token::@"__enum_init[{{.*}}__Enum"{{.*}}<:param_list<!AnyType_Movable> [!String], :!Int {:scalar<index> 1}, :!AnyType !String, {{.*}}>(%anonymous{{.*}}, %__result__)
++# CHECK: lit.call @enum_synthesis::@Token::@"__enum_init[{{.*}}__Enum"{{.*}}<:param_list<!AnyType_Movable> [!String], :!Int {:scalar<index> 1}, :!AnyType !String, {{.*}}>(%anonymous{{.*}}, %__result__)
+ 
+ # Several payload types are passed on together; each is taken by `var`.
+ # CHECK: lit.fn @"span(::SIMD[DType.int, 1]$,::SIMD[DType.int, 1]$)"{{.*}}(%payload0: !lit.ref<:meta<!Int> #alias_Int, mut *"payload0`"> owned_in_mem, %payload1: !lit.ref<:meta<!Int> #alias_Int, mut *"payload1`"> owned_in_mem, |, ?, %__result__: !lit.ref<!Token, {{.*}}> byref_result) {{.*}} attributes {isStatic, sourceName = "span"
+ # CHECK: lit.ref.pack.create(%{{.*}}, %{{.*}}) : !lit.ref.pack<:param_list<!AnyType_Movable> [!Int, !Int], {{.*}}>
+-# CHECK: lit.call tail @enum_synthesis::@Token::@"__enum_init[{{.*}}__Enum"{{.*}}<:param_list<!AnyType_Movable> [!Int, !Int], :!Int {:scalar<index> 2}, :!AnyType @std::@builtin::@stubs::@Tuple<{{.*}}>(%anonymous{{.*}}, %__result__)
++# CHECK: lit.call @enum_synthesis::@Token::@"__enum_init[{{.*}}__Enum"{{.*}}<:param_list<!AnyType_Movable> [!Int, !Int], :!Int {:scalar<index> 2}, :!AnyType @std::@builtin::@stubs::@Tuple<{{.*}}>(%anonymous{{.*}}, %__result__)
+ 
+ # The `__Enum` defaults, `__get_enum_storage`, `__enum_init` and the two
+ # `EnumLike` methods, come in as always-inlined wrappers that call them.
+diff --git a/Mojo/test/mojo-parser/decls/indirect_call.mojo b/Mojo/test/mojo-parser/decls/indirect_call.mojo
+index 9a7aa85425..728f1e3dbf 100644
+--- a/Mojo/test/mojo-parser/decls/indirect_call.mojo
++++ b/Mojo/test/mojo-parser/decls/indirect_call.mojo
+@@ -22,7 +22,7 @@ def mrvalue_indirect_callee():
+     # CHECK-NEXT: [[RESULT:%.*]] = lit.var.decl
+     # CHECK-NEXT: call {{.*}}return_function{{.*}}([[RESULT]])
+     # CHECK-NEXT: [[CALLEE:%.*]] = lit.load.consume [[RESULT]]
+-    # CHECK-NEXT: lit.call_indirect tail [[CALLEE]]()
++    # CHECK-NEXT: lit.call_indirect [[CALLEE]]()
+     return_function[def() thin -> None]()()
+ 
+ 
+@@ -35,5 +35,5 @@ def call_it() raises:
+     # CHECK-NEXT: [[RESULT:%.*]] = lit.var.decl
+     # CHECK-NEXT: call {{.*}}indirect_callee{{.*}}(%__error__, [[RESULT]])
+     # CHECK-NEXT: [[CALLEE:%.*]] = lit.load.consume [[RESULT]]
+-    # CHECK-NEXT: lit.call_indirect tail [[CALLEE]]()
++    # CHECK-NEXT: lit.call_indirect [[CALLEE]]()
+     indirect_callee()()
+diff --git a/Mojo/test/mojo-parser/decls/inferred.mojo b/Mojo/test/mojo-parser/decls/inferred.mojo
+index fdc48c4e03..5cf7c4ab50 100644
+--- a/Mojo/test/mojo-parser/decls/inferred.mojo
++++ b/Mojo/test/mojo-parser/decls/inferred.mojo
+@@ -100,7 +100,7 @@ def test_inferred_params[x: Int, y: ParamType[x], z: DependentParam[x, y]]():
+ 
+     # CHECK: alias.decl [[PARTIALLY_BOUND:.*]]: !lit.generator<<"x": !Int, +>!kgen.func.literal<{{.*}}("z": !lit.struct<#ParamType <:!Int *(0,0)>>)
+     comptime partially_bound = inferred_partial[1]
+-    # CHECK: lit.call tail @inferred::@"inferred_partial{{.*}}"<:!Int x, :!Int {:scalar<index> 1}>(
++    # CHECK: lit.call @inferred::@"inferred_partial{{.*}}"<:!Int x, :!Int {:scalar<index> 1}>(
+     partially_bound(y)
+ 
+     # CHECK: alias.decl [[PARTIALLY_BOUND:.*]]: !lit.generator<<"x": !Int, +, "z": !lit.struct<#ParamType <:!Int *(0,0)>>
+@@ -169,7 +169,7 @@ def testMyOptional(a: MyOptional[MyFancyStruct]):
+ 
+ 
+ # CHECK-LABEL: lit.fn @"findall
+-# CHECK-NEXT: lit.call tail @std::@builtin::@stubs::@Pointer::@"__init__{{.*}}(%self)
++# CHECK-NEXT: lit.call @std::@builtin::@stubs::@Pointer::@"__init__{{.*}}(%self)
+ struct DefBoxInference(Movable where False):
+     def findall(self) raises -> DefBoxInferenceIter[origin_of(self)]:
+         return DefBoxInferenceIter[origin_of(self)](Pointer(to=self))
+diff --git a/Mojo/test/mojo-parser/decls/packs.mojo b/Mojo/test/mojo-parser/decls/packs.mojo
+index e95e4d2e75..641efee9a4 100644
+--- a/Mojo/test/mojo-parser/decls/packs.mojo
++++ b/Mojo/test/mojo-parser/decls/packs.mojo
+@@ -322,7 +322,7 @@ def variadic_pack_intable_sink_borrowed[*Ts: Intable](*elts: *Ts):
+ # CHECK-SAME: [imm *[[IMP_ORIGIN_0:.*]]]
+ # CHECK-SAME: imm_mem|pack_vararg
+ def forward_variadic_pack_borrowed_intable[*Ts: Intable](*pack: *Ts):
+-    # CHECK: lit.call tail {{.*}}variadic_pack_intable_sink_borrowed
++    # CHECK: lit.call {{.*}}variadic_pack_intable_sink_borrowed
+     # CHECK-SAME:[imm *[[IMP_ORIGIN_0]]]
+     # CHECK-SAME: :origin<false> *"pack.origin
+     variadic_pack_intable_sink_borrowed(*pack)
+@@ -338,7 +338,7 @@ def variadic_pack_intable_sink_mutable[*Ts: Intable](mut *elts: *Ts):
+ # CHECK-SAME: [imm *[[IMP_ORIGIN_0:.*]]]
+ # CHECK-SAME: mut|pack_vararg
+ def forward_variadic_pack_mut_intable[*Ts: Intable](mut *pack: *Ts):
+-    # CHECK: lit.call tail {{.*}}variadic_pack_intable_sink_mutable
++    # CHECK: lit.call {{.*}}variadic_pack_intable_sink_mutable
+     # CHECK-SAME: [imm *[[IMP_ORIGIN_0]]]
+     # CHECK-SAME: :origin<true> *"pack.origin
+     variadic_pack_intable_sink_mutable(*pack)
+@@ -349,7 +349,7 @@ def forward_variadic_pack_mut_intable[*Ts: Intable](mut *pack: *Ts):
+ # CHECK-SAME: mut|pack_vararg
+ def forward_variadic_pack_mut_intable_as_borrowed[*Ts: Intable](mut *pack: *Ts):
+     # CHECK-NEXT: kgen.rebind %pack
+-    # CHECK-NEXT: lit.call tail {{.*}}variadic_pack_intable_sink_borrowed
++    # CHECK-NEXT: lit.call {{.*}}variadic_pack_intable_sink_borrowed
+     # CHECK-SAME: [imm *[[IMP_ORIGIN_1]]]
+     # CHECK-SAME: :origin<false> (mutcast mut *"pack.origin
+     variadic_pack_intable_sink_borrowed(*pack)
+diff --git a/Mojo/test/mojo-parser/decls/struct_extensions.mojo b/Mojo/test/mojo-parser/decls/struct_extensions.mojo
+index 47e931b1ae..6636efefbd 100644
+--- a/Mojo/test/mojo-parser/decls/struct_extensions.mojo
++++ b/Mojo/test/mojo-parser/decls/struct_extensions.mojo
+@@ -197,7 +197,7 @@ def launch_flying[F: Flying](mut flying: F):
+ 
+ # CHECK-LABEL: lit.fn @"launch_ship
+ def launch_ship(mut ship: Spaceship):
+-    # CHECK: lit.call tail @struct_extensions::@"launch_flying[::AnyType & struct_extensions::Flying]
++    # CHECK: lit.call @struct_extensions::@"launch_flying[::AnyType & struct_extensions::Flying]
+     # CHECK-SAME: <:!AnyType_Flying !Spaceship>
+     launch_flying(ship)
+ 
+diff --git a/Mojo/test/mojo-parser/decls/struct_extensions_importing.mojo b/Mojo/test/mojo-parser/decls/struct_extensions_importing.mojo
+index 4c1cb59b95..f423689e72 100644
+--- a/Mojo/test/mojo-parser/decls/struct_extensions_importing.mojo
++++ b/Mojo/test/mojo-parser/decls/struct_extensions_importing.mojo
+@@ -73,7 +73,7 @@ def launch_flying[F: Flying](mut flying: F):
+ 
+ # CHECK-LABEL: lit.fn @"launch_ship
+ def launch_ship(mut ship: PlainStruct):
+-    # CHECK: lit.call tail @struct_extensions_importing::@"launch_flying[::AnyType & struct_extensions_importing::Flying]
++    # CHECK: lit.call @struct_extensions_importing::@"launch_flying[::AnyType & struct_extensions_importing::Flying]
+     # CHECK-SAME: <:!AnyType_Flying !PlainStruct>
+     launch_flying(ship)
+ 
+diff --git a/Mojo/test/mojo-parser/decls/trait_composition.mojo b/Mojo/test/mojo-parser/decls/trait_composition.mojo
+index fc655051c2..3c1874d7ed 100644
+--- a/Mojo/test/mojo-parser/decls/trait_composition.mojo
++++ b/Mojo/test/mojo-parser/decls/trait_composition.mojo
+@@ -80,7 +80,7 @@ def useAny[T: AnyType](x: T):
+ # CHECK-SAME: <T: !AnyType_Trait1>
+ # CHECK-SAME: (%x: !lit.ref<:!AnyType_Trait1 T,
+ def use1[T: Trait1](x: T):
+-    # CHECK: lit.call tail[{{.*}}"self": !lit.ref<:!AnyType_Trait1 T,{{.*}} #kgen.get_witness<:!AnyType_Trait1 T, @trait_composition::@Trait1, "f1{{.*}}">][{{.*}}](%x)
++    # CHECK: lit.call[{{.*}}"self": !lit.ref<:!AnyType_Trait1 T,{{.*}} #kgen.get_witness<:!AnyType_Trait1 T, @trait_composition::@Trait1, "f1{{.*}}">][{{.*}}](%x)
+     x.f1()
+ 
+ 
+@@ -93,10 +93,10 @@ def use2[T: Trait2](x: T):
+ # CHECK-SAME: <T: !AnyType_Trait1_Trait2>
+ # CHECK-SAME: (%x: !lit.ref<:!AnyType_Trait1_Trait2 T,
+ def use12[T: Trait1 & Trait2](x: T):
+-    # CHECK: lit.call tail @trait_composition::@"use1
++    # CHECK: lit.call @trait_composition::@"use1
+     # CHECK-SAME: <:!AnyType_Trait1 upcast(:!AnyType_Trait1_Trait2 T)>
+     use1[T](x)
+-    # CHECK: lit.call tail @trait_composition::@"use2
++    # CHECK: lit.call @trait_composition::@"use2
+     # CHECK-SAME: <:!AnyType_Trait2 upcast(:!AnyType_Trait1_Trait2 T)>
+     use2[T](x)
+ 
+@@ -104,7 +104,7 @@ def use12[T: Trait1 & Trait2](x: T):
+ # Use direct trait composition.
+ # CHECK-LABEL: lit.fn @"use23
+ def use23[T: Trait2 & Trait3](x: T):
+-    # CHECK: lit.call tail[
++    # CHECK: lit.call[
+     # CHECK-SAME: "self": !lit.ref<:!AnyType_Trait2_Trait3 T,
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait2_Trait3 T{{.*}}, @trait_composition::@Trait3, "f3{{.*}}">
+     x.f3()
+@@ -219,7 +219,7 @@ trait IntConstructable:
+ # CHECK-LABEL: lit.fn @"useIntConstructable
+ def useIntConstructable[T: Defaultable & IntConstructable]() -> T:
+     # CHECK: %[[INT33:.*]] = {{.*}} !Int = <{:scalar<index> 33}>
+-    # CHECK: lit.call tail[
++    # CHECK: lit.call[
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Defaultable_IntConstructable T{{.*}}, @trait_composition::@IntConstructable, "__init__{{.*}}">
+     # CHECK-SAME: %[[INT33]]
+     return T(33)
+diff --git a/Mojo/test/mojo-parser/decls/traits.mojo b/Mojo/test/mojo-parser/decls/traits.mojo
+index 958fc1b1c0..457f9f83fd 100644
+--- a/Mojo/test/mojo-parser/decls/traits.mojo
++++ b/Mojo/test/mojo-parser/decls/traits.mojo
+@@ -150,21 +150,21 @@ struct CFMStructParams[t1: TrivialRegisterPassable, t2: TrivialRegisterPassable]
+ # CHECK-LABEL: lit.fn @"generic_trait_fn{{.*}}<T: !AnyType_Trait>
+ # CHECK-SAME: %x: !lit.ref<:!AnyType_Trait T, imm {{.*}}> imm_mem
+ def generic_trait_fn[T: Trait](x: T):
+-    # CHECK: lit.call tail[!lit.generator<[1]("self": {{.*}} imm_mem) -> !kgen.none>:
++    # CHECK: lit.call[!lit.generator<[1]("self": {{.*}} imm_mem) -> !kgen.none>:
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait T, @traits::@Trait, "f0{{.*}}">]{{.*}}(%x)
+     x.f0()
+ 
+-    # CHECK: lit.call tail[!lit.generator<[1]("self": {{[^)]*}}) -> !kgen.none>:
++    # CHECK: lit.call[!lit.generator<[1]("self": {{[^)]*}}) -> !kgen.none>:
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait T, @traits::@Trait, "overloaded{{.*}}">]{{.*}}(%x)
+     x.overloaded()
+-    # CHECK: lit.call tail[!lit.generator<[1]("self": {{.*}}, "x": !Int)
++    # CHECK: lit.call[!lit.generator<[1]("self": {{.*}}, "x": !Int)
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait T, @traits::@Trait, "overloaded{{.*}}">]{{.*}}(%x, %{{.*}})
+     x.overloaded(1)
+-    # CHECK: lit.call tail[!lit.generator<[1]("self": {{.*}}, "x": !kgen.string)
++    # CHECK: lit.call[!lit.generator<[1]("self": {{.*}}, "x": !kgen.string)
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait T, @traits::@Trait, "overloaded{{.*}}">]{{.*}}(%x, %{{.*}})
+     x.overloaded(__mlir_attr.`"trait" : !kgen.string`)
+ 
+-    # CHECK: lit.call tail[!lit.generator<[1]("self": {{[^)]*}} imm_mem)
++    # CHECK: lit.call[!lit.generator<[1]("self": {{[^)]*}} imm_mem)
+     # CHECK-SAME: bind_params(:!lit.generator<<"x": !Int>[1](
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Trait T, @traits::@Trait, "parametric{{.*}}">, {{.*}}1{{.*}})
+     x.parametric[1]()
+@@ -243,7 +243,7 @@ struct StaticMethodStruct(StaticMethodTrait, ImplicitlyCopyable):
+ 
+ # CHECK-LABEL: lit.fn @"trait_static_method{{.*}}<T: !AnyType_StaticMethodTrait
+ def trait_static_method[T: StaticMethodTrait]():
+-    # CHECK: lit.call tail[!lit.generator<() -> !kgen.none>: #kgen.get_witness<:!AnyType_StaticMethodTrait T, @traits::@StaticMethodTrait, "foobar{{.*}}">]()
++    # CHECK: lit.call[!lit.generator<() -> !kgen.none>: #kgen.get_witness<:!AnyType_StaticMethodTrait T, @traits::@StaticMethodTrait, "foobar{{.*}}">]()
+     T.foobar()
+ 
+ 
+@@ -252,7 +252,7 @@ def trait_static_method[T: StaticMethodTrait]():
+ # CHECK-SAME: %value: !lit.ref<:!AnyType_Copyable_ImplicitlyCopyable_Movable T, imm {{.*}}> imm_mem, ?,
+ # CHECK-SAME: %__result__: !lit.ref<:!AnyType_Copyable_ImplicitlyCopyable_Movable T, mut {{.*}}> byref_result
+ def copy_me[T: ImplicitlyCopyable](value: T) -> T:
+-    # CHECK-NEXT: lit.call tail[!lit.generator<[2](*, "copy": {{.*}}T, {{.*}}> imm_mem, ?, "self": {{.*}}T, {{.*}}> byref_result) -> !kgen.none>:
++    # CHECK-NEXT: lit.call[!lit.generator<[2](*, "copy": {{.*}}T, {{.*}}> imm_mem, ?, "self": {{.*}}T, {{.*}}> byref_result) -> !kgen.none>:
+     # CHECK-SAME: #kgen.get_witness<:!AnyType_Copyable_ImplicitlyCopyable_Movable T, @std::@builtin::@stubs::@Copyable, "__init__(copy:$0)">]{{.*}}(%value, %__result__)
+     return value
+ 
+@@ -263,7 +263,7 @@ def copy_me[T: ImplicitlyCopyable](value: T) -> T:
+ # CHECK-SAME: :!AnyType_Movable T, {{.*}}> byref_result
+ def move_me[T: Movable](var value: T) -> T:
+     # CHECK-NEXT: lit.ownership.use %value
+-    # CHECK-NEXT: lit.call tail[{{.*}}#kgen.get_witness<:!AnyType_Movable T, @std::@builtin::@stubs::@Movable, "__init__(move:$0$)">]{{.*}}(%value, %__result__)
++    # CHECK-NEXT: lit.call[{{.*}}#kgen.get_witness<:!AnyType_Movable T, @std::@builtin::@stubs::@Movable, "__init__(move:$0$)">]{{.*}}(%value, %__result__)
+     return value^
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/decls/traits_type_constant_attrs.mojo b/Mojo/test/mojo-parser/decls/traits_type_constant_attrs.mojo
+index fd218ff7d7..4a445d55e8 100644
+--- a/Mojo/test/mojo-parser/decls/traits_type_constant_attrs.mojo
++++ b/Mojo/test/mojo-parser/decls/traits_type_constant_attrs.mojo
+@@ -66,7 +66,7 @@ struct MainImplT(MainTraitT, MainTraitT2, TrivialRegisterPassable):
+ 
+     def doSomethingNonTraity(self) -> Int:
+         # Verify the ImplT type is returned, not a type value of trait metatype.
+-        # CHECK: lit.call tail @{{.*}}::@MainImplT::@"get{{.*}}"(%self) : !lit.generator<("self": !MainImplT)
++        # CHECK: lit.call @{{.*}}::@MainImplT::@"get{{.*}}"(%self) : !lit.generator<("self": !MainImplT)
+         # CHECK-SAME:  -> !kgen.param<:!mt_ImplT sugar_member_alias(!MainImplT, "ret_type", !ImplT)>>
+         var impl = self.get()
+         var a = impl.BAR()
+diff --git a/Mojo/test/mojo-parser/decls/where_integer_equality.mojo b/Mojo/test/mojo-parser/decls/where_integer_equality.mojo
+index f941954056..f052e7beb7 100644
+--- a/Mojo/test/mojo-parser/decls/where_integer_equality.mojo
++++ b/Mojo/test/mojo-parser/decls/where_integer_equality.mojo
+@@ -26,7 +26,7 @@ def needs_equal[N: Int, K: Int]() where N == K:
+ # COM: constraint takes transitivity across both.
+ # CHECK-LABEL: lit.fn @"transitive_split
+ def transitive_split[N: Int, M: Int, K: Int]() where N == M where M == K:
+-    # CHECK: lit.call tail @{{.*}}needs_equal
++    # CHECK: lit.call @{{.*}}needs_equal
+     needs_equal[N, K]()
+ 
+ 
+@@ -41,7 +41,7 @@ def needs_equal[N: Int, K: Int]() where N == K:
+ # COM: before relating them.
+ # CHECK-LABEL: lit.fn @"transitive_conj
+ def transitive_conj[N: Int, M: Int, K: Int]() where N == M and M == K:
+-    # CHECK: lit.call tail @{{.*}}needs_equal
++    # CHECK: lit.call @{{.*}}needs_equal
+     needs_equal[N, K]()
+ 
+ 
+@@ -55,7 +55,7 @@ def needs_same[A: AnyType, B: AnyType]() where A == B:
+ # COM: Type-value identities merge the same way integer `eq` does.
+ # CHECK-LABEL: lit.fn @"transitive_types
+ def transitive_types[A: AnyType, B: AnyType, C: AnyType]() where A == C where B == C:
+-    # CHECK: lit.call tail @{{.*}}needs_same
++    # CHECK: lit.call @{{.*}}needs_same
+     needs_same[A, B]()
+ 
+ 
+@@ -69,7 +69,7 @@ def needs_same[A: AnyType, B: AnyType]() where A == B:
+ # COM: `A == Int` and `A == Bool` is unsat, so every goal discharges.
+ # CHECK-LABEL: lit.fn @"ex_falso_int_bool
+ def ex_falso_int_bool[A: AnyType]() where A == Int where A == Bool:
+-    # CHECK: lit.call tail @{{.*}}needs_same
++    # CHECK: lit.call @{{.*}}needs_same
+     needs_same[A, String]()
+ 
+ 
+@@ -84,7 +84,7 @@ def needs_zero[x: Int]() where x == 0:
+ # COM: construction, so the callee constraint is the same attr as the caller.
+ # CHECK-LABEL: lit.fn @"has_zero
+ def has_zero[x: Int]() where x == 0:
+-    # CHECK: lit.call tail @{{.*}}needs_zero
++    # CHECK: lit.call @{{.*}}needs_zero
+     needs_zero[x]()
+ 
+ 
+@@ -99,7 +99,7 @@ def needs_fp[dtype: DType]() where dtype.is_floating_point():
+ # COM: Restating that `not` must not drop the stored clause.
+ # CHECK-LABEL: lit.fn @"has_fp
+ def has_fp[dtype: DType]() where dtype.is_floating_point():
+-    # CHECK: lit.call tail @{{.*}}needs_fp
++    # CHECK: lit.call @{{.*}}needs_fp
+     needs_fp[dtype]()
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/expressions.mojo b/Mojo/test/mojo-parser/expressions.mojo
+index 511147e05a..924b7e52d3 100644
+--- a/Mojo/test/mojo-parser/expressions.mojo
++++ b/Mojo/test/mojo-parser/expressions.mojo
+@@ -636,13 +636,13 @@ def test_param_if_cond[cond: Bool]() -> Int:
+ # CHECK-LABEL: lit.fn @"callable_mv[def(::SIMD[DType.int, 1]) thin -> ::SIMD[DType.int, 1]](::SIMD[DType.int, 1])"
+ # CHECK-SAME: <callable: !lit.generator<(!Int, |) -> !alias_Int1>>(%a: !Int) -> !alias_Int1
+ def callable_mv[callable: def (Int) thin -> Int](a: Int) -> Int:
+-  # CHECK-NEXT: lit.call tail[!lit.generator<(!Int, |) -> !alias_Int1>: callable](%a)
++  # CHECK-NEXT: lit.call[!lit.generator<(!Int, |) -> !alias_Int1>: callable](%a)
+   return callable(a)
+ 
+ # CHECK-LABEL: lit.fn @"callable_mv_inputs{{.*}})"<
+ # CHECK-SAME: callable: !lit.generator<<"x": !Int>(!Int, |) -> !alias_Int1>, b: !Int>(%a: !Int) -> !alias_Int1
+ def callable_mv_inputs[callable: def[x: Int](Int) thin -> Int, b: Int](a: Int) -> Int:
+-  # CHECK-NEXT: lit.call tail[!lit.generator<(!Int, |) -> !alias_Int1>: bind_params({{.*}}callable, :!Int b)](%a)
++  # CHECK-NEXT: lit.call[!lit.generator<(!Int, |) -> !alias_Int1>: bind_params({{.*}}callable, :!Int b)](%a)
+   return callable[b](a)
+ 
+ # CHECK-LABEL: lit.fn @"takeIndexParam{{.*}}"<a: !Int>() -> !alias_Int1
+@@ -1312,7 +1312,7 @@ def infer_address_space[
+ 
+   # The ref is rebound to match the `to:` parameter origin before
+   # `Pointer.__init__`.
+-  # CHECK: lit.call tail {{.*}}@Pointer::@"__init__{{.*}}({{%.*}})
++  # CHECK: lit.call {{.*}}@Pointer::@"__init__{{.*}}({{%.*}})
+   var x = Pointer(to=__get_litref_as_mvalue(a))
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/exprs/call_emission.mojo b/Mojo/test/mojo-parser/exprs/call_emission.mojo
+index fb5bc796bb..d2bc6d94bf 100644
+--- a/Mojo/test/mojo-parser/exprs/call_emission.mojo
++++ b/Mojo/test/mojo-parser/exprs/call_emission.mojo
+@@ -11,7 +11,7 @@
+ # limitations under the License.
+ # ===----------------------------------------------------------------------=== #
+ 
+-# RUN: %parse-mojo-isolated %s | FileCheck %s
++# RUN: %parse-mojo-isolated %s | FileCheck %s --implicit-check-not="lit.call tail" --implicit-check-not="lit.call_indirect tail"
+ 
+ def use_string(arg: String): pass
+ 
+@@ -45,10 +45,10 @@ def test_kw_arg_passing(x: Int, y: Int, z: Int):
+ # CHECK-LABEL: lit.fn @"test_kw_arg_passing_indirect
+ def test_kw_arg_passing_indirect[callee: def(a: Int, b: Int=1, c: Int=2) thin -> None](x: Int, y: Int, z: Int):
+     # CHECK-DAG: %[[C1:.*]] = kgen.param.constant: !Int = <{:scalar<index> 1}>
+-    # CHECK-NEXT: lit.call tail[{{.*}}](%x, %[[C1]], %z)
++    # CHECK-NEXT: lit.call[{{.*}}](%x, %[[C1]], %z)
+     callee(x, c=z)
+ 
+-    # CHECK-NEXT: lit.call tail[{{.*}}](%x, %y, %z)
++    # CHECK-NEXT: lit.call[{{.*}}](%x, %y, %z)
+     callee(c=z, b=y, a=x)
+ 
+ def has_default_params[a: Int, b: Int = 1, c: Int = 2]():
+@@ -141,11 +141,11 @@ def test_kw_only_indirect[callee: def(a: Int, b: Int = 1, *, c: Int, d: Int = 2)
+ 
+     # CHECK-DAG: %[[C1:.*]] = kgen.param.constant: !Int = <{:scalar<index> 1}>
+     # CHECK-DAG: %[[C2:.*]] = kgen.param.constant: !Int = <{:scalar<index> 2}>
+-    # CHECK-NEXT: lit.call tail[{{.*}}](%x, %[[C1]], %x, %[[C2]])
++    # CHECK-NEXT: lit.call[{{.*}}](%x, %[[C1]], %x, %[[C2]])
+     callee(x, c=x)
+ 
+     # CHECK-DAG: %[[C1:.*]] = kgen.param.constant: !Int = <{:scalar<index> 1}>
+-    # CHECK-NEXT: lit.call tail[{{.*}}](%x, %[[C1]], %x, %x)
++    # CHECK-NEXT: lit.call[{{.*}}](%x, %[[C1]], %x, %x)
+     callee(x, d=x, c=x)
+ 
+ 
+@@ -603,9 +603,9 @@ def check_tail_call(str_arg: String, var var_str_arg: String):
+     use_string(local_str)
+ 
+     # These touch memory that isn't in this frame, so they can be.
+-    # CHECK: lit.call tail @{{.*}}@"use_string{{.*}}var_str_arg
++    # CHECK: lit.call @{{.*}}@"use_string{{.*}}var_str_arg
+     use_string(var_str_arg)
+-    # CHECK: lit.call tail @{{.*}}@"use_string{{.*}}(%str_arg)
++    # CHECK: lit.call @{{.*}}@"use_string{{.*}}(%str_arg)
+     use_string(str_arg)
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/exprs/exprs_misc.mojo b/Mojo/test/mojo-parser/exprs/exprs_misc.mojo
+index 554e1d9a3a..82bf834278 100644
+--- a/Mojo/test/mojo-parser/exprs/exprs_misc.mojo
++++ b/Mojo/test/mojo-parser/exprs/exprs_misc.mojo
+@@ -418,12 +418,12 @@ def test_mergewith(
+ 
+ # CHECK-LABEL: lit.fn @"chained_cmp
+ def chained_cmp(a: Int, b: Int, c: Int, d: Int, e: Int):
+-    # CHECK:      [[CMP_A_B:%.*]] = lit.call tail @{{.*}}__lt__{{.*}}(%a, %b)
+-    # CHECK-NEXT: %[[CMP_A_B_SB:.*]] = lit.call tail @{{.*}}__mlir_bool__{{.*}}([[CMP_A_B]])
++    # CHECK:      [[CMP_A_B:%.*]] = lit.call @{{.*}}__lt__{{.*}}(%a, %b)
++    # CHECK-NEXT: %[[CMP_A_B_SB:.*]] = lit.call @{{.*}}__mlir_bool__{{.*}}([[CMP_A_B]])
+     # CHECK-NEXT: %[[IF_A_B:.*]] = hlcf.if %[[CMP_A_B_SB]]
+-    # CHECK-NEXT:   %[[CMP_B_C:.*]] = lit.call tail @{{.*}}__lt__{{.*}}(%b, %c)
++    # CHECK-NEXT:   %[[CMP_B_C:.*]] = lit.call @{{.*}}__lt__{{.*}}(%b, %c)
+     # CHECK:        %[[IF_B_C:.*]] = hlcf.if
+-    # CHECK-NEXT:     %[[CMP_C_D:.*]] = lit.call tail @{{.*}}__lt__{{.*}}(%c, %d)
++    # CHECK-NEXT:     %[[CMP_C_D:.*]] = lit.call @{{.*}}__lt__{{.*}}(%c, %d)
+     # CHECK-NEXT:     hlcf.yield %[[CMP_C_D]]
+     # CHECK-NEXT:   } else {
+     # CHECK-NEXT:     hlcf.yield %[[CMP_B_C]]
+diff --git a/Mojo/test/mojo-parser/exprs/fn_type_conversion.mojo b/Mojo/test/mojo-parser/exprs/fn_type_conversion.mojo
+index 0955c4df2d..b4c7d85beb 100644
+--- a/Mojo/test/mojo-parser/exprs/fn_type_conversion.mojo
++++ b/Mojo/test/mojo-parser/exprs/fn_type_conversion.mojo
+@@ -34,7 +34,7 @@ def func_with_default(a: Int = 0):
+ 
+ # CHECK-LABEL: lit.fn @"test_passing_funcs
+ def test_passing_funcs():
+-    # CHECK: lit.call tail @{{.*}}::@"take_func_without_arg_name{{.*}}"<
++    # CHECK: lit.call @{{.*}}::@"take_func_without_arg_name{{.*}}"<
+     # CHECK-SAME: :!lit.generator<(!Int, |) -> !kgen.none> rebind(:!lit.generator<("a": !Int) -> !kgen.none>
+     take_func_without_arg_name[func_with_arg_name]()
+ 
+diff --git a/Mojo/test/mojo-parser/exprs/lambda.mojo b/Mojo/test/mojo-parser/exprs/lambda.mojo
+index 55ebced739..fa9ca69d38 100644
+--- a/Mojo/test/mojo-parser/exprs/lambda.mojo
++++ b/Mojo/test/mojo-parser/exprs/lambda.mojo
+@@ -31,7 +31,7 @@
+ # (x + 1) is a plain thin function's -- no capture machinery.
+ # CHECK: lit.fn @"{{.*}}`lambda_0(::SIMD[DType.int, 1]){{.*}}"(%x: !Int) -> !{{.*}}Int{{[0-9]*}} attributes {{{.*}}sourceName = "`lambda_0"{{.*}}synthetic}
+ # CHECK: kgen.param.constant{{.*}}<{{{.*}}1}>
+-# CHECK: lit.call tail @{{.*}}::@"__add__{{.*}}"{{.*}}(%x, %{{.*}})
++# CHECK: lit.call @{{.*}}::@"__add__{{.*}}"{{.*}}(%x, %{{.*}})
+ # CHECK: lit.return
+ 
+ 
+@@ -49,7 +49,7 @@ def withNoCapture():
+ # CHECK-DAG: lit.struct.field z : !lit.ref<{{.*}}, mut {{.*}}>
+ # CHECK-DAG: lit.fn @"`lambda_0(::SIMD[DType.int, 1]){{.*}}"{{.*}} capturing -> {{.*}} attributes {{{.*}}sourceName = "`lambda_0"{{.*}}synthetic}
+ # CHECK-DAG: lit.ref.struct.ger %{{.*}}[z]
+-# CHECK-DAG: lit.call tail @{{.*}}::@"__add__{{.*}}"{{.*}}(%x, %{{.*}})
++# CHECK-DAG: lit.call @{{.*}}::@"__add__{{.*}}"{{.*}}(%x, %{{.*}})
+ # CHECK: lit.call @{{.*}}::@"closure$withCapturingMut()::`lambda_0::__storage"::@"__init__
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/exprs/slice_literal.mojo b/Mojo/test/mojo-parser/exprs/slice_literal.mojo
+index 4ffda61dd4..dbd6f368cb 100644
+--- a/Mojo/test/mojo-parser/exprs/slice_literal.mojo
++++ b/Mojo/test/mojo-parser/exprs/slice_literal.mojo
+@@ -42,7 +42,7 @@ def foo[*elts: Variant[Int, ContiguousSlice]]() -> NoneType:
+ 
+ 
+ # CHECK: lit.fn @"test()"
+-# CHECK: lit.call tail @slice_literal::@"foo[
++# CHECK: lit.call @slice_literal::@"foo[
+ # CHECK-SAME: @std::@builtin::@builtin_slice::@ContiguousSlice::@"__init__(::Optional[::SIMD[DType.int, 1]],::Optional[::SIMD[DType.int, 1]],::NoneType,::NoneType)"
+ def test():
+     foo[0, :, 0, :]()
+diff --git a/Mojo/test/mojo-parser/exprs/ternary_type_refinement.mojo b/Mojo/test/mojo-parser/exprs/ternary_type_refinement.mojo
+index 5c95e9575e..802c5b4d3c 100644
+--- a/Mojo/test/mojo-parser/exprs/ternary_type_refinement.mojo
++++ b/Mojo/test/mojo-parser/exprs/ternary_type_refinement.mojo
+@@ -56,7 +56,7 @@ def accepts_refined_param[T: RefinedParam]() -> Int:
+ # `T.static_value()` call resolves to the trait witness.
+ # CHECK-LABEL: lit.fn @"ternary_refines_true_branch
+ # CHECK: hlcf.comptime.if {{.*}}conforms_to(:!AnyType T, {{.*}}StaticExtra{{.*}}) -> !alias_Int1 {
+-# CHECK: lit.call tail{{.*}}#kgen.get_witness<:!AnyType T, @ternary_type_refinement::@StaticExtra, "static_value()">
++# CHECK: lit.call{{.*}}#kgen.get_witness<:!AnyType T, @ternary_type_refinement::@StaticExtra, "static_value()">
+ # CHECK: } else {
+ # CHECK: kgen.param.constant{{.*}}<rebind(:!Int {:scalar<index> 0})>
+ def ternary_refines_true_branch[T: AnyType]() -> Int:
+@@ -68,7 +68,7 @@ def ternary_refines_true_branch[T: AnyType]() -> Int:
+ # CHECK: hlcf.comptime.if {{.*}}not(conforms_to(:!AnyType T, {{.*}}StaticExtra{{.*}})) -> !alias_Int1 {
+ # CHECK: kgen.param.constant{{.*}}<rebind(:!Int {:scalar<index> 0})>
+ # CHECK: } else {
+-# CHECK: lit.call tail{{.*}}#kgen.get_witness<:!AnyType T, @ternary_type_refinement::@StaticExtra, "static_value()">
++# CHECK: lit.call{{.*}}#kgen.get_witness<:!AnyType T, @ternary_type_refinement::@StaticExtra, "static_value()">
+ def ternary_negated_refines_else_branch[T: AnyType]() -> Int:
+     return 0 if not conforms_to(T, StaticExtra) else T.static_value()
+ 
+@@ -76,7 +76,7 @@ def ternary_negated_refines_else_branch[T: AnyType]() -> Int:
+ # The guarded type value is refined (downcast) when bound to a stricter
+ # parameter inside the true branch.
+ # CHECK-LABEL: lit.fn @"ternary_refines_type_value_binding
+-# CHECK: lit.call tail @{{.*}}@"accepts_guarded_param{{.*}}<:!AnyType_GuardedParam downcast(:!AnyType T)>
++# CHECK: lit.call @{{.*}}@"accepts_guarded_param{{.*}}<:!AnyType_GuardedParam downcast(:!AnyType T)>
+ def ternary_refines_type_value_binding[T: AnyType]() -> Int:
+     return accepts_guarded_param[T]() if conforms_to(T, GuardedParam) else 0
+ 
+@@ -84,10 +84,10 @@ def ternary_refines_type_value_binding[T: AnyType]() -> Int:
+ # Refinement preserves the original declared bound within the branch, and must
+ # not leak to the unrelated `T` use after the ternary.
+ # CHECK-LABEL: lit.fn @"ternary_refinement_preserves_and_scopes
+-# CHECK: lit.call tail @{{.*}}@"accepts_refined_param{{.*}}<:!AnyType_RefinedParam upcast(:!AnyType_OriginalParam_RefinedParam downcast(:!AnyType_OriginalParam T))>
++# CHECK: lit.call @{{.*}}@"accepts_refined_param{{.*}}<:!AnyType_RefinedParam upcast(:!AnyType_OriginalParam_RefinedParam downcast(:!AnyType_OriginalParam T))>
+ # CHECK: } {elseIsolated}
+ # CHECK-NOT: downcast
+-# CHECK: lit.call tail @{{.*}}@"accepts_original_param{{.*}}<:!AnyType_OriginalParam T>
++# CHECK: lit.call @{{.*}}@"accepts_original_param{{.*}}<:!AnyType_OriginalParam T>
+ def ternary_refinement_preserves_and_scopes[T: OriginalParam]() -> Int:
+     return (
+         accepts_refined_param[T]() if conforms_to(T, RefinedParam) else 0
+diff --git a/Mojo/test/mojo-parser/import/import.mojo b/Mojo/test/mojo-parser/import/import.mojo
+index 02a5b1d388..4562ce5b0d 100644
+--- a/Mojo/test/mojo-parser/import/import.mojo
++++ b/Mojo/test/mojo-parser/import/import.mojo
+@@ -46,15 +46,15 @@ from test_package.test_nested_package.module import nested_function
+ from test_package import *
+ 
+ # CHECK-LABEL: lit.fn @"test_function_calls
+-# CHECK:  lit.call tail @test_package::@module::@"function()"
+-# CHECK:  lit.call tail @test_package::@test_nested_package::@module::@"nested_function()"
+-# CHECK:  lit.call tail @test_package::@__init__::@"method_defined_in_init()"()
++# CHECK:  lit.call @test_package::@module::@"function()"
++# CHECK:  lit.call @test_package::@test_nested_package::@module::@"nested_function()"
++# CHECK:  lit.call @test_package::@__init__::@"method_defined_in_init()"()
+ 
+ # CHECK-LABEL: lit.package @test_package
+ # CHECK:  lit.file_module @module
+ # CHECK:    lit.fn @"function()"
+ # CHECK:      lit.fn @"call_nested_function()"
+-# CHECK:        lit.call tail @test_package::@test_nested_package::@module::@"nested_function()"
++# CHECK:        lit.call @test_package::@test_nested_package::@module::@"nested_function()"
+ # CHECK:  lit.package @test_nested_package
+ # CHECK:    lit.file_module @module
+ # CHECK:      lit.fn @"nested_function()"
+diff --git a/Mojo/test/mojo-parser/indirect_conversion_needing_origin.mojo b/Mojo/test/mojo-parser/indirect_conversion_needing_origin.mojo
+index c7260c3188..4deae96063 100644
+--- a/Mojo/test/mojo-parser/indirect_conversion_needing_origin.mojo
++++ b/Mojo/test/mojo-parser/indirect_conversion_needing_origin.mojo
+@@ -44,7 +44,7 @@ def infer_origin_of_materialized_rvalue():
+     # The `a + b` rvalue is spilled to a temporary, and both the implicit
+     # `RefWrapper` conversion and `take_wrapper` itself are parameterized on
+     # that temporary's origin.
+-    # CHECK: %[[SUM:.*]] = lit.call tail @std::@builtin::@stubs::@SIMD::@"__add__
++    # CHECK: %[[SUM:.*]] = lit.call @std::@builtin::@stubs::@SIMD::@"__add__
+     # CHECK: %[[TMP:.*]] = lit.var.decl "anonymous*" synth : !lit.ref<!Int, mut *"[[ORIGIN:[^"]*]]">
+     # CHECK: lit.ref.store %{{.*}}, %[[TMP]]
+     # CHECK: lit.call @{{.*}}@RefWrapper::@"__init__{{.*}}"[mut {{.*}}]<:origin<false> (mutcast mut *"[[ORIGIN]]")
+@@ -58,7 +58,7 @@ def infer_origin_of_materialized_rvalue():
+     # at, so the origin is inferred as the comptime origin, and the `RefWrapper`
+     # is built by the interpreter from the folded `c + d` instead of being
+     # spilled to a stack slot.
+-    # CHECK: lit.call tail @{{.*}}@"take_wrapper_param{{[^"]*}}"<:origin<false> #lit.comptime.origin
++    # CHECK: lit.call @{{.*}}@"take_wrapper_param{{[^"]*}}"<:origin<false> #lit.comptime.origin
+     # CHECK-SAME: apply_result_slot
+     # CHECK-SAME: @RefWrapper::@"__init__{{[^"]*}}"<:origin<false> #lit.comptime.origin
+     # CHECK-SAME: store_to_mem({:scalar<index> 3})
+diff --git a/Mojo/test/mojo-parser/metatypes.mojo b/Mojo/test/mojo-parser/metatypes.mojo
+index 0a518f79d0..9455894004 100644
+--- a/Mojo/test/mojo-parser/metatypes.mojo
++++ b/Mojo/test/mojo-parser/metatypes.mojo
+@@ -109,7 +109,7 @@ def access_param_from_metatype():
+     # CHECK: lit.call {{.*}}@"increment()"{{.*}}<:!Int {:scalar<index> 0}>
+     # CHECK: lit.call {{.*}}@"increment()"{{.*}}<:!Int {:scalar<index> 1}>
+     # CHECK: [[TMP1:%.*]] = kgen.param.constant: !Int = <{:scalar<index> 2}>
+-    # CHECK-NEXT: lit.call tail {{.*}}@"use_int(::SIMD[DType.int, 1])"([[TMP1]])
++    # CHECK-NEXT: lit.call {{.*}}@"use_int(::SIMD[DType.int, 1])"([[TMP1]])
+     use_int((StefStressTest[0].increment().increment()).x)
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/ownership/ownership_refs.mojo b/Mojo/test/mojo-parser/ownership/ownership_refs.mojo
+index f932f613d6..74672dc9b2 100644
+--- a/Mojo/test/mojo-parser/ownership/ownership_refs.mojo
++++ b/Mojo/test/mojo-parser/ownership/ownership_refs.mojo
+@@ -198,7 +198,7 @@ def testUseConditionalReference(cond: __mlir_type.`!kgen.scalar<bool>`, immArg:
+   # CHECK-NEXT: lifetime.end %a
+ 
+   # Pointer can bind to immutable things as well, no problem.
+-  # CHECK-NEXT: [[IMMRV:%.*]] = lit.call tail @std::@builtin::@stubs::@Pointer::@"__init__{{.*}}(%immArg)
++  # CHECK-NEXT: [[IMMRV:%.*]] = lit.call @std::@builtin::@stubs::@Pointer::@"__init__{{.*}}(%immArg)
+   # CHECK-NEXT: %immref = lit.var.decl "immref"
+   # CHECK: lit.ref.store [[IMMRV]], %immref
+   var immref = Pointer(to=immArg)
+@@ -308,7 +308,7 @@ def test_immortal_to_mortal(arg: Pointer[Int, _])
+ 
+ # CHECK-LABEL: lit.fn @"ref_copyability
+ def ref_copyability[*element_types: ImplicitlyCopyable & Deinitable](*args: *element_types):
+-  # CHECK: [[ITEM:%.*]] = lit.call tail @std::@builtin::@stubs::@VariadicPack::@"__getitem_param__
++  # CHECK: [[ITEM:%.*]] = lit.call @std::@builtin::@stubs::@VariadicPack::@"__getitem_param__
+   # CHECK: %_x = lit.var.decl
+   # CHECK: lit.call[!lit.generator<[2](*, "copy"{{.*}}#kgen.get_witness<{{.*}}__init__{{.*}}([[ITEM]], %_x)
+   var _x = args[4]
+diff --git a/Mojo/test/mojo-parser/parameter_binding.mojo b/Mojo/test/mojo-parser/parameter_binding.mojo
+index 14214cfb8b..dbacdaa54b 100644
+--- a/Mojo/test/mojo-parser/parameter_binding.mojo
++++ b/Mojo/test/mojo-parser/parameter_binding.mojo
+@@ -49,15 +49,15 @@ def test(x: SomeStruct[1, 2, 3]):
+     # Make sure we handle call binding correctly without requiring:
+     # foo[d=1, ...] or foo[_, _, _, d=1]
+ 
+-    # CHECK: lit.call tail @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
++    # CHECK: lit.call @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
+     foo[d=1](x)
+ 
+     # Although they are all valid syntax ofc.
+ 
+-    # CHECK: lit.call tail @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
++    # CHECK: lit.call @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
+     foo[d=1, ...](x)
+ 
+-    # CHECK: lit.call tail @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
++    # CHECK: lit.call @parameter_binding::@"foo[::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1],::SIMD[DType.int, 1]]
+     foo[_, _, _, d=1](x)
+ 
+     # CHECK: lit.call @parameter_binding::@SomeStruct::@"foo({{.*}})"{{.*}}<:!Int {:scalar<index> 1}, :!Int {:scalar<index> 4}, :!Int {:scalar<index> 2}>
+@@ -65,7 +65,7 @@ def test(x: SomeStruct[1, 2, 3]):
+ 
+ 
+ def foo[T: def[a: Int, b: Int](ParamType[b]) thin -> Int](param: ParamType[1]):
+-    # CHECK: lit.call tail{{.*}}bind_params(:{{.*}} T, :!Int {:scalar<index> 2}, :!Int {:scalar<index> 1})]
++    # CHECK: lit.call{{.*}}bind_params(:{{.*}} T, :!Int {:scalar<index> 2}, :!Int {:scalar<index> 1})]
+     T[2](param)
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/parameters.mojo b/Mojo/test/mojo-parser/parameters.mojo
+index d5914398c4..5b394f7288 100644
+--- a/Mojo/test/mojo-parser/parameters.mojo
++++ b/Mojo/test/mojo-parser/parameters.mojo
+@@ -562,7 +562,7 @@ def call_take_nonmat():
+ def takeCallable[
+      callable: def(Int) thin -> Int
+    ](a: Int) -> Int:
+-  # CHECK-NEXT: %0 = lit.call tail[!lit.generator<(!Int, |) -> !alias_Int1>: callable](%a)
++  # CHECK-NEXT: %0 = lit.call[!lit.generator<(!Int, |) -> !alias_Int1>: callable](%a)
+   # CHECK-NEXT: lit.return %0
+   return callable(a)
+ 
+@@ -860,7 +860,7 @@ def testParamInference[size: Int](a: StaticVec[4], b: StaticVec[size],
+   callee1(a)
+   # CHECK-NEXT: lit.call {{.*}}callee1{{.*}}<:!Int size>(%b)
+   callee1(b)
+-  # CHECK-NEXT: lit.call tail {{.*}}callee1{{.*}}{_mlir_value: scalar<index> = add(#lit.struct.extract<:!Int size, "_mlir_value">, 2)}{{.*}}>(%b2)
++  # CHECK-NEXT: lit.call {{.*}}callee1{{.*}}{_mlir_value: scalar<index> = add(#lit.struct.extract<:!Int size, "_mlir_value">, 2)}{{.*}}>(%b2)
+   callee1(b2)
+   # CHECK-NEXT: lit.call {{.*}}callee2{{.*}}<:!AnyType_Copyable_Deinitable_ImplicitlyCopyable_Movable_RegisterPassable_TrivialRegisterPassable {{.*}}StaticVec<:!Int size>>(%b)
+   callee2(b)
+@@ -983,7 +983,7 @@ def test_dependent_default_param_inference():
+ 
+ # CHECK-LABEL: lit.fn @"indirect_call_infer_params
+ def indirect_call_infer_params[callee: def[x: Int](y: Abstraction[x]) thin -> None]():
+-    # CHECK: lit.call tail[!lit.generator<("y": {{.*}}#Abstraction <:!Int {:scalar<index> 2}>
++    # CHECK: lit.call[!lit.generator<("y": {{.*}}#Abstraction <:!Int {:scalar<index> 2}>
+     # CHECK-SAME: bind_params(:!lit.generator<<"x": !Int>("y": {{.*}}Abstraction <:!Int *(0,0)>
+     # CHECK-SAME: callee, :!Int {:scalar<index> 2}
+     callee(Abstraction[2]())
+@@ -1250,15 +1250,15 @@ def test_default_params():
+ def test_indirect_default_params[
+     callee: def[a: Int, b: Int = 7, c: String = "woof"]() thin -> None]():
+ 
+-    # CHECK: lit.call tail[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
++    # CHECK: lit.call[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
+     # CHECK-SAME: :!Int {:scalar<index> 1}, :!Int {:scalar<index> 7}, {{.*}}#StringLiteral <:string "woof"
+     callee[1]()
+ 
+-    # CHECK: lit.call tail[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
++    # CHECK: lit.call[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
+     # CHECK-SAME: :!Int {:scalar<index> 2}, :!Int {:scalar<index> 8}, {{.*}}#StringLiteral <:string "woof"
+     callee[2, 8]()
+ 
+-    # CHECK: lit.call tail[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
++    # CHECK: lit.call[!lit.generator<() -> !kgen.none>: bind_params(:!lit.generator<<"a": {{.*}}, "b": {{.*}}, "c": {{.*}}>() -> !kgen.none> callee,
+     # CHECK-SAME: :!Int {:scalar<index> 4}, :!Int {:scalar<index> 9}, {{.*}}#StringLiteral <:string "meow"
+     callee[4, 9, "meow"]()
+ 
+@@ -1827,7 +1827,7 @@ def infer_non_materializable_target_of_meta_type[
+     pass
+ 
+ def test_non_materializable_target_of_meta_type():
+-    # CHECK:      lit.call tail {{.*}}"infer_non_materializable_target_of_meta_type{{.*}}"
++    # CHECK:      lit.call {{.*}}"infer_non_materializable_target_of_meta_type{{.*}}"
+     # CHECK-SAME: <:type meta<!lit.struct<#IntLiteral <:!pop.int_literal 0>
+     infer_non_materializable_target_of_meta_type[type_of(0)]()
+ 
+@@ -1860,7 +1860,7 @@ def _get_element_idx2(buff: NDBuffer[_]):
+ 
+ 
+ def _copy_nd_buffer_to_layout_tensor[shape: DimList](src: NDBuffer[shape]):
+-    # CHECK:      lit.call tail @parameters::@"_get_element_idx2
++    # CHECK:      lit.call @parameters::@"_get_element_idx2
+     # CHECK-SAME: <:param_list<!Int> *"shape.values.values``", {{.*}}:!lit.struct<#DimList <:param_list<!Int> *"shape.values.values``"{{.*}}>> shape>
+     _get_element_idx2(src)
+ 
+diff --git a/Mojo/test/mojo-parser/type_refinement_ir.mojo b/Mojo/test/mojo-parser/type_refinement_ir.mojo
+index f7e9e0f8c2..924815ccab 100644
+--- a/Mojo/test/mojo-parser/type_refinement_ir.mojo
++++ b/Mojo/test/mojo-parser/type_refinement_ir.mojo
+@@ -96,7 +96,7 @@ struct MiniPack[
+ 
+     # CHECK-LABEL: lit.fn @"refine_param_list_get_after_assert
+     # CHECK: kgen.param.assert <sugar_preserved({{.*}}conforms_to(:!kgen.param<{{.*}}element_trait> #kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>{{.*}}>
+-    # CHECK: [[ITEM:%.*]] = lit.call tail @type_refinement_ir::@MiniPack::@"get_element
++    # CHECK: [[ITEM:%.*]] = lit.call @type_refinement_ir::@MiniPack::@"get_element
+     # CHECK: [[REBIND:%.*]] = kgen.rebind [[ITEM]] : {{.*}}#kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>{{.*}} to {{.*}}downcast(:!kgen.param<{{.*}}> #kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>){{.*}}
+     # CHECK: lit.call{{.*}}@"use_extra{{.*}}([[REBIND]])
+     def refine_param_list_get_after_assert[i: Int](self):
+@@ -116,10 +116,10 @@ struct BaseMiniPack[
+ 
+     # CHECK-LABEL: lit.fn @"refine_param_list_get_preserves_parametric_bound
+     # CHECK: kgen.param.assert <sugar_preserved({{.*}}conforms_to(:!kgen.param<{{.*}}element_trait> #kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>{{.*}}>
+-    # CHECK: [[EXTRA_ITEM:%.*]] = lit.call tail @type_refinement_ir::@BaseMiniPack::@"get_element
++    # CHECK: [[EXTRA_ITEM:%.*]] = lit.call @type_refinement_ir::@BaseMiniPack::@"get_element
+     # CHECK: [[EXTRA_REBIND:%.*]] = kgen.rebind [[EXTRA_ITEM]] : {{.*}}#kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>{{.*}} to {{.*}}Base_Extra downcast(:!kgen.param<{{.*}}> #kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>){{.*}}
+     # CHECK: lit.call{{.*}}@"use_extra{{.*}}([[EXTRA_REBIND]])
+-    # CHECK: [[BASE_ITEM:%.*]] = lit.call tail @type_refinement_ir::@BaseMiniPack::@"get_element
++    # CHECK: [[BASE_ITEM:%.*]] = lit.call @type_refinement_ir::@BaseMiniPack::@"get_element
+     # CHECK: [[BASE_REBIND:%.*]] = kgen.rebind [[BASE_ITEM]] : {{.*}}#kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>{{.*}} to {{.*}}Base_Extra downcast(:!kgen.param<{{.*}}> #kgen.param_list.get<{{.*}}element_types.values{{.*}}, to_builtin(:scalar<index> #lit.struct.extract<:!Int i, "_mlir_value">)>){{.*}}
+     # CHECK: lit.call{{.*}}@"use_base{{.*}}([[BASE_REBIND]])
+     def refine_param_list_get_preserves_parametric_bound[i: Int](self):

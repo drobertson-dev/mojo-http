@@ -1,0 +1,147 @@
+diff --git a/Mojo/stdlib/std/builtin/_format_float.mojo b/Mojo/stdlib/std/builtin/_format_float.mojo
+index 365e9899f7..7e6906dc4b 100644
+--- a/Mojo/stdlib/std/builtin/_format_float.mojo
++++ b/Mojo/stdlib/std/builtin/_format_float.mojo
+@@ -323,6 +323,9 @@ def _to_decimal[
+     """Transform the raw binary significand to decimal significand,
+     and biased binary exponent into a decimal power of 10 exponent.
+     """
++    # Round-to-nearest-even includes midpoint endpoints only for an even
++    # binary significand. Preserve this before overwriting sig below.
++    var include_endpoints = (sig & 1) == 0
+     var two_fc = sig * 2
+     var binary_exp = exp
+ 
+@@ -374,8 +377,12 @@ def _to_decimal[
+                 FP[dtype].cache_bits,
+             ](cache_index, beta)
+ 
+-            # When tie occurs
+-            if sig < xi:
++            # A power of two has a shorter interval. Its only decimal tie
++            # exponent is -35 for binary32 and -77 for binary64.
++            comptime tie_exp = -77 if dtype == .float64 else -35
++            if binary_exp == tie_exp and (sig & 1) != 0:
++                sig -= 1
++            elif sig < xi:
+                 sig += 1
+ 
+             # No trailing zeroes, so set exp and return
+@@ -415,14 +422,17 @@ def _to_decimal[
+     )
+ 
+     if r < deltai:
+-        exp = minus_k + FP[dtype].kappa + 1
+-        return _remove_trailing_zeros(sig, exp)
+-    # compare fractional parts if r == deltai
+-    if r == deltai:
+-        var x_result = _compute_mul_parity(
+-            (two_fc - 1).cast[.uint64](), cache_index, beta
+-        )
+-        if x_result.parity | x_result.is_integer:
++        if r == 0 and z_result.is_integer and not include_endpoints:
++            # The shorter decimal is exactly the excluded right midpoint.
++            # Retry with another digit, from the preceding decimal interval.
++            sig -= 1
++            r = Scalar[CarrierDType](FP[dtype].big_divisor)
++        else:
++            exp = minus_k + FP[dtype].kappa + 1
++            return _remove_trailing_zeros(sig, exp)
++    elif r == deltai:
++        var x_result = _compute_mul_parity(two_fc - 1, cache_index, beta)
++        if x_result.parity or (x_result.is_integer and include_endpoints):
+             exp = minus_k + FP[dtype].kappa + 1
+             return _remove_trailing_zeros(sig, exp)
+     #######################################################
+@@ -454,11 +464,12 @@ def _to_decimal[
+         # Since there are only 2 possibilities, we only need to care about the
+         # parity. Also, zi and r should have the same parity since the divisor
+         # is an even number.
+-        var y_result = _compute_mul_parity(
+-            two_fc.cast[.uint64](), cache_index, beta
+-        )
++        var y_result = _compute_mul_parity(two_fc, cache_index, beta)
+         if y_result.parity != approx_y_parity:
+             sig -= 1
++        elif y_result.is_integer and (sig & 1) != 0:
++            # Equally close decimal candidates: choose the even last digit.
++            sig -= 1
+ 
+     # No trailing zeroes on this branch, so set exp as the final step
+     exp = minus_k + FP[dtype].kappa
+diff --git a/Mojo/stdlib/test/builtin/test_format_float.mojo b/Mojo/stdlib/test/builtin/test_format_float.mojo
+index 6fb94c9cd5..ab2e276e9c 100644
+--- a/Mojo/stdlib/test/builtin/test_format_float.mojo
++++ b/Mojo/stdlib/test/builtin/test_format_float.mojo
+@@ -12,6 +12,7 @@
+ # ===----------------------------------------------------------------------=== #
+ 
+ from std.builtin._format_float import _write_float
++from std.memory import bitcast
+ from std.testing import assert_equal, TestSuite
+ 
+ 
+@@ -188,5 +189,63 @@ def test_float32() raises:
+         assert_equal(entry.key, mojo_f32_str)
+ 
+ 
++def test_float64_midpoints() raises:
++    # Odd binary significands exclude both interval endpoints. The first
++    # four values previously lost a required digit and changed on readback.
++    for text in [
++        "1.2945809220076821e+17",
++        "4.6610286190088877e+17",
++        "6.0258873422000644e+19",
++        "9.223720368547781e+16",
++        "1743746592103460.2",
++        "2.9802322387695312e-08",
++    ]:
++        for sign in ["", "-"]:
++            var expected = String(sign, text)
++            var f = atof(expected)
++            assert_equal(String(f), expected)
++            var written = String()
++            written.write(f)
++            assert_equal(written, expected)
++            var represented = String()
++            f.write_repr_to(represented)
++            assert_equal(represented, String("Float64(", expected, ")"))
++            assert_equal(atof(written).to_bits(), f.to_bits())
++
++
++def test_float32_rounding() raises:
++    # The parity helper must use the binary32 cache and carrier width.
++    var cases = Dict[UInt32, String]()
++    cases[605513519] = "3.2830306e-17"
++    cases[914966060] = "4.0910872e-06"
++    cases[1470900527] = "378585760000000.0"
++    cases[0x39800000] = "0.00024414062"  # Shorter-interval decimal tie.
++    for entry in cases.items():
++        for sign in range(2):
++            var f = bitcast[.float32](entry.key | (UInt32(sign) << 31))
++            var expected = String("-" if sign else "", entry.value)
++            assert_equal(String(f), expected)
++            assert_equal(Float32(atof(expected)).to_bits(), f.to_bits())
++
++
++def test_exponent_boundary_roundtrips() raises:
++    for e in range(2047):
++        for delta in range(-1, 2):
++            var bits = (UInt64(e) << 52) + UInt64(delta)
++            for sign in range(2):
++                var f = bitcast[.float64](bits | (UInt64(sign) << 63))
++                if f == f:
++                    assert_equal(atof(String(f)).to_bits(), f.to_bits())
++    for e in range(255):
++        for delta in range(-1, 2):
++            var bits = (UInt32(e) << 23) + UInt32(delta)
++            for sign in range(2):
++                var f = bitcast[.float32](bits | (UInt32(sign) << 31))
++                if f == f:
++                    assert_equal(
++                        Float32(atof(String(f))).to_bits(), f.to_bits()
++                    )
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

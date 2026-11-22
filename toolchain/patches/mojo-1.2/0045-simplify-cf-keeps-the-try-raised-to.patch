@@ -1,0 +1,136 @@
+diff --git a/Mojo/lib/Transforms/SimplifyCF.cpp b/Mojo/lib/Transforms/SimplifyCF.cpp
+--- a/Mojo/lib/Transforms/SimplifyCF.cpp
++++ b/Mojo/lib/Transforms/SimplifyCF.cpp
+@@ -19,7 +19,6 @@
+ #include "Mojo/ToolCommon/KGENPasses.h"
+ #include "mlir/IR/Matchers.h"
+ #include "mlir/IR/PatternMatch.h"
+-#include "llvm/Support/SaveAndRestore.h"
+ 
+ using namespace M;
+ using namespace KGEN;
+@@ -60,9 +59,6 @@
+ 
+   /// Try operations that can be elided.
+   DenseSet<LIT::TryOp> elidableTries;
+-
+-  /// The last seen try operation in pre-order traversal.
+-  LIT::TryOp lastTry;
+ };
+ } // namespace
+ 
+@@ -101,23 +97,15 @@
+     if (auto tryOp = dyn_cast<LIT::TryOp>(op)) {
+       triesInOrder.push_back(tryOp);
+       elidableTries.insert(tryOp);
+-      {
+-        // Set the contextual try for the 'try' region and then visit it.
+-        llvm::SaveAndRestore restore(lastTry);
+-        lastTry = tryOp;
+-        walkPreorder(tryOp.getTryRegion());
+-      }
+-      // Visit the rest of the regions.
+-      walkPreorder(tryOp.getExceptRegion());
+-      walkPreorder(tryOp.getElseRegion());
+-      return WalkResult::skip();
++      return WalkResult::advance();
+     }
+ 
+-    // A raise means we cannot elide the most recent try.
+-    if (auto raise = dyn_cast<LIT::TryRaiseOp>(op)) {
+-      assert(lastTry && "no contextual try?");
+-      elidableTries.erase(lastTry);
+-    }
++    // A raise means we cannot elide the try it raises to. That is the one
++    // its label names, which need not be the nearest: the try region of an
++    // inner try can hold a raise to an outer one.
++    if (auto raise = dyn_cast<LIT::TryRaiseOp>(op))
++      elidableTries.erase(cast<LIT::TryOp>(
++          getParentNode(cast<ControlFlowTerminator>(raise.getOperation()))));
+ 
+     return WalkResult::advance();
+   });
+@@ -294,7 +282,6 @@
+   jumpsCount.clear();
+   triesInOrder.clear();
+   elidableTries.clear();
+-  lastTry = nullptr;
+ 
+   // Walk over the functions and count how many jumps (breaks or continues) each
+   // loop has. Note that breaks and continues targeting inner loops do not count
+diff --git a/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir b/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
+--- a/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
++++ b/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
+@@ -620,3 +620,72 @@
+   }
+   hlcf.return
+ }
++
++// A raise keeps the try its label names, which need not be the nearest one:
++// here the try region of the inner try raises to the outer one. Nothing
++// raises to the inner try, so it goes; the outer one stays.
++// CHECK-LABEL: @raise_to_outer_try_from_inner_try_region
++kgen.func @raise_to_outer_try_from_inner_try_region(%arg0: index, %arg1: !kgen.scalar<bool>) {
++  // CHECK-NEXT: lit.try "try1" {
++  lit.try "try1" {
++    // CHECK-NEXT: hlcf.if %arg1 {
++    // CHECK-NEXT: lit.try.raise "try1" %arg0 : index
++    // CHECK: foo.op
++    // CHECK-NEXT: lit.try.yield
++    lit.try "try0" {
++      hlcf.if %arg1 {
++        lit.try.raise "try1" %arg0 : index
++      } else {
++        hlcf.yield
++      }
++      "foo.op"() : () -> ()
++      lit.try.yield
++    } except (%e0: index) {
++      hlcf.unreachable
++    } else {
++      lit.try.yield
++    }
++    lit.try.yield
++  // CHECK-NEXT: } except (%{{.*}}: index) {
++  } except (%e1: index) {
++    // CHECK-NEXT: bar.op
++    "bar.op"() : () -> ()
++    lit.try.yield
++  } else {
++    lit.try.yield
++  }
++  hlcf.return
++}
++
++// Both are raised to: both stay.
++// CHECK-LABEL: @raises_to_inner_and_outer_try
++kgen.func @raises_to_inner_and_outer_try(%arg0: index, %arg1: !kgen.scalar<bool>, %arg2: !kgen.scalar<bool>) {
++  // CHECK-NEXT: lit.try "try1" {
++  lit.try "try1" {
++    // CHECK-NEXT: lit.try "try0" {
++    lit.try "try0" {
++      hlcf.if %arg1 {
++        lit.try.raise "try1" %arg0 : index
++      } else {
++        hlcf.yield
++      }
++      hlcf.if %arg2 {
++        lit.try.raise "try0" %arg0 : index
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield
++    } except (%e0: index) {
++      lit.try.yield
++    } else {
++      lit.try.yield
++    }
++    lit.try.yield
++  } except (%e1: index) {
++    "bar.op"() : () -> ()
++    lit.try.yield
++  } else {
++    lit.try.yield
++  }
++  hlcf.return
++}

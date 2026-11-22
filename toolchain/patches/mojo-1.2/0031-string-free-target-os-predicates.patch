@@ -1,0 +1,26 @@
+--- a/Mojo/stdlib/std/sys/info.mojo
++++ b/Mojo/stdlib/std/sys/info.mojo
+@@ -844,7 +844,9 @@
+         Returns:
+             True if the host operating system is Linux and False otherwise.
+         """
+-        return Self._os() == "linux"
++        # C ABI types use this predicate while String is still resolving.
++        # Match the string-free architecture predicates to avoid a cycle.
++        return StringLiteral._from[Self._os()]()._is_identical("linux")
+ 
+     @staticmethod
+     def is_macos() -> Bool:
+@@ -853,7 +855,11 @@
+         Returns:
+             True if the host operating system is macOS and False otherwise.
+         """
+-        return Self._os() in ["darwin", "macosx"]
++        # Do not instantiate List/String comparison while resolving C types.
++        return (
++            StringLiteral._from[Self._os()]()._is_identical("darwin")
++            or StringLiteral._from[Self._os()]()._is_identical("macosx")
++        )
+ 
+ 
+ def platform_map[

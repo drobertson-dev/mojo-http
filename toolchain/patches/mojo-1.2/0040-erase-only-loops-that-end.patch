@@ -1,0 +1,193 @@
+diff --git a/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp b/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
+@@ -720,6 +720,43 @@
+ /// Scan the body of a loop with no results up to a small number of consecutive
+ /// ops, checking if they are all pure or readonly. If this is the case, we know
+ /// the loop is overall a no-op.
++/// Whether the step of a for-loop is a known odd constant, of the builtin
++/// index type or of a scalar integer type.
++static bool hasOddConstantStep(ForOp op) {
++  Attribute step;
++  if (!matchPattern(op.getStep(), m_Constant(&step)))
++    return false;
++  if (auto value = dyn_cast<IntegerAttr>(step))
++    return value.getValue()[0];
++  auto simd = dyn_cast<KGEN::SIMDAttr>(step);
++  if (!simd || simd.getValues().size() != 1)
++    return false;
++  const KGEN::DTypeValue &value = simd.getValues().front();
++  KGEN::KGENDType dtype = value.getDType();
++  return (dtype.isSInt() || dtype.isUInt()) && value.getData()[0];
++}
++
++/// Whether a for-loop is sure to end, whatever its bounds are.
++///
++/// A for-loop is lowered to a loop that tests its variable and steps it with
++/// wrapping arithmetic, so it can be a loop that never ends: `i <= n` never
++/// fails when `n` is the largest value there is, and a variable that steps by
++/// two can step over its bound, wrap, and come round below it again for ever.
++///
++/// A loop with a count ends. So does a loop whose test is strict and whose
++/// step is odd: stepping by an odd amount and wrapping, the variable takes
++/// every value of its type before it takes one again, the largest and the
++/// smallest among them, and `i < n` fails at the largest, `i > n` at the
++/// smallest, whatever `n` is.
++static bool loopEnds(ForOp op) {
++  if (op.getTripCount())
++    return true;
++  ForLoopBoundCmpPredicate pred = op.getCmpPredicateType();
++  bool strict = pred == ForLoopBoundCmpPredicate::SLT ||
++                pred == ForLoopBoundCmpPredicate::SGT;
++  return strict && hasOddConstantStep(op);
++}
++
+ struct RemoveNoopLoop : OpRewritePattern<ForOp> {
+   using OpRewritePattern::OpRewritePattern;
+ 
+@@ -733,6 +770,11 @@
+     if (!isa<ForYieldOp>(op.getBody().front().getTerminator()))
+       return b.notifyMatchFailure(op.getLoc(), "body leaves the loop");
+ 
++    // A loop that never ends has an effect, whatever its body does: the code
++    // after it does not run. Only a loop that is sure to end can go.
++    if (!loopEnds(op))
++      return b.notifyMatchFailure(op.getLoc(), "loop may never end");
++
+     constexpr unsigned numToScan = 5;
+     for (auto [idx, op] :
+          llvm::enumerate(op.getBody().front().without_terminator())) {
+diff --git a/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir b/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
+--- a/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
++++ b/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
+@@ -686,19 +686,126 @@
+   hlcf.return
+ }
+ 
++// A loop without effect goes when it is sure to end: here the test is strict
++// and the step is one.
+ // CHECK-LABEL: @noop_loop
+-kgen.func @noop_loop(%arg0: index, %arg1: index, %arg2: index, %arg3: !kgen.pointer<index>) {
++kgen.func @noop_loop(%arg0: index, %arg1: index, %arg3: !kgen.pointer<index>) {
+   // CHECK-NOT: hlcf.for
+-  hlcf.for [%arg0 to %arg1 step %arg2 slt add] (%arg4 = %arg0 : index) {
+-    %0 = index.add %arg4, %arg2
++  %idx1 = index.constant 1
++  hlcf.for [%arg0 to %arg1 step %idx1 slt add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %idx1
+     %1 = pop.load %arg3 : !kgen.pointer<index>
+     %2 = index.add %0, %1
+-    hlcf.for.yield [induction_var (%2 : index)] [retvals ()] [iterargs ()]
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  // CHECK-NEXT: return
++  hlcf.return
++}
++
++// The same going down, and with bounds of a scalar type as Mojo's `Int` has.
++// CHECK-LABEL: @noop_loop_down
++kgen.func @noop_loop_down(%arg0: index, %arg1: index) {
++  // CHECK-NOT: hlcf.for
++  %idx1 = index.constant 1
++  hlcf.for [%arg0 to %arg1 step %idx1 sgt sub] (%arg4 = %arg0 : index) {
++    %0 = index.sub %arg4, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
+   }
+   // CHECK-NEXT: return
+   hlcf.return
+ }
+ 
++// CHECK-LABEL: @noop_loop_scalar
++kgen.func @noop_loop_scalar(%arg0: !kgen.scalar<index>, %arg1: !kgen.scalar<index>) {
++  // CHECK-NOT: hlcf.for
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  hlcf.for [%arg0 to %arg1 step %c1 : !kgen.scalar<index> slt add] (%arg4 = %arg0 : !kgen.scalar<index>) {
++    %0 = pop.add %arg4, %c1 : !kgen.scalar<index>
++    hlcf.for.yield [induction_var (%0 : !kgen.scalar<index>)] [retvals ()] [iterargs ()]
++  }
++  // CHECK: return
++  hlcf.return
++}
++
++// A loop that may never end stays, though its body has no effect: erasing it
++// would let the code after it run. `i <= n` never fails when n is the largest
++// value there is.
++// CHECK-LABEL: @noop_loop_inclusive_may_never_end
++kgen.func @noop_loop_inclusive_may_never_end(%arg0: index, %arg1: index) {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %idx1 sle add]
++  %idx1 = index.constant 1
++  hlcf.for [%arg0 to %arg1 step %idx1 sle add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// CHECK-LABEL: @noop_loop_scalar_inclusive_may_never_end
++kgen.func @noop_loop_scalar_inclusive_may_never_end(%arg0: !kgen.scalar<index>, %arg1: !kgen.scalar<index>) {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %{{.*}} : !kgen.scalar<index> sge sub]
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  hlcf.for [%arg0 to %arg1 step %c1 : !kgen.scalar<index> sge sub] (%arg4 = %arg0 : !kgen.scalar<index>) {
++    %0 = pop.sub %arg4, %c1 : !kgen.scalar<index>
++    hlcf.for.yield [induction_var (%0 : !kgen.scalar<index>)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// A variable that steps by two can step over its bound and wrap: with %arg1
++// the largest value and an even start this loop never ends.
++// CHECK-LABEL: @noop_loop_even_step_may_never_end
++kgen.func @noop_loop_even_step_may_never_end(%arg0: index, %arg1: index) {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %idx2 slt add]
++  %idx2 = index.constant 2
++  hlcf.for [%arg0 to %arg1 step %idx2 slt add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %idx2
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// A step that is not known may be even, or zero.
++// CHECK-LABEL: @noop_loop_unknown_step_may_never_end
++kgen.func @noop_loop_unknown_step_may_never_end(%arg0: index, %arg1: index, %arg2: index) {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %arg2 slt add]
++  hlcf.for [%arg0 to %arg1 step %arg2 slt add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %arg2
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// A loop with a count ends, whatever its test and its step are.
++// CHECK-LABEL: @noop_loop_counted
++kgen.func @noop_loop_counted() {
++  // CHECK-NOT: hlcf.for
++  %idx0 = index.constant 0
++  %idx2 = index.constant 2
++  %idx10 = index.constant 10
++  hlcf.for [%idx0 to %idx10 step %idx2 sle add] (%arg4 = %idx0 : index) {
++    %0 = index.add %arg4, %idx2
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  // CHECK: return
++  hlcf.return
++}
++
++// One whose bounds are known and that has no count never ends: the variable
++// wraps before the test fails.
++// CHECK-LABEL: @noop_loop_known_never_to_end
++kgen.func @noop_loop_known_never_to_end() {
++  // CHECK: hlcf.for [%idx0 to %idx9223372036854775807 step %idx1 sle add]
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %max = index.constant 9223372036854775807
++  hlcf.for [%idx0 to %max step %idx1 sle add] (%arg4 = %idx0 : index) {
++    %0 = index.add %arg4, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
+ // CHECK-LABEL: @store_loop
+ kgen.func @store_loop(%arg0: index, %arg1: index, %arg2: index, %arg3: !kgen.pointer<index>) {
+   // CHECK: hlcf.for

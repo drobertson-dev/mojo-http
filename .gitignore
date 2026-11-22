@@ -10,6 +10,8 @@ bench/tools/*/target/
 
 # Logs
 *.log
+# (kept: the crash log a compiler reproducer was reduced from)
+!/toolchain/fixtures/coroutine-lowering/*.log
 
 # OS / tooling noise
 .DS_Store

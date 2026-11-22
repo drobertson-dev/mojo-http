@@ -1,0 +1,70 @@
+--- a/Mojo/lib/MojoParser/MojoUtils.cpp
++++ b/Mojo/lib/MojoParser/MojoUtils.cpp
+@@ -116,8 +116,16 @@
+                                             ExprDest &dest) {
+   // Collect any origins uttered in any operands or the capture set.
+   SmallVector<Type> operandTypes;
+-  for (Value value : call.getOperands())
+-    operandTypes.push_back(value.getType());
++  for (auto [value, convention] :
++       llvm::zip(call.getOperands(), sig.getArgConventions())) {
++    Type type = value.getType();
++    // Ownership moves into the coroutine. Keep origins embedded in the
++    // payload, but do not borrow the caller storage that was just consumed.
++    if (convention == ArgConvention::OwnedMem ||
++        convention == ArgConvention::DeinitMem)
++      type = cast<RefType>(type).getElementType();
++    operandTypes.push_back(type);
++  }
+   SmallVector<TypedAttr> origins =
+       emitter.shared.cachedOriginFinder.findOriginsIn(
+           operandTypes, call.getCalleeType().getBody().getCaptureOrigins());
+--- a/Mojo/lib/Transforms/LowerArgConventions.cpp
++++ b/Mojo/lib/Transforms/LowerArgConventions.cpp
+@@ -23,6 +23,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "Mojo/CODialect/COOps.h"
+ #include "Mojo/HLCFDialect/HLCFDialect.h"
+ #include "Mojo/HLCFDialect/HLCFOps.h"
+ #include "Mojo/Interpreter/InterpreterAttrs.h"
+@@ -561,6 +562,19 @@
+   for (size_t idx = 0; idx < argConventions.size(); ++idx) {
+     auto convention = argConventions[idx];
+     if (!isResultSlot(convention)) {
++      // An async call returns before its body consumes its inputs. Transfer
++      // owned storage by value even for memory-only or large payloads, so the
++      // coroutine frame cannot retain a pointer into the caller's stack.
++      // The callee-side transform recreates addressable storage in its body;
++      // coroutine frame evaluation then preserves that storage across waits.
++      if (oldSig.isAsync() && (convention == ArgConvention::OwnedMem ||
++                               convention == ArgConvention::DeinitMem)) {
++        auto pointer = cast<PointerType>(
++            transform->typeOfValueAt(idx + operandOffset));
++        transform->applyPointerTransform(idx + operandOffset,
++                                         pointer.getElementType());
++        argConventions[idx] = ArgConvention::OwnedReg;
++      }
+       transformNonResultValue(transform, idx + operandOffset, argConventions,
+                               idx, oldSig.isCABI());
+       continue;
+@@ -945,6 +959,18 @@
+     if (auto callOp = dyn_cast<CallIndirectOp>(op))
+       return lowerCallOpImpl(callOp, callOp.getCallee().getType().getBody(),
+                              spAttr, maxInlineSize);
++    // Cold invokes omit trailing result/error slots; async signatures leave
++    // those slots unchanged, so the input transform uses the same indices.
++    // Rewrite operands before the recursive signature replacement below.
++    if (isa<CO::InvokeOp, CO::HotInvokeOp>(op)) {
++      auto callee = cast<TypedAttr>(op->getAttr("callee"));
++      auto signature = cast<FuncTypeGeneratorType>(callee.getType()).getBody();
++      ImplicitLocOpBuilder b(op->getLoc(), op);
++      CallsiteTransform transform(b, op, lookupTargetInfo(op), spAttr,
++                                   maxInlineSize);
++      lowerSignature(signature, 0, &transform);
++      return;
++    }
+     if (auto extCall = dyn_cast<POP::ExternalCallOp>(op))
+       return lowerExternalCallOpImpl(extCall);
+   });

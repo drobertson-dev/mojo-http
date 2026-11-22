@@ -1,0 +1,155 @@
+diff --git a/Mojo/lib/Transforms/Mem2Reg.cpp b/Mojo/lib/Transforms/Mem2Reg.cpp
+--- a/Mojo/lib/Transforms/Mem2Reg.cpp
++++ b/Mojo/lib/Transforms/Mem2Reg.cpp
+@@ -473,10 +473,19 @@
+     // the operation and to each region.
+     llvm::BitVector regionPreds(op.getNumRegions());
+     llvm::BitVector parentPred(op.getNumRegions());
++    // Whether control can go from the start of the operation straight to its
++    // end, as in a for-loop that makes no pass. The operation's results are
++    // then its own initializer operands, so it needs them for the variant
++    // values whether or not any terminator branches to its regions.
++    bool parentReachesEnd = false;
+     if (!variant.empty()) {
+       for (Operation *pred : cfg.predecessors.at({node, {}})) {
+-        if (auto term = dyn_cast<HLCF::ControlFlowTerminator>(pred))
++        if (auto term = dyn_cast<HLCF::ControlFlowTerminator>(pred)) {
+           termVariants.try_emplace(term, variant);
++        } else {
++          assert(pred == &op);
++          parentReachesEnd = true;
++        }
+       }
+ 
+       for (Region &region : op.getRegions()) {
+@@ -496,17 +505,28 @@
+ 
+     // For each region with region predecessors (demarcated by a terminator)
+     // and variant allocations, introduce block arguments.
++    //
++    // A region that only the operation itself enters needs them too when the
++    // operation takes initializer operands for its own results (see
++    // `parentReachesEnd`): the initializers are what the region is entered
++    // with. That is a for-loop whose body leaves on its first pass, by a
++    // return or a jump out, in place of yielding to the loop: no terminator
++    // branches to the body or to the end of the loop, and the value a variant
++    // allocation has after the loop is the one it had before it.
+     bool parentHasInit = false;
+     for (Region &region : op.getRegions()) {
+-      // Determine if there are any region predecessors.
+-      bool hasRegionPreds =
+-          !variant.empty() && regionPreds[region.getRegionNumber()];
++      // Determine if the region is entered with the variant values as block
++      // arguments.
++      bool needsBlockArgs =
++          !variant.empty() &&
++          (regionPreds[region.getRegionNumber()] ||
++           (parentReachesEnd && parentPred[region.getRegionNumber()]));
+ 
+       // These operations mutate the node itself, so they run before the
+       // region's scope opens: the initializer values are materialized in the
+       // enclosing region and have to bind to its state, not the region's.
+       SmallVector<Value> blockArgs;
+-      if (hasRegionPreds) {
++      if (needsBlockArgs) {
+         for (auto [i, alloc] : llvm::enumerate(variant)) {
+           Type allocType = getAllocType(alloc);
+           blockArgs.push_back(
+@@ -528,7 +548,7 @@
+       PromotionState::Scope regionScope(state);
+ 
+       // Bind the block arguments to the values of the variant allocations.
+-      if (hasRegionPreds) {
++      if (needsBlockArgs) {
+         for (auto [alloc, blockArg] : llvm::zip(variant, blockArgs))
+           state.bind(alloc, blockArg);
+       }
+diff --git a/Mojo/test/kgen/transforms/mem-2-reg.mlir b/Mojo/test/kgen/transforms/mem-2-reg.mlir
+--- a/Mojo/test/kgen/transforms/mem-2-reg.mlir
++++ b/Mojo/test/kgen/transforms/mem-2-reg.mlir
+@@ -662,3 +662,85 @@
+   // CHECK: hlcf.return [[V]]
+   hlcf.return %2 : index
+ }
++
++// A for-loop whose body leaves on its first pass (a return or a jump out,
++// what is left once the `if` it stood under is folded away) has no
++// `hlcf.for.yield`: no terminator carries the allocations the body stores to
++// back to the loop or on to its end. The loop still gives each as a result
++// for the code after it, and a for-loop that makes no pass gives its
++// initializers: it takes the value the allocation had before the loop, as an
++// initializer and as arguments of its body.
++
++// CHECK-LABEL: kgen.func @for_body_returns
++// CHECK-SAME: (%[[N:.*]]: index, %[[X:.*]]: index)
++kgen.func @for_body_returns(%n: index, %x: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %v = pop.stack_allocation 1 x index
++  pop.store %x, %v : !kgen.pointer<index>
++  // CHECK: %[[R:.*]] = hlcf.for [%idx0 to %[[N]] step %idx1 slt add] (%[[I:.*]] = %idx0 : index, %{{.*}} = %[[X]] : index, %{{.*}} = %[[X]] : index) -> index {
++  // CHECK-NEXT: hlcf.return %[[I]] : index
++  // CHECK-NEXT: }
++  hlcf.for [%idx0 to %n step %idx1 slt add] (%i = %idx0 : index) {
++    pop.store %i, %v : !kgen.pointer<index>
++    %l = pop.load %v : !kgen.pointer<index>
++    hlcf.return %l : index
++  }
++  %r = pop.load %v : !kgen.pointer<index>
++  // CHECK-NEXT: hlcf.return %[[R]] : index
++  hlcf.return %r : index
++}
++
++// The loop has a value of its own to carry (%acc): the allocation's result
++// is its own, not that one.
++// CHECK-LABEL: kgen.func @for_body_returns_beside_carried_value
++// CHECK-SAME: (%[[N:.*]]: index, %[[X:.*]]: index)
++kgen.func @for_body_returns_beside_carried_value(%n: index, %x: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx55 = index.constant 55
++  %v = pop.stack_allocation 1 x index
++  pop.store %x, %v : !kgen.pointer<index>
++  // CHECK: %[[R:.*]] = hlcf.for [%idx0 to %[[N]] step %idx1 slt add] (%[[I:.*]] = %idx0 : index, %{{.*}} = %[[X]] : index, %[[ACC:.*]] = %idx55 : index, %{{.*}} = %[[X]] : index) -> index {
++  // CHECK-NEXT: %[[S:.*]] = index.add %[[I]], %[[ACC]]
++  // CHECK-NEXT: hlcf.return %[[S]] : index
++  // CHECK-NEXT: }
++  hlcf.for [%idx0 to %n step %idx1 slt add] (%i = %idx0 : index, %acc = %idx55 : index) {
++    pop.store %i, %v : !kgen.pointer<index>
++    %s = index.add %i, %acc
++    hlcf.return %s : index
++  }
++  %r = pop.load %v : !kgen.pointer<index>
++  // CHECK-NEXT: hlcf.return %[[R]] : index
++  hlcf.return %r : index
++}
++
++// The body jumps out to an enclosing loop, as the early return of an inlined
++// function does: the jump carries the value stored in the body, the for-loop's
++// result is the value from before it.
++// CHECK-LABEL: kgen.func @for_body_breaks_out
++// CHECK-SAME: (%[[N:.*]]: index, %[[X:.*]]: index)
++kgen.func @for_body_breaks_out(%n: index, %x: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %v = pop.stack_allocation 1 x index
++  pop.store %x, %v : !kgen.pointer<index>
++  // CHECK: %[[OUT:.*]]:2 = hlcf.loop "inlined_cf_scope" () -> (index, index) {
++  // CHECK-NEXT: %[[R:.*]] = hlcf.for [%idx0 to %[[N]] step %idx1 slt add] (%[[I:.*]] = %idx0 : index, %{{.*}} = %[[X]] : index, %{{.*}} = %[[X]] : index) -> index {
++  // CHECK-NEXT: hlcf.break "inlined_cf_scope" %idx1, %[[I]] : index, index
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.break "inlined_cf_scope" %idx0, %[[R]] : index, index
++  // CHECK-NEXT: }
++  %s = hlcf.loop "inlined_cf_scope" () -> index {
++    hlcf.for [%idx0 to %n step %idx1 slt add] (%i = %idx0 : index) {
++      pop.store %i, %v : !kgen.pointer<index>
++      hlcf.break "inlined_cf_scope" %idx1 : index
++    }
++    hlcf.break "inlined_cf_scope" %idx0 : index
++  }
++  %r = pop.load %v : !kgen.pointer<index>
++  // CHECK-NEXT: %[[T:.*]] = index.add %[[OUT]]#1, %[[OUT]]#0
++  %t = index.add %r, %s
++  // CHECK-NEXT: hlcf.return %[[T]] : index
++  hlcf.return %t : index
++}

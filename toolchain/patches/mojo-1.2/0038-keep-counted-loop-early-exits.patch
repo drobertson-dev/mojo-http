@@ -1,0 +1,374 @@
+diff --git a/Mojo/lib/HLCFDialect/HLCFOps.cpp b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFOps.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+@@ -19,6 +19,7 @@
+ #include "Mojo/KGENDialect/KGENUtils.h"
+ #include "Support/Compiler/VerifyUtils.h"
+ #include "mlir/IR/Matchers.h"
++#include <limits>
+ 
+ using namespace M;
+ using namespace M::KGEN;
+@@ -263,11 +264,37 @@
+   if (up != below)
+     return {};
+ 
+-  int64_t r = std::abs(upper - lower);
+-  if (inclusive)
+-    r += 1;
++  // How far the variable is from its bound, and its stride. Neither is
++  // negative here, and each fits 64 bits without a sign whatever the values
++  // are (the bounds of a for-loop that has a count are builtin `index`
++  // constants).
++  uint64_t distance = below ? uint64_t(upper) - uint64_t(lower)
++                            : uint64_t(lower) - uint64_t(upper);
++  uint64_t stride = step.value() > 0 ? uint64_t(step.value())
++                                     : -uint64_t(step.value());
++
++  // One pass for each stride that starts before the bound, and one for the
++  // bound itself when the loop may reach it.
++  uint64_t passes = distance / stride;
++  if (passes == std::numeric_limits<uint64_t>::max())
++    return {};
++  if (inclusive || distance % stride != 0)
++    ++passes;
++  if (passes > uint64_t(std::numeric_limits<int64_t>::max()))
++    return {};
++
++  // That is the count only if the variable does not wrap on the way. After
++  // the last pass it stands `passes` strides from where it started, and the
++  // loop tests that value: if the variable cannot hold it, the value wraps,
++  // the test passes again and the loop goes on. `i <= max`, for the largest
++  // value there is, is such a loop: it never ends by its test.
++  uint64_t room =
++      up ? uint64_t(std::numeric_limits<int64_t>::max()) - uint64_t(lower)
++         : uint64_t(lower) - uint64_t(std::numeric_limits<int64_t>::min());
++  if (passes > room / stride)
++    return {};
+ 
+-  return llvm::divideCeil(r, std::abs(step.value()));
++  return int64_t(passes);
+ }
+ 
+ bool ForOp::isFullUnroll() { return getUnrollLevel().isFull(); }
+diff --git a/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp b/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp
+@@ -727,6 +727,12 @@
+     if (op.getNumResults())
+       return b.notifyMatchFailure(op.getLoc(), "loop has results");
+ 
++    // A body that does not end by yielding to the loop leaves on its first
++    // pass: a return, or a jump out, once the `if` it stood under is folded
++    // away. Erasing the loop would erase that way out.
++    if (!isa<ForYieldOp>(op.getBody().front().getTerminator()))
++      return b.notifyMatchFailure(op.getLoc(), "body leaves the loop");
++
+     constexpr unsigned numToScan = 5;
+     for (auto [idx, op] :
+          llvm::enumerate(op.getBody().front().without_terminator())) {
+diff --git a/Mojo/lib/Transforms/LoopUnrolling.cpp b/Mojo/lib/Transforms/LoopUnrolling.cpp
+--- a/Mojo/lib/Transforms/LoopUnrolling.cpp
++++ b/Mojo/lib/Transforms/LoopUnrolling.cpp
+@@ -175,6 +175,13 @@
+   if (!count)
+     return failure();
+ 
++  // Unrolling lays the passes out one after the other, each handing its
++  // `hlcf.for.yield` to the next. A body that ends otherwise (a return, once
++  // the `if` it stood under is folded away) leaves on its first pass: there
++  // are no passes to lay out, and laying none out would drop that way out.
++  if (!isa<ForYieldOp>(loop.getBody().front().getTerminator()))
++    return failure();
++
+   IRRewriter rewriter{OpBuilder(loop)};
+ 
+   int64_t lowerBound = loop.getLowerBoundAsInt().value();
+diff --git a/Mojo/lib/Transforms/LowerLoops.cpp b/Mojo/lib/Transforms/LowerLoops.cpp
+--- a/Mojo/lib/Transforms/LowerLoops.cpp
++++ b/Mojo/lib/Transforms/LowerLoops.cpp
+@@ -138,18 +138,21 @@
+       body.getArguments().drop_front().take_front(forLoop.getNumResults()),
+       loop.getLabelAttr());
+ 
+-  // ForOp's terminator has to be a ForYieldOp.
+-  auto y = cast<ForYieldOp>(body.getTerminator());
+-  // Turn ForYieldOp to ContinueOp.
+-  rewriter.setInsertionPointAfter(y.getOperation());
++  // A pass that ends by yielding to the for-loop goes round again: turn the
++  // `hlcf.for.yield` into an `hlcf.continue`. A body may end otherwise (a
++  // return, once canonicalization folds the `if` it stood under): it leaves
++  // the loop on its first pass, and that terminator stays as it is.
++  if (auto y = dyn_cast<ForYieldOp>(body.getTerminator())) {
++    rewriter.setInsertionPointAfter(y.getOperation());
+ 
+-  // Create `hlcf.continue` with the reordered operands.
+-  auto cont = HLCF::ContinueOp::create(rewriter, y.getLoc(),
+-                                       y->getResultTypes(), y.getOperands(),
+-                                       /*label=*/StringAttr{});
++    // Create `hlcf.continue` with the reordered operands.
++    auto cont = HLCF::ContinueOp::create(rewriter, y.getLoc(),
++                                         y->getResultTypes(), y.getOperands(),
++                                         /*label=*/StringAttr{});
+ 
+-  // Replace `hlcf.for.yield with `hlcf.continue`.
+-  rewriter.replaceOp(y, cont);
++    // Replace `hlcf.for.yield with `hlcf.continue`.
++    rewriter.replaceOp(y, cont);
++  }
+ 
+   // Replace ForOp's results with LoopOp's
+   forLoop->replaceAllUsesWith(loop.getResults());
+diff --git a/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir b/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
+--- a/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
++++ b/Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir
+@@ -712,6 +712,47 @@
+   hlcf.return
+ }
+ 
++// A body that ends by returning leaves the loop on its first pass. The loop
++// has no result and its other operations have no effect, but it is not a loop
++// without effect: erasing it would erase the return.
++// CHECK-LABEL: @loop_body_returns
++kgen.func @loop_body_returns(%arg0: index, %arg1: index, %arg2: index, %arg3: !kgen.pointer<index>) -> index {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %arg2 slt add]
++  // CHECK: hlcf.return %{{.*}} : index
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return %arg2 : index
++  hlcf.for [%arg0 to %arg1 step %arg2 slt add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %arg2
++    %1 = pop.load %arg3 : !kgen.pointer<index>
++    %2 = index.add %0, %1
++    hlcf.return %2 : index
++  }
++  hlcf.return %arg2 : index
++}
++
++// The same loop as it comes about: a return under an `if` whose condition
++// turns out to be a constant. Folding the `if` makes the return the end of
++// the body, and the loop stays.
++// CHECK-LABEL: @loop_return_under_constant_if
++kgen.func @loop_return_under_constant_if(%arg0: index, %arg1: index, %arg2: index) -> index {
++  // CHECK: hlcf.for [%arg0 to %arg1 step %arg2 slt add]
++  // CHECK-NEXT: [[V:%.*]] = index.add
++  // CHECK-NEXT: hlcf.return [[V]] : index
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return %arg2 : index
++  %t = kgen.param.constant: scalar<bool> = <true>
++  hlcf.for [%arg0 to %arg1 step %arg2 slt add] (%arg4 = %arg0 : index) {
++    %0 = index.add %arg4, %arg2
++    hlcf.if %t {
++      hlcf.return %0 : index
++    } else {
++      hlcf.yield
++    }
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return %arg2 : index
++}
++
+ 
+ // CHECK-LABEL: @if_cond_same
+ kgen.func @if_cond_same(%arg0: !kgen.scalar<bool>) -> !kgen.scalar<bool> {
+diff --git a/Mojo/test/kgen/transforms/loop-unrolling.mlir b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+--- a/Mojo/test/kgen/transforms/loop-unrolling.mlir
++++ b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+@@ -525,3 +525,146 @@
+   } {unrollLevel = #hlcf<unroll_level 2>}
+   hlcf.return %r : index
+ }
++
++// A body that ends by returning leaves the loop on its first pass. There are
++// no passes to lay out, whatever the count of the bounds says.
++// CHECK-LABEL: @body_returns_not_unrolled
++kgen.func @body_returns_not_unrolled() -> index {
++  // CHECK: hlcf.for [%idx0 to %idx3 step %idx1 slt add]
++  // CHECK-NEXT: kgen.call @foo(%arg0)
++  // CHECK-NEXT: hlcf.return %arg0 : index
++  // CHECK-NEXT: }
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return %idx3 : index
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx3 = index.constant 3
++  hlcf.for [%idx0 to %idx3 step %idx1 slt add] (%arg0 = %idx0 : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.return %arg0 : index
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return %idx3 : index
++}
++
++// CHECK-LABEL: @body_returns_not_unrolled_by_factor
++kgen.func @body_returns_not_unrolled_by_factor() -> index {
++  // CHECK: hlcf.for [%idx0 to %idx8 step %idx1 slt add]
++  // CHECK-NEXT: kgen.call @foo(%arg0)
++  // CHECK-NEXT: hlcf.return %arg0 : index
++  // CHECK-NEXT: }
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return %idx8 : index
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx8 = index.constant 8
++  hlcf.for [%idx0 to %idx8 step %idx1 slt add] (%arg0 = %idx0 : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.return %arg0 : index
++  } {unrollLevel = #hlcf<unroll_level 2>}
++  hlcf.return %idx8 : index
++}
++
++// The count of a loop holds only while its variable does not wrap. A loop
++// that goes on while the variable is not above the largest value there is
++// never ends by its test: after the largest value the variable wraps and the
++// test passes again. Its passes are not counted, and it stays a loop.
++// CHECK-LABEL: @up_to_the_largest_value_never_ends
++kgen.func @up_to_the_largest_value_never_ends() {
++  // CHECK: hlcf.for [%idx0 to %idx9223372036854775807 step %idx1 sle add]
++  // CHECK: hlcf.for.yield
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %max = index.constant 9223372036854775807
++  hlcf.for [%idx0 to %max step %idx1 sle add] (%arg0 = %idx0 : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// CHECK-LABEL: @down_to_the_smallest_value_never_ends
++kgen.func @down_to_the_smallest_value_never_ends() {
++  // CHECK: hlcf.for [%idx0 to %idx-9223372036854775808 step %idx1 sge sub]
++  // CHECK: hlcf.for.yield
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %min = index.constant -9223372036854775808
++  hlcf.for [%idx0 to %min step %idx1 sge sub] (%arg0 = %idx0 : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.sub %arg0, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// A stride of two from one below the largest value steps over it: the
++// variable wraps, and the loop goes on.
++// CHECK-LABEL: @stride_steps_over_the_largest_value
++kgen.func @stride_steps_over_the_largest_value() {
++  // CHECK: hlcf.for [%idx9223372036854775806 to %idx9223372036854775807 step %idx2 slt add]
++  // CHECK: hlcf.for.yield
++  %idx2 = index.constant 2
++  %from = index.constant 9223372036854775806
++  %max = index.constant 9223372036854775807
++  hlcf.for [%from to %max step %idx2 slt add] (%arg0 = %from : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx2
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// The same stride from two below lands on the largest value, which is not
++// below itself: one pass.
++// CHECK-LABEL: @stride_lands_on_the_largest_value
++kgen.func @stride_lands_on_the_largest_value() {
++  // CHECK-NOT: hlcf.for
++  // CHECK: kgen.call @foo(%idx9223372036854775805)
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++  %idx2 = index.constant 2
++  %from = index.constant 9223372036854775805
++  %max = index.constant 9223372036854775807
++  hlcf.for [%from to %max step %idx2 slt add] (%arg0 = %from : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx2
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// Up to the value before the largest: two passes, counted without wrapping.
++// CHECK-LABEL: @up_to_just_below_the_largest_value
++kgen.func @up_to_just_below_the_largest_value() {
++  // CHECK-NOT: hlcf.for
++  // CHECK: kgen.call @foo(%idx9223372036854775805)
++  // CHECK-NEXT: kgen.call @foo(%idx9223372036854775806)
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++  %idx1 = index.constant 1
++  %from = index.constant 9223372036854775805
++  %max = index.constant 9223372036854775807
++  hlcf.for [%from to %max step %idx1 slt add] (%arg0 = %from : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// From the smallest value to the largest: more passes than a count can say.
++// CHECK-LABEL: @across_the_whole_range
++kgen.func @across_the_whole_range() {
++  // CHECK: hlcf.for [%idx-9223372036854775808 to %idx9223372036854775807 step %idx1 slt add]
++  // CHECK: hlcf.for.yield
++  %idx1 = index.constant 1
++  %min = index.constant -9223372036854775808
++  %max = index.constant 9223372036854775807
++  hlcf.for [%min to %max step %idx1 slt add] (%arg0 = %min : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level 2>}
++  hlcf.return
++}
+diff --git a/Mojo/test/kgen/transforms/lower-loops.mlir b/Mojo/test/kgen/transforms/lower-loops.mlir
+--- a/Mojo/test/kgen/transforms/lower-loops.mlir
++++ b/Mojo/test/kgen/transforms/lower-loops.mlir
+@@ -205,3 +205,48 @@
+   }
+   hlcf.return
+ }
++
++// A body that ends by returning leaves the loop on its first pass: the test,
++// the body and its return, and nothing that goes round again.
++// CHECK-LABEL: @body_returns
++kgen.func @body_returns(%n: index) -> index {
++  // CHECK:      hlcf.loop (%arg1 = %idx0 : index) {
++  // CHECK-NEXT:   [[V0:%.*]] = index.cmp slt(%arg1, %arg0)
++  // CHECK-NEXT:   [[V0B:%.*]] = pop.cast_from_builtin [[V0]] : i1 to !kgen.scalar<bool>
++  // CHECK-NEXT:   hlcf.if [[V0B]] {
++  // CHECK-NEXT:     hlcf.yield
++  // CHECK-NEXT:   } else {
++  // CHECK-NEXT:     hlcf.break
++  // CHECK-NEXT:   }
++  // CHECK-NEXT:   kgen.call @foo(%arg1) : (index) -> ()
++  // CHECK-NEXT:   hlcf.return %arg1 : index
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return %idx1 : index
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.for [%idx0 to %n step %idx1 slt add] (%arg0 = %idx0 : index) {
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.return %arg0 : index
++  }
++  hlcf.return %idx1 : index
++}
++
++// The same with a result: a loop that makes no pass gives what it was given.
++// CHECK-LABEL: @body_returns_and_loop_has_result
++kgen.func @body_returns_and_loop_has_result(%n: index) -> index {
++  // CHECK:      [[R:%.*]] = hlcf.loop (%arg1 = %idx0 : index, %arg2 = %idx7 : index) -> index {
++  // CHECK:          hlcf.break %arg2 : index
++  // CHECK-NEXT:   }
++  // CHECK-NEXT:   kgen.call @foo(%arg2) : (index) -> ()
++  // CHECK-NEXT:   hlcf.return %arg1 : index
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return [[R]] : index
++  %idx0 = index.constant 0
++  %idx7 = index.constant 7
++  %idx1 = index.constant 1
++  %r = hlcf.for [%idx0 to %n step %idx1 slt add] (%arg0 = %idx0 : index, %arg1 = %idx7 : index) -> index {
++    kgen.call @foo(%arg1) : (index) -> ()
++    hlcf.return %arg0 : index
++  }
++  hlcf.return %r : index
++}

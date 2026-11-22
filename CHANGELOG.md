@@ -84,6 +84,27 @@
   patches and is validated as
   `bootstrap-linux-64-20261122T030535536177Z`; every test of this
   repository passes on it.
+- **The patched toolchain's recipe lives in this repository**
+  (`toolchain/`, `pixi run toolchain-setup`; `toolchain/README.md`). The 46
+  patches, the lock that pins them, the build and freeze steps and every
+  check that validates the result moved here from the lab
+  (mojo-native-http), where the first 34 patches were written. The compiler
+  built from here is byte for byte the one validated there. What changed is
+  what the compiler is validated on: the lab used its own server; here the
+  application gate is this project's suite on the frozen build (every test
+  with both seams, every probe and crasher, and, new, every test under
+  AddressSanitizer on the patched compiler), and the IR scans read this
+  project's servers. The part of the lab that its compiler matrix built and
+  ran (its async runtime, its TCP, HTTP/1.1 and application layers, and the
+  54 tests of them that run as plain programs) is kept as frozen compiler
+  test inputs (`toolchain/fixtures/astra/`, 161 files): it is written in
+  the style only the patched compiler builds. `pixi run test-candidate` now
+  uses the toolchain this checkout selected. Validated from here as
+  `bootstrap-linux-64-20261122T064526729514Z`. (Upstream's 903 tests: Bazel
+  runs a test again when the compiler or the test changes and keeps its
+  result otherwise, and the check now says how many ran; for this unchanged
+  compiler all 903 results were the ones from the run that followed the
+  last patch.)
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already

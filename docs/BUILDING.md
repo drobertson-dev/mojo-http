@@ -141,7 +141,8 @@ mojo build -I build/package/lib/mojo -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcry
 | `pixi run package` | The packages as `.mojoc` files in `build/package/lib/mojo`, and a consumer built against them alone |
 | `pixi run package-conda` | The conda package for this platform in `build/conda`, built by rattler-build and tested; no upload |
 | `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
-| `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with a patched compiler, if one is validated (`COMPILER_LAB=` its checkout); ends PASSED, FAILED or SKIPPED |
+| `pixi run toolchain-setup` | The patched toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
+| `pixi run test-candidate` | The patched build: tests (with the patched toolchain's seam, `SEAM=stock` for the stock one) and probes with the patched compiler this checkout selected (`COMPILER_LAB=` another checkout's, `MOJO_CANDIDATE=` a launcher); ends PASSED, FAILED or SKIPPED |
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
 lanes), building the server under test with AddressSanitizer. Generated
@@ -152,8 +153,10 @@ output goes to the ignored `build/` directory, and lane logs to
 
 One source tree builds with either compiler. The stock Mojo release is the
 default and needs nothing. The patched toolchain (Mojo 1.2 with this
-project's compiler patches) builds the same code with one more include
-path, put first:
+project's compiler patches) is built from its recipe by `pixi run
+toolchain-setup` ([toolchain/README.md](../toolchain/README.md): what it
+needs, how long it takes, what it checks), and builds the same code with one
+more include path, put first:
 
 ```sh
 mojo build -I toolchain/patched -I . app.mojo -o app      # with the patched compiler
@@ -174,8 +177,10 @@ patched copy.
 | A client that leaves while its handler runs | the connection, watching its socket, cancels the handler's task | the socket's guard (`guard_on_hangup`, runtime/io.mojo) cancels the connection's task, which is running the handler |
 | HTTP/2 and HTTP/3 streams, WebSockets | a task per handler | the same |
 
-`pixi run test-candidate` runs the tests and the probes with a patched
-compiler and the patched seam.
+`pixi run test-candidate` runs the tests and the probes with the patched
+compiler and the patched seam. `toolchain/checks/candidate-mojo.py` is that
+compiler for a build by hand: `python3 toolchain/checks/candidate-mojo.py
+build -I toolchain/patched -I . app.mojo -o app`.
 
 ## AddressSanitizer on macOS
 

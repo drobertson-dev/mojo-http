@@ -1,0 +1,36 @@
+--- a/Mojo/lib/Transforms/FrameData.cpp
++++ b/Mojo/lib/Transforms/FrameData.cpp
+@@ -53,24 +53,22 @@
+         existing = constantToStateSpecific.try_emplace(definingOp).first;
+       auto existingClone = existing->second.find(useState);
+       Operation *clonedDefOp;
+-      if (existingClone == existing->second.end()) {
++      // Equal abstract states do not imply that a value can be hoisted across
++      // structured control flow. A loop body and its successor may have the
++      // same state number but different resume entries. Keep rematerialized
++      // addresses in the region of their use so their frame-loaded operands
++      // are available on every path reaching that use.
++      if (existingClone == existing->second.end() ||
++          existingClone->second->getParentRegion() != user->getParentRegion() ||
++          !dominanceInfo.dominates(existingClone->second, user)) {
+         builder.setInsertionPoint(user);
+         clonedDefOp = builder.clone(*definingOp);
+         opToState[clonedDefOp] = useState;
+-        existing->second.insert({useState, clonedDefOp});
++        existing->second[useState] = clonedDefOp;
+         if (clonedDefOp->getNumOperands() > 0)
+           cloneFrameArgsOf(clonedDefOp);
+       } else {
+         clonedDefOp = existingClone->second;
+-        if (!dominanceInfo.dominates(clonedDefOp, user)) {
+-          // We have two uses in the same state where one does not dominate the
+-          // other. This implies that the first instance of the usage is in a
+-          // nested region.
+-          Operation *parent = clonedDefOp->getParentOp();
+-          while (!dominanceInfo.dominates(parent, user))
+-            parent = parent->getParentOp();
+-          clonedDefOp->moveBefore(parent);
+-        }
+       }
+       user->setOperand(index, clonedDefOp->getResult(0));
+     }

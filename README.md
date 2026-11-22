@@ -4,9 +4,10 @@ A native Mojo HTTP server and runtime built around compiler-generated
 coroutines, its own cooperative scheduler, and nonblocking kqueue/epoll I/O.
 Each worker owns its executor and connections.
 
-It runs on the **stock Mojo 1.2.0 release**. The companion `mojo-native-http`
-explores a related runtime together with compiler and standard-library repairs.
-This repository uses source shapes that work with the release compiler.
+It runs on the **stock Mojo 1.2.0 release**, using source shapes that work
+with the release compiler. The same source also builds on a patched Mojo 1.2
+whose recipe is in this repository ([toolchain/](toolchain/README.md): the
+compiler and standard-library fixes, and what validates them).
 
 **Experimental and shared as-is.** Development happens when the author has time
 and interest. There is no maintenance or support commitment. Forks and pull

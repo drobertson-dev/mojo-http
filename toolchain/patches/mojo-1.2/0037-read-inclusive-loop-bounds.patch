@@ -1,0 +1,479 @@
+diff --git a/Mojo/lib/Transforms/RaiseForLoops.cpp b/Mojo/lib/Transforms/RaiseForLoops.cpp
+--- a/Mojo/lib/Transforms/RaiseForLoops.cpp
++++ b/Mojo/lib/Transforms/RaiseForLoops.cpp
+@@ -202,6 +202,59 @@
+   SmallVector<mlir::index::IndexCmpPredicate> predicateTypes;
+ };
+ 
++/// The test of a for-loop for a compare that says the loop goes on, if it is
++/// one of the four a for-loop has: below, not above, above, not below, of
++/// signed values.
++static std::optional<HLCF::ForLoopBoundCmpPredicate>
++boundCmpPred(mlir::index::IndexCmpPredicate pred) {
++  switch (pred) {
++  case mlir::index::IndexCmpPredicate::SLT:
++    return HLCF::ForLoopBoundCmpPredicate::SLT;
++  case mlir::index::IndexCmpPredicate::SLE:
++    return HLCF::ForLoopBoundCmpPredicate::SLE;
++  case mlir::index::IndexCmpPredicate::SGT:
++    return HLCF::ForLoopBoundCmpPredicate::SGT;
++  case mlir::index::IndexCmpPredicate::SGE:
++    return HLCF::ForLoopBoundCmpPredicate::SGE;
++  default:
++    return std::nullopt;
++  }
++}
++
++/// The same for a `pop.cmp`, whose operands the caller knows to be signed.
++static std::optional<HLCF::ForLoopBoundCmpPredicate>
++boundCmpPred(KGEN::CmpPredicate pred) {
++  switch (pred) {
++  case KGEN::CmpPredicate::LT:
++    return HLCF::ForLoopBoundCmpPredicate::SLT;
++  case KGEN::CmpPredicate::LE:
++    return HLCF::ForLoopBoundCmpPredicate::SLE;
++  case KGEN::CmpPredicate::GT:
++    return HLCF::ForLoopBoundCmpPredicate::SGT;
++  case KGEN::CmpPredicate::GE:
++    return HLCF::ForLoopBoundCmpPredicate::SGE;
++  default:
++    return std::nullopt;
++  }
++}
++
++/// The test that says the same with its operands exchanged: `a < b` is
++/// `b > a`, and `a <= b` is `b >= a`.
++static HLCF::ForLoopBoundCmpPredicate
++swapCmpPred(HLCF::ForLoopBoundCmpPredicate pred) {
++  switch (pred) {
++  case HLCF::ForLoopBoundCmpPredicate::SLT:
++    return HLCF::ForLoopBoundCmpPredicate::SGT;
++  case HLCF::ForLoopBoundCmpPredicate::SGT:
++    return HLCF::ForLoopBoundCmpPredicate::SLT;
++  case HLCF::ForLoopBoundCmpPredicate::SLE:
++    return HLCF::ForLoopBoundCmpPredicate::SGE;
++  case HLCF::ForLoopBoundCmpPredicate::SGE:
++    return HLCF::ForLoopBoundCmpPredicate::SLE;
++  }
++  llvm_unreachable("invalid cmp predicate");
++}
++
+ static HLCF::ForLoopBoundCmpPredicate
+ invertCmpPred(HLCF::ForLoopBoundCmpPredicate pred) {
+   switch (pred) {
+@@ -724,7 +777,9 @@
+   std::optional<int64_t> inductionVarArgNumber;
+ 
+   CmpOpMatcher matcher({mlir::index::IndexCmpPredicate::SLT,
+-                        mlir::index::IndexCmpPredicate::SGT});
++                        mlir::index::IndexCmpPredicate::SLE,
++                        mlir::index::IndexCmpPredicate::SGT,
++                        mlir::index::IndexCmpPredicate::SGE});
+   HLCF::ForLoopBoundCmpPredicate cmpPredicate;
+   HLCF::ForLoopIndVarCompute indVarCompute;
+ 
+@@ -733,9 +788,7 @@
+   if (matcher.match(ifCond.getDefiningOp())) {
+     mlir::index::CmpOp cmp = matcher.cmpOp;
+ 
+-    cmpPredicate = cmp.getPred() == mlir::index::IndexCmpPredicate::SLT
+-                       ? HLCF::ForLoopBoundCmpPredicate::SLT
+-                       : HLCF::ForLoopBoundCmpPredicate::SGT;
++    cmpPredicate = *boundCmpPred(cmp.getPred());
+ 
+     // The operand who is a block argument is the induction variable, and its
+     // initial value is the start value of the loop; the other operand (if a
+@@ -752,14 +805,13 @@
+       end = start;
+       start = getValueAtLoopEntry(cmp.getRhs(), inductionVarArgNumber, loop,
+                                   domInfo);
+-      cmpPredicate = cmp.getPred() == mlir::index::IndexCmpPredicate::SLT
+-                         ? HLCF::ForLoopBoundCmpPredicate::SGT
+-                         : HLCF::ForLoopBoundCmpPredicate::SLT;
++      cmpPredicate = swapCmpPred(cmpPredicate);
+     }
+   } else if (auto cmp =
+                  dyn_cast_if_present<POP::CmpOp>(ifCond.getDefiningOp())) {
+-    KGEN::CmpPredicate pred = cmp.getPred();
+-    if (pred != KGEN::CmpPredicate::LT && pred != KGEN::CmpPredicate::GT)
++    std::optional<HLCF::ForLoopBoundCmpPredicate> bound =
++        boundCmpPred(cmp.getPred());
++    if (!bound)
+       return {};
+     auto simdTy = dyn_cast<SIMDType>(cmp.getLhs().getType());
+     auto dtype = simdTy ? simdTy.getResolvedDType() : std::nullopt;
+@@ -768,9 +820,7 @@
+     // pattern-matches `index`-ops.
+     if (!dtype || !dtype->isSInt())
+       return {};
+-    cmpPredicate = pred == KGEN::CmpPredicate::LT
+-                       ? HLCF::ForLoopBoundCmpPredicate::SLT
+-                       : HLCF::ForLoopBoundCmpPredicate::SGT;
++    cmpPredicate = *bound;
+ 
+     start =
+         getValueAtLoopEntry(cmp.getLhs(), inductionVarArgNumber, loop, domInfo);
+@@ -780,9 +830,7 @@
+       end = start;
+       start = getValueAtLoopEntry(cmp.getRhs(), inductionVarArgNumber, loop,
+                                   domInfo);
+-      cmpPredicate = pred == KGEN::CmpPredicate::LT
+-                         ? HLCF::ForLoopBoundCmpPredicate::SGT
+-                         : HLCF::ForLoopBoundCmpPredicate::SLT;
++      cmpPredicate = swapCmpPred(cmpPredicate);
+     }
+   }
+ 
+diff --git a/Mojo/test/kgen/transforms/raise-for-loops.mlir b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+--- a/Mojo/test/kgen/transforms/raise-for-loops.mlir
++++ b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+@@ -2644,3 +2644,349 @@
+   }
+   hlcf.return %r : !kgen.scalar<index>
+ }
++
++// -----
++
++// COM: An exit test may be `>=` or `<=`: the for-loop has those tests too. The
++// loop leaves when the counter is not below the bound, so it goes on while it
++// is below.
++// CHECK-LABEL: @exit_test_sge_break_in_then
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx1 slt add] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sge_break_in_then(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sge(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.break
++    } else {
++      hlcf.yield
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The loop goes on while the counter is not above the bound.
++// CHECK-LABEL: @exit_test_sle_goes_on
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx2 sle add] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sle_goes_on(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sle(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx2
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: Counting down while the counter is not below the bound.
++// CHECK-LABEL: @exit_test_sge_goes_on_counting_down
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx1 sge sub] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sge_goes_on_counting_down(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sge(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.sub %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: Counting down, the loop leaves when the counter is not above the bound:
++// it goes on while it is above.
++// CHECK-LABEL: @exit_test_sle_break_in_then_counting_down
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx2 sgt sub] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sle_break_in_then_counting_down(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sle(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.break
++    } else {
++      hlcf.yield
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.sub %i, %idx2
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The bound stands first in the test: `n >= i` is `i <= n`.
++// CHECK-LABEL: @exit_test_sge_bound_first
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx1 sle add] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sge_bound_first(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sge(%n, %i)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The bound first and the break in the `then` branch: the loop leaves
++// when `n <= i`, so it goes on while `i < n`.
++// CHECK-LABEL: @exit_test_sle_bound_first_break_in_then
++// CHECK: hlcf.for [%arg0 to %arg1 step %idx1 slt add] (%arg2 = %arg0 : index) {
++kgen.func @exit_test_sle_bound_first_break_in_then(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp sle(%n, %i)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.break
++    } else {
++      hlcf.yield
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The loop returns its counter: the first value not below the bound.
++// CHECK-LABEL: @exit_test_sge_returns_counter
++// CHECK: [[R:%.*]] = hlcf.for [%arg0 to %arg1 step %idx2 slt add] (%arg2 = %arg0 : index, %arg3 = %arg0 : index) -> index {
++// CHECK: hlcf.for.yield [induction_var ([[NEXT:%.*]] : index)] [retvals ([[NEXT]] : index)] [iterargs ()]
++// CHECK: hlcf.return [[R]]
++kgen.func @exit_test_sge_returns_counter(%lo: index, %n: index) -> index {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  %r = hlcf.loop (%i = %lo : index) -> index {
++    %0 = index.cmp sge(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.break %i : index
++    } else {
++      hlcf.yield
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx2
++    hlcf.continue %1 : index
++  }
++  hlcf.return %r : index
++}
++
++// -----
++
++// COM: The same tests on a signed scalar.
++// CHECK-LABEL: @pop_cmp_le_si64
++// CHECK: hlcf.for [%arg0 to %arg1 step {{.*}} : !kgen.scalar<si64> sle add] (%arg2 = %arg0 : !kgen.scalar<si64>) {
++kgen.func @pop_cmp_le_si64(%lo: !kgen.scalar<si64>, %n: !kgen.scalar<si64>) {
++  %one = kgen.param.constant: scalar<si64> = <1>
++  hlcf.loop (%i = %lo : !kgen.scalar<si64>) {
++    %cmp = pop.cmp le(%i, %n) : <1, si64>
++    hlcf.if %cmp {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @use(%i) : (!kgen.scalar<si64>) -> ()
++    %next = pop.add %i, %one : !kgen.scalar<si64>
++    hlcf.continue %next : !kgen.scalar<si64>
++  }
++  hlcf.return
++}
++
++// -----
++
++// CHECK-LABEL: @pop_cmp_ge_si64_countdown
++// CHECK: hlcf.for [%arg0 to %arg1 step {{.*}} : !kgen.scalar<si64> sge sub] (%arg2 = %arg0 : !kgen.scalar<si64>) {
++kgen.func @pop_cmp_ge_si64_countdown(%lo: !kgen.scalar<si64>, %n: !kgen.scalar<si64>) {
++  %one = kgen.param.constant: scalar<si64> = <1>
++  hlcf.loop (%i = %lo : !kgen.scalar<si64>) {
++    %cmp = pop.cmp ge(%i, %n) : <1, si64>
++    hlcf.if %cmp {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @use(%i) : (!kgen.scalar<si64>) -> ()
++    %next = pop.sub %i, %one : !kgen.scalar<si64>
++    hlcf.continue %next : !kgen.scalar<si64>
++  }
++  hlcf.return
++}
++
++// -----
++
++// CHECK-LABEL: @pop_cmp_ge_index_break_in_then
++// CHECK: hlcf.for [%arg0 to %arg1 step {{.*}} : !kgen.scalar<index> slt add] (%arg2 = %arg0 : !kgen.scalar<index>) {
++kgen.func @pop_cmp_ge_index_break_in_then(%lo: !kgen.scalar<index>, %n: !kgen.scalar<index>) {
++  %one = kgen.param.constant: scalar<index> = <1>
++  hlcf.loop (%i = %lo : !kgen.scalar<index>) {
++    %cmp = pop.cmp ge(%i, %n) : <1, index>
++    hlcf.if %cmp {
++      hlcf.break
++    } else {
++      hlcf.yield
++    }
++    kgen.call @use(%i) : (!kgen.scalar<index>) -> ()
++    %next = pop.add %i, %one : !kgen.scalar<index>
++    hlcf.continue %next : !kgen.scalar<index>
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: `n <= i` is `i >= n`.
++// CHECK-LABEL: @pop_cmp_le_si64_bound_first
++// CHECK: hlcf.for [%arg0 to %arg1 step {{.*}} : !kgen.scalar<si64> sge sub] (%arg2 = %arg0 : !kgen.scalar<si64>) {
++kgen.func @pop_cmp_le_si64_bound_first(%lo: !kgen.scalar<si64>, %n: !kgen.scalar<si64>) {
++  %one = kgen.param.constant: scalar<si64> = <1>
++  hlcf.loop (%i = %lo : !kgen.scalar<si64>) {
++    %cmp = pop.cmp le(%n, %i) : <1, si64>
++    hlcf.if %cmp {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @use(%i) : (!kgen.scalar<si64>) -> ()
++    %next = pop.sub %i, %one : !kgen.scalar<si64>
++    hlcf.continue %next : !kgen.scalar<si64>
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The for-loop's tests are of signed values. An unsigned counter, or an
++// unsigned test, is left as it is.
++// CHECK-LABEL: @pop_cmp_le_ui64_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @pop_cmp_le_ui64_no_raise(%lo: !kgen.scalar<ui64>, %n: !kgen.scalar<ui64>) {
++  %one = kgen.param.constant: scalar<ui64> = <1>
++  hlcf.loop (%i = %lo : !kgen.scalar<ui64>) {
++    %cmp = pop.cmp le(%i, %n) : <1, ui64>
++    hlcf.if %cmp {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @use(%i) : (!kgen.scalar<ui64>) -> ()
++    %next = pop.add %i, %one : !kgen.scalar<ui64>
++    hlcf.continue %next : !kgen.scalar<ui64>
++  }
++  hlcf.return
++}
++
++// -----
++
++// CHECK-LABEL: @exit_test_ule_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @exit_test_ule_no_raise(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp ule(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: "Until the counter equals the bound" is not a test a for-loop has: a
++// counter that starts past the bound, or steps over it, goes on.
++// CHECK-LABEL: @exit_test_ne_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @exit_test_ne_no_raise(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    %0 = index.cmp ne(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: Whatever the test, an effect before it keeps the loop as it is.
++// CHECK-LABEL: @effect_before_sge_exit_test_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: kgen.call @bar
++kgen.func @effect_before_sge_exit_test_no_raise(%lo: index, %n: index) {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  hlcf.loop (%i = %lo : index) {
++    kgen.call @bar(%i) : (index) -> ()
++    %0 = index.cmp sge(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.break
++    } else {
++      hlcf.yield
++    }
++    kgen.call @foo(%i) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}

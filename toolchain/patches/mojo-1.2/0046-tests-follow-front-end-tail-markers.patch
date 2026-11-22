@@ -1,0 +1,42 @@
+diff --git a/Mojo/test/mojo-integration/extension_composite.mojo b/Mojo/test/mojo-integration/extension_composite.mojo
+--- a/Mojo/test/mojo-integration/extension_composite.mojo
++++ b/Mojo/test/mojo-integration/extension_composite.mojo
+@@ -26,5 +26,5 @@
+ 
+ # CHECK-LABEL: kgen.generator @"extension_composite::test
+ def test(var s: MyStruct):
+-    # CHECK: kgen.call tail @"extension_composite::use_trait
++    # CHECK: kgen.call @"extension_composite::use_trait
+     use_trait(s^)
+diff --git a/Mojo/test/mojo-integration/generic_traits.mojo b/Mojo/test/mojo-integration/generic_traits.mojo
+--- a/Mojo/test/mojo-integration/generic_traits.mojo
++++ b/Mojo/test/mojo-integration/generic_traits.mojo
+@@ -96,14 +96,14 @@
+ def take_father[T: Father](value: T):
+     # CHECK: kgen.call {{.*}}Son::baz
+     value.baz()
+-    # CHECK: kgen.call tail [[TAKE_GRAND_FATHER]]
++    # CHECK: kgen.call [[TAKE_GRAND_FATHER]]
+     take_grand_father(value)
+ 
+ 
+ # CHECK: kgen.func export @like_father_like
+ @export
+ def like_father_like(value: Son) abi("Mojo"):
+-    # CHECK: kgen.call tail [[TAKE_FATHER]]
++    # CHECK: kgen.call [[TAKE_FATHER]]
+     take_father(value)
+ 
+ 
+diff --git a/Mojo/test/mojo-integration/moco_4146.mojo b/Mojo/test/mojo-integration/moco_4146.mojo
+--- a/Mojo/test/mojo-integration/moco_4146.mojo
++++ b/Mojo/test/mojo-integration/moco_4146.mojo
+@@ -63,7 +63,7 @@
+ # CHECK-LABEL: kgen.generator @"moco_4146::go
+ def go[K: Kernel, o: MutOrigin](alg: K, c: Tile[.float32, o]):
+     # Make sure that we fold the type `Tile[DType.float32, o]` used in the indirect call to `!kgen.pointer<none>` correctly.
+-    # CHECK: kgen.call_param tail[(!kgen.pointer<K> imm_mem, !kgen.pointer<none>)
++    # CHECK: kgen.call_param[(!kgen.pointer<K> imm_mem, !kgen.pointer<none>)
+     alg.run(c)
+ 
+ 

@@ -1,0 +1,100 @@
+diff --git a/Mojo/lib/LowerLIT/CheckLifetimes.cpp b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -743,6 +743,10 @@
+   // Initialize a parameter evaluator. We need to compute the resolved field
+   // types to recursively compute the number of fields.
+   ParameterEvaluator evaluator;
++  // Associated types need their concrete conformance witnesses as well as
++  // parameter substitution. Otherwise T.Out is counted as one opaque bit
++  // even when a field access has already resolved it to a multi-field struct.
++  evaluator.setEvaluationContext(getEvaluationContext());
+   for (auto [decl, value] :
+        llvm::zip(decl.getInputParams(), structType.getParamValues()))
+     evaluator.setDeclBinding(decl, value);
+@@ -790,6 +794,7 @@
+   LIT::StructDeclOp decl = getStructInfoForType(declRef).decl;
+ 
+   ParameterEvaluator evaluator(decl.getInputParams(), declRef.getParamValues());
++  evaluator.setEvaluationContext(getEvaluationContext());
+   // Scan to find the field that contains this.
+   unsigned startFieldIdx = 0;
+   for (auto field : decl.getFieldDecls()) {
+@@ -1401,7 +1406,8 @@
+ 
+     // Refine the ValueRef and type.
+     return {valueRef.getSubfield(fieldOffset, numFieldBits),
+-            fieldDecl.getType()};
++            fieldDecl.getReboundType(
++                containerType, getTypeDeclInfo().getEvaluationContext())};
+   }
+ 
+   // If this is an interior origin like `a.field["name"]`, then the interior
+@@ -2258,7 +2264,8 @@
+         typeDeclInfo.getFieldContaining(declRefType, firstInvalidOffset);
+     firstInvalidOffset -= fieldBitOffset;
+     nextValidOffset -= fieldBitOffset;
+-    type = fieldDecl.getReboundType(declRefType);
++    type = fieldDecl.getReboundType(declRefType,
++                                   typeDeclInfo.getEvaluationContext());
+     diag << "." << fieldDecl.getName();
+   }
+ 
+@@ -2267,7 +2274,8 @@
+     auto declRefType = sugarCast<LIT::StructType>(type);
+     auto [fieldDecl, startBit, numBits] =
+         typeDeclInfo.getFieldContaining(declRefType, 0);
+-    type = fieldDecl.getReboundType(declRefType);
++    type = fieldDecl.getReboundType(declRefType,
++                                   typeDeclInfo.getEvaluationContext());
+     diag << "." << fieldDecl.getName();
+   }
+ 
+@@ -3641,6 +3649,8 @@
+ 
+   // Initialize an evaluator so that we can resolve the field types.
+   ParameterEvaluator evaluator;
++  evaluator.setEvaluationContext(
++      valueSet.getTypeDeclInfo().getEvaluationContext());
+   for (auto [decl, value] :
+        llvm::zip(structDecl.getParams(), valueType.getParamValues()))
+     evaluator.setDeclBinding(decl, value);
+@@ -3649,7 +3659,11 @@
+ 
+   unsigned nextBit = 0;
+   for (StructFieldOp field : structDecl.getFieldDecls()) {
+-    auto fieldVal = RefStructGEROp::create(builder, value, field);
++    auto fieldRefType = RefStructGEROp::getFieldType(
++        cast<RefType>(value.getType()), field,
++        valueSet.getTypeDeclInfo().getEvaluationContext());
++    auto fieldVal = RefStructGEROp::create(builder, fieldRefType,
++                                         field.getNameAttr(), value);
+     unsigned numBits = valueSet.getTypeDeclInfo().getNumFieldsInType(
+         evaluator.getReboundType(field.getType()));
+     destroyValueIfNeeded(fieldVal, valueRef.getSubfield(nextBit, numBits),
+@@ -5299,7 +5313,8 @@
+     // struct Pair[T: Movable](Movable):
+     //    var first: T
+     // ```
+-    Type fieldType = field.getReboundType(valueDRType);
++    Type fieldType = field.getReboundType(
++        valueDRType, valueSet.getTypeDeclInfo().getEvaluationContext());
+     unsigned numBits = valueSet.getTypeDeclInfo().getNumFieldsInType(fieldType);
+     // If this field has consumed bits, and if has trivial type, force it
+     // back to being non-consumed.  This can allow the proper correctness
+@@ -5450,8 +5465,13 @@
+     use = adjustedUse;
+ 
+     // Drill into the right field.
+-    for (StructFieldOp subfield : accessPath)
+-      value = RefStructGEROp::create(dtorInserter.builder, value, subfield);
++    for (StructFieldOp subfield : accessPath) {
++      auto fieldRefType = RefStructGEROp::getFieldType(
++          cast<RefType>(value.getType()), subfield,
++          valueSet.getTypeDeclInfo().getEvaluationContext());
++      value = RefStructGEROp::create(dtorInserter.builder, fieldRefType,
++                                    subfield.getNameAttr(), value);
++    }
+   }
+ 
+   // If this is a store to a subfield of a non-trivial value being destroyed,

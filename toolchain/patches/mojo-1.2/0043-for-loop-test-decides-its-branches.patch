@@ -1,0 +1,141 @@
+diff --git a/Mojo/lib/HLCFDialect/HLCFOps.cpp b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFOps.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+@@ -123,6 +123,23 @@
+ // ForOp
+ //===----------------------------------------------------------------------===//
+ 
++/// Whether the test of a for-loop holds for a value of its variable: the
++/// loop makes a pass for that value, whichever way it steps.
++static bool forTestHolds(ForLoopBoundCmpPredicate pred, int64_t value,
++                         int64_t bound) {
++  switch (pred) {
++  case ForLoopBoundCmpPredicate::SLT:
++    return value < bound;
++  case ForLoopBoundCmpPredicate::SLE:
++    return value <= bound;
++  case ForLoopBoundCmpPredicate::SGT:
++    return value > bound;
++  case ForLoopBoundCmpPredicate::SGE:
++    return value >= bound;
++  }
++  llvm_unreachable("unknown for-loop test");
++}
++
+ LogicalResult ForOp::verify() {
+   // Lower bound, upper bound, and step must all have the same type.
+   Type boundsType = getLowerBound().getType();
+@@ -163,18 +180,19 @@
+                             SmallVectorImpl<ControlFlowTarget> &targets) {
+   assert(operands.size() == getNumOperands());
+ 
+-  auto iter = dyn_cast_if_present<IntegerAttr>(operands.back());
+-  std::optional<int64_t> upperBound = getUpperBoundAsInt();
+-  std::optional<int64_t> step = getStepAsInt();
++  // The variable's first value is the first of the iteration arguments, and
++  // the bound it is tested against is the loop's second operand.
++  auto iter = dyn_cast_if_present<IntegerAttr>(
++      operands[getIterArgs().getBeginOperandIndex()]);
++  auto upperBound = dyn_cast_if_present<IntegerAttr>(operands[1]);
+ 
+-  if (!iter || !upperBound || !step) {
++  if (!iter || !upperBound) {
+     targets.emplace_back(0, getIterArgs());
+     targets.emplace_back(std::nullopt, getResults());
+     return;
+   }
+ 
+-  if ((step.value() > 0 && iter.getInt() < upperBound.value()) ||
+-      (step.value() < 0 && iter.getInt() > upperBound.value())) {
++  if (forTestHolds(getCmpPredicateType(), iter.getInt(), upperBound.getInt())) {
+     // for-loop continues.
+     targets.emplace_back(0, getIterArgs());
+   } else {
+@@ -250,9 +268,7 @@
+   int64_t upper = upperBound.value();
+   // The test comes first. A loop whose first test fails makes no pass,
+   // whichever way it steps.
+-  bool firstPass = below ? (inclusive ? lower <= upper : lower < upper)
+-                         : (inclusive ? lower >= upper : lower > upper);
+-  if (!firstPass)
++  if (!forTestHolds(pred, lower, upper))
+     return 0;
+ 
+   // The variable goes up when a positive step is added or a negative one is
+@@ -580,8 +596,7 @@
+   auto iter = dyn_cast_or_null<IntegerAttr>(operands.front());
+ 
+   std::optional<int64_t> upperBound = forLoop.getUpperBoundAsInt();
+-  std::optional<int64_t> step = forLoop.getStepAsInt();
+-  if (!iter || !upperBound || !step) {
++  if (!iter || !upperBound) {
+     // Branch to the beginning of the body region.
+     targets.emplace_back(0, getOperands());
+     // Though `hlcf.for.yield` can exit when iter count meets upperbound.
+@@ -589,22 +604,11 @@
+     return;
+   }
+ 
+-  ForLoopBoundCmpPredicate pred = forLoop.getCmpPredicateType();
+-  ForLoopIndVarCompute opType = forLoop.getIndVarComputeType();
+-
+-  bool continueFor = (step.value() > 0 && iter.getInt() < upperBound.value() &&
+-                      opType == ForLoopIndVarCompute::ADD) ||
+-                     (step.value() < 0 && iter.getInt() > upperBound.value() &&
+-                      opType == ForLoopIndVarCompute::ADD) ||
+-                     (step.value() < 0 && iter.getInt() < upperBound.value() &&
+-                      opType == ForLoopIndVarCompute::SUB) ||
+-                     (step.value() > 0 && iter.getInt() > upperBound.value() &&
+-                      opType == ForLoopIndVarCompute::SUB);
+-
+-  continueFor |= (iter.getInt() == upperBound.value() &&
+-                  pred == ForLoopBoundCmpPredicate::SGE) ||
+-                 (iter.getInt() == upperBound.value() &&
+-                  pred == ForLoopBoundCmpPredicate::SLE);
++  // The loop goes on while its own test holds for the variable's next value.
++  // The way the variable steps does not decide it: a variable that steps away
++  // from its bound keeps passing the test.
++  bool continueFor = forTestHolds(forLoop.getCmpPredicateType(), iter.getInt(),
++                                  upperBound.value());
+ 
+   if (continueFor) {
+     // Branch to the beginning of the body region if continues.
+diff --git a/Mojo/test/kgen/transforms/sccp.mlir b/Mojo/test/kgen/transforms/sccp.mlir
+--- a/Mojo/test/kgen/transforms/sccp.mlir
++++ b/Mojo/test/kgen/transforms/sccp.mlir
+@@ -970,3 +970,35 @@
+   // CHECK: hlcf.return %{{.*}} : !kgen.scalar<index>
+   hlcf.return %t : !kgen.scalar<index>
+ }
++
++// The test of a for-loop decides whether it makes another pass, not the way
++// its variable steps. This one counts up while its variable is above zero:
++// it goes on until the variable wraps, and its result is not the value
++// after one pass.
++// CHECK-LABEL: kgen.func @for_steps_away_from_its_bound
++kgen.func @for_steps_away_from_its_bound() -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  // CHECK: %[[R:.*]] = hlcf.for [%idx1 to %idx0 step %idx1 sgt add]
++  %r = hlcf.for [%idx1 to %idx0 step %idx1 sgt add] (%i = %idx1 : index, %a = %idx1 : index) -> index {
++    %0 = index.add %i, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%0 : index)] [iterargs ()]
++  }
++  // CHECK: hlcf.return %[[R]] : index
++  hlcf.return %r : index
++}
++
++// A loop that steps toward its bound and may reach it: three passes.
++// CHECK-LABEL: kgen.func @for_reaches_its_bound
++kgen.func @for_reaches_its_bound() -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  %r = hlcf.for [%idx0 to %idx2 step %idx1 sle add] (%i = %idx0 : index, %a = %idx0 : index) -> index {
++    %0 = index.add %i, %idx1
++    %1 = index.add %a, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  }
++  // CHECK: hlcf.return %idx3 : index
++  hlcf.return %r : index
++}

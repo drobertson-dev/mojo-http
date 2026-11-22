@@ -1,0 +1,72 @@
+--- a/Mojo/lib/Transforms/FrameData.h
++++ b/Mojo/lib/Transforms/FrameData.h
+@@ -69,6 +69,8 @@
+   DenseMap<Value, unsigned> valueToIndexInFrame;
+   DenseMap<Operation *, unsigned> operationToIndexInFrame;
+   DenseMap<Operation *, int> opToState;
++  /// Resume destinations in the complete function, before hot-ramp slicing.
++  DenseMap<Operation *, int> suspensionIds;
+   SmallVector<Operation *> virtualBlocksFirstState;
+   SmallVector<ArgInFrame> argsInFrame;
+   /// A suspend op 'S' is in this data structure if it is possible to reach 'S'
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -448,6 +448,9 @@
+       Operation *clone = builder.cloneWithoutRegions(*operation, mapping);
+       mapping.map(operation, clone);
+       frameData.opToState[clone] = originalFrameData->opToState[operation];
++      if (isa<SuspendOp>(operation))
++        frameData.suspensionIds[clone] =
++            originalFrameData->suspensionIds.at(operation);
+       for (auto [result, image] :
+            llvm::zip(operation->getResults(), clone->getResults())) {
+         auto indexMaybe = originalFrameData->valueToIndexInFrame.find(result);
+@@ -707,7 +710,9 @@
+   // Given (args:A) -> B, create (callback:(P) -> (), closure: P, args:A) -> B
+   Value errorValue;
+   Value memoryResultValue;
++  DenseMap<Operation *, int> rampSuspensionIds;
+   if (takeOriginal) {
++    rampSuspensionIds = coTypes.getFrameData()->suspensionIds;
+     takeSlicedFirstStateFrom(hotRamp, original);
+     std::tie(errorValue, memoryResultValue) = getErrorAndMemoryValues(hotRamp);
+     insertFrameLoadsStores(hotRamp, coTypes, errorValue, memoryResultValue,
+@@ -716,6 +721,7 @@
+   } else {
+     FrameData rampFrameData(
+         cloneFrameAndFirstStateTo(hotRamp, original, coTypes.getFrameData()));
++    rampSuspensionIds = rampFrameData.suspensionIds;
+     COTypes rampCoTypes(builder.getContext(), std::move(rampFrameData),
+                         coTypes.getPromiseType());
+     std::tie(errorValue, memoryResultValue) = getErrorAndMemoryValues(hotRamp);
+@@ -778,7 +784,6 @@
+   // Return the continuation.
+   Value bitcast = PointerBitcastOp::create(
+       builder, PointerType::get(coTypes.getHeaderType()), continuation);
+-  int susId = 0;
+   hotRamp.walk([&](Operation *op) {
+     if (auto returnOp = dyn_cast<ReturnOp>(op)) {
+       returnOp->insertOperands(0, bitcast);
+@@ -786,7 +791,8 @@
+       // Insert state change
+       builder.setInsertionPoint(suspend);
+       Value newState =
+-          ParamConstantOp::create(builder, builder.getI32IntegerAttr(++susId));
++          ParamConstantOp::create(
++              builder, builder.getI32IntegerAttr(rampSuspensionIds.at(op)));
+       Value stateSlot = StructGEPOp::create(builder, continuation, State);
+       StoreOp::create(builder, newState, stateSlot);
+ 
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -110,6 +110,10 @@
+   auto &argsInFrame = frameData.argsInFrame;
+   auto &firstSuspends = frameData.firstSuspends;
+ 
++  int suspensionId = 0;
++  originalFunction.walk([&](SuspendOp suspend) {
++    frameData.suspensionIds[suspend] = ++suspensionId;
++  });
+   // Calculate Control Flow Graph.
+   // We need to know the predecessors of each region so that
+   // we don't process a region until all its predecessors have

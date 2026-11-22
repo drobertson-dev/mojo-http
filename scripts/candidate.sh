@@ -7,9 +7,11 @@
 #   pixi run test-candidate [FILTER]
 #   MOJO_CANDIDATE=/path/to/mojo-launcher pixi run test-candidate
 #
-# Default: the validated source build in sibling ../mojo-native-http
-# (override with COMPILER_LAB=path). The historical ../http-mojo checkout is
-# a fallback. This lane checks the frozen compiler, runtime libraries
+# Default: the toolchain this checkout built and validated itself
+# (`pixi run toolchain-setup`, toolchain/README.md: build/toolchain/selected.json).
+# COMPILER_LAB=path names another checkout's; without either, a sibling
+# ../mojo-native-http or ../http-mojo (the lab the recipe came from) is used
+# if it is there. This lane checks the frozen compiler, runtime libraries
 # and stdlib against the selected manifest before and after
 # the run, and holds a shared lock on the lock file the manifest names
 # (`lock_file`: the frozen snapshot's use.lock since the lab's M3; older
@@ -19,6 +21,8 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -n "${COMPILER_LAB:-}" ]; then
     LAB=$COMPILER_LAB
+elif [ -f "$ROOT/build/toolchain/selected.json" ]; then
+    LAB=$ROOT
 elif [ -d "$ROOT/../mojo-native-http" ]; then
     LAB=$(cd "$ROOT/../mojo-native-http" && pwd)
 else

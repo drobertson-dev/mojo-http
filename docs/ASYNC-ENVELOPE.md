@@ -37,8 +37,9 @@ p08, p14, p17, p23, p25 to p27). An application that writes only synchronous han
 `mojo_http.api` routes with a plain `def handle`, never meets rules 1 to
 7 at all.
 
-The patched compiler in mojo-native-http fixes most of these defects (the
-status sections below say which); this repository doesn't depend on it.
+The patched toolchain ([toolchain/](../toolchain/README.md)) fixes most of
+these defects (the status sections below say which); the default build
+doesn't depend on it.
 
 **Three toolchains, the same probes and tests (17 November 2026).** The stock
 release is this project's default; the patched 1.2 is a second build of the

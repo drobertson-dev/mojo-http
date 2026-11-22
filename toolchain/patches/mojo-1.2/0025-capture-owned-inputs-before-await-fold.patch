@@ -1,0 +1,21 @@
+diff --git a/Mojo/lib/CODialect/COOps.cpp b/Mojo/lib/CODialect/COOps.cpp
+--- a/Mojo/lib/CODialect/COOps.cpp
++++ b/Mojo/lib/CODialect/COOps.cpp
+@@ -264,6 +264,17 @@
+     b.eraseOp(execute);
+     return success();
+   } else if (auto invoke = op.getCoroutine().getDefiningOp<InvokeOp>()) {
++    // Owned memory is consumed at coroutine creation, not at the later await.
++    // Sinking the invocation can cross the source storage's lifetime.end.
++    // Wait for LowerArgConventions to snapshot owned inputs into SSA values
++    // at the original invocation; the fold is safe after that transfer.
++    auto signature = invoke.getCalleeType().getBody();
++    if (llvm::any_of(signature.getArgConventions(), [](ArgConvention conv) {
++          return conv == ArgConvention::OwnedMem ||
++                 conv == ArgConvention::DeinitMem;
++        }))
++      return b.notifyMatchFailure(op.getLoc(),
++                                  "owned memory has not been captured yet");
+     if (!invoke.getCoroutine().hasOneUse())
+       return b.notifyMatchFailure(op.getLoc(), "coroutine has other uses");
+     SmallVector<Value> args;

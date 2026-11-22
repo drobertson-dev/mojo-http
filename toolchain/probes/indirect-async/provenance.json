@@ -1,0 +1,6 @@
+{
+  "source_repository": "mojo-http",
+  "source_revision": "46d72f504e7042d4c26eeb99168708d1850cfdb4",
+  "source_path": "probes/crashers/c08_indirect_async_call.mojo",
+  "sha256": "dccf78d73c5d58e86909b42ddcf28a48193c8a316a3c1160123497c5c239c304"
+}

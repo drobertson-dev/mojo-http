@@ -1,0 +1,15 @@
+{
+  "source_revision": "4685fc8aedbc4c333bca351401718e2bb38b23d2",
+  "upstream_file": "Mojo/test/kgen/transforms/lower-async-functions.mlir",
+  "original_sha256": "81a794f87d9b0bf967959bb7e5d282849397f3088538ab470e155ad43daa92df",
+  "test_patch_sha256": "ce13f677f9d5c7b06ad57e0e3ee6c159724e5ad3d41b74f191164e6ee42ce5e5",
+  "standalone_sha256": "e4cd261975d07af2e03edbd54f2bda8559fc40065fb6577d159ad0591951e03e",
+  "executed": false,
+  "compiler_source_modified": false,
+  "test_target": "//Mojo/test/kgen:transforms/lower-async-functions.mlir.test",
+  "git_apply_check": "passed against pristine pinned source",
+  "golden_adjustments_original_lines": [
+    2014,
+    2466
+  ]
+}

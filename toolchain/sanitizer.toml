@@ -1,0 +1,8 @@
+[workspace]
+name = "mojo-native-http-sanitizer"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
+
+[dependencies]
+compiler-rt = "==23.1.2"

@@ -1,0 +1,123 @@
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -5476,6 +5476,18 @@
+   for (auto origin : valueSet.getOriginFinder().findOriginsIn(valueUseType))
+     checkOriginAccesses(origin, dtorInserter);
+ 
++  // A trivial aggregate can be partially demanded because a later field
++  // store replaces only part of it. Clearing its trivial-field bits would
++  // turn this partial value death into a whole-storage lifetime.end, even
++  // though other fields are still accessed. Only end storage when the whole
++  // value is dead; a partial overwrite does not start a new storage lifetime.
++  if (valueSet.isTrivial(valueUseType, /*isDeref=*/false)) {
++    if (use.isAllMissing(consumedValues))
++      dtorInserter.add(value, use);
++    use.markBits(consumedValues, true);
++    return isFullObjectDestroy;
++  }
++
+   // Trivial types don't have __del__ methods and can't be tracked, so if
+   // this is referring to one of them, make sure to clear the bits so we
+   // don't think they need to be destroyed.
+--- /dev/null
++++ b/Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo
+@@ -0,0 +1,99 @@
++# RUN: %parse-mojo-isolated %s --mlir-print-debuginfo -o %t.mlir
++# RUN: kgen-opt %t.mlir -lower-semantic-cf -check-lifetimes -verify-parameters | FileCheck %s
++
++# Whole-storage lifetimes differ from field-value liveness. A partial overwrite
++# must not end the storage used by surviving fields; fieldwise construction
++# must begin the initializer's local storage before writing those fields.
++
++
++# CHECK-LABEL: lit.struct.decl @TrivialPair
++struct TrivialPair(ImplicitlyCopyable, TrivialRegisterPassable):
++    var left: Int
++    var right: Int
++
++    # CHECK-LABEL: lit.fn @"__init__
++    # CHECK: %self = lit.var.decl "self" initoutarg
++    # CHECK: lit.ref.struct.ger %self[left]
++    # CHECK: lit.ref.store
++    # CHECK: lit.ref.struct.ger %self[right]
++    # CHECK: lit.ref.store
++    # CHECK: lit.load.consume %self
++    # CHECK-NEXT: lit.var.lifetime.end %self
++    def __init__(out self):
++        self.left = 1
++        self.right = 2
++
++    def touch(mut self) -> Int:
++        self.left += 1
++        return self.left
++
++
++# CHECK-LABEL: lit.fn @"partial_store
++# CHECK: lit.call {{.*}}@"touch(
++# CHECK-NOT: lit.var.lifetime.end %pair
++# CHECK: lit.ref.store
++# CHECK: lit.var.lifetime.end %pair
++# CHECK: hlcf.return
++def partial_store() -> Int:
++    var pair = TrivialPair()
++    _ = pair.touch()
++    pair.right = pair.left + 1
++    return pair.left + pair.right
++
++
++# CHECK-LABEL: lit.fn @"partial_store_loop
++# CHECK: lit.call {{.*}}@"touch(
++# CHECK-NOT: lit.var.lifetime.end %pair
++# CHECK: lit.ref.store
++# CHECK: hlcf.loop
++# CHECK: lit.var.lifetime.end %pair
++# CHECK: hlcf.break
++def partial_store_loop() -> Int:
++    var pair = TrivialPair()
++    _ = pair.touch()
++    pair.right = pair.left + 3
++    while pair.left < pair.right:
++        _ = pair.touch()
++    return 42
++
++
++# A whole-value reassignment still ends the old value and starts new storage
++# before the replacement is stored. This control must retain both markers.
++# CHECK-LABEL: lit.fn @"whole_store_control
++# CHECK: lit.call {{.*}}@"touch(
++# CHECK-NEXT: lit.var.lifetime.end %pair
++# CHECK: lit.var.lifetime.start %pair
++# CHECK-NEXT: lit.ref.store
++def whole_store_control() -> Int:
++    var pair = TrivialPair()
++    _ = pair.touch()
++    pair = TrivialPair()
++    return pair.left
++
++
++@fieldwise_init
++struct Cycle(Iterator, TrivialRegisterPassable):
++    comptime Element = Int
++    var remaining: Int
++
++    def __iter__(self) -> Self:
++        return self
++
++    def __next__(mut self) raises StopIteration -> Int:
++        if self.remaining > 0:
++            self.remaining -= 1
++            return 1
++        raise StopIteration()
++
++
++struct Piece(Movable):
++    var value: Int
++
++    def __init__(out self):
++        self.value = 1
++
++    def touch(mut self):
++        self.value += 1
++
++    def __deinit__(deinit self):
++        pass

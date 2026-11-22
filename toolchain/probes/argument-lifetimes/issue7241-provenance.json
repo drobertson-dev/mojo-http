@@ -1,0 +1,15 @@
+{
+  "source": "https://github.com/modular/modular/issues/7241",
+  "issue_updated_at": "2026-10-21T18:02:14Z",
+  "author": "pavelhorak",
+  "retrieved": "2026-10-26",
+  "adaptation": "Current probe uses Pointer, unsafe_offset, std.memory.alloc.unsafe_alloc and unsafe_free. The original is retained verbatim; four print expressions are otherwise unchanged.",
+  "files": {
+    "compiler-lab/probes/argument-lifetimes/issue7241-original.mojo": "e88b5ebb819affae406c26e543e40cc00ead653241eb9415fb734d35503447f3",
+    "compiler-lab/probes/argument-lifetimes/stack_allocation_tail_call.mojo": "31881d648ed9a6deb72fe3e5c91e088ba27b595e41918d33dc65e9327a72a987"
+  },
+  "initial_files": {
+    "compiler-lab/probes/argument-lifetimes/issue7241-original.mojo": "e88b5ebb819affae406c26e543e40cc00ead653241eb9415fb734d35503447f3",
+    "compiler-lab/probes/argument-lifetimes/stack_allocation_tail_call.mojo": "2cd79279dd8644f3ea634127a0fba30563dc4037f04b9e6be86ccffb94bde8f8"
+  }
+}

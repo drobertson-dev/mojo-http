@@ -8,11 +8,13 @@
 # Mojo links the ASAN runtime by name, and Apple's own libclang_rt.asan has a
 # different ABI marker, so we link an upstream compiler-rt build explicitly
 # and select it with a scoped DYLD_LIBRARY_PATH (approach from
-# ../http-mojo/compiler-lab/scripts/sanitize.sh). ASAN_RT points at the dylib;
-# by default the lab's locked compiler-rt 23.1.2 install is used from a sibling
-# ../http-mojo checkout (COMPILER_LAB overrides the location). Any upstream
-# (non-Apple) libclang_rt.asan_osx_dynamic.dylib of that version works, e.g.
-# conda-forge's compiler-rt 23.1.2 in a separate environment.
+# the lab's sanitize script). ASAN_RT points at the dylib; by default the
+# locked compiler-rt 23.1.2 of toolchain/sanitizer.toml is used, which
+# `bash toolchain/checks/sanitizer-runtime.sh` installs under build/toolchain
+# (or, if that isn't there, the one in a sibling lab checkout: COMPILER_LAB,
+# ../http-mojo). Any upstream (non-Apple) libclang_rt.asan_osx_dynamic.dylib
+# of that version works, e.g. conda-forge's compiler-rt 23.1.2 in a separate
+# environment.
 # ASAN replaces TCMalloc for our allocations, so this is a memory-safety check,
 # not a memory-growth measurement.
 set -u
@@ -23,8 +25,11 @@ if [ "$(uname -s)" = "Linux" ]; then
     ENV_RT=""
     echo "== AddressSanitizer lane (Linux, toolchain runtime)"
 else
-    LAB=${COMPILER_LAB:-$(cd "$ROOT/.." && pwd)/http-mojo}
-    DEFAULT=$LAB/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib
+    DEFAULT=$ROOT/build/toolchain/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib
+    if [ ! -f "$DEFAULT" ]; then
+        LAB=${COMPILER_LAB:-$(cd "$ROOT/.." && pwd)/http-mojo}
+        DEFAULT=$LAB/build/compiler-lab/sanitizer/.pixi/envs/default/lib/libclang_rt.asan_osx_dynamic.dylib
+    fi
     RT=${ASAN_RT:-$DEFAULT}
     if [ ! -f "$RT" ]; then
         echo "ASAN runtime not found ($RT)."
