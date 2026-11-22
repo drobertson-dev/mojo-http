@@ -29,9 +29,24 @@ the executor. So the task never waits on that system call: it only waits
 out the claim, a couple of atomic operations. The notice's own memory must
 stay valid until both sides are done with it, which is the owner's
 affair.
+
+A rearmed notice has one more thing to get right. Its waiter makes the
+notice idle and then reads what the posts signal; a poster writes what it
+signals and then reads the notice's state. Each writes one thing and reads
+the other's, and one of the two must see the other's write: the waiter sees
+the news, or the poster sees the notice idle and posts. A processor does not
+give that for an ordinary write followed by a read, on x86-64 either: the
+write waits in the processor's store buffer while the read goes ahead, so
+both can read the old values, the poster taking the notice for still posted
+and the waiter the news for not there yet, and the waiter then waits for a
+post that has already been made. So each side puts a full barrier (`fence`)
+between its write and its read: `rearm_notice` after making the notice
+idle, `post_notice` before reading the state. However the two sides keep
+what the posts signal (a lock, an atomic, a plain field one side writes),
+no post is lost.
 """
 
-from std.atomic import Atomic, Ordering
+from std.atomic import Atomic, Ordering, fence
 from std.ffi import c_int, external_call
 
 from ._coro import suspend_into
@@ -69,6 +84,9 @@ def post_notice(addr: Int):
     visible to the task once it sees the notice posted. A second post does
     nothing."""
     var n = _NoticePtr(unsafe_from_address=addr)
+    # What this post signals is in memory before the state is read (module
+    # docs: a waiter that rearms reads it after making the notice idle).
+    fence()
     while True:
         var cur = n[].state.load[ordering=Ordering.ACQUIRE]()
         if cur == _POSTED or cur == _WAKING:
@@ -177,6 +195,9 @@ def rearm_notice(addr: Int):
     the next wait returns at once."""
     var n = _NoticePtr(unsafe_from_address=addr)
     n[].state.store[ordering=Ordering.RELEASE](_IDLE)
+    # The notice is idle in memory before the caller reads what the posts
+    # signal (module docs): a poster from here on sees it idle, and posts.
+    fence()
 
 
 @always_inline

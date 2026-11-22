@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **A rearmed notice could lose a post: fixed.** A notice that its waiter
+  rearms for each next post (`rearm_notice`: the ASGI bridge's streams, the
+  hub's subscriptions) rests on two sides that each write one thing and
+  read the other's: the waiter makes the notice idle, then reads what the
+  posts signal; a poster writes what it signals, then reads the notice's
+  state. One of them must see the other's write, and a processor does not
+  give that for an ordinary write followed by a read, on x86-64 either: the
+  write waits in the store buffer while the read goes ahead. Both could
+  read the old values, the poster taking the notice for still posted and
+  the waiter the news for not there yet, and the waiter then waited for a
+  post that had been made: until the next one, or for ever after the last.
+  Measured with a counter as the news, as the test has it: about one burst
+  of two posts in a thousand, on sixteen CPUs as on two. `rearm_notice`
+  and `post_notice` now each put a full barrier (`fence`) between their
+  write and their read, and no post is lost in 400,000. The library's own
+  users were not exposed: the hub and the ASGI bridge keep their news
+  under a lock taken on both sides, which orders the two by itself, and
+  the bridge's requests for the next piece of a body are made only after
+  Python has taken the piece before, which the waiter delivered after
+  rearming. What could lose a post was a waiter reading an atomic or a
+  plain field, as the notice's documentation allowed. Found by the first
+  CI run: the existing test hangs only when the lost post is its last,
+  which happened in one run in 400 on the two-CPU runner and, at most,
+  once in 3,700 here. The new test
+  (`test_rearmed_notice_is_told_of_every_burst`) fails every time without
+  the barrier.
 - **A miscompiling compiler pass: fixed in the patched toolchain, reported
   by the lint on the stock one.** Mojo 1.2.0 turns a loop that counts into
   a counted loop that tests first (`raise-for-loops`), without checking
@@ -147,11 +173,12 @@
   A push to main or a pull request starts one short job: repository
   hygiene, the lint, the generated tables. The tests and the FastAPI
   comparison run on Linux x86-64 for a pull request, and nightly only when
-  main is not where the last nightly found it; the tests under
+  main is not where the last nightly found it (half an hour on the runner's
+  two CPUs, 25 minutes of it compiling the 84 test programs); the patched
+  lane, on the pinned archive from its release, and the tests under
   AddressSanitizer weekly on the same condition; Linux ARM64 and macOS
   only when started by hand (macOS minutes count ten times). The test jobs
-  build two programs at a time (the runner's default was one) and keep the
-  logs of a failure for a week.
+  keep the logs of a failure for a week.
 - **The patched build as conda packages, and its toolchain one command
   away.** `pixi run toolchain-install` now downloads the pinned archive of
   the patched toolchain when it is not on disk: the pin

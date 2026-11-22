@@ -3,11 +3,13 @@
 # native threads.
 
 from std.atomic import Atomic
+from std.ffi import c_int, external_call
 from std.memory import alloc, Layout
 from std.sys import size_of
 from std.testing import assert_equal, assert_true, TestSuite
 from std.time import sleep
 
+from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.thread import spawn_thread
 from mojo_http.runtime import ExecPtr, Runtime, Status, now_ns, request_stop, sleep_ms, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, DRIVE_IDLE, drive_executor
@@ -240,6 +242,83 @@ def test_rearmed_notice_loses_no_post() raises:
     var t = spawn_thread(_count_and_post, addr)
     assert_equal(rt.block_on(wait_rearmed(addr)), 1)
     t.join()
+
+
+comptime BURSTS = 20_000
+comptime BURST = 2
+
+
+struct _Bursts(Movable):
+    """One notice, posted in bursts; what the waiter has seen of the count;
+    and how many bursts it was not told of."""
+
+    var notice: Notice
+    var count: Atomic[Int]
+    var seen: Atomic[Int]
+    var lost: Atomic[Int]
+
+    def __init__(out self):
+        self.notice = Notice()
+        self.count = Atomic[Int](0)
+        self.seen = Atomic[Int](0)
+        self.lost = Atomic[Int](0)
+
+
+comptime _BurstsPtr = Pointer[_Bursts, MutUntrackedOrigin]
+
+
+def _post_in_bursts(addr: Int):
+    # Two posts in a row, the second while the waiter is on its way from the
+    # first (rearming, reading the count); then wait for the waiter to have
+    # seen both. One it hasn't seen in 50 ms it will never see: it is parked,
+    # and the post that told of it is spent. Count that, and wake it.
+    var p = _BurstsPtr(unsafe_from_address=addr)
+    var n = Int(Pointer(to=p[].notice))
+    for r in range(BURSTS):
+        for _ in range(BURST):
+            _ = p[].count.fetch_add(1)
+            post_notice(n)
+        var since = monotonic_ns()
+        var spins = 0
+        while p[].seen.load() < (r + 1) * BURST:
+            spins += 1
+            if spins % 64 == 0:
+                _ = external_call["sched_yield", c_int]()
+            if spins % 4096 == 0 and monotonic_ns() - since > 50_000_000:
+                _ = p[].lost.fetch_add(1)
+                post_notice(n)
+                since = monotonic_ns()
+
+
+__async def see_bursts(addr: Int) -> Int:
+    var p = _BurstsPtr(unsafe_from_address=addr)
+    var n = Int(Pointer(to=p[].notice))
+    while True:
+        if __await wait_notice(n) != Status.OK:
+            return -1
+        rearm_notice(n)
+        var c = p[].count.load()
+        p[].seen.store(c)
+        if c >= BURSTS * BURST:
+            return 1
+
+
+def test_rearmed_notice_is_told_of_every_burst() raises:
+    """The waiter makes the notice idle and then reads the count; the poster
+    raises the count and then reads the notice's state. Without a full
+    barrier between each side's write and its read, both read what was
+    there before, about once in a thousand bursts on x86-64: the post is
+    taken for one already delivered, and the waiter parks with the count
+    unread. (`test_rearmed_notice_loses_no_post` hangs on that only when
+    it happens to its last post.)"""
+    var m = alloc(Layout[_Bursts].single())
+    m.unsafe_ptr().unsafe_write(_Bursts())
+    var addr = Int(m^.unsafe_leak())
+    var rt = Runtime()
+    var t = spawn_thread(_post_in_bursts, addr)
+    assert_equal(rt.block_on(see_bursts(addr)), 1)
+    t.join()
+    assert_equal(_BurstsPtr(unsafe_from_address=addr)[].lost.load(), 0)
 
 
 def main() raises:
