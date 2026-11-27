@@ -19,8 +19,12 @@ every section a linker reads must be the same, byte for byte.
 (toolchain/dist.lock.json), unpacks it, checks every file against the list
 inside it and builds and runs three programs with it. Where the pinned
 archive is not on disk it is fetched first: the pin names the release of
-this repository that holds it, and `gh` downloads it. What is downloaded
-is held to the pinned hash like any other archive.
+this repository that holds it and the address of the file there. It is
+downloaded over HTTPS, which needs nothing once the repository is public;
+where that is refused (a private repository) `gh` downloads it with the
+user's own access. MOJO_HTTP_TOOLCHAIN_URL names another place to look
+first (a mirror: the directory that holds the archive, as a URL). What is
+downloaded is held to the pinned hash like any other archive.
 
 toolchain/README.md has the layout and what each check shows.
 """
@@ -44,6 +48,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = ROOT / "toolchain/toolchain.lock.json"
@@ -52,6 +58,8 @@ BUILD = ROOT / "build/toolchain"
 DIST = BUILD / "dist"
 INSTALLED = BUILD / "installed"
 SHARE = "share/mojo-http-toolchain"
+RELEASES = "https://github.com/drobertson-dev/mojo-http/releases/download"
+"""Where this repository's releases serve their files: RELEASES/<tag>/<file>."""
 
 LAUNCHER = r"""#!/bin/sh
 # Mojo with mojo-http's patches (share/mojo-http-toolchain/README.md).
@@ -623,6 +631,7 @@ def pack(args: argparse.Namespace) -> None:
               "contents_sha256": sums(stage), "validated_build": label,
               "recipe_sha256": config["recipe_sha256"],
               "release": f"toolchain-{version}-{config['recipe_sha256'][:12]}"}
+    record["url"] = f"{RELEASES}/{record['release']}/{record['archive']}"
     (DIST / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n")
     print(f"PASS packed {archive.relative_to(ROOT)}: {record['size'] / 1048576:.1f} MiB, sha256 {digest}", flush=True)
     if args.pin:
@@ -688,21 +697,54 @@ def fetch_pinned(pin: dict) -> Path:
         return archive
     if "release" not in pin:
         raise Stop(f"{archive.relative_to(ROOT)} is not there, and the pin names no release to fetch it from.")
-    if shutil.which("gh") is None:
-        raise Stop(f"{archive.relative_to(ROOT)} is not there, and fetching it from the release "
-                   f"{pin['release']} needs the GitHub CLI (gh).")
     DIST.mkdir(parents=True, exist_ok=True)
-    print(f"Fetching {pin['archive']} from the release {pin['release']}", flush=True)
-    result = subprocess.run(["gh", "release", "download", pin["release"], "--pattern", pin["archive"],
-                             "--dir", str(DIST), "--clobber"], cwd=ROOT, capture_output=True, text=True)
-    if result.returncode != 0 or not archive.is_file():
-        raise Stop(f"The release {pin['release']} did not give {pin['archive']}: "
-                   + (result.stderr.strip() or "no such asset"))
+    places = []
+    mirror = os.environ.get("MOJO_HTTP_TOOLCHAIN_URL", "").rstrip("/")
+    if mirror:
+        places.append(f"{mirror}/{pin['archive']}")
+    places.append(pin.get("url") or f"{RELEASES}/{pin['release']}/{pin['archive']}")
+    said = []
+    for url in places:
+        print(f"Fetching {pin['archive']} from {url}", flush=True)
+        why = download(url, archive)
+        if why is None:
+            break
+        said.append(f"{url}: {why}")
+    else:
+        # Not served to an anonymous request (a private repository answers
+        # 404): the user's own access, through the GitHub CLI.
+        if shutil.which("gh") is None:
+            raise Stop(f"{archive.relative_to(ROOT)} is not there and could not be downloaded ("
+                       + "; ".join(said) + "). If the repository is private, the GitHub CLI (gh), "
+                       "signed in, fetches it; or put the archive there by hand.")
+        print(f"Fetching {pin['archive']} from the release {pin['release']} with gh", flush=True)
+        result = subprocess.run(["gh", "release", "download", pin["release"], "--pattern", pin["archive"],
+                                 "--dir", str(DIST), "--clobber"], cwd=ROOT, capture_output=True, text=True)
+        if result.returncode != 0 or not archive.is_file():
+            raise Stop(f"The release {pin['release']} did not give {pin['archive']}: "
+                       + (result.stderr.strip() or "no such asset") + " (" + "; ".join(said) + ")")
     if sha(archive) != pin["sha256"]:
         archive.unlink()
-        raise Stop(f"What the release {pin['release']} holds as {pin['archive']} does not have the pinned "
-                   "SHA-256: it was not kept.")
+        raise Stop(f"What was fetched as {pin['archive']} does not have the pinned SHA-256: it was not kept.")
     return archive
+
+
+def download(url: str, archive: Path) -> str | None:
+    """`url` into `archive` (through a file beside it, so that a download
+    cut short leaves nothing under the archive's name). None, or why not."""
+    part = archive.with_suffix(archive.suffix + ".part")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "toolchain-install"})
+        with urllib.request.urlopen(request, timeout=60) as response, part.open("wb") as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+    except urllib.error.HTTPError as error:
+        part.unlink(missing_ok=True)
+        return f"HTTP {error.code}"
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        part.unlink(missing_ok=True)
+        return str(getattr(error, "reason", error))
+    part.replace(archive)
+    return None
 
 
 def fetch(args: argparse.Namespace) -> None:

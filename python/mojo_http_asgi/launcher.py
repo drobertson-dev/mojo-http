@@ -150,6 +150,36 @@ def server_program(given):
     )
 
 
+X86_64_V3 = ("avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave")
+"""What x86-64-v3 has beyond x86-64-v2, as /proc/cpuinfo names it (abm: LZCNT)."""
+
+
+def cpu_check(server):
+    """The wheel's server is built for a baseline CPU (the file target-cpu
+    beside it says which), not for the machine it runs on: say so here if
+    this CPU is older, rather than let the server stop on an instruction
+    the CPU does not have. A server built in a checkout has no such file."""
+    try:
+        target = (Path(server).parent / "target-cpu").read_text().strip()
+        if target != "x86-64-v3" or not sys.platform.startswith("linux"):
+            return
+        flags = set()
+        with open("/proc/cpuinfo") as info:
+            for line in info:
+                if line.startswith("flags"):
+                    flags = set(line.split(":", 1)[1].split())
+                    break
+    except OSError:
+        return
+    missing = [flag for flag in X86_64_V3 if flag not in flags]
+    if flags and missing:
+        sys.exit(
+            "mojo-http: this wheel's server is built for x86-64-v3 (AVX2: Intel from Haswell, 2013, "
+            f"AMD from Excavator, 2015), and this CPU lacks {', '.join(missing)}. A server built on "
+            "this machine from a mojo-http checkout runs here (--server PATH)."
+        )
+
+
 def site_dirs():
     dirs = list(site.getsitepackages())
     if site.ENABLE_USER_SITE:
@@ -173,6 +203,7 @@ def main(argv=None):
             "--workers runs processes."
         )
     server = server_program(args.server)
+    cpu_check(server)
     environ = dict(os.environ)
     changed = {}
 

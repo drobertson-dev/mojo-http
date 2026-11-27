@@ -12,14 +12,27 @@
 From the application's own Python environment, as uvicorn is run:
 
 ```sh
-pip install mojo_http_asgi-0.0.3-py3-none-manylinux_2_35_x86_64.whl   # once, into the application's environment
+pip install mojo-http-asgi                    # once, into the application's environment
 mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
 ```
 
 The wheel carries the server and the libraries it loads, so it needs no
-Mojo or Pixi: one per platform, for any CPython 3.12+, free-threaded too.
-`pixi run package-wheel` builds it for this platform into `build/wheel/`
-(it isn't published yet; [building](BUILDING.md#depending-on-it-without-the-source)).
+Mojo or Pixi: one per platform (Linux x86-64 so far: glibc 2.35 or later,
+a CPU with AVX2), for any CPython 3.12+, free-threaded too. Until it is on
+PyPI, the wheel is a file: a release's, or the one `pixi run package-wheel`
+builds for this platform into `build/wheel/`
+([building](BUILDING.md#depending-on-it-without-the-source)), installed
+with `pip install mojo_http_asgi-*.whl`.
+
+The application's own middleware (Starlette's sessions, CORS, gzip and
+trusted hosts, a function under `@app.middleware("http")`) is part of the
+application and runs in Python as it does under uvicorn: the bridge
+carries what it says. `pixi run asgi-check` serves a FastAPI application
+with all of those
+([tests/asgi/middleware_app.py](../tests/asgi/middleware_app.py)) and
+checks 21 answers against what uvicorn gave. `mojo_http.middleware`
+(sessions, rate limits, CORS in Mojo) is for applications written in Mojo
+and has no part in this.
 From a checkout instead: `pixi run build-examples`, then
 `pip install -e /path/to/mojo-http/python`.
 

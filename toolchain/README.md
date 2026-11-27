@@ -145,9 +145,11 @@ writes the archive's SHA-256, and that of its list of files, to
 holds the archive (`toolchain-<mojo version>-<recipe>`, one release for a
 recipe, an asset for each platform) and the toolchain's revision, which
 goes up by one with each recipe pinned. `pixi run toolchain-install`
-downloads the pinned archive from that release with `gh` if it is not in
-`build/toolchain/dist` already, and installs only the archive with the
-pinned hash (`toolchain-install ARCHIVE --sha256 HEX` for another): it
+downloads the pinned archive from that release if it is not in
+`build/toolchain/dist` already (over HTTPS from the address in the pin,
+or from `MOJO_HTTP_TOOLCHAIN_URL`, a mirror's directory; with `gh` where
+that is refused, as it is while the repository is private), and installs
+only the archive with the pinned hash (`toolchain-install ARCHIVE --sha256 HEX` for another): it
 unpacks it aside, checks it and tries it out there, and only then puts it
 in place. The check of an unpacked toolchain
 (`python3 toolchain/dist.py check DIR`) is strict: every listed file with

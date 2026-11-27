@@ -4,9 +4,10 @@
 # Pixi's paths, so the server's libraries can only come from the wheel. It
 # serves tests/asgi/asgi_app.py (a raw ASGI application that also imports
 # hashlib, so Python's OpenSSL loads beside the bundled AWS-LC) on CPython
-# 3.14 with a worker process, and on 3.14t with worker threads. Fails if a
-# library the server loaded came from a Pixi environment or from the
-# toolchain's own directory.
+# 3.12, 3.13 and 3.14 with a worker process, and on 3.14t with worker
+# threads. Fails if a library the server loaded came from a Pixi
+# environment or from the toolchain's own directory, or if any file in the
+# wheel names this machine (the checkout's path, the home directory).
 #
 #   sh scripts/package-wheel-check.sh build/wheel/mojo_http_asgi-*.whl
 set -eu
@@ -17,7 +18,17 @@ CHECK=$(mktemp -d "${TMPDIR:-/tmp}/mojo-http-wheel-check.XXXXXX")
 cp "$ROOT/tests/asgi/asgi_app.py" "$CHECK/"
 PORT=${WHEEL_PORT:-18698}
 status=0
-for python in 3.14 3.14t; do
+mkdir "$CHECK/unpacked"
+python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$WHEEL" "$CHECK/unpacked"
+named=$(grep -r -a -l -F -e "$ROOT/" -e "${HOME:-/nonexistent}/" "$CHECK/unpacked" || true)
+if [ -z "$named" ]; then
+    echo "ok   no file in the wheel names this machine ($ROOT, $HOME)"
+else
+    echo "FAIL files in the wheel name this machine ($ROOT or $HOME):"
+    printf '%s\n' "$named" | sed "s|^$CHECK/unpacked/|       |"
+    status=1
+fi
+for python in 3.12 3.13 3.14 3.14t; do
     venv=$CHECK/venv-$python
     "$UV" venv -q --python "$python" "$venv"
     "$UV" pip install -q --python "$venv/bin/python" "$WHEEL"

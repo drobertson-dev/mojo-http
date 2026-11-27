@@ -10,6 +10,24 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0 WITH LLVM-exception"
 dependencies = []
+keywords = ["asgi", "http", "http2", "websocket", "server", "fastapi", "starlette", "mojo"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+
+[project.urls]
+Homepage = "https://github.com/drobertson-dev/mojo-http"
+Documentation = "https://github.com/drobertson-dev/mojo-http/blob/main/docs/ASGI.md"
+Changelog = "https://github.com/drobertson-dev/mojo-http/blob/main/CHANGELOG.md"
+Issues = "https://github.com/drobertson-dev/mojo-http/issues"
 
 [project.scripts]
 mojo-http = "mojo_http_asgi.launcher:main"

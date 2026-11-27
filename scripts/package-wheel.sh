@@ -39,13 +39,20 @@ case $(uname -s)-$(uname -m) in
     *) TARGET= ;;
 esac
 TARGET=${WHEEL_TARGET:-$TARGET}
+# Compiled from a copy at a path that names no machine: the server holds
+# the paths of the files it was compiled from (scripts/stage-sources.sh).
+SRC=$(sh scripts/stage-sources.sh mojo_http examples/asgi_server.mojo) || exit 1
 # shellcheck disable=SC2086
-mojo build $TARGET -I "$ROOT" -Xlinker "-L$CONDA_PREFIX/lib" -Xlinker -lcrypto-awslc \
-    -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib" examples/asgi_server.mojo -o "$SERVER/asgi_server" \
+mojo build $TARGET -I "$SRC" -Xlinker "-L$CONDA_PREFIX/lib" -Xlinker -lcrypto-awslc \
+    -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib" "$SRC/examples/asgi_server.mojo" -o "$SERVER/asgi_server" \
     >"$WORK/server.log" 2>&1 || {
     echo "FAIL building asgi_server (see $WORK/server.log)"
     exit 1
 }
+sh scripts/stage-sources.sh --remove
+# The CPU the server was built for, for the launcher to check before it
+# runs it (a CPU without those instructions would stop it with SIGILL).
+echo "$TARGET" | sed -n 's/.*--target-cpu \([^ ]*\).*/\1/p' >"$SERVER/target-cpu"
 
 # The license files of what the server bundles, from the packages this
 # environment installed them from.

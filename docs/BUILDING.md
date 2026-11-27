@@ -29,9 +29,11 @@ AddressSanitizer; and any of these when started by hand.
 - **The system C toolchain** (`build-essential` on Ubuntu), which Mojo
   links through.
 - **Only for some lanes:**
-  - the GitHub CLI (`gh`), signed in: `toolchain-install` fetches the
-    compiler's archive with it from this repository's release (not needed
-    when the archive is already in `build/toolchain/dist/`);
+  - the GitHub CLI (`gh`), signed in, while the repository is private:
+    `toolchain-install` downloads the compiler's archive from this
+    repository's release over HTTPS, and falls back to `gh` where that is
+    refused (not needed when the archive is already in
+    `build/toolchain/dist/`; `MOJO_HTTP_TOOLCHAIN_URL` names a mirror);
   - Go, to build h2spec, BoringSSL's test runner and the benchmark tools;
   - Python 3, for the checkers (lanes that need packages make their own
     virtualenv under `build/`);

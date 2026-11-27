@@ -4,6 +4,11 @@
 #     tests/asgi/asgi_check.py;
 #   - tests/api/fastapi_app.py, FastAPI itself, whose answers must be
 #     FastAPI's exactly (tests/api/api_check.py --exact);
+#   - FastAPI with Starlette's own middleware: tests/asgi/middleware_app.py
+#     (sessions, CORS, gzip, trusted hosts, a function middleware, routes
+#     that stream; tests/asgi/middleware_check.py), and the CORS reference
+#     of the API layer's comparison, whose answers must be Starlette's
+#     exactly (--suite cors --exact);
 #   - both again through the launcher (python/: `mojo-http APP`), run from a
 #     venv as uvicorn would be, with tests/asgi/launch_check.py checking that
 #     the application sees the venv's interpreter; and, on a free-threaded
@@ -35,6 +40,7 @@ LOGS=$CONF/logs
 PORT=${ASGI_PORT:-18590}
 FASTAPI=${FASTAPI:-fastapi==0.162.0}
 MULTIPART=${MULTIPART:-python-multipart==0.0.33}  # for FastAPI's Form (the inputs suite)
+SESSIONS=${SESSIONS:-itsdangerous==2.2.0}  # for Starlette's SessionMiddleware (middleware_app.py)
 H2_CLIENT="hyperframe==6.1.0 hpack==4.1.0"  # for h2_asgi_check.py, as in h2-check.sh
 PY=${ASGI_PYTHON:-$CONDA_PREFIX/bin/python3}
 VENV=$ROOT/build/asgi-venv-$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
@@ -70,6 +76,13 @@ if ! "$VENV/bin/python" -c "import hyperframe, hpack" 2>/dev/null; then
     else
         "$VENV/bin/python" -m pip install -q $H2_CLIENT
     fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $H2_CLIENT failed: the HTTP/2 checks won't run"
+fi
+if ! "$VENV/bin/python" -c "import itsdangerous" 2>/dev/null; then
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install -q --python "$VENV/bin/python" "$SESSIONS"
+    else
+        "$VENV/bin/python" -m pip install -q "$SESSIONS"
+    fi >>"$LOGS/asgi-install.log" 2>&1 || echo "installing $SESSIONS failed: Starlette's sessions won't work"
 fi
 if ! "$VENV/bin/python" -c "import python_multipart" 2>/dev/null; then
     if command -v uv >/dev/null 2>&1; then
@@ -204,6 +217,10 @@ run "api_check.py --exact (worker threads)" fastapi-threads 0 fastapi_app:app te
 SERVER_OPTS="--max-body 8388608"
 run "api_check.py --suite inputs --exact (FastAPI)" fastapi-inputs "" fastapi_inputs_app:app tests/api $((PORT + 17)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 17))" --suite inputs --exact
 SERVER_OPTS=
+# Starlette's own middleware around FastAPI: it is the application's, and
+# the server carries what it says.
+run "middleware_check.py (Starlette's middleware)" middleware "" middleware_app:app tests/asgi $((PORT + 18)) tests/asgi/middleware_check.py "http://127.0.0.1:$((PORT + 18))"
+run "api_check.py --suite cors --exact (CORSMiddleware)" fastapi-cors "" fastapi_cors_app:app tests/api $((PORT + 19)) tests/api/api_check.py "http://127.0.0.1:$((PORT + 19))" --suite cors --exact
 
 # The launcher: FastAPI, processes (its default; the raw checks, since
 # api_check.py keeps state in the application and on Linux connections are

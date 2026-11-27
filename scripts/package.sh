@@ -49,20 +49,11 @@ BIN=$PREFIX_DIR/bin
 mkdir -p "$LIB" "$SHARE"
 cd "$ROOT"
 # Package the tracked sources (with any edits), not whatever else sits in the
-# tree: `mojo precompile` compiles every .mojo file it finds, a scratch file
-# or the ._ files macOS's tar adds to a copy. Outside git (a recipe's copy
-# of the source), the .mojo files minus ._ files.
+# tree, compiled from a copy at a path that names no machine: what is built
+# holds the paths of the files it was compiled from
+# (scripts/stage-sources.sh).
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mojo-http-package.XXXXXX")
-SRC=$WORK/src
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git ls-files -- mojo_http http_client http_app
-else
-    find mojo_http http_client http_app -name '*.mojo' ! -name '._*'
-fi | while IFS= read -r f; do
-    [ -f "$f" ] || continue
-    mkdir -p "$SRC/$(dirname "$f")"
-    cp "$f" "$SRC/$f"
-done
+SRC=$(sh "$ROOT/scripts/stage-sources.sh" mojo_http http_client http_app tools/lint.mojo) || exit 1
 for p in mojo_http http_client http_app; do
     # Built aside and moved into place: a failed build leaves no package.
     "$MOJO" precompile "$SRC/$p" -I "$SRC" -o "$WORK/$p.mojoc" >"$WORK/$p.log" 2>&1 || {
@@ -74,7 +65,7 @@ for p in mojo_http http_client http_app; do
     mv -f "$WORK/$p.mojoc" "$LIB/$p.mojoc"
 done
 mkdir -p "$BIN"
-"$MOJO" build -I "$SRC" "$ROOT/tools/lint.mojo" -o "$BIN/mojo-http-lint" >"$WORK/lint.log" 2>&1 || {
+"$MOJO" build -I "$SRC" "$SRC/tools/lint.mojo" -o "$BIN/mojo-http-lint" >"$WORK/lint.log" 2>&1 || {
     echo "FAIL building mojo-http-lint (see $WORK/lint.log)"
     exit 1
 }
@@ -106,6 +97,16 @@ sha256() {
 } >"$SHARE/MANIFEST"
 cat "$SHARE/MANIFEST"
 rm -rf "${WORK:?}"
+sh "$ROOT/scripts/stage-sources.sh" --remove
+# No package may name this machine: the checkout's path or the home
+# directory. (The lint is a program: its run path names the compiler's
+# libraries where they are here, which a conda build then rewrites.)
+for p in mojo_http http_client http_app; do
+    if grep -a -q -F -e "$ROOT/" -e "${HOME:-/nonexistent}/" "$LIB/$p.mojoc"; then
+        echo "FAIL $p.mojoc holds a path of this machine ($ROOT or $HOME)"
+        exit 1
+    fi
+done
 
 if [ "$CHECK" = 1 ]; then
     MOJO="$MOJO" PACKAGE_LINT="$BIN/mojo-http-lint" sh "$ROOT/scripts/package-check.sh" "$LIB"

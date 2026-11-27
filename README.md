@@ -27,7 +27,7 @@ From a clone of this repository:
 
 ```sh
 pixi install --locked
-pixi run toolchain-install   # the compiler, fetched from this repository's release (needs gh)
+pixi run toolchain-install   # the compiler, downloaded from this repository's release
 pixi run check
 pixi run build-examples
 ./build/hello_server 8080 4

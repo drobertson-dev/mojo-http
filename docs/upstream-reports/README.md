@@ -25,7 +25,7 @@ pixi run -e stock sh -c '$CONDA_PREFIX/bin/mojo run docs/upstream-reports/repros
 pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 ```
 
-| Report | Symptom | Repro | On Mojo 1.2.0 | With mojo-native-http's patches |
+| Report | Symptom | Repro | On Mojo 1.2.0 | With this project's toolchain (the patch) |
 |---|---|---|---|---|
 | [01](01-loop-values-after-suspending-loop.md) | values modified in a loop that awaits read back wrong; `for` over `range(a, b)` hangs | [loop_values.mojo](repros/loop_values.mojo) | 5000 instead of 5005; hang | 5005, 50, 36 (patch 0005) |
 | [02](02-destructor-runs-twice-in-loop.md) | value destroyed twice; a variant hangs the compiler | [destroyed_twice.mojo](repros/destroyed_twice.mojo), [lifetime_hang.mojo](repros/lifetime_hang.mojo) | 8 drops for 4 copies; build never finishes | 5 drops; builds in 1 s (patch 0013) |

@@ -14,11 +14,12 @@ These are the checks behind the code, not guarantees:
   - tlsfuzzer and BoringSSL's BoGo runner for TLS 1.3;
   - this repository's raw-frame WebSocket checks;
   - independent TLS clients (`pixi run tls-interop`).
-- the test suite under AddressSanitizer, on macOS and Linux;
+- the test suite under AddressSanitizer (`pixi run sanitize`), on Linux;
 - long mixed-traffic soaks with memory and descriptor sampling
-  (`pixi run soak`).
-
-The parsers have not been fuzzed.
+  (`pixi run soak`);
+- fuzzers of the parsers and codecs, run by hand, not continuously
+  (`pixi run fuzz`, `proto-fuzz`, `net-fuzz`; tests/fuzz/README.md says
+  what each covers and against which reference).
 [Protocols](docs/PROTOCOLS.md) lists the implemented profiles, limits and
 omissions.
 

@@ -219,14 +219,16 @@ the entries in it.
    - owned arguments to async functions didn't compile, so handlers get
      handles rather than owned requests.
 
-   Two others are gone with it: an async request was a task of its own
-   (awaiting a child coroutine was broken, rule 3), and endpoints held
-   synchronous spawn thunks (an async function could not be called through
-   a pointer). An endpoint now holds the async handler itself.
+   Others are gone with it: an async request was a task of its own
+   (awaiting a child coroutine was broken, rule 3), and endpoints and
+   streamed responses held synchronous spawn thunks (an async function
+   could not be called through a pointer). An endpoint now holds the async
+   handler itself, and a connection its response's producer.
 
-   mojo-native-http's patches lift each of these limits, so its
-   implementation of the same [contract](APP-CONTRACT.md) is free to await
-   handlers directly.
+   This project's toolchain lifts each of these limits
+   ([toolchain/](../toolchain/README.md)); the two marks above stay
+   because they are the interface, which code written against it relies
+   on.
 7. **Handles.** `Request`, `Response`, `Context` and `WebSocket` are a
    control record from a per-worker pool, plus its generation. When a
    request ends, its generation moves on. A handle kept too long then gets

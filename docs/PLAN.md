@@ -8,7 +8,7 @@ each milestone's notes, measurements and decisions, in order.
 
 | Milestone | Status |
 |---|---|
-| 0: compiler/runtime boundary | Done: 20 probes, 10 compiler crashers and 2 runtime-level repros (`probes/`), rechecked on every toolchain change and on mojo-native-http's patched compilers |
+| 0: compiler/runtime boundary | Done: 30 probes, 16 compiler crashers and 2 runtime-level repros (`probes/`), rechecked on every change of this project's toolchain |
 | 1: single-worker executor | Done: tasks, join, yield, timers, cancellation, bounded channels |
 | 2: asynchronous TCP | Done: kqueue (macOS) and epoll (Linux) behind one `Poller` |
 | 3: multicore | Done: worker threads, a shared listener, cross-thread stop, messages between workers (`Hub`: topics and bounded mailboxes) |

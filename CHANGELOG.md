@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- **Getting ready to be published** (nothing is published by this).
+  - **Packaged builds compile from a neutral path**
+    (`scripts/stage-sources.sh`: a copy of the tracked sources at
+    `/tmp/mojo-http-src`). What the compiler builds holds the paths of
+    the files it was compiled from, so the wheel's server carried 37
+    paths of the checkout it was built in, a user's home directory with
+    them. `pixi run package-wheel` now fails if any file in the wheel
+    names the machine, and `pixi run package` if a `.mojoc` does.
+  - **`pixi run toolchain-install` needs no `gh`** once the repository is
+    public: the pin has the archive's address, and it is downloaded over
+    HTTPS and held to the pinned hash as before. Where that is refused (a
+    private repository) `gh` fetches it. `MOJO_HTTP_TOOLCHAIN_URL` names
+    a mirror.
+  - **The wheel:** project links, classifiers and keywords in its
+    metadata; a README that stands on its own on PyPI and says what the
+    wheel needs (Linux x86-64, glibc 2.35, a CPU with AVX2, a CPython
+    with a shared libpython); a launcher that says so on a CPU without
+    x86-64-v3 instead of letting the server stop on an instruction; the
+    wheel's check now installs and runs it on CPython 3.12 and 3.13 as
+    well as 3.14 and 3.14t.
+  - **`.github/workflows/release.yml`**, by hand only: builds and checks
+    the wheel on a runner, keeps it as an artifact, and with
+    `publish=true` from a tag uploads it to PyPI by trusted publishing
+    (no token stored; the PyPI project must name the workflow first).
+  - **Starlette's own middleware through the ASGI bridge** is now
+    checked by `pixi run asgi-check`: a FastAPI application with
+    SessionMiddleware, CORSMiddleware, GZipMiddleware,
+    TrustedHostMiddleware and a function middleware
+    (`tests/asgi/middleware_app.py`, 21 checks whose answers are
+    uvicorn's), and the CORS reference application of the API layer's
+    comparison, whose 27 answers must be Starlette's exactly.
+  - Stale statements corrected (SECURITY.md: the parsers are fuzzed, by
+    hand; docs/PLAN.md, docs/ARCHITECTURE.md and the upstream reports'
+    table: the patches are this project's toolchain's).
 - **Middleware: three limits closed.**
   - **A handler that streams works under any middleware.** A synchronous
     handler's `res.stream[producer]()` did nothing under an
