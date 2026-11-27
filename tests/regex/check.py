@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run tests/regex/corpus.jsonl through this core's engine (the fuzz
-oracle's `regex` command, mojo_http/api/regex.mojo) and report every row
+oracle's `regex` command, mojo_http/regex/engine.mojo) and report every row
 it answers differently from Pydantic, and every row its two matchers (the
 NFA and the lazy DFA) answer differently from each other.
 

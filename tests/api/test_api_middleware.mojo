@@ -20,6 +20,7 @@ from mojo_http.api import (
     Response,
     Route,
 )
+from mojo_http.client.protocol import Header
 from mojo_http.runtime import sleep_ms
 from mojo_http.testing import TestClient
 
@@ -95,6 +96,37 @@ struct Waits(AsyncMiddleware, Copyable):
         res.header("X-Head", self.name)
 
 
+@fieldwise_init
+struct Guard(Copyable, Middleware):
+    """Raises as a route would: an `HTTPException` without the key, any
+    other error for /broken."""
+
+    def before(mut self, req: Request, res: Response) raises -> Bool:
+        if req.path() == "/broken":
+            raise Error("a fault of the middleware's own")
+        if not (req.header("x-key") == "secret"):
+            raise HTTPException(401, "Not authenticated", headers=[("WWW-Authenticate", "Bearer")])
+        return True
+
+
+@fieldwise_init
+struct LateGuard(AsyncMiddleware, Copyable):
+    """Raises after the rest has run, for /plain."""
+
+    __async def call(mut self, req: Request, res: Response, next: Next) raises -> Int:
+        _ = __await sleep_ms(1)
+        var code = __await next.run()
+        if req.path() == "/plain":
+            raise HTTPException(503, "afterwards")
+        return code
+
+
+def key() -> List[Header]:
+    var h = List[Header]()
+    h.append(Header("X-Key", "secret"))
+    return h^
+
+
 def routes() -> Api[NoState]:
     var api = Api[NoState](NoState(), title="middleware")
     api.get[Plain]("/plain")
@@ -151,6 +183,39 @@ def test_a_middleware_that_waits_around_them() raises:
     check(client, "/waiting", 200, "{\"said\":\"waited\"}", "a,w", "w,a")
     check(client, "/on-slow", 200, "{\"said\":\"got 7\"}", "a,w", "w,a")
     check(client, "/nowhere", 404, "{\"detail\":\"Not Found\"}", "a,w", "w,a")
+
+
+def test_what_a_middleware_raises_is_answered_as_a_routes_error() raises:
+    var api = routes()
+    api.add_middleware(Tag("a", ""))
+    api.add_middleware(Guard())
+    var client = TestClient(api^)
+    var refused = client.get("/plain?n=1")
+    assert_equal(refused.status, 401)
+    assert_equal(refused.text(), "{\"detail\":\"Not authenticated\"}")
+    assert_equal(refused.header("www-authenticate"), "Bearer")
+    assert_equal(refused.header("content-type"), "application/json")
+    assert_equal(joined(refused.header_all("x-head")), "a")
+    var let_in = client.get("/plain?n=1", headers=key())
+    assert_equal(let_in.status, 200)
+    assert_equal(let_in.text(), "{\"said\":\"plain 1\"}")
+    # Anything else is a 500, as from a route.
+    var broken = client.get("/broken", headers=key())
+    assert_equal(broken.status, 500)
+    assert_equal(broken.text(), "Internal Server Error")
+
+
+def test_raised_after_the_rest_it_replaces_the_response() raises:
+    var api = routes()
+    api.add_middleware(LateGuard())
+    var client = TestClient(api^)
+    var r = client.get("/plain?n=1")
+    assert_equal(r.status, 503)
+    assert_equal(r.text(), "{\"detail\":\"afterwards\"}")
+    assert_equal(len(r.header_all("content-type")), 1)
+    var other = client.get("/waiting")
+    assert_equal(other.status, 200)
+    assert_equal(other.text(), "{\"said\":\"waited\"}")
 
 
 def test_an_api_without_middleware_is_as_before() raises:

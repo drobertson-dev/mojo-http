@@ -647,6 +647,17 @@ CORS_CASES = [
     ("preflight for a path no route has", "OPTIONS", "/nowhere", {"Origin": APP, ACRM: "GET"}, None),
     ("OPTIONS that is no preflight", "OPTIONS", "/items", {"Origin": APP}, None),
     ("a preflight's fields without an origin: an ordinary OPTIONS", "OPTIONS", "/items", {ACRM: "GET"}, None),
+    # allow_origin_regex: https://(.+\.)?example\.org(:\d+)?, the whole origin.
+    ("an origin the pattern matches", "GET", "/items", {"Origin": "https://api.example.org"}, None),
+    ("the pattern's optional parts: none", "GET", "/items", {"Origin": "https://example.org"}, None),
+    ("the pattern's optional parts: both", "GET", "/items", {"Origin": "https://a.b.example.org:8443"}, None),
+    ("the pattern at the start only", "GET", "/items", {"Origin": "https://api.example.org.evil.example"}, None),
+    ("the pattern at the end only", "GET", "/items", {"Origin": "x-https://api.example.org"}, None),
+    ("another scheme", "GET", "/items", {"Origin": "http://api.example.org"}, None),
+    ("a dot that is not one", "GET", "/items", {"Origin": "https://apiXexample.org"}, None),
+    ("an error's response, for an origin the pattern matches", "GET", "/fail", {"Origin": "https://api.example.org"}, None),
+    ("preflight, an origin the pattern matches", "OPTIONS", "/items", {"Origin": "https://api.example.org", ACRM: "POST", ACRH: "X-Token"}, None),
+    ("preflight, an origin it does not", "OPTIONS", "/items", {"Origin": "https://example.org.evil.example", ACRM: "POST"}, None),
 ]
 CORSANY_CASES = [
     ("no origin", "GET", "/items", {}, None),

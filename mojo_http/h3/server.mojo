@@ -71,6 +71,7 @@ from mojo_http.http.server import (
     _ctx,
     _declared_mismatch,
     _no_stream,
+    start_producer,
     _req,
     _req_begin,
     _req_end,
@@ -520,7 +521,7 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     _send_head(h, q, hs, sc, code, length)
     if streaming:
         if not hs[].task:
-            sc[].stream_task = sc[].streamer(Stream(sc[].ctl, sc[].ctl_gen))
+            sc[].stream_task = start_producer(sc)
             hs[].producing = True
             _join(h, sc[].stream_task)
         return

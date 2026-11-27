@@ -4,7 +4,7 @@ from .access_log import AccessLog
 from .proxy import Forwarded, ProxyHeaders, SCHEME_HTTP, SCHEME_HTTPS
 from .app import App, Async, AsyncHandler, Endpoint, FnApp, ResponseInfo
 from .compress import Compress
-from .middleware import AsyncMiddleware, Middleware, MiddlewareStack, Next, WithMiddleware
+from .middleware import AsyncMiddleware, ErrorResponder, Middleware, MiddlewareStack, Next, WithMiddleware
 from .router import Router
 from .static import Static
 from .server import (

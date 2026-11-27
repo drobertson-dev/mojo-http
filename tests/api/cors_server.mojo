@@ -57,6 +57,7 @@ def main() raises:
     api.add_middleware(
         Cors(
             allow_origins=["https://app.example", "https://other.example"],
+            allow_origin_regex="https://(.+\\.)?example\\.org(:\\d+)?",
             allow_methods=["GET", "POST"],
             allow_headers=["X-Token"],
             allow_credentials=True,

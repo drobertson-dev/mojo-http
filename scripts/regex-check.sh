@@ -1,5 +1,5 @@
 #!/bin/sh
-# `pattern=`'s engine (mojo_http/api/regex.mojo) against the shared corpus
+# `pattern=`'s engine (mojo_http/regex/engine.mojo) against the shared corpus
 # (tests/regex/corpus.jsonl, Pydantic's answers): builds the fuzz oracle,
 # then runs tests/regex/check.py, which reports every row answered
 # differently. Arguments go to check.py (--show N).

@@ -30,7 +30,7 @@ in handoffs 59-60; both cores check their own engines against these files.
     - the 874 value aliases: as listed, and in upper case with spaces;
     - the 137 names of properties regex-syntax doesn't support, refused
       with a value.
-- `mojo_http/api/regex_unicode.mojo`: the tables for this core's engine,
+- `mojo_http/regex/unicode.mojo`: the tables for this core's engine,
   compressed (gap and length per range, in base 32).
 
 Regenerate (the crate from crates.io, about 0.35 MB):

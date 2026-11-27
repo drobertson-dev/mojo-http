@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Middleware: three limits closed.**
+  - **A handler that streams works under any middleware.** A synchronous
+    handler's `res.stream[producer]()` did nothing under an
+    `AsyncMiddleware`. Now the middleware's task sends the head and
+    awaits the producer, and `next.run()` returns when the body has been
+    sent; no task is made. The limit was this server's, not the
+    compiler's: the connection kept a thunk that spawned the producer,
+    from when the compiler could not call an async function through a
+    pointer. It keeps the producer itself now (`Conn.streamer`), which
+    the server spawns and a middleware awaits. Tested over HTTP/1.1 and
+    HTTP/2, with a 204 (no body, the producer does not run).
+  - **`before` and `call` may raise.** Under a plain application what
+    they raise is a 500; under an `Api` it is answered as a route's error
+    is, so `raise HTTPException(401, ...)` in a middleware is a 401 with
+    its detail and fields (`MiddlewareStack.on_error` is how an
+    application says which). Raised by `call` after `next.run()`, it
+    replaces the response while the head is not out. In FastAPI an
+    `HTTPException` raised in a middleware becomes a 500.
+  - **`Cors(allow_origin_regex=...)`**: the origins a pattern matches
+    whole, beside those listed, as Starlette's. The syntax is this
+    project's regex engine's (Rust's `regex` crate, as Pydantic uses for
+    `pattern=`): lookaround and backreferences are refused, and a pattern
+    that is refused matches no origin and says so when the middleware is
+    made (`regex_error()`). Ten more requests in the cors suite of `pixi
+    run api-check`, all matching Starlette 1.10. A program that uses
+    `Cors` is about 0.3 MB larger for the engine and its tables.
+  - **The regex engine has a package of its own,** `mojo_http.regex`
+    (it was `mojo_http/api/regex.mojo`): the API layer and the middleware
+    both use it. Its tables' file moved unchanged
+    (`tests/regex/manifest.json` has the same digest under the new path).
 - **Signed sessions** (`mojo_http.middleware.Sessions`, `session(req)`). A
   few values kept for a browser between its requests, in a cookie signed
   with HMAC-SHA-256: `get`, `set`, `pop`, `clear`. The cookie is this
@@ -48,8 +78,7 @@
     and `HttpsRedirect`, with the arguments and answers of Starlette's
     CORSMiddleware, TrustedHostMiddleware and HTTPSRedirectMiddleware
     (compared with Starlette 1.10 in four new suites of `pixi run
-    api-check`, 45 requests, all matching; `allow_origin_regex` is not
-    there); `RequestId` (an X-Request-Id on every response, the
+    api-check`, 45 requests, all matching); `RequestId` (an X-Request-Id on every response, the
     request's own if it brought one; `request_id(req)` for handlers);
     and `SecurityHeaders`.
   - `Request.is_secure()` and `Response.has_header(name)` are new.
@@ -58,10 +87,6 @@
     `tests/api/test_api_middleware.mojo`), with a WebSocket's whole
     conversation under them (`tests/client/test_websocket.mojo`), over
     HTTP/3 in `pixi run quic-check`, and under AddressSanitizer.
-  - Limits: a synchronous handler that sends its body with
-    `res.stream[producer]()` cannot be wrapped by an `AsyncMiddleware`
-    (keep to the three hooks, or make the handler async); the hooks do
-    not raise.
 - **One build, on the project's own toolchain** (2026-11-22). mojo-http is
   now built by one compiler: Mojo 1.2 with this project's 46 patches
   (`toolchain/`), pinned by `toolchain/dist.lock.json`. Modular's own

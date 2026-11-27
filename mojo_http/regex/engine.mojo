@@ -1,4 +1,4 @@
-"""Regular expressions for `pattern=`: Pydantic's string regex semantics,
+"""Regular expressions, first for `pattern=`: Pydantic's string regex semantics,
 which are Rust's `regex` crate as pydantic-core 2.50.2 bundles it
 (regex-syntax 0.8.11; tests/regex).
 
@@ -21,12 +21,12 @@ which are Rust's `regex` crate as pydantic-core 2.50.2 bundles it
 
 The parser follows regex-syntax's (its `ast/parse.rs`), the translation
 its `hir/translate.rs`, and property lookups its `unicode.rs`; the tables
-are mojo_http/api/regex_unicode.mojo, generated from the same crate.
+are mojo_http/regex/unicode.mojo, generated from the same crate.
 tests/regex/corpus.jsonl checks the lot against Pydantic."""
 
 from std.collections import Dict
 
-from .regex_unicode import (
+from .unicode import (
     AGE_DATA,
     AGE_NAMES,
     BOOL_DATA,
@@ -220,7 +220,7 @@ def _single(c: Int) -> List[Int]:
 
 
 # --------------------------------------------------------------------------
-# Unicode data (mojo_http/api/regex_unicode.mojo)
+# Unicode data (mojo_http/regex/unicode.mojo)
 # --------------------------------------------------------------------------
 
 comptime _TERM = "0123456789ABCDEFGHIJKLMNOPQRSTUV"

@@ -88,6 +88,7 @@ from mojo_http.http.server import (
     _count_request,
     _ctx,
     _no_stream,
+    start_producer,
     _req,
     _req_end,
     _res,
@@ -1436,7 +1437,7 @@ def _respond(h: H2Ptr, i: Int):
         return
     s[].end_pending = not streaming
     if streaming and not s[].task:
-        sc[].stream_task = sc[].streamer(Stream(sc[].ctl, sc[].ctl_gen))
+        sc[].stream_task = start_producer(sc)
         s[].producing = True
 
 

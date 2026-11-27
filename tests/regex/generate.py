@@ -22,7 +22,7 @@ Writes, deterministically for a seed:
   own.
 - tests/regex/manifest.json: versions, the crate's checksum, the seed, this
   script's digest, each output's digest, and what was checked.
-- mojo_http/api/regex_unicode.mojo: the tables, compressed (see `encode`).
+- mojo_http/regex/unicode.mojo: the tables, compressed (see `encode`).
 
 Apache License 2.0, as the rest of mojo-http; mojo-native-http may use it
 with attribution. regex-syntax's tables carry the Unicode license
@@ -783,7 +783,7 @@ def main():
     ap.add_argument("--crate", type=Path, required=True, help="the extracted regex-syntax-0.8.11 directory")
     ap.add_argument("--crate-file", type=Path, required=True, help="regex-syntax-0.8.11.crate, for its checksum")
     ap.add_argument("--out", type=Path, default=ROOT / "tests" / "regex")
-    ap.add_argument("--mojo", type=Path, default=ROOT / "mojo_http" / "api" / "regex_unicode.mojo")
+    ap.add_argument("--mojo", type=Path, default=ROOT / "mojo_http" / "regex" / "unicode.mojo")
     ap.add_argument("--seed", type=int, default=59)
     ap.add_argument("--generated", type=int, default=1500)
     args = ap.parse_args()

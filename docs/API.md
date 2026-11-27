@@ -420,7 +420,7 @@ struct Search(Route):
 
 **Patterns.** `pattern="^[a-z0-9_-]{3,16}$"` is Pydantic's: Rust's `regex`
 crate, as pydantic-core 2.50.2 bundles it (regex-syntax 0.8.11). The
-engine is [mojo_http/api/regex.mojo](../mojo_http/api/regex.mojo), checked
+engine is [mojo_http/regex/engine.mojo](../mojo_http/regex/engine.mojo), checked
 against Pydantic by a shared corpus ([tests/regex](../tests/regex)) and a
 fuzz target (handoffs 59-60).
 - **A search, not a full match.** `abc` matches `xabcx`. `$` is the end of
@@ -881,7 +881,7 @@ arguments):
 
 | | FastAPI's | |
 |---|---|---|
-| `Cors` | `CORSMiddleware` | the same arguments and answers (not `allow_origin_regex`) |
+| `Cors` | `CORSMiddleware` | the same arguments and answers; `allow_origin_regex` in this layer's regex syntax (`pattern=`'s: no lookaround or backreferences) |
 | `TrustedHost` | `TrustedHostMiddleware` | the same |
 | `HttpsRedirect` | `HTTPSRedirectMiddleware` | the same, and `proxy=` for a proxy that ends TLS |
 | `Compress` (an application wrapper, `mojo_http.http`) | `GZipMiddleware` | |
@@ -978,8 +978,12 @@ struct Timed(AsyncMiddleware, Copyable):
   the document and the docs page.
 - **Each worker has its own copy** of each middleware; what all workers
   share, a middleware holds by reference.
-- **The hooks do not raise:** to refuse, set the status and the body and
-  return False.
+- **`before` and `call` may raise,** and what they raise is answered as a
+  route's error is: `raise HTTPException(401, "Not authenticated")` from
+  a middleware is that 401, anything else a 500. (In FastAPI an
+  `HTTPException` raised in a middleware is not handled: it becomes a
+  500.) `on_head` and `after` do not raise.
+- **A route that streams** does so under any middleware.
 - **Any application** takes them, not only an Api: `WithMiddleware(app)`
   (`mojo_http.http.middleware`, which has the rest of the rules).
 
@@ -997,7 +1001,7 @@ struct Timed(AsyncMiddleware, Copyable):
   [ASGI bridge](ASGI.md) serves as it is.
 
 `pixi run api-check` compares `Cors`, `TrustedHost` and `HttpsRedirect` with
-Starlette's own (four suites, cors, corsany, hosts and https: 45 requests;
+Starlette's own (four suites, cors, corsany, hosts and https: 55 requests;
 [tests/api/cors_server.mojo](../tests/api/cors_server.mojo) and the three
 beside it against the `fastapi_*_app.py` of the same names). The hooks
 themselves are tested over HTTP/1.1 and HTTP/2

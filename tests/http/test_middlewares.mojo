@@ -248,6 +248,50 @@ def test_cors_any_origin_with_credentials() raises:
     assert_equal(pre.header("access-control-allow-private-network"), "true")
 
 
+def test_cors_origins_by_pattern() raises:
+    """`allow_origin_regex`: the origins the pattern matches whole, beside
+    those listed."""
+    var app = WithMiddleware(routes())
+    app.add(Cors(allow_origins=["https://app.example"], allow_origin_regex="https://(.+\\.)?example\\.org(:\\d+)?"))
+    var client = TestClient(app^)
+    for origin in ["https://api.example.org", "https://example.org", "https://a.b.example.org:8443", "https://app.example"]:
+        var r = client.get("/hello", one("Origin", origin))
+        assert_equal(r.header("access-control-allow-origin"), origin)
+    for origin in [
+        "https://api.example.org.evil.example",  # the pattern at its start only
+        "x-https://api.example.org",  # at its end only
+        "http://api.example.org",
+        "https://apiXexample.org",
+        "https://other.example",
+    ]:
+        var r = client.get("/hello", one("Origin", origin))
+        assert_equal(r.status, 200)
+        assert_equal(r.header("access-control-allow-origin"), "", origin)
+    var pre = client.request("OPTIONS", "/hello", headers=two("Origin", "https://api.example.org", "Access-Control-Request-Method", "GET"))
+    assert_equal(pre.status, 200)
+    assert_equal(pre.header("access-control-allow-origin"), "https://api.example.org")
+    var refused = client.request("OPTIONS", "/hello", headers=two("Origin", "https://example.org.evil.example", "Access-Control-Request-Method", "GET"))
+    assert_equal(refused.status, 400)
+    assert_equal(refused.text(), "Disallowed CORS origin")
+
+
+def test_cors_a_pattern_that_is_refused_matches_nothing() raises:
+    # Lookaround is Python's `re`, not this engine's: refused, said, and
+    # no origin is let in by it.
+    var cors = Cors(allow_origins=["https://app.example"], allow_origin_regex="https://(?!evil).*")
+    assert_true(cors.regex_error().byte_length() > 0, "a lookahead compiled")
+    assert_equal(Cors(allow_origin_regex="https://.*").regex_error(), "")
+    assert_equal(Cors().regex_error(), "")
+    var app = WithMiddleware(routes())
+    app.add(cors^)
+    var client = TestClient(app^)
+    var r = client.get("/hello", one("Origin", "https://good.example"))
+    assert_equal(r.status, 200)
+    assert_equal(r.header("access-control-allow-origin"), "")
+    var listed_one = client.get("/hello", one("Origin", "https://app.example"))
+    assert_equal(listed_one.header("access-control-allow-origin"), "https://app.example")
+
+
 def test_cors_private_network_not_allowed() raises:
     var client = listed()
     var pre = client.options(

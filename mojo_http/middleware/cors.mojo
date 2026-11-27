@@ -22,13 +22,22 @@ answers of Starlette's CORSMiddleware (FastAPI's; compared with Starlette
 - `allow_private_network` answers a preflight's
   Access-Control-Request-Private-Network with leave; without it such a
   preflight is refused.
-- Not here: `allow_origin_regex`.
+- `allow_origin_regex` allows the origins the pattern matches whole (as
+  Starlette's `fullmatch`), beside those listed. The syntax is that of
+  the API layer's `pattern=` (mojo_http/regex: Rust's `regex`
+  crate, as Pydantic uses), matched in linear time: what Python's `re`
+  has beyond it (lookaround, backreferences) is refused. A pattern that
+  is refused matches no origin, and says why on standard error when the
+  middleware is made; `regex_error()` has the message.
 
 Add it before the middleware whose answers browsers should be able to
 read (an authentication check's 401, say): the first one added is the
 outermost.
 """
 
+from std.sys import stderr
+
+from mojo_http.regex import Regex, compile_regex
 from mojo_http.http import Middleware, Request, Response
 
 comptime _PREFLIGHT_VARY = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"
@@ -88,11 +97,16 @@ struct Cors(Copyable, Middleware):
     var _private_network: Bool
     var _expose: String
     var _max_age: String
+    var _origin_regex: Regex
+    """`allow_origin_regex`, anchored at both ends; `ok` only if one was
+    given and compiled."""
+    var _regex_error: String
 
     def __init__(
         out self,
         *,
         allow_origins: List[String] = List[String](),
+        allow_origin_regex: StringSpan = "",
         allow_methods: List[String] = ["GET"],
         allow_headers: List[String] = List[String](),
         allow_credentials: Bool = False,
@@ -120,6 +134,24 @@ struct Cors(Copyable, Middleware):
         self._private_network = allow_private_network
         self._expose = _joined(expose_headers)
         self._max_age = String(max_age)
+        self._origin_regex = Regex()
+        self._regex_error = String()
+        if allow_origin_regex.byte_length() > 0:
+            # The whole origin, as Starlette's `fullmatch`.
+            self._origin_regex = compile_regex(String("^(?:", allow_origin_regex, ")$"))
+            if not self._origin_regex.ok:
+                self._regex_error = self._origin_regex.message.copy()
+                print(
+                    "mojo_http.middleware.Cors: allow_origin_regex refused, so it matches no origin: ",
+                    self._regex_error,
+                    sep="",
+                    file=stderr,
+                )
+
+    def regex_error(self) -> String:
+        """Why `allow_origin_regex` was refused, or "" (none given, or it
+        compiled)."""
+        return self._regex_error.copy()
 
     def _allowed(self, origin: StringSpan) -> Bool:
         if self._all_origins:
@@ -127,7 +159,7 @@ struct Cors(Copyable, Middleware):
         for o in self._origins:
             if origin == StringSpan(o):
                 return True
-        return False
+        return self._origin_regex.ok and self._origin_regex.search(origin)
 
     def before(mut self, req: Request, res: Response) -> Bool:
         var origin = req.header("origin")

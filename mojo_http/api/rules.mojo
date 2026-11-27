@@ -6,7 +6,7 @@ from std.collections import Dict
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
 
-from .regex import Regex, compile_regex
+from mojo_http.regex import Regex, compile_regex
 
 comptime NO_PATTERN = "\x00no pattern"
 """A `pattern` that isn't one (`pattern=""` is one: it matches everything)."""
@@ -47,7 +47,7 @@ def _compile[p: StaticString]() -> Regex:
 
 def matches[pattern: StaticString](text: StringSpan) -> Bool:
     """Whether `text` matches `pattern` as Pydantic's engine does: a
-    search (mojo_http/api/regex.mojo). The pattern is compiled once per
+    search (mojo_http/regex/engine.mojo). The pattern is compiled once per
     process, then shared (each pattern its own global)."""
     comptime G = _Global[get_static_string["mojo_http.regex:", pattern](), _compile[pattern]]
     try:

@@ -56,19 +56,28 @@ What to know:
   an async one (the body is read before a synchronous handler runs, as the
   server would have); no task is made for it.
 - **A synchronous handler that sends its body with `res.stream[producer]()`
-  cannot be wrapped by an `AsyncMiddleware`:** the producer would not run.
-  Make the handler async (`res.send`), or keep to the three hooks.
-- **The hooks do not raise.** To refuse a request, set the status and body
-  and return False.
+  does so under any of them.** Under an `AsyncMiddleware` the producer
+  runs in the request's own task, after the head: `next.run()` returns
+  when the body has been sent.
+- **`before` and `call` may raise.** What is raised becomes the response,
+  and the rest does not run: under a plain application a 500; under
+  `mojo_http.api`'s `Api` what a route's error would be (an
+  `HTTPException`'s status, detail and fields; a 500 for anything else).
+  A middleware that raises has answered, as one whose `before` returned
+  False has. Raised by `call` after `next.run()`, it replaces the response
+  the rest made, unless the head is out: then the response is cut short.
+  `on_head` and `after` do not raise: by then the response is decided.
 - **Not for WebSocket handshakes' heads** (`on_head` is not called for a
   101 or an extended CONNECT's 200), and not for requests the server
   refuses before the application is asked (a malformed head, a body over
   `max_body` for a synchronous handler).
 """
 
+from std.sys import stderr
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from .app import App, AsyncHandler, Endpoint, ResponseInfo
+from .handles import produce_registered
 from .server import ERR_TOO_LARGE, Handler, Request, Response
 from mojo_http.runtime.io import ERR_TIMED_OUT
 
@@ -102,8 +111,9 @@ trait Middleware(Copyable, Deinitable, Movable):
         """On the worker, before it accepts: this copy is that worker's."""
         pass
 
-    def before(mut self, req: Request, res: Response) -> Bool:
-        """Before the handler. False: this middleware has answered."""
+    def before(mut self, req: Request, res: Response) raises -> Bool:
+        """Before the handler. False: this middleware has answered. What
+        it raises is the answer too (see the module docs)."""
         return True
 
     def on_head(mut self, req: Request, res: Response):
@@ -118,13 +128,27 @@ trait Middleware(Copyable, Deinitable, Movable):
 trait AsyncMiddleware(Middleware):
     """A middleware that waits: `call` takes the place of `before`."""
 
-    __async def call(mut self, req: Request, res: Response, next: Next) -> Int:
+    __async def call(mut self, req: Request, res: Response, next: Next) raises -> Int:
         ...
 
 
+comptime ErrorResponder = def(Request, Response, String) thin -> None
+"""What makes a response of an error a middleware raised (its text):
+`MiddlewareStack.on_error`."""
+
+
+def _plain_error(req: Request, res: Response, message: String):
+    """A plain application's answer to a middleware that raised: the
+    server's own 500, and the error on standard error."""
+    print("mojo_http: a middleware raised: ", message, sep="", file=stderr)
+    res.status(500)
+    res.header("Content-Type", "text/plain")
+    res.text("500 Internal Server Error\n")
+
+
 comptime _Start = def(Int, Int) thin -> None
-comptime _Before = def(Int, Request, Response) thin -> Bool
-comptime _Call = __async def(Int, Request, Response, Next) thin -> Int
+comptime _Before = def(Int, Request, Response, ErrorResponder) thin -> Bool
+comptime _Call = __async def(Int, Request, Response, Next, ErrorResponder) thin -> Int
 comptime _Head = def(Int, Request, Response) thin -> None
 comptime _After = def(Int, Request, ResponseInfo) thin -> None
 comptime _Clone = def(Int) thin -> Int
@@ -135,13 +159,24 @@ def _mw_start[M: Middleware](state: Int, worker: Int):
     Pointer[M, MutUntrackedOrigin](unsafe_from_address=state)[].start(worker)
 
 
-def _mw_before[M: Middleware](state: Int, req: Request, res: Response) -> Bool:
-    return Pointer[M, MutUntrackedOrigin](unsafe_from_address=state)[].before(req, res)
+def _mw_before[M: Middleware](state: Int, req: Request, res: Response, fail: ErrorResponder) -> Bool:
+    try:
+        return Pointer[M, MutUntrackedOrigin](unsafe_from_address=state)[].before(req, res)
+    except e:
+        fail(req, res, String(e))
+        return False
 
 
-__async def _mw_call[M: Middleware](state: Int, req: Request, res: Response, next: Next) -> Int:
+__async def _mw_call[M: Middleware](state: Int, req: Request, res: Response, next: Next, fail: ErrorResponder) -> Int:
     comptime if conforms_to(M, AsyncMiddleware):
-        return __await Pointer[M, MutUntrackedOrigin](unsafe_from_address=state)[].call(req, res, next)
+        try:
+            return __await Pointer[M, MutUntrackedOrigin](unsafe_from_address=state)[].call(req, res, next)
+        except e:
+            if res.committed():
+                return 1  # the head is out: the response is cut short
+            res.reset()  # what the rest made of it, if it ran
+            fail(req, res, String(e))
+            return 0
     else:
         return 0
 
@@ -208,12 +243,15 @@ struct MiddlewareStack(Copyable, Movable):
     var _pending: List[_Pending]
     var _free: List[Int]
     """Records of `_pending` to use again."""
+    var _fail: ErrorResponder
+    """The response for what a middleware raises."""
 
     def __init__(out self):
         self._layers = List[_Layer]()
         self._waits = False
         self._pending = List[_Pending]()
         self._free = List[Int]()
+        self._fail = _plain_error
 
     def __init__(out self, *, copy: Self):
         self._layers = List[_Layer](capacity=len(copy._layers))
@@ -224,6 +262,7 @@ struct MiddlewareStack(Copyable, Movable):
         self._waits = copy._waits
         self._pending = List[_Pending]()
         self._free = List[Int]()
+        self._fail = copy._fail
 
     def __deinit__(deinit self):
         for layer in self._layers:
@@ -250,6 +289,12 @@ struct MiddlewareStack(Copyable, Movable):
                 _mw_drop[M],
             )
         )
+
+    def on_error(mut self, respond: ErrorResponder):
+        """How an error raised by a middleware's `before` or `call` becomes
+        a response (by default the server's 500): for an application whose
+        handlers' errors have a form of their own (`mojo_http.api`)."""
+        self._fail = respond
 
     @always_inline
     def is_empty(self) -> Bool:
@@ -339,7 +384,7 @@ def _run_buffered(req: Request, res: Response):
     var n = len(s[]._layers)
     var k = 0
     while k < n:
-        if not s[]._layers[k].before(s[]._layers[k].state, req, res):
+        if not s[]._layers[k].before(s[]._layers[k].state, req, res, s[]._fail):
             s[]._pending[record].depth = k
             return
         k += 1
@@ -383,8 +428,8 @@ __async def _run_from(stack: Int, record: Int, k: Int, req: Request, res: Respon
             s[]._pending[record].depth = at + 1
             var call = s[]._layers[at].call
             var state = s[]._layers[at].state
-            return __await call(state, req, res, Next(stack, record, at + 1, req, res))
-        if not s[]._layers[at].before(s[]._layers[at].state, req, res):
+            return __await call(state, req, res, Next(stack, record, at + 1, req, res), s[]._fail)
+        if not s[]._layers[at].before(s[]._layers[at].state, req, res, s[]._fail):
             s[]._pending[record].depth = at
             return 0
         at += 1
@@ -398,6 +443,10 @@ __async def _run_from(stack: Int, record: Int, k: Int, req: Request, res: Respon
     if code != 0:
         return _refuse_body(res, code)
     inner._call(req, res)
+    if res._produces():
+        # It asked for its body to be produced (`Response.stream`): the
+        # head goes out, and the producer is awaited here.
+        return __await produce_registered(res)
     return 0
 
 

@@ -114,7 +114,6 @@ from .server import (
     _file_send_step,
     _send_step,
     _shared_send_step,
-    _spawn_stream,
 )
 
 
@@ -215,6 +214,7 @@ def _req_begin(ca: Int):
     c[].zstream = False
     c[].head_made = False
     c[].head_hook = False
+    c[].produce = False
 
 @no_inline
 def app_head(c: ConnPtr):
@@ -1145,14 +1145,25 @@ struct Response(TrivialRegisterPassable):
             res.stream[ticker]()
 
         For synchronous handlers; an async handler sends itself (`send`).
-        (So not for a synchronous handler that a middleware which waits
-        has turned into part of an async one: `mojo_http.http.middleware`.)
-        """
+        Under a middleware that waits (`mojo_http.http.middleware`) a
+        synchronous handler is part of an async one: there the head goes
+        out and the producer is awaited in that handler's task, and no
+        task is made for it."""
         var a = self._open()
-        if a == 0 or _conn(a)[].endpoint.is_task():
+        if a == 0:
             return
-        _conn(a)[].streaming = True
-        _conn(a)[].streamer = _spawn_stream[producer]
+        var c = _conn(a)
+        c[].streamer = producer
+        if c[].endpoint.is_task():
+            c[].produce = True  # for the handler around this one: `produce_registered`
+        else:
+            c[].streaming = True
+
+    @always_inline
+    def _produces(self) -> Bool:
+        """Whether a producer waits for `produce_registered`."""
+        var a = _live(self._h, self._g)
+        return a != 0 and _conn(a)[].produce
 
     def send(self, text: StringSpan) -> StreamSend:
         """Awaitable (async handlers): send `text` as the next piece of the
@@ -1202,6 +1213,36 @@ struct Response(TrivialRegisterPassable):
         handshake and sends the 101 (over HTTP/2 and HTTP/3 the 200) (see
         `mojo_http/http/websocket.mojo`)."""
         return WebSocket(self._h, self._g)
+
+__async def produce_registered(res: Response) -> Int:
+    """For a handler that runs as a task and has just called a synchronous
+    one (a middleware that waits, around it), which registered a producer
+    for its body (`Response.stream`; `Response._produces`): the head goes
+    out, with any body set so far, and the producer is awaited here, in
+    this task, as the server runs it after a synchronous handler returns.
+    What the task's handler is to return: 0, or nonzero to abort the
+    response. A HEAD request's response, a 204 and a 304 have no body: the
+    producer does not run for them."""
+    var a = _live(res._h, res._g)
+    if a == 0:
+        return 1
+    var c = _conn(a)
+    if not c[].produce:
+        return 0
+    c[].produce = False
+    var code = c[].status
+    if code == 204 or code == 304:
+        return 0
+    var producer = c[].streamer
+    if __await res.send("") != 0:
+        return 1
+    a = _live(res._h, res._g)
+    if a == 0:
+        return 1
+    if _conn(a)[].stream_quiet:
+        return 0
+    return __await producer(Stream(res._h, res._g))
+
 
 @fieldwise_init
 struct Stream(TrivialRegisterPassable):

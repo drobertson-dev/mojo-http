@@ -186,27 +186,25 @@ from .lifecycle import (
 
 comptime Handler = def(Request, Response) thin -> None
 comptime Streamer = __async def(Stream) thin -> Int
-"""A streaming body producer, run as its own task after the handler opts in
-with `Response.stream[producer]()`. Return 0 normally; any other value closes
-the connection after the stream ends."""
-
-comptime _StreamSpawner = def(Stream) thin -> RawTask
-"""Mojo 1.1.0 and 1.2.0 cannot call an async function through a runtime pointer
-("indirect calls to async functions not yet supported"), so the connection
-stores a synchronous thunk, instantiated per producer at compile time, that
-spawns the producer's task."""
+"""A streaming body producer, run after the handler opts in with
+`Response.stream[producer]()`: as a task of its own, or awaited by the
+handler's task when that is a middleware's (`produce_registered`). Return
+0 normally; any other value closes the connection after the stream ends."""
 
 
-def _spawn_stream[producer: Streamer](s: Stream) -> RawTask:
-    return spawn(producer(s)).into_raw()
+@no_inline
+def start_producer(c: ConnPtr) -> RawTask:
+    """The producer a synchronous handler registered (`Response.stream`),
+    started as a task of its own once the response's head is out."""
+    return spawn(c[].streamer(Stream(c[].ctl, c[].ctl_gen))).into_raw()
 
 
 def _no_handler(req: Request, res: Response):
     pass
 
 
-def _no_stream(s: Stream) -> RawTask:
-    return RawTask(0, 0)
+__async def _no_stream(s: Stream) -> Int:
+    return 0
 
 
 @fieldwise_init
@@ -624,7 +622,7 @@ struct Conn(Movable):
     var req_start: Int
     """When the request's head was parsed (`ResponseInfo.duration_ns`)."""
     var stream_task: RawTask
-    var streamer: _StreamSpawner
+    var streamer: Streamer
     var wait_since: Int
     """When the current body read started waiting for bytes (-1: not
     waiting)."""
@@ -761,8 +759,12 @@ struct Conn(Movable):
     of the parts before: tests/http/test_server.mojo.)"""
     var head_hook: Bool
     """The application's `on_head` is still to be called for this request's
-    response (`app_head`). (The record's last field: its layout is
-    measured, tests/http/test_server.mojo.)"""
+    response (`app_head`). (At the record's end: its layout is measured,
+    tests/http/test_server.mojo.)"""
+    var produce: Bool
+    """A synchronous handler called from one that runs as a task (a
+    middleware that waits, around it) registered a producer
+    (`Response.stream`): that task is to await it (`produce_registered`)."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
         self.src = src
@@ -833,6 +835,7 @@ struct Conn(Movable):
         self.declared_len = -1
         self.head_made = False
         self.head_hook = False
+        self.produce = False
         self.compress_level = 0
         self.compress_min = 0
         self.streaming = False
@@ -2202,7 +2205,7 @@ def _in_stream_head(c: ConnPtr) -> Int:
         return _send_failed(c, r)
     c[].out.clear()
     c[].head_out = True
-    c[].stream_task = c[].streamer(Stream(c[].ctl, c[].ctl_gen))
+    c[].stream_task = start_producer(c)
     c[].state = S_STREAM_WAIT
     return _RUN_ON
 

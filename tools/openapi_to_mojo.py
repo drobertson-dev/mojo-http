@@ -130,7 +130,7 @@ def input_params(schema, where, model=False):
             params.append(f"{name}={v}")
     if "pattern" in inner:
         # Pydantic's regular expressions, as the API layer takes them
-        # (mojo_http/api/regex.mojo); a pattern it refuses stops the server.
+        # (mojo_http/regex/engine.mojo); a pattern it refuses stops the server.
         params.append(f"pattern={json.dumps(inner['pattern'], ensure_ascii=False)}")
     for key in ("multipleOf", "format"):
         if key in inner and not (key == "format" and inner[key] in FORMATS):

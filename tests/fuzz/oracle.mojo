@@ -29,7 +29,7 @@ from mojo_http.api import Date, DateTime, Field, IntEnum, Map, OneOf, UUID, from
 from mojo_http.api.api import _body_bytes, _from_text, _text
 from mojo_http.api.json import detail_json, quote
 from mojo_http.api.multipart import _Spool, _close_spool, _feed, _spool_at, _spool_end
-from mojo_http.api.regex import Regex, compile_regex
+from mojo_http.regex import Regex, compile_regex
 from mojo_http.api.security import b64decode
 from mojo_http.client.client import read_response
 from mojo_http.client.protocol import Response

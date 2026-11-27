@@ -17,6 +17,7 @@ app = FastAPI(title="cors")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://app.example", "https://other.example"],
+    allow_origin_regex=r"https://(.+\.)?example\.org(:\d+)?",
     allow_methods=["GET", "POST"],
     allow_headers=["X-Token"],
     allow_credentials=True,

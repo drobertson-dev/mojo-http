@@ -703,6 +703,12 @@ def _send_error(res: Response, message: String, route: StringSpan):
     res.text("Internal Server Error")
 
 
+def _middleware_error(req: Request, res: Response, message: String):
+    """What a middleware of the application raised, answered as a route's
+    error is (`MiddlewareStack.on_error`)."""
+    _send_error(res, message, "a middleware")
+
+
 def _serve[R: Route](req: Request, res: Response):
     """What a route's requests run: its dependencies, then R built from the
     request, then the error or the 422, or `handle` and its result as
@@ -3509,6 +3515,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self._page = String()
         self._redirect_page = String()
         self._middleware = MiddlewareStack()
+        self._middleware.on_error(_middleware_error)
 
     # -------------------------------------------------- middleware
 
@@ -3519,7 +3526,9 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         has. In the order added: the first added is the outermost, so it
         runs first on the way in and has the last word on the head. (In
         Starlette the last one added is the outermost.) Each worker has
-        its own copy."""
+        its own copy. What its `before` or `call` raises is answered as a
+        route's error is: an `HTTPException` with its status, detail and
+        fields, anything else with a 500."""
         self._middleware.add(middleware^)
 
     # ------------------------------------------------------ routes
