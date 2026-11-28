@@ -116,6 +116,69 @@ def open_read(path: StringSpan) -> Int:
     return Int(fd)
 
 
+comptime _F_GETPATH = c_int(50)
+"""macOS: fcntl's command for an open file's path."""
+
+
+def descriptor_under(fd: Int, root: StringSpan) -> Bool:
+    """Whether the file the open descriptor `fd` refers to is `root` or
+    somewhere beneath it, by the path the kernel has for the descriptor now
+    (Linux: where /proc/self/fd/N leads; macOS: F_GETPATH). `root` is a
+    canonical path (`real_path`). False too if that path can't be had (no
+    /proc), and for an empty root.
+
+    A name checked and then opened may be another file by the time it is
+    opened: an entry swapped for a symlink in between. What a descriptor
+    refers to can't be swapped, so this is asked of the descriptor, after
+    the open and before anything is read from it. Nothing on the heap."""
+    var rl = root.byte_length()
+    if rl == 0 or fd < 0:
+        return False
+    var buf = Array[UInt8, _PATH_MAX](uninitialized=True)
+    var at = Int(buf.unsafe_ptr())
+    var n = -1
+    comptime if CompilationTarget.is_linux():
+        # "/proc/self/fd/" and the number, written without a String.
+        var link = Array[UInt8, 40](uninitialized=True)
+        var lp = Int(link.unsafe_ptr())
+        var k = 0
+        for b in "/proc/self/fd/".as_bytes():
+            _bytes_at(lp)[unsafe_offset=k] = b
+            k += 1
+        var digits = 1
+        var v = fd
+        while v >= 10:
+            v //= 10
+            digits += 1
+        v = fd
+        for d in range(digits):
+            _bytes_at(lp)[unsafe_offset=k + digits - 1 - d] = UInt8(48 + v % 10)
+            v //= 10
+        _bytes_at(lp)[unsafe_offset=k + digits] = 0
+        n = external_call["readlink", Int](lp, _bytes_at(at), _PATH_MAX)
+        _ = link^
+    else:
+        _bytes_at(at)[] = 0
+        if Int(external_call["fcntl", c_int, num_fixed_args=2](c_int(fd), _F_GETPATH, _bytes_at(at))) == 0:
+            n = 0
+            while n < _PATH_MAX and _bytes_at(at)[unsafe_offset=n] != 0:
+                n += 1
+    # A path that filled the buffer may have been cut short: not taken.
+    var under = n >= rl and n < _PATH_MAX
+    if under:
+        var r = root.unsafe_ptr()
+        for i in range(rl):
+            if _bytes_at(at)[unsafe_offset=i] != r[unsafe_offset=i]:
+                under = False
+                break
+        # The root itself, or an entry beneath it ("/srv/www-old" is not
+        # beneath "/srv/www"). A root of "/" holds everything.
+        if under and n > rl and rl > 1 and _bytes_at(at)[unsafe_offset=rl] != UInt8(47):
+            under = False
+    _ = buf^
+    return under
+
+
 @always_inline
 def _info_at(p: Int) -> FileInfo:
     """The fields of the `struct stat` at `p`."""

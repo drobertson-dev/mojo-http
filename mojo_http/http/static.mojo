@@ -29,7 +29,13 @@ What it sends:
 What it refuses (the request goes to the wrapped application instead, as
 for a missing file): paths with `..`, empty or `.`-prefixed segments
 (dotfiles), NUL or malformed percent-escapes, and anything whose canonical
-path (`realpath`, symlinks resolved) is outside the root.
+path (`realpath`, symlinks resolved) is outside the root. That check is of
+a name, and a name can be made to lead elsewhere before it is opened (an
+entry swapped for a symlink by someone who can write under the root). So
+after each open, the first and a large file's again for each response, the
+descriptor itself is shown to lead inside the root (`descriptor_under`:
+on Linux, where /proc says it leads), and nothing is sent from one that
+doesn't. An empty root serves nothing.
 
 Pre-compressed files (`precompressed=True`): beside `app.js`, an
 `app.js.br` or `app.js.gz` is sent instead to a client whose
@@ -86,6 +92,7 @@ from mojo_http.platform.fs import (
     S_IFDIR,
     S_IFREG,
     close_file,
+    descriptor_under,
     file_info,
     open_read,
     path_info,
@@ -201,7 +208,7 @@ struct Static[A: App](App):
 
 # --------------------------------------------------------------- the cache
 
-comptime _META = 160
+comptime _META = 168
 """A served file's block: these bytes about it, then its bytes (cached) or
 its canonical path (read from the disk for each response)."""
 comptime _M_OWNER = 0
@@ -224,6 +231,10 @@ is, as the Last-Modified date's is: not for each response."""
 comptime _M_DATE = 128
 comptime _DATE_LEN = 29
 """An IMF-fixdate's length."""
+comptime _M_ROOT = 160
+"""The length of the root the file was found under: that much of its
+canonical path, which a file read from the disk is held to each time it's
+opened."""
 comptime _F_BYTES = 1
 """The file's bytes follow (else its canonical path)."""
 comptime _F_VARY = 2
@@ -571,19 +582,28 @@ struct _Cache(Movable):
         for i in range(len(self.slots)):
             self.slots[i] = 0
 
-    def load(mut self, r: Int, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
+    def load(mut self, r: Int, root: StringSpan, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
         """Open the file and make representation `r`'s block: its bytes if
         they fit, else its canonical path. Its directories are watched
         first, then the file itself, before it's looked at: a change while
         it's read is heard, by whatever name it's made. (Should the path
         name another file by the time it's watched, that replacement is
-        an event already waiting in its directory's watch.)"""
+        an event already waiting in its directory's watch.)
+
+        `canonical` was resolved and found inside `root` a moment ago, and
+        a name can be made to lead elsewhere in a moment: an entry along it
+        swapped for a symlink. So what is read is a descriptor that is
+        itself shown to lead inside the root (`descriptor_under`), whatever
+        its name leads to by then."""
         var named = self.reps[r].path.copy()
         self.watch_path(named)
         if canonical != named:
             self.watch_path(canonical)
         var fd = open_read(canonical)
         if fd < 0:
+            return False
+        if not descriptor_under(fd, root):
+            close_file(fd)
             return False
         self.unwatch(r)
         if self.watch >= 0:
@@ -624,6 +644,7 @@ struct _Cache(Movable):
         _put(b, _M_MTIME_NS, info.mtime_ns)
         _put(b, _M_INO, info.ino)
         _put(b, _M_DATA, info.size if keep else canonical.byte_length())
+        _put(b, _M_ROOT, root.byte_length())
         var tag = _etag(info)
         _put(b, _M_ETAG_LEN, tag.byte_length())
         unsafe_memcpy(
@@ -663,7 +684,7 @@ struct _Cache(Movable):
         var canonical = real_path(self.reps[r].path)
         if not _inside(canonical, root):
             return False
-        return self.load(r, canonical, content_type(self.reps[3 * i].path), coding)
+        return self.load(r, root, canonical, content_type(self.reps[3 * i].path), coding)
 
     def pick(mut self, root: StringSpan, prefix: StringSpan, req: Request) -> Int:
         """The block to answer `req` from, with a reference taken for it;
@@ -710,7 +731,7 @@ struct _Cache(Movable):
                 return 0
             i = self.add(path)
             self.name(i, named)
-            if not self.load(3 * i, canonical, content_type(named), _IDENTITY):
+            if not self.load(3 * i, root, canonical, content_type(named), _IDENTITY):
                 return 0
             self.reps[3 * i].checked = gen
         var block = self.reps[3 * i].block
@@ -741,7 +762,7 @@ struct _Cache(Movable):
         if not _locate(root, prefix, path, named, canonical):
             return False
         self.name(i, named)
-        return self.load(3 * i, canonical, content_type(named), _IDENTITY)
+        return self.load(3 * i, root, canonical, content_type(named), _IDENTITY)
 
 
 def _same(a: Int, b: Int, n: Int) -> Bool:
@@ -799,7 +820,10 @@ def resolve_file(root: StringSpan, prefix: StringSpan, path: StringSpan) -> Stri
 
 
 def _inside(canonical: String, root: StringSpan) -> Bool:
-    if canonical.byte_length() == 0:
+    """Whether `canonical` is the root or beneath it. Nothing is inside an
+    empty root: a root that was never set (an unset variable) serves no
+    file, where "" before every "/" would have matched them all."""
+    if canonical.byte_length() == 0 or root.byte_length() == 0:
         return False
     if canonical == root:
         return True
@@ -1022,7 +1046,13 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
     var fd = -1
     var same = True  # the block's validators describe the file being sent
     if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
-        fd = open_read(_bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA)))
+        # Opened again by its path, and held to the root again: the path was
+        # inside it when the block was made, and this descriptor must be.
+        var path = _bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA))
+        fd = open_read(path)
+        if fd >= 0 and not descriptor_under(fd, path[byte = 0 : _get(block, _M_ROOT)]):
+            close_file(fd)
+            fd = -1
         if fd < 0 or not file_info(fd, info):
             if fd >= 0:
                 close_file(fd)

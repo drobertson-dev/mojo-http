@@ -1190,7 +1190,12 @@ passes everything else to the wrapped application.
   - empty or dotfile segments;
   - NUL or an encoded `/`;
   - malformed escapes;
-  - any path whose canonical form (`realpath`) is outside the root.
+  - any path whose canonical form (`realpath`) is outside the root;
+  - a file that turns out to be outside the root once it is open: after
+    each open the descriptor itself is checked (where the kernel says it
+    leads), so a name swapped for a symlink between the check and the open
+    is sent nothing from;
+  - everything, when the root is empty.
 - **Fields:** Content-Type by the extension of the name requested,
   Content-Length, Last-Modified, a weak ETag (modification time and size),
   Accept-Ranges, and `X-Content-Type-Options: nosniff`.

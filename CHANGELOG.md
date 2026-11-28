@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Security: `Static` sends only a file it has shown to be inside its
+  root.** The root was checked against a file's name, and the file opened
+  afterwards by that name: someone able to write under the root could
+  swap an entry for a symlink in between and be sent a file from outside
+  it (in a test that does so as fast as it can, more than half of 1,500
+  requests were). After each open, the first and a large file's again for
+  every response, the descriptor itself is now shown to lead inside the
+  root, and nothing is sent from one that doesn't. Separately, an empty
+  root (an unset variable) served every path on the machine; it serves
+  nothing.
 - **A Host that is no host is refused.** HTTP/1.1 counted Host fields and
   never read them: `Host: one two`, `user@example.com`, `example.com/path`,
   `example.com:bad`, `[::1` and an empty one were all served. A Host is now

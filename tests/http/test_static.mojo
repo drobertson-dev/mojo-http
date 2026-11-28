@@ -16,7 +16,7 @@ from mojo_http.http import HttpServer, Request, Response, Router, Static
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX
 from mojo_http.net import connect
-from mojo_http.platform.fs import FileInfo, path_info
+from mojo_http.platform.fs import FileInfo, close_file, descriptor_under, open_read, path_info, real_path
 from mojo_http.runtime import Runtime, now_ns
 
 comptime ROOT = "/tmp/mojo-http-static-test/public"
@@ -76,6 +76,9 @@ def teardown():
         ROOT + "/sub.old/c.txt",
         ROOT + "/sub.old/c.txt.br",
         ROOT + "/a.txt.br",
+        ROOT + "/swap.txt",
+        ELSEWHERE + "/swap.txt",
+        ELSEWHERE + "/x.txt",
         ELSEWHERE + "/early",
         ELSEWHERE + "/late",
         ELSEWHERE + "/twin",
@@ -507,6 +510,128 @@ def test_follows_the_disk_through_another_link() raises:
 
 def test_follows_the_disk_through_another_link_uncached() raises:
     follows_another_link(0)
+
+
+def test_an_empty_root_serves_nothing() raises:
+    """A root that was never set (an unset variable's empty string) is no
+    root. Nothing is served from it, where every path on the machine once
+    was: "" before each "/"."""
+    setup()
+    var r = Router()
+    r.get("/api", api)
+    var server = HttpServer.start(Static(r^, ""), "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var outside = get(p, req("GET", OUTSIDE))  # the file's own absolute path
+    var routed = get(p, req("GET", "/api"))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_true(outside.head.startswith("HTTP/1.1 404 "), outside.head)
+    assert_equal(routed.text(), "api")
+
+
+def test_a_descriptor_is_held_to_the_root() raises:
+    """`descriptor_under` goes by the file that was opened, not by the name
+    it was opened by: a name inside the root that leads outside it gives a
+    descriptor that is outside it."""
+    setup()
+    makedirs(ELSEWHERE)
+    write_file(ELSEWHERE + "/x.txt", "elsewhere")
+    var root = real_path(ROOT)
+    var inside = open_read(root + "/a.txt")
+    var nested = open_read(root + "/sub/b.css")
+    var by_link = open_read(root + "/link.txt")  # a symlink to OUTSIDE
+    var outside = open_read(real_path(ELSEWHERE) + "/x.txt")
+    var results: List[Bool] = [
+        descriptor_under(inside, root),
+        descriptor_under(nested, root),
+        descriptor_under(nested, root + "/sub"),
+        descriptor_under(inside, "/"),
+        descriptor_under(by_link, root),
+        descriptor_under(outside, root),
+        descriptor_under(inside, root + "/sub"),
+        # "…/public/a.txt" begins with "…/pub", which is not a directory above it.
+        descriptor_under(inside, String(root[byte = 0 : root.byte_length() - 3])),
+        descriptor_under(inside, ""),
+        descriptor_under(-1, root),
+    ]
+    for fd in [inside, nested, by_link, outside]:
+        assert_true(fd >= 0)
+        close_file(fd)
+    teardown()
+    for i in range(4):
+        assert_true(results[i], String("case ", i))
+    for i in range(4, len(results)):
+        assert_false(results[i], String("case ", i))
+
+
+def _exchange_z(a: List[UInt8], b: List[UInt8]) -> Int:
+    """renameat2 with RENAME_EXCHANGE: the two entries change places, atomically."""
+    return Int(external_call["renameat2", c_int](c_int(-100), a.unsafe_ptr(), c_int(-100), b.unsafe_ptr(), UInt32(2)))
+
+
+def swapper(a: String, b: String) -> Int:
+    """A child process that makes the entries `a` and `b` change places,
+    over and over, until it is killed. Its process id."""
+    var za = _cstr(a)
+    var zb = _cstr(b)
+    var pid = Int(external_call["fork", c_int]())
+    if pid == 0:
+        while True:
+            _ = _exchange_z(za, zb)
+    _ = za^
+    _ = zb^
+    return pid
+
+
+def never_serves_what_was_swapped_in(cache_bytes: Int) raises:
+    """An entry under the root changes places, while it is being asked
+    for, with a symlink to a file outside: someone able to write there,
+    racing the server's check of the name against its opening of it. A
+    request finds the file or finds nothing; it never gets the outside
+    file's bytes. One worker; with `cache_bytes` 0 every response opens
+    the file again."""
+    setup()
+    makedirs(ELSEWHERE)
+    write_file(ROOT + "/swap.txt", "inside the root")
+    symlink(OUTSIDE, ELSEWHERE + "/swap.txt")
+    var server = start(cache_bytes, DEFAULT_CACHE_FILE_MAX, workers=1)
+    var p = server.port()
+    var child = swapper(ROOT + "/swap.txt", ELSEWHERE + "/swap.txt")
+    var served = 0
+    var refused = 0
+    var leaked = 0
+    var other = String()
+    for _ in range(1500):
+        var r = get(p, req("GET", "/swap.txt"))
+        if r.text() == "inside the root":
+            served += 1
+        elif r.head.startswith("HTTP/1.1 404 "):
+            refused += 1
+        elif r.text() == "outside":
+            leaked += 1
+        else:
+            other = r.head + r.text()
+    _ = external_call["kill", c_int](c_int(child), c_int(9))
+    var status = c_int(0)
+    _ = external_call["waitpid", c_int](c_int(child), Pointer(to=status), c_int(0))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_true(child > 0)
+    assert_equal(leaked, 0)
+    assert_equal(other, "")
+    assert_equal(served + refused, 1500)
+
+
+def test_never_serves_what_was_swapped_in() raises:
+    comptime if CompilationTarget.is_linux():
+        never_serves_what_was_swapped_in(DEFAULT_CACHE_BYTES)
+
+
+def test_never_serves_what_was_swapped_in_from_disk() raises:
+    comptime if CompilationTarget.is_linux():
+        never_serves_what_was_swapped_in(0)
 
 
 def peak_rss() -> Int:
