@@ -3487,3 +3487,31 @@ are in flight and not where a few dozen are answered at once: at 64
 connections a request is two system calls and ten microseconds, of which
 the tasks were a small part.
 
+
+## A Host that is checked, and HttpArena's validator as it is now (2026-11-28)
+
+The HTTP/1.1 parser now holds a Host to `uri-host [ ":" port ]`
+(`host_valid`: a name, an IPv4 address or a bracketed IP literal, then
+perhaps a colon and digits). `bench/parse_cost.mojo`, the instructions of a
+parse counted with valgrind (`--tool=cachegrind --cache-sim=no`, the
+program's own cost taken off), before and after:
+
+| Request | Before | After | |
+|---|---|---|---|
+| 0: the baseline GET | 755 | 858 | +103 |
+| 1: the baseline POST | 1,516 | 1,611 | +95 |
+| 2: the pipelined GET | 653 | 756 | +103 |
+| 3: the JSON GET, five fields | 1,993 | 2,080 | +87 |
+
+`Host: localhost:8080` is fourteen bytes: a table load and a test for each
+of the name's nine, a range test for each of the port's four, in a function
+of its own. Written inline in the parser the same loops cost 125
+instructions: there the compiler keeps the value's address and the table's
+on the stack and loads both again for every byte. No rate was measured.
+
+HttpArena's `validate.sh` at its commit `ce84005` (2026-11-27), on the WSL
+machine (16 CPUs), the stacks' CPU sets cut to fit: `mojo-http` passed 122
+checks of 122, `mojo-http_nginx` 39 of 39 and `mojo-http_caddy` 24 of 24.
+Since the last run here HttpArena has retired `latency-500k-8cpu` and added
+`connections-1m`, `connections-1m-tls` and `connections-5m`, which these
+entries don't subscribe to and haven't been run on.
