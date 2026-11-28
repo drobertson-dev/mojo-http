@@ -1,0 +1,78 @@
+# Shapes for tools/lint.mojo, checked by tests/lint/check.py: a line that must
+# be reported ends in `want: RULE` (inside its comment), and nothing else may
+# be. Not built. (Named .txt so that neither the compiler nor the tree's own
+# lint run takes it for source.)
+
+
+# ------------------------------------------------------- last-use-address
+
+
+def kept(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())  # want: last-use-address
+    return read_at(p)
+
+
+def kept_alive(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())
+    var got = read_at(p)
+    _ = owned^
+    return got
+
+
+def passed_straight_in(text: StringSpan) -> Int:
+    var owned = String(text)
+    return read_n(Int(owned.unsafe_ptr()), owned.byte_length())
+
+
+def stack_value() -> Int:
+    var changes = Changes()
+    changes.count = 3
+    return kernel_call(Int(Pointer(to=changes)))  # want: last-use-address
+
+
+def stack_value_kept() -> Int:
+    var changes = Changes()
+    changes.count = 3
+    var got = kernel_call(Int(Pointer(to=changes)))
+    _ = changes^
+    return got
+
+
+def spawned(n: Int):
+    var counts = List[Int](length=n, fill=0)
+    spawn(counter(Int(counts.unsafe_ptr()))).detach()  # want: last-use-address
+
+
+def not_a_local(text: StringSpan) -> Int:
+    var p = Int(text.unsafe_ptr())
+    return read_at(p)
+
+
+# ------------------------------------------------------------ not code
+
+
+def a_mark_in_quotes(line: String) -> Int:
+    return line.count('"""')
+
+
+def after_the_mark(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())  # want: last-use-address
+    return read_at(p)
+
+
+def in_a_string() -> String:
+    return """
+def kept(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())
+    return read_at(p)
+"""
+
+
+def silenced(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())  # lint: ok
+    return read_at(p)

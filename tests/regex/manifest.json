@@ -1,0 +1,91 @@
+{
+  "format": 1,
+  "oracle": {
+    "pydantic": "2.14.2",
+    "pydantic-core": "2.50.2",
+    "regex": "1.13.1",
+    "regex-automata": "0.4.18",
+    "regex-syntax": "0.8.11"
+  },
+  "unicode": {
+    "tables": "16.0.0",
+    "python_unicodedata": "16.0.0"
+  },
+  "crate_sha256": "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4",
+  "python": "3.14.10",
+  "seed": 59,
+  "generated_patterns": 1500,
+  "generator_sha256": "ad47b7a45b56c1974ca55f655ea03cf8f0946af839a68a335e577a31b13410d3",
+  "rows": 8831,
+  "rows_by_compile": {
+    "ok": 8773,
+    "syntax": 58,
+    "size": 0
+  },
+  "tables": {
+    "GC": 29,
+    "SC": 170,
+    "SCX": 170,
+    "BOOL": 64,
+    "AGE": 27,
+    "GCB": 13,
+    "WB": 18,
+    "SB": 14
+  },
+  "checked_against_oracle": {
+    "tables": 516,
+    "points": 155621,
+    "folds": 3034,
+    "unreachable": [
+      "InCB"
+    ],
+    "values_without_tables": [
+      "age=Unassigned",
+      "gc=Surrogate",
+      "gcb=E_Base",
+      "gcb=E_Base_GAZ",
+      "gcb=E_Modifier",
+      "gcb=Glue_After_Zwj",
+      "gcb=Other",
+      "sb=Other",
+      "sc=Katakana_Or_Hiragana",
+      "sc=Unknown",
+      "scx=Katakana_Or_Hiragana",
+      "scx=Unknown",
+      "wb=E_Base",
+      "wb=E_Base_GAZ",
+      "wb=E_Modifier",
+      "wb=Glue_After_Zwj",
+      "wb=Other"
+    ],
+    "aliases": {
+      "boolean_names": {
+        "aliases": 121,
+        "checks": 605,
+        "spellings": "as listed, upper case, an Is prefix, the long form, the long form spaced"
+      },
+      "value_property_names": {
+        "aliases": 13,
+        "values": 452,
+        "checks": 3508,
+        "spellings": "as listed, the long form, the long form in upper case, the long form spaced",
+        "with": "every value that has a table"
+      },
+      "value_aliases": {
+        "records": 874,
+        "checks": 1748,
+        "spellings": "as listed, and upper case with spaces (compiles)"
+      },
+      "unsupported_names": {
+        "aliases": 137,
+        "refused": 137,
+        "form": "name=x"
+      }
+    }
+  },
+  "outputs": {
+    "corpus.jsonl": "d428eda2f39c07931418a40cb7290754ca182c62f610517ba0bbde14ddb6b766",
+    "limits.jsonl": "640bb91a31d27ff4a95e2c36ffecad3a1eb3033bcf76a7eeecb3d484e03c0fd5",
+    "mojo_http/regex/unicode.mojo": "45450ade27617cbadf1fd4a1527d0627ab9638bc747a86b1560721d3de52bbc0"
+  }
+}

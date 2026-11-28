@@ -1,0 +1,100 @@
+{
+  "policy": "ASCII URI path/query with valid percent triplets; preserve escaped bytes without decoding",
+  "cases": [
+    {
+      "name": "ascii",
+      "target_hex": "2f7461726765742f706c61696e",
+      "accepted": true
+    },
+    {
+      "name": "encoded-utf8",
+      "target_hex": "2f7461726765742f6361662543332541393f713d254532253832254143",
+      "accepted": true
+    },
+    {
+      "name": "lower-hex",
+      "target_hex": "2f7461726765742f636166256333256139",
+      "accepted": true
+    },
+    {
+      "name": "escaped-delimiters",
+      "target_hex": "2f7461726765742f612532466225334671253233662532353246",
+      "accepted": true
+    },
+    {
+      "name": "query-delimiters",
+      "target_hex": "2f7461726765742f783f713d3a402124262728292a2b2c3b3d2d2e5f7e2f6e6578743f796573",
+      "accepted": true
+    },
+    {
+      "name": "opaque-escaped-octets",
+      "target_hex": "2f7461726765742f254646253030",
+      "accepted": true
+    },
+    {
+      "name": "raw-utf8-path",
+      "target_hex": "2f7461726765742f636166c3a9",
+      "accepted": false
+    },
+    {
+      "name": "raw-utf8-query",
+      "target_hex": "2f7461726765742f783f713d636166c3a9",
+      "accepted": false
+    },
+    {
+      "name": "lone-percent",
+      "target_hex": "2f7461726765742f6125",
+      "accepted": false
+    },
+    {
+      "name": "short-percent",
+      "target_hex": "2f7461726765742f612532",
+      "accepted": false
+    },
+    {
+      "name": "bad-hex",
+      "target_hex": "2f7461726765742f61254747",
+      "accepted": false
+    },
+    {
+      "name": "bad-query-hex",
+      "target_hex": "2f7461726765742f613f713d25307a",
+      "accepted": false
+    },
+    {
+      "name": "backslash",
+      "target_hex": "2f7461726765742f615c62",
+      "accepted": false
+    },
+    {
+      "name": "fragment",
+      "target_hex": "2f7461726765742f612362",
+      "accepted": false
+    },
+    {
+      "name": "raw-brackets",
+      "target_hex": "2f7461726765742f5b785d",
+      "accepted": false
+    },
+    {
+      "name": "raw-ff",
+      "target_hex": "2f7461726765742fff",
+      "accepted": false
+    },
+    {
+      "name": "raw-nul",
+      "target_hex": "2f7461726765742f00",
+      "accepted": false
+    },
+    {
+      "name": "raw-del",
+      "target_hex": "2f7461726765742f7f",
+      "accepted": false
+    },
+    {
+      "name": "invalid-utf8",
+      "target_hex": "2f7461726765742fc0af",
+      "accepted": false
+    }
+  ]
+}

@@ -1,0 +1,792 @@
+# Adapted from the library, mojo_http.
+# Huffman length and header builders from the library too.
+# Apache-2.0 WITH LLVM-exception; see LICENSE.
+"""Deflate (RFC 1951): an encoder for whole bodies.
+
+LZ77 over a 32 KiB window. Each position's next four bytes are hashed;
+earlier positions with the same hash are chained, and the longest match
+within `max_chain` probes is taken, compared eight bytes at a time.
+Levels 4 and up also try the next position before taking a match (lazy
+matching), as zlib's do. The tables are kept between bodies: positions
+are offset by a base that grows with each one, so entries from earlier
+bodies are recognised as stale instead of being cleared.
+
+Each block of up to _BLOCK_SYMBOLS symbols is coded the cheapest of three
+ways: stored, with the fixed Huffman code, or with a dynamic code built
+from its own frequencies. Code lengths are limited to 15 bits (7 for the
+code-length code) by zlib's method: deepen the shallowest leaf for each
+pair that overflows, then give the longest codes to the rarest symbols."""
+
+from std.bit import bit_reverse, count_trailing_zeros
+from std.memory import unsafe_memcpy
+
+from net.byte_queue import ByteBuf
+
+from .bytes import byte_at, load32, load64, store32
+from .codes import (
+    CODELEN_CODES,
+    DIST_CODES,
+    END_BLOCK,
+    LENGTH_CODES,
+    LITLEN_CODES,
+    DeflateCodes,
+)
+
+comptime WINDOW = 32768
+comptime _WMASK = WINDOW - 1
+comptime _HASH_BITS = 15
+comptime _HASH_SIZE = 1 << _HASH_BITS
+comptime _MIN_MATCH = 4
+"""The hash covers four bytes (RFC 1951 allows three)."""
+comptime _MAX_MATCH = 258
+comptime _BLOCK_SYMBOLS = 16384
+comptime _MAX_BASE = 1 << 30
+"""Positions are kept as Int32: the tables restart before the base passes
+this."""
+comptime _MAX_BITS = 15
+comptime _CL_MAX_BITS = 7
+comptime _STORED_MAX = 65535
+
+
+@always_inline
+def _match_len(a: Int, b: Int, limit: Int) -> Int:
+    """How many bytes at `a` and `b` agree, up to `limit`."""
+    var l = 0
+    while l + 8 <= limit:
+        var x = load64(a + l) ^ load64(b + l)
+        if x != 0:
+            return l + (Int(count_trailing_zeros(x)) >> 3)
+        l += 8
+    while l < limit and byte_at(a + l) == byte_at(b + l):
+        l += 1
+    return l
+
+
+@always_inline
+def _hash(addr: Int) -> Int:
+    return Int((load32(addr) * UInt32(0x9E3779B1)) >> UInt32(32 - _HASH_BITS))
+
+
+@always_inline
+def _reverse(code: Int, bits: Int) -> Int:
+    return Int(bit_reverse(UInt16(code)) >> UInt16(16 - bits))
+
+
+struct _Bits:
+    """LSB-first bits into memory reserved beforehand."""
+
+    var dst: Int
+    var acc: UInt64
+    var n: Int
+
+    def __init__(out self, dst: Int):
+        self.dst = dst
+        self.acc = 0
+        self.n = 0
+
+    @always_inline
+    def put(mut self, v: Int, bits: Int):
+        self.acc |= UInt64(v) << UInt64(self.n)
+        self.n += bits
+        if self.n >= 32:
+            store32(self.dst, UInt32(self.acc & 0xFFFFFFFF))
+            self.dst += 4
+            self.acc >>= 32
+            self.n -= 32
+
+    def flush(mut self):
+        """Write out every bit held, padding the last byte with zeros."""
+        while self.n > 0:
+            Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_from_address=self.dst
+            )[] = UInt8(self.acc & 0xFF)
+            self.dst += 1
+            self.acc >>= 8
+            self.n = self.n - 8 if self.n > 8 else 0
+
+
+struct _Scratch(Movable):
+    """Room for building a Huffman code, reused for every block."""
+
+    var keys: List[Int]
+    var leaf_weight: List[Int]
+    var node_weight: List[Int]
+    var parent: List[Int]
+    var depth: List[Int]
+    var count: List[Int]
+    var next: List[Int]
+
+    def __init__(out self):
+        self.keys = List[Int](length=LITLEN_CODES, fill=0)
+        self.leaf_weight = List[Int](length=LITLEN_CODES + 2, fill=0)
+        self.node_weight = List[Int](length=LITLEN_CODES, fill=0)
+        self.parent = List[Int](length=2 * LITLEN_CODES, fill=0)
+        self.depth = List[Int](length=2 * LITLEN_CODES, fill=0)
+        self.count = List[Int](length=_MAX_BITS + 2, fill=0)
+        self.next = List[Int](length=_MAX_BITS + 2, fill=0)
+
+
+comptime _NO_NODE = Int.MAX // 4
+"""Heavier than any tree: what an empty queue offers."""
+
+
+def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int], mut sc: _Scratch):
+    """Huffman code lengths for `freq[0:nsym]`, none past `max_bits`; at
+    least two symbols must have a frequency."""
+    var f = freq.unsafe_ptr()
+    var l = lens.unsafe_ptr()
+    var keys = sc.keys.unsafe_ptr()
+    var m = 0
+    for s in range(nsym):
+        # Written for every symbol, kept for those used: no branch to mispredict.
+        keys[unsafe_offset=m] = (f[unsafe_offset=s] << 9) | s
+        m += Int(f[unsafe_offset=s] > 0)
+        l[unsafe_offset=s] = 0
+    sort(Span(sc.keys)[0:m])
+    var leaf_weight = sc.leaf_weight.unsafe_ptr()
+    var node_weight = sc.node_weight.unsafe_ptr()
+    var parent = sc.parent.unsafe_ptr()
+    var depth = sc.depth.unsafe_ptr()
+    var count = sc.count.unsafe_ptr()
+    # Two queues: the sorted leaves (0 to m - 1), then the internal nodes in the
+    # order they're made (m on; their weights never decrease). Each step joins the two
+    # lightest, a leaf on a tie: two leaves, a leaf and a node, or two nodes. Which it
+    # is comes from the first two of each queue at once, as selects, not branches: each
+    # step waits on the one before, and which queue wins is random.
+    for k in range(m):
+        leaf_weight[unsafe_offset=k] = keys[unsafe_offset=k] >> 9
+    leaf_weight[unsafe_offset=m] = _NO_NODE
+    leaf_weight[unsafe_offset=m + 1] = _NO_NODE
+    var leaf = 0
+    var node = 0
+    for j in range(m - 1):
+        node_weight[unsafe_offset=j] = _NO_NODE  # not made yet, so never chosen
+        node_weight[unsafe_offset=j + 1] = _NO_NODE
+        var l0 = leaf_weight[unsafe_offset=leaf]
+        var l1 = leaf_weight[unsafe_offset=leaf + 1]
+        var n0 = node_weight[unsafe_offset=node]
+        var n1 = node_weight[unsafe_offset=node + 1]
+        var leaf_first = l0 <= n0
+        var leaves = Int(leaf_first) + Int((l1 <= n0) if leaf_first else (l0 <= n1))
+        parent[unsafe_offset=leaf if leaves > 0 else m + node] = m + j
+        parent[unsafe_offset=leaf + 1 if leaves == 2 else m + node + 1 - leaves] = m + j
+        node_weight[unsafe_offset=j] = (l0 if leaves > 0 else n1) + (l1 if leaves == 2 else n0)
+        leaf += leaves
+        node += 2 - leaves
+    var root = 2 * m - 2
+    depth[unsafe_offset=root] = 0
+    var k = root - 1
+    while k >= 0:
+        depth[unsafe_offset=k] = depth[unsafe_offset=parent[unsafe_offset=k]] + 1
+        k -= 1
+    for b in range(max_bits + 2):
+        count[unsafe_offset=b] = 0
+    # The leaves' depths, counted a run at a time: sorted by weight, they come in long
+    # runs, and adding one at a time would have each add wait on the last.
+    var run_depth = depth[unsafe_offset=0]
+    var run = 0
+    for i in range(m):
+        var d = depth[unsafe_offset=i]
+        if d != run_depth:
+            count[unsafe_offset=min(run_depth, max_bits)] += run
+            run_depth = d
+            run = 0
+        run += 1
+    count[unsafe_offset=min(run_depth, max_bits)] += run
+    # Every node past max_bits, the internal ones too, as zlib's gen_bitlen
+    # counts them. Counting only the leaves under-corrects a tree that runs
+    # two or more levels past max_bits, and the code comes out
+    # over-subscribed: a stream no decoder takes.
+    var overflow = 0
+    for k in range(root):
+        overflow += Int(depth[unsafe_offset=k] > max_bits)
+    while overflow > 0:
+        var bits = max_bits - 1
+        while count[unsafe_offset=bits] == 0:
+            bits -= 1
+        count[unsafe_offset=bits] -= 1
+        count[unsafe_offset=bits + 1] += 2
+        count[unsafe_offset=max_bits] -= 1
+        overflow -= 2
+    # The rarest symbols (first in `keys`) take the longest codes.
+    var i = 0
+    var bits = max_bits
+    while bits >= 1:
+        for _ in range(count[unsafe_offset=bits]):
+            l[unsafe_offset=keys[unsafe_offset=i] & 511] = bits
+            i += 1
+        bits -= 1
+
+
+def _build_codes(
+    lens: List[Int],
+    nsym: Int,
+    max_bits: Int,
+    mut codes: List[Int],
+    mut sc: _Scratch,
+):
+    """Canonical codes for `lens`, bit-reversed for LSB-first output."""
+    var l = lens.unsafe_ptr()
+    var c = codes.unsafe_ptr()
+    var count = sc.count.unsafe_ptr()
+    var next = sc.next.unsafe_ptr()
+    for b in range(max_bits + 2):
+        count[unsafe_offset=b] = 0
+    for s in range(nsym):
+        count[unsafe_offset=l[unsafe_offset=s]] += 1
+    count[unsafe_offset=0] = 0
+    var code = 0
+    for bits in range(1, max_bits + 1):
+        code = (code + count[unsafe_offset=bits - 1]) << 1
+        next[unsafe_offset=bits] = code
+    for s in range(nsym):
+        var n = l[unsafe_offset=s]
+        if n != 0:
+            c[unsafe_offset=s] = _reverse(next[unsafe_offset=n], n)
+            next[unsafe_offset=n] += 1
+
+
+struct Deflater(Movable):
+    """A deflate encoder whose tables are reused from one body to the next
+    (one per worker)."""
+
+    var max_chain: Int
+    var nice: Int
+    var lazy: Bool
+    var max_insert: Int
+    """Below the lazy levels, the positions inside a match are chained only
+    when it is at most this long (zlib's max_insert_length)."""
+    var sc: _Scratch
+    var all_lens: List[Int]
+    var runs: List[Int]
+    var cl_freq: List[Int]
+    var cl_tally: List[Int]
+    var cl_len: List[Int]
+    var cl_code: List[Int]
+    var head: List[Int32]
+    var prev: List[Int32]
+    var base: Int
+    var syms: List[UInt32]
+    """Literal bytes, or (distance << 16) | length for a match."""
+    var nsyms: Int
+    var lit_freq: List[Int]
+    var dist_freq: List[Int]
+    var t: DeflateCodes
+    var len_code: List[Int]
+    """Length (3-258) to its length code (0-28)."""
+    var dist_small: List[Int]
+    """Distance - 1 (below 256) to its distance code."""
+    var dist_large: List[Int]
+    """(Distance - 1) >> 7 to its distance code, from 256 on."""
+    var lit_len: List[Int]
+    var lit_code: List[Int]
+    var dist_len: List[Int]
+    var dist_code_: List[Int]
+    var fixed_lit_len: List[Int]
+    var fixed_lit_code: List[Int]
+    var fixed_dist_code: List[Int]
+
+    def __init__(out self, level: Int = 6):
+        self.max_chain = 0
+        self.nice = 0
+        self.lazy = False
+        self.max_insert = 0
+        self.sc = _Scratch()
+        self.all_lens = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
+        self.runs = List[Int](length=LITLEN_CODES + DIST_CODES, fill=0)
+        self.cl_freq = List[Int](length=CODELEN_CODES, fill=0)
+        self.cl_tally = List[Int](length=4 * CODELEN_CODES, fill=0)
+        self.cl_len = List[Int](length=CODELEN_CODES, fill=0)
+        self.cl_code = List[Int](length=CODELEN_CODES, fill=0)
+        self.head = List[Int32](length=_HASH_SIZE, fill=0)
+        self.prev = List[Int32](length=WINDOW, fill=0)
+        self.base = 0
+        self.syms = List[UInt32](length=_BLOCK_SYMBOLS, fill=0)
+        self.nsyms = 0
+        self.lit_freq = List[Int](length=LITLEN_CODES, fill=0)
+        self.dist_freq = List[Int](length=DIST_CODES, fill=0)
+        self.t = DeflateCodes()
+        self.len_code = List[Int](length=_MAX_MATCH + 1, fill=0)
+        for c in range(LENGTH_CODES - 1):
+            for k in range(1 << self.t.len_extra[c]):
+                var len = self.t.len_base[c] + k
+                if len < _MAX_MATCH:
+                    self.len_code[len] = c
+        self.len_code[_MAX_MATCH] = LENGTH_CODES - 1
+        self.dist_small = List[Int](length=256, fill=0)
+        self.dist_large = List[Int](length=256, fill=0)
+        for c in range(DIST_CODES):
+            for k in range(1 << self.t.dist_extra[c]):
+                var d = self.t.dist_base[c] + k
+                if d <= 256:
+                    self.dist_small[d - 1] = c
+                else:
+                    self.dist_large[(d - 1) >> 7] = c
+        self.lit_len = List[Int](length=LITLEN_CODES, fill=0)
+        self.lit_code = List[Int](length=LITLEN_CODES, fill=0)
+        self.dist_len = List[Int](length=DIST_CODES, fill=0)
+        self.dist_code_ = List[Int](length=DIST_CODES, fill=0)
+        self.fixed_lit_len = List[Int](length=288, fill=0)
+        for k in range(288):
+            self.fixed_lit_len[k] = 8 if k < 144 else (
+                9 if k < 256 else (7 if k < 280 else 8)
+            )
+        self.fixed_lit_code = List[Int](length=288, fill=0)
+        _build_codes(
+            self.fixed_lit_len, 288, _MAX_BITS, self.fixed_lit_code, self.sc
+        )
+        var five = List[Int](length=DIST_CODES, fill=5)
+        self.fixed_dist_code = List[Int](length=DIST_CODES, fill=0)
+        _build_codes(five, DIST_CODES, _MAX_BITS, self.fixed_dist_code, self.sc)
+        self.set_level(level)
+
+    def set_level(mut self, level: Int):
+        """1 (fastest) to 9 (smallest), as zlib's: the probes per position,
+        the length that's good enough, and whether matching is lazy."""
+        var l = max(1, min(level, 9))
+        var chains = [4, 8, 16, 16, 32, 64, 128, 512, 2048]
+        var nices = [16, 32, 32, 64, 128, 128, 258, 258, 258]
+        self.max_chain = chains[l - 1]
+        self.nice = nices[l - 1]
+        self.lazy = l >= 4
+        self.max_insert = [4, 5, 6][l - 1] if l <= 3 else _MAX_MATCH
+
+    @always_inline
+    def _dist_code(self, dist: Int) -> Int:
+        if dist <= 256:
+            return self.dist_small.unsafe_ptr()[unsafe_offset=dist - 1]
+        return self.dist_large.unsafe_ptr()[unsafe_offset=(dist - 1) >> 7]
+
+    @always_inline
+    def _literal(mut self, b: Int):
+        self.syms.unsafe_ptr()[unsafe_offset=self.nsyms] = UInt32(b)
+        self.nsyms += 1
+        self.lit_freq.unsafe_ptr()[unsafe_offset=b] += 1
+
+    @always_inline
+    def _match(mut self, len: Int, dist: Int):
+        self.syms.unsafe_ptr()[unsafe_offset=self.nsyms] = UInt32(
+            (dist << 16) | len
+        )
+        self.nsyms += 1
+        self.lit_freq.unsafe_ptr()[
+            unsafe_offset=257 + self.len_code.unsafe_ptr()[unsafe_offset=len]
+        ] += 1
+        self.dist_freq.unsafe_ptr()[unsafe_offset=self._dist_code(dist)] += 1
+
+    @always_inline
+    def _insert(mut self, src: Int, g0: Int, pos: Int) -> Int:
+        """Put position `pos` at the head of its hash chain: the previous
+        head, as a global position (below `g0` if none)."""
+        var h = _hash(src + pos)
+        var head = self.head.unsafe_ptr()
+        var cand = Int(head[unsafe_offset=h]) - 1
+        var g = g0 + pos
+        head[unsafe_offset=h] = Int32(g + 1)
+        self.prev.unsafe_ptr()[unsafe_offset=g & _WMASK] = Int32(cand + 1)
+        return cand
+
+    @always_inline
+    def _longest(
+        self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int
+    ) -> Int:
+        """The longest match for `pos` along its chain from `first`, up to
+        `max_chain` probes; `dist` gets its distance."""
+        var g = g0 + pos
+        var limit = min(_MAX_MATCH, n - pos)
+        var best = 0
+        var cand = first
+        var chain = self.max_chain
+        while cand >= g0 and g - cand < WINDOW and chain > 0:
+            var cp = src + (cand - g0)
+            if byte_at(cp + best) == byte_at(src + pos + best):
+                var l = _match_len(cp, src + pos, limit)
+                if l > best:
+                    best = l
+                    dist = g - cand
+                    if l >= self.nice or l >= limit:
+                        break
+            cand = Int(self.prev.unsafe_ptr()[unsafe_offset=cand & _WMASK]) - 1
+            chain -= 1
+        return best
+
+    def compress(
+        mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True
+    ):
+        """Append the raw deflate stream of the `n` bytes at `src` to `out`.
+        A body of _MAX_BASE / 2 bytes or more goes out in stored blocks
+        (positions are Int32).
+
+        Not `final`: a piece of a longer stream, its blocks not the last,
+        then a sync flush (an empty stored block, 00 00 FF FF), so that what
+        came so far decodes whole on arrival. Each piece is coded on its own,
+        with no matches into earlier ones; `finish_stream` ends the stream."""
+        if n >= _MAX_BASE // 2:
+            self._stored_only(src, n, out, final)
+            return
+        if self.base + n + WINDOW > _MAX_BASE:
+            for k in range(_HASH_SIZE):
+                self.head[k] = 0
+            for k in range(WINDOW):
+                self.prev[k] = 0
+            self.base = 0
+        var g0 = self.base + WINDOW  # nothing from an earlier body is in reach
+        self.base = g0 + n
+        # Never more than stored blocks would take: each block has at least
+        # _BLOCK_SYMBOLS - 2 symbols, and a stored block's header, length
+        # and padding are 6 bytes at most per 65535.
+        out.reserve(
+            n + 6 * (n // (_BLOCK_SYMBOLS - 2) + n // _STORED_MAX + 2) + 1032
+        )
+        var w = _Bits(out.write_ptr())
+        var start = out.write_ptr()
+        self._start_block()
+        var block_start = 0
+        var pos = 0
+        while pos < n:
+            if n - pos < _MIN_MATCH:
+                self._literal(byte_at(src + pos))
+                pos += 1
+            else:
+                var first = self._insert(src, g0, pos)
+                var dist = 0
+                var len = self._longest(src, g0, pos, n, first, dist)
+                if (
+                    len >= _MIN_MATCH
+                    and self.lazy
+                    and len < self.nice
+                    and pos + 1 + _MIN_MATCH <= n
+                ):
+                    # Lazy: a longer match one byte on wins over this one.
+                    var first2 = self._insert(src, g0, pos + 1)
+                    var dist2 = 0
+                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2)
+                    # The positions a match covers after its first are chained;
+                    # pos + 1 already is.
+                    if len2 > len:
+                        self._literal(byte_at(src + pos))
+                        pos += 1
+                        self._match(len2, dist2)
+                        for k in range(1, len2):
+                            if pos + k + _MIN_MATCH <= n:
+                                _ = self._insert(src, g0, pos + k)
+                        pos += len2
+                    else:
+                        self._match(len, dist)
+                        for k in range(2, len):
+                            if pos + k + _MIN_MATCH <= n:
+                                _ = self._insert(src, g0, pos + k)
+                        pos += len
+                elif len >= _MIN_MATCH:
+                    self._match(len, dist)
+                    if len <= self.max_insert:
+                        for k in range(1, len):
+                            if pos + k + _MIN_MATCH <= n:
+                                _ = self._insert(src, g0, pos + k)
+                    pos += len
+                else:
+                    self._literal(byte_at(src + pos))
+                    pos += 1
+            if self.nsyms >= _BLOCK_SYMBOLS - 2:
+                self._flush(w, src + block_start, pos - block_start, False)
+                block_start = pos
+                self._start_block()
+        self._flush(w, src + block_start, pos - block_start, final)
+        if not final:
+            _sync_flush(w)
+        w.flush()
+        out.commit(w.dst - start)
+
+    @staticmethod
+    def finish_stream(mut out: ByteBuf):
+        """End a stream of pieces: a final, empty block with the fixed code
+        (its header and end-of-block code, 03 00)."""
+        out.append_byte(3)
+        out.append_byte(0)
+
+    def _stored_only(
+        mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True
+    ):
+        out.reserve(n + 6 * (n // _STORED_MAX + 1) + 8)
+        var w = _Bits(out.write_ptr())
+        var start = out.write_ptr()
+        var at = 0
+        while True:
+            var k = min(n - at, _STORED_MAX)
+            w.put(1 if final and at + k == n else 0, 1)
+            w.put(0, 2)
+            w.flush()
+            w.put(k | ((~k & 0xFFFF) << 16), 32)
+            w.flush()
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](
+                    unsafe_from_address=w.dst
+                ),
+                src=Pointer[UInt8, ImmUntrackedOrigin](
+                    unsafe_from_address=src + at
+                ),
+                count=k,
+            )
+            w.dst += k
+            at += k
+            if at == n:
+                break
+        if not final:
+            _sync_flush(w)
+        out.commit(w.dst - start)
+
+    def _start_block(mut self):
+        self.nsyms = 0
+        for k in range(LITLEN_CODES):
+            self.lit_freq[k] = 0
+        for k in range(DIST_CODES):
+            self.dist_freq[k] = 0
+
+    def _flush(mut self, mut w: _Bits, raw: Int, raw_len: Int, final: Bool):
+        """Code the block's symbols (`raw_len` bytes from `raw`) the
+        cheapest way."""
+        self.lit_freq[END_BLOCK] += 1
+        # Two codes at least in each tree, as decoders expect.
+        var used = 0
+        for s in range(LITLEN_CODES):
+            if self.lit_freq[s] > 0:
+                used += 1
+        if used < 2:
+            self.lit_freq[0 if self.lit_freq[0] == 0 else 1] += 1
+        used = 0
+        for s in range(DIST_CODES):
+            if self.dist_freq[s] > 0:
+                used += 1
+        if used < 2:
+            self.dist_freq[0] += 1 if self.dist_freq[0] == 0 else 0
+            if used == 0 or self.dist_freq[1] == 0:
+                self.dist_freq[1] += 1
+        _build_lengths(
+            self.lit_freq, LITLEN_CODES, _MAX_BITS, self.lit_len, self.sc
+        )
+        _build_lengths(
+            self.dist_freq, DIST_CODES, _MAX_BITS, self.dist_len, self.sc
+        )
+        # The extra bits are the same for the fixed and dynamic codes.
+        var lf = self.lit_freq.unsafe_ptr()
+        var df = self.dist_freq.unsafe_ptr()
+        var ll = self.lit_len.unsafe_ptr()
+        var dl = self.dist_len.unsafe_ptr()
+        var fl = self.fixed_lit_len.unsafe_ptr()
+        var le = self.t.len_extra.unsafe_ptr()
+        var de = self.t.dist_extra.unsafe_ptr()
+        var extra = 0
+        for c in range(LENGTH_CODES):
+            extra += lf[unsafe_offset=257 + c] * le[unsafe_offset=c]
+        var dyn_bits = 3
+        var fixed_bits = 3
+        for c in range(DIST_CODES):
+            var f = df[unsafe_offset=c]
+            extra += f * de[unsafe_offset=c]
+            dyn_bits += f * dl[unsafe_offset=c]
+            fixed_bits += f * 5
+        dyn_bits += extra
+        fixed_bits += extra
+        for s in range(LITLEN_CODES):
+            var f = lf[unsafe_offset=s]
+            dyn_bits += f * ll[unsafe_offset=s]
+            fixed_bits += f * fl[unsafe_offset=s]
+        # The dynamic header: the code lengths, run-length coded.
+        var nlit = LITLEN_CODES
+        while nlit > 257 and self.lit_len[nlit - 1] == 0:
+            nlit -= 1
+        var ndist = DIST_CODES
+        while ndist > 1 and self.dist_len[ndist - 1] == 0:
+            ndist -= 1
+        var all = self.all_lens.unsafe_ptr()
+        unsafe_memcpy(dest=all, src=self.lit_len.unsafe_ptr(), count=nlit)
+        unsafe_memcpy(dest=all.unsafe_offset(nlit), src=self.dist_len.unsafe_ptr(), count=ndist)
+        var nruns = _run_lengths(self.all_lens, nlit + ndist, self.runs)
+        var tally = self.cl_tally.unsafe_ptr()
+        for k in range(4 * CODELEN_CODES):
+            tally[unsafe_offset=k] = 0
+        var runs = self.runs.unsafe_ptr()
+        for i in range(nruns):
+            tally[unsafe_offset=(i & 3) * CODELEN_CODES + (runs[unsafe_offset=i] & 31)] += 1
+        for s in range(CODELEN_CODES):
+            self.cl_freq[s] = (
+                tally[unsafe_offset=s]
+                + tally[unsafe_offset=CODELEN_CODES + s]
+                + tally[unsafe_offset=2 * CODELEN_CODES + s]
+                + tally[unsafe_offset=3 * CODELEN_CODES + s]
+            )
+            self.cl_len[s] = 0
+        var cl_used = 0
+        for s in range(CODELEN_CODES):
+            if self.cl_freq[s] > 0:
+                cl_used += 1
+        if cl_used >= 2:
+            _build_lengths(
+                self.cl_freq, CODELEN_CODES, _CL_MAX_BITS, self.cl_len, self.sc
+            )
+        else:
+            for s in range(CODELEN_CODES):
+                if self.cl_freq[s] > 0:
+                    self.cl_len[s] = 1
+            self.cl_len[0 if self.cl_len[0] == 0 else 1] = 1
+        var ncl = CODELEN_CODES
+        while ncl > 4 and self.cl_len[self.t.codelen_order[ncl - 1]] == 0:
+            ncl -= 1
+        dyn_bits += 14 + 3 * ncl
+        for s in range(CODELEN_CODES):
+            dyn_bits += self.cl_freq[s] * self.cl_len[s]
+        dyn_bits += (
+            self.cl_freq[16] * 2 + self.cl_freq[17] * 3 + self.cl_freq[18] * 7
+        )
+        # Stored: a block per 65535 bytes, each from a byte boundary.
+        var chunks = max(1, (raw_len + _STORED_MAX - 1) // _STORED_MAX)
+        var stored_bits = chunks * (3 + 7 + 32) + 8 * raw_len
+        var last = 1 if final else 0
+        if stored_bits <= dyn_bits and stored_bits <= fixed_bits:
+            var left = raw_len
+            var at = raw
+            for c in range(chunks):
+                var k = min(left, _STORED_MAX)
+                w.put(last if c == chunks - 1 else 0, 1)
+                w.put(0, 2)
+                w.flush()
+                w.put(k | ((~k & 0xFFFF) << 16), 32)
+                w.flush()
+                unsafe_memcpy(
+                    dest=Pointer[UInt8, MutUntrackedOrigin](
+                        unsafe_from_address=w.dst
+                    ),
+                    src=Pointer[UInt8, ImmUntrackedOrigin](
+                        unsafe_from_address=at
+                    ),
+                    count=k,
+                )
+                w.dst += k
+                at += k
+                left -= k
+            return
+        if fixed_bits <= dyn_bits:
+            w.put(last, 1)
+            w.put(1, 2)
+            self._symbols(
+                w,
+                self.fixed_lit_code,
+                self.fixed_lit_len,
+                self.fixed_dist_code,
+                True,
+            )
+            return
+        _build_codes(
+            self.lit_len, LITLEN_CODES, _MAX_BITS, self.lit_code, self.sc
+        )
+        _build_codes(
+            self.dist_len, DIST_CODES, _MAX_BITS, self.dist_code_, self.sc
+        )
+        _build_codes(
+            self.cl_len, CODELEN_CODES, _CL_MAX_BITS, self.cl_code, self.sc
+        )
+        w.put(last, 1)
+        w.put(2, 2)
+        w.put(nlit - 257, 5)
+        w.put(ndist - 1, 5)
+        w.put(ncl - 4, 4)
+        for k in range(ncl):
+            w.put(self.cl_len[self.t.codelen_order[k]], 3)
+        for i in range(nruns):
+            var r = self.runs[i]
+            var s = r & 31
+            w.put(self.cl_code[s], self.cl_len[s])
+            if s == 16:
+                w.put(r >> 5, 2)
+            elif s == 17:
+                w.put(r >> 5, 3)
+            elif s == 18:
+                w.put(r >> 5, 7)
+        self._symbols(w, self.lit_code, self.lit_len, self.dist_code_, False)
+
+    def _symbols(
+        self,
+        mut w: _Bits,
+        lit_code: List[Int],
+        lit_len: List[Int],
+        dist_code: List[Int],
+        fixed: Bool,
+    ):
+        var syms = self.syms.unsafe_ptr()
+        var lc = lit_code.unsafe_ptr()
+        var ll = lit_len.unsafe_ptr()
+        var dc_ = dist_code.unsafe_ptr()
+        var dl = self.dist_len.unsafe_ptr()
+        var len_code = self.len_code.unsafe_ptr()
+        var len_base = self.t.len_base.unsafe_ptr()
+        var len_extra = self.t.len_extra.unsafe_ptr()
+        var dist_base = self.t.dist_base.unsafe_ptr()
+        var dist_extra = self.t.dist_extra.unsafe_ptr()
+        for i in range(self.nsyms):
+            var s = Int(syms[unsafe_offset=i])
+            var dist = s >> 16
+            if dist == 0:
+                w.put(lc[unsafe_offset=s], ll[unsafe_offset=s])
+            else:
+                var len = s & 0xFFFF
+                var c = len_code[unsafe_offset=len]
+                w.put(lc[unsafe_offset=257 + c], ll[unsafe_offset=257 + c])
+                var le = len_extra[unsafe_offset=c]
+                if le > 0:
+                    w.put(len - len_base[unsafe_offset=c], le)
+                var d = self._dist_code(dist)
+                w.put(dc_[unsafe_offset=d], 5 if fixed else dl[unsafe_offset=d])
+                var de = dist_extra[unsafe_offset=d]
+                if de > 0:
+                    w.put(dist - dist_base[unsafe_offset=d], de)
+        w.put(lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
+
+
+def _sync_flush(mut w: _Bits):
+    """An empty stored block that isn't the last: everything before it
+    decodes whole (zlib's Z_SYNC_FLUSH)."""
+    w.put(0, 1)
+    w.put(0, 2)
+    w.flush()
+    w.put(0xFFFF0000, 32)
+    w.flush()
+
+
+def _run_lengths(lens: List[Int], n: Int, mut runs: List[Int]) -> Int:
+    """RFC 1951's code-length symbols for `lens[0:n]`, into `runs` (room for
+    `n`, which is the most it takes), and how many: 16 repeats the previous length
+    3-6 times, 17 and 18 give 3-10 and 11-138 zeros."""
+    var l = lens.unsafe_ptr()
+    var out = runs.unsafe_ptr()
+    var k = 0
+    var i = 0
+    while i < n:
+        var v = l[unsafe_offset=i]
+        var run = 1
+        while i + run < n and l[unsafe_offset=i + run] == v:
+            run += 1
+        var left = run
+        if v == 0:
+            while left >= 11:
+                var r = min(left, 138)
+                out[unsafe_offset=k] = 18 | ((r - 11) << 5)
+                k += 1
+                left -= r
+            if left >= 3:
+                out[unsafe_offset=k] = 17 | ((left - 3) << 5)
+                k += 1
+                left = 0
+        else:
+            out[unsafe_offset=k] = v
+            k += 1
+            left -= 1
+            while left >= 3:
+                var r = min(left, 6)
+                out[unsafe_offset=k] = 16 | ((r - 3) << 5)
+                k += 1
+                left -= r
+        for _ in range(left):
+            out[unsafe_offset=k] = v
+            k += 1
+        i += run
+    return k

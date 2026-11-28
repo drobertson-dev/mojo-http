@@ -1,0 +1,33 @@
+--- a/Mojo/lib/KGENToLLVM/LowerPOPToLLVM.cpp
++++ b/Mojo/lib/KGENToLLVM/LowerPOPToLLVM.cpp
+@@ -1099,6 +1099,15 @@
+                   ConversionPatternRewriter &rewriter) const override {
+     auto ptrType = cast<PointerType>(op.getPtr().getType());
+     Type elementType = typeConverter->convertType(ptrType.getElementType());
++    // Empty aggregates do not access memory. Leaving a zero-byte LLVM load
++    // reaches ASAN's size-minus-one range check at O0 and checks a byte before
++    // the pointer. Volatile and atomic operations retain their semantics.
++    if (getTypeConverter()->getTypeStoreSize(elementType) == 0 &&
++        !cast<BoolAttr>(adaptor.getIsVolatile()).getValue() &&
++        adaptor.getOrdering() == AtomicOrdering::NOT_ATOMIC) {
++      rewriter.replaceOpWithNewOp<LLVM::UndefOp>(op, elementType);
++      return success();
++    }
+     unsigned alignment =
+         getAlignment(getTypeConverter(), ptrType, adaptor.getAlignmentAttr());
+ 
+@@ -1126,6 +1135,14 @@
+   LogicalResult
+   matchAndRewrite(StoreOp op, StoreOpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
++    // As for loads, no bytes are written for an empty aggregate. Erase the
++    // access before LLVM's unoptimized sanitizer instrumentation sees it.
++    if (getTypeConverter()->getTypeStoreSize(adaptor.getArg().getType()) == 0 &&
++        !cast<BoolAttr>(adaptor.getIsVolatile()).getValue() &&
++        adaptor.getOrdering() == AtomicOrdering::NOT_ATOMIC) {
++      rewriter.eraseOp(op);
++      return success();
++    }
+ 
+     auto ptrType = cast<PointerType>(op.getPtr().getType());
+     unsigned alignment =

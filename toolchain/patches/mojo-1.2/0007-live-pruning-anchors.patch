@@ -1,0 +1,28 @@
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -925,7 +925,7 @@
+ void LowerAsyncBuildContext::insertFrameLoadsStores(
+     FuncOp resumeFunction, COTypes &coTypes, Value errorValue,
+     Value memoryResultValue, Temp temp, bool loadFromFrame) {
+-  const FrameData *frameData = coTypes.getFrameData();
++  FrameData *frameData = coTypes.getFrameData();
+   builder.setInsertionPointToStart(&resumeFunction.getBodyRegion().front());
+   resumeFunction.getBodyRegion().insertArgument(
+       (unsigned)0, PointerType::get(coTypes.getContinuationType()),
+@@ -1033,6 +1033,16 @@
+     }
+   });
+ 
++  // Hot-resume pruning still uses these virtual-block anchors after frame
++  // insertion. A frame allocation or a removed lifetime marker may be the
++  // first operation of such a block; advance to a surviving operation before
++  // deleting it. Every region retains its terminator.
++  for (Operation *&first : frameData->virtualBlocksFirstState) {
++    while (llvm::is_contained(opsToDelete, first)) {
++      first = first->getNextNode();
++      assert(first && "a virtual block must retain a live anchor");
++    }
++  }
+   for (auto op : opsToDelete)
+     op->erase();
+ }

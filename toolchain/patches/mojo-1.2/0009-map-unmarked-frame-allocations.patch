@@ -1,0 +1,20 @@
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -395,9 +395,16 @@
+             stackAllocationOp->getParentRegion()->front().getTerminator();
+         int endState = isa<SuspendEndOp>(terminator) ? opToState[terminator] - 1
+                                                      : opToState[terminator];
+-        if (endState > useState)
++        if (endState > useState) {
+           addToFrame(stackAllocationFrameType(stackAllocationOp),
+                      stackAllocationOp);
++          // Unmarked allocations can outlive the state containing all their
++          // SSA uses. They are still replaced by frame storage, so record the
++          // value mapping now, including for uses in the defining state.
++          valueToIndexInFrame.insert(
++              {stackAllocationOp.getResult(),
++               operationToIndexInFrame.at(stackAllocationOp)});
++        }
+       }
+     }
+ 

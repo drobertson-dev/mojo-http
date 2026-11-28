@@ -1,0 +1,38 @@
+# HttpArena's gateway-h3 profile: the same stack as compose.gateway.yml
+# (Caddy answers h3 on UDP 8443 as well), behind it the mojo-http entry's
+# image, unchanged, on 8080. Half the box's 64 logical CPUs each, siblings
+# together.
+services:
+  proxy:
+    build: ./proxy
+    network_mode: host
+    cpuset: "0-15,64-79"
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - ${CERTS_DIR}:/certs:ro
+      - ${DATA_DIR}/static:/data/static:ro
+    depends_on:
+      - server
+
+  server:
+    build: ../mojo-http
+    network_mode: host
+    cpuset: "16-31,80-95"
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - DATABASE_MAX_CONN=256
+    volumes:
+      - ${DATA_DIR}/dataset.json:/data/dataset.json:ro

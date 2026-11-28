@@ -1,0 +1,2104 @@
+diff --git a/Mojo/lib/HLCFDialect/HLCFOps.cpp b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+index 4528a15..434ba30 100644
+--- a/Mojo/lib/HLCFDialect/HLCFOps.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+@@ -236,28 +236,35 @@ std::optional<int64_t> ForOp::getTripCount() {
+   if (!lowerBound || !upperBound || !step)
+     return {};
+ 
+-  int64_t r = upperBound.value() - lowerBound.value();
+-
+   ForLoopBoundCmpPredicate pred = getCmpPredicateType();
+   ForLoopIndVarCompute opType = getIndVarComputeType();
+-  // When lowerBound and upperBound don't form a valid range, return 0.
+-  switch (opType) {
+-  case ForLoopIndVarCompute::ADD:
+-    if (step.value() > 0 && r < 0)
+-      return 0;
+-    if (step.value() < 0 && r > 0)
+-      return 0;
+-    break;
+-  case ForLoopIndVarCompute::SUB:
+-    if (step.value() > 0 && r > 0)
+-      return 0;
+-    if (step.value() < 0 && r < 0)
+-      return 0;
+-  }
+ 
+-  r = std::abs(r);
+-  if (pred == ForLoopBoundCmpPredicate::SGE ||
+-      pred == ForLoopBoundCmpPredicate::SLE)
++  // The loop goes on while the induction variable is below the bound, or
++  // while it is above it; SLE and SGE let it reach the bound.
++  bool below = pred == ForLoopBoundCmpPredicate::SLT ||
++               pred == ForLoopBoundCmpPredicate::SLE;
++  bool inclusive = pred == ForLoopBoundCmpPredicate::SLE ||
++                   pred == ForLoopBoundCmpPredicate::SGE;
++  int64_t lower = lowerBound.value();
++  int64_t upper = upperBound.value();
++  // The test comes first. A loop whose first test fails makes no pass,
++  // whichever way it steps.
++  bool firstPass = below ? (inclusive ? lower <= upper : lower < upper)
++                         : (inclusive ? lower >= upper : lower > upper);
++  if (!firstPass)
++    return 0;
++
++  // The variable goes up when a positive step is added or a negative one is
++  // subtracted. One that stands still, or goes away from its bound, never
++  // fails the test: the count is not known.
++  if (step.value() == 0)
++    return {};
++  bool up = (opType == ForLoopIndVarCompute::ADD) == (step.value() > 0);
++  if (up != below)
++    return {};
++
++  int64_t r = std::abs(upper - lower);
++  if (inclusive)
+     r += 1;
+ 
+   return llvm::divideCeil(r, std::abs(step.value()));
+diff --git a/Mojo/lib/Transforms/LoopUnrolling.cpp b/Mojo/lib/Transforms/LoopUnrolling.cpp
+index 400b7b9..f8dbf37 100644
+--- a/Mojo/lib/Transforms/LoopUnrolling.cpp
++++ b/Mojo/lib/Transforms/LoopUnrolling.cpp
+@@ -261,6 +261,16 @@ LogicalResult LoopUnrolling::unrollForLoopN(ForOp loop, int64_t unrollFactorN) {
+       break;
+     }
+     int64_t newUnrollNUpperBound = newTailLowerBound;
++    // That bound is the first value the unrolled loop must not reach: the
++    // tail starts there, or the loop is over. So the unrolled loop stops
++    // before it, also when the original loop ran up to and including its own
++    // bound.
++    HLCF::ForLoopBoundCmpPredicate unrolledPredicate =
++        loop.getCmpPredicateType();
++    if (unrolledPredicate == HLCF::ForLoopBoundCmpPredicate::SLE)
++      unrolledPredicate = HLCF::ForLoopBoundCmpPredicate::SLT;
++    else if (unrolledPredicate == HLCF::ForLoopBoundCmpPredicate::SGE)
++      unrolledPredicate = HLCF::ForLoopBoundCmpPredicate::SGT;
+ 
+     rewriter.setInsertionPoint(loop);
+     // Create the new ForOp with reordered operands.
+@@ -278,7 +288,7 @@ LogicalResult LoopUnrolling::unrollForLoopN(ForOp loop, int64_t unrollFactorN) {
+         rewriter, loop->getLoc(),
+         SmallVector<Type>{llvm::drop_begin(loop.getIterArgs().getTypes())},
+         loop.getLowerBound(), newUnrollNUpperBoundOp, newStepOp,
+-        loop.getIterArgs(), UnrollLevel::none(), loop.getCmpPredicateType(),
++        loop.getIterArgs(), UnrollLevel::none(), unrolledPredicate,
+         loop.getIndVarComputeType());
+ 
+     // Create the block for the new ForOp.
+diff --git a/Mojo/lib/Transforms/RaiseForLoops.cpp b/Mojo/lib/Transforms/RaiseForLoops.cpp
+index fd927af..fd7049c 100644
+--- a/Mojo/lib/Transforms/RaiseForLoops.cpp
++++ b/Mojo/lib/Transforms/RaiseForLoops.cpp
+@@ -19,12 +19,14 @@
+ #include "Mojo/KGENDialect/KGENOps.h"
+ #include "Mojo/LITDialect/LITOps.h"
+ #include "Mojo/POPDialect/POPOps.h"
++#include "Support/DebugInfoDialect/IR/DebugInfoDialect.h"
+ #include "Support/DebugInfoDialect/IR/DebugInfoOps.h"
+ #include "mlir/Dialect/Index/IR/IndexOps.h"
+ #include "mlir/IR/Dominance.h"
+ #include "mlir/IR/IRMapping.h"
+ #include "mlir/IR/Matchers.h"
+ #include "mlir/IR/PatternMatch.h"
++#include "mlir/Interfaces/SideEffectInterfaces.h"
+ 
+ #define DEBUG_TYPE "raise-for-loops"
+ 
+@@ -214,6 +216,99 @@ invertCmpPred(HLCF::ForLoopBoundCmpPredicate pred) {
+   llvm_unreachable("invalid cmp predicate");
+ }
+ 
++/// Returns whether `v` is defined in `block`, or in a region nested under one
++/// of the operations of `block`.
++static bool isDefinedUnder(Value v, Block *block) {
++  for (Block *b = v.getParentBlock(); b;) {
++    if (b == block)
++      return true;
++    Operation *parent = b->getParentOp();
++    b = parent ? parent->getBlock() : nullptr;
++  }
++  return false;
++}
++
++/// Returns whether `op`, or an operation nested in it at any depth, uses a
++/// value that `loop` defines outside `block`, the block that holds `op`. The
++/// operations of `block` leave the loop together, so they may use the values
++/// of each other. A value of the loop does not exist where they go.
++static bool usesLoopValueOutside(Operation &op, Block *block, LoopOp loop) {
++  return op
++      .walk([&](Operation *nested) {
++        for (Value operand : nested->getOperands()) {
++          if (isDefinedUnder(operand, block))
++            continue;
++          // For a block argument this is the operation that owns the block.
++          // For a result it is the parent of the operation that defines it.
++          Operation *scope = operand.getParentBlock()->getParentOp();
++          if (loop->isAncestor(scope))
++            return WalkResult::interrupt();
++        }
++        return WalkResult::advance();
++      })
++      .wasInterrupted();
++}
++
++/// Returns whether nothing can tell if `op` runs or not: it describes the
++/// program to a debugger, it reserves stack memory, or it does nothing to
++/// memory other than read it. An `hlcf.if` is such an operation when each of
++/// its branches holds only such operations and ends by yielding to it; a
++/// debug build puts branches of debug operations alone where a release build
++/// has nothing. An operation with unknown effects is not one of these.
++static bool hasNoEffectToLose(Operation *op) {
++  if (isa_and_nonnull<DebugInfo::DebugInfoDialect>(op->getDialect()))
++    return true;
++  if (isa<POP::StackAllocationOp>(op))
++    return true;
++  if (isa<IfOp>(op)) {
++    for (Region &region : op->getRegions()) {
++      for (Block &block : region) {
++        if (!isa<YieldOp>(block.getTerminator()) ||
++            !llvm::all_of(block.without_terminator(), [](Operation &nested) {
++              return hasNoEffectToLose(&nested);
++            }))
++          return false;
++      }
++    }
++    return true;
++  }
++  auto effects = mlir::getEffectsRecursively(op);
++  if (!effects)
++    return false;
++  return llvm::all_of(*effects,
++                      [](const mlir::MemoryEffects::EffectInstance &effect) {
++                        return isa<mlir::MemoryEffects::Read>(
++                            effect.getEffect());
++                      });
++}
++
++/// Returns whether every operation of `block`, other than its terminator and
++/// `keep`, has no effect to lose.
++static bool hasOnlyDroppableOps(Block &block, Operation *keep = nullptr) {
++  return llvm::all_of(block.without_terminator(), [&](Operation &op) {
++    return &op == keep || hasNoEffectToLose(&op);
++  });
++}
++
++/// Returns whether `v` is known to be zero or more: its type is unsigned, it
++/// is a constant that is not negative, or it is the `pop.max` of something
++/// with such a value (how a range clamps its end).
++static bool isKnownNonNegative(Value v) {
++  if (auto simdTy = dyn_cast<SIMDType>(v.getType())) {
++    auto dtype = simdTy.getResolvedDType();
++    if (dtype && dtype->isUInt())
++      return true;
++  }
++  KGEN::SIMDAttr attr;
++  if (mlir::matchPattern(v, mlir::m_Constant(&attr)))
++    return attr.getValues().size() == 1 &&
++           attr.getValues().front().getData().isNonNegative();
++  if (auto maxOp = v.getDefiningOp<POP::MaxOp>())
++    return isKnownNonNegative(maxOp.getLhs()) ||
++           isKnownNonNegative(maxOp.getRhs());
++  return false;
++}
++
+ /// Matches the range-for idiom: an `hlcf.loop` with a `lit.try` whose `except`
+ /// breaks *this* loop (the iterator's StopIteration). Returns it, or null.
+ static LIT::TryOp matchRangeForIdiom(LoopOp loop) {
+@@ -242,7 +337,14 @@ static LIT::TryOp matchRangeForIdiom(LoopOp loop) {
+ /// break` and feeds `continue` the `i + 1` increment. Ops preceding the raise
+ /// (loop-exit work, e.g. cleanup) ride the break path out of the loop. Bails
+ /// (no-op) on any shape mismatch or if a leading op uses a loop-internal value,
+-/// so raise-for-loops just skips the loop rather than miscompile.
++/// so raise-for-loops just skips the loop rather than miscompile. The rewrite
++/// erases the `lit.try`, so everything in it other than the guard, the leading
++/// ops and the break must have no effect: the guard must be an operation of the
++/// try block with the raise in its `then` branch, and the `else` region must
++/// pass its arguments through. And the rewrite replaces "stop when the
++/// counter equals `n`" with "stop when the counter is not below `n`", which is
++/// the same only for a counter that starts at 0, goes up by 1, and an `n` that
++/// is not negative; an iterator written by hand may promise neither.
+ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+   Block &body = loop.getBody().front();
+   Location loc = loop.getLoc();
+@@ -258,9 +360,48 @@ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+   auto guardIf = raiseOp->getParentOfType<IfOp>();
+   if (!guardIf || !guardIf.getElifRegions().empty())
+     return;
++  // The raise must be what the `then` branch of the guard ends with, and the
++  // guard must be an operation of the try block. A raise under one more
++  // condition, or in the other branch, does not stop the loop when the guard
++  // compares equal.
++  Block &tryBlock = tryOp.getTryRegion().front();
++  if (guardIf->getBlock() != &tryBlock ||
++      raiseOp->getBlock() != &guardIf.getThenRegion().front())
++    return;
++  // The raise must be for this `lit.try`, not for one around the loop, and
++  // the other branch of the guard must do nothing but yield.
++  Operation *guardElseEnd = guardIf.getElseRegion().front().getTerminator();
++  if (raiseOp.getLabelAttr() != tryOp.getLabelAttr() ||
++      !isa<YieldOp>(guardElseEnd) || guardElseEnd->getNumOperands() != 0)
++    return;
++  // The exit test goes to the top of the body, so what the loop has before
++  // the `lit.try` runs after it: not on the pass that leaves. Only an
++  // operation with no effect may lose that run.
++  for (Operation &op : body) {
++    if (&op == tryOp.getOperation())
++      break;
++    if (!hasNoEffectToLose(&op))
++      return;
++  }
++  // The `lit.try` is erased below. Nothing in it other than the guard may
++  // have an effect, because that effect would go with it.
++  if (!hasOnlyDroppableOps(tryBlock, guardIf) ||
++      !hasOnlyDroppableOps(guardIf.getElseRegion().front()))
++    return;
++  // The results of the `lit.try` are taken from what the try region yields. So
++  // the `else` region must pass its arguments through in order.
++  Block &elseRegionBlock = tryOp.getElseRegion().front();
++  auto elseYield = dyn_cast<LIT::TryYieldOp>(elseRegionBlock.getTerminator());
++  if (!elseYield || !hasOnlyDroppableOps(elseRegionBlock) ||
++      !llvm::equal(elseYield.getOperands(), elseRegionBlock.getArguments()))
++    return;
+   auto guardCmp = guardIf.getCond().getDefiningOp<POP::CmpOp>();
+   if (!guardCmp || guardCmp.getPred() != KGEN::CmpPredicate::EQ)
+     return;
++  // The compare must be an operation of the body, before the `lit.try`. One
++  // inside the `lit.try` is erased with it, and must not be erased again.
++  if (guardCmp->getBlock() != &body || !guardCmp->isBeforeInBlock(tryOp))
++    return;
+   auto counterArg = dyn_cast<BlockArgument>(guardCmp.getLhs());
+   if (!counterArg || counterArg.getOwner() != &body)
+     return;
+@@ -272,6 +413,10 @@ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+   Operation *nDefiningOp = n.getDefiningOp();
+   if (nDefiningOp ? loop->isAncestor(nDefiningOp) : n.getParentBlock() == &body)
+     return;
++  // A counter that goes up from 0 never equals a negative `n`: that loop does
++  // not stop here, and `i < n` would stop it at once.
++  if (!isKnownNonNegative(n))
++    return;
+   KGEN::SIMDAttr initAttr;
+   if (!mlir::matchPattern(loop.getOperand(cIdx), mlir::m_Constant(&initAttr)) ||
+       initAttr.getValues().size() != 1 ||
+@@ -286,13 +431,23 @@ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+   });
+   if (!breakOp)
+     return;
++  // The break is rebuilt and the except region is erased. So the break must be
++  // what the except block ends with, and nothing before it may have an effect.
++  Block &exceptBlock = tryOp.getExceptRegion().front();
++  if (breakOp.getOperation() != exceptBlock.getTerminator() ||
++      !hasOnlyDroppableOps(exceptBlock))
++    return;
+   SmallVector<Value> breakOperands(breakOp.getOperands());
+-  // The break is rebuilt outside the `lit.try`, which is then erased, so an
+-  // operand defined inside it (the except block's exception payload) would be
+-  // left dangling. Bail rather than build a use of a value about to die.
+-  for (Value operand : breakOperands)
+-    if (tryOp->isAncestor(operand.getParentBlock()->getParentOp()))
++  // The break is rebuilt at the top of the body and the `lit.try` is erased.
++  // So what it carries must exist there: an argument of the loop, or a value
++  // from outside it. A value the body or the `lit.try` defines (the except
++  // block's exception payload) does not.
++  for (Value operand : breakOperands) {
++    if (isa<BlockArgument>(operand) && operand.getParentBlock() == &body)
++      continue;
++    if (loop->isAncestor(operand.getParentBlock()->getParentOp()))
+       return;
++  }
+   StringAttr label = loop.getLabelAttr();
+ 
+   auto contOp = dyn_cast<ContinueOp>(body.getTerminator());
+@@ -305,11 +460,23 @@ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+   POP::AddOp increment;
+   POP::SelectOp curSelect;
+   for (Operation &op : body) {
++    // Both stand before the `lit.try`, whose results they replace.
++    if (&op == tryOp.getOperation())
++      break;
+     if (auto add = dyn_cast<POP::AddOp>(&op)) {
+-      if (add.getLhs() == counterArg)
++      // By one: a counter that goes up by more can step over `n` without
++      // ever being equal to it.
++      KGEN::SIMDAttr stepAttr;
++      if (add.getLhs() == counterArg &&
++          mlir::matchPattern(add.getRhs(), mlir::m_Constant(&stepAttr)) &&
++          stepAttr.getValues().size() == 1 &&
++          stepAttr.getValues().front().getData() == 1)
+         increment = add;
+     } else if (auto sel = dyn_cast<POP::SelectOp>(&op)) {
+-      if (sel.getCondition() == guardCmp.getResult())
++      // `curr if done else curr + 1`, and no other choice of values.
++      if (increment && sel.getCondition() == guardCmp.getResult() &&
++          sel.getTrueValue() == counterArg &&
++          sel.getFalseValue() == increment.getResult())
+         curSelect = sel;
+     }
+   }
+@@ -336,30 +503,41 @@ static void normalizeRangeForIdiom(LoopOp loop, LIT::TryOp tryOp) {
+       return;
+   }
+ 
++  // The counter's next value must be what the `lit.try` gave as the next
++  // counter, on every way back to the top of this loop. Otherwise the loop
++  // does not count by one, whatever the increment in its body says.
++  bool countsByOne = true;
++  loop->walk([&](ContinueOp cont) {
++    if (getParentLoop(cont, cont.getLabelAttr()) != loop)
++      return;
++    bool isNextCounter = false;
++    if (cont->getNumOperands() > cIdx) {
++      Value next = cont->getOperand(cIdx);
++      for (auto [res, repl] : llvm::zip(tryOp.getResults(), resultReplacements))
++        isNextCounter |= res == next && repl == increment.getResult();
++    }
++    countsByOne &= isNextCounter;
++  });
++  if (!countsByOne)
++    return;
++
+   // Ops before the raise run on the exit path and get hoisted with the break;
+-  // reject any using a loop-internal value (can't move past the loop) with a
+-  // soft error. Track results so a leading op may feed a later one.
++  // reject any that uses a loop-internal value (can't move past the loop) with
++  // a soft error. The use may be in a region nested under the op. A leading op
++  // may feed a later one.
+   Block *raiseBlock = raiseOp->getBlock();
+-  DenseSet<Value> movableResults;
+   for (Operation &leadingOp : raiseBlock->without_terminator()) {
+-    for (Value operand : leadingOp.getOperands()) {
+-      if (movableResults.contains(operand))
+-        continue;
+-      Operation *defScope = operand.getParentBlock()->getParentOp();
+-      if (loop->isAncestor(defScope)) {
+-        InFlightDiagnostic diag = mlir::emitWarning(leadingOp.getLoc())
+-                                  << "raise-for-loops: loop-exit op depends on "
+-                                     "a loop-internal value; cannot hoist it "
+-                                     "out of the loop";
+-        bool dropDiag = true;
+-        LLVM_DEBUG(dropDiag = false;);
+-        if (dropDiag)
+-          diag.abandon();
+-        return;
+-      }
+-    }
+-    for (Value result : leadingOp.getResults())
+-      movableResults.insert(result);
++    if (!usesLoopValueOutside(leadingOp, raiseBlock, loop))
++      continue;
++    InFlightDiagnostic diag = mlir::emitWarning(leadingOp.getLoc())
++                              << "raise-for-loops: loop-exit op depends on "
++                                 "a loop-internal value; cannot hoist it "
++                                 "out of the loop";
++    bool dropDiag = true;
++    LLVM_DEBUG(dropDiag = false;);
++    if (dropDiag)
++      diag.abandon();
++    return;
+   }
+ 
+   OpBuilder b(loop.getContext());
+@@ -517,12 +695,18 @@ inferLoopCount(LoopOp loop, ContinueOp continueOp, BreakOp breakOp,
+   // Infer loop stride from ContinueOp's input operand expression.
+   Value nextIter = continueOp.getOperand(inductionVarArgNumber.value());
+   Value stride;
++  // The next value is a block argument when the loop passes a variable through
++  // unchanged. Then no operation defines it.
+   Operation *nextIterOp = nextIter.getDefiningOp();
+-  if (isa<mlir::index::AddOp, mlir::index::SubOp, POP::AddOp, POP::SubOp>(
+-          nextIterOp)) {
++  if (isa_and_nonnull<mlir::index::AddOp, mlir::index::SubOp, POP::AddOp,
++                      POP::SubOp>(nextIterOp)) {
+     Value input0 = nextIterOp->getOperand(0);
+     Value input1 = nextIterOp->getOperand(1);
+-    if (auto blockArg = dyn_cast<BlockArgument>(input0)) {
++    // The step is what the induction variable itself moves by. Another
++    // argument of the loop in its place gives a next value that the step does
++    // not describe.
++    if (input0 ==
++        loop.getBody().front().getArgument(inductionVarArgNumber.value())) {
+       stride = getValueIfLoopInvariant(input1, loop, continueOp, domInfo);
+       indVarCompute = isa<mlir::index::AddOp, POP::AddOp>(nextIterOp)
+                           ? HLCF::ForLoopIndVarCompute::ADD
+@@ -544,44 +728,36 @@ inferLoopCount(LoopOp loop, ContinueOp continueOp, BreakOp breakOp,
+ 
+ // Reorder values in the following order:
+ // 1. Value at inductionVarArgNumber.
+-// 2. Elements with indices in firstPartIndices.
+-// 3. Everything else in between.
+-static SmallVector<Value>
+-reorderValues(ValueRange values,
+-              const llvm::SetVector<int64_t> &firstPartIndices,
+-              int64_t inductionVarArgNumber) {
++// 2. Elements at returnArgNumbers, in that order: one for each value the loop
++//    returns, so an element the loop returns twice is there twice.
++// 3. Everything else, in its own order.
++static SmallVector<Value> reorderValues(ValueRange values,
++                                        ArrayRef<int64_t> returnArgNumbers,
++                                        int64_t inductionVarArgNumber) {
+   SmallVector<Value> result;
+-  SmallVector<Value> secondPart;
+   result.push_back(values[inductionVarArgNumber]);
++  for (int64_t i : returnArgNumbers)
++    result.push_back(values[i]);
+   for (int64_t i : llvm::seq<int64_t>(0, values.size())) {
+-    if (!firstPartIndices.contains(i) && i != inductionVarArgNumber)
+-      secondPart.push_back(values[i]);
+-    else if (firstPartIndices.contains(i))
++    if (i != inductionVarArgNumber && !llvm::is_contained(returnArgNumbers, i))
+       result.push_back(values[i]);
+   }
+-
+-  llvm::append_range(result, secondPart);
+   return result;
+ }
+ 
+-// Reorder values in the following order:
+-// 1. Value at inductionVarArgNumber.
+-// 2. Elements with indices in firstPartIndices.
+-// 3. Everything else in between.
+-// Each segment is a SmallVector so the hlcf.for.yield can use to create the
+-// operation.
++// The same order, in three groups: the hlcf.for.yield takes the next
++// induction value, the values returned and the other loop-carried values
++// apart.
+ static SmallVector<SmallVector<Value>>
+-reorderValueIntoGroups(ValueRange values,
+-                       const llvm::SetVector<int64_t> &firstPartIndices,
++reorderValueIntoGroups(ValueRange values, ArrayRef<int64_t> returnArgNumbers,
+                        int64_t inductionVarArgNumber) {
+   SmallVector<SmallVector<Value>> result(3);
+   result[0].push_back(values[inductionVarArgNumber]);
+-
++  for (int64_t i : returnArgNumbers)
++    result[1].push_back(values[i]);
+   for (int64_t i = 0, e = values.size(); i != e; ++i) {
+-    if (!firstPartIndices.contains(i) && i != inductionVarArgNumber)
++    if (i != inductionVarArgNumber && !llvm::is_contained(returnArgNumbers, i))
+       result[2].push_back(values[i]);
+-    else if (firstPartIndices.contains(i))
+-      result[1].push_back(values[i]);
+   }
+   return result;
+ }
+@@ -589,12 +765,17 @@ reorderValueIntoGroups(ValueRange values,
+ /// Return whether the if/elif exit test has complex logic that is not supported
+ /// for raising.
+ template <typename IfLikeOp>
+-static bool hasComplexExitLogic(LoopOp loop, IfLikeOp ifOp) {
+-  // The if op is known to have one yield and one break.
+-  Block *breakBlock = &ifOp.getThenRegion().getBlocks().front();
+-  Block *yieldBlock = &ifOp.getElseRegion().getBlocks().front();
+-  if (!isa<BreakOp>(breakBlock->getTerminator()))
+-    std::swap(breakBlock, yieldBlock);
++static bool hasComplexExitLogic(LoopOp loop, IfLikeOp ifOp, BreakOp breakOp) {
++  // One branch ends with the loop's break. The other must do nothing but
++  // yield the test's results: one that returns, or jumps to an enclosing
++  // loop, is another way out, and raising the loop would drop it.
++  Block *breakBlock = breakOp->getBlock();
++  Block *yieldBlock = &ifOp.getThenRegion().getBlocks().front();
++  if (yieldBlock == breakBlock)
++    yieldBlock = &ifOp.getElseRegion().getBlocks().front();
++  if (!isa<YieldOp>(yieldBlock->getTerminator()) ||
++      yieldBlock->getTerminator()->getNumOperands() != ifOp->getNumResults())
++    return true;
+ 
+   // Currently do not support complex yield block.
+   if (!yieldBlock->without_terminator().empty())
+@@ -614,21 +795,12 @@ static bool hasComplexExitLogic(LoopOp loop, IfLikeOp ifOp) {
+ 
+   // Break block can contain ops that do not depend on values internal to the
+   // parent loop. These ops can be moved to after the for-loop because this
+-  // break is the only exit for the loop.
++  // break is the only exit for the loop. An op moves with the regions nested
++  // under it, so a use at any depth counts.
+   DenseSet<Value> intermediateValues;
+   for (Operation &op : breakBlock->without_terminator()) {
+-    for (Value operand : op.getOperands()) {
+-      if (intermediateValues.contains(operand))
+-        continue;
+-
+-      // If value is a block arg, this gets the defining block's parent
+-      // op. Otherwise this gets the parent of the defining op.
+-      Operation *closestDefiningScope = operand.getParentBlock()->getParentOp();
+-      // If the parent loop is closestDefiningScope, or if it contains
+-      // closestDefiningScope, this dbgValue describes a loop-internal value.
+-      if (loop->isAncestor(closestDefiningScope))
+-        return true;
+-    }
++    if (usesLoopValueOutside(op, breakBlock, loop))
++      return true;
+     intermediateValues.insert(op.result_begin(), op.result_end());
+   }
+ 
+@@ -701,7 +873,10 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   Block &body = loop.getBody().front();
+   Operation *term = body.getTerminator();
+ 
+-  if (!isa<ContinueOp>(term)) {
++  // The body must end with this loop's own continue. A body can also end
++  // with the continue of an enclosing loop, this loop's continue being under
++  // some other operation; that is not a loop that goes round once a pass.
++  if (term != continueOp.getOperation()) {
+     return diag.attachNote(loop->getLoc())
+            << "cannot infer loop bounds and steps";
+   }
+@@ -713,7 +888,48 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+            << "cannot infer loop bounds and steps";
+   }
+ 
+-  if (hasComplexExitLogic(loop, ifOp)) {
++  // The exit test must be an operation of the loop body. Under another
++  // operation the loop does not reach it on every pass, but the for-loop tests
++  // its bound on every pass.
++  if (ifOp->getBlock() != &body) {
++    return diag.attachNote(loop->getLoc())
++           << "loop exit test is nested in another operation";
++  }
++
++  // The for-loop tests its bound before its body. The loop runs what it has
++  // before its exit test on every pass, the pass that leaves included, so the
++  // for-loop runs those operations one time fewer. That is correct only for an
++  // operation with no effect.
++  for (Operation &op : body) {
++    if (&op == ifOp.getOperation())
++      break;
++    if (!hasNoEffectToLose(&op)) {
++      return diag.attachNote(op.getLoc())
++             << "operation before the loop exit test has an effect";
++    }
++  }
++
++  // What the loop returns. For each value the break carries: the number of
++  // the loop argument it is, in the break's order, or the value itself when
++  // it comes from outside the loop. Every pass would return that same value,
++  // so the for-loop need not carry it. A value the loop computes on its way
++  // out is not one the for-loop can return.
++  SmallVector<int64_t> returnValueArgNumbers;
++  SmallVector<Value> outsideResults(breakOp->getNumOperands());
++  for (auto [k, operand] : llvm::enumerate(breakOp.getOperands())) {
++    auto arg = dyn_cast<BlockArgument>(operand);
++    if (arg && arg.getOwner() == &body) {
++      returnValueArgNumbers.push_back(arg.getArgNumber());
++      continue;
++    }
++    if (loop->isAncestor(operand.getParentBlock()->getParentOp())) {
++      return diag.attachNote(loop->getLoc())
++             << "complex loop structure, cannot infer loop bounds and steps";
++    }
++    outsideResults[k] = operand;
++  }
++
++  if (hasComplexExitLogic(loop, ifOp, breakOp)) {
+     // TODO: handle exit logic in loop unrolling and lower loops, which requires
+     // raise ForOp to keep track of the exit block.
+     return diag.attachNote(loop->getLoc()) << "loop has complex exit logic";
+@@ -728,6 +944,16 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+               "unroll";
+   }
+ 
++  // The exit test goes away with the loop. Where the loop goes on, a value
++  // the test gives the body is what its other branch yields, and that branch
++  // has no operation of its own: the body can use those values as they are.
++  Block *goOnBlock = &ifOp.getThenRegion().front();
++  if (goOnBlock == breakOp->getBlock())
++    goOnBlock = &ifOp.getElseRegion().front();
++  for (auto [result, value] :
++       llvm::zip(ifOp->getResults(), goOnBlock->getTerminator()->getOperands()))
++    result.replaceAllUsesWith(value);
++
+   IRRewriter rewriter{OpBuilder(loop)};
+ 
+   mlir::IndexType indexTy = rewriter.getIndexType();
+@@ -774,19 +1000,6 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   loopInfo->upperBound = castToControlTy(loopInfo->upperBound);
+   loopInfo->step = castToControlTy(loopInfo->step);
+ 
+-  // Collect return value arg numbers (indices).
+-  llvm::SetVector<int64_t> returnValueArgNumbers;
+-  for (auto op : breakOp.getOperands()) {
+-    if (auto arg = dyn_cast<BlockArgument>(op)) {
+-      returnValueArgNumbers.insert(arg.getArgNumber());
+-    } else {
+-      // Assuming that we only handle break has operands that are all
+-      // BlockArguments.
+-      return diag.attachNote(loop->getLoc())
+-             << "complex loop structure, cannot infer loop bounds and steps";
+-    }
+-  }
+-
+   // Reorder loop operands to put return values first, and iterator last.
+   SmallVector<Value> forOperands =
+       reorderValues(loop->getOperands(), returnValueArgNumbers,
+@@ -803,8 +1016,13 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   }
+ 
+   // Create the new ForOp with reordered operands.
++  SmallVector<Type> forResultTypes;
++  for (auto [k, type] : llvm::enumerate(loop->getResultTypes())) {
++    if (!outsideResults[k])
++      forResultTypes.push_back(type);
++  }
+   auto forOp = HLCF::ForOp::create(
+-      rewriter, loop->getLoc(), loop->getResultTypes(), loopInfo->lowerBound,
++      rewriter, loop->getLoc(), forResultTypes, loopInfo->lowerBound,
+       loopInfo->upperBound, loopInfo->step, forOperands,
+       loop.getUnrollLevelValue(), loopInfo->cmpPredicate,
+       loopInfo->indVarCompute);
+@@ -889,7 +1107,15 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   rewriter.inlineBlockBefore(breakOp->getBlock(), forOp->getNextNode());
+   breakOp->erase();
+ 
+-  loop->replaceAllUsesWith(forOp.getResults());
++  // Each result of the loop is one of the for-loop's, in the break's order,
++  // or the value from outside the loop that the break carried.
++  unsigned nextForResult = 0;
++  for (auto [k, result] : llvm::enumerate(loop->getResults())) {
++    if (outsideResults[k])
++      result.replaceAllUsesWith(outsideResults[k]);
++    else
++      result.replaceAllUsesWith(forOp->getResult(nextForResult++));
++  }
+ 
+   // Erase the original loop.
+   rewriter.eraseOp(loop);
+diff --git a/Mojo/test/kgen/transforms/loop-unrolling.mlir b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+index 7152dab..9cdebcb 100644
+--- a/Mojo/test/kgen/transforms/loop-unrolling.mlir
++++ b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+@@ -333,7 +333,9 @@ kgen.func @unroll_factor_not_divisible() -> index {
+    // CHECK-NEXT: [[IDX0:%.*]] = index.constant 0
+    // CHECK-NEXT: [[IDX1:%.*]] = index.constant 1
+    // CHECK-NEXT: [[IDX3:%.*]] = index.constant 3
+-   // CHECK-NEXT: [[V0:%.*]] = hlcf.for [[[IDX0]] to [[IDX3]] step [[IDX3]] sle add]  (%arg0 = [[IDX0]] : index, %arg1 = [[IDX0]] : index) -> index {
++   // The unrolled loop stops before 3, where the tail starts: its test is
++   // strict. With `sle` it would also pass at 3, and call @foo eight times.
++   // CHECK-NEXT: [[V0:%.*]] = hlcf.for [[[IDX0]] to [[IDX3]] step [[IDX3]] slt add]  (%arg0 = [[IDX0]] : index, %arg1 = [[IDX0]] : index) -> index {
+    // CHECK-NEXT:   [[V1:%.*]] = index.add %arg0, [[IDX1]]
+    // CHECK-NEXT:   kgen.call @foo(%1) : (index) -> ()
+    // CHECK-NEXT:   [[V2:%.*]] = index.add %arg0, [[IDX2]]
+@@ -377,3 +379,149 @@ kgen.func @eliminate_zero_iter_loop_with_invalid_range() {
+   kgen.call @foo(%0#1) : (index) -> ()
+   hlcf.return
+ }
++
++// The loop goes on while its variable is above the bound, and the variable
++// starts below it: the first test fails, so there is no pass, whichever way
++// the step goes.
++// CHECK-LABEL: @first_test_fails_against_the_step
++kgen.func @first_test_fails_against_the_step() {
++  // CHECK-NOT: hlcf.for
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.for [%idx0 to %idx1 step %idx1 sgt add] (%arg0 = %idx0 : index) {
++    %0 = index.add %arg0, %idx1
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// The first test passes and the variable goes away from the bound: the loop
++// never fails its test, so its trip count is not known and it is left alone.
++// CHECK-LABEL: @step_away_from_the_bound
++kgen.func @step_away_from_the_bound() {
++  // CHECK: hlcf.for
++  // CHECK: kgen.call @foo
++  // CHECK: hlcf.for.yield
++
++  %idx5 = index.constant 5
++  %idx1 = index.constant 1
++  hlcf.for [%idx5 to %idx1 step %idx1 sgt add] (%arg0 = %idx5 : index) {
++    %0 = index.add %arg0, %idx1
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++// A step of zero: no pass when the first test fails, and no known trip count
++// when it passes (the count once divided by the step).
++// CHECK-LABEL: @zero_step_first_test_fails
++kgen.func @zero_step_first_test_fails() {
++  // CHECK-NOT: hlcf.for
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx3 = index.constant 3
++  %idx5 = index.constant 5
++  hlcf.for [%idx5 to %idx3 step %idx0 slt add] (%arg0 = %idx5 : index) {
++    %0 = index.add %arg0, %idx0
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// CHECK-LABEL: @zero_step_first_test_passes
++kgen.func @zero_step_first_test_passes() {
++  // CHECK: hlcf.for
++  // CHECK: kgen.call @foo
++  // CHECK: hlcf.for.yield
++
++  %idx0 = index.constant 0
++  %idx3 = index.constant 3
++  hlcf.for [%idx0 to %idx3 step %idx0 slt add] (%arg0 = %idx0 : index) {
++    %0 = index.add %arg0, %idx0
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level full>}
++  hlcf.return
++}
++
++
++// A loop that runs up to and including its bound, unrolled by a factor. The
++// unrolled loop stops before the first value it must not reach, so its test
++// is strict: 0 and 2 here, four calls.
++// CHECK-LABEL: @inclusive_bound_by_factor
++kgen.func @inclusive_bound_by_factor() -> index {
++  // CHECK: [[R:%.*]] = hlcf.for [%idx0 to %idx4 step %idx2 slt add]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return [[R]]
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx3 = index.constant 3
++  %r = hlcf.for [%idx0 to %idx3 step %idx1 sle add] (%arg0 = %idx0 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level 2>}
++  hlcf.return %r : index
++}
++
++// The same with one pass left over: 0 and 2 in the unrolled loop, then the
++// pass at 4 by itself. Five calls.
++// CHECK-LABEL: @inclusive_bound_by_factor_with_tail
++kgen.func @inclusive_bound_by_factor_with_tail() -> index {
++  // CHECK: hlcf.for [%idx0 to %idx4{{.*}} step %idx2 slt add]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx4 = index.constant 4
++  %r = hlcf.for [%idx0 to %idx4 step %idx1 sle add] (%arg0 = %idx0 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level 2>}
++  hlcf.return %r : index
++}
++
++// Counting down to and including its bound: 3 and 1 in the unrolled loop.
++// CHECK-LABEL: @inclusive_bound_down_by_factor
++kgen.func @inclusive_bound_down_by_factor() -> index {
++  // CHECK: [[R:%.*]] = hlcf.for [%idx3 to %idx-1 step %idx2 sgt sub]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return [[R]]
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx3 = index.constant 3
++  %r = hlcf.for [%idx3 to %idx0 step %idx1 sge sub] (%arg0 = %idx3 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.sub %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } {unrollLevel = #hlcf<unroll_level 2>}
++  hlcf.return %r : index
++}
+diff --git a/Mojo/test/kgen/transforms/raise-for-loops.mlir b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+index 5444883..2a1649c 100644
+--- a/Mojo/test/kgen/transforms/raise-for-loops.mlir
++++ b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+@@ -745,6 +745,7 @@ kgen.func @loop_with_lit_try() {
+ kgen.func @leading_invariant_op_moved_after_loop(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
+   %c0 = kgen.param.constant: scalar<index> = <0>
+   %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
+   // CHECK: hlcf.for [%{{.*}} to %{{.*}} step %{{.*}} slt add]
+   // CHECK: hlcf.for.yield
+   // CHECK: }
+@@ -753,7 +754,7 @@ kgen.func @leading_invariant_op_moved_after_loop(%end: !kgen.scalar<index>) -> !
+   // CHECK-NOT: lit.try
+   %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
+     %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
+-    %1 = pop.cmp eq(%ctr, %end) : <1, index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
+     %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
+     %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
+       hlcf.if %1 {
+@@ -785,9 +786,10 @@ kgen.func @leading_invariant_op_moved_after_loop(%end: !kgen.scalar<index>) -> !
+ kgen.func @leading_loop_dependent_op_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
+   %c0 = kgen.param.constant: scalar<index> = <0>
+   %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
+   %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
+     %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
+-    %1 = pop.cmp eq(%ctr, %end) : <1, index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
+     %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
+     %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
+       hlcf.if %1 {
+@@ -820,9 +822,10 @@ kgen.func @leading_loop_dependent_op_not_raised(%end: !kgen.scalar<index>) -> !k
+ kgen.func @break_carries_except_payload(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
+   %c0 = kgen.param.constant: scalar<index> = <0>
+   %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
+   %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
+     %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
+-    %1 = pop.cmp eq(%ctr, %end) : <1, index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
+     %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
+     %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
+       hlcf.if %1 {
+@@ -841,3 +844,1227 @@ kgen.func @break_carries_except_payload(%end: !kgen.scalar<index>) -> !kgen.scal
+   }
+   hlcf.return %r : !kgen.scalar<index>
+ }
++
++// -----
++
++// COM: The break branch moves after the for-loop with every region nested
++// under its ops. A nested op that uses a value of the loop has no such value
++// there, so the loop is left as it is.
++// CHECK-LABEL: @nested_use_in_break_branch_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: kgen.call @foo(%arg2)
++kgen.func @nested_use_in_break_branch_no_raise(%n: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.if %gate {
++        kgen.call @foo(%i) : (index) -> ()
++        hlcf.yield
++      } else {
++        hlcf.yield
++      }
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: A nested op of the break branch may use what the break branch itself
++// defines, and what is defined outside the loop.
++// CHECK-LABEL: @nested_use_of_break_branch_value
++// CHECK: hlcf.for [%idx0 to %arg0 step %idx1 slt add]
++// CHECK: hlcf.for.yield
++// CHECK-NEXT: }
++// CHECK-NEXT: [[V0:%.*]] = kgen.call @bar()
++// CHECK-NEXT: hlcf.if %arg1 {
++// CHECK-NEXT:   kgen.call @foo([[V0]])
++// CHECK-NEXT:   kgen.call @foo(%arg0)
++kgen.func @nested_use_of_break_branch_value(%n: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      %v0 = kgen.call @bar() : () -> index
++      hlcf.if %gate {
++        kgen.call @foo(%v0) : (index) -> ()
++        kgen.call @foo(%n) : (index) -> ()
++        hlcf.yield
++      } else {
++        hlcf.yield
++      }
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The loop runs what it has before its exit test on every pass, the pass
++// that leaves included. The for-loop tests its bound first, so it would run
++// the call one time fewer.
++// CHECK-LABEL: @effect_before_exit_test_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @effect_before_exit_test_no_raise(%n: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    kgen.call @foo(%i) : (index) -> ()
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: A store before the exit test is an effect too.
++// CHECK-LABEL: @store_before_exit_test_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @store_before_exit_test_no_raise(%n: index, %p: !kgen.pointer<scalar<f32>>, %v: !kgen.scalar<f32>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    pop.store %v, %p : !kgen.pointer<scalar<f32>>
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: An op that only reads memory may run one time fewer.
++// CHECK-LABEL: @load_before_exit_test
++// CHECK: hlcf.for [%idx0 to %arg0 step %idx1 slt add]
++// CHECK: pop.load
++// CHECK: hlcf.for.yield
++kgen.func @load_before_exit_test(%n: index, %p: !kgen.pointer<scalar<f32>>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %v = pop.load %p align<1> : !kgen.pointer<scalar<f32>>
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    kgen.call @baz(%v) : (!kgen.scalar<f32>) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: An exit test under another op is not reached on every pass.
++// CHECK-LABEL: @nested_exit_test_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: hlcf.break
++kgen.func @nested_exit_test_no_raise(%n: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %gate {
++      hlcf.if %c0 {
++        hlcf.yield
++      } else {
++        hlcf.break
++      }
++      hlcf.yield
++    } else {
++      hlcf.yield
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The break carries an argument of the function, not of the loop: its
++// argument number is not a number among the loop's arguments. Every pass
++// would return that same value, so it is the loop's result as it is and the
++// for-loop returns nothing.
++// CHECK-LABEL: @break_carries_outer_argument
++// CHECK: hlcf.for [%idx0 to %arg1 step %idx1 slt add] (%arg2 = %idx0 : index) {
++// CHECK: hlcf.for.yield [induction_var ({{.*}})] [retvals ()] [iterargs ()]
++// CHECK: hlcf.return %arg0
++kgen.func @break_carries_outer_argument(%x: index, %n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %r = hlcf.loop (%i = %idx0 : index) -> index {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break %x : index
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return %r : index
++}
++
++// -----
++
++// COM: The next value of the tested argument is another argument plus one.
++// That is not a step of the tested argument.
++// CHECK-LABEL: @step_from_other_argument_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @step_from_other_argument_no_raise(%n: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx5 = index.constant 5
++  hlcf.loop (%i = %idx0 : index, %j = %idx5 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %j, %idx1
++    %2 = index.add %j, %idx5
++    hlcf.continue %1, %2 : index, index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The loop passes the tested argument through unchanged, so no op
++// defines its next value. The loop is left as it is, and the pass does not
++// crash.
++// CHECK-LABEL: @next_value_is_an_argument_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @next_value_is_an_argument_no_raise(%n: index) {
++  %idx0 = index.constant 0
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    hlcf.continue %i : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The range-for rewrite erases the `lit.try`. An effect in the except
++// region would go with it, so the loop is left as it is.
++// CHECK-LABEL: @range_effect_in_except_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++// CHECK: kgen.call @effect
++kgen.func @range_effect_in_except_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      kgen.call @effect(%c1) : (!kgen.scalar<index>) -> ()
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: An effect on the path that does not raise would go with the `lit.try`
++// too: in the other branch of the guard, or after the guard.
++// CHECK-LABEL: @range_effect_in_try_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++// CHECK: kgen.call @effect
++// CHECK-LABEL: @range_effect_after_guard_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++// CHECK: kgen.call @effect
++kgen.func @range_effect_in_try_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        kgen.call @effect(%c1) : (!kgen.scalar<index>) -> ()
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++kgen.func @range_effect_after_guard_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      kgen.call @effect(%c1) : (!kgen.scalar<index>) -> ()
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The raise is under one more condition than the guard, so the guard
++// alone does not say when the loop stops.
++// CHECK-LABEL: @range_raise_under_second_condition_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++kgen.func @range_raise_under_second_condition_not_raised(%end: !kgen.scalar<index>, %gate: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %gate {
++        hlcf.if %1 {
++          lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++        } else {
++          hlcf.yield
++        }
++        hlcf.yield
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The `else` region gives the results of the `lit.try` in another order
++// than the try region yields them.
++// CHECK-LABEL: @range_else_region_reorders_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++kgen.func @range_else_region_reorders_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %b, %a : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: A leading op that uses a loop-internal value in a region nested under
++// it can't be hoisted either.
++// CHECK-LABEL: @range_leading_nested_use_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++// CHECK: kgen.call @use
++kgen.func @range_leading_nested_use_not_raised(%end: !kgen.scalar<index>, %gate: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        hlcf.if %gate {
++          kgen.call @use(%0) : (!kgen.scalar<index>) -> ()
++          hlcf.yield
++        } else {
++          hlcf.yield
++        }
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: A debug build puts a branch of debug ops alone before the exit test.
++// Nothing can tell if it runs, and neither can a branch of pure ops, so the
++// loop is raised as in a release build.
++// CHECK-LABEL: @debug_branch_before_exit_test
++// CHECK: hlcf.for [%idx0 to %arg0 step %idx1 slt add]
++// CHECK: debuginfo.line_table_loc
++// CHECK: hlcf.for.yield
++kgen.func @debug_branch_before_exit_test(%n: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    hlcf.if %gate {
++      debuginfo.line_table_loc
++      hlcf.yield
++    } else {
++      %unused = index.add %i, %idx1
++      hlcf.yield
++    }
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: A branch before the exit test that holds an effect is an effect.
++// CHECK-LABEL: @effect_in_branch_before_exit_test_no_raise
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++kgen.func @effect_in_branch_before_exit_test_no_raise(%n: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    hlcf.if %gate {
++      kgen.call @foo(%i) : (index) -> ()
++      hlcf.yield
++    } else {
++      hlcf.yield
++    }
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The range-for of a debug build: a branch of debug ops alone in the
++// `lit.try`, beside the guard. The rewrite erases it with the `lit.try`.
++// CHECK-LABEL: @range_debug_branch_in_try
++// CHECK: hlcf.for [%{{.*}} to %{{.*}} step %{{.*}} slt add]
++// CHECK: hlcf.for.yield
++// CHECK-NOT: hlcf.loop
++// CHECK-NOT: lit.try
++kgen.func @range_debug_branch_in_try(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      debuginfo.line_table_loc
++      hlcf.if %1 {
++        debuginfo.line_table_loc
++        hlcf.yield
++      } else {
++        debuginfo.line_table_loc
++        hlcf.yield
++      }
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The exit test yields a value that the body uses. The test goes away
++// with the loop; where the loop goes on, the value is what the other branch
++// yields, so the body uses that.
++// CHECK-LABEL: @exit_test_yields_value
++// CHECK: hlcf.for [%idx0 to %arg0 step %idx1 slt add]
++// CHECK: kgen.call @foo(%idx1)
++// CHECK: hlcf.for.yield
++// CHECK-NOT: hlcf.if
++kgen.func @exit_test_yields_value(%n: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    %v = hlcf.if %c0 -> index {
++      hlcf.yield %idx1 : index
++    } else {
++      hlcf.break
++    }
++    kgen.call @foo(%v) : (index) -> ()
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The for-loop returns what the break carries, in the break's order,
++// whatever the order of the loop's arguments: here the third argument, then
++// the second. A value the break carries twice is returned twice.
++// CHECK-LABEL: @break_out_of_order
++// CHECK: [[R:%.*]]:2 = hlcf.for [%idx0 to %arg0 step %idx1 slt add] (%arg1 = %idx0 : index, %arg2 = %idx7 : index, %arg3 = %idx0 : index) -> (index, index)
++// CHECK: [[A:%.*]] = index.add %arg3, %idx1
++// CHECK: [[B:%.*]] = index.add %arg2, %idx7
++// CHECK: hlcf.for.yield [induction_var ({{.*}})] [retvals ([[B]], [[A]] : index, index)] [iterargs ()]
++// CHECK: hlcf.return [[R]]#0
++// CHECK-LABEL: @break_same_value_twice
++// CHECK: [[R:%.*]]:2 = hlcf.for [%idx0 to %arg0 step %idx1 slt add] (%arg1 = %idx0 : index, %arg2 = %idx0 : index, %arg3 = %idx0 : index, %arg4 = %idx7 : index) -> (index, index)
++// CHECK: [[A:%.*]] = index.add %arg2, %idx1
++// CHECK: hlcf.for.yield [induction_var ({{.*}})] [retvals ([[A]], [[A]] : index, index)] [iterargs ({{.*}})]
++// CHECK: hlcf.return [[R]]#1
++kgen.func @break_out_of_order(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx7 = index.constant 7
++  %r:2 = hlcf.loop (%i = %idx0 : index, %a = %idx0 : index, %b = %idx7 : index) -> (index, index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break %b, %a : index, index
++    }
++    %1 = index.add %i, %idx1
++    %2 = index.add %a, %idx1
++    %3 = index.add %b, %idx7
++    hlcf.continue %1, %2, %3 : index, index, index
++  }
++  hlcf.return %r#0 : index
++}
++
++kgen.func @break_same_value_twice(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx7 = index.constant 7
++  %r:2 = hlcf.loop (%i = %idx0 : index, %a = %idx0 : index, %b = %idx7 : index) -> (index, index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break %a, %a : index, index
++    }
++    %1 = index.add %i, %idx1
++    %2 = index.add %a, %idx1
++    %3 = index.add %b, %idx7
++    hlcf.continue %1, %2, %3 : index, index, index
++  }
++  hlcf.return %r#1 : index
++}
++
++// -----
++
++// COM: An iterator of one's own may stop on equality with an end that is
++// below zero, which a counter going up from 0 never equals. "Not below the
++// end" would stop that loop at once, so the range-for rewrite needs an end
++// known not to be negative.
++// CHECK-LABEL: @range_end_may_be_negative_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++kgen.func @range_end_may_be_negative_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %end) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: A counter that goes up by two can step over its end without being
++// equal to it.
++// CHECK-LABEL: @range_step_of_two_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: lit.try
++kgen.func @range_step_of_two_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c2 = kgen.param.constant: scalar<index> = <2>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c2 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The exit test goes to the top of the body, so an effect the loop has
++// before the `lit.try` would not run on the pass that leaves.
++// CHECK-LABEL: @range_effect_before_try_not_raised
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.loop
++// CHECK: kgen.call @effect
++// CHECK: lit.try
++kgen.func @range_effect_before_try_not_raised(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    kgen.call @effect(%c1) : (!kgen.scalar<index>) -> ()
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The inner loop's body ends with the continue of the outer loop, its
++// own continue being under an `if`. It does not go round once a pass.
++// CHECK-LABEL: @body_ends_with_outer_continue_no_raise
++// CHECK: hlcf.loop "outer"
++// CHECK-NOT: hlcf.for
++// CHECK: hlcf.continue "outer"
++// CHECK: hlcf.continue "outer"
++kgen.func @body_ends_with_outer_continue_no_raise(%n: index, %m: index, %gate: !kgen.scalar<bool>) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop "outer" (%j = %idx0 : index) {
++    %oc = index.cmp slt(%j, %m)
++    %occ = pop.cast_from_builtin %oc : i1 to !kgen.scalar<bool>
++    hlcf.if %occ {
++      hlcf.yield
++    } else {
++      hlcf.break "outer"
++    }
++    %2 = index.add %j, %idx1
++    hlcf.loop (%i = %idx0 : index) {
++      %0 = index.cmp slt(%i, %n)
++      %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++      hlcf.if %c0 {
++        hlcf.yield
++      } else {
++        hlcf.break
++      }
++      %1 = index.add %i, %idx1
++      kgen.call @foo(%i) : (index) -> ()
++      hlcf.if %gate {
++        hlcf.continue %1 : index
++      } else {
++        hlcf.yield
++      }
++      hlcf.continue "outer" %2 : index
++    }
++    kgen.call @after_inner(%j) : (index) -> ()
++    hlcf.continue "outer" %2 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The other branch of the exit test returns. That is a second way out of
++// the loop, which the for-loop would not have.
++// CHECK-LABEL: @other_branch_returns
++// CHECK-NOT: hlcf.for
++kgen.func @other_branch_returns(%n: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop (%i = %idx0 : index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.return
++    } else {
++      hlcf.break
++    }
++    %1 = index.add %i, %idx1
++    kgen.call @foo(%i) : (index) -> ()
++    hlcf.continue %1 : index
++  }
++  kgen.call @after() : () -> ()
++  hlcf.return
++}
++
++// -----
++
++// COM: The other branch of the exit test continues an enclosing loop.
++// CHECK-LABEL: @other_branch_continues_outer
++// CHECK-NOT: hlcf.for
++kgen.func @other_branch_continues_outer(%n: index, %m: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop "outer" (%j = %idx0 : index) {
++    %oc = index.cmp slt(%j, %m)
++    %occ = pop.cast_from_builtin %oc : i1 to !kgen.scalar<bool>
++    hlcf.if %occ {
++      hlcf.yield
++    } else {
++      hlcf.break "outer"
++    }
++    %2 = index.add %j, %idx1
++    hlcf.loop "inner" (%i = %idx0 : index) {
++      %0 = index.cmp slt(%i, %n)
++      %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++      hlcf.if %c0 {
++        hlcf.break "inner"
++      } else {
++        hlcf.continue "outer" %2 : index
++      }
++      %1 = index.add %i, %idx1
++      kgen.call @foo(%i) : (index) -> ()
++      hlcf.continue "inner" %1 : index
++    }
++    kgen.call @after_inner(%j) : (index) -> ()
++    hlcf.continue "outer" %2 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: One branch of the exit test breaks an enclosing loop, the other this one.
++// CHECK-LABEL: @other_branch_breaks_outer
++// CHECK-NOT: hlcf.for
++kgen.func @other_branch_breaks_outer(%n: index, %m: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.loop "outer" (%j = %idx0 : index) {
++    hlcf.loop "inner" (%i = %idx0 : index) {
++      %0 = index.cmp slt(%i, %n)
++      %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++      hlcf.if %c0 {
++        hlcf.break "outer"
++      } else {
++        hlcf.break "inner"
++      }
++      %1 = index.add %i, %idx1
++      kgen.call @foo(%i) : (index) -> ()
++      hlcf.continue "inner" %1 : index
++    }
++    kgen.call @after_inner(%j) : (index) -> ()
++    %2 = index.add %j, %idx1
++    hlcf.continue "outer" %2 : index
++  }
++  hlcf.return
++}
++
++// -----
++
++// COM: The other branch of the range guard returns. The rewrite would erase it
++// with the `lit.try`.
++// CHECK-LABEL: @range_guard_else_returns
++// CHECK-NOT: hlcf.for
++kgen.func @range_guard_else_returns(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.return %c1 : !kgen.scalar<index>
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    kgen.call @body(%3#1) : (!kgen.scalar<index>) -> ()
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The guard raises to a `lit.try` around the loop, not to the one it is in.
++// CHECK-LABEL: @range_raise_to_outer_try
++// CHECK-NOT: hlcf.for
++kgen.func @range_raise_to_outer_try(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %c9 = kgen.param.constant: scalar<index> = <9>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %o = lit.try "outer" -> !kgen.scalar<index> {
++    %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++      %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++      %1 = pop.cmp eq(%ctr, %n) : <1, index>
++      %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++      %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++        hlcf.if %1 {
++          lit.try.raise "outer"
++        } else {
++          hlcf.yield
++        }
++        lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } except () {
++        hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++      } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++        lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++      }
++      %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++      hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    kgen.call @after_loop(%r) : (!kgen.scalar<index>) -> ()
++    lit.try.yield %r : !kgen.scalar<index>
++  } except () {
++    kgen.call @handler() : () -> ()
++    lit.try.yield %c9 : !kgen.scalar<index>
++  } else (%v: !kgen.scalar<index>) {
++    lit.try.yield %v : !kgen.scalar<index>
++  }
++  hlcf.return %o : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The loop sends another value than the incremented counter as the
++// counter's next value.
++// CHECK-LABEL: @range_continue_other_next
++// CHECK-NOT: hlcf.for
++kgen.func @range_continue_other_next(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %c2 = kgen.param.constant: scalar<index> = <2>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    %two = pop.add %ctr, %c2 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %two : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: A second continue of the loop sends another next value for the counter.
++// CHECK-LABEL: @range_second_continue
++// CHECK-NOT: hlcf.for
++kgen.func @range_second_continue(%end: !kgen.scalar<index>, %gate: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %c2 = kgen.param.constant: scalar<index> = <2>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.if %gate {
++      %two = pop.add %ctr, %c2 : !kgen.scalar<index>
++      hlcf.continue "_loop_0" %4, %two : !kgen.scalar<index>, !kgen.scalar<index>
++    } else {
++      hlcf.yield
++    }
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The select beside the guard chooses a value that is not the counter's
++// increment.
++// CHECK-LABEL: @range_select_other_value
++// CHECK-NOT: hlcf.for
++kgen.func @range_select_other_value(%end: !kgen.scalar<index>, %other: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %other : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    kgen.call @body(%0) : (!kgen.scalar<index>) -> ()
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The break carries a value the body defines. The rebuilt break stands
++// at the top of the body, before that value.
++// CHECK-LABEL: @range_break_operand_from_body
++// CHECK-NOT: hlcf.for
++kgen.func @range_break_operand_from_body(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %0 : !kgen.scalar<index>
++    %dbl = pop.add %acc, %acc : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %dbl : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The increment stands after the `lit.try` whose result it would replace.
++// CHECK-LABEL: @range_increment_after_use
++// CHECK-NOT: hlcf.for
++kgen.func @range_increment_after_use(%end: !kgen.scalar<index>, %next: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %1 = pop.cmp eq(%ctr, %n) : <1, index>
++    %2 = pop.select %1, %ctr, %next : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      hlcf.if %1 {
++        lit.try.raise "try0" %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %2, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    kgen.call @body(%3#0) : (!kgen.scalar<index>) -> ()
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    %5 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The guard compare is inside the `lit.try`, which is erased with all it
++// holds: it must not be erased a second time.
++// CHECK-LABEL: @range_guard_cmp_in_try
++// CHECK-NOT: hlcf.for
++kgen.func @range_guard_cmp_in_try(%end: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c1 = kgen.param.constant: scalar<index> = <1>
++  %n = pop.max %end, %c0 : !kgen.scalar<index>
++  %r = hlcf.loop "_loop_0" (%acc = %c0 : !kgen.scalar<index>, %ctr = %c0 : !kgen.scalar<index>) -> !kgen.scalar<index> {
++    %0 = pop.add %ctr, %c1 : !kgen.scalar<index>
++    %3:2 = lit.try "try0" -> !kgen.scalar<index>, !kgen.scalar<index> {
++      %1 = pop.cmp eq(%ctr, %n) : <1, index>
++      hlcf.if %1 {
++        lit.try.raise "try0" %0, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %0, %ctr : !kgen.scalar<index>, !kgen.scalar<index>
++    } except (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      hlcf.break "_loop_0" %acc : !kgen.scalar<index>
++    } else (%a: !kgen.scalar<index>, %b: !kgen.scalar<index>) {
++      lit.try.yield %a, %b : !kgen.scalar<index>, !kgen.scalar<index>
++    }
++    %4 = pop.add %acc, %3#1 : !kgen.scalar<index>
++    hlcf.continue "_loop_0" %4, %3#0 : !kgen.scalar<index>, !kgen.scalar<index>
++  }
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// -----
++
++// COM: The break carries one argument of the loop and one value from outside
++// it. The for-loop returns the first; the second is the loop's result as it
++// is.
++// CHECK-LABEL: @break_carries_argument_and_outside_value
++// CHECK: [[R:%.*]] = hlcf.for [%idx0 to %arg1 step %idx1 slt add] (%arg2 = %idx0 : index, %arg3 = %idx0 : index) -> index
++// CHECK: [[A:%.*]] = index.add %arg3, %idx1
++// CHECK: hlcf.for.yield [induction_var ({{.*}})] [retvals ([[A]] : index)] [iterargs ()]
++// CHECK: kgen.call @foo(%arg0)
++// CHECK: kgen.call @foo([[R]])
++kgen.func @break_carries_argument_and_outside_value(%x: index, %n: index) {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %r:2 = hlcf.loop (%i = %idx0 : index, %a = %idx0 : index) -> (index, index) {
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break %x, %a : index, index
++    }
++    %1 = index.add %i, %idx1
++    %2 = index.add %a, %idx1
++    hlcf.continue %1, %2 : index, index
++  }
++  kgen.call @foo(%r#0) : (index) -> ()
++  kgen.call @foo(%r#1) : (index) -> ()
++  hlcf.return
++}
++
++// -----
++
++// COM: The break carries a value the loop computes before its exit test.
++// The for-loop cannot return that.
++// CHECK-LABEL: @break_carries_value_computed_in_loop_no_raise
++// CHECK-NOT: hlcf.for
++kgen.func @break_carries_value_computed_in_loop_no_raise(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %r = hlcf.loop (%i = %idx0 : index) -> index {
++    %dbl = index.add %i, %i
++    %0 = index.cmp slt(%i, %n)
++    %c0 = pop.cast_from_builtin %0 : i1 to !kgen.scalar<bool>
++    hlcf.if %c0 {
++      hlcf.yield
++    } else {
++      hlcf.break %dbl : index
++    }
++    %1 = index.add %i, %idx1
++    hlcf.continue %1 : index
++  }
++  hlcf.return %r : index
++}

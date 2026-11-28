@@ -1,0 +1,168 @@
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1103,8 +1103,8 @@
+     // CHECK-NEXT: kgen.struct.gep %arg0
+     // CHECK-NEXT: pop.load
+     // CHECK-NEXT: pop.cast_from_builtin
++    // CHECK-NEXT: hlcf.if
+     // CHECK-NEXT: %idx1_0 = index.constant 1
+-    // CHECK-NEXT: hlcf.if
+     // CHECK-NEXT: index.sub %idx1_0, %idx1_0
+     %arg0_sb1 = pop.cast_from_builtin %arg0 : i1 to !kgen.scalar<bool>
+     hlcf.if %arg0_sb1 {
+@@ -1113,7 +1113,9 @@
+     } else {
+       hlcf.yield
+     }
+-    // CHECK: index.add %idx1_0, %idx1_0
++    // CHECK: hlcf.if
++    // CHECK-NEXT: %idx1_0 = index.constant 1
++    // CHECK-NEXT: index.add %idx1_0, %idx1_0
+     %arg0_sb2 = pop.cast_from_builtin %arg0 : i1 to !kgen.scalar<bool>
+     hlcf.if %arg0_sb2 {
+       %14 = index.add %idx1, %idx1
+@@ -1717,3 +1719,144 @@
+   hlcf.return
+ }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @observe(%value: i64) { hlcf.return }
++
++  // Address rematerialization must stay beside both uses. The loop region and
++  // its successor share an abstract state; hoisting one clone above the loop
++  // would make the frame-loaded base unavailable at both resumed entries.
++  // CHECK-LABEL: kgen.func @local_gep_resume
++  // CHECK: hlcf.loop
++  // CHECK: co.suspend
++  // CHECK: [[BASE1:%.*]] = pop.load
++  // CHECK-NEXT: [[FIELD1:%.*]] = kgen.struct.gep [[BASE1]][0]
++  // CHECK-NEXT: [[VALUE1:%.*]] = pop.load {{ *}}[[FIELD1]]
++  // CHECK: co.suspend
++  // CHECK: [[BASE2:%.*]] = pop.load
++  // CHECK-NEXT: [[FIELD2:%.*]] = kgen.struct.gep [[BASE2]][0]
++  // CHECK-NEXT: [[VALUE2:%.*]] = pop.load {{ *}}[[FIELD2]]
++  kgen.func @local_gep(%pointer: !kgen.pointer<struct<(i64)>>, %count: index) async -> i64 {
++    %zero = kgen.param.constant: index = <0>
++    %one = kgen.param.constant: index = <1>
++    %slot = kgen.struct.gep %pointer[0] : <struct<(i64)>>
++    hlcf.loop (%i = %zero : index) {
++      co.suspend (%hdl) { co.suspend.end }
++      %value = pop.load %slot : !kgen.pointer<i64>
++      kgen.call @observe(%value) : (i64) -> ()
++      %next = index.add %i, %one
++      %done = index.cmp sge(%next, %count)
++      %bool = pop.cast_from_builtin %done : i1 to !kgen.scalar<bool>
++      hlcf.if %bool {
++        hlcf.break
++      } else {
++        hlcf.continue %next : index
++      }
++      hlcf.unreachable
++    }
++    co.suspend (%hdl) { co.suspend.end }
++    %result = pop.load %slot : !kgen.pointer<i64>
++    hlcf.return %result : i64
++  }
++  kgen.func @entry(%pointer: !kgen.pointer<struct<(i64)>>, %count: index) {
++    %coro = co.invoke[(!kgen.pointer<struct<(i64)>>, index) async -> i64: @local_gep](%pointer, %count)
++    hlcf.return
++  }
++}
++
++// -----
++
++// A first-state region starts with a frame allocation and lifetime marker.
++// Both disappear during frame insertion; pruning must not retain their address.
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // CHECK-LABEL: kgen.func @branch_resume(
++  // CHECK: co.suspend {
++  // CHECK: co.suspend {
++  kgen.func @branch(%selected: !kgen.scalar<bool>, %value: index) async -> index {
++    hlcf.if %selected {
++      %slot = pop.stack_allocation 1 x index align 1 marked
++      pop.stack_alloc.lifetime.start(%slot) : !kgen.pointer<index>
++      pop.store %value, %slot : !kgen.pointer<index>
++      co.suspend (%hdl) {
++        %loaded = pop.load %slot : !kgen.pointer<index>
++        kgen.call @observe(%loaded) : (index) -> ()
++        co.suspend.end
++      }
++      pop.stack_alloc.lifetime.end(%slot) : !kgen.pointer<index>
++      hlcf.yield
++    } else {
++      co.suspend (%hdl) { co.suspend.end }
++      hlcf.yield
++    }
++    hlcf.return %value : index
++  }
++  kgen.func @observe(%value: index) { hlcf.return }
++  kgen.func @root(%selected: !kgen.scalar<bool>, %value: index) async {
++    %result = co.hot_invoke[(!kgen.scalar<bool>, index) async -> index: @branch](%selected, %value)
++    hlcf.return
++  }
++  kgen.func @entry(%selected: !kgen.scalar<bool>, %value: index) {
++    %coro = co.invoke[(!kgen.scalar<bool>, index) async -> (): @root](%selected, %value)
++    hlcf.return
++  }
++}
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // The ramp retains only the first suspension on either arm: IDs 1 and 3.
++  // CHECK-LABEL: kgen.func @branch_gap_hot_ramp
++  // CHECK: hlcf.if
++  // CHECK: kgen.param.constant: i32 = <1>
++  // CHECK: } else {
++  // CHECK: kgen.param.constant: i32 = <3>
++  // CHECK-LABEL: kgen.func @branch_gap_resume
++  // CHECK: kgen.param.constant: i32 = <1>
++  // CHECK: kgen.param.constant: i32 = <2>
++  // CHECK: kgen.param.constant: i32 = <3>
++  kgen.func @branch_gap(%selected: !kgen.scalar<bool>, %value: index) async -> index {
++    hlcf.if %selected {
++      co.suspend (%hdl) { co.suspend.end }
++      co.suspend (%hdl) { co.suspend.end }
++      hlcf.yield
++    } else {
++      co.suspend (%hdl) { co.suspend.end }
++      hlcf.yield
++    }
++    hlcf.return %value : index
++  }
++  kgen.func @root(%selected: !kgen.scalar<bool>, %value: index) async {
++    %result = co.hot_invoke[(!kgen.scalar<bool>, index) async -> index: @branch_gap](%selected, %value)
++    hlcf.return
++  }
++  kgen.func @entry(%selected: !kgen.scalar<bool>, %value: index) {
++    %coro = co.invoke[(!kgen.scalar<bool>, index) async -> (): @root](%selected, %value)
++    hlcf.return
++  }
++}
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // The unmarked allocation has lexical lifetime through the suspension, even
++  // though its SSA uses are all before the suspension. Frame replacement must
++  // rewrite these same-state uses too, before deleting the allocation.
++  // CHECK-LABEL: kgen.func @local_resume
++  // CHECK-NOT: pop.stack_allocation
++  // CHECK: pop.store
++  // CHECK: pop.load
++  // CHECK: co.suspend
++  kgen.func @local(%value: index) async -> index {
++    %slot = pop.stack_allocation 1 x index align 1
++    pop.store %value, %slot : !kgen.pointer<index>
++    %loaded = pop.load %slot : !kgen.pointer<index>
++    co.suspend (%hdl) { co.suspend.end }
++    hlcf.return %loaded : index
++  }
++  kgen.func @entry(%value: index) {
++    %coro = co.invoke[(index) async -> index: @local](%value)
++    hlcf.return
++  }
++}

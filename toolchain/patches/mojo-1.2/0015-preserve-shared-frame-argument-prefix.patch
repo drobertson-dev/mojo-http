@@ -1,0 +1,157 @@
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -386,6 +386,8 @@
+     }
+   };
+   SmallVector<Value> coldCoroTypes;
++  SmallVector<Value> sharedArguments;
++  DenseSet<Value> sharedArgumentSet;
+   originalFunction.walk([&](Operation *operation) {
+     int useState = opToState[operation];
+     if (StackAllocationOp stackAllocationOp =
+@@ -413,6 +415,14 @@
+       // the frame.
+       if (operand == errorValue || operand == resultValue)
+         continue;
++      // Discover shared arguments in the order a hot frame discovers them,
++      // even when a cold frame has already seen their first-state uses.
++      if (auto arg = dyn_cast<BlockArgument>(operand))
++        if (arg.getOwner()->getParentOp() == originalFunction &&
++            getDefinitionStateForValue(opToState, operand, /*isHot=*/true) !=
++                useState &&
++            sharedArgumentSet.insert(operand).second)
++          sharedArguments.push_back(operand);
+       if (valueToIndexInFrame.contains(operand))
+         continue;
+ 
+@@ -450,6 +460,17 @@
+     }
+   });
+ 
++  // A shared resume treats the hot frame as a prefix of the cold frame.
++  // Preserve the same order for arguments used after suspension, then append
++  // arguments needed only to enter the first state of a cold coroutine.
++  // First-use order alone can interleave cold-only inputs with shared inputs.
++  if (!isHot) {
++    for (Value argument : coldCoroTypes)
++      if (!sharedArgumentSet.contains(argument))
++        sharedArguments.push_back(argument);
++    coldCoroTypes = std::move(sharedArguments);
++  }
++
+   // Insert used arguments at end of frame.
+   unsigned offset = frameTypes.size();
+   for (auto [index, functionArg] : llvm::enumerate(coldCoroTypes)) {
+--- a/Mojo/test/kgen/transforms/lower-async-functions-loops.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions-loops.mlir
+@@ -82,22 +82,22 @@
+   // CHECK-NEXT: [[V6:%.*]] = pop.load [[V5]] : !kgen.pointer<index>
+ 
+   // CHECK-NEXT: [[V7:%.*]] = kgen.call @foo(%idx3, [[V6]]) : (index, index) -> index
+-  // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 1]]]
++  // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 4]]]
+   // CHECK-NEXT: pop.store [[V7]], [[V8]] : !kgen.pointer<index>
+   %idx3 = index.constant 3
+   %result = kgen.call @foo(%idx3, %arg1) : (index,index) -> index
+ 
+   // CHECK-NEXT: hlcf.loop
+   hlcf.loop "_loop_0" {
+-    // CHECK-NEXT: [[V19:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 1]]]
++    // CHECK-NEXT: [[V19:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 4]]]
+     // CHECK-NEXT: [[V20:%.*]] = pop.load [[V19]] : !kgen.pointer<index>
+-    // CHECK-NEXT: [[V21:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 + 1]]]
++    // CHECK-NEXT: [[V21:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 3]]]
+     // CHECK-NEXT: [[V22:%.*]] = pop.load [[V21]] : !kgen.pointer<index>
+     // CHECK-NEXT: [[V23:%.*]] = kgen.call @bar([[V20]], [[V22]]) : (index, index) -> index
+     %result4 = kgen.call @bar(%result, %arg3): (index,index) -> index
+ 
+ 
+-    // CHECK-NEXT: [[V24:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 + 2]]]
++    // CHECK-NEXT: [[V24:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 2]]]
+     // CHECK-NEXT: [[V25:%.*]] = pop.load [[V24]] : !kgen.pointer<i1>
+     // CHECK-NEXT: [[V25SB:%.*]] = pop.cast_from_builtin [[V25]] : i1 to !kgen.scalar<bool>
+     // CHECK-NEXT: hlcf.if [[V25SB]] {
+@@ -121,7 +121,7 @@
+        hlcf.break "_loop_0"
+     }
+     // CHECK-NEXT: %idx3_0 = index.constant 3
+-    // CHECK-NEXT: [[V28:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 + 3]]]
++    // CHECK-NEXT: [[V28:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 1]]]
+     // CHECK-NEXT: [[V29:%.*]] = pop.load [[V28]] : !kgen.pointer<index>
+     // CHECK-NEXT: [[V30:%.*]] = kgen.call @foo(%idx3_0, [[V29]]) : (index, index) -> index
+     %result6 = kgen.call @foo(%idx3, %arg2) : (index,index) -> index
+@@ -130,7 +130,7 @@
+     hlcf.continue
+   }
+   // CHECK-NEXT: }
+-  // CHECK-NEXT: [[V9:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 1]]]
++  // CHECK-NEXT: [[V9:%.*]] = kgen.struct.gep %arg0[[[#FRAME8 - 4]]]
+   // CHECK-NEXT: [[V10:%.*]] = pop.load [[V9]] : !kgen.pointer<index>
+   // CHECK-NEXT: [[V11:%.*]] = kgen.struct.gep %arg0[[[#FRAME8]]]
+   // CHECK-NEXT: [[V12:%.*]] = pop.load [[V11]] : !kgen.pointer<index>
+@@ -220,10 +220,10 @@
+     // CHECK-NEXT: hlcf.if [[V14SB]] {
+     // CHECK-NEXT:   hlcf.yield
+     // CHECK-NEXT: } else {
+-    // CHECK-NEXT: [[V15:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 + 1]]]
++    // CHECK-NEXT: [[V15:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 2]]]
+     // CHECK-NEXT: [[V16:%.*]] = pop.load [[V15]] : !kgen.pointer<index>
+     // CHECK-NEXT: [[V17:%.*]] = kgen.call @bar([[NIF]], [[V16]]) : (index, index) -> index
+-    // CHECK-NEXT: [[V18:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 3]]]
++    // CHECK-NEXT: [[V18:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 4]]]
+     // CHECK-NEXT: pop.store [[V17]], [[V18]] : !kgen.pointer<index>
+     // CHECK-NEXT: kgen.param.constant
+     // CHECK-NEXT: kgen.struct.gep
+@@ -231,9 +231,9 @@
+     // CHECK-NEXT: co.suspend {
+     // CHECK-NEXT:   co.suspend.end
+     // CHECK-NEXT: }
+-    // CHECK-NEXT: [[V19:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 3]]]
++    // CHECK-NEXT: [[V19:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 4]]]
+     // CHECK-NEXT: [[V20:%.*]] = pop.load [[V19]] : !kgen.pointer<index>
+-    // CHECK-NEXT: [[V21:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 + 1]]]
++    // CHECK-NEXT: [[V21:%.*]] = kgen.struct.gep %arg0[[[#FRAME11 - 2]]]
+     // CHECK-NEXT: [[V22:%.*]] = pop.load [[V21]] : !kgen.pointer<index>
+     // CHECK-NEXT: [[V23:%.*]] = kgen.call @bar([[V20]], [[V22]]) : (index, index) -> index
+     // CHECK-NEXT: kgen.param.constant
+@@ -298,18 +298,18 @@
+          // CHECK-NEXT:   co.suspend {
+          // CHECK-NEXT:     co.suspend.end
+          // CHECK-NEXT:   }
+-         // CHECK-NEXT:   [[V25:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 2]]]
++         // CHECK-NEXT:   [[V25:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 3]]]
+          // CHECK-NEXT:   [[V26:%.*]] = pop.load [[V25]] : !kgen.pointer<index>
+-         // CHECK-NEXT:   [[V27:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 + 1]]]
++         // CHECK-NEXT:   [[V27:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 2]]]
+          // CHECK-NEXT:   [[V28:%.*]] = pop.load [[V27]] : !kgen.pointer<index>
+          // CHECK-NEXT:   [[V29:%.*]] = kgen.call @bar([[V26]], [[V28]]) : (index, index) -> index
+          // CHECK-NEXT:   hlcf.break "_loop_1"
+          // CHECK-NEXT: }
+          // CHECK-NEXT: hlcf.continue
+          // CHECK-NEXT: }
+-         // CHECK-NEXT: [[V18:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 2]]]
++         // CHECK-NEXT: [[V18:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 3]]]
+          // CHECK-NEXT: [[V19:%.*]] = pop.load [[V18]] : !kgen.pointer<index>
+-         // CHECK-NEXT: [[V20:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 + 1]]]
++         // CHECK-NEXT: [[V20:%.*]] = kgen.struct.gep %arg0[[[#FRAME10 - 2]]]
+          // CHECK-NEXT: [[V21:%.*]] = pop.load [[V20]] : !kgen.pointer<index>
+          // CHECK-NEXT: [[V22:%.*]] = kgen.call @bar([[V19]], [[V21]]) : (index, index) -> index
+          // CHECK-NEXT: hlcf.break "_loop_0"
+@@ -551,7 +551,7 @@
+        // CHECK: hlcf.loop "_loop_1" {
+        // CHECK-NEXT: [[V6:%.*]] = kgen.struct.gep %arg0[[[#FRAME7:]]]
+        // CHECK-NEXT: [[V7:%.*]] = pop.load [[V6]] : !kgen.pointer<index>
+-       // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME7+2]]]
++       // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME7 + 1]]]
+        // CHECK-NEXT: [[V9:%.*]] = pop.load [[V8]] : !kgen.pointer<index>
+        // CHECK-NEXT: [[V10:%.*]] = kgen.call @bar([[V7]], [[V9]]) : (index, index) -> index
+        %isThisDetected = kgen.call @bar(%result, %arg3): (index,index) -> index
+@@ -598,7 +598,7 @@
+   hlcf.loop "_loop_1" {
+     // CHECK-NEXT: [[V6:%.*]] = kgen.struct.gep %arg0[[[#FRAME7:]]]
+     // CHECK-NEXT: [[V7:%.*]] = pop.load [[V6]]
+-    // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME7 + 2]]]
++    // CHECK-NEXT: [[V8:%.*]] = kgen.struct.gep %arg0[[[#FRAME7 + 1]]]
+     // CHECK-NEXT: [[V9:%.*]] = pop.load [[V8]]
+     // CHECK-NEXT: kgen.call @bar([[V7]], [[V9]])
+     %isThisDetected = kgen.call @bar(%result, %arg3): (index,index) -> index

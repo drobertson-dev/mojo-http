@@ -1,0 +1,129 @@
+diff --git a/Mojo/lib/Transforms/SCCP.cpp b/Mojo/lib/Transforms/SCCP.cpp
+--- a/Mojo/lib/Transforms/SCCP.cpp
++++ b/Mojo/lib/Transforms/SCCP.cpp
+@@ -386,6 +386,33 @@
+     // Prepare the workList for analyzing the loop.
+     ControlFlowOperationState *cfStates = getOrCreateCFState(node);
+     std::queue<SmallVector<Attribute>> &workList = cfStates->entryStates;
++
++    // A for-loop tests its variable before its first pass. When that test may
++    // fail, the loop may make no pass, and its results are then the values it
++    // was entered with. That is a way out of the loop like the ones its
++    // `hlcf.for.yield` takes, with no terminator to stand for it: it is
++    // accounted for here. When the test is known to fail the body does not
++    // run, and the values the loop was entered with are its results.
++    if (auto forOp = dyn_cast<ForOp>(node.getOperation())) {
++      SmallVector<Attribute> entryOperands;
++      getValuesLattice(entryOperands, node->getOperands(), state);
++      SmallVector<ControlFlowTarget> entryTargets;
++      forOp.getEntryTargets(entryOperands, entryTargets);
++      bool entersBody = false;
++      for (const ControlFlowTarget &target : entryTargets) {
++        if (target.index)
++          entersBody = true;
++        else
++          updateParentOpOutputState(forOp.getReturnValueArgs(), forOp, state,
++                                    cfStates->exitStates);
++      }
++      if (!entersBody) {
++        markBreaksUnreachable(forOp.getBody());
++        (void)mergeStates(state, cfStates->exitStates);
++        controlFlowOperationStates.erase(node);
++        return success();
++      }
++    }
+     workList.push(constantOperands);
+ 
+     int64_t loopIter = 0;
+diff --git a/Mojo/test/kgen/transforms/sccp.mlir b/Mojo/test/kgen/transforms/sccp.mlir
+--- a/Mojo/test/kgen/transforms/sccp.mlir
++++ b/Mojo/test/kgen/transforms/sccp.mlir
+@@ -1002,3 +1002,88 @@
+   // CHECK: hlcf.return %idx3 : index
+   hlcf.return %r : index
+ }
++
++// A for-loop tests its variable before its first pass, and one that makes no
++// pass gives the values it was entered with. Every pass of this loop that the
++// analysis can follow gives 1, and the third leaves the enclosing scope; with
++// %n not above zero the loop makes no pass and gives 0. Its result is not 1.
++// CHECK-LABEL: kgen.func @for_may_make_no_pass_and_breaks_out
++kgen.func @for_may_make_no_pass_and_breaks_out(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  // CHECK: %[[S:.*]] = hlcf.loop "scope" () -> index {
++  %s = hlcf.loop "scope" () -> index {
++    // CHECK: %[[R:.*]] = hlcf.for
++    %r = hlcf.for [%idx0 to %n step %idx1 slt add] (%i = %idx0 : index, %found = %idx0 : index) -> index {
++      %k = index.cmp eq(%i, %idx2)
++      %b = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++      hlcf.if %b {
++        hlcf.break "scope" %idx1 : index
++      } else {
++        hlcf.yield
++      }
++      %0 = index.add %i, %idx1
++      hlcf.for.yield [induction_var (%0 : index)] [retvals (%idx1 : index)] [iterargs ()]
++    }
++    // CHECK: hlcf.break "scope" %[[R]] : index
++    hlcf.break "scope" %r : index
++  }
++  // CHECK: hlcf.return %[[S]] : index
++  hlcf.return %s : index
++}
++
++// The same with a return on the third pass.
++// CHECK-LABEL: kgen.func @for_may_make_no_pass_and_returns
++kgen.func @for_may_make_no_pass_and_returns(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  // CHECK: %[[R:.*]] = hlcf.for
++  %r = hlcf.for [%idx0 to %n step %idx1 slt add] (%i = %idx0 : index, %found = %idx0 : index) -> index {
++    %k = index.cmp eq(%i, %idx2)
++    %b = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    hlcf.if %b {
++      hlcf.return %idx1 : index
++    } else {
++      hlcf.yield
++    }
++    %0 = index.add %i, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%idx1 : index)] [iterargs ()]
++  }
++  // CHECK: hlcf.return %[[R]] : index
++  hlcf.return %r : index
++}
++
++// A loop whose first test is known to fail makes no pass: its result is the
++// value it was entered with, and its body does not run.
++// CHECK-LABEL: kgen.func @for_makes_no_pass
++kgen.func @for_makes_no_pass() -> index {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  %idx5 = index.constant 5
++  %idx7 = index.constant 7
++  %r = hlcf.for [%idx2 to %idx1 step %idx1 slt add] (%i = %idx2 : index, %a = %idx5 : index) -> index {
++    kgen.call @f(%i) : (index) -> ()
++    %0 = index.add %i, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%idx7 : index)] [iterargs ()]
++  }
++  // CHECK: hlcf.return %idx5 : index
++  hlcf.return %r : index
++}
++
++// A break in a body that does not run is not a way out of the scope.
++// CHECK-LABEL: kgen.func @for_makes_no_pass_and_would_break
++kgen.func @for_makes_no_pass_and_would_break() -> index {
++  %idx1 = index.constant 1
++  %idx2 = index.constant 2
++  %idx7 = index.constant 7
++  %s = hlcf.loop "scope" () -> index {
++    hlcf.for [%idx2 to %idx1 step %idx1 slt add] (%i = %idx2 : index) {
++      hlcf.break "scope" %idx7 : index
++    }
++    hlcf.break "scope" %idx1 : index
++  }
++  // CHECK: hlcf.return %idx1 : index
++  hlcf.return %s : index
++}

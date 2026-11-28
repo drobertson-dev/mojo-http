@@ -1,0 +1,1396 @@
+{
+ "a dependency's body, alone": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "a",
+   "price": 1.0
+  }
+ },
+ "a dependency's body, alone, invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Field required",
+     "input": {
+      "name": "a"
+     }
+    }
+   ]
+  }
+ },
+ "embedded: a dependency's and the route's": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "item": {
+    "name": "a",
+    "price": 1.0
+   },
+   "user": {
+    "username": "u"
+   }
+  }
+ },
+ "embedded, sent flat": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, a number": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, a list": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, malformed": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      9
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Expecting value"
+     }
+    }
+   ]
+  }
+ },
+ "embedded, one member missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, empty": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "user"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, a member invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "float_parsing",
+     "loc": [
+      "body",
+      "item",
+      "price"
+     ],
+     "msg": "Input should be a valid number, unable to parse string as a number",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "embedded, a key repeated": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "item": {
+    "name": "b",
+    "price": 2.0
+   },
+   "user": {
+    "username": "u"
+   }
+  }
+ },
+ "embedded: two dependencies'": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "item": {
+    "name": "a",
+    "price": 1.0
+   },
+   "user": {
+    "username": "u"
+   }
+  }
+ },
+ "a scalar body in a dependency": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "c": 3
+  }
+ },
+ "a scalar body in a dependency, as an object": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_type",
+     "loc": [
+      "body"
+     ],
+     "msg": "Input should be a valid integer",
+     "input": {
+      "count": 3
+     }
+    }
+   ]
+  }
+ },
+ "embedded, an optional member missing": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "item": {
+    "name": "a",
+    "price": 1.0
+   },
+   "user": null
+  }
+ },
+ "embedded, an optional member null": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "item": {
+    "name": "a",
+    "price": 1.0
+   },
+   "user": null
+  }
+ },
+ "embed=True alone": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "a",
+   "price": 1.0
+  }
+ },
+ "embed=True alone, sent flat": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embedded, a scalar member": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "c": 2,
+   "item": {
+    "name": "a",
+    "price": 1.0
+   }
+  }
+ },
+ "an optional body alone": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "c": 1
+  }
+ },
+ "an optional body alone, absent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "c": 0
+  }
+ },
+ "one name in two dependencies: one body": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "x": "a:n",
+   "y": "b:n"
+  }
+ },
+ "one name in two dependencies, sent embedded": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "one name in two dependencies of two types": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "size"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "embed=True in a dependency, a scalar": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "n": 3
+  }
+ },
+ "embed=True in a dependency, sent bare": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "n"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "embed=True in a dependency, the member null": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_type",
+     "loc": [
+      "body",
+      "n"
+     ],
+     "msg": "Input should be a valid integer",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a body dependency used twice: one body": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "x": "n",
+   "y": "o:n"
+  }
+ },
+ "a body dependency used twice, invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "item": {
+       "name": "n"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "malformed JSON first: before dependencies and other inputs": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      9
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Expecting value"
+     }
+    }
+   ]
+  }
+ },
+ "a well-formed body: the dependency refuses": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "refused"
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Bodies",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/one": {
+     "post": {
+      "summary": "One",
+      "operationId": "one_one_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Item"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Item"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/two": {
+     "post": {
+      "summary": "Two",
+      "operationId": "two_two_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_two_two_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Pair"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/embed": {
+     "post": {
+      "summary": "Embed",
+      "operationId": "embed_embed_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_embed_embed_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Pair"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/scalar": {
+     "post": {
+      "summary": "Scalar",
+      "operationId": "scalar_scalar_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "type": "integer",
+          "title": "Count"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Count"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/opt": {
+     "post": {
+      "summary": "Opt",
+      "operationId": "opt_opt_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_opt_opt_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/MaybePair"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/embed-one": {
+     "post": {
+      "summary": "Embed One",
+      "operationId": "embed_one_embed_one_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_embed_one_embed_one_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Item"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/maybe": {
+     "post": {
+      "summary": "Maybe",
+      "operationId": "maybe_maybe_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "anyOf": [
+           {
+            "$ref": "#/components/schemas/Item"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "title": "Item"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Count"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/dup": {
+     "post": {
+      "summary": "Dup",
+      "operationId": "dup_dup_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Named"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/XY"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/dup-types": {
+     "post": {
+      "summary": "Dup Types",
+      "operationId": "dup_types_dup_types_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Named"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/XY"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/scalar-embed": {
+     "post": {
+      "summary": "Scalar Embed",
+      "operationId": "scalar_embed_scalar_embed_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_scalar_embed_scalar_embed_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/N"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/twice": {
+     "post": {
+      "summary": "Twice",
+      "operationId": "twice_twice_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Named"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/XY"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/guarded": {
+     "post": {
+      "summary": "Guarded",
+      "operationId": "guarded_guarded_post",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Q"
+        }
+       }
+      ],
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Named"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/N"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/counted": {
+     "post": {
+      "summary": "Read Counted",
+      "operationId": "read_counted_counted_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_read_counted_counted_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Counted"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Body_embed_embed_post": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       },
+       "user": {
+        "$ref": "#/components/schemas/User"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item",
+       "user"
+      ],
+      "title": "Body_embed_embed_post"
+     },
+     "Body_embed_one_embed_one_post": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item"
+      ],
+      "title": "Body_embed_one_embed_one_post"
+     },
+     "Body_opt_opt_post": {
+      "properties": {
+       "user": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/User"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item"
+      ],
+      "title": "Body_opt_opt_post"
+     },
+     "Body_read_counted_counted_post": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       },
+       "count": {
+        "type": "integer",
+        "title": "Count"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item",
+       "count"
+      ],
+      "title": "Body_read_counted_counted_post"
+     },
+     "Body_scalar_embed_scalar_embed_post": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n"
+      ],
+      "title": "Body_scalar_embed_scalar_embed_post"
+     },
+     "Body_two_two_post": {
+      "properties": {
+       "user": {
+        "$ref": "#/components/schemas/User"
+       },
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       }
+      },
+      "type": "object",
+      "required": [
+       "user",
+       "item"
+      ],
+      "title": "Body_two_two_post"
+     },
+     "Count": {
+      "properties": {
+       "c": {
+        "type": "integer",
+        "title": "C"
+       }
+      },
+      "type": "object",
+      "required": [
+       "c"
+      ],
+      "title": "Count"
+     },
+     "Counted": {
+      "properties": {
+       "c": {
+        "type": "integer",
+        "title": "C"
+       },
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       }
+      },
+      "type": "object",
+      "required": [
+       "c",
+       "item"
+      ],
+      "title": "Counted"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Item": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "title": "Price"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "price"
+      ],
+      "title": "Item"
+     },
+     "MaybePair": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       },
+       "user": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/User"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "item"
+      ],
+      "title": "MaybePair"
+     },
+     "N": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n"
+      ],
+      "title": "N"
+     },
+     "Named": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name"
+      ],
+      "title": "Named"
+     },
+     "Pair": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Item"
+       },
+       "user": {
+        "$ref": "#/components/schemas/User"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item",
+       "user"
+      ],
+      "title": "Pair"
+     },
+     "User": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username"
+      ],
+      "title": "User"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     },
+     "XY": {
+      "properties": {
+       "x": {
+        "type": "string",
+        "title": "X"
+       },
+       "y": {
+        "type": "string",
+        "title": "Y"
+       }
+      },
+      "type": "object",
+      "required": [
+       "x",
+       "y"
+      ],
+      "title": "XY"
+     }
+    }
+   }
+  }
+ }
+}

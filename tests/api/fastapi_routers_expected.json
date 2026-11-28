@@ -1,0 +1,505 @@
+{
+ "start": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "their order, a shared value once": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "s1"
+  }
+ },
+ "their order, a shared value once, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared",
+    "include",
+    "router",
+    "route",
+    "handler",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "an app dependency refuses": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "app refused"
+  }
+ },
+ "an app dependency refuses, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "their errors first, the others still run": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-app"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "z"
+    }
+   ]
+  }
+ },
+ "their errors first, the others still run, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "shared",
+    "include",
+    "router",
+    "route",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "the route's own errors after theirs": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "header",
+      "x-app"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "z"
+    }
+   ]
+  }
+ },
+ "the route's own errors after theirs, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "shared",
+    "include",
+    "router",
+    "route",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "a router dependency's body beside the route's": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "i"
+  }
+ },
+ "a router dependency's body beside the route's, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared",
+    "audit:n",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "a router dependency's body beside the route's, sent flat": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "note"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "item"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a router dependency's body beside the route's, sent flat, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "app",
+    "shared",
+    "app",
+    "shared"
+   ]
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Routers",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/inc/r/x": {
+     "get": {
+      "tags": [
+       "inc",
+       "r",
+       "x"
+      ],
+      "summary": "Read X",
+      "operationId": "read_x_inc_r_x_get",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "default": 0,
+         "title": "Q"
+        }
+       },
+       {
+        "name": "x-app",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-App"
+        }
+       },
+       {
+        "name": "x-router",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "X-Router"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/notes/item": {
+     "post": {
+      "summary": "Post Item",
+      "operationId": "post_item_notes_item_post",
+      "parameters": [
+       {
+        "name": "x-app",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-App"
+        }
+       }
+      ],
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_post_item_notes_item_post"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/log": {
+     "get": {
+      "summary": "Read Log",
+      "operationId": "read_log_log_get",
+      "parameters": [
+       {
+        "name": "x-app",
+        "in": "header",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "title": "X-App"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Log"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Body_post_item_notes_item_post": {
+      "properties": {
+       "item": {
+        "$ref": "#/components/schemas/Note"
+       },
+       "note": {
+        "$ref": "#/components/schemas/Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "item",
+       "note"
+      ],
+      "title": "Body_post_item_notes_item_post"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Log": {
+      "properties": {
+       "log": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Log"
+       }
+      },
+      "type": "object",
+      "required": [
+       "log"
+      ],
+      "title": "Log"
+     },
+     "Note": {
+      "properties": {
+       "text": {
+        "type": "string",
+        "title": "Text"
+       }
+      },
+      "type": "object",
+      "required": [
+       "text"
+      ],
+      "title": "Note"
+     },
+     "Out": {
+      "properties": {
+       "text": {
+        "type": "string",
+        "title": "Text"
+       }
+      },
+      "type": "object",
+      "required": [
+       "text"
+      ],
+      "title": "Out"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

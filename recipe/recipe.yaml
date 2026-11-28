@@ -1,0 +1,65 @@
+# The conda package of the library: mojo_http, http_client and http_app
+# precompiled by this project's toolchain, in that toolchain's own lib/mojo,
+# beside its standard library: `mojo-patched build app.mojo` imports them
+# with no -I. A .mojoc works only with the compiler that built it, so the
+# package pins the toolchain's package (recipe/toolchain) exactly and is
+# built per platform.
+#
+#   pixi run package-conda   # scripts/package-conda.sh sets the variables
+
+context:
+  version: ${{ env.get("MOJO_HTTP_VERSION") }}
+  toolchain: ${{ env.get("TOOLCHAIN_VERSION") }}
+  toolchain_build: r${{ env.get("TOOLCHAIN_RECIPE") }}_0
+
+package:
+  name: mojo-http
+  version: ${{ version }}
+
+source:
+  path: ..
+  use_gitignore: true
+
+build:
+  number: 0
+  script:
+    env:
+      MOJO_HTTP_COMMIT: ${{ env.get("MOJO_HTTP_COMMIT", default="unknown") }}
+    content:
+      - sh scripts/package.sh --prefix "$PREFIX" --no-check
+  dynamic_linking:
+    # The lint is a program built by the toolchain's compiler: the runtime
+    # library it loads is the toolchain's, under opt/, not one in the
+    # environment's lib/ (where rattler-build would point it).
+    rpaths:
+      - opt/mojo-http-toolchain/lib/
+
+requirements:
+  build:
+    - mojo-http-toolchain ==${{ toolchain }} ${{ toolchain_build }}
+  run:
+    - mojo-http-toolchain ==${{ toolchain }} ${{ toolchain_build }}
+    - aws-lc ==5.12.0
+
+tests:
+  - script:
+      - sh scripts/package-check.sh
+    files:
+      source:
+        - scripts/package-check.sh
+        - examples/api_server.mojo
+        - examples/outbound_app.mojo
+    requirements:
+      run:
+        - python >=3.12
+
+about:
+  summary: Native Mojo HTTP server and runtime with a FastAPI-shaped API layer, with the Mojo toolchain it is built by
+  description: |
+    HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3 and WebSockets, an outbound client,
+    and mojo_http.api (endpoints as structs, validation, dependencies and
+    an OpenAPI document), precompiled by mojo-http-toolchain: Mojo 1.2.0
+    with this project's compiler patches. Build an application with
+    `mojo-patched`; `mojo-http-lint` checks its sources.
+  license: Apache-2.0 WITH LLVM-exception
+  license_file: LICENSE

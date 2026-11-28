@@ -1,0 +1,62 @@
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -50,6 +50,37 @@
+     return defState;
+   }
+   return opToState.at(definingOp);
++}
++
++/// A stack address can survive a suspension through a bitcast or GEP, even if
++/// the allocation itself has no direct use in the resumed state. It can also
++/// escape through a store whose destination is later spilled. Follow address
++/// projections before deciding whether the storage belongs in the frame.
++static bool needsPersistentStackAddress(
++    StackAllocationOp allocation, const DenseMap<Operation *, int> &opToState) {
++  int allocationState = opToState.at(allocation);
++  SmallVector<Value> worklist{allocation.getResult()};
++  DenseSet<Value> visited;
++  while (!worklist.empty()) {
++    Value address = worklist.pop_back_val();
++    if (!visited.insert(address).second)
++      continue;
++    for (OpOperand &use : address.getUses()) {
++      Operation *user = use.getOwner();
++      auto useState = opToState.find(user);
++      if (useState != opToState.end() && useState->second != allocationState)
++        return true;
++      if (auto store = dyn_cast<POP::StoreOp>(user)) {
++        if (store.getArg() == address)
++          return true;
++      }
++      if (isa<KGEN::StructGEPOp, POP::ArrayGEPOp, POP::OffsetOp,
++              POP::PointerBitcastOp>(user) &&
++          user->getOperand(0) == address)
++        worklist.push_back(user->getResult(0));
++    }
++  }
++  return false;
+ }
+ 
+ /// Update the ops in this virtual block.
+@@ -388,11 +419,20 @@
+   SmallVector<Value> coldCoroTypes;
+   SmallVector<Value> sharedArguments;
+   DenseSet<Value> sharedArgumentSet;
++  bool hasSuspension = false;
++  originalFunction.walk([&](SuspendOp) { hasSuspension = true; });
+   originalFunction.walk([&](Operation *operation) {
+     int useState = opToState[operation];
+     if (StackAllocationOp stackAllocationOp =
+             dyn_cast<StackAllocationOp>(operation)) {
+-      if (!stackAllocationOp.getMarkedLifetimes()) {
++      if (hasSuspension &&
++          needsPersistentStackAddress(stackAllocationOp, opToState)) {
++        addToFrame(stackAllocationFrameType(stackAllocationOp),
++                   stackAllocationOp);
++        valueToIndexInFrame.insert(
++            {stackAllocationOp.getResult(),
++             operationToIndexInFrame.at(stackAllocationOp)});
++      } else if (!stackAllocationOp.getMarkedLifetimes()) {
+         Operation *terminator =
+             stackAllocationOp->getParentRegion()->front().getTerminator();
+         int endState = isa<SuspendEndOp>(terminator) ? opToState[terminator] - 1

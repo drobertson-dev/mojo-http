@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mojo-http</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<h1>Hello from mojo-http</h1>
+<p>This page and its stylesheet are files, served by a native Mojo server:
+its own scheduler, kqueue or epoll I/O, HTTP/1.1 and HTTP/2, TLS 1.3. No
+Python, no libuv.</p>
+<ul>
+  <li><a href="/users/42">/users/42</a>: a route with a parameter</li>
+  <li><a href="/slow">/slow</a>: an async handler that waits 100 ms first</li>
+  <li><a href="/events">/events</a>: a streamed response, a line every 200 ms</li>
+</ul>
+<p>Uploads of any size: <code>curl --data-binary @file http://127.0.0.1:8080/upload</code></p>
+<h2>WebSocket</h2>
+<form id="ws-form"><input id="ws-text" autocomplete="off" placeholder="a message" aria-label="Message">
+<button>Send</button> <span id="ws-state">connecting...</span></form>
+<ul id="ws-log"></ul>
+<script>
+const log = document.getElementById("ws-log");
+const state = document.getElementById("ws-state");
+const add = (t) => { const li = document.createElement("li"); li.textContent = t; log.prepend(li); };
+const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+ws.onopen = () => { state.textContent = "open"; };
+ws.onmessage = (e) => add(e.data);
+ws.onclose = (e) => { state.textContent = "closed (" + e.code + ")"; };
+document.getElementById("ws-form").onsubmit = (e) => {
+  e.preventDefault();
+  const input = document.getElementById("ws-text");
+  if (input.value && ws.readyState === WebSocket.OPEN) { ws.send(input.value); input.value = ""; }
+};
+</script>
+</body>
+</html>

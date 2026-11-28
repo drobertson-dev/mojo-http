@@ -1,0 +1,119 @@
+// Every kind of field tools/proto_to_mojo.py generates for, and a service
+// with each kind of method: scripts/grpc-codegen-check.sh generates its
+// Mojo bindings (served by kitchen_server.mojo) and, with grpcio-tools,
+// its Python ones (the client in kitchen_check.py).
+syntax = "proto3";
+
+package kitchen.v1;
+
+option java_package = "test.kitchen"; // (options are read past)
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_BLUE = 2;
+}
+
+message Inner {
+  string label = 1;
+  sint64 weight = 2;
+}
+
+message Everything {
+  int32 i32 = 1;
+  int64 i64 = 2;
+  uint32 u32 = 3;
+  uint64 u64 = 4;
+  sint32 s32 = 5;
+  sint64 s64 = 6;
+  fixed32 f32 = 7;
+  fixed64 f64 = 8;
+  sfixed32 sf32 = 9;
+  sfixed64 sf64 = 10;
+  bool flag = 11;
+  string text = 12;
+  bytes blob = 13;
+  double dbl = 14;
+  float flt = 15;
+  Color color = 16;
+  Inner inner = 17;
+
+  repeated int32 ri32 = 18;
+  repeated sint64 rs64 = 19;
+  repeated fixed32 rf32 = 20;
+  repeated double rdbl = 21;
+  repeated bool rflag = 22;
+  repeated string rtext = 23;
+  repeated bytes rblob = 24;
+  repeated Inner rinner = 25;
+  repeated Color rcolor = 26;
+
+  optional int32 maybe = 27;
+  optional string maybe_text = 28;
+
+  oneof choice {
+    string name = 29;
+    int64 number = 30;
+    Inner boxed = 31;
+  }
+
+  map<string, int32> counts = 32;
+  map<int64, Inner> by_id = 33;
+  map<string, string> labels = 34;
+
+  // A message inside itself, and an enum of its own.
+  message Nested {
+    enum Kind {
+      KIND_LEAF = 0;
+      KIND_BRANCH = 1;
+    }
+    int32 depth = 1;
+    Nested child = 2;
+    Kind kind = 3;
+    repeated Nested more = 4;
+  }
+  Nested tree = 35;
+
+  repeated float rflt = 36 [packed = false];
+  uint32 in = 37; // a name Mojo keeps for itself
+  repeated uint64 ru64 = 38;
+  repeated sfixed64 rsf64 = 39 [deprecated = true];
+  reserved 40, 41;
+  reserved "gone";
+  .kitchen.v1.Inner absolute = 42;
+  Everything.Nested.Kind kind = 43;
+}
+
+message Num {
+  int64 value = 1;
+}
+
+message Range {
+  int32 from = 1;
+  int32 to = 2;
+  int32 delay_ms = 3;
+}
+
+message Total {
+  int64 total = 1;
+  int32 count = 2;
+}
+
+message Empty {}
+
+service Kitchen {
+  // What came, parsed and written again.
+  rpc Echo(Everything) returns (Everything);
+  // Fails with the status asked for.
+  rpc Fail(Num) returns (Empty);
+  // from..to, one message each, delay_ms apart.
+  rpc Count(Range) returns (stream Num);
+  // The sum of what is sent.
+  rpc Add(stream Num) returns (Total);
+  // Each number back, doubled.
+  rpc Chat(stream Num) returns (stream Num) {
+    option deprecated = false;
+  }
+  // Sleeps `value` milliseconds: a deadline's to cut short.
+  rpc Wait(Num) returns (Num);
+}

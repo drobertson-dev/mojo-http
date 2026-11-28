@@ -1,0 +1,53 @@
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -5339,7 +5339,14 @@
+ 
+   // Drill down into this value until we find something that isn't consumed.
+   SmallVector<StructFieldOp> result;
+-  while (consumedValues[totalOffset + numValueBits - 1]) {
++  // An initializer's synthetic whole-object bit is live before its fields
++  // are initialized. A use of one field must not demand all sibling fields:
++  // in a loop dry run that would manufacture demand for fields initialized
++  // only after the loop, and insert their destructors on the loop exit.
++  bool isPartialInitializerUse =
++      valueInfo.isFullObjectLiveOnEntry && use != fullValueRef;
++  while (consumedValues[totalOffset + numValueBits - 1] ||
++         (isPartialInitializerUse && result.empty())) {
+     // Okay, we must be accessing some subfield of this total value.  Figure out
+     // which one, it must be field sensitive.
+     auto [fieldDecl, fieldStartBit, fieldNumBits] =
+--- a/Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo
++++ b/Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo
+@@ -97,3 +97,32 @@
+ 
+     def __deinit__(deinit self):
+         pass
++
++
++# A nested loop's fixed point must not demand an initializer field that is
++# initialized only after the loop. In particular StopIteration must not run a
++# destructor for `later` before its first initialization.
++# CHECK-LABEL: lit.struct.decl @PartialOwner
++struct PartialOwner(Movable):
++    var count: Int
++    var first: Piece
++    var later: Piece
++
++    # CHECK-LABEL: lit.fn @"__init__
++    # CHECK-NOT: __deinit__
++    # CHECK: hlcf.loop
++    # CHECK-NOT: __deinit__
++    # CHECK: hlcf.loop
++    # CHECK-NOT: __deinit__
++    # CHECK: lit.ref.struct.ger %self[later]
++    # CHECK: lit.call {{.*}}@Piece::@"__init__
++    # CHECK-NOT: __deinit__
++    # CHECK: hlcf.return
++    def __init__(out self, count: Int):
++        self.count = count
++        self.first = Piece()
++        for _ in Cycle(2):
++            while self.count > 0:
++                self.count -= 1
++            self.first.touch()
++        self.later = Piece()

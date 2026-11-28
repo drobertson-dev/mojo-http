@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mojo-http-asgi"
+version = "0.0.4"
+description = "Serve an ASGI application (FastAPI, Starlette, ...) with mojo-http, from its own Python environment"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0 WITH LLVM-exception"
+dependencies = []
+keywords = ["asgi", "http", "http2", "websocket", "server", "fastapi", "starlette", "mojo"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+
+[project.urls]
+Homepage = "https://github.com/drobertson-dev/mojo-http"
+Documentation = "https://github.com/drobertson-dev/mojo-http/blob/main/docs/ASGI.md"
+Changelog = "https://github.com/drobertson-dev/mojo-http/blob/main/CHANGELOG.md"
+Issues = "https://github.com/drobertson-dev/mojo-http/issues"
+
+[project.scripts]
+mojo-http = "mojo_http_asgi.launcher:main"
+
+[tool.setuptools]
+packages = ["mojo_http_asgi"]
+
+[tool.setuptools.package-data]
+# The wheel's server and the license files of what it bundles
+# (scripts/package-wheel.sh); absent in a checkout.
+mojo_http_asgi = ["_server/*", "_server/licenses/**/*"]

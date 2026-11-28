@@ -1,0 +1,258 @@
+diff --git a/Mojo/lib/Transforms/SCCP.cpp b/Mojo/lib/Transforms/SCCP.cpp
+--- a/Mojo/lib/Transforms/SCCP.cpp
++++ b/Mojo/lib/Transforms/SCCP.cpp
+@@ -449,15 +449,24 @@
+   }
+ 
+   // Otherwise, process subregions if any and mark all results as Unknown.
++  //
++  // Nothing is known here about which of the regions run, or in what order:
++  // an `except` region runs only if its try region raised. So each region is
++  // walked from the node's own entry, and control that is seen to leave one
++  // of them says nothing about the others, or about the operations after the
++  // node: those are walked as well.
+   if (node->getNumRegions() > 0) {
++    bool enclosingShouldContinue = shouldContinue[loopLevel];
+     for (Region &region : node->getRegions()) {
+       AnalysisStateType nestedState = state;
+       bool hasEarlyExits = false;
++      shouldContinue[loopLevel] = enclosingShouldContinue;
+       if (failed(processRegion(region, nestedState, hasEarlyExits,
+                                shouldContinue, loopLevel)))
+         return failure();
+       (void)mergeStates(state, nestedState);
+     }
++    shouldContinue[loopLevel] = enclosingShouldContinue;
+   }
+ 
+   for (Value result : node.getOperation()->getResults())
+@@ -636,18 +645,20 @@
+       for (Value result : op.getResults())
+         setToEntryState(getLatticeElement(result, state));
+     } else if (op.getNumRegions() > 0) {
++      // The regions of an operation that is not a control-flow node may run
++      // or not, as far as this analysis knows: control leaving one of them
++      // does not mean it leaves this region (see `processControlFlowNode`).
++      bool enclosingShouldContinue = shouldContinue[loopLevel];
+       for (Region &region : op.getRegions()) {
+         AnalysisStateType nestedState = state;
+         bool nestedEarlyExits = false;
++        shouldContinue[loopLevel] = enclosingShouldContinue;
+         if (failed(processRegion(region, nestedState, nestedEarlyExits,
+                                  shouldContinue, loopLevel)))
+           return failure();
+         (void)mergeStates(state, nestedState);
+       }
+-      if (!shouldContinue[loopLevel]) {
+-        hasEarlyExits = true;
+-        break;
+-      }
++      shouldContinue[loopLevel] = enclosingShouldContinue;
+       continue;
+     } else {
+       // Try to fold the operation.
+diff --git a/Mojo/test/kgen/transforms/sccp.mlir b/Mojo/test/kgen/transforms/sccp.mlir
+--- a/Mojo/test/kgen/transforms/sccp.mlir
++++ b/Mojo/test/kgen/transforms/sccp.mlir
+@@ -715,3 +715,201 @@
+   %1 = kgen.call @f(%0) : (index) -> index
+   hlcf.return %1: index
+ }
++
++// The regions of an operation this analysis does not model (a `lit.try`, a
++// multi-arm `hlcf.if`, an `hlcf.match`) may run or not. Control that is seen
++// to leave one of them, here under an `if` whose condition is known, is not
++// control that leaves the enclosing region: the other way out of the loop,
++// after the operation, is as live, and the loop's result is not a constant.
++
++// The exit is in the except region, which runs only if the try region raised.
++// CHECK-LABEL: kgen.func @exit_in_except_region
++kgen.func @exit_in_except_region(%h: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[R:.*]] = hlcf.loop "L" () -> !kgen.scalar<index> {
++  %r = hlcf.loop "L" () -> !kgen.scalar<index> {
++    %t = lit.try "t" -> !kgen.scalar<index> {
++      hlcf.if %h {
++        lit.try.raise "t" %c7 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %c7 : !kgen.scalar<index>
++    } except (%e: !kgen.scalar<index>) {
++      hlcf.if %ct {
++        hlcf.break "L" %c0 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %e : !kgen.scalar<index>
++    } else (%l: !kgen.scalar<index>) {
++      lit.try.yield %l : !kgen.scalar<index>
++    }
++    hlcf.break "L" %c7 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// The exit is in the else region, which runs only if the try region did not
++// raise.
++// CHECK-LABEL: kgen.func @exit_in_try_else_region
++kgen.func @exit_in_try_else_region(%h: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[R:.*]] = hlcf.loop "L" () -> !kgen.scalar<index> {
++  %r = hlcf.loop "L" () -> !kgen.scalar<index> {
++    %t = lit.try "t" -> !kgen.scalar<index> {
++      hlcf.if %h {
++        lit.try.raise "t" %c7 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %c7 : !kgen.scalar<index>
++    } except (%e: !kgen.scalar<index>) {
++      lit.try.yield %e : !kgen.scalar<index>
++    } else (%l: !kgen.scalar<index>) {
++      hlcf.if %ct {
++        hlcf.break "L" %c0 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %l : !kgen.scalar<index>
++    }
++    hlcf.break "L" %c7 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// The exit is in the try region, after a raise that may have left it for the
++// except region.
++// CHECK-LABEL: kgen.func @exit_in_try_region_after_raise
++kgen.func @exit_in_try_region_after_raise(%h: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[R:.*]] = hlcf.loop "L" () -> !kgen.scalar<index> {
++  %r = hlcf.loop "L" () -> !kgen.scalar<index> {
++    %t = lit.try "t" -> !kgen.scalar<index> {
++      hlcf.if %h {
++        lit.try.raise "t" %c7 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      hlcf.if %ct {
++        hlcf.break "L" %c0 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %c7 : !kgen.scalar<index>
++    } except (%e: !kgen.scalar<index>) {
++      lit.try.yield %e : !kgen.scalar<index>
++    } else (%l: !kgen.scalar<index>) {
++      lit.try.yield %l : !kgen.scalar<index>
++    }
++    hlcf.break "L" %c7 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// The exit is in the first arm of a multi-arm `if`.
++// CHECK-LABEL: kgen.func @exit_in_elif_arm
++kgen.func @exit_in_elif_arm(%a: !kgen.scalar<bool>, %b: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[R:.*]] = hlcf.loop "L" () -> !kgen.scalar<index> {
++  %r = hlcf.loop "L" () -> !kgen.scalar<index> {
++    hlcf.if %a {
++      hlcf.if %ct {
++        hlcf.break "L" %c0 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      hlcf.yield
++    } else {
++      hlcf.if.elifcond.yield %b
++    } then {
++      hlcf.yield
++    } else {
++      hlcf.yield
++    }
++    hlcf.break "L" %c7 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// The exit is in a case region of a match, reached only if the first region
++// says "next".
++// CHECK-LABEL: kgen.func @exit_in_match_case
++kgen.func @exit_in_match_case(%a: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[R:.*]] = hlcf.loop "L" () -> !kgen.scalar<index> {
++  %r = hlcf.loop "L" () -> !kgen.scalar<index> {
++    hlcf.match {
++      hlcf.if %a {
++        hlcf.match.complete
++      } else {
++        hlcf.match.next
++      }
++      hlcf.unreachable
++    }
++    case {
++      hlcf.if %ct {
++        hlcf.break "L" %c0 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      hlcf.match.complete
++    }
++    else {
++      hlcf.yield
++    }
++    hlcf.break "L" %c7 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// No loop: the arm of a two-arm `if` holds a try whose except region is seen
++// to end. The arm still yields when the try region does not raise, so the
++// result of the `if` is not the other arm's alone.
++// CHECK-LABEL: kgen.func @arm_with_try_still_yields
++kgen.func @arm_with_try_still_yields(%a: !kgen.scalar<bool>, %h: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  %c0 = kgen.param.constant: scalar<index> = <0>
++  %c7 = kgen.param.constant: scalar<index> = <7>
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: %[[Y:.*]] = hlcf.if %{{.*}} -> !kgen.scalar<index> {
++  %y = hlcf.if %a -> !kgen.scalar<index> {
++    %t = lit.try "t" -> !kgen.scalar<index> {
++      hlcf.if %h {
++        lit.try.raise "t" %c7 : !kgen.scalar<index>
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %c7 : !kgen.scalar<index>
++    } except (%e: !kgen.scalar<index>) {
++      hlcf.if %ct {
++        hlcf.unreachable
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield %e : !kgen.scalar<index>
++    } else (%l: !kgen.scalar<index>) {
++      lit.try.yield %l : !kgen.scalar<index>
++    }
++    hlcf.yield %c7 : !kgen.scalar<index>
++  } else {
++    hlcf.yield %c0 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[Y]] : !kgen.scalar<index>
++  hlcf.return %y : !kgen.scalar<index>
++}

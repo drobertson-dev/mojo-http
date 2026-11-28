@@ -1,0 +1,29 @@
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -608,12 +608,22 @@
+     }
+   }
+ 
+-  // (3) Remove the first state.
+-  for (Operation *op : llvm::reverse(opsToRemove)) {
++  // (3) Remove the first state. Virtual-block ranges are only partially
++  // ordered by dominance. Reversing that order can erase an enclosing control
++  // flow operation before one of its descendants. Select the operations once,
++  // then use reverse IR pre-order: descendants and later SSA users are erased
++  // before their ancestors and definitions.
++  DenseSet<Operation *> removalSet(opsToRemove.begin(), opsToRemove.end());
++  SmallVector<Operation *> removalOrder;
++  resumeFunction.walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
++    if (!removalSet.contains(op))
++      return;
+     if (isa<HLCF::ControlFlowNode>(op) && parents.contains(op))
+-      continue;
++      return;
++    removalOrder.push_back(op);
++  });
++  for (Operation *op : llvm::reverse(removalOrder))
+     op->erase();
+-  }
+ 
+   llvm::BitVector args(resumeFunction.getBodyRegion().front().getNumArguments(),
+                        true);

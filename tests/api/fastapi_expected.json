@@ -1,0 +1,1252 @@
+{
+ "root": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "message": "Hello World"
+  }
+ },
+ "create": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/1",
+  "json": {
+   "id": 1,
+   "name": "pen",
+   "price": 1.5,
+   "tags": [
+    "office"
+   ],
+   "description": null
+  }
+ },
+ "create, lax number, UTF-8": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/2",
+  "json": {
+   "id": 2,
+   "name": "mug ☕",
+   "price": 4.0,
+   "tags": [
+    "kitchen",
+    "office"
+   ],
+   "description": "big"
+  }
+ },
+ "create, escapes": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/3",
+  "json": {
+   "id": 3,
+   "name": "café 😀 \"q\" \\ /",
+   "price": 20.0,
+   "tags": [
+    "kitchen ware"
+   ],
+   "description": null
+  }
+ },
+ "create, extra and repeated fields": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/4",
+  "json": {
+   "id": 4,
+   "name": "last",
+   "price": 3.0,
+   "tags": [],
+   "description": null
+  }
+ },
+ "create, integral float as int": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/5",
+  "json": {
+   "id": 5,
+   "name": "n",
+   "price": 7.0,
+   "tags": [
+    "a"
+   ],
+   "description": null
+  }
+ },
+ "list, tag and limit": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 1,
+    "name": "pen",
+    "price": 1.5,
+    "tags": [
+     "office"
+    ],
+    "description": null
+   },
+   {
+    "id": 2,
+    "name": "mug ☕",
+    "price": 4.0,
+    "tags": [
+     "kitchen",
+     "office"
+    ],
+    "description": "big"
+   }
+  ]
+ },
+ "list, percent-decoded query": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 3,
+    "name": "café 😀 \"q\" \\ /",
+    "price": 20.0,
+    "tags": [
+     "kitchen ware"
+    ],
+    "description": null
+   }
+  ]
+ },
+ "list, plus as space": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 3,
+    "name": "café 😀 \"q\" \\ /",
+    "price": 20.0,
+    "tags": [
+     "kitchen ware"
+    ],
+    "description": null
+   }
+  ]
+ },
+ "list, skip": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 4,
+    "name": "last",
+    "price": 3.0,
+    "tags": [],
+    "description": null
+   },
+   {
+    "id": 5,
+    "name": "n",
+    "price": 7.0,
+    "tags": [
+     "a"
+    ],
+    "description": null
+   }
+  ]
+ },
+ "list, repeated parameter: last wins": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 1,
+    "name": "pen",
+    "price": 1.5,
+    "tags": [
+     "office"
+    ],
+    "description": null
+   }
+  ]
+ },
+ "list, bad integers": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "skip"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "1.5"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "list, empty integer": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": ""
+    }
+   ]
+  }
+ },
+ "read": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 2,
+   "name": "mug ☕",
+   "price": 4.0,
+   "tags": [
+    "kitchen",
+    "office"
+   ],
+   "description": "big"
+  }
+ },
+ "read, percent-decoded path": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 2,
+   "name": "mug ☕",
+   "price": 4.0,
+   "tags": [
+    "kitchen",
+    "office"
+   ],
+   "description": "big"
+  }
+ },
+ "read, absent": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Item not found"
+  }
+ },
+ "read, not an integer": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "item_id"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "abc"
+    }
+   ]
+  }
+ },
+ "read, negative": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Item not found"
+  }
+ },
+ "head": {
+  "status": 405,
+  "content-type": "application/json",
+  "allow": "GET",
+  "location": null,
+  "json": null
+ },
+ "create, malformed JSON": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      22
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Expecting property name enclosed in double quotes"
+     }
+    }
+   ]
+  }
+ },
+ "create, malformed: trailing data": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      33
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Extra data"
+     }
+    }
+   ]
+  }
+ },
+ "create, malformed: bad literal": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      20
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Expecting value"
+     }
+    }
+   ]
+  }
+ },
+ "create, malformed: unterminated string": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "json_invalid",
+     "loc": [
+      "body",
+      8
+     ],
+     "msg": "JSON decode error",
+     "input": {},
+     "ctx": {
+      "error": "Unterminated string starting at"
+     }
+    }
+   ]
+  }
+ },
+ "create, wrong types": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "price": "cheap",
+      "tags": "no"
+     }
+    },
+    {
+     "type": "float_parsing",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be a valid number, unable to parse string as a number",
+     "input": "cheap"
+    },
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "no"
+    }
+   ]
+  }
+ },
+ "create, nested errors": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_type",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Input should be a valid string",
+     "input": 1
+    },
+    {
+     "type": "float_type",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be a valid number",
+     "input": null
+    },
+    {
+     "type": "string_type",
+     "loc": [
+      "body",
+      "tags",
+      1
+     ],
+     "msg": "Input should be a valid string",
+     "input": 2
+    },
+    {
+     "type": "string_type",
+     "loc": [
+      "body",
+      "tags",
+      2
+     ],
+     "msg": "Input should be a valid string",
+     "input": null
+    },
+    {
+     "type": "string_type",
+     "loc": [
+      "body",
+      "tags",
+      3
+     ],
+     "msg": "Input should be a valid string",
+     "input": true
+    }
+   ]
+  }
+ },
+ "create, not an object": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "model_attributes_type",
+     "loc": [
+      "body"
+     ],
+     "msg": "Input should be a valid dictionary or object to extract fields from",
+     "input": [
+      1,
+      2
+     ]
+    }
+   ]
+  }
+ },
+ "create, a string": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "model_attributes_type",
+     "loc": [
+      "body"
+     ],
+     "msg": "Input should be a valid dictionary or object to extract fields from",
+     "input": "pen"
+    }
+   ]
+  }
+ },
+ "create, no body": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "create, fractional price as string": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": "/items/6",
+  "json": {
+   "id": 6,
+   "name": "y",
+   "price": 2.5,
+   "tags": [],
+   "description": null
+  }
+ },
+ "update": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "pencil",
+   "price": 0.5,
+   "tags": [],
+   "description": null
+  }
+ },
+ "update, absent": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Item not found"
+  }
+ },
+ "update, errors in path and body": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "item_id"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Field required",
+     "input": {
+      "name": "pencil"
+     }
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "Field required",
+     "input": {
+      "name": "pencil"
+     }
+    }
+   ]
+  }
+ },
+ "delete, no token": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Invalid X-Token header"
+  }
+ },
+ "delete, wrong token": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Invalid X-Token header"
+  }
+ },
+ "delete": {
+  "status": 204,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": null
+ },
+ "delete, again": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Item not found"
+  }
+ },
+ "list after delete": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 2,
+    "name": "mug ☕",
+    "price": 4.0,
+    "tags": [
+     "kitchen",
+     "office"
+    ],
+    "description": "big"
+   },
+   {
+    "id": 3,
+    "name": "café 😀 \"q\" \\ /",
+    "price": 20.0,
+    "tags": [
+     "kitchen ware"
+    ],
+    "description": null
+   },
+   {
+    "id": 4,
+    "name": "last",
+    "price": 3.0,
+    "tags": [],
+    "description": null
+   },
+   {
+    "id": 5,
+    "name": "n",
+    "price": 7.0,
+    "tags": [
+     "a"
+    ],
+    "description": null
+   },
+   {
+    "id": 6,
+    "name": "y",
+    "price": 2.5,
+    "tags": [],
+    "description": null
+   }
+  ]
+ },
+ "header input": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": "probe/1.0",
+   "items": 5
+  }
+ },
+ "header input, absent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": null,
+   "items": 5
+  }
+ },
+ "method not allowed": {
+  "status": 405,
+  "content-type": "application/json",
+  "allow": "GET",
+  "location": null,
+  "json": {
+   "detail": "Method Not Allowed"
+  }
+ },
+ "not found": {
+  "status": 404,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not Found"
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Items",
+    "version": "1.0.0"
+   },
+   "paths": {
+    "/": {
+     "get": {
+      "summary": "Root",
+      "operationId": "root__get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Message"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/items": {
+     "get": {
+      "tags": [
+       "items"
+      ],
+      "summary": "List Items",
+      "operationId": "list_items_items_get",
+      "parameters": [
+       {
+        "name": "skip",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Skip"
+        }
+       },
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "tag",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Tag"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/StoredItem"
+           },
+           "title": "Response List Items Items Get"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     },
+     "post": {
+      "tags": [
+       "items"
+      ],
+      "summary": "Create Item",
+      "operationId": "create_item_items_post",
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Item"
+         }
+        }
+       }
+      },
+      "responses": {
+       "201": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/StoredItem"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/items/{item_id}": {
+     "get": {
+      "tags": [
+       "items"
+      ],
+      "summary": "Read Item",
+      "operationId": "read_item_items__item_id__get",
+      "parameters": [
+       {
+        "name": "item_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Item Id"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/StoredItem"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     },
+     "put": {
+      "tags": [
+       "items"
+      ],
+      "summary": "Update Item",
+      "operationId": "update_item_items__item_id__put",
+      "parameters": [
+       {
+        "name": "item_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Item Id"
+        }
+       }
+      ],
+      "requestBody": {
+       "required": true,
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Item"
+         }
+        }
+       }
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/StoredItem"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     },
+     "delete": {
+      "tags": [
+       "items"
+      ],
+      "summary": "Delete Item",
+      "operationId": "delete_item_items__item_id__delete",
+      "parameters": [
+       {
+        "name": "item_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Item Id"
+        }
+       }
+      ],
+      "responses": {
+       "204": {
+        "description": "Successful Response"
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/whoami": {
+     "get": {
+      "summary": "Who Am I",
+      "operationId": "who_am_i_whoami_get",
+      "parameters": [
+       {
+        "name": "user-agent",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "User-Agent"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Client"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Client": {
+      "properties": {
+       "user_agent": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "User Agent"
+       },
+       "items": {
+        "type": "integer",
+        "title": "Items"
+       }
+      },
+      "type": "object",
+      "required": [
+       "items"
+      ],
+      "title": "Client"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Item": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "title": "Price"
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags"
+       },
+       "description": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Description"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "price",
+       "tags"
+      ],
+      "title": "Item"
+     },
+     "Message": {
+      "properties": {
+       "message": {
+        "type": "string",
+        "title": "Message"
+       }
+      },
+      "type": "object",
+      "required": [
+       "message"
+      ],
+      "title": "Message"
+     },
+     "StoredItem": {
+      "properties": {
+       "id": {
+        "type": "integer",
+        "title": "Id"
+       },
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "title": "Price"
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags"
+       },
+       "description": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Description"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "name",
+       "price",
+       "tags"
+      ],
+      "title": "StoredItem"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

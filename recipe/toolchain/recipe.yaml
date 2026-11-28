@@ -1,0 +1,64 @@
+# This project's toolchain as a conda package: the pinned archive's tree
+# under opt/mojo-http-toolchain, exactly as it is unpacked
+# (toolchain/dist.py), and bin/mojo-patched, a link to its launcher. It is
+# under opt/, with a command of its own, so that it can share an environment
+# with Modular's release (whose `mojo`, formatter and language server stay
+# what they are).
+# rattler-build is told to leave every byte alone: the tree finds itself
+# from where it is, and its files are the validated ones.
+#
+#   pixi run package-conda   # scripts/package-conda.sh sets the variables
+
+context:
+  version: ${{ env.get("TOOLCHAIN_VERSION") }}
+  recipe: ${{ env.get("TOOLCHAIN_RECIPE") }}
+
+package:
+  name: mojo-http-toolchain
+  version: ${{ version }}
+
+source:
+  path: ${{ env.get("TOOLCHAIN_TREE") }}
+  target_directory: tree
+  use_gitignore: false
+
+build:
+  number: 0
+  string: r${{ recipe }}_0
+  script:
+    - mkdir -p "$PREFIX/opt" "$PREFIX/bin"
+    - cp -R tree "$PREFIX/opt/mojo-http-toolchain"
+    - ln -s ../opt/mojo-http-toolchain/bin/mojo "$PREFIX/bin/mojo-patched"
+  dynamic_linking:
+    binary_relocation: false
+    overlinking_behavior: ignore
+    overdepending_behavior: ignore
+  prefix_detection:
+    ignore: true
+
+# No run requirement: its binaries ask glibc 2.35 and GCC 12's libstdc++ of
+# the system (the manifest's `requires`), and say so when they start on an
+# older one. A `__glibc >=2.35` here would make `pixi add` fail to solve
+# for everyone, since pixi takes 2.28 as the system's unless a project
+# says otherwise; Modular's own package states none either.
+
+tests:
+  - script:
+      - sh toolchain-check.sh
+    files:
+      recipe:
+        - toolchain-check.sh
+
+about:
+  summary: Mojo 1.2.0 with mojo-http's compiler and standard-library patches (not a release of Modular)
+  description: |
+    The Mojo compiler, runtime libraries and standard library built from
+    Modular's source at mojo/v1.2.0 with the patches of mojo-http's
+    toolchain/ applied, as `mojo-patched`. The manifest in
+    opt/mojo-http-toolchain/share/mojo-http-toolchain names the revision,
+    the patches and the validated build.
+  license: Apache-2.0 WITH LLVM-exception
+  license_file:
+    - tree/share/licenses/mojo/LICENSE
+    - tree/share/licenses/mojo/NOTICE
+    - tree/share/licenses/mojo/Third-Party-Notices

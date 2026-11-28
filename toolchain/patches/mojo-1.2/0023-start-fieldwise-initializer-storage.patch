@@ -1,0 +1,48 @@
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -5715,6 +5715,17 @@
+     if (!varDecl)
+       continue;
+ 
++    // A register-passable initializer has a local shadow for `out self`.
++    // Its storage must be alive before fieldwise initialization, although
++    // its fields remain logically uninitialized. Field definitions cannot
++    // emit a whole-variable lifetime.start. These slots can survive lowering
++    // at -O0, including when field initialization uses pointer bitcasts.
++    if (varDecl.getKind() == VarDeclKind::InitOutArg) {
++      ImplicitLocOpBuilder builder(varDecl.getLoc(), varDecl);
++      builder.setInsertionPointAfter(varDecl);
++      VarLifetimeStartOp::create(builder, varDecl);
++    }
++
+     if (!info.isEverUsed && varDecl.shouldWarnAboutUnused()) {
+       mlir::emitWarning(varDecl.getLoc())
+           << (varDecl.getKind() != VarDeclKind::Ref ? "variable '" : "ref '")
+--- a/Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo
++++ b/Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo
+@@ -13,6 +13,7 @@
+ 
+     # CHECK-LABEL: lit.fn @"__init__
+     # CHECK: %self = lit.var.decl "self" initoutarg
++    # CHECK-NEXT: lit.var.lifetime.start %self
+     # CHECK: lit.ref.struct.ger %self[left]
+     # CHECK: lit.ref.store
+     # CHECK: lit.ref.struct.ger %self[right]
+--- a/Mojo/test/mojo-parser/ownership/ownership.mojo
++++ b/Mojo/test/mojo-parser/ownership/ownership.mojo
+@@ -478,6 +478,7 @@
+   # CHECK-LABEL: lit.fn @"__init__()"
+   def __init__(out self):
+     # CHECK-NEXT: %self = lit.var.decl "self" initoutarg
++    # CHECK-NEXT: lit.var.lifetime.start %self
+     # CHECK-NEXT: [[A:%.*]] = lit.ref.struct.ger %self[a]
+     # CHECK-NEXT: [[TMP:%.*]] = lit.call {{.*}}__init__{{.*}}()
+     # CHECK-NEXT: lit.ref.store [[TMP]], [[A]]
+@@ -493,6 +494,7 @@
+   # CHECK-LABEL: lit.fn @"__init__{{.*}}"{{.*}}*, %copy:
+   def __init__(out self, *, copy: Self):
+     # CHECK-NEXT: %self = lit.var.decl "self" initoutarg
++    # CHECK-NEXT: lit.var.lifetime.start %self
+     # CHECK-NEXT: [[SA:%.*]] = lit.ref.struct.ger %self[a]
+     # CHECK-NEXT: [[EA:%.*]] = lit.ref.struct.ger %copy[a]
+     # CHECK-NEXT: [[TMP:%.*]] = lit.call {{.*}}__init__{{.*}}copy"

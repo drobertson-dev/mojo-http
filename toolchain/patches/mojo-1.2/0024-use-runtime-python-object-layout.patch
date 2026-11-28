@@ -1,0 +1,346 @@
+diff --git a/Mojo/stdlib/std/python/_cpython.mojo b/Mojo/stdlib/std/python/_cpython.mojo
+index 3e499038ed..4938252a24 100644
+--- a/Mojo/stdlib/std/python/_cpython.mojo
++++ b/Mojo/stdlib/std/python/_cpython.mojo
+@@ -21,12 +21,13 @@ from .python import Python
+ from .python_object import PythonObject
+ from std.collections import Array
+ from std.memory import OpaquePointer
+-from std.memory.alloc import alloc, Layout
++from std.memory.alloc import alloc, dealloc, Layout
+ from std.memory.unsafe_pointer import unsafe_cast
+ from std.os import abort, getenv, setenv
+ from std.os.path import dirname
+ from std.pathlib import Path
+ from std.sys.arg import argv
++from std.sys import size_of
+ from std.ffi import (
+     external_call,
+     _DLHandle,
+@@ -1561,6 +1562,9 @@ struct CPython(Defaultable, Movable):
+     # Fields
+     # ===-------------------------------------------------------------------===#
+ 
++    var object_header_size: Int
++    """Size of the loaded interpreter's opaque PyObject header."""
++
+     var lib: OwnedDLHandle
+     """The handle to the CPython shared library."""
+     var version: PythonVersion
+@@ -1984,6 +1988,25 @@ struct CPython(Defaultable, Movable):
+         # Common Object Structures
+         self._Py_Is = Py_Is.load(self.lib.borrow())
+ 
++        # CPython's base object has no payload. Query its size through the C
++        # API, not through a PyTypeObject layout compiled for a different ABI.
++        # This remains correct when a free-threaded build enables its GIL.
++        self.object_header_size = 0
++        if not self.init_error:
++            var base = _untracked_symbol[PyObject](
++                self.lib, "PyBaseObject_Type"
++            )
++            var size = self._PyObject_GetAttrString(
++                PyObjectPtr(upcast_from=base),
++                "__basicsize__".as_c_string_span().ptr().as_unsafe_any_origin(),
++            )
++            if not size:
++                abort("Cannot query CPython object header size")
++            self.object_header_size = Int(self._PyLong_AsSsize_t(size))
++            self._Py_DecRef(size)
++            if self.object_header_size < size_of[PyObject]():
++                abort("Unsupported CPython object header size")
++
+     def __deinit__(deinit self):
+         pass
+ 
+@@ -3622,21 +3645,38 @@ struct CPython(Defaultable, Movable):
+         - https://docs.python.org/3/c-api/module.html#c.PyModule_Create
+         """
+ 
+-        # NOTE: See https://github.com/pybind/pybind11/blob/a1d00916b26b187e583f3bce39cd59c3b0652c32/include/pybind11/pybind11.h#L1326
+-        # for what we want to do here.
+-        var module_def_ptr = alloc(Layout[PyModuleDef].single()).unsafe_leak()
+-        module_def_ptr.unsafe_write(PyModuleDef(name))
+-
+-        # TODO: set gil stuff
+-        # Note: Python automatically calls https://docs.python.org/3/c-api/module.html#c.PyState_AddModule
+-        # after the caller imports said module.
+-
+-        # TODO: it would be nice to programmatically call a CPython API to get the value here
+-        # but I think it's only defined via the `PYTHON_API_VERSION` macro that ships with Python.
+-        # if this mismatches with the user's Python, then a `RuntimeWarning` is emitted according to the
+-        # docs.
++        # PyModuleDef's fields after PyObject_HEAD have a common C layout.
++        # Place that suffix after the loaded interpreter's opaque header.
++        # PyModuleDef_Init (called by PyModule_Create2) initializes the zeroed
++        # header; Mojo must not manufacture reference-count or mutex fields.
++        var definition = PyModuleDef(name)
++        comptime suffix_size = size_of[PyModuleDef]() - size_of[PyObject]()
++        var byte_count = self.object_header_size + suffix_size
++        var storage = alloc(Layout[UInt](
++            count=(byte_count + size_of[UInt]() - 1) // size_of[UInt]()
++        ))
++        var bytes = storage.unsafe_ptr().unsafe_bitcast[UInt8]()
++        for i in range(self.object_header_size):
++            bytes[unsafe_offset=i] = 0
++        var suffix = Pointer(to=definition).unsafe_bitcast[UInt8]().unsafe_offset(size_of[PyObject]())
++        for i in range(suffix_size):
++            bytes[unsafe_offset=self.object_header_size + i] = suffix[unsafe_offset=i]
++
++        # Retain CPython's default Py_MOD_GIL_USED declaration. ABI-compatible
++        # storage does not make arbitrary Mojo callbacks or shared values safe
++        # for concurrent execution. Importing this module may enable the GIL.
+         comptime module_api_version: c_int = 1013
+-        return self._PyModule_Create2(module_def_ptr, module_api_version)
++        var result = self._PyModule_Create2(
++            bytes.unsafe_bitcast[PyModuleDef]().unsafe_origin_cast[MutUntrackedOrigin](),
++            module_api_version
++        )
++        if not result:
++            dealloc(storage^)
++            return result
++        # CPython retains the definition beyond the builder and module. It
++        # must stay address-stable for the interpreter's lifetime.
++        _ = storage^.unsafe_leak()
++        return result
+ 
+     def PyModule_AddFunctions(
+         self,
+@@ -3804,12 +3844,11 @@ struct CPython(Defaultable, Movable):
+         - https://docs.python.org/3/c-api/structures.html#c.Py_TYPE
+         - https://docs.python.org/3/c-api/typeobj.html#c.Py_TYPE
+         """
+-        # Note:
+-        #   The `Py_TYPE` function is a `static` function in the C API, so
+-        #   we can't call it directly. Instead we reproduce its (trivial)
+-        #   behavior here.
+-        # TODO(MSTDL-977):
+-        #   Investigate doing this without hard-coding private API details.
+-
+-        # TODO(MSTDL-950): Should use something like `addr_of!`
+-        return obj._unsized_obj_ptr.value()[].object_type
++        # PyObject_Type is ABI-independent and returns a new reference.
++        # The live object retains its type, so dropping our temporary reference
++        # yields the borrowed reference required by Py_TYPE without reading
++        # the interpreter's private object header.
++        var type_obj = self._PyObject_Type(obj)
++        var result = type_obj.bitcast[PyTypeObject]()
++        self._Py_DecRef(type_obj)
++        return result
+diff --git a/Mojo/stdlib/std/python/bindings.mojo b/Mojo/stdlib/std/python/bindings.mojo
+index aa5f9e8d13..90ae9c0404 100644
+--- a/Mojo/stdlib/std/python/bindings.mojo
++++ b/Mojo/stdlib/std/python/bindings.mojo
+@@ -22,7 +22,7 @@ and Python code.
+ 
+ from . import ConvertibleFromPython
+ from std.ffi import _Global, c_int
+-from std.sys.info import size_of
++from std.sys.info import size_of, align_of
+ from std.collections import StringDict
+ 
+ from std.builtin._startup import _ensure_runtime_init
+@@ -40,7 +40,6 @@ from std.python._cpython import (
+     PyCFunctionFast,
+     PyCFunctionWithKeywords,
+     PyMethodDef,
+-    PyObject,
+     PyObjectPtr,
+     PyType_Slot,
+     PyType_Spec,
+@@ -138,28 +137,11 @@ def lookup_py_type_object[T: AnyType]() raises -> PythonObject:
+ # https://docs.python.org/3/c-api/typeobj.html#slot-type-typedefs
+ 
+ 
+-struct PyMojoObject[T: Deinitable](Movable where conforms_to(T, Movable)):
+-    """Storage backing a PyObject* wrapping a Mojo value.
++struct _PyMojoPayload[T: Deinitable](Movable where conforms_to(T, Movable)):
++    """Mojo-owned payload following the loaded CPython's opaque object header.
+ 
+-    This struct represents the C-level layout of a Python object that contains
+-    a wrapped Mojo value. It must be ABI-compatible with CPython's PyObject
+-    structure to enable seamless interoperability between Mojo and Python.
+-
+-    The struct follows Python's object model where all Python objects begin
+-    with a PyObject header (ob_base), followed by type-specific data. In this
+-    case, the type-specific data is a Mojo value of type T.
+-
+-    See https://docs.python.org/3/c-api/structures.html#c.PyObject for more details.
+-
+-    Parameters:
+-        T: The Mojo type being wrapped. Can be any type that satisfies `AnyType`.
+-    """
+-
+-    var ob_base: PyObject
+-    """The standard Python object header containing reference count and type information.
+-
+-    This must be the first field to maintain ABI compatibility with Python's object layout.
+-    All Python objects begin with this header structure.
++    Never cast a PyObject pointer directly to this type: the header size is
++    chosen by the dynamically loaded interpreter, not the Mojo compiler.
+     """
+ 
+     var mojo_value: Self.T
+@@ -174,8 +156,26 @@ struct PyMojoObject[T: Deinitable](Movable where conforms_to(T, Movable)):
+     """Whether the Mojo value has been initialized."""
+ 
+ 
++@inline(.always)
++def _py_mojo_payload_offset[T: Deinitable]() -> Int:
++    comptime alignment = align_of[_PyMojoPayload[T]]()
++    var header = Python().cpython().object_header_size
++    return ((header + alignment - 1) // alignment) * alignment
++
++
++@inline(.always)
++def _py_mojo_payload[T: Deinitable](
++    obj: PyObjectPtr,
++) -> Pointer[_PyMojoPayload[T], MutUntrackedOrigin]:
++    # CPython owns this allocation. Its header and payload live until the
++    # final reference is released. The caller must retain the object for use.
++    return obj.bitcast[UInt8]().value().unsafe_offset(_py_mojo_payload_offset[T]()).unsafe_bitcast[
++        _PyMojoPayload[T]
++    ]()
++
++
+ def _tp_dealloc_wrapper[T: Deinitable](py_self: PyObjectPtr) abi("C"):
+-    """Python-compatible wrapper for deallocating a `PyMojoObject`.
++    """Python-compatible wrapper for deallocating a wrapped Mojo object.
+ 
+     This function serves as the tp_dealloc slot for Python type objects that
+     wrap Mojo values. It properly destroys the wrapped Mojo value and frees
+@@ -189,7 +189,7 @@ def _tp_dealloc_wrapper[T: Deinitable](py_self: PyObjectPtr) abi("C"):
+     """
+     ref cpython = Python().cpython()
+ 
+-    ref self = py_self.bitcast[PyMojoObject[T]]().value()[]
++    ref self = _py_mojo_payload[T](py_self)[]
+ 
+     # TODO(MSTDL-633):
+     #   Is this always safe? Wrap in GIL, because this could
+@@ -197,14 +197,18 @@ def _tp_dealloc_wrapper[T: Deinitable](py_self: PyObjectPtr) abi("C"):
+     if self.is_initialized:
+         Pointer(to=self.mojo_value).unsafe_deinit_pointee()
+ 
++    # GenericAlloc retains the heap type. Free the object before releasing
++    # that reference, as required by CPython's heap-type deallocator contract.
++    var type_obj = cpython.Py_TYPE(py_self)
+     cpython.PyObject_Free(py_self.bitcast[NoneType]())
++    cpython.Py_DecRef(PyObjectPtr(upcast_from=type_obj))
+ 
+ 
+ def _tp_repr_wrapper[
+     T: Deinitable
+ ](py_self: PyObjectPtr) abi("C") -> PyObjectPtr:
+     """Python-compatible wrapper for generating string representation of a
+-    `PyMojoObject`.
++    wrapped Mojo object.
+ 
+     This function serves as the `tp_repr` slot for Python type objects that
+     wrap Mojo values. It calls the Mojo `repr()` function on the wrapped value
+@@ -222,7 +226,7 @@ def _tp_repr_wrapper[
+     """
+     ref cpython = Python().cpython()
+ 
+-    ref self = py_self.bitcast[PyMojoObject[T]]().value()[]
++    ref self = _py_mojo_payload[T](py_self)[]
+ 
+     var repr_str = String()
+     if self.is_initialized:
+@@ -550,7 +554,7 @@ struct PythonModuleBuilder:
+ struct PythonTypeBuilder(Copyable):
+     """A builder for a Python 'type' binding.
+ 
+-    This is typically used to build a type description of a `PyMojoObject[T]`.
++    This is typically used to build a type description of a `_PyMojoPayload[T]`.
+ 
+     This builder is used to declare method bindings for a Python type, and then
+     create the type binding.
+@@ -614,7 +618,7 @@ struct PythonTypeBuilder(Copyable):
+         """
+         var b = PythonTypeBuilder(
+             type_name,
+-            basicsize=size_of[PyMojoObject[T]](),
++            basicsize=_py_mojo_payload_offset[T]() + size_of[_PyMojoPayload[T]](),
+         )
+         b._insert_slot(PyType_Slot.tp_new(_py_new_function_wrapper[T]))
+         b._insert_slot(PyType_Slot.tp_init(_py_init_function_nonregistered))
+@@ -739,7 +743,7 @@ struct PythonTypeBuilder(Copyable):
+         def default_init_func(
+             out self: T, args: PythonObject, kwargs: PythonObject
+         ) raises:
+-            if len(args) > 0 or kwargs._obj_ptr:
++            if len(args) > 0 or (kwargs._obj_ptr and len(kwargs) > 0):
+                 raise "unexpected arguments passed to default initializer function of wrapped Mojo type"
+             self = T()
+ 
+diff --git a/Mojo/stdlib/std/python/python_object.mojo b/Mojo/stdlib/std/python/python_object.mojo
+index 7eb705e2ab..6784627fe5 100644
+--- a/Mojo/stdlib/std/python/python_object.mojo
++++ b/Mojo/stdlib/std/python/python_object.mojo
+@@ -39,7 +39,7 @@ from ._cpython import (
+     PyTypeObject,
+     PyTypeObjectPtr,
+ )
+-from .bindings import PyMojoObject, _get_type_name, lookup_py_type_object
++from .bindings import _py_mojo_payload, _get_type_name, lookup_py_type_object
+ from .python import Python
+ 
+ 
+@@ -1448,7 +1448,7 @@ struct PythonObject(
+         This method validates that this object actually contains an instance of
+         `T`, and will raise an error if it does not.
+ 
+-        Mojo values are stored as Python objects backed by the `PyMojoObject[T]`
++        Mojo values are stored as Python objects backed by the `_PyMojoPayload[T]`
+         struct.
+ 
+         Args:
+@@ -1513,7 +1513,7 @@ struct PythonObject(
+         var type = PyObjectPtr(upcast_from=cpy.Py_TYPE(self._obj_ptr))
+         var expected_type = lookup_py_type_object[T]()._obj_ptr
+         if type == expected_type:
+-            ref mojo_obj = self._obj_ptr.bitcast[PyMojoObject[T]]().value()[]
++            ref mojo_obj = _py_mojo_payload[T](self._obj_ptr)[]
+             if mojo_obj.is_initialized:
+                 return Pointer(to=mojo_obj.mojo_value).as_unsafe_any_origin()
+         return None
+@@ -1524,7 +1524,7 @@ struct PythonObject(
+         """Get a pointer to the expected Mojo value of type `T`.
+ 
+         This function assumes that this Python object was allocated as an
+-        instance of `PyMojoObject[T]` and that the Mojo value has been
++        instance of `_PyMojoPayload[T]` and that the Mojo value has been
+         initialized.
+ 
+         Parameters:
+@@ -1540,7 +1540,7 @@ struct PythonObject(
+         The user must be certain that this Python object type matches the bound
+         Python type object for `T`.
+         """
+-        ref mojo_obj = self._obj_ptr.bitcast[PyMojoObject[T]]().value()[]
++        ref mojo_obj = _py_mojo_payload[T](self._obj_ptr)[]
+         # TODO(MSTDL-950): Should use something like `addr_of!`
+         # Safety: The mutability matches that of `self`.
+         return Pointer[mut=mut](to=mojo_obj.mojo_value).unsafe_origin_cast[
+@@ -1595,7 +1595,10 @@ def _unsafe_init[
+      `obj_ptr` must be a Python object pointer allocated using the correct
+      type object. Use of any other pointer is invalid.
+     """
+-    ref mojo_obj = obj_ptr.bitcast[PyMojoObject[T]]().value()[]
++    ref mojo_obj = _py_mojo_payload[T](obj_ptr)[]
++    if mojo_obj.is_initialized:
++        mojo_obj.is_initialized = False
++        Pointer(to=mojo_obj.mojo_value).unsafe_deinit_pointee()
+     Pointer(to=mojo_obj.mojo_value).unsafe_write(mojo_value^)
+     mojo_obj.is_initialized = True
+ 
+@@ -1618,7 +1621,7 @@ def _unsafe_alloc_init[
+ 
+     # Safety
+     `type_obj_ptr` must be a Python type object created by `PythonTypeBuilder`,
+-    whose underlying storage type is the `PyMojoObject` struct. Use of any other
++    whose underlying storage type is the `_PyMojoPayload` struct. Use of any other
+     type object is invalid.
+     Raises:
+         If the Python object allocation fails.

@@ -1,0 +1,1431 @@
+{
+ "a list too short": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_short",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "List should have at least 1 item after validation, not 0",
+     "input": [],
+     "ctx": {
+      "field_type": "List",
+      "min_length": 1,
+      "actual_length": 0
+     }
+    }
+   ]
+  }
+ },
+ "a list too long": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "List should have at most 3 items after validation, not 4",
+     "input": [
+      "a",
+      "b",
+      "c",
+      "d"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 3,
+      "actual_length": 4
+     }
+    }
+   ]
+  }
+ },
+ "a list at each bound": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "tags": [
+    "a",
+    "b",
+    "c"
+   ],
+   "counts": [
+    1,
+    2
+   ],
+   "notes": [
+    "x",
+    "y"
+   ]
+  }
+ },
+ "two lists out of bounds": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "body",
+      "counts"
+     ],
+     "msg": "List should have at most 2 items after validation, not 3",
+     "input": [
+      1,
+      2,
+      3
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 2,
+      "actual_length": 3
+     }
+    },
+    {
+     "type": "too_short",
+     "loc": [
+      "body",
+      "notes"
+     ],
+     "msg": "List should have at least 2 items after validation, not 1",
+     "input": [
+      "x"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "min_length": 2,
+      "actual_length": 1
+     }
+    }
+   ]
+  }
+ },
+ "an optional list, null": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "tags": [
+    "a"
+   ],
+   "counts": [],
+   "notes": null
+  }
+ },
+ "an optional list, absent, a default list": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "tags": [
+    "a"
+   ],
+   "counts": [],
+   "notes": null
+  }
+ },
+ "a list of one item wanted, none": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_short",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "List should have at least 1 item after validation, not 0",
+     "input": [],
+     "ctx": {
+      "field_type": "List",
+      "min_length": 1,
+      "actual_length": 0
+     }
+    },
+    {
+     "type": "too_short",
+     "loc": [
+      "body",
+      "notes"
+     ],
+     "msg": "List should have at least 2 items after validation, not 0",
+     "input": [],
+     "ctx": {
+      "field_type": "List",
+      "min_length": 2,
+      "actual_length": 0
+     }
+    }
+   ]
+  }
+ },
+ "too long, an item invalid: the length is the error": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "body",
+      "counts"
+     ],
+     "msg": "List should have at most 2 items after validation, not 3",
+     "input": [
+      "x",
+      2,
+      3
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 2,
+      "actual_length": 3
+     }
+    }
+   ]
+  }
+ },
+ "too long, every item invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "List should have at most 3 items after validation, not 4",
+     "input": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 3,
+      "actual_length": 4
+     }
+    }
+   ]
+  }
+ },
+ "too short, an item invalid: the item is the error": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_type",
+     "loc": [
+      "body",
+      "notes",
+      0
+     ],
+     "msg": "Input should be a valid string",
+     "input": 1
+    }
+   ]
+  }
+ },
+ "within bounds, an item invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "counts",
+      0
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "not a list": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "a"
+    }
+   ]
+  }
+ },
+ "a query list too short": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_short",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "List should have at least 2 items after validation, not 1",
+     "input": [
+      "1"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "min_length": 2,
+      "actual_length": 1
+     }
+    }
+   ]
+  }
+ },
+ "a query list too long": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "List should have at most 4 items after validation, not 5",
+     "input": [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 4,
+      "actual_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "a query list within bounds": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   1,
+   2,
+   3
+  ]
+ },
+ "a query list absent": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a query list, an item invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "n",
+      0
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "a query list too long, an item invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "List should have at most 4 items after validation, not 5",
+     "input": [
+      "x",
+      "2",
+      "3",
+      "4",
+      "5"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 4,
+      "actual_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "a query list, two items invalid": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "n",
+      0
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "n",
+      1
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "an optional query list, every value": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   "a",
+   "b"
+  ]
+ },
+ "an optional query list too long": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "too_long",
+     "loc": [
+      "query",
+      "s"
+     ],
+     "msg": "List should have at most 2 items after validation, not 3",
+     "input": [
+      "a",
+      "b",
+      "c"
+     ],
+     "ctx": {
+      "field_type": "List",
+      "max_length": 2,
+      "actual_length": 3
+     }
+    }
+   ]
+  }
+ },
+ "an optional query list absent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": []
+ },
+ "a time and a timedelta": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "09:30:00",
+   "closes": null,
+   "wait": "PT1H30M",
+   "grace": null
+  }
+ },
+ "with an offset, Z, seconds and a day's clock": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "09:30:15.250000+02:00",
+   "closes": "23:59:59Z",
+   "wait": "PT1M30S",
+   "grace": "P1DT2H3M4S"
+  }
+ },
+ "neither is one": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_parsing",
+     "loc": [
+      "body",
+      "opens"
+     ],
+     "msg": "Input should be in a valid time format, hour value is outside expected range of 0-23",
+     "input": "25:00",
+     "ctx": {
+      "error": "hour value is outside expected range of 0-23"
+     }
+    },
+    {
+     "type": "time_delta_parsing",
+     "loc": [
+      "body",
+      "wait"
+     ],
+     "msg": "Input should be a valid timedelta, invalid digit in duration",
+     "input": "soon",
+     "ctx": {
+      "error": "invalid digit in duration"
+     }
+    }
+   ]
+  }
+ },
+ "numbers of seconds": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "01:00:00Z",
+   "closes": null,
+   "wait": "PT1.5S",
+   "grace": null
+  }
+ },
+ "a short time; weeks": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_parsing",
+     "loc": [
+      "body",
+      "opens"
+     ],
+     "msg": "Input should be in a valid time format, input is too short",
+     "input": "9:30",
+     "ctx": {
+      "error": "input is too short"
+     }
+    }
+   ]
+  }
+ },
+ "no separators; a negative timedelta": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "09:30:00",
+   "closes": null,
+   "wait": "-PT5M",
+   "grace": null
+  }
+ },
+ "other JSON types": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_type",
+     "loc": [
+      "body",
+      "opens"
+     ],
+     "msg": "Input should be a valid time",
+     "input": true
+    },
+    {
+     "type": "time_delta_type",
+     "loc": [
+      "body",
+      "wait"
+     ],
+     "msg": "Input should be a valid timedelta",
+     "input": [
+      1
+     ]
+    }
+   ]
+  }
+ },
+ "null where one is required": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_type",
+     "loc": [
+      "body",
+      "opens"
+     ],
+     "msg": "Input should be a valid time",
+     "input": null
+    },
+    {
+     "type": "time_delta_type",
+     "loc": [
+      "body",
+      "wait"
+     ],
+     "msg": "Input should be a valid timedelta",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a timedelta from true": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "00:00:00",
+   "closes": null,
+   "wait": "PT1S",
+   "grace": null
+  }
+ },
+ "past a day; past the range": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_parsing",
+     "loc": [
+      "body",
+      "opens"
+     ],
+     "msg": "Input should be in a valid time format, numeric times may not exceed 86,399 seconds",
+     "input": 86400,
+     "ctx": {
+      "error": "numeric times may not exceed 86,399 seconds"
+     }
+    },
+    {
+     "type": "time_delta_parsing",
+     "loc": [
+      "body",
+      "wait"
+     ],
+     "msg": "Input should be a valid timedelta, durations may not exceed 999,999,999 days",
+     "input": 1e+20,
+     "ctx": {
+      "error": "durations may not exceed 999,999,999 days"
+     }
+    }
+   ]
+  }
+ },
+ "a time in the query, the default timedelta": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "12:00:00",
+   "closes": null,
+   "wait": "PT5M",
+   "grace": null
+  }
+ },
+ "both in the query": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "12:00:01.500000",
+   "closes": null,
+   "wait": "P1DT2H",
+   "grace": null
+  }
+ },
+ "neither is one, in the query": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_parsing",
+     "loc": [
+      "query",
+      "t"
+     ],
+     "msg": "Input should be in a valid time format, input is too short",
+     "input": "noon",
+     "ctx": {
+      "error": "input is too short"
+     }
+    },
+    {
+     "type": "time_delta_parsing",
+     "loc": [
+      "query",
+      "d"
+     ],
+     "msg": "Input should be a valid timedelta, invalid digit in duration",
+     "input": "x",
+     "ctx": {
+      "error": "invalid digit in duration"
+     }
+    }
+   ]
+  }
+ },
+ "numbers in the query are text": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "time_parsing",
+     "loc": [
+      "query",
+      "t"
+     ],
+     "msg": "Input should be in a valid time format, invalid time separator, expected `:`",
+     "input": "86400",
+     "ctx": {
+      "error": "invalid time separator, expected `:`"
+     }
+    },
+    {
+     "type": "time_delta_parsing",
+     "loc": [
+      "query",
+      "d"
+     ],
+     "msg": "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted",
+     "input": "3600",
+     "ctx": {
+      "error": "\"day\" identifier in duration not correctly formatted"
+     }
+    }
+   ]
+  }
+ },
+ "a timedelta as a clock, in the query": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "opens": "00:00:00",
+   "closes": null,
+   "wait": "P4DT4H",
+   "grace": null
+  }
+ },
+ "a time missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "t"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "a response model: fields left out, nested too": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "ada",
+   "address": {
+    "city": "London"
+   },
+   "previous": [
+    {
+     "city": "Paris"
+    },
+    {
+     "city": "Turin"
+    }
+   ],
+   "backup": null
+  }
+ },
+ "a response model: an optional model inside": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 2,
+   "name": "ada",
+   "address": {
+    "city": "London"
+   },
+   "previous": [
+    {
+     "city": "Paris"
+    },
+    {
+     "city": "Turin"
+    }
+   ],
+   "backup": {
+    "city": "Oslo"
+   }
+  }
+ },
+ "a response model: a list of them": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "id": 1,
+    "name": "ada",
+    "address": {
+     "city": "London"
+    },
+    "previous": [
+     {
+      "city": "Paris"
+     },
+     {
+      "city": "Turin"
+     }
+    ],
+    "backup": null
+   },
+   {
+    "id": 2,
+    "name": "ada",
+    "address": {
+     "city": "London"
+    },
+    "previous": [
+     {
+      "city": "Paris"
+     },
+     {
+      "city": "Turin"
+     }
+    ],
+    "backup": {
+     "city": "Oslo"
+    }
+   }
+  ]
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Models",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/basket": {
+     "post": {
+      "summary": "Post Basket",
+      "operationId": "post_basket_basket_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Basket"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Basket"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/pick": {
+     "get": {
+      "summary": "Pick",
+      "operationId": "pick_pick_get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "array",
+         "items": {
+          "type": "integer"
+         },
+         "minItems": 2,
+         "maxItems": 4,
+         "title": "N"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "type": "array",
+           "items": {
+            "type": "integer"
+           },
+           "title": "Response Pick Pick Get"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/pick-optional": {
+     "get": {
+      "summary": "Pick Optional",
+      "operationId": "pick_optional_pick_optional_get",
+      "parameters": [
+       {
+        "name": "s",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "maxItems": 2
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "S"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "title": "Response Pick Optional Pick Optional Get"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/slot": {
+     "post": {
+      "summary": "Post Slot",
+      "operationId": "post_slot_slot_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Slot"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Slot"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/at": {
+     "get": {
+      "summary": "At",
+      "operationId": "at_at_get",
+      "parameters": [
+       {
+        "name": "t",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "format": "time",
+         "title": "T"
+        }
+       },
+       {
+        "name": "d",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "format": "duration",
+         "default": "PT5M",
+         "title": "D"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Slot"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/accounts/{account_id}": {
+     "get": {
+      "summary": "Read Account",
+      "operationId": "read_account_accounts__account_id__get",
+      "parameters": [
+       {
+        "name": "account_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "Account Id"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/AccountOut"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/accounts": {
+     "get": {
+      "summary": "List Accounts",
+      "operationId": "list_accounts_accounts_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "items": {
+            "$ref": "#/components/schemas/AccountOut"
+           },
+           "type": "array",
+           "title": "Response List Accounts Accounts Get"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "AccountOut": {
+      "properties": {
+       "id": {
+        "type": "integer",
+        "title": "Id"
+       },
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "address": {
+        "$ref": "#/components/schemas/AddressOut"
+       },
+       "previous": {
+        "items": {
+         "$ref": "#/components/schemas/AddressOut"
+        },
+        "type": "array",
+        "title": "Previous"
+       },
+       "backup": {
+        "anyOf": [
+         {
+          "$ref": "#/components/schemas/AddressOut"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "name",
+       "address",
+       "previous"
+      ],
+      "title": "AccountOut"
+     },
+     "AddressOut": {
+      "properties": {
+       "city": {
+        "type": "string",
+        "title": "City"
+       }
+      },
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "title": "AddressOut"
+     },
+     "Basket": {
+      "properties": {
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "maxItems": 3,
+        "minItems": 1,
+        "title": "Tags"
+       },
+       "counts": {
+        "items": {
+         "type": "integer"
+        },
+        "type": "array",
+        "maxItems": 2,
+        "title": "Counts",
+        "default": []
+       },
+       "notes": {
+        "anyOf": [
+         {
+          "items": {
+           "type": "string"
+          },
+          "type": "array",
+          "minItems": 2
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Notes"
+       }
+      },
+      "type": "object",
+      "required": [
+       "tags"
+      ],
+      "title": "Basket"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Slot": {
+      "properties": {
+       "opens": {
+        "type": "string",
+        "format": "time",
+        "title": "Opens"
+       },
+       "closes": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "time"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Closes"
+       },
+       "wait": {
+        "type": "string",
+        "format": "duration",
+        "title": "Wait"
+       },
+       "grace": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "duration"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Grace"
+       }
+      },
+      "type": "object",
+      "required": [
+       "opens",
+       "wait"
+      ],
+      "title": "Slot"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,100 @@
+[workspace]
+name = "mojo-http"
+version = "0.0.4"
+description = "Native Mojo HTTP server and runtime: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3, WebSockets"
+authors = ["David Robertson"]
+license = "Apache-2.0 WITH LLVM-exception"
+license-file = "LICENSE"
+channels = ["https://conda.modular.com/max", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+# The compiler is not a conda package: it is this project's patched build of
+# Mojo 1.2 (toolchain/README.md), pinned by toolchain/dist.lock.json and
+# unpacked by `pixi run toolchain-install`; `mojo` in this environment is
+# toolchain/bin/mojo, which runs it ([activation] below). Everything else is
+# Mojo stdlib + OS libraries via FFI.
+python = "3.14.*"
+aws-lc = "==5.12.0"
+
+[activation]
+scripts = ["toolchain/activate.sh"]
+
+[feature.stock.dependencies]
+# Modular's own Mojo 1.2.0, which nothing here is built with: for showing
+# what it gets wrong (`pixi run -e stock probes-stock`: the reproductions behind
+# the toolchain's patches and the upstream reports).
+mojo = "==1.2.0"
+
+[feature.stock.tasks]
+probes-stock = { cmd = "MOJO=$CONDA_PREFIX/bin/mojo PROBES_LANE=stock sh probes/run.sh", description = "The reproductions with Modular's own Mojo 1.2.0: what it gets wrong (`pixi run -e stock probes-stock`)" }
+
+[tasks]
+check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
+test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
+lint = { cmd = "sh scripts/lint.sh", description = "What the compiler accepts and the program then gets wrong (tools/lint.mojo: an address taken where its value is last mentioned), over the repository or the paths given; then the lint's own cases" }
+probes = { cmd = "sh probes/run.sh", description = "The reproductions of what Modular's Mojo 1.2.0 gets wrong, with this project's compiler: every one must give the right answer (`pixi run -e stock probes-stock` shows the faults themselves)" }
+hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", description = "Check mojo_http/h2/tables.mojo and the HPACK test vectors against RFC 7541's text" }
+qpack-table = { cmd = "python3 scripts/gen-qpack-table.py --check", description = "Check mojo_http/h3/tables.mojo against RFC 9204's text" }
+check = { depends-on = ["toolchain-check", "lint", "hpack-tables", "qpack-table", "test"], description = "The pinned toolchain's files, lint, generated tables, tests" }
+sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer; see scripts/sanitize.sh" }
+toolchain-setup = { cmd = "python3 toolchain/setup.py", description = "Build, validate and select the toolchain (Mojo 1.2 with this project's patches) from its recipe (toolchain/README.md): --prepare-only, --build-only, --validate-only, --source-checkout PATH, --jobs N, --memory-mib M" }
+toolchain-pack = { cmd = "python3 toolchain/dist.py pack", description = "Pack the selected toolchain as an archive that installs by unpacking (build/toolchain/dist/; --pin records it in toolchain/dist.lock.json; --keep-debug)" }
+toolchain-install = { cmd = "python3 toolchain/dist.py install", description = "Fetch the archive of the toolchain that toolchain/dist.lock.json pins, check it, unpack it under build/toolchain/installed and try it; `mojo` in this environment is then that compiler: [ARCHIVE] [--prefix DIR] [--sha256 HEX]" }
+toolchain-check = { cmd = "python3 toolchain/dist.py installed", description = "Check the installed toolchain's files against what toolchain/dist.lock.json pins, and print its compiler's path" }
+test-candidate = { cmd = "sh scripts/candidate.sh", description = "Tests + probes with one build of the toolchain (by default this checkout's own build, else the pinned one), its files checked before and after; see scripts/candidate.sh" }
+bench-runtime = { cmd = "mojo build -I . bench/bench_runtime.mojo -o build/bench_runtime && ./build/bench_runtime", description = "Runtime microbenchmarks" }
+bench-linux = { cmd = "sh scripts/bench-linux.sh", description = "HTTP benchmark in the OrbStack Linux machine, with the host load recorded (needs go, orb)" }
+tls-interop = { cmd = "sh scripts/tls-interop.sh", description = "TLS 1.3 interop: the hello server over TLS against openssl, bssl and curl (ASAN=1 for an ASAN build)" }
+tlsfuzzer = { cmd = "sh scripts/tlsfuzzer.sh", description = "TLS 1.3 conformance: tlsfuzzer scripts against the hello server (fetches tlsfuzzer at a pinned commit; ASAN=1 for an ASAN build)" }
+bogo = { cmd = "sh scripts/bogo.sh", description = "TLS 1.3 conformance: BoringSSL's test runner against the server through tests/tls/bogo/shim.mojo (pinned commit; ASAN=1 for an ASAN build)" }
+h2-check = { cmd = "sh scripts/h2-check.sh", description = "HTTP/2 conformance: h2spec (pinned), tests/h2/h2_check.py and curl, cleartext and TLS (ASAN=1 for an ASAN build)" }
+fuzz = { cmd = "sh tests/fuzz/run.sh", description = "Differential fuzzing of the API layer's parsers (multipart, dates and UUIDs, numbers, floats written, JSON bodies) against Starlette, Pydantic and FastAPI (needs uv); --target, --iterations, --seed" }
+proto-fuzz = { cmd = "sh scripts/proto-fuzz.sh", description = "Protocol fuzzing under AddressSanitizer: mutated and generated inputs through the HTTP/1.1, chunked, HPACK, QPACK, QUIC, HTTP/3, TLS ClientHello, inflate, protobuf and RESP parsers, each parser's guarantees checked (tests/fuzz/proto.mojo); ITERATIONS SEED [TARGET...], ASAN=0 without the sanitizer" }
+net-fuzz = { cmd = "sh scripts/net-fuzz.sh", description = "Network fuzzing: generated and mutated HTTP/1.1, HTTP/2 (cleartext and TLS) and WebSocket conversations, and QUIC datagrams and HTTP/3 streams (aioquic; with and without Retry), against AddressSanitizer builds of the h2, ws and h3 test servers, which must keep answering (tests/fuzz/net_fuzz.py, tests/fuzz/h3_fuzz.py); CASES SEED, ASAN=0 without the sanitizer" }
+alloc-census = { cmd = "python3 -I bench/alloc_census.py", description = "Heap allocations per request in steady state, by protocol (HTTP/1.1, pipelined, h2c and h2 over TLS, one and 32 streams), the Mojo runtime's and libc's counted apart: bench/httparena/server.mojo with bench/tools/alloc_census.c preloaded; REQUESTS [WORKLOAD...]" }
+compress-check = { cmd = "sh scripts/compress-check.sh", description = "mojo_http.compress against Python's zlib: a corpus round-tripped both ways at levels 1-9, with size and speed beside zlib's" }
+regex-check = { cmd = "sh scripts/regex-check.sh", description = "pattern='s regex engine against the shared corpus of Pydantic's answers (tests/regex)" }
+outbound-check = { cmd = "sh scripts/outbound-check.sh", description = "The outbound client against its wire harness (tests/client/outbound_check.py), HTTPS included: OpenSSL and Python ssl servers, generated certificates, the portable example; --external adds two public sites; needs uv" }
+api-check = { cmd = "sh scripts/api-check.sh", description = "FastAPI compatibility of mojo_http.api: tests/api/api_check.py against examples/api_server.mojo, compared with answers recorded from FastAPI (REFERENCE=1 for a live FastAPI, ASAN=1 for an ASAN build)" }
+asgi-check = { cmd = "sh scripts/asgi-check.sh", description = "The ASGI bridge: a raw ASGI application and FastAPI itself served by examples/asgi_server.mojo, directly and through the launcher (python/), from a venv with FastAPI (build/asgi-venv-VERSION), and its server options (HTTPS, HTTP/2, root path, proxy headers, access log); ASGI_PYTHON for another CPython (a free-threaded one adds the GIL checks), ASAN=1 for an ASAN build" }
+mtls-check = { cmd = "sh scripts/mtls-check.sh", description = "Client certificates (mutual TLS) and certificate reload: tests/tls/mtls_server.mojo against openssl s_client, Python ssl and curl (HTTP/1.1, HTTP/2) and aioquic (HTTP/3); the outbound client's certificate against openssl s_server and Python ssl (ASAN=1 for an ASAN build)" }
+quic-check = { cmd = "sh scripts/quic-check.sh", description = "QUIC and HTTP/3 against aioquic (pinned): tests/quic/quic_echo_server.mojo and tests/h3/h3_server.mojo (ASAN=1 for an ASAN build)" }
+pg-check = { cmd = "sh scripts/pg-check.sh", description = "The PostgreSQL driver against postgres:18 in Docker: tests/pg/pg_check.mojo (ASAN=1 for an ASAN build)" }
+redis-check = { cmd = "sh scripts/redis-check.sh", description = "The Redis client against redis:7 in Docker: tests/redis/redis_check.mojo (ASAN=1 for an ASAN build)" }
+ws-check = { cmd = "sh scripts/ws-check.sh", description = "WebSocket conformance (RFC 6455, RFC 7692's permessage-deflate, RFC 8441 over HTTP/2): tests/ws/ws_check.py and tests/ws/ws_h2_check.py (hyper-h2, pinned) against tests/ws/ws_server.mojo, cleartext and TLS, and tests/ws/ws_h2_node.mjs if node is there (ASAN=1 for an ASAN build)" }
+app-check = { cmd = "sh scripts/app-check.sh", description = "The Forms application (examples/forms: an API on PostgreSQL behind the reverse proxy, a WebSocket feed, a streamed summary from another service, gRPC), checked as one: what it serves, failures, cancellations, concurrency and shutdown (tests/app/forms_check.py); needs Docker; ASAN=1 for ASAN builds" }
+grpc-codegen-check = { cmd = "sh scripts/grpc-codegen-check.sh", description = "gRPC code generation: tools/proto_to_mojo.py's bindings for tests/grpc/codegen/kitchen.proto, served, against the Python that grpcio-tools generates from the same file (pinned, in a virtualenv); ASAN=1 for an ASAN build" }
+grpc-proxy-check = { cmd = "sh scripts/grpc-proxy-check.sh", description = "gRPC through the reverse proxy (an HTTP/2 upstream): grpcio's client, a gateway, and behind it this project's gRPC server and grpcio's own; ASAN=1 for an ASAN build" }
+h3-grpc-ws-check = { cmd = "sh scripts/h3-grpc-ws-check.sh", description = "Over HTTP/3 (aioquic as the client): gRPC calls and their deadlines, and WebSockets through the reverse proxy; ASAN=1 for an ASAN build" }
+ws-autobahn = { cmd = "sh scripts/ws-autobahn.sh", description = "The Autobahn testsuite (Docker) against tests/ws/ws_server.mojo with permessage-deflate: every case, or the patterns given ('12.*' '13.*'); ASAN=1 for an ASAN build" }
+ws-client-autobahn = { cmd = "sh scripts/ws-client-autobahn.sh", description = "The Autobahn testsuite's fuzzing server (Docker) against the WebSocket client (mojo_http/client/websocket.mojo, through tests/ws/ws_client.mojo): sections 1 to 10, or the patterns given; ASAN=1 for an ASAN build" }
+ws-proxy-check = { cmd = "sh scripts/ws-proxy-check.sh", description = "WebSockets through the reverse proxy: the Autobahn testsuite (Docker) against tests/ws/ws_proxy.mojo forwarding to tests/ws/ws_server.mojo, sections 1 to 7 and 10 or the patterns given, then one WebSocket over HTTP/2 (hyper-h2; needs uv); ASAN=1 for ASAN builds" }
+soak = { cmd = "sh scripts/soak.sh", description = "Soak: 30 s of mixed HTTP/1.1 and HTTP/2-over-TLS traffic per profile, memory and descriptor sampling, shutdown under load (ASAN=1 for an ASAN build)" }
+build-examples = { cmd = "mkdir -p build && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/hello_server.mojo -o build/hello_server && mojo build -I . examples/echo_server.mojo -o build/echo_server && mojo build -I . examples/app_server.mojo -o build/app_server && mojo build -I . examples/portable_app.mojo -o build/portable_app && mojo build -I . examples/portable_api.mojo -o build/portable_api && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/outbound_app.mojo -o build/outbound_app && mojo build -I . examples/observed_app.mojo -o build/observed_app && mojo build -I . examples/api_server.mojo -o build/api_server && mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib examples/asgi_server.mojo -o build/asgi_server", description = "Build the example servers into build/" }
+build-tools = { cmd = "sh scripts/build-tools.sh", description = "Build the Go load generators/reference servers and, on macOS, the C syscall benchmark (needs go; clang on macOS)" }
+
+[feature.package.dependencies]
+# Builds the conda package (rattler-build) and the launcher's wheel (build,
+# wheel, setuptools; delocate or auditwheel bundles the server's libraries);
+# kept out of the default environment.
+rattler-build = "==0.77.0"
+python-build = "==1.6.1"
+wheel = "==0.48.0"
+setuptools = "==84.2.0"
+
+[feature.package.target.osx-arm64.dependencies]
+delocate = "==0.13.0"
+
+[feature.package.target.linux.dependencies]
+auditwheel = "==6.8.2"
+
+[feature.package.tasks]
+package-wheel = { cmd = "sh scripts/package-wheel.sh", description = "The launcher's wheel, mojo-http-asgi, with the server and its libraries inside, for this platform, in build/wheel; then installed into a fresh uv venv and run (CPython 3.14 and 3.14t); no upload" }
+package-conda = { cmd = "sh scripts/package-conda.sh", description = "The two conda packages for this platform, built by rattler-build into build/conda and tested there: mojo-http-toolchain (the pinned archive of the toolchain, as `mojo-patched`) and mojo-http (the library precompiled by it); no upload" }
+package = { cmd = "sh scripts/package.sh", description = "The library as precompiled Mojo packages (mojo_http, http_client, http_app .mojoc) in build/package, laid out as the conda package is, then a consumer built outside the repository against them alone" }
+
+[environments]
+default = { solve-group = "default" }
+package = { features = ["package"], solve-group = "default" }
+stock = { features = ["stock"] }

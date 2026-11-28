@@ -1,0 +1,100 @@
+diff --git a/Mojo/lib/MojoParser/IREmitter.cpp b/Mojo/lib/MojoParser/IREmitter.cpp
+--- a/Mojo/lib/MojoParser/IREmitter.cpp
++++ b/Mojo/lib/MojoParser/IREmitter.cpp
+@@ -800,8 +800,16 @@
+           dest.resolveImpliedType(expr->getLoc(), rvType, *this)) {
+     if (!requiredType.isEqualCanon(rvType)) {
+       if (requiredType.hasUnboundParameters()) {
+-        dest.representation =
+-            cast<LValueContextualType>(dest.representation).expr;
++        if (isa<LValueContextualType>(dest.representation)) {
++          dest.representation =
++              cast<LValueContextualType>(dest.representation).expr;
++        } else {
++          // Conditional branches can carry a partially bound contextual type
++          // without an lvalue. Infer the concrete constructor result rather
++          // than casting this type-only destination to an lvalue destination.
++          assert(isa<ASTType>(dest.representation));
++          dest.representation = NullRepresentation();
++        }
+         cValue = emitConstructorCall(
+             requiredType, CallOperands(CallSyntax::kImplicitConvert, expr,
+                                        std::move(dest), {{cValue, expr}}));
+diff --git a/Mojo/lib/MojoParser/ExprConversions.cpp b/Mojo/lib/MojoParser/ExprConversions.cpp
+--- a/Mojo/lib/MojoParser/ExprConversions.cpp
++++ b/Mojo/lib/MojoParser/ExprConversions.cpp
+@@ -1542,6 +1542,16 @@
+     rhs = emitCValue({rhs, rhsExpr}, EC_OperatorOperandValue, commonType);
+   }
+ 
++  // A partially bound contextual type can infer different concrete types in
++  // the two constructors. Merge those concrete results normally (including
++  // origin unions); a sugar rebind must not pretend their layouts agree.
++  if (commonType.hasUnboundParameters()) {
++    if (!lhs || !rhs)
++      return failure();
++    return coerceTypesToEachOther(loc, lhs, lhsExpr, rhs, rhsExpr,
++                                 configEmitter, {});
++  }
++
+   // If we are in a dynamic context and the result is nonmaterializable, then
+   // we need to emit the conversion in the parameter domain before the
+   // conditional and decide what the result type should be based on that.
+diff --git a/Mojo/lib/MojoParser/ExprNodes.cpp b/Mojo/lib/MojoParser/ExprNodes.cpp
+--- a/Mojo/lib/MojoParser/ExprNodes.cpp
++++ b/Mojo/lib/MojoParser/ExprNodes.cpp
+@@ -4542,6 +4542,24 @@
+     return emitter.emitCValue(value, EC_CondExpr);
+   };
+ 
++  // Carry a contextual hint into nested conditionals without eagerly
++  // converting already concrete branch values. Otherwise a nested literal
++  // conditional materializes its default String temporary before its outer
++  // StringSpan destination has a chance to infer a static origin.
++  auto emitBranch = [&](IREmitter &branchEmitter,
++                        const ExprNode *branchExpr) -> AnyValue {
++    const ExprNode *unwrapped = branchExpr;
++    while (auto paren = dyn_cast<ParenNode>(unwrapped))
++      unwrapped = paren->subExpr;
++    if (isa<IfElseOpNode>(unwrapped)) {
++      if (auto expectedType = dest.getExpectedTypeIfSpecified()) {
++        ExprDest branchDest(LValueInitializerType{expectedType}, EC_CondExpr);
++        return branchEmitter.emitExpr(branchExpr, branchDest);
++      }
++    }
++    return branchEmitter.emitExpr(branchExpr, EC_CondExpr);
++  };
++
+   // Emit a branch expression under `assumption`, inserted into a fresh child
+   // scope of the emitter's declScope so that `conforms_to`-based type
+   // refinement applies within the branch without leaking the assumption to
+@@ -4555,14 +4573,14 @@
+     branchScope.insertKnownAssumptions(assumption);
+     if (emitter.builder) {
+       IREmitter branchEmitter(branchScope, *emitter.builder);
+-      AnyValue result = branchEmitter.emitExpr(branchExpr, EC_CondExpr);
++      AnyValue result = emitBranch(branchEmitter, branchExpr);
+       // Propagate the advanced insertion point back to the parent emitter.
+       emitter.builder = branchEmitter.builder;
+       return result;
+     }
+     IREmitter branchEmitter(branchScope, emitter.paramContext,
+                             emitter.deferredTypingContext);
+-    return branchEmitter.emitExpr(branchExpr, EC_CondExpr);
++    return emitBranch(branchEmitter, branchExpr);
+   };
+ 
+   // Inside a parameter context, emit conditional expression.
+@@ -4671,10 +4689,10 @@
+   // type if present, but otherwise not diagnosing conflicts or merging types
+   // yet.
+   emitter.builder->createBlock(&ifOp.getThenRegion());
+-  AnyValue trueRawVal = emitter.emitExpr(trueExpr, EC_CondExpr);
++  AnyValue trueRawVal = emitBranch(emitter, trueExpr);
+ 
+   emitter.builder->createBlock(&ifOp.getElseRegion());
+-  AnyValue falseRawVal = emitter.emitExpr(falseExpr, EC_CondExpr);
++  AnyValue falseRawVal = emitBranch(emitter, falseExpr);
+   // Get CValues, resolving a UValue to the other operand's type.
+   CValue falseVal =
+       emitToCValueInferringType({falseRawVal, falseExpr}, trueRawVal);

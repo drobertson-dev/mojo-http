@@ -1,0 +1,23 @@
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1203,6 +1203,9 @@
+       for (auto [result, image] :
+            llvm::zip(hotInvoke.getResults(), results.getResults()))
+         result.replaceAllUsesWith(image);
++      // Match lowerAwait: retrieve the completed child's results before
++      // releasing its frame. Hot-call canonicalization consumes the handle.
++      DestroyOp::create(builder, partiallyLoweredHotInvoke->getResult(0));
+       hotInvoke->erase();
+       SymbolConstantAttr callee =
+           cast<SymbolConstantAttr>(partiallyLoweredHotInvoke.getCallee());
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1538,6 +1538,8 @@
+    // CHECK-NEXT: [[PROMISE_SLOT:%.*]] = kgen.struct.gep [[CORO_WITH_PROMISE]][[[#PROMISE_IDX:]]]
+    // CHECK-NEXT: [[PROMISE_PTR:%.*]] = kgen.struct.gep [[PROMISE_SLOT]][0] : <struct<(index)>>
+    // CHECK-NEXT: [[PROMISE:%.*]] = pop.load [[PROMISE_PTR]] : !kgen.pointer<index>
++   // The completed child's frame is reclaimed after its result is loaded.
++   // CHECK-NEXT: pop.aligned_free [[CORO2]]
+ 
+    // Store results of child coro in this coro and return.
+    // CHECK-NEXT: [[MY_RESULT_SLOT:%.*]] = kgen.struct.gep %arg0[[[#PROMISE_IDX]]]

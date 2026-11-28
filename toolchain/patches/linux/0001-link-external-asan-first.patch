@@ -1,0 +1,20 @@
+diff --git a/Mojo/tools/mojo/Build/mojo-build.cpp b/Mojo/tools/mojo/Build/mojo-build.cpp
+--- a/Mojo/tools/mojo/Build/mojo-build.cpp
++++ b/Mojo/tools/mojo/Build/mojo-build.cpp
+@@ -806,7 +806,16 @@
+       if (options.sharedLibasan)
+         linkerArgs.emplace_back("-shared-libasan");
+     } else {
++#if defined(__linux__)
++      // ASAN must precede CompilerRT in the initial DSO list. Keep it even
++      // though the archive referencing it follows it on the command line.
++      // Preserve the caller's --as-needed state around this one library.
++      linkerArgs.insert(linkerArgs.begin() + 1,
++                        {"-Wl,--push-state,--no-as-needed",
++                         options.externalLibasan, "-Wl,--pop-state"});
++#else
+       linkerArgs.emplace_back(options.externalLibasan);
++#endif
+     }
+   }
+   if (options.sanitizers.has(Sanitizers::kThread))

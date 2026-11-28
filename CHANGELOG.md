@@ -1,0 +1,1232 @@
+# Changelog
+
+## 0.0.4 (2026-11-27)
+
+The first release built by the project's own toolchain (Mojo 1.2 with its
+46 patches), with middleware, signed sessions and rate limits, and handlers
+awaited without a task of their own.
+
+- **Names in the toolchain's checks:** `toolchain/fixtures/server-corpus/`
+  (the server sources the compiler is tested on), and the probe checks
+  named for what they check (`suspension-lifetime-probes.py`,
+  `argument-lifetime-probes.py`, `aggregate-lifetime-probes.py`,
+  `field-store-probes.py`, `server-ir.py`). The pinned toolchain is
+  unchanged.
+- **Packaging for release.**
+  - **Packaged builds compile from a neutral path**
+    (`scripts/stage-sources.sh`: a copy of the tracked sources at
+    `/tmp/mojo-http-src`). What the compiler builds holds the paths of
+    the files it was compiled from, so the wheel's server carried 37
+    paths of the checkout it was built in, a user's home directory with
+    them. `pixi run package-wheel` now fails if any file in the wheel
+    names the machine, and `pixi run package` if a `.mojoc` does.
+  - **`pixi run toolchain-install` needs no `gh`:** the pin has the
+    archive's address, and it is downloaded over HTTPS and held to the
+    pinned hash as before. Where an anonymous download is refused `gh`
+    fetches it. `MOJO_HTTP_TOOLCHAIN_URL` names a mirror.
+  - **The wheel:** project links, classifiers and keywords in its
+    metadata; a README that stands on its own on PyPI and says what the
+    wheel needs (Linux x86-64, glibc 2.35, a CPU with AVX2, a CPython
+    with a shared libpython); a launcher that says so on a CPU without
+    x86-64-v3 instead of letting the server stop on an instruction; the
+    wheel's check now installs and runs it on CPython 3.12 and 3.13 as
+    well as 3.14 and 3.14t, each of them uv's own (left to choose, uv
+    took the Python on the path, which on a runner was Pixi's, and the
+    check then rightly failed: the server had loaded Pixi's libraries).
+  - **`.github/workflows/release.yml`**, by hand only: builds and checks
+    the wheel on a runner, keeps it as an artifact, and with
+    `publish=true` from a tag uploads it to PyPI by trusted publishing
+    (no token stored; the PyPI project must name the workflow first).
+  - **Starlette's own middleware through the ASGI bridge** is now
+    checked by `pixi run asgi-check`: a FastAPI application with
+    SessionMiddleware, CORSMiddleware, GZipMiddleware,
+    TrustedHostMiddleware and a function middleware
+    (`tests/asgi/middleware_app.py`, 21 checks whose answers are
+    uvicorn's), and the CORS reference application of the API layer's
+    comparison, whose 27 answers must be Starlette's exactly.
+  - Stale statements corrected (SECURITY.md: the parsers are fuzzed, by
+    hand; docs/ARCHITECTURE.md and the upstream reports' table: the
+    patches are this project's toolchain's).
+- **Middleware: three limits closed.**
+  - **A handler that streams works under any middleware.** A synchronous
+    handler's `res.stream[producer]()` did nothing under an
+    `AsyncMiddleware`. Now the middleware's task sends the head and
+    awaits the producer, and `next.run()` returns when the body has been
+    sent; no task is made. The limit was this server's, not the
+    compiler's: the connection kept a thunk that spawned the producer,
+    from when the compiler could not call an async function through a
+    pointer. It keeps the producer itself now (`Conn.streamer`), which
+    the server spawns and a middleware awaits. Tested over HTTP/1.1 and
+    HTTP/2, with a 204 (no body, the producer does not run).
+  - **`before` and `call` may raise.** Under a plain application what
+    they raise is a 500; under an `Api` it is answered as a route's error
+    is, so `raise HTTPException(401, ...)` in a middleware is a 401 with
+    its detail and fields (`MiddlewareStack.on_error` is how an
+    application says which). Raised by `call` after `next.run()`, it
+    replaces the response while the head is not out. In FastAPI an
+    `HTTPException` raised in a middleware becomes a 500.
+  - **`Cors(allow_origin_regex=...)`**: the origins a pattern matches
+    whole, beside those listed, as Starlette's. The syntax is this
+    project's regex engine's (Rust's `regex` crate, as Pydantic uses for
+    `pattern=`): lookaround and backreferences are refused, and a pattern
+    that is refused matches no origin and says so when the middleware is
+    made (`regex_error()`). Ten more requests in the cors suite of `pixi
+    run api-check`, all matching Starlette 1.10. A program that uses
+    `Cors` is about 0.3 MB larger for the engine and its tables.
+  - **The regex engine has a package of its own,** `mojo_http.regex`
+    (it was `mojo_http/api/regex.mojo`): the API layer and the middleware
+    both use it. Its tables' file moved unchanged
+    (`tests/regex/manifest.json` has the same digest under the new path).
+- **Signed sessions** (`mojo_http.middleware.Sessions`, `session(req)`). A
+  few values kept for a browser between its requests, in a cookie signed
+  with HMAC-SHA-256: `get`, `set`, `pop`, `clear`. The cookie is this
+  project's own format (the values, when they were written, the
+  signature), `HttpOnly`, `SameSite=lax`, and sent only when the session
+  changed. A cookie that was altered, signed with another key or older
+  than `max_age` is no session; `fallback_keys` reads sessions signed with
+  earlier keys while the first key signs. At most 3,000 bytes of values
+  (`set` refuses more). SHA-256, HMAC and base64url are in Mojo
+  (`mojo_http/middleware/digest.mojo`, checked against FIPS 180-4's and
+  RFC 4231's vectors), so sessions link nothing: the TLS library is not
+  needed for them. The decoder takes one spelling of each value only, so
+  a signature cannot be written a second way (a test found the first
+  version taking a last character with its spare bits set).
+- **Rate limits** (`mojo_http.middleware.RateLimit`). So many requests a
+  client every so many seconds, evenly, with a burst after a pause (the
+  generic cell rate algorithm: no window edge to slip twice the rate
+  through); over that, a 429 with `Retry-After`. A client is its address
+  (an IPv6 address's /64), what a trusted proxy forwards, or a request
+  field's value. All the workers of a process share one table of atomics
+  (1 MiB by default, no locks): a test of four workers lets exactly the
+  allowance through, with more than one worker serving. Responses carry
+  `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`.
+- **Middleware** (`mojo_http/http/middleware.mojo`; `Api.add_middleware`,
+  `WithMiddleware` for any application; docs/API.md). A middleware is a
+  struct with any of three hooks, each with a default: `before(req, res)`
+  before the handler (False: it has answered, and the handler does not
+  run), `on_head(req, res)` once just before the response's head is sent,
+  and `after(req, info)` when the server is done with the request. One
+  that has to wait implements `AsyncMiddleware.call(req, res, next)` and
+  awaits `next.run()`; no task is made for it. They run in the order
+  added, the first one outermost (in Starlette the last one added is).
+  - **The server tells the application before a head is made**
+    (`App.on_head`, asked for with `App.head_hook`): once per response, on
+    HTTP/1.1, HTTP/2 and HTTP/3, for a buffered response and for one sent
+    in pieces, which is what lets a middleware add fields to a stream.
+    Not for a WebSocket's handshake. Applications that do not ask pay one
+    flag's test a response (the flag is the connection record's last
+    field, beside the one already written each request).
+  - **Hooks only cost what they do:** with no `AsyncMiddleware` among
+    them a synchronous handler stays synchronous. With one, its body is
+    read first, as the server would have.
+  - **What comes with it** (`mojo_http.middleware`): `Cors`, `TrustedHost`
+    and `HttpsRedirect`, with the arguments and answers of Starlette's
+    CORSMiddleware, TrustedHostMiddleware and HTTPSRedirectMiddleware
+    (compared with Starlette 1.10 in four new suites of `pixi run
+    api-check`, 45 requests, all matching); `RequestId` (an X-Request-Id on every response, the
+    request's own if it brought one; `request_id(req)` for handlers);
+    and `SecurityHeaders`.
+  - `Request.is_secure()` and `Response.has_header(name)` are new.
+  - Tested natively over HTTP/1.1 and HTTP/2
+    (`tests/http/test_middleware.mojo`, `test_middlewares.mojo`,
+    `tests/api/test_api_middleware.mojo`), with a WebSocket's whole
+    conversation under them (`tests/client/test_websocket.mojo`), over
+    HTTP/3 in `pixi run quic-check`, and under AddressSanitizer.
+- **One build, on the project's own toolchain** (2026-11-22). mojo-http is
+  now built by one compiler: Mojo 1.2 with this project's 46 patches
+  (`toolchain/`), pinned by `toolchain/dist.lock.json`. Modular's own
+  1.2.0, the default until now, no longer builds it: 0.0.3 is the last
+  release built with Modular's. Until now every fault of that compiler was worked around in
+  this code, held in mind by a lint and proved on two compilers; repaired
+  in the compiler, a fault needs none of that. What changed:
+  - **The compiler.** `mojo` in the pixi environment is
+    `toolchain/bin/mojo`, which runs the pinned toolchain that `pixi run
+    toolchain-install` unpacks (a 43 MiB archive from this repository's
+    release) and nothing else; without it, it says what to run. Modular's
+    compiler has left the environment. `pixi run -e stock probes-stock`
+    installs it apart, to show its faults (the reproductions behind the
+    patches and the reports upstream).
+  - **No seam.** `mojo_http_toolchain`, the package the two builds
+    differed in, is gone, with its stock half: an HTTP/1.1 connection's
+    task awaits its request's async handler, and `mojo_http.api` awaits
+    async routes, dependencies and cleanups where they are called (the two
+    entries below).
+  - **The lint has one rule.** Nine of its ten were faults of Modular's
+    compiler, each repaired in the toolchain (every probe gives the right
+    answer there, and all 16 crashers build). What is left is the
+    language's own rule, now named `last-use-address` (it was E5): the
+    address of a local taken where the local is last mentioned.
+    `tools/lint.mojo` went from 1,088 lines to 331; `--toolchain` is gone.
+  - **The `tail-scan` task is gone**, with its two IR scanners in `tools/`:
+    the toolchain's compiler emits neither shape they looked for (the
+    servers scan clean, and so do the three probes that were the scans'
+    own controls). The toolchain's validation keeps both scans.
+  - **One library package.** `mojo-http` (conda) is the library precompiled
+    by the toolchain, depending on `mojo-http-toolchain`, which brings the
+    compiler as `mojo-patched`; `mojo-http-patched` is that package's
+    earlier name. The ASGI wheel's server is built by the toolchain and
+    carries its runtime libraries; installing it is unchanged.
+  - **AddressSanitizer** builds need no setup of their own: `mojo` links
+    the locked compiler-rt for `--sanitize address` and tells the program
+    where it is, so `ASAN=1` on any check script, and `pixi run sanitize`,
+    are the same on every machine. (`toolchain/sanitizer.lock` is rewritten
+    in the lock format CI's pixi reads; the packages are the same ones.)
+  - **Platforms.** Linux x86-64 only, until the toolchain is built for
+    Linux ARM64 and macOS (`toolchain/README.md`). The Dockerfiles install
+    the toolchain from its archive in the build context.
+  - **CI** is one lane on the pinned toolchain (below).
+  - The environment's Python moved from 3.14.7 to 3.14.10 with the relock
+    (AWS-LC is unchanged at 5.12.0).
+- **The API layer awaits its async routes and dependencies: no task for
+  any of them.** Modular's 1.2.0 cannot await a function that raises, so
+  `mojo_http.api` ran an `AsyncRoute`'s `handle`, each `AsyncDependency`'s
+  or `AsyncResolver`'s `resolve` and each async cleanup as a task of its
+  own, joined. They are now awaited where they are called, in the
+  request's own task: an async route with an async dependency spawns
+  nothing (`tests/api/test_api_tasks.mojo` counts). Measured before and
+  after on the toolchain (bench/README.md): with 16,000 requests in flight
+  on such a route, 170k to 207k requests a second (+22%), 15% less CPU a
+  request and 19% less memory; level at 64 connections, where a request is
+  mostly its two system calls. The application's and a router's own
+  dependencies, an override's replacement and a function-scope async
+  cleanup are awaited the same way: they were tasks too, started through
+  tables of spawning functions, since Modular's compiler cannot call an
+  async function through a value (not measured apart). What is still a
+  task is so by design: request-scope cleanups that wait run after the
+  response, in one task the server supervises, so that a client leaving
+  does not cancel them.
+- **A connection awaits its async handler.** An HTTP/1.1 connection's own
+  task awaits its request's async handler instead of spawning a task for
+  it (`tests/http/test_handler_tasks.mojo` counts: five pipelined requests,
+  no task), and a client that leaves still cancels the handler (a guard on
+  the socket, `guard_on_hangup`). HttpArena's `async` shape (10 ms delays,
+  16,000 connections) on this machine: +3.6% requests a second and -3.8%
+  CPU a request over six alternating rounds. HTTP/2 and HTTP/3 streams
+  and WebSockets keep a task each.
+- **A client that leaves a TLS connection by a close_notify cancels its
+  handler again.** Over TLS a client that leaves sends a record, and may
+  keep its side of the connection open: the socket shows bytes, not an
+  end. While a handler ran as a task of its own the connection read them
+  and saw the close_notify; with the handler in the connection's own task
+  nothing was reading, and the socket's guard took any bytes for a further
+  request, so the handler ran on to its end (contract case A22; the
+  toolchain's build had this gap from its first day, behind a comment, and
+  the ASGI checks had never been run on it). The guard of a TLS connection
+  now asks the connection's transport what came (`guard_with_check`,
+  runtime/io.mojo: nothing to tell yet, a further request's bytes, or the
+  client leaving), on epoll and on io_uring. Found by `pixi run asgi-check`
+  the first time it ran on this build. `tests/tls/test_departure.mojo`
+  holds it in the ordinary suite, with the TLS client session driven by
+  hand (it gained `tls_close_notify`): 192 ms to notice; without the fix
+  the handler is still waiting three seconds later.
+- **The socket's guard is for the connection's task, whichever task read
+  the last of the body.** It was set for the task running at that moment,
+  which with the reverse proxy to an HTTP/2 upstream is the proxy's own
+  task, carrying the body up: a client that then left cancelled nothing,
+  and the upstream's handler ran on. (The same gap as the one above: in
+  the toolchain's build since its first day, on no path a test took.)
+  Found by an independent review of this change, by reading;
+  `tests/http/test_upstream_h2.mojo` has the case, which fails without the
+  fix.
+- **An encrypted private key is refused without asking for its
+  passphrase.** `PrivateKey` gave the TLS library neither a passphrase nor
+  a callback, and the library then asks for one itself: `Enter PEM pass
+  phrase:` on the terminal, or a read of standard input, which waits for
+  as long as that stays open. A server given an encrypted key from a
+  shell, or with a pipe for its input, sat there instead of failing. The
+  loader now gives the empty passphrase outright, which opens no encrypted
+  key, and says in the error that the key is encrypted and how to decrypt
+  it. Found when a full test run happened to have a pipe for its input and
+  one test waited 159 seconds at the prompt; with an empty input, as every
+  run before had, the read ends at once and the test passed. The new test
+  gives the loader a pipe nobody writes to and requires the refusal at
+  once: without the fix it fails every time.
+- **A rearmed notice could lose a post: fixed.** A notice that its waiter
+  rearms for each next post (`rearm_notice`: the ASGI bridge's streams, the
+  hub's subscriptions) rests on two sides that each write one thing and
+  read the other's: the waiter makes the notice idle, then reads what the
+  posts signal; a poster writes what it signals, then reads the notice's
+  state. One of them must see the other's write, and a processor does not
+  give that for an ordinary write followed by a read, on x86-64 either: the
+  write waits in the store buffer while the read goes ahead. Both could
+  read the old values, the poster taking the notice for still posted and
+  the waiter the news for not there yet, and the waiter then waited for a
+  post that had been made: until the next one, or for ever after the last.
+  Measured with a counter as the news, as the test has it: about one burst
+  of two posts in a thousand, on sixteen CPUs as on two. `rearm_notice`
+  and `post_notice` now each put a full barrier (`fence`) between their
+  write and their read, and no post is lost in 400,000. The library's own
+  users were not exposed: the hub and the ASGI bridge keep their news
+  under a lock taken on both sides, which orders the two by itself, and
+  the bridge's requests for the next piece of a body are made only after
+  Python has taken the piece before, which the waiter delivered after
+  rearming. What could lose a post was a waiter reading an atomic or a
+  plain field, as the notice's documentation allowed. Found by the first
+  CI run: the existing test hangs only when the lost post is its last,
+  which happened in one run in 400 on the two-CPU runner and, at most,
+  once in 3,700 here. The new test
+  (`test_rearmed_notice_is_told_of_every_burst`) fails every time without
+  the barrier.
+- **A miscompiling compiler pass: fixed in the toolchain.** Mojo 1.2.0 turns a loop that counts into
+  a counted loop that tests first (`raise-for-loops`), without checking
+  that the loop means the same afterwards. Three results are silently
+  wrong. A `while True:` that does something and then leaves by
+  `if tries > 3: break` does that something one time fewer than written
+  (four sends for five). An iterator of one's own that stops on `==`, as
+  the standard range does, is cut short when its end is below zero or its
+  step passes the end. And the `else` clause of a `for` over `range(n)`
+  never runs what it does: the search loop that misses appends nothing.
+  Three shapes don't build: that exit test inside another `if`; under
+  `--sanitize address`, a `while len(xs) > 0:` around `xs.pop(i)` (upstream
+  report 10, open since 0.0.1); and a counting loop whose step is a
+  constant zero, which crashes the compiler. Upstream report 11 has the
+  one cause. Patch 0035 of the patched toolchain makes the pass convert a
+  loop only when the conversion is exact, and
+  corrects two faults in what later passes did with a counted loop (the
+  pass count when the test and the step disagree, and unrolling by a
+  factor against an inclusive bound). On the stock release the lint
+  reports the three silent shapes (E7, E8 and E9; envelope rules 14 to
+  16), and probes p23 to p26 and crasher c16 show each shape on either
+  toolchain. Nothing here had any of them: all 131 programs of this
+  repository (tests, examples, benchmarks, tools) were compiled with the
+  pass as released and as fixed, and both convert the same 30,518 loops;
+  and no `for` in the repository has an `else`. Three more patches
+  followed the same day. Patch 0036 lets the pass count a loop whatever
+  stands on its way out (work that reads the loop's values, a `try`, the
+  `else` clause of a `for`): the loops 0035 could only leave alone. Patch
+  0037 lets it count a loop whose test is `<=` or `>=` (`while i <= n:`,
+  `while i >= 0:`), which neither Mojo 1.2.0 nor upstream's main counts:
+  with both, these programs have 32,213 counted loops where the released
+  pass makes 30,518, none fewer in any function. Patch 0038 repairs what
+  0035 by itself got wrong: a `return` that a counted loop takes on its
+  first pass (`if done: return 5` with `done` known) was dropped at `-O1`
+  and above, because three later passes mishandle a counted loop that ends
+  that way and 0035 made such loops reachable. An independent review found
+  it with a differential fuzzer of the compiler's IR, now kept with the
+  toolchain. A second review, of 0036 to 0038, found a fourth pass with the
+  same fault (a variable set in such a loop could come out with another
+  variable's value, or the compiler stopped on an assertion): patch 0039,
+  probe p30. It also found that 0037 had the compiler remove an empty
+  `while i <= n:` that never ends when `n` is the largest `Int`, as the
+  stock compiler already removes `while i < n: i += 2`: patch 0040 removes
+  an empty loop only when it is sure to end. No build with patches 1 to 35
+  or 1 to 38 only was used for a release. Upstream reworked the raise pass
+  after 1.2.0: the nightly of 2026-11-21 has the three silent shapes right
+  and still crashes on the zero step.
+- **Three faults of the stock optimizer, found by that second review**
+  (upstream report 12; the SCCP pass, which follows a function with the
+  values it knows). An `if` that leaves under a condition it knows (`if k
+  == 0: break`, `k` having started at 0) inside an arm of an `if`/`elif`
+  chain, an `except` block, the `else` of a `try` or a `comptime if` makes
+  it drop the code after that arm or block as dead: the function gives one
+  pass's answer for every input (envelope rule 17, probe p27); so does an
+  `if`/`else` there that breaks on one side and continues on the other,
+  whatever it tests, in a loop short enough for the optimizer to follow to
+  its end. An inlined counted loop whose passes set a variable to one
+  value and one of which returns gives that value also when the loop makes
+  no pass (rule 18, probe p28). And a variable set just before such a
+  `return` fails the build more often than not, each time with a different
+  crash or error (rule 19, probe p29). All three are silent or misleading
+  on Mojo 1.2.0 at the default optimization level and right at `-O0`; the
+  nightly of 2026-11-21 has the first and the third right and still gets
+  the loop that makes no pass wrong, in functions that are not inlined
+  too. Patches 0041, 0044 and 0042 fix them, and 0043 and 0045 two holes
+  beside them. The lint reports the first (E10: both shapes, taking
+  for known a local that starts as a literal and is given only literals
+  and arithmetic on such locals before the test). Its one report in this
+  repository, a brace counter in the schema code that the optimizer does
+  not in fact know, now leaves after its chain. All 131 programs of this
+  repository were compiled on the patched toolchain before and after the
+  fixes and every one comes out the same, so nothing here had them.
+- **Upstream's own tests run against the patched toolchain.** The compiler
+  source carries its lit suites; 903 of them (the IR tests of every pass,
+  the integration programs, the parser's, the documentation generator's)
+  now run in the toolchain's validation, with the two reviews' fuzzers (of
+  the IR, and of generated Mojo programs at `-O0` against `-O1` and
+  `-O3`). Three integration tests expected a marker the toolchain's patch
+  0020 had removed and were corrected (patch 0046). The toolchain has 46
+  patches and is validated as
+  `bootstrap-linux-64-20261122T030535536177Z`; every test of this
+  repository passes on it.
+- **The patched toolchain's recipe lives in this repository**
+  (`toolchain/`, `pixi run toolchain-setup`; `toolchain/README.md`): the 46
+  patches, the lock that pins them, the build and freeze steps and every
+  check that validates the result. The application gate is this project's
+  suite on the frozen build (every test with both seams, every probe and
+  crasher, and, new, every test under AddressSanitizer on the patched
+  compiler), and the IR scans read this project's servers. A frozen set of
+  server sources (an async runtime, TCP, HTTP/1.1 and application layers,
+  and the 54 tests of them that run as plain programs) is kept as compiler
+  test input (`toolchain/fixtures/server-corpus/`, 161 files): it is
+  written in the style only the patched compiler builds. `pixi run
+  test-candidate` now uses the toolchain this checkout selected. Validated
+  as `bootstrap-linux-64-20261122T064526729514Z`. (Upstream's 903 tests:
+  Bazel runs a test again when the compiler or the test changes and keeps
+  its result otherwise, and the check now says how many ran; for this
+  unchanged compiler all 903 results were the ones from the run that
+  followed the last patch.)
+- **The patched toolchain installs by unpacking an archive**
+  (`pixi run toolchain-pack`, `pixi run toolchain-install`;
+  `toolchain/dist.py`, `toolchain/README.md`). Building it takes Bazel, a
+  C++ toolchain and most of an hour; using it now takes a 43 MiB
+  `tar.xz` and no build. The archive holds the validated compiler, its
+  three runtime libraries and its standard library, laid out so that
+  `bin/mojo` finds the rest from where it is: unpack it anywhere, move it,
+  mount it read-only, link to it. The launcher keeps another Mojo
+  installation's settings out (an activated pixi environment sets
+  `MODULAR_HOME`), turns telemetry and crash reporting off, since this is
+  not Modular's build, and keeps the compiler's cache with the user's other
+  caches, so nothing ever writes in the directory. Nothing is rebuilt to
+  make the archive. The binaries lose their debug sections, which are four
+  fifths of the download, and the packer shows that this changes nothing
+  that is used: every segment the system loads has the validated file's
+  bytes, with the same program headers and entry point, and every section
+  a linker reads is the same in name, place, size and contents (the
+  comparison is first shown to refuse four copies with one change each).
+  The manifest inside records the check, the recipe, each patch's hash and
+  the validated build it came from, and Modular's license and notices go
+  with it. The same selection packs to the same bytes.
+  `toolchain/dist.lock.json` pins the archive for a platform by SHA-256;
+  `toolchain-install` installs only that one, after checking and trying it
+  aside; an unpacked toolchain is checked strictly (the listed files, their
+  bytes and permissions, and nothing else there); and `pixi run
+  test-candidate` uses it on a machine that has built no toolchain of its
+  own (`MOJO_HTTP_TOOLCHAIN=` names one elsewhere), failing with the reason
+  for any that is not the pinned one. Checked three ways:
+  packing and installing build and run programs from an empty environment,
+  among them a probe the released compiler gets wrong; the archive was used
+  in stock containers of Ubuntu 22.04 and 24.04, Debian 12 and Fedora 45
+  with only `gcc` and `xz` added (`toolchain/checks/archive-containers.py`),
+  and refused to start, as it must, on Rocky Linux 9, whose libraries are
+  older than it needs (glibc 2.35, GCC 12's libstdc++); and this
+  repository's whole suite, probes and crashers pass on the unpacked
+  archive. linux-64 only so far.
+- **CI runs again, sparingly** (`.github/workflows/ci.yml`; it had been
+  manual-only since 2026-11-09).
+  Every job fetches the pinned toolchain from its release. A push to main
+  or a pull request starts one short job: repository hygiene, the lint,
+  the generated tables. Once a week, and only when main is not where the
+  last weekly run found it: the toolchain's files, the tests, the probes
+  and crashers and the FastAPI comparison, and the tests under
+  AddressSanitizer. A pull request runs the tests; a run by hand does,
+  with AddressSanitizer if asked. The test jobs keep the logs of a failure
+  for a week.
+- **Conda packages, and the toolchain one command away.** `pixi run
+  toolchain-install` downloads the pinned archive of the toolchain when it
+  is not on disk: the pin (`toolchain/dist.lock.json`) names the release of
+  this repository that holds it, and what comes down is held to the pinned
+  SHA-256 like any archive. So a fresh checkout has its compiler in a
+  minute, and so has CI. `pixi run package-conda` builds two conda packages
+  into `build/conda` and tests each, uploading nothing:
+  `mojo-http-toolchain`, the archive's tree unchanged under
+  `opt/mojo-http-toolchain` with the command `mojo-patched` (its test holds
+  the installed files to the archive's own list), and `mojo-http`, the
+  library precompiled by that compiler, in the toolchain's own `lib/mojo`,
+  depending on exactly that toolchain, with `mojo-http-lint`. A new project
+  needs one line, `pixi add mojo-http`, and then builds with `mojo-patched`
+  and no include path; the toolchain can share an environment with
+  Modular's release. `pixi run package` is the same library build without
+  conda. The toolchain's version is `1.2.0.1`: Mojo's, and a revision that
+  goes up with each recipe pinned.
+- **The struct-fields build failure has its reduction** (envelope rule 12
+  without `raises`): crasher c15, from the generated gRPC handler written
+  with its request in the coroutine's frame. The patched toolchain already
+  builds it, and the handler written that way serves the Kitchen checks
+  there; on the stock release the generator keeps its heap records.
+- **`mojo_http.testing.TestClient`:** FastAPI's `TestClient` for any
+  application (a `Router`, an `Api`, your own `App`): called from ordinary
+  synchronous tests, it runs the application on a server of its own in the
+  test process and sends real HTTP/1.1 through it, keeping cookies and
+  following redirects.
+- **One copy of the client connections' transport.** Redis, PostgreSQL,
+  the reverse proxy's upstreams and the HTTP/2 client each had their own
+  copy of the code below their protocol (the name lookup, each address
+  tried, TLS, reading and writing), most of it word for word: now
+  `mojo_http/client/link.mojo`, which each calls and none repeats. No
+  change in behaviour; about 300 fewer lines.
+
+## 0.0.3 (2026-11-21)
+
+Fixes from two reviews of 0.0.2: four findings in 0.0.2's own fixes, and
+a race between servers on one Unix socket path.
+
+- **A runtime's end** gives every unfinished task a turn to return, however
+  many there are (0.0.2 shared 4,096 resumes between them), and a worker
+  stops its leftover tasks on its own thread before the thread ends (they
+  were stopped later, on the thread that freed the group).
+- **Generated protobuf bindings:** a field named like the `oneof` reset
+  helper 0.0.2 added (`_reset_<oneof>`) made bindings that don't build. The
+  helper takes a free name.
+- **`probes/run.sh` and the candidate lane** fail on a probe that doesn't
+  build or run, and on a crasher that builds and then fails; the two probes
+  the stock compiler doesn't run say so in their files.
+- **Unix-domain listeners: a race between servers on one path.** Each
+  checked that nobody listened, then removed the socket file and bound: two
+  starting at once on a stale file could both "win" (eight at once did in
+  344 of 400 rounds), one of them listening where nobody could reach it,
+  and a server bound but not yet listening could lose its file to a second.
+  The path is now held by an `flock` on `PATH.lock` from before the bind to
+  the stop (as PostgreSQL does beside its socket). And a stop removes the
+  socket file only if it is still the one it made.
+
+## 0.0.2 (2026-11-20)
+
+Fixes from an independent review of 0.0.1 (nine findings, each with a test
+that fails on 0.0.1).
+
+- **A Unix listener no longer removes an ordinary file at its path.** Only a
+  socket that refuses a connection (a server that stopped without removing
+  it) is replaced; anything else there is an error and is left as it was.
+- **A runtime that ends with tasks unfinished stops them first** (a stalled
+  run, a failed poll, a host that stopped driving): they are cancelled and
+  resumed so that what they hold is destroyed, where their frames were
+  freed as they stood. A task has to return when it is cancelled, as at a
+  stop.
+- **HTTP/2 client:** `h2_pool_close` no longer frees the pool, so a request
+  on it afterwards fails with `ERR_CLOSED` as documented, where it could
+  read freed memory. `h2_pool_release` lets go of the pool, once for each
+  `h2_pool_new` (a change for callers of the low-level client: release what
+  you close).
+- **The worker's clock (x86-64 Linux, TSC):** two readings more than nine
+  minutes apart overflowed the rate's arithmetic; a worker with no rate yet
+  took the result, and its timers ran slow until the next look. Readings
+  that far apart now give no rate.
+- **A group of upstreams** sent every request of a two-member group to the
+  same member when requests came one after another. They take turns.
+- **Channels:** a receive given up at its deadline, or cancelled, left an
+  entry behind until the next send; a task polling a quiet channel grew
+  the list by one each time.
+- **Generated protobuf bindings:** a message-valued `oneof` member met
+  again after another member was set is read on its own, as protobuf's
+  readers do, not merged with what it held before.
+- **`start_tls` and `start_driven_tls`** free their TLS configurations when
+  the start fails (an address in use, a setting refused).
+- **The candidate-compiler lane** (`pixi run test-candidate`) ends with
+  PASSED, FAILED or SKIPPED; a candidate that can't build was reported as
+  skipped with success. A crasher probe that builds is run, and its output
+  checked.
+
+## 0.0.1 (2026-11-19)
+
+The first release. It runs on the stock Mojo 1.2.0 release, and is
+tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
+
+**Runtime**
+- Worker-local executors on native threads.
+- Tasks with join, yield and cooperative cancellation.
+- Timers and bounded channels.
+- Messages between workers (`Hub`): a task subscribes to topics and reads
+  its bounded `Mailbox`; `publish`, from any worker or thread, reaches
+  every subscriber without waiting. A full mailbox drops its oldest
+  message and counts it.
+- Nonblocking TCP over kqueue (macOS) and epoll (Linux).
+- io_uring for a server's connections on Linux (5.19 or later; epoll
+  where it's refused): one system call per turn of a worker's loop instead
+  of two per request, with multishot receives, write-behind sends and a
+  lingering close for bytes still going. On by default
+  (`ServerConfig.io_uring`, `MOJO_HTTP_IO_URING=0` to turn it off). On a
+  32-core x86-64 box under HttpArena's driver: baseline +9%, WebSocket
+  echo +6 to 9%, pipelined +4%, connection churn (limited-conn) -2%.
+  A connection's output (8 KiB or more) is handed to the send queue whole,
+  swapped for the queue's empty storage, rather than copied into it:
+  json-h2c +6 to 13%. What a turn of a worker's tasks queues for a
+  connection goes to the kernel as one send, from one buffer taken at the
+  batch's size: a TLS batch, sealed record by record, had gone as its first
+  record and then the rest, the rest in a queue that doubled and copied as
+  it grew. static-h2 +19% at 1,024 connections and +28% at 256. A turn
+  stops for the kernel once a megabyte is queued for sending, so its buffers
+  are back in the pool, and still in the cache, for the tasks that follow:
+  json-h2c +15% at 4,096 connections in half the memory (759 to 384 MiB)
+  and +6 to 8% at 1,024.
+- A connection holds buffers only while it has bytes in them, borrowing from a
+  per-worker pool by size; its response's when the response starts, so an async
+  handler's wait holds none (async at 32,000 connections: 701 to 566 MiB), and its
+  input's at the size of what io_uring has received, so a request held in its handler
+  keeps about 1 KiB rather than 4 (566 to 455 MiB). Memory per idle connection: HTTP/1.1 15.7 to 4.2 KiB,
+  TLS 42 to 9, HTTP/2 72 to 23, over TLS 104 to 29. Under HttpArena's load, baseline
+  278 to 132 MiB, json-tls 758 to 303. The io_uring receive ring starts small and
+  grows when it runs out. A response's body buffer starts at the size of the worker's
+  last one, and its output buffer at the response's own: starting at 256 bytes, each
+  was doubled and copied up to size for every response. json-comp +5 to 7% and
+  265 to 155 MiB, fortunes 252 to 161 MiB. A connection's record and its I/O source
+  are laid out by use, flags together: 1,296 bytes for the two, down to 1,192.
+- Copies of more than 16 bytes go to the C library's `memcpy` (`copy_bytes`): the
+  standard `unsafe_memcpy` moves 32 bytes a step and then finishes a byte at a time,
+  26 trips round a loop for 26 bytes. static-h2 +8 to 10%, json-h2c +2 to 3%,
+  pipelined +1%, and 7 to 13% fewer instructions of our own on HTTP/1.1.
+- A task's memory is asked for before its turn: the executor looks a few places back
+  in its ready queue and prefetches each task's record, its frame and the connection it
+  works on, so a worker with thousands of connections doesn't wait out a cache miss at
+  every step into a cold one. async (32,000 connections) +6%, WebSocket echo at 16,384
+  +3.6%; nothing changes with few connections.
+- With a worker for each CPU the process may use, each stays on its own, on Linux
+  (`ServerConfig.pin_workers`, on by default). At 1M req/s under HttpArena's driver,
+  p99 latency 398 to 140 us.
+- A settings file: `ServerConfig.load("mojo-http.toml")`, a line for each field to change
+  and the defaults for the rest. A name it doesn't know stops the server starting.
+  `docs/DEPLOYING.md` has what's worth changing and what it costs.
+- `ServerConfig.date_header`, on by default, for a server behind a proxy that adds its own.
+- A lingering send's deadline wakes a quiet worker, and a backlog of QUIC datagrams
+  no longer keeps a worker from its other tasks.
+- IPv4 and IPv6 (`::` takes both families). The peer's address of
+  either family reaches `Request.peer_host`, the access log, the proxy
+  trust lists (`fd00::/8`) and the ASGI `client`.
+- Unix-domain sockets: a host of `unix:/absolute/path` (`--uds` in the
+  launcher), shared by the workers and, through the supervisor, by the
+  processes.
+
+**HTTP/1.1**
+- Strict request parsing (heads, bodies and chunked framing), with bounded
+  heads, bodies and connection counts.
+- Request targets in RFC 9112's forms, with ASCII paths and queries:
+  anything else percent-encoded, as uvicorn and Node require (HTTP/2's
+  `:path` too). An absolute-form target's path is the part after the
+  authority, or `/`.
+- Field values as bytes: obs-text kept (`Request.header_bytes`; the text
+  views are empty unless UTF-8), other control bytes and DEL refused both
+  ways; `Response.header_bytes` sends bytes (the ASGI bridge's
+  `asgi.header_bytes`).
+- Keep-alive, and pipelined responses coalesced into one write.
+- Token, path and host bytes classified by one table: with the timer heap compacted in
+  place, baseline 6 to 8% fewer instructions a request, +0.9%.
+- The request parser takes a third to two fifths fewer instructions (a GET with one
+  field: 1,224 to 747 on an M1): its scans are small functions of their own, where
+  inlined into the connection's step their counters lived in memory; the head's end is
+  found without stopping at each line; a target with no escape is judged as it's
+  passed; the framing fields' names, and `Connection`'s one option, are compared a
+  word at a time. pipelined +1 to 4%, baseline 11% fewer instructions of our own.
+- A large piece of a response (`Response.send` of 2 KiB or more,
+  unchunked; a cached file's bytes) goes out from where it is, after the
+  head, rather than through a copy: over TLS and io_uring its records are
+  sealed straight from the caller's memory.
+- `100-continue`, streamed responses, and lingering close.
+- Idle, request, write, body-idle and body-deadline timeouts.
+
+**HTTP/2**
+- ALPN `h2` and cleartext prior knowledge.
+- The extended CONNECT (RFC 8441), offered in every connection's SETTINGS,
+  for WebSockets.
+- HPACK with response fields indexed in the dynamic table.
+- Flow control and streamed responses.
+- A connection's stream slots start at 16 and double as streams open, and a read asks
+  for what io_uring has received: json-h2c's memory -13 to -25%.
+- Abuse limits and a GOAWAY drain.
+- h2spec: 146 of 146 cases over TLS.
+- Response trailers (`Response.trailer`), on HTTP/2 and HTTP/3 and in
+  HTTP/1.1's last chunk.
+
+**HTTP/3 and QUIC**
+- QUIC (RFC 9000, 9001, 9002) in Mojo on AWS-LC's primitives: packet
+  protection, the TLS 1.3 handshake without records, loss recovery and
+  NewReno, flow control, a UDP socket and endpoint per worker.
+- A client that moves keeps its connection (RFC 9000 9), whether a NAT rebound it or it
+  chose to: path validation, an amplification limit on the new address, and going back
+  to the last one proven. Several workers share a port and the kernel still finds the
+  right one, routing each packet by its connection ID (a small classic BPF program, no
+  privileges). Also Version Negotiation, several connection IDs a connection (the client's
+  and ours), and stateless reset.
+- ECN (RFC 9000 13.4), on Linux: marks counted and reported, ours sent ECT(0) once they're
+  shown to get through, and reports of CE treated as congestion.
+- QUIC v2 (RFC 9369), chosen for a client that would rather have it than v1 (RFC 9368:
+  the order of its versions).
+- HTTP/3 (RFC 9114) with QPACK (RFC 9204, no dynamic table) for the same
+  `App`s: synchronous and async handlers, streamed bodies both ways,
+  `Static` and `Compress`. `ServerConfig.h3` with `start_tls` (off by
+  default).
+- The extended CONNECT (RFC 9220) for WebSockets, as over HTTP/2.
+- A graceful drain (GOAWAY, H3_REQUEST_REJECTED for streams after it),
+  key updates both ways, and Alt-Svc on each TCP connection's first
+  response.
+- Address validation (`ServerConfig.h3_retry`, off by default): a
+  stateless Retry before a new client's handshake, and NEW_TOKEN tokens
+  that let a returning client skip it.
+- Path MTU discovery: datagrams start at 1350 bytes and grow to 1472
+  (1452 over IPv6) once a probe gets through, by a binary search where
+  the path carries less.
+- Files sent without copies: a cached file's bytes are referenced from
+  the send buffers until acknowledged; an uncached file is read straight
+  into the stream. No allocation a request in steady state.
+- Checked against aioquic (`pixi run quic-check`, plain and under ASAN);
+  the packet protection against RFC 9001's sample packets byte for byte;
+  datagrams and HTTP/3 streams fuzzed against an ASAN server
+  (`pixi run net-fuzz`), which found a worker crash on a QPACK failure,
+  fixed.
+- QPACK's static table indexed by name length and name: baseline-h3 23% fewer
+  instructions a request.
+- A connection's streams found through a list of their IDs, retired in one pass, and
+  looked through for MAX_STREAM_DATA and RESET_STREAM only when one is owed:
+  baseline-h3 +4 to 5%, static-h3 +6 to 10%, 16 to 18% fewer instructions a request.
+- Run through the QUIC Interop Runner against quic-go, ngtcp2, quiche, neqo,
+  picoquic and aioquic, which found three faults, fixed: a timeout probe during the
+  handshake was a PING where the lost flight should go again (handshakes under 30%
+  loss outlasted quic-go's five seconds); 1-RTT packets were read and acknowledged
+  before the client's Finished, so a client whose Finished was lost could take the
+  handshake as confirmed and never send it again (RFC 9001 5.7, 4.1.2); and v2 was
+  chosen for clients that list v1 first. Under heavy loss a handshake also recovers
+  sooner: a probe carries the flight in two datagrams, and a client's packet that shows
+  it is still waiting brings the flight again at once, twice at most (RFC 9002 6.2.3,
+  6.2.4); and a probe after the handshake carries the stream data still unacknowledged
+  (the oldest two packets'), not a PING alone, so a lost response goes again at each
+  timeout. 1-RTT packets that come before the client's Finished are kept, unread and
+  unacknowledged, and read once it comes.
+- A request its client cancels with STOP_SENDING (one already sent whole)
+  stops its async handler, as a reset of the client's side does.
+- gRPC over HTTP/3 (deadlines, streams both ways, cancellation) and
+  WebSockets through the reverse proxy from an HTTP/3 client are checked
+  with aioquic (`pixi run h3-grpc-ws-check`).
+
+**gRPC**
+- Unary calls over HTTP/2 (`mojo_http.grpc`): `GrpcCall` on a route per
+  method, `grpc-status` in the trailers, Trailers-Only errors, and
+  Protocol Buffers' wire format (`ProtoReader`, `ProtoWriter`) without
+  generated code. Checked with grpcio over h2c and TLS.
+- Streaming calls (`GrpcStream`: server, client and bidirectional),
+  `grpc-timeout` deadlines, compressed requests (gzip, deflate) and
+  replies (as the request came, or as the handler asks).
+- A call's deadline is kept by the server: when it passes, an async
+  handler's call is answered DEADLINE_EXCEEDED there and then and its
+  task cancelled; until then the request's context carries the deadline.
+- Bindings from a `.proto` file (`tools/proto_to_mojo.py`, proto3): a
+  struct per message with every kind of field (presence, `oneof`, maps,
+  packed fields, unknown fields kept), and a trait per service whose
+  methods the generated handlers call. Checked against the Python that
+  protoc generates from the same file.
+- A client (`GrpcChannel`): unary calls and streams either way or both,
+  metadata, deadlines sent and kept, statuses as failures, a dropped
+  call cancelled, messages gzip- or deflate-coded either way. The generator makes a service's client too (unary
+  methods typed by its messages). Checked against this server and
+  grpcio's.
+- A reply's HEADERS carry the status, the date and the content type; no
+  content-length (a response with trailers ends where its stream does, on
+  HTTP/2 and HTTP/3), and `grpc-accept-encoding` only for a client whose
+  request mentions a coding, as gRPC's own clients' do. A load generator's
+  cores are the limit on unary calls, and each field is something it parses:
+  unary-grpc +1 to 2.5%, over TLS +2.5 to 3.6% under HttpArena's h2load.
+
+**PostgreSQL**
+- A client in Mojo (`mojo_http.pg`): protocol 3.0, trust, cleartext, md5
+  and SCRAM-SHA-256 authentication, statements prepared once per
+  connection, queries pipelined over worker-local pools, deadlines and
+  cancellation. Checked against postgres:18 (`pixi run pg-check`).
+- Transactions of several statements (`Batch`, `Postgres.transaction`),
+  pipelined under one Sync: all commit, or none.
+- LISTEN/NOTIFY: `listen` (a `Listener` with its own connection, awaited
+  notification by notification, listening again after a lost connection)
+  and `notify`.
+- TLS as libpq's `sslmode`, client certificates included.
+- Interactive transactions (`Postgres.begin`, `Transaction`): a connection
+  set aside from BEGIN to COMMIT or ROLLBACK, so a statement can depend on
+  what an earlier one returned; rolled back when dropped, cancelled or
+  left by its client, with the connection given back to the pool.
+
+**Redis**
+- A client in Mojo (`mojo_http.redis`): RESP2, AUTH and SELECT, commands
+  pipelined over worker-local pools, fire-and-forget `send`, deadlines,
+  TLS (`rediss://`). Checked against redis:7 (`pixi run redis-check`).
+- Pub/sub: `subscribe`, `psubscribe` (a `Subscription` with its own
+  connection, awaited message by message, subscribing again after a lost
+  connection) and `publish`.
+- Transactions: `redis.multi()`, `add`, and `exec`, which sends `MULTI`,
+  the commands and `EXEC` as one piece; `watch` for optimistic locking, on
+  a connection set aside for the transaction, with `ERR_REDIS_CHANGED`
+  when a watched key changed and nothing ran.
+- `mojo_http.cache.MemoryCache`: a process-wide cache with a time to
+  live, shared by every worker.
+
+**Templates**
+- `mojo_http.template`: HTML rendered on the server from templates in
+  Vue's syntax (`{{ }}`, `v-if`, `v-for`, `:attr`, `v-html`, `v-text`,
+  `v-pre`), over a Mojo struct read by reflection. Every name is checked
+  when the template loads, with its line and column; rendering runs over
+  the data in place, escaping by default ([guide](docs/TEMPLATES.md)).
+  `TextRef` fields write text the data doesn't own (a database row's, in
+  its result), with no `String` made and freed per value: HttpArena's
+  fortunes +41% on the 32-core box.
+
+**Reverse proxy**
+- `Upstream`: requests forwarded from a handler to an HTTP/1.1 server over
+  worker-local pools of pipelined connections, hop-by-hop fields dropped,
+  `X-Forwarded-*` added, idempotent requests retried once on a lost
+  connection, 502 and 504; `https://` upstreams over TLS.
+- `Upstreams`: a group of upstreams, each request to the least busy one
+  that's up, the next if it can't be reached (down for 5 s).
+- A client that goes away while its request is with the upstream closes
+  that connection, when the request has it to itself, so the upstream's
+  handler is told (a transaction it holds open is rolled back).
+- Bodies passed on as they come: a response longer than `stream_over_bytes`
+  (1 MiB), an event stream, or a body with no length that pauses part
+  way goes to the client a piece at a time; so does a request body that
+  is long or has no length, to the upstream. Only the piece in hand is
+  held, the slower side sets the pace, and either side leaving ends the
+  other. Short bodies still go whole, over the pipelined pool.
+- WebSockets through it, by their messages, so a client's over HTTP/1.1,
+  HTTP/2 or HTTP/3 reaches an HTTP/1.1 upstream alike: the subprotocol
+  the upstream chose, closes crossing with their code and reason, either
+  side's vanishing closing the other. The Autobahn testsuite passes
+  through it.
+- HTTP/2 upstreams (`Upstream(url, http2=True)`), and so gRPC through the
+  proxy: each request is a stream to the upstream, its body going up
+  while its response comes back, neither waiting for the other, and the
+  response's trailers passed on as trailers. Unary and streaming calls,
+  metadata, deadlines and cancellations pass as they are; a client that
+  leaves resets its stream. The response's head is due by the deadline
+  given, or 30 s after the request's body has gone, and a response with
+  nothing to say is waited for while its request is still going up.
+  Checked with grpcio's client against this
+  project's gRPC server and grpcio's own (`pixi run grpc-proxy-check`).
+
+**HTTP/2, client side**
+- `mojo_http.client.h2`: connections to an origin that each carry many
+  requests (prior knowledge in cleartext, ALPN `h2` over TLS), a stream's
+  request body and response used from two tasks at once, flow control
+  both ways, trailers, resets and GOAWAY. The transport for the proxy's
+  HTTP/2 upstreams.
+
+**TLS 1.3**
+- The protocol is written in Mojo; cryptographic primitives come from
+  AWS-LC's `libcrypto`.
+- Key exchange: X25519MLKEM768, X25519 and P-256.
+- ECDSA and RSA certificates, ALPN, session tickets and resumption.
+- Client certificates (mutual TLS): `start_tls`'s `client_auth`
+  (`ClientAuth.required(ca_pem)` or `.optional(ca_pem)`), over HTTP/1.1,
+  HTTP/2 and HTTP/3, with the RFC's alerts; handlers read the identity
+  with `Request.client_certificate()` (subject, issuer, SAN DNS names,
+  emails and URIs, SHA-256 fingerprint, DER). Tickets carry it, and a
+  ticket without one doesn't resume where certificates are required.
+- Certificate reload without a restart: `HttpServer.reload_tls(cert_pem,
+  key_pem)`, for new handshakes (HTTP/3's too); open connections keep
+  theirs, a mismatched pair is refused.
+- The outbound client presents a client certificate when a server asks
+  (`ClientTlsConfig`'s `cert_file` and `key_file`; PostgreSQL's
+  `sslcert`/`sslkey`, Redis's `cert_file`/`key_file`, an upstream's).
+- Over io_uring, records are sealed straight into the connection's send
+  queue (AWS-LC's `seal_scatter`, the content type sealed from its own
+  byte) instead of in a buffer of their own and then copied: static files
+  over HTTP/1.1 and TLS +7.5% on the 32-core box. A cached file's bytes
+  are sealed from the cache itself, with the frame headers (HTTP/2) or the
+  head (HTTP/1.1) before them in the same record, in one pass (a streaming
+  AEAD context, `seal_gather`): static-h2 +13 to 16%.
+- Checked with tlsfuzzer, BoringSSL's BoGo runner and independent clients;
+  client certificates and reload with `pixi run mtls-check` (OpenSSL,
+  Python's ssl, curl, aioquic).
+
+**WebSockets**
+- RFC 6455 over HTTP/1.1, in cleartext and over TLS.
+- Over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220), with the same handlers:
+  the extended CONNECT reaches the application as the GET it stands for
+  (`is_websocket()` true), `accept` answers 200, and the frames travel in
+  DATA under the streams' flow control. Closing ends the stream
+  (END_STREAM or FIN after the close frames); an HTTP/2 stream whose
+  client doesn't close within 2 s is reset with CANCEL. A 2xx answered
+  without `accept`, and a `:protocol` other than websocket, get a 501.
+  Checked with hyper-h2 (25 checks per lane), Node's nghttp2 client and
+  aioquic, and through the ASGI bridge (HTTP/2).
+- Accept or refuse from any async handler.
+- The core handles fragments, UTF-8, pings and close codes, and closes open
+  WebSockets with 1001 during a graceful shutdown.
+- Limits: message size, 4096 fragments, and a time limit per message
+  (`ws_message_timeout_ms`). Subprotocol offers are validated, and handlers
+  can send pings.
+- Unmasking eight bytes at a time: 9 us less per 16 KiB message
+  received (bench/README.md).
+- `WebSocket.check()` (the handshake's verdict before accepting),
+  `offered()` (the subprotocols offered) and `end_code()` (how it ended,
+  the core's own close codes included).
+- permessage-deflate (RFC 7692), off by default (`ServerConfig.ws_deflate`;
+  the ASGI launcher's `--ws-per-message-deflate`). Offers are negotiated as
+  7.1 says, the client's window is kept between messages, and the
+  server's messages are each coded on its own, within the window the
+  client asked for. A compressed message is held to `ws_max_message` once
+  decoded, the decoder stopping there. Checked with zlib, the `websockets`
+  library and the Autobahn testsuite.
+
+**Applications**
+- `examples/forms`: a whole application, and its checks (`pixi run
+  app-check`). A form builder's backend on PostgreSQL behind the reverse
+  proxy: submissions as interactive transactions, validation and response
+  models, a WebSocket feed across workers, a summary streamed from another
+  service, gRPC from generated bindings. It is checked as one, with
+  PostgreSQL restarted under it, clients leaving mid-request, deadlines,
+  fifty submissions at once to a form that takes ten, and a graceful stop.
+- An `App` interface bound at compile time, with synchronous handlers and
+  async handlers. Async handlers await, stream, and read bodies as they
+  arrive.
+- `Router` (path parameters, a rest segment, 405 with `Allow`). It remembers what the
+  last eight methods and paths it saw matched, so GET and POST on one path don't send
+  each other back to the scan; with the target's `?` found once a request, baseline's
+  instructions in our code went down 11% a request. A remembered path's parameters
+  (up to two) are taken from the places they were in last time, without walking the
+  route's pattern again.
+- `Response.text(Int)`: a number's digits as the body, written straight in.
+- `Compress` codes at level 2 unless told otherwise: on JSON about a fifth smaller than
+  level 1 and at most a quarter slower. WebSocket messages stay at level 1.
+- `Compress`: responses gzip-coded for clients that accept it, on
+  HTTP/1.1 and HTTP/2, with `Vary` and weakened ETags: buffered ones
+  whole, streamed ones a send at a time, each flushed as it goes. The coder,
+  `mojo_http.compress` (deflate, gzip, CRC-32, inflate), is in Mojo and
+  faster than zlib at every level, with output as small or smaller.
+  Each body's Huffman codes are made from its own bytes. Keeping a worker's last
+  codes for the next body, as levels 1 to 3 had done since 6913977, showed one
+  response's reader which bytes an earlier response held. Building codes is
+  faster instead: 2.85 to 1.77 us on a JSON body of a few KB (M1), with the
+  same output; so is writing a block's symbols (no branch on when the bit
+  writer flushes, a match's code and extra bits in one write) and the lazy
+  step's second search: 8.3 to 7.5 us a body, the same bytes.
+- Generation-checked request handles, and a per-request `Context`.
+- `Static` file serving: conditional requests, single ranges, safe paths.
+  Any `If-Range` gets the whole file, since none of its validators is
+  strong. Each worker caches the files it serves (32 MiB, 1 MiB a file, by
+  default) and checks the file on every request, so a changed or
+  replaced file is served on the next response: by `stat`, or on Linux,
+  while no inotify event has come from a directory on its path, by one
+  read of the watch (network and FUSE filesystems are `stat`ed). On the
+  32-core box, static-h2 +19 to 29%, static-tls +10 to 11%. `precompressed=True`
+  sends a file's `.br` or `.gz` twin to a client that takes it. Cached
+  files go out through `Response.send_shared` (HTTP/2 copies each DATA
+  frame from the cached copy, which the stream holds a reference to);
+  larger ones through `Response.send_file` (on HTTP/2 the connection reads
+  each DATA frame straight from the file into its output, no buffer per
+  stream; on HTTP/1.1 the file is read into the output 64 KB at a time).
+- `AccessLog`, server statistics, a per-request response hook. The log
+  leads with the client. The hook runs once the response is written (over
+  HTTP/2, once the connection has written its last frame), so a write that
+  fails shows as incomplete. A pipelined HTTP/1.1 response coalesced with
+  the next one's is the exception: its hook runs when it's handed over,
+  unless the request calls `request_ends_after_write` (dependency cleanup
+  does).
+- The client's address (`Request.peer_ip`, `peer_port`), from accept, and
+  `ProxyHeaders`: the client and scheme a trusted proxy forwarded
+  (`X-Forwarded-For`, `X-Forwarded-Proto`).
+- On Linux, one SO_REUSEPORT listening socket per worker, so the kernel
+  spreads new connections between the workers.
+- A connection cap, and graceful shutdown with a fixed deadline. `serve`
+  drains on SIGTERM or SIGINT (`HttpServer.wait_for_signal` for your own
+  main); a second signal stops at once.
+- The portable `http_app` interface ([contract](docs/APP-CONTRACT.md)).
+
+**The API layer** (`mojo_http.api`, [guide](docs/API.md))
+- FastAPI's shape in pure Mojo: endpoints are structs whose fields are
+  their inputs (`Path`, `Query`, `Header`, `Cookie`, `Form`, `File`,
+  `Body`, `Depends`, `State`).
+- Defaults and constraints on inputs, as their parameters
+  (`Query[Int, default="10", ge=1, le=100]`), and on a model's fields
+  (`Field[Float64, gt=0]`, `Field[List[String], default="[]"]`), with
+  Pydantic's errors; urlencoded and multipart forms; file uploads
+  (`File[UploadFile]`, lists, bytes), streamed and spooled to disk past
+  1 MiB as Starlette's are, with its limits and an `Api.max_upload`;
+  enums, as an Enum class (`Enum["Color", "red", ...]`,
+  `IntEnum["Priority", 1, 2]`) or a Literal
+  (`OneOf["s", "m"]`, `IntOneOf[1, 2]`); objects of string keys (`Map[T]`);
+  dates, datetimes and UUIDs (`Date`, `DateTime`, `UUID`), read as
+  Pydantic reads them, Unix timestamps included, and checked against 394
+  of its answers; cookies as Starlette parses them. A second suite of 87
+  requests checks them against FastAPI.
+- Dependencies with inputs, as FastAPI's dependency functions and class
+  dependencies:
+  - **The kinds:** `Inputs` (the struct itself, filled), `Resolver` (its
+    `resolve()`) and `AsyncResolver`. Their fields are inputs, and they
+    nest.
+  - **Resolution:** depth-first, before the route's own inputs, each at
+    most once per request.
+  - **Errors:** in FastAPI's order (a dependency's first, then the
+    route's by source); a raise wins over the 422.
+  - **The document:** their parameters and form fields are in it.
+  - **Checked:** a third `api-check` suite of 22 requests, against
+    FastAPI. `HTTPException` takes `headers=`.
+- Security, as `fastapi.security`:
+  - **Schemes:** `OAuth2PasswordBearer` and
+    `OAuth2AuthorizationCodeBearer` (with `Scope` declarations),
+    `OpenIdConnect`, `HTTPBearer`, `HTTPBasic`, `APIKeyHeader`,
+    `APIKeyQuery` and `APIKeyCookie`, each with FastAPI's 401s and
+    `auto_error=False`. `/docs/oauth2-redirect` serves Swagger UI's
+    OAuth2 redirect page (`swagger_ui_oauth2_redirect_url`).
+  - **The token forms:** `OAuth2PasswordRequestForm` and its `Strict`
+    variant.
+  - **Scopes:** `Security[T, scopes…]` and `SecurityScopes`.
+  - **The document:** `securitySchemes`, and each route's `security`
+    (required schemes ANDed). `comptime anonymous = True` lets a route
+    take callers without credentials.
+  - **Inputs** take `pattern=` (a literal for now), and form fields
+    `format=`.
+  - **Checked:** a fourth `api-check` suite of 54 requests, against
+    FastAPI. A fuzz target compares the Basic credentials' base64 with
+    Python's.
+- `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->
+  Out` and `__async def resolve(req) raises -> Self`. On the stock compiler
+  each runs as a task of its own, joined with `join_linked`, which passes a
+  departed client's cancellation on. Dependencies of both kinds resolve in
+  field order.
+- JSON encoding and Pydantic-style lax decoding by compile-time
+  reflection, with FastAPI's 422 errors (types, messages, locations, field
+  order) and `HTTPException`. Floats are written as Python's `repr`
+  writes them, also where Mojo 1.2's own formatting writes another
+  double's digits or a tie's odd digit
+  ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
+  A string is checked for escapes eight bytes at a time and copied whole; one of
+  fewer than eight, as two loads that overlap, with no loop. An integer of up to
+  four digits is written where it's asked for, with one division at most.
+  A model's plain fields (short strings, integers, Bools) are written inside the
+  model's own function, with no call a field: a quarter fewer instructions for a
+  response of fifty items; json-h2c +5 to 9%, json-comp +3 to 4%.
+- An OpenAPI 3.1 document in FastAPI's form, and Swagger UI at `/docs`.
+- `api-check`: 42 requests whose answers match FastAPI 0.162.0's, the
+  document included, but for three deliberate differences.
+- `Router.method_not_allowed`, for a custom 405.
+- `tools/openapi_to_mojo.py`: a server generated from an OpenAPI document
+  or a FastAPI application. For the test application, the generated
+  server publishes FastAPI's document exactly.
+- Times of day and durations (`Time`, `TimeDelta`), read and written as
+  Pydantic's `time` and `timedelta` and checked against 524 of its
+  answers; a list's `min_length` and `max_length`, in a model and in a
+  query, with its `too_short` and `too_long`; and a response model
+  narrower than what an endpoint returns (`comptime ResponseModel`,
+  FastAPI's `response_model`): the reply and the document have its fields
+  only, nested models and lists of them included. A query input that is an
+  `Optional` list takes every value of its name. A suite of 42 cases
+  against FastAPI's own answers (`tests/api/fastapi_models_app.py`).
+
+**Patterns** (`pattern=` on inputs and on a model's `Field`, [guide](docs/API.md))
+- **Pydantic's regular expressions:** Rust's `regex` crate as
+  pydantic-core bundles it. That means search semantics, Unicode classes,
+  properties and scripts, class set operations, flags, and the special
+  word boundaries; the patterns Pydantic refuses are refused when the
+  route is added.
+- **The engine** is Mojo (mojo_http/api/regex.mojo): regex-syntax's
+  grammar, a lazy DFA, and an NFA simulation it falls back on. Linear
+  time; each pattern compiled once per process.
+- **Checked** against Pydantic by a shared corpus generated from it, with
+  Unicode tables taken from the crate it bundles (tests/regex, 8,831
+  rows), by a fuzz target (45,000 random patterns), and by the inputs
+  suite against FastAPI.
+
+**Dependency cleanup** (FastAPI's dependencies with `yield`, [guide](docs/API.md))
+- **`Cleanup` and `AsyncCleanup`:** a dependency of any kind gets its
+  value back after the request, with an `Ending` (failed, cancelled,
+  status, message, committed).
+- **Scopes:** a request-scope cleanup (the default) runs after the
+  response, even when the client has left. `Depends[T, scope="function"]`
+  runs before it.
+- **Failing requests:** every cleanup runs before the error response, and
+  each may replace it, as in FastAPI. A function-scope cleanup that raises
+  turns a success into its error. Past the phase's deadline nothing
+  replaces it: a cleanup raising then abandons the response
+  (`Response.abort`: the connection closes, or the HTTP/2 stream is
+  reset).
+- **Order:** reverse order of setup, once per resolved dependency. The
+  scope is part of the cache key. A request-scope cleanup over a
+  function-scope one is refused when the route is added.
+- **Async cleanups** wait on a `CleanupContext`: sleeping, and outbound
+  calls, capped by the phase's deadline (`Api.cleanup_timeout_ms`, 10 s)
+  and a shutdown's grace period. A graceful shutdown waits for cleanups
+  still running.
+- **Checked** against FastAPI by a fifth `api-check` suite (29 requests,
+  each followed by the log of what the cleanups saw), and by
+  tests/api/test_cleanup.mojo (HTTP/2 resets, departures, deadlines,
+  shutdown).
+- **Mojo 1.2:** an async cleanup takes `ref value`: a compiler bug
+  (crasher c13) breaks a plain borrowed value of a
+  register-passable type.
+
+**App- and router-wide dependencies** ([guide](docs/API.md))
+- **The calls:** `Api.depends[Depends[T]]()`, `ApiRouter(prefix=, tags=)`
+  with its own `depends`, and `Api.include[*Uses](router, prefix=, tags=)`.
+  These are FastAPI's `dependencies=` on the app, a router and an
+  inclusion, and `include_router`.
+- **The rule:** a route gets what was registered before it. The run order
+  is app's, inclusion's, router's, then the route's own. A shared value
+  resolves once, and their errors come first.
+- **The document:** the route's own parameters first, then theirs.
+  Prefixes and tags are concatenated. An async one serves the route async,
+  and overrides reach them.
+- **Their bodies and forms:** a body in one joins the route's plan
+  (embedding included), and a form in one is read. Each route keeps its
+  plan, worked out when it's added and again at start with the overrides.
+- **Checked** against FastAPI by an eighth `api-check` suite (13
+  requests), and by tests/api/test_app_deps.mojo.
+
+**Bodies in dependencies** ([guide](docs/API.md))
+- **A dependency may have a JSON `Body` input.** With several in a route's
+  tree, or `Body[T, embed=True]`, the body is an object with a member per
+  input, as FastAPI embeds them. The members are checked at
+  `["body", name]`, and documented as `Body_<operation id>`. The "one body
+  per route" limit is gone.
+- **The document, as FastAPI writes it:**
+  - an optional model's field is untitled;
+  - a body alone is titled after its input;
+  - a request body says `required` only when it is (forms too).
+- **Malformed JSON is checked first,** before any dependency, as FastAPI
+  parses the body first: its error is the 422's only one.
+- **Checked** against FastAPI by a seventh `api-check` suite (31
+  requests, one recorded difference).
+
+**Dependency overrides** (FastAPI's `app.dependency_overrides`, [guide](docs/API.md))
+- **`Api.override[T, U]()` and `clear_overrides()`:** every use of T
+  resolves U, which may be any dependency kind with T's `Out`. That covers
+  `Depends`, `Security`, nested uses and uses inside other replacements.
+  U resolves once per request, cached under T's key; its inputs are read
+  under their own locations, and its cleanup runs. One lookup per use: a
+  replacement isn't replaced again.
+- **The effective graph** decides scope sensitivity, the body's plan and
+  forms. It is checked when the Api starts (cycles, lifetimes, path
+  inputs, a form beside a body), and a route that now waits, or reads a
+  form, is served async. The document describes the originals.
+- **Checked** against FastAPI by a sixth `api-check` suite (12 requests,
+  with three recorded differences), and by tests/api/test_overrides.mojo.
+
+**Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
+- **The surface:** `Client`, `ClientTlsConfig`, `Request`, `Response` and
+  `TaskOutcome`, with a borrowed request and an `Int` deadline.
+- **HTTP/1.1** to absolute URLs, with name lookups on a thread of their
+  own.
+- **A worker-local pool:** 16 connections, 2 idle per origin, 30 s idle;
+  dead ones are dropped before reuse.
+- **Responses:** length, chunked and until-close framing, interim
+  responses skipped, obsolete folds unfolded (RFC 9112 5.2) in fields and
+  trailers, CRLF line endings only.
+- **HTTPS:** a TLS 1.3 client written in Mojo. The certificate is always
+  verified (chain, dates, purpose, DNS or IP name). It has X25519,
+  AES-128-GCM or ChaCha20-Poly1305, ECDSA or RSA-PSS signatures, KeyUpdate,
+  and close_notify required for the end of the data. Pooled connections
+  keep their sessions.
+- **Bodies in pieces:** `open` returns once a response's head is in, and
+  `next` gives its body a read's worth at a time, reading the socket only
+  when asked: a reader that stops stops the sender (a 256 MiB response
+  holds 32 KiB here), and `max_body` doesn't apply. A stream dropped
+  early closes its connection; one read to its end is pooled. `send`
+  writes a request's body piece by piece (chunked). `ServerEvents` reads
+  server-sent events from a stream as a browser's `EventSource` does.
+- **Redirects when asked:** `fetch` follows 301, 302, 303, 307 and 308
+  as browsers do (the method and body kept or dropped by status), with a
+  count and one deadline for all of it. Another origin isn't given
+  `Authorization` or `Cookie`, and `https` is never left for `http`.
+- **A WebSocket client** (`connect_websocket`, RFC 6455) on the same
+  transport: `ws://` and `wss://`, subprotocols, whole messages with a
+  size bound, pings answered, both closing handshakes, one task sending
+  while another receives. The Autobahn testsuite's fuzzing server: 301
+  cases, none failed.
+- **Deadlines and cancellation;** nothing that failed on a reused
+  connection is sent again. A context cancelled already fails a call at
+  once. A dependency cleanup's context caps the call's deadline by its
+  phase's.
+- **Checked** against h11 by a fuzz target, and by a wire harness against
+  Python ssl and OpenSSL servers (118 cases, and two public sites).
+- **The runtime gains `wait_notice_until`,** a cross-thread wait with a
+  deadline.
+
+**The ASGI bridge** (`mojo_http.asgi`, [guide](docs/ASGI.md))
+- Serves a Python ASGI application (HTTP and lifespan protocols) from
+  mojo-http's workers: the application runs in CPython on the main thread,
+  and the workers never touch Python.
+- `asgi-check`: FastAPI itself, served this way, answers all 42 API checks
+  exactly as on uvicorn; a raw ASGI application covers the scope, bodies,
+  server-owned fields, failures and keep-alive.
+- Inline mode (the default): mojo-http's worker runs on Python's thread,
+  driven from the event loop, with no thread handoff per request: 16.3k
+  FastAPI requests a second on one core, against 12.1k for uvicorn.
+- Free-threaded CPython: one event loop per worker. `processes=N`: one
+  server process per core, sharing the port (`ServerConfig.reuse_port`).
+- The `mojo-http` launcher (`python/`): `mojo-http main:app --workers 4`
+  from the application's own environment, as uvicorn is run. The server
+  becomes that interpreter: its `sys.executable`, `sys.path` and `.pth`
+  files.
+- The GIL check: on a free-threaded CPython, the server names the modules
+  that turned the GIL back on, once the application is imported and once
+  it has started; `--require-free-threaded` refuses to serve.
+- A failed lifespan startup stops the server; so does a server process
+  that exits before it serves, under the supervisor, which stops the
+  others. One that exits once it serves (a crash) is replaced, as in
+  uvicorn.
+- Request semantics, from a review:
+  `receive()` after the body waits per request, so a cancelled one (a
+  timeout, Starlette's disconnect listener) affects no other, and returns
+  `http.disconnect` once the response is complete or the request is
+  cancelled (an HTTP/2 reset, a timeout, the stop). One lifespan per event
+  loop, its state for that loop's requests. The application's
+  Content-Length is checked (HEAD carries it); a response the application
+  didn't finish is abandoned, not sent; UTF-8 paths decode as UTF-8; over
+  HTTP/2 the Host from `:authority` comes first.
+- ASGI streaming: request bodies over 64 KiB, or of unknown length, come
+  in pieces as the application asks (a reader task per request, so the
+  client is read no faster); responses with `more_body` go out piece by
+  piece, `send()` waiting once 64 KiB isn't written yet; `send()` raises
+  an `OSError` once the client has gone, and the scope says ASGI spec
+  2.4. A declared length past `max_body` is a 413 before the application;
+  a streamed one at the point it passes. `Request.body_complete`, and
+  `rearm_notice` for a notice that signals many times.
+- A client that leaves while an async handler works is noticed: once
+  the request has arrived, a FIN or a reset cancels the handler, over
+  HTTP/1.1 (cleartext and TLS) and HTTP/2, so `Context.cancelled()` and
+  ASGI's `receive()` (`http.disconnect`) see it. Over TLS a close_notify
+  alone counts. An earlier pipelined request is still answered; a client
+  that half-closes and waits isn't. Contract case A22 covers it.
+- `--loop auto|asyncio|uvloop`, as uvicorn's. HTTP/2 split cookies
+  checked against the cases in `tests/compat`. A router's `Allow` lists
+  HEAD where there is GET.
+- The ASGI checkers report pass, fail, unsupported or not_run (`--json`),
+  run over any transport, and assume no buffering
+  (`tests/asgi/README.md`).
+- `http_app.api`: the typed API under the portable name, and
+  `examples/portable_api.mojo`, written against it.
+- HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,
+  `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
+  `--access-log`, and `--max-body` (1 MiB by default; uvicorn has no
+  limit, so large uploads need it raised). The scope's `client` is
+  filled in, and `scheme` is "https" over TLS.
+- ASGI WebSockets, over HTTP/1.1 and TLS: the protocol is mojo-http's
+  own (the handshake checked before the application, framing, pings,
+  limits, the closing handshake), the application's accept, messages and
+  close carried out in order, with a message read ahead and `send()`
+  bounded as for HTTP. A close before the accept is a 403, a failure a
+  500; `websocket.disconnect` carries the close code and reason, and the
+  scope says spec 2.5. Checked by 20 `websocket.*` cases, with FastAPI
+  by hand.
+- `Notice` and `remote_wake`: a task can be woken from any thread
+  (the runtime's cross-thread wake). Driven executors
+  (`HttpServer.start_driven`) for a host event loop.
+
+**Deployment**
+- A Dockerfile building a small image (the binary and the libraries it
+  loads, as `nobody`), a systemd example, and graceful stops on SIGTERM
+  ([deploying](docs/DEPLOYING.md)).
+
+**Tooling**
+- Conformance lanes: `h2-check`, `tlsfuzzer`, `bogo`, `tls-interop`,
+  `ws-check`.
+- `fuzz`: differential fuzzing of the API layer's parsers (multipart,
+  dates and UUIDs, numbers, floats written, JSON bodies) against
+  Starlette, Pydantic and FastAPI ([tests/fuzz](tests/fuzz/README.md)).
+- AddressSanitizer lanes, and a mixed-traffic soak.
+- IR scans that guard against two known compiler bugs.
+- Compiler-behaviour probes, and a lint for what the stock compiler gets
+  wrong without an error (six shapes: an `await` in a `for`, an awaited
+  helper that isn't inlined, two values carried out of a suspending
+  loop, an address taken at a value's last use, a loop's condition on a
+  field of what its body replaces). It runs on an application's sources
+  too: `mojo-http-lint`, in the conda package.
+- `package`: the packages as precompiled `.mojoc` files with a manifest,
+  checked by building two examples against them alone; `package-conda`: the
+  conda package `mojo-http` (rattler-build, `recipe/`), tested the same way
+  in a fresh environment; `package-wheel`: the `mojo-http-asgi` wheel with
+  the server and its libraries inside, run from a fresh venv.
+- `compress-check`: the compressor against Python's zlib, both ways, with
+  sizes and speeds.
+
+**Known limits**
+- No brotli, and no compression of files as they are sent (`Static`
+  serves precompressed ones).
+- HTTP/2: no server push, no h2c upgrade (prior knowledge only). HTTP/3:
+  no QPACK dynamic table, not in the ASGI bridge. No CONNECT tunnels.
+- TLS 1.3 only; no OCSP stapling, ECH or 0-RTT.
+- gRPC: no reflection; the client doesn't retry, or balance over several
+  addresses.
+- The reverse proxy: no active health checks or weights, no request
+  trailers, no upgrades other than WebSockets.
+- Redis: no RESP3, cluster or sentinel. PostgreSQL: no COPY, text formats
+  only.
+- The outbound `Client` speaks HTTP/1.1 to every origin; the HTTP/2
+  client is a separate, lower layer.
+- Async code is written inside [the envelope](docs/ASYNC-ENVELOPE.md) the
+  stock compiler lowers correctly: pull-style calls, `@always_inline`
+  helpers, no `await` in a `for`.
+
+[Protocols](docs/PROTOCOLS.md) lists the full profile and its limits.

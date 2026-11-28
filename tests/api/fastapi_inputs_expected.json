@@ -1,0 +1,3886 @@
+{
+ "search, defaults": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "pen",
+   "limit": 10,
+   "page": 1,
+   "ratio": 0.5
+  }
+ },
+ "search, at the bounds": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "ab",
+   "limit": 100,
+   "page": 999,
+   "ratio": 1.0
+  }
+ },
+ "search, bounds broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "a",
+     "ctx": {
+      "min_length": 2
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be greater than or equal to 1",
+     "input": "0",
+     "ctx": {
+      "ge": 1
+     }
+    },
+    {
+     "type": "less_than",
+     "loc": [
+      "query",
+      "page"
+     ],
+     "msg": "Input should be less than 1000",
+     "input": "1000",
+     "ctx": {
+      "lt": 1000
+     }
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "ratio"
+     ],
+     "msg": "Input should be less than or equal to 1",
+     "input": "1.5",
+     "ctx": {
+      "le": 1.0
+     }
+    }
+   ]
+  }
+ },
+ "search, too long and not a number": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at most 10 characters",
+     "input": "abcdefghijk",
+     "ctx": {
+      "max_length": 10
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "search, below": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "101",
+     "ctx": {
+      "le": 100
+     }
+    },
+    {
+     "type": "greater_than",
+     "loc": [
+      "query",
+      "page"
+     ],
+     "msg": "Input should be greater than 0",
+     "input": "0",
+     "ctx": {
+      "gt": 0
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "query",
+      "ratio"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": "-0.1",
+     "ctx": {
+      "ge": 0.0
+     }
+    }
+   ]
+  }
+ },
+ "search, characters, not bytes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "q": "éééééééééé",
+   "limit": 10,
+   "page": 1,
+   "ratio": 0.5
+  }
+ },
+ "search, empty value": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "q"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "",
+     "ctx": {
+      "min_length": 2
+     }
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "query",
+      "limit"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": ""
+    }
+   ]
+  }
+ },
+ "session, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "cookie",
+      "session_id"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "session, too short": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "cookie",
+      "session_id"
+     ],
+     "msg": "String should have at least 4 characters",
+     "input": "abc",
+     "ctx": {
+      "min_length": 4
+     }
+    }
+   ]
+  }
+ },
+ "session, repeated: last wins": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "wxyz",
+   "theme": "dark"
+  }
+ },
+ "session, quoted": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "a b c",
+   "theme": null
+  }
+ },
+ "session, escaped quote": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "ab\"cd",
+   "theme": null
+  }
+ },
+ "session, a part with no name": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session_id": "wxyz",
+   "theme": null
+  }
+ },
+ "login": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "al",
+   "remember": true,
+   "attempts": 2
+  }
+ },
+ "login, empty and negative": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "body",
+      "attempts"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": "-1",
+     "ctx": {
+      "ge": 0
+     }
+    }
+   ]
+  }
+ },
+ "login, JSON is not a form": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    },
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "password"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "login, multipart": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "bo",
+   "remember": false,
+   "attempts": 0
+  }
+ },
+ "login, percent and plus": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "bool_parsing",
+     "loc": [
+      "body",
+      "remember"
+     ],
+     "msg": "Input should be a valid boolean, unable to interpret input",
+     "input": "maybe"
+    }
+   ]
+  }
+ },
+ "login, too long": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "String should have at most 20 characters",
+     "input": "uuuuuuuuuuuuuuuuuuuuu",
+     "ctx": {
+      "max_length": 20
+     }
+    }
+   ]
+  }
+ },
+ "codes, valid": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB123",
+   "slug": "a-1",
+   "word": "αβ",
+   "anything": "x",
+   "tag": "t_1"
+  }
+ },
+ "codes, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "codes, too short: length before pattern": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should have at least 5 characters",
+     "input": "AB12",
+     "ctx": {
+      "min_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "codes, patterns broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]{2}\\d{3}$'",
+     "input": "ab123",
+     "ctx": {
+      "pattern": "^[A-Z]{2}\\d{3}$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z0-9-]+$'",
+     "input": "A_B",
+     "ctx": {
+      "pattern": "^[a-z0-9-]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "word"
+     ],
+     "msg": "String should match pattern '(?i)^\\p{Greek}+$|^ok$'",
+     "input": "abc",
+     "ctx": {
+      "pattern": "(?i)^\\p{Greek}+$|^ok$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "header",
+      "x-tag"
+     ],
+     "msg": "String should match pattern '^\\w+$'",
+     "input": "a-b",
+     "ctx": {
+      "pattern": "^\\w+$"
+     }
+    }
+   ]
+  }
+ },
+ "codes, (?i) and a script": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "ZZ999",
+   "slug": null,
+   "word": "ΑΒΓ",
+   "anything": "",
+   "tag": "none"
+  }
+ },
+ "codes, $ is the end of the text": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "query",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]{2}\\d{3}$'",
+     "input": "AB123\n",
+     "ctx": {
+      "pattern": "^[A-Z]{2}\\d{3}$"
+     }
+    }
+   ]
+  }
+ },
+ "codes, the empty pattern": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB123",
+   "slug": null,
+   "word": "ok",
+   "anything": "😀",
+   "tag": "none"
+  }
+ },
+ "tagged": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB",
+   "inner": {
+    "slug": "abc"
+   },
+   "items": [
+    {
+     "slug": "x"
+    },
+    {
+     "slug": null
+    }
+   ]
+  }
+ },
+ "tagged, nested patterns broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "code"
+     ],
+     "msg": "String should match pattern '^[A-Z]+$'",
+     "input": "ab",
+     "ctx": {
+      "pattern": "^[A-Z]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "inner",
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z]+$'",
+     "input": "ABC",
+     "ctx": {
+      "pattern": "^[a-z]+$"
+     }
+    },
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "items",
+      1,
+      "slug"
+     ],
+     "msg": "String should match pattern '^[a-z]+$'",
+     "input": "NO",
+     "ctx": {
+      "pattern": "^[a-z]+$"
+     }
+    }
+   ]
+  }
+ },
+ "tagged, null skips the pattern": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "code": "AB",
+   "inner": {
+    "slug": null
+   },
+   "items": []
+  }
+ },
+ "tagged, too short: length before pattern": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "body",
+      "code"
+     ],
+     "msg": "String should have at least 2 characters",
+     "input": "a",
+     "ctx": {
+      "min_length": 2
+     }
+    }
+   ]
+  }
+ },
+ "agent, defaults": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": "unknown",
+   "x_count": 0
+  }
+ },
+ "agent, over the limit": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "header",
+      "x-count"
+     ],
+     "msg": "Input should be less than or equal to 10",
+     "input": "11",
+     "ctx": {
+      "le": 10
+     }
+    }
+   ]
+  }
+ },
+ "agent, Latin-1 header": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "user_agent": "café",
+   "x_count": 0
+  }
+ },
+ "product": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "pen",
+   "price": 1.5,
+   "stock": 3,
+   "tags": [
+    "office"
+   ],
+   "note": "blue"
+  }
+ },
+ "product, defaults": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "pen",
+   "price": 2.0,
+   "stock": 0,
+   "tags": [],
+   "note": null
+  }
+ },
+ "product, constraints broken": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_short",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "String should have at least 1 character",
+     "input": "",
+     "ctx": {
+      "min_length": 1
+     }
+    },
+    {
+     "type": "greater_than",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be greater than 0",
+     "input": 0,
+     "ctx": {
+      "gt": 0.0
+     }
+    },
+    {
+     "type": "greater_than_equal",
+     "loc": [
+      "body",
+      "stock"
+     ],
+     "msg": "Input should be greater than or equal to 0",
+     "input": -1,
+     "ctx": {
+      "ge": 0
+     }
+    },
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "note"
+     ],
+     "msg": "String should have at most 5 characters",
+     "input": "too long",
+     "ctx": {
+      "max_length": 5
+     }
+    }
+   ]
+  }
+ },
+ "product, at the bounds": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "x",
+   "price": 1000.0,
+   "stock": 0,
+   "tags": [],
+   "note": "12345"
+  }
+ },
+ "product, past the top": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_too_long",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "String should have at most 20 characters",
+     "input": "nnnnnnnnnnnnnnnnnnnnn",
+     "ctx": {
+      "max_length": 20
+     }
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be less than or equal to 1000",
+     "input": "1000.5",
+     "ctx": {
+      "le": 1000.0
+     }
+    }
+   ]
+  }
+ },
+ "product, wrong types and missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "name"
+     ],
+     "msg": "Field required",
+     "input": {
+      "price": "cheap",
+      "stock": 1.5,
+      "tags": "x"
+     }
+    },
+    {
+     "type": "float_parsing",
+     "loc": [
+      "body",
+      "price"
+     ],
+     "msg": "Input should be a valid number, unable to parse string as a number",
+     "input": "cheap"
+    },
+    {
+     "type": "int_from_float",
+     "loc": [
+      "body",
+      "stock"
+     ],
+     "msg": "Input should be a valid integer, got a number with a fractional part",
+     "input": 1.5
+    },
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "product, characters, not bytes": {
+  "status": 201,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": 1,
+   "name": "é",
+   "price": 1.0,
+   "stock": 0,
+   "tags": [],
+   "note": "ééééé"
+  }
+ },
+ "upload": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "hello",
+   "file": {
+    "filename": "a.txt",
+    "content_type": "text/plain",
+    "size": 3
+   }
+  }
+ },
+ "upload, missing file": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "upload, text instead of a file": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "value_error",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Value error, Expected UploadFile, received: <class 'str'>",
+     "input": "just text",
+     "ctx": {
+      "error": {}
+     }
+    }
+   ]
+  }
+ },
+ "upload, no file chosen": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "upload, no content type": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "n.bin",
+    "content_type": null,
+    "size": 2
+   }
+  }
+ },
+ "upload, UTF-8 filename": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "café.txt",
+    "content_type": "text/plain",
+    "size": 1
+   }
+  }
+ },
+ "upload, urlencoded": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "file"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "upload, a boundary's prefix in the file": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "t",
+   "file": {
+    "filename": "p.txt",
+    "content_type": "text/plain",
+    "size": 36
+   }
+  }
+ },
+ "upload, past the spool size": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "title": "big",
+   "file": {
+    "filename": "big.bin",
+    "content_type": "application/octet-stream",
+    "size": 2621440
+   }
+  }
+ },
+ "upload, a field past 1 MiB": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Part exceeded maximum size of 1024KB."
+  }
+ },
+ "upload, 1001 fields": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Too many fields. Maximum number of fields is 1000."
+  }
+ },
+ "uploads": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": [
+   {
+    "filename": "a.txt",
+    "content_type": "text/plain",
+    "size": 1
+   },
+   {
+    "filename": "b.txt",
+    "content_type": "text/plain",
+    "size": 2
+   }
+  ]
+ },
+ "uploads, none": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "files"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "raw": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "size": 5,
+   "note": null
+  }
+ },
+ "raw, text part and a note": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "size": 7,
+   "note": "n.txt"
+  }
+ },
+ "raw, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "data"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "color": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "red",
+   "size": "s"
+  }
+ },
+ "color, not one of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "purple",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "size"
+     ],
+     "msg": "Input should be 's' or 'm'",
+     "input": "x",
+     "ctx": {
+      "expected": "'s' or 'm'"
+     }
+    }
+   ]
+  }
+ },
+ "color, case matters": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "RED",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    }
+   ]
+  }
+ },
+ "color, with a size": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "green",
+   "size": "m"
+  }
+ },
+ "shirt": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "red",
+   "size": "m",
+   "fit": null
+  }
+ },
+ "shirt, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": "pink",
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "size"
+     ],
+     "msg": "Input should be 's', 'm' or 'l'",
+     "input": "xl",
+     "ctx": {
+      "expected": "'s', 'm' or 'l'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "fit"
+     ],
+     "msg": "Input should be 'slim' or 'loose'",
+     "input": "tight",
+     "ctx": {
+      "expected": "'slim' or 'loose'"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, not strings": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Input should be 'red', 'green' or 'blue'",
+     "input": 1,
+     "ctx": {
+      "expected": "'red', 'green' or 'blue'"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "size"
+     ],
+     "msg": "Input should be 's', 'm' or 'l'",
+     "input": 2,
+     "ctx": {
+      "expected": "'s', 'm' or 'l'"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "color"
+     ],
+     "msg": "Field required",
+     "input": {
+      "size": "s"
+     }
+    }
+   ]
+  }
+ },
+ "shirt, a null fit": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "color": "blue",
+   "size": "l",
+   "fit": null
+  }
+ },
+ "later": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "n": 21,
+   "doubled": 42
+  }
+ },
+ "later, raised after the wait": {
+  "status": 400,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "n must not be negative"
+  }
+ },
+ "later, invalid before it": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "n"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "less_than_equal",
+     "loc": [
+      "query",
+      "wait_ms"
+     ],
+     "msg": "Input should be less than or equal to 100",
+     "input": "500",
+     "ctx": {
+      "le": 100
+     }
+    }
+   ]
+  }
+ },
+ "order": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "n": 3,
+   "caller": "ada",
+   "note": "hi"
+  }
+ },
+ "order, no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "order, invalid, with a caller": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "path",
+      "n"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    }
+   ]
+  }
+ },
+ "order, invalid and no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "order, forbidden": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Forbidden"
+  }
+ },
+ "order, forbidden and no caller": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "whoami": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "ada"
+  }
+ },
+ "whoami, forbidden and no caller": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "Forbidden"
+  }
+ },
+ "event": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": null,
+   "since": "2024-01-01"
+  }
+ },
+ "event, other forms": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2024-01-15T10:20:30.500000+02:00",
+   "since": "2024-02-29"
+  }
+ },
+ "event, a timestamp and a URN": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2023-11-14T22:13:20Z",
+   "since": "2024-01-01"
+  }
+ },
+ "event, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "path",
+      "event_id"
+     ],
+     "msg": "Input should be a valid UUID, invalid character: found `g` at 35",
+     "input": "123e4567-e89b-12d3-a456-42661417400g",
+     "ctx": {
+      "error": "invalid character: found `g` at 35"
+     }
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Input should be a valid date or datetime, day value is outside expected range",
+     "input": "2024-02-30",
+     "ctx": {
+      "error": "day value is outside expected range"
+     }
+    },
+    {
+     "type": "datetime_from_date_parsing",
+     "loc": [
+      "query",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime or date, unexpected extra characters at the end of the input",
+     "input": "2024-01-15T25:00",
+     "ctx": {
+      "error": "unexpected extra characters at the end of the input"
+     }
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "query",
+      "since"
+     ],
+     "msg": "Input should be a valid date or datetime, day value is outside expected range",
+     "input": "2023-02-29",
+     "ctx": {
+      "error": "day value is outside expected range"
+     }
+    }
+   ]
+  }
+ },
+ "event, a date with a time": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "path",
+      "event_id"
+     ],
+     "msg": "Input should be a valid UUID, invalid length: found 31",
+     "input": "123e4567e89b12d3a45642661417400",
+     "ctx": {
+      "error": "invalid length: found 31"
+     }
+    },
+    {
+     "type": "date_from_datetime_inexact",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Datetimes provided to dates should have zero time - e.g. be exact dates",
+     "input": "2024-01-15T10:00:00"
+    },
+    {
+     "type": "datetime_from_date_parsing",
+     "loc": [
+      "query",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime or date, input is too short",
+     "input": "abc",
+     "ctx": {
+      "error": "input is too short"
+     }
+    }
+   ]
+  }
+ },
+ "event, missing the date": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "on"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "new event": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2024-01-15T10:20:30Z",
+   "until": null
+  }
+ },
+ "new event, numbers": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "id": "123e4567-e89b-12d3-a456-426614174000",
+   "on": "2024-01-15",
+   "at": "2023-11-14T22:13:20.250000Z",
+   "until": "1970-01-02"
+  }
+ },
+ "new event, wrong types": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_type",
+     "loc": [
+      "body",
+      "id"
+     ],
+     "msg": "UUID input should be a string, bytes or UUID object",
+     "input": 12
+    },
+    {
+     "type": "date_type",
+     "loc": [
+      "body",
+      "on"
+     ],
+     "msg": "Input should be a valid date",
+     "input": true
+    },
+    {
+     "type": "datetime_type",
+     "loc": [
+      "body",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime",
+     "input": []
+    },
+    {
+     "type": "date_from_datetime_parsing",
+     "loc": [
+      "body",
+      "until"
+     ],
+     "msg": "Input should be a valid date or datetime, input is too short",
+     "input": "x",
+     "ctx": {
+      "error": "input is too short"
+     }
+    }
+   ]
+  }
+ },
+ "new event, inexact and out of range": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "uuid_parsing",
+     "loc": [
+      "body",
+      "id"
+     ],
+     "msg": "Input should be a valid UUID, invalid length: found 0",
+     "input": "",
+     "ctx": {
+      "error": "invalid length: found 0"
+     }
+    },
+    {
+     "type": "date_from_datetime_inexact",
+     "loc": [
+      "body",
+      "on"
+     ],
+     "msg": "Datetimes provided to dates should have zero time - e.g. be exact dates",
+     "input": 1700000000.5
+    },
+    {
+     "type": "datetime_parsing",
+     "loc": [
+      "body",
+      "at"
+     ],
+     "msg": "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps",
+     "input": 1e+20,
+     "ctx": {
+      "error": "dates after 9999 are not supported as unix timestamps"
+     }
+    },
+    {
+     "type": "date_parsing",
+     "loc": [
+      "body",
+      "until"
+     ],
+     "msg": "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range",
+     "input": "0000-01-01",
+     "ctx": {
+      "error": "year 0 is out of range"
+     }
+    }
+   ]
+  }
+ },
+ "pick": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 2,
+   "level": 1
+  }
+ },
+ "pick, none of them": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "4",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "3",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "pick, not numbers": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "x",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "a",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "pick, lax integer": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 2,
+   "level": 1
+  }
+ },
+ "pick, a level from the query": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "2",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "pick, past 64 bits": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "path",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": 99999999999999999999
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "query",
+      "level"
+     ],
+     "msg": "Input should be 1 or 2",
+     "input": "99999999999999999999",
+     "ctx": {
+      "expected": "1 or 2"
+     }
+    }
+   ]
+  }
+ },
+ "task": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 2,
+   "scores": {
+    "a": 1,
+    "b": 2
+   },
+   "tags": {}
+  }
+ },
+ "task, numbers as strings": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": "2",
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    }
+   ]
+  }
+ },
+ "task, wrong everywhere": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "enum",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": 5,
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "literal_error",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Input should be 1, 2 or 3",
+     "input": 4,
+     "ctx": {
+      "expected": "1, 2 or 3"
+     }
+    },
+    {
+     "type": "dict_type",
+     "loc": [
+      "body",
+      "scores"
+     ],
+     "msg": "Input should be a valid dictionary",
+     "input": [
+      1
+     ]
+    },
+    {
+     "type": "list_type",
+     "loc": [
+      "body",
+      "tags",
+      "x"
+     ],
+     "msg": "Input should be a valid list",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "task, bad values in the map": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "a"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "x"
+    },
+    {
+     "type": "int_from_float",
+     "loc": [
+      "body",
+      "scores",
+      "b"
+     ],
+     "msg": "Input should be a valid integer, got a number with a fractional part",
+     "input": 1.5
+    }
+   ]
+  }
+ },
+ "task, a repeated key and lax values": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 1,
+   "scores": {
+    "a": 2
+   },
+   "tags": {}
+  }
+ },
+ "task, missing scores": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "scores"
+     ],
+     "msg": "Field required",
+     "input": {
+      "priority": 1,
+      "level": 1
+     }
+    }
+   ]
+  }
+ },
+ "task, a repeated key with a bad first value": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 1,
+   "level": 1,
+   "scores": {
+    "a": 1
+   },
+   "tags": {}
+  }
+ },
+ "task, a repeated key keeps its first place": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "a"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "z"
+    },
+    {
+     "type": "int_parsing",
+     "loc": [
+      "body",
+      "scores",
+      "b"
+     ],
+     "msg": "Input should be a valid integer, unable to parse string as an integer",
+     "input": "y"
+    }
+   ]
+  }
+ },
+ "task, just past 64 bits, as text": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": -9223372036854775809
+    }
+   ]
+  }
+ },
+ "task, integers past 64 bits": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "priority"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": 99999999999999999999
+    },
+    {
+     "type": "int_parsing_size",
+     "loc": [
+      "body",
+      "level"
+     ],
+     "msg": "Unable to parse input string as an integer, exceeded maximum size",
+     "input": -99999999999999999999
+    }
+   ]
+  }
+ },
+ "task, tags": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "priority": 3,
+   "level": 3,
+   "scores": {},
+   "tags": {
+    "x": [
+     "a",
+     "b"
+    ],
+    "y": []
+   }
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Inputs",
+    "version": "1.0.0"
+   },
+   "paths": {
+    "/search": {
+     "get": {
+      "summary": "Search",
+      "operationId": "search_search_get",
+      "parameters": [
+       {
+        "name": "q",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "minLength": 2,
+         "maxLength": 10,
+         "default": "pen",
+         "title": "Q"
+        }
+       },
+       {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "minimum": 1,
+         "default": 10,
+         "title": "Limit"
+        }
+       },
+       {
+        "name": "page",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "exclusiveMaximum": 1000,
+         "exclusiveMinimum": 0,
+         "default": 1,
+         "title": "Page"
+        }
+       },
+       {
+        "name": "ratio",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "number",
+         "maximum": 1,
+         "minimum": 0,
+         "default": 0.5,
+         "title": "Ratio"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Found"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/session": {
+     "get": {
+      "summary": "Session",
+      "operationId": "read_session_session_get",
+      "parameters": [
+       {
+        "name": "session_id",
+        "in": "cookie",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "minLength": 4,
+         "title": "Session Id"
+        }
+       },
+       {
+        "name": "theme",
+        "in": "cookie",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Theme"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Session"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/login": {
+     "post": {
+      "summary": "Login",
+      "operationId": "do_login_login_post",
+      "requestBody": {
+       "content": {
+        "application/x-www-form-urlencoded": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_login_login_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Login"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/agent": {
+     "get": {
+      "summary": "Agent",
+      "operationId": "read_agent_agent_get",
+      "parameters": [
+       {
+        "name": "user-agent",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "unknown",
+         "title": "User-Agent"
+        }
+       },
+       {
+        "name": "x-count",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 10,
+         "default": 0,
+         "title": "X-Count"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Agent"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/products": {
+     "post": {
+      "summary": "Create Product",
+      "operationId": "create_product_products_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Product"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "201": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/StoredProduct"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/upload": {
+     "post": {
+      "summary": "Upload",
+      "operationId": "do_upload_upload_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_upload_upload_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Titled"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/uploads": {
+     "post": {
+      "summary": "Uploads",
+      "operationId": "do_uploads_uploads_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_do_uploads_uploads_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "items": {
+            "$ref": "#/components/schemas/FileInfo"
+           },
+           "type": "array",
+           "title": "Response Do Uploads Uploads Post"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/raw": {
+     "post": {
+      "summary": "Raw",
+      "operationId": "read_raw_raw_post",
+      "requestBody": {
+       "content": {
+        "multipart/form-data": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_read_raw_raw_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/RawInfo"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/colors/{color}": {
+     "get": {
+      "summary": "Read Color",
+      "operationId": "read_color_colors__color__get",
+      "parameters": [
+       {
+        "name": "color",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "$ref": "#/components/schemas/Color"
+        }
+       },
+       {
+        "name": "size",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "enum": [
+          "s",
+          "m"
+         ],
+         "type": "string",
+         "default": "s",
+         "title": "Size"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/ColorOut"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/shirts": {
+     "post": {
+      "summary": "Create Shirt",
+      "operationId": "create_shirt_shirts_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Shirt"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Shirt"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/later/{n}": {
+     "get": {
+      "summary": "Later",
+      "operationId": "later_later__n__get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "N"
+        }
+       },
+       {
+        "name": "wait_ms",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "integer",
+         "maximum": 100,
+         "minimum": 0,
+         "default": 5,
+         "title": "Wait Ms"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Doubled"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/orders/{n}": {
+     "get": {
+      "summary": "Order",
+      "operationId": "read_order_orders__n__get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "N"
+        }
+       },
+       {
+        "name": "note",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "none",
+         "title": "Note"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Order"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/whoami": {
+     "get": {
+      "summary": "Whoami",
+      "operationId": "whoami_whoami_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/CallerOut"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/events/{event_id}": {
+     "get": {
+      "summary": "Read Event",
+      "operationId": "read_event_events__event_id__get",
+      "parameters": [
+       {
+        "name": "event_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "format": "uuid",
+         "title": "Event Id"
+        }
+       },
+       {
+        "name": "on",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "format": "date",
+         "title": "On"
+        }
+       },
+       {
+        "name": "at",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string",
+           "format": "date-time"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "At"
+        }
+       },
+       {
+        "name": "since",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "format": "date",
+         "default": "2024-01-01",
+         "title": "Since"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/EventQuery"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/events": {
+     "post": {
+      "summary": "Create Event",
+      "operationId": "create_event_events_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Event"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Event"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/pick/{priority}": {
+     "get": {
+      "summary": "Pick",
+      "operationId": "pick_pick__priority__get",
+      "parameters": [
+       {
+        "name": "priority",
+        "in": "path",
+        "required": true,
+        "schema": {
+         "$ref": "#/components/schemas/Priority"
+        }
+       },
+       {
+        "name": "level",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "enum": [
+          1,
+          2
+         ],
+         "type": "integer",
+         "default": 1,
+         "title": "Level"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Picked"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/tasks": {
+     "post": {
+      "summary": "Create Task",
+      "operationId": "create_task_tasks_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Task"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Task"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/codes": {
+     "get": {
+      "summary": "Read Codes",
+      "operationId": "read_codes_codes_get",
+      "parameters": [
+       {
+        "name": "code",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "string",
+         "minLength": 5,
+         "pattern": "^[A-Z]{2}\\d{3}$",
+         "title": "Code"
+        }
+       },
+       {
+        "name": "slug",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "anyOf": [
+          {
+           "type": "string",
+           "pattern": "^[a-z0-9-]+$"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "title": "Slug"
+        }
+       },
+       {
+        "name": "word",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "pattern": "(?i)^\\p{Greek}+$|^ok$",
+         "default": "ok",
+         "title": "Word"
+        }
+       },
+       {
+        "name": "anything",
+        "in": "query",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "default": "",
+         "title": "Anything"
+        }
+       },
+       {
+        "name": "x-tag",
+        "in": "header",
+        "required": false,
+        "schema": {
+         "type": "string",
+         "pattern": "^\\w+$",
+         "default": "none",
+         "title": "X-Tag"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Codes"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/tagged": {
+     "post": {
+      "summary": "Create Tagged",
+      "operationId": "create_tagged_tagged_post",
+      "requestBody": {
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Tagged"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Tagged"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Agent": {
+      "properties": {
+       "user_agent": {
+        "type": "string",
+        "title": "User Agent"
+       },
+       "x_count": {
+        "type": "integer",
+        "title": "X Count"
+       }
+      },
+      "type": "object",
+      "required": [
+       "user_agent",
+       "x_count"
+      ],
+      "title": "Agent"
+     },
+     "Body_do_login_login_post": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "maxLength": 20,
+        "minLength": 1,
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "title": "Password"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember",
+        "default": false
+       },
+       "attempts": {
+        "type": "integer",
+        "minimum": 0.0,
+        "title": "Attempts",
+        "default": 0
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "password"
+      ],
+      "title": "Body_do_login_login_post"
+     },
+     "Body_do_upload_upload_post": {
+      "properties": {
+       "title": {
+        "type": "string",
+        "title": "Title"
+       },
+       "file": {
+        "type": "string",
+        "contentMediaType": "application/octet-stream",
+        "title": "File"
+       }
+      },
+      "type": "object",
+      "required": [
+       "title",
+       "file"
+      ],
+      "title": "Body_do_upload_upload_post"
+     },
+     "Body_do_uploads_uploads_post": {
+      "properties": {
+       "files": {
+        "items": {
+         "type": "string",
+         "contentMediaType": "application/octet-stream"
+        },
+        "type": "array",
+        "title": "Files"
+       }
+      },
+      "type": "object",
+      "required": [
+       "files"
+      ],
+      "title": "Body_do_uploads_uploads_post"
+     },
+     "Body_read_raw_raw_post": {
+      "properties": {
+       "data": {
+        "type": "string",
+        "contentMediaType": "application/octet-stream",
+        "title": "Data"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string",
+          "contentMediaType": "application/octet-stream"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "data"
+      ],
+      "title": "Body_read_raw_raw_post"
+     },
+     "CallerOut": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name"
+      ],
+      "title": "CallerOut"
+     },
+     "Codes": {
+      "properties": {
+       "code": {
+        "type": "string",
+        "title": "Code"
+       },
+       "slug": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Slug"
+       },
+       "word": {
+        "type": "string",
+        "title": "Word"
+       },
+       "anything": {
+        "type": "string",
+        "title": "Anything"
+       },
+       "tag": {
+        "type": "string",
+        "title": "Tag"
+       }
+      },
+      "type": "object",
+      "required": [
+       "code",
+       "word",
+       "anything",
+       "tag"
+      ],
+      "title": "Codes"
+     },
+     "Color": {
+      "type": "string",
+      "enum": [
+       "red",
+       "green",
+       "blue"
+      ],
+      "title": "Color"
+     },
+     "ColorOut": {
+      "properties": {
+       "color": {
+        "$ref": "#/components/schemas/Color"
+       },
+       "size": {
+        "type": "string",
+        "enum": [
+         "s",
+         "m"
+        ],
+        "title": "Size"
+       }
+      },
+      "type": "object",
+      "required": [
+       "color",
+       "size"
+      ],
+      "title": "ColorOut"
+     },
+     "Doubled": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       },
+       "doubled": {
+        "type": "integer",
+        "title": "Doubled"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n",
+       "doubled"
+      ],
+      "title": "Doubled"
+     },
+     "Event": {
+      "properties": {
+       "id": {
+        "type": "string",
+        "format": "uuid",
+        "title": "Id"
+       },
+       "on": {
+        "type": "string",
+        "format": "date",
+        "title": "On"
+       },
+       "at": {
+        "type": "string",
+        "format": "date-time",
+        "title": "At"
+       },
+       "until": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "date"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Until"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "on",
+       "at"
+      ],
+      "title": "Event"
+     },
+     "EventQuery": {
+      "properties": {
+       "id": {
+        "type": "string",
+        "format": "uuid",
+        "title": "Id"
+       },
+       "on": {
+        "type": "string",
+        "format": "date",
+        "title": "On"
+       },
+       "at": {
+        "anyOf": [
+         {
+          "type": "string",
+          "format": "date-time"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "At"
+       },
+       "since": {
+        "type": "string",
+        "format": "date",
+        "title": "Since"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "on",
+       "since"
+      ],
+      "title": "EventQuery"
+     },
+     "FileInfo": {
+      "properties": {
+       "filename": {
+        "type": "string",
+        "title": "Filename"
+       },
+       "content_type": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Content Type"
+       },
+       "size": {
+        "type": "integer",
+        "title": "Size"
+       }
+      },
+      "type": "object",
+      "required": [
+       "filename",
+       "size"
+      ],
+      "title": "FileInfo"
+     },
+     "Found": {
+      "properties": {
+       "q": {
+        "type": "string",
+        "title": "Q"
+       },
+       "limit": {
+        "type": "integer",
+        "title": "Limit"
+       },
+       "page": {
+        "type": "integer",
+        "title": "Page"
+       },
+       "ratio": {
+        "type": "number",
+        "title": "Ratio"
+       }
+      },
+      "type": "object",
+      "required": [
+       "q",
+       "limit",
+       "page",
+       "ratio"
+      ],
+      "title": "Found"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Inner": {
+      "properties": {
+       "slug": {
+        "anyOf": [
+         {
+          "type": "string",
+          "pattern": "^[a-z]+$"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Slug"
+       }
+      },
+      "type": "object",
+      "title": "Inner"
+     },
+     "Login": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "remember": {
+        "type": "boolean",
+        "title": "Remember"
+       },
+       "attempts": {
+        "type": "integer",
+        "title": "Attempts"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "remember",
+       "attempts"
+      ],
+      "title": "Login"
+     },
+     "Order": {
+      "properties": {
+       "n": {
+        "type": "integer",
+        "title": "N"
+       },
+       "caller": {
+        "type": "string",
+        "title": "Caller"
+       },
+       "note": {
+        "type": "string",
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "n",
+       "caller",
+       "note"
+      ],
+      "title": "Order"
+     },
+     "Picked": {
+      "properties": {
+       "priority": {
+        "$ref": "#/components/schemas/Priority"
+       },
+       "level": {
+        "type": "integer",
+        "enum": [
+         1,
+         2
+        ],
+        "title": "Level"
+       }
+      },
+      "type": "object",
+      "required": [
+       "priority",
+       "level"
+      ],
+      "title": "Picked"
+     },
+     "Priority": {
+      "type": "integer",
+      "enum": [
+       1,
+       2,
+       3
+      ],
+      "title": "Priority"
+     },
+     "Product": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "maxLength": 20,
+        "minLength": 1,
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "maximum": 1000.0,
+        "exclusiveMinimum": 0.0,
+        "title": "Price"
+       },
+       "stock": {
+        "type": "integer",
+        "minimum": 0.0,
+        "title": "Stock",
+        "default": 0
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags",
+        "default": []
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string",
+          "maxLength": 5
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "price"
+      ],
+      "title": "Product"
+     },
+     "RawInfo": {
+      "properties": {
+       "size": {
+        "type": "integer",
+        "title": "Size"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "size"
+      ],
+      "title": "RawInfo"
+     },
+     "Session": {
+      "properties": {
+       "session_id": {
+        "type": "string",
+        "title": "Session Id"
+       },
+       "theme": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Theme"
+       }
+      },
+      "type": "object",
+      "required": [
+       "session_id"
+      ],
+      "title": "Session"
+     },
+     "Shirt": {
+      "properties": {
+       "color": {
+        "$ref": "#/components/schemas/Color"
+       },
+       "size": {
+        "type": "string",
+        "enum": [
+         "s",
+         "m",
+         "l"
+        ],
+        "title": "Size"
+       },
+       "fit": {
+        "anyOf": [
+         {
+          "type": "string",
+          "enum": [
+           "slim",
+           "loose"
+          ]
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Fit"
+       }
+      },
+      "type": "object",
+      "required": [
+       "color",
+       "size"
+      ],
+      "title": "Shirt"
+     },
+     "StoredProduct": {
+      "properties": {
+       "id": {
+        "type": "integer",
+        "title": "Id"
+       },
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "price": {
+        "type": "number",
+        "title": "Price"
+       },
+       "stock": {
+        "type": "integer",
+        "title": "Stock"
+       },
+       "tags": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Tags"
+       },
+       "note": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Note"
+       }
+      },
+      "type": "object",
+      "required": [
+       "id",
+       "name",
+       "price",
+       "stock",
+       "tags"
+      ],
+      "title": "StoredProduct"
+     },
+     "Tagged": {
+      "properties": {
+       "code": {
+        "type": "string",
+        "minLength": 2,
+        "pattern": "^[A-Z]+$",
+        "title": "Code"
+       },
+       "inner": {
+        "$ref": "#/components/schemas/Inner"
+       },
+       "items": {
+        "items": {
+         "$ref": "#/components/schemas/Inner"
+        },
+        "type": "array",
+        "title": "Items",
+        "default": []
+       }
+      },
+      "type": "object",
+      "required": [
+       "code",
+       "inner"
+      ],
+      "title": "Tagged"
+     },
+     "Task": {
+      "properties": {
+       "priority": {
+        "$ref": "#/components/schemas/Priority"
+       },
+       "level": {
+        "type": "integer",
+        "enum": [
+         1,
+         2,
+         3
+        ],
+        "title": "Level"
+       },
+       "scores": {
+        "additionalProperties": {
+         "type": "integer"
+        },
+        "type": "object",
+        "title": "Scores"
+       },
+       "tags": {
+        "additionalProperties": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "type": "object",
+        "title": "Tags",
+        "default": {}
+       }
+      },
+      "type": "object",
+      "required": [
+       "priority",
+       "level",
+       "scores"
+      ],
+      "title": "Task"
+     },
+     "Titled": {
+      "properties": {
+       "title": {
+        "type": "string",
+        "title": "Title"
+       },
+       "file": {
+        "$ref": "#/components/schemas/FileInfo"
+       }
+      },
+      "type": "object",
+      "required": [
+       "title",
+       "file"
+      ],
+      "title": "Titled"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

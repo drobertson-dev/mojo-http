@@ -1,0 +1,261 @@
+# The PostgreSQL driver's pieces that don't need a server
+# (mojo_http/pg/): its messages as bytes, error fields, rows and their
+# conversions, parameters, the URL form of a config, and the password
+# exchanges (SCRAM against RFC 7677's example, md5 against Python's).
+
+from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
+
+from mojo_http.pg.auth import Scram, b64_decode, b64_encode, md5_password
+from mojo_http.pg.client import SSL_DISABLE, SSL_PREFER, SSL_REQUIRE, SSL_VERIFY_FULL, PgConfig
+from mojo_http.pg.rows import Params, Rows
+from mojo_http.pg.wire import (
+    get_i16,
+    get_i32,
+    message_header,
+    parse_error,
+    put_bind,
+    put_execute,
+    put_parse,
+    put_startup,
+    put_sync,
+)
+
+
+def _hex(b: List[UInt8]) -> String:
+    var digits = "0123456789abcdef"
+    var s = String()
+    for i in range(len(b)):
+        s += digits[byte = Int(b[i] >> 4) : Int(b[i] >> 4) + 1]
+        s += digits[byte = Int(b[i] & 15) : Int(b[i] & 15) + 1]
+    return s^
+
+
+def test_startup_bytes() raises:
+    var out = List[UInt8]()
+    put_startup(out, "bench", "benchmark", "app")
+    var p = Int(out.unsafe_ptr())
+    assert_equal(get_i32(p), len(out))
+    assert_equal(get_i32(p + 4), 196608)
+    var body = String(unsafe_from_utf8=Span(out)[8:])
+    assert_equal(body, "user\x00bench\x00database\x00benchmark\x00application_name\x00app\x00client_encoding\x00UTF8\x00\x00")
+    _ = out^
+
+
+def test_extended_query_bytes() raises:
+    var out = List[UInt8]()
+    put_parse(out, "s1", "SELECT $1")
+    assert_equal(_hex(out), "500000001373310053454c454354202431000000")
+    out.clear()
+    var params = Params()
+    params.add_int(42)
+    params.add_null()
+    params.add_text("hé")
+    put_bind(out, "s1", params.data, params.lens)
+    # B, length, "" portal, "s1", 0 formats, 3 params: "42", NULL, "hé", 0 result formats.
+    assert_equal(_hex(out), "420000001f0073310000000003000000023432ffffffff0000000368c3a90000")
+    out.clear()
+    put_execute(out)
+    put_sync(out)
+    assert_equal(_hex(out), "450000000900000000005300000004")
+    _ = out^
+
+
+def test_header_and_error_fields() raises:
+    var msg = List[UInt8]()
+    msg.append(69)  # 'E'
+    var fields = String("SERROR\x00VERROR\x00C42P01\x00Mrelation \"nope\" does not exist\x00Hcheck the name\x00\x00")
+    var n = fields.byte_length() + 4
+    msg.append(UInt8(n >> 24))
+    msg.append(UInt8((n >> 16) & 255))
+    msg.append(UInt8((n >> 8) & 255))
+    msg.append(UInt8(n & 255))
+    msg.extend(fields.as_bytes())
+    var t = 0
+    var length = 0
+    assert_false(message_header(Int(msg.unsafe_ptr()), 4, t, length))
+    assert_true(message_header(Int(msg.unsafe_ptr()), len(msg), t, length))
+    assert_equal(t, 69)
+    assert_equal(length, fields.byte_length())
+    var e = parse_error(Int(msg.unsafe_ptr()) + 5, length)
+    assert_equal(e.severity, "ERROR")
+    assert_equal(e.code, "42P01")
+    assert_equal(e.message, "relation \"nope\" does not exist")
+    assert_equal(e.text(), "42P01 relation \"nope\" does not exist hint: check the name")
+    assert_false(e.is_fatal())
+    _ = msg^
+
+
+def _row(cells: List[String], null_at: Int) -> List[UInt8]:
+    var out = List[UInt8]()
+    out.append(0)
+    out.append(UInt8(len(cells)))
+    for i in range(len(cells)):
+        if i == null_at:
+            for _ in range(4):
+                out.append(255)
+            continue
+        var n = cells[i].byte_length()
+        out.append(0)
+        out.append(0)
+        out.append(UInt8(n >> 8))
+        out.append(UInt8(n & 255))
+        out.extend(cells[i].as_bytes())
+    return out^
+
+
+def test_rows() raises:
+    var rows = Rows()
+    var a = _row(["7", "Alpha Widget", "t", "-12", "2.5", "[\"a\", \"b\"]"], -1)
+    var b = _row(["8", "", "f", "x", "nan", ""], 5)
+    assert_true(rows.add_row(Int(a.unsafe_ptr()), len(a)))
+    assert_true(rows.add_row(Int(b.unsafe_ptr()), len(b)))
+    _ = a^
+    _ = b^
+    assert_equal(len(rows), 2)
+    assert_equal(rows.columns, 6)
+    assert_equal(rows.int(0, 0), 7)
+    assert_equal(rows.text(0, 1), "Alpha Widget")
+    assert_true(rows.bool(0, 2))
+    assert_false(rows.bool(1, 2))
+    assert_equal(rows.int(0, 3), -12)
+    assert_equal(rows.int(1, 3), 0)  # not an integer
+    assert_equal(rows.float(0, 4), 2.5)
+    assert_equal(rows.text(0, 5), "[\"a\", \"b\"]")
+    assert_true(rows.is_null(1, 5))
+    assert_false(rows.is_null(1, 1))
+    assert_equal(rows.text(1, 1), "")
+    # A row with another column count is refused.
+    var c = _row(["1"], -1)
+    assert_false(rows.add_row(Int(c.unsafe_ptr()), len(c)))
+    _ = c^
+    rows.tag = "SELECT 2"
+    assert_equal(rows.affected(), 2)
+    rows.tag = "INSERT 0 15"
+    assert_equal(rows.affected(), 15)
+    rows.tag = "BEGIN"
+    assert_equal(rows.affected(), 0)
+
+
+def test_row_description() raises:
+    var rows = Rows()
+    # Two fields: "id" int4, "name" text.
+    var d = List[UInt8]()
+    d.append(0)
+    d.append(2)
+    var names = ["id", "name"]
+    var types = [23, 25]
+    for i in range(2):
+        d.extend(names[i].as_bytes())
+        d.append(0)
+        for _ in range(6):
+            d.append(0)
+        d.append(0)
+        d.append(0)
+        d.append(0)
+        d.append(UInt8(types[i]))
+        for _ in range(8):
+            d.append(0)
+    rows.desc = d^
+    assert_equal(rows.column_count(), 2)
+    assert_equal(rows.column_name(1), "name")
+    assert_equal(rows.column_type(0), 23)
+    assert_equal(rows.column_type(1), 25)
+    assert_equal(rows.column("name"), 1)
+    assert_equal(rows.column("nope"), -1)
+
+
+def test_config_urls() raises:
+    var c = PgConfig.parse("postgres://bench:bench@localhost:5432/benchmark")
+    assert_equal(c.user, "bench")
+    assert_equal(c.password, "bench")
+    assert_equal(c.host, "localhost")
+    assert_equal(c.port, 5432)
+    assert_equal(c.database, "benchmark")
+    var d = PgConfig.parse("postgresql://us%40er:p%3Ass@[::1]:6543/db%20x?application_name=svc&connect_timeout=3")
+    assert_equal(d.user, "us@er")
+    assert_equal(d.password, "p:ss")
+    assert_equal(d.host, "::1")
+    assert_equal(d.port, 6543)
+    assert_equal(d.database, "db x")
+    assert_equal(d.application, "svc")
+    assert_equal(d.connect_timeout_ms, 3000)
+    var e = PgConfig.parse("postgres://alice@db.internal")
+    assert_equal(e.port, 5432)
+    assert_equal(e.database, "alice")
+    with assert_raises():
+        _ = PgConfig.parse("mysql://x@y/z")
+    assert_equal(e.sslmode, SSL_PREFER)  # libpq's default
+    var f = PgConfig.parse("postgres://x@y/z?sslmode=verify-full&sslrootcert=/etc/ca.pem")
+    assert_equal(f.sslmode, SSL_VERIFY_FULL)
+    assert_equal(f.sslrootcert, "/etc/ca.pem")
+    var g = PgConfig.parse("postgres://x@y/z?sslmode=require&sslcert=/etc/client.pem&sslkey=/etc/client.key")
+    assert_equal(g.sslcert, "/etc/client.pem")
+    assert_equal(g.sslkey, "/etc/client.key")
+    assert_equal(f.sslcert, "")
+    assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=disable").sslmode, SSL_DISABLE)
+    assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=require").sslmode, SSL_REQUIRE)
+    with assert_raises():
+        _ = PgConfig.parse("postgres://x@y/z?sslmode=sometimes")
+    with assert_raises():
+        _ = PgConfig.parse("postgres://localhost/z")
+    with assert_raises():
+        _ = PgConfig.parse("postgres://x@y:99999/z")
+
+
+def test_base64() raises:
+    var s = "any carnal pleas"
+    assert_equal(b64_encode(Int(s.unsafe_ptr()), 16), "YW55IGNhcm5hbCBwbGVhcw==")
+    assert_equal(b64_encode(Int(s.unsafe_ptr()), 15), "YW55IGNhcm5hbCBwbGVh")
+    assert_equal(b64_encode(Int(s.unsafe_ptr()), 14), "YW55IGNhcm5hbCBwbGU=")
+    var out = List[UInt8]()
+    assert_true(b64_decode("YW55IGNhcm5hbCBwbGVhcw==", out))
+    assert_equal(String(unsafe_from_utf8=Span(out)), "any carnal pleas")
+    out.clear()
+    assert_true(b64_decode("YW55IGNhcm5hbCBwbGU=", out))
+    assert_equal(len(out), 14)
+    var junk = List[UInt8]()
+    assert_false(b64_decode("YW55=GNh", junk))
+    assert_false(b64_decode("abc", junk))
+    assert_false(b64_decode("ab!d", junk))
+    _ = s
+
+
+def test_scram_rfc7677() raises:
+    var s = Scram("pencil", "rOprNGfwEbeRWgbNEkqO", "user")
+    assert_equal(s.first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+    var final = String()
+    assert_true(s.final("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", final))
+    assert_equal(final, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    assert_true(s.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))
+    var wrong = Scram("pencil", "rOprNGfwEbeRWgbNEkqO", "user")
+    assert_true(wrong.final("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", final))
+    assert_false(wrong.verify("v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))
+
+
+def test_scram_refusals() raises:
+    var out = String()
+    var a = Scram("pw", "abc")
+    assert_false(a.final("r=xyz123,s=AAAA,i=4096", out))  # not our nonce
+    var b = Scram("pw", "abc")
+    assert_false(b.final("r=abc123,s=AAAA,i=0", out))
+    var c = Scram("pw", "abc")
+    assert_false(c.final("r=abc123,s=!!,i=4096", out))
+    var d = Scram("pw", "abc")
+    assert_false(d.final("m=ext,r=abc123,s=AAAA,i=4096", out))
+    var e = Scram("pw", "abc")
+    assert_false(e.final("r=abc,s=AAAA,i=4096", out))  # nothing of the server's
+    var f = Scram("pw", "abc")
+    assert_true(f.final("r=abc123,s=AAAA,i=1", out))
+    assert_false(f.verify("e=invalid-proof"))
+
+
+def test_md5_password() raises:
+    var salt = List[UInt8]()
+    for i in range(4):
+        salt.append(UInt8(i + 1))
+    assert_equal(md5_password("md5user", "md5pass", Int(salt.unsafe_ptr())), "md5b5dfd8fbdd6fc9174cc8e85dfa598fa2")
+    _ = salt^
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

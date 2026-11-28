@@ -1,0 +1,41 @@
+# Not an HttpArena profile's file: the gateway stack with mojo-http as its
+# own edge (`arena-server gateway`: TLS, h2 and h3 on 8443, /static/*
+# from disk, the rest to the server on 8080 over pipelined HTTP/1.1), to
+# compare with compose.gateway.yml's Caddy. Both services run the mojo-http
+# entry's image. The standard tier wants a production proxy at the edge; a
+# custom one is the engine tier's.
+services:
+  proxy:
+    build: ../mojo-http
+    command: ["sh", "-c", "arena-server gateway 8443 $$(nproc) /certs/server.crt /certs/server.key http://127.0.0.1:8080"]
+    network_mode: host
+    cpuset: "0-15,64-79"
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - ${CERTS_DIR}:/certs:ro
+      - ${DATA_DIR}/static:/data/static:ro
+    depends_on:
+      - server
+
+  server:
+    build: ../mojo-http
+    network_mode: host
+    cpuset: "16-31,80-95"
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - DATABASE_MAX_CONN=256
+    volumes:
+      - ${DATA_DIR}/dataset.json:/data/dataset.json:ro

@@ -1,0 +1,141 @@
+diff --git a/Mojo/lib/CompilerRT/Globals.cpp b/Mojo/lib/CompilerRT/Globals.cpp
+index 975eff7217..f66716eb77 100644
+--- a/Mojo/lib/CompilerRT/Globals.cpp
++++ b/Mojo/lib/CompilerRT/Globals.cpp
+@@ -60,15 +60,22 @@ namespace {
+ struct AtomicGlobalEntry {
+   std::atomic<void *> value;
+   std::atomic<void (*)(void *)> destroyFn;
++  std::atomic<bool> finalizing{false};
+ 
+   void destroy() {
++    // Finalization may call back into this global (for example a Python
++    // object destructor during Py_FinalizeEx). Keep the live value visible
++    // until its destructor returns. Claim finalization separately so recursive
++    // destruction cannot hide the value and entries without a callback can
++    // still be cleared.
++    if (finalizing.exchange(true))
++      return;
+     if (auto loadedValue = value.load()) {
+-      value.store(nullptr);
+-      if (auto loadedDestroyFn = destroyFn.load()) {
+-        destroyFn.store(nullptr);
++      if (auto loadedDestroyFn = destroyFn.exchange(nullptr))
+         loadedDestroyFn(loadedValue);
+-      }
++      value.store(nullptr);
+     }
++    finalizing.store(false);
+   }
+ };
+ } // namespace
+diff --git a/Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo b/Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo
+new file mode 100644
+index 0000000000..10af3249c7
+--- /dev/null
++++ b/Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo
+@@ -0,0 +1,35 @@
++# RUN: %mojo %s
++
++"""An indexed global stays discoverable until its finalizer returns."""
++from std.ffi import _Global
++from std.os import abort
++
++
++struct Store(Movable):
++    var value: Int
++
++    def __init__(out self):
++        self.value = 42
++
++    def __deinit__(deinit self):
++        try:
++            var same = GLOBAL.get_or_create_indexed_ptr(_Global._unused)
++            if Int(same) != Int(Pointer(to=self)):
++                abort("Indexed lookup recreated the global during finalization")
++            if same[].value != 42:
++                abort("Indexed lookup lost the live global payload")
++            print("PASS indexed global finalized with stable identity")
++        except:
++            abort("Indexed global lookup failed during finalization")
++
++
++def create() -> Store:
++    return Store()
++
++
++comptime GLOBAL = _Global["native.global_indexed_drop", create]
++
++
++def main() raises:
++    _ = GLOBAL.get_or_create_indexed_ptr(_Global._unused)
++    print("PASS indexed global initialized")
+diff --git a/Mojo/unittests/CompilerRT/GlobalsTest.cpp b/Mojo/unittests/CompilerRT/GlobalsTest.cpp
+index 5de27d0ef4..2b1c0c9154 100644
+--- a/Mojo/unittests/CompilerRT/GlobalsTest.cpp
++++ b/Mojo/unittests/CompilerRT/GlobalsTest.cpp
+@@ -30,6 +30,8 @@ COMPILERRT_EXPORT void *KGEN_CompilerRT_GetGlobalOrNull(llvm::StringRef name);
+ COMPILERRT_EXPORT void KGEN_CompilerRT_InsertGlobal(llvm::StringRef name,
+                                                     void *value);
+ COMPILERRT_EXPORT void KGEN_CompilerRT_DestroyGlobals();
++COMPILERRT_EXPORT void *KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++    size_t index, void *(*initFn)(), void (*destroyFn)(void *));
+ 
+ namespace {
+ 
+@@ -48,6 +50,22 @@ void *createTestObject() { return new TestObject(42); }
+ 
+ void destroyTestObject(void *obj) { delete static_cast<TestObject *>(obj); }
+ 
++void destroyIndexedWithLookup(void *obj) {
++  int before = constructCount.load();
++  void *same = KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++      2, createTestObject, destroyIndexedWithLookup);
++  EXPECT_EQ(same, obj);
++  EXPECT_EQ(constructCount.load(), before);
++  if (same == obj) {
++    KGEN_CompilerRT_DestroyGlobals();
++    EXPECT_EQ(KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++                  2, createTestObject, destroyIndexedWithLookup),
++              obj);
++    EXPECT_EQ(constructCount.load(), before);
++  }
++  destroyTestObject(obj);
++}
++
+ struct GlobalsTest : public ::testing::Test {
+ protected:
+   void SetUp() override {
+@@ -246,3 +264,32 @@ TEST_F(GlobalsTest, ProbeExhaustionScenario) {
+   EXPECT_EQ(failureCount, 0) << "Unexpected failures creating globals";
+   EXPECT_GT(successCount, 0) << "Should have created at least some globals";
+ }
++
++TEST_F(GlobalsTest, IndexedFinalizerRetainsIdentity) {
++  for (int lifetime = 1; lifetime <= 2; ++lifetime) {
++    ASSERT_NE(KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++                  2, createTestObject, destroyIndexedWithLookup),
++              nullptr);
++    EXPECT_EQ(constructCount.load(), lifetime);
++    KGEN_CompilerRT_DestroyGlobals();
++    EXPECT_EQ(destructCount.load(), lifetime);
++    KGEN_CompilerRT_DestroyGlobals();
++    EXPECT_EQ(destructCount.load(), lifetime);
++  }
++}
++
++TEST_F(GlobalsTest, IndexedWithoutFinalizerIsCleared) {
++  auto *first = KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++      2, createTestObject, nullptr);
++  ASSERT_NE(first, nullptr);
++  KGEN_CompilerRT_DestroyGlobals();
++  EXPECT_EQ(destructCount.load(), 0);
++  auto *second = KGEN_CompilerRT_GetOrCreateGlobalIndexed(
++      2, createTestObject, destroyTestObject);
++  ASSERT_NE(second, nullptr);
++  EXPECT_NE(second, first);
++  EXPECT_EQ(constructCount.load(), 2);
++  KGEN_CompilerRT_DestroyGlobals();
++  EXPECT_EQ(destructCount.load(), 1);
++  delete static_cast<TestObject *>(first);
++}

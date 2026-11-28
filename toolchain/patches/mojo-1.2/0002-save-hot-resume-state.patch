@@ -1,0 +1,22 @@
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -621,6 +621,19 @@
+       FuncType::get(builder.getContext(),
+                     resumeFunction.getBodyRegion().front().getArgumentTypes(),
+                     resumeFunction.getResultTypes())));
++
++  // Each hot resume may reach another suspension point. Save that point's
++  // state, just as createColdResume and createHotRamp do. The first-state
++  // pruning above preserves SuspendOp boundaries and their traversal order.
++  int susId = 0;
++  Value continuation = resumeFunction.getBodyRegion().getArgument(0);
++  resumeFunction.walk([&](SuspendOp suspendOp) {
++    builder.setInsertionPoint(suspendOp);
++    Value newState =
++        ParamConstantOp::create(builder, builder.getI32IntegerAttr(++susId));
++    Value stateSlot = StructGEPOp::create(builder, continuation, State);
++    StoreOp::create(builder, newState, stateSlot);
++  });
+ }
+ 
+ FuncOp LowerAsyncBuildContext::createSharedResume(StringRef prefix,

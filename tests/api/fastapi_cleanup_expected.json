@@ -1,0 +1,722 @@
+{
+ "start": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": []
+  }
+ },
+ "ok, in reverse order, once each": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "ABB"
+  }
+ },
+ "ok, in reverse order, once each, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "a:setup",
+    "handler",
+    "a:exit ok",
+    "b:exit ok"
+   ]
+  }
+ },
+ "the same dependency at both scopes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "scopes"
+  }
+ },
+ "the same dependency at both scopes, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "b:setup",
+    "handler",
+    "b:exit ok",
+    "b:exit ok"
+   ]
+  }
+ },
+ "an HTTPException seen by each": {
+  "status": 418,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "teapot"
+  }
+ },
+ "an HTTPException seen by each, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "a:setup",
+    "handler",
+    "a:exit 418",
+    "b:exit 418"
+   ]
+  }
+ },
+ "translated at function scope": {
+  "status": 409,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "translated"
+  }
+ },
+ "translated at function scope, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "t:setup",
+    "handler",
+    "t:exit error",
+    "b:exit 409"
+   ]
+  }
+ },
+ "translated at request scope": {
+  "status": 409,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "translated"
+  }
+ },
+ "translated at request scope, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "t:setup",
+    "handler",
+    "t:exit error"
+   ]
+  }
+ },
+ "translated by an async one": {
+  "status": 409,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "translated late"
+  }
+ },
+ "translated by an async one, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "at:setup",
+    "handler",
+    "at:exit error"
+   ]
+  }
+ },
+ "an unhandled error": {
+  "status": 500,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "body": "Internal Server Error"
+ },
+ "an unhandled error, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "handler",
+    "b:exit error"
+   ]
+  }
+ },
+ "a commit failing after success": {
+  "status": 409,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "commit failed"
+  }
+ },
+ "a commit failing after success, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "handler",
+    "commit:exit ok",
+    "b:exit 409"
+   ]
+  }
+ },
+ "validation after setup": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "query",
+      "n"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "validation after setup, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "b:exit 422"
+   ]
+  }
+ },
+ "a failed setup": {
+  "status": 403,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": "refused"
+  }
+ },
+ "a failed setup, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "b:setup",
+    "b:exit 403"
+   ]
+  }
+ },
+ "async, request scope": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "pooled"
+  }
+ },
+ "async, request scope, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "pool:setup",
+    "handler",
+    "pool:exit ok"
+   ]
+  }
+ },
+ "async, function scope": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "early"
+  }
+ },
+ "async, function scope, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "pool:setup",
+    "handler",
+    "pool:exit ok"
+   ]
+  }
+ },
+ "raising after the response": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "text": "late"
+  }
+ },
+ "raising after the response, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "handler",
+    "late:exit ok"
+   ]
+  }
+ },
+ "an error a cleanup would swallow": {
+  "status": 500,
+  "content-type": "text/plain; charset=utf-8",
+  "allow": null,
+  "location": null,
+  "body": "Internal Server Error"
+ },
+ "an error a cleanup would swallow, log": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "log": [
+    "handler",
+    "swallow:exit 418"
+   ]
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Cleanup",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/ok": {
+     "get": {
+      "summary": "Read Ok",
+      "operationId": "read_ok_ok_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/scopes": {
+     "get": {
+      "summary": "Read Scopes",
+      "operationId": "read_scopes_scopes_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/teapot": {
+     "get": {
+      "summary": "Read Teapot",
+      "operationId": "read_teapot_teapot_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/boom": {
+     "get": {
+      "summary": "Read Boom",
+      "operationId": "read_boom_boom_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/boom-late": {
+     "get": {
+      "summary": "Read Boom Late",
+      "operationId": "read_boom_late_boom_late_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/boom-async": {
+     "get": {
+      "summary": "Read Boom Async",
+      "operationId": "read_boom_async_boom_async_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/crash": {
+     "get": {
+      "summary": "Read Crash",
+      "operationId": "read_crash_crash_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/commit": {
+     "get": {
+      "summary": "Read Commit",
+      "operationId": "read_commit_commit_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/invalid": {
+     "get": {
+      "summary": "Read Invalid",
+      "operationId": "read_invalid_invalid_get",
+      "parameters": [
+       {
+        "name": "n",
+        "in": "query",
+        "required": true,
+        "schema": {
+         "type": "integer",
+         "title": "N"
+        }
+       }
+      ],
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/setup-fails": {
+     "get": {
+      "summary": "Read Setup Fails",
+      "operationId": "read_setup_fails_setup_fails_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/pooled": {
+     "get": {
+      "summary": "Read Pooled",
+      "operationId": "read_pooled_pooled_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/pooled-early": {
+     "get": {
+      "summary": "Read Pooled Early",
+      "operationId": "read_pooled_early_pooled_early_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/late": {
+     "get": {
+      "summary": "Read Late",
+      "operationId": "read_late_late_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/swallowed": {
+     "get": {
+      "summary": "Read Swallowed",
+      "operationId": "read_swallowed_swallowed_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Out"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/log": {
+     "get": {
+      "summary": "Read Log",
+      "operationId": "read_log_log_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Log"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Log": {
+      "properties": {
+       "log": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Log"
+       }
+      },
+      "type": "object",
+      "required": [
+       "log"
+      ],
+      "title": "Log"
+     },
+     "Out": {
+      "properties": {
+       "text": {
+        "type": "string",
+        "title": "Text"
+       }
+      },
+      "type": "object",
+      "required": [
+       "text"
+      ],
+      "title": "Out"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,102 @@
+diff --git a/Mojo/stdlib/std/sys/intrinsics.mojo b/Mojo/stdlib/std/sys/intrinsics.mojo
+index 4327e42acb..4d1e7c231c 100644
+--- a/Mojo/stdlib/std/sys/intrinsics.mojo
++++ b/Mojo/stdlib/std/sys/intrinsics.mojo
+@@ -77,6 +77,37 @@ def llvm_intrinsic[
+         ](loaded_pack)
+ 
+ 
++# LLVM requires a constant alignment. Pass it as an individual operand
++# so lowering can read it even when a runtime argument pack is not folded.
++@inline(.always)
++def _masked_read[
++    intrin: StaticString, alignment: Int,
++    dtype: DType, size: SIMDLength, Address: TrivialRegisterPassable,
++](
++    address: Address, mask: SIMD[.bool, size], passthrough: SIMD[dtype, size],
++) -> SIMD[dtype, size]:
++    var result = __mlir_op.`pop.call_llvm_intrinsic`[
++        intrin=_get_kgen_string[intrin](),
++        _type=SIMD[dtype, size]._mlir_type,
++        hasSideEffects=True.__mlir_i1__(),
++    ](
++        address, Int32(alignment)._mlir_value,
++        mask._mlir_value, passthrough._mlir_value,
++    )
++    return SIMD[dtype, size](mlir_value=result)
++
++
++@inline(.always)
++def _masked_write[
++    intrin: StaticString, alignment: Int, Address: TrivialRegisterPassable,
++](value: SIMD, address: Address, mask: SIMD[.bool, _]):
++    __mlir_op.`pop.call_llvm_intrinsic`[
++        intrin=_get_kgen_string[intrin](),
++        _type=None,
++        hasSideEffects=True.__mlir_i1__(),
++    ](value._mlir_value, address, Int32(alignment)._mlir_value, mask._mlir_value)
++
++
+ # ===-----------------------------------------------------------------------===#
+ # _gather
+ # ===-----------------------------------------------------------------------===#
+@@ -157,19 +188,14 @@ def gather[
+             )
+         return result
+ 
+-    var result = llvm_intrinsic[
+-        "llvm.masked.gather",
+-        SIMD[dtype, size]._mlir_type,
+-    ](
++    var loaded = _masked_read["llvm.masked.gather", alignment](
+         Pointer(to=base).unsafe_bitcast[
+             __mlir_type[`!kgen.simd<`, size._mlir_value, `, address>`],
+         ]()[],
+-        Int32(alignment),
+         mask,
+         passthrough,
+     )
+     _ = base
+-    var loaded = SIMD[dtype, size](mlir_value=result)
+     comptime if dtype.is_floating_point():
+         _check_not_poison_masked[dtype, size](loaded, mask)
+     return loaded
+@@ -247,12 +273,11 @@ def scatter[
+             )
+             ptr.unsafe_store(value[0])
+         return
+-    llvm_intrinsic["llvm.masked.scatter", NoneType](
++    _masked_write["llvm.masked.scatter", alignment](
+         value,
+         Pointer(to=base).unsafe_bitcast[
+             __mlir_type[`!kgen.simd<`, size._mlir_value, `, address>`],
+         ]()[],
+-        Int32(alignment),
+         mask,
+     )
+     _ = base
+@@ -553,9 +578,8 @@ def masked_load[
+     comptime if size == 1:
+         return addr.unsafe_load() if mask else SIMD[dtype, size](passthrough[0])
+ 
+-    var result = llvm_intrinsic["llvm.masked.load", SIMD[dtype, size]](
+-        addr.unsafe_bitcast[NoneType](),
+-        Int32(alignment),
++    var result = _masked_read["llvm.masked.load", alignment](
++        addr.unsafe_bitcast[NoneType]()._mlir_value,
+         mask,
+         passthrough,
+     )
+@@ -596,10 +620,9 @@ def masked_store[
+             addr.unsafe_store(value[0])
+         return
+ 
+-    llvm_intrinsic["llvm.masked.store", NoneType](
++    _masked_write["llvm.masked.store", alignment](
+         value,
+-        addr.unsafe_bitcast[NoneType](),
+-        Int32(alignment),
++        addr.unsafe_bitcast[NoneType]()._mlir_value,
+         mask,
+     )
+ 

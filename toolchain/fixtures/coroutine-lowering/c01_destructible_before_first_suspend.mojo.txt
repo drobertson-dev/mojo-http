@@ -1,0 +1,28 @@
+# EXPECT: compiler crash (Mojo 1.1.0)
+# An awaited child that creates *and destroys* a destructible value before its
+# first suspension point crashes the compiler while generating its hot ramp.
+# The same code after the first `await`, or moved into a plain `def`, works.
+from _common import Park, Slot
+from std.builtin._coroutine import _coro_resume_fn
+
+
+async def child(x: Int, s: Slot) -> Int:
+    var n = 0
+    var t = String("a") + String(x)
+    n = t.byte_length()  # last use of `t`: destroyed before the suspension
+    await Park(s)
+    return x + 1 + n * 0
+
+
+async def parent(n: Int, s: Slot) -> Int:
+    return await child(n, s)
+
+
+def main():
+    var slot = 0
+    var coro = parent(1, Pointer(to=slot).unsafe_origin_cast[MutUntrackedOrigin]())
+    var result = 0
+    coro._set_result_slot(Pointer(to=result))
+    coro._set_noop_callback()
+    _coro_resume_fn(coro._handle)
+    coro^._unsafe_force_deinit()

@@ -1,0 +1,113 @@
+{
+  "policy": "Protocol-specific request-target forms and undecoded native views; no proxying or CONNECT tunnel implied",
+  "cases": [
+    {
+      "name": "origin",
+      "method": "GET",
+      "target_hex": "2f7461726765742f2543332542433f713d253246",
+      "path": "/target/%C3%BC",
+      "query": "q=%2F",
+      "h1_accepted": true,
+      "h2_accepted": true
+    },
+    {
+      "name": "absolute-path",
+      "method": "GET",
+      "target_hex": "687474703a2f2f6578616d706c652e746573742f7461726765742f2543332542433f713d253246",
+      "path": "/target/%C3%BC",
+      "query": "q=%2F",
+      "h1_accepted": true,
+      "h2_accepted": false
+    },
+    {
+      "name": "absolute-empty",
+      "method": "GET",
+      "target_hex": "687474703a2f2f6578616d706c652e74657374",
+      "path": "/",
+      "query": "",
+      "h1_accepted": true,
+      "h2_accepted": false
+    },
+    {
+      "name": "absolute-query",
+      "method": "GET",
+      "target_hex": "687474703a2f2f6578616d706c652e746573743f713d253246",
+      "path": "/",
+      "query": "q=%2F",
+      "h1_accepted": true,
+      "h2_accepted": false
+    },
+    {
+      "name": "absolute-https",
+      "method": "GET",
+      "target_hex": "68747470733a2f2f6578616d706c652e746573743a3434332f7461726765742f2543332542433f783d31",
+      "path": "/target/%C3%BC",
+      "query": "x=1",
+      "h1_accepted": true,
+      "h2_accepted": false
+    },
+    {
+      "name": "absolute-ipv6",
+      "method": "GET",
+      "target_hex": "687474703a2f2f5b3a3a315d3a383038302f7461726765742f254333254243",
+      "path": "/target/%C3%BC",
+      "query": "",
+      "h1_accepted": true,
+      "h2_accepted": false
+    },
+    {
+      "name": "userinfo",
+      "method": "GET",
+      "target_hex": "687474703a2f2f75736572406578616d706c652e746573742f7461726765742f78",
+      "path": null,
+      "query": null,
+      "h1_accepted": false,
+      "h2_accepted": false
+    },
+    {
+      "name": "empty-authority",
+      "method": "GET",
+      "target_hex": "687474703a2f2f2f7461726765742f78",
+      "path": null,
+      "query": null,
+      "h1_accepted": false,
+      "h2_accepted": false
+    },
+    {
+      "name": "bare-target",
+      "method": "GET",
+      "target_hex": "7461726765742f78",
+      "path": null,
+      "query": null,
+      "h1_accepted": false,
+      "h2_accepted": false
+    },
+    {
+      "name": "options-star",
+      "method": "OPTIONS",
+      "target_hex": "2a",
+      "path": "*",
+      "query": "",
+      "h1_accepted": true,
+      "h2_accepted": true
+    },
+    {
+      "name": "get-star",
+      "method": "GET",
+      "target_hex": "2a",
+      "path": null,
+      "query": null,
+      "h1_accepted": false,
+      "h2_accepted": false
+    },
+    {
+      "name": "lower-options-star",
+      "method": "options",
+      "target_hex": "2a",
+      "path": null,
+      "query": null,
+      "h1_accepted": false,
+      "h2_accepted": false
+    }
+  ]
+}

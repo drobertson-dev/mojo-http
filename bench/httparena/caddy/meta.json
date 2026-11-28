@@ -1,0 +1,21 @@
+{
+  "display_name": "mojo-http + Caddy",
+  "language": "Mojo",
+  "type": "experimental",
+  "mode": "standard",
+  "completeness": {
+    "routing": true,
+    "middleware": true,
+    "request": true,
+    "response": true
+  },
+  "engine": "mojo-http",
+  "description": "The mojo-http entry's image, unchanged, behind Caddy 2.10 for the gateway profiles: Caddy terminates TLS with HTTP/2 and HTTP/3 on 8443 and serves /static from disk with its .br/.gz twins; /baseline2, /json and /async-db go to mojo-http on 127.0.0.1:8080 over pooled HTTP/1.1.",
+  "repo": "https://github.com/drobertson-dev/mojo-http",
+  "enabled": true,
+  "tests": [
+    "gateway-64",
+    "gateway-h3"
+  ],
+  "maintainers": []
+}

@@ -1,0 +1,58 @@
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -52,10 +52,10 @@
+   return opToState.at(definingOp);
+ }
+ 
+-/// A stack address can survive a suspension through a bitcast or GEP, even if
+-/// the allocation itself has no direct use in the resumed state. It can also
+-/// escape through a store whose destination is later spilled. Follow address
+-/// projections before deciding whether the storage belongs in the frame.
++/// A stack address can survive a suspension through a pointer-valued result,
++/// a loop block argument, or a structured control-flow result, even if the
++/// allocation itself has no direct use in the resumed state. A store or
++/// pointer-to-index cast can also hide the address from this SSA walk.
+ static bool needsPersistentStackAddress(
+     StackAllocationOp allocation, const DenseMap<Operation *, int> &opToState) {
+   int allocationState = opToState.at(allocation);
+@@ -73,11 +73,35 @@
+       if (auto store = dyn_cast<POP::StoreOp>(user)) {
+         if (store.getArg() == address)
+           return true;
+-      }
+-      if (isa<KGEN::StructGEPOp, POP::ArrayGEPOp, POP::OffsetOp,
+-              POP::PointerBitcastOp>(user) &&
+-          user->getOperand(0) == address)
+-        worklist.push_back(user->getResult(0));
++        continue;
++      }
++      if (auto loop = dyn_cast<HLCF::LoopOp>(user)) {
++        worklist.push_back(
++            loop.getBodyBlock().getArgument(use.getOperandNumber()));
++        continue;
++      }
++      if (isa<HLCF::YieldOp, HLCF::BreakOp, HLCF::MatchCompleteOp>(user)) {
++        Operation *parent = HLCF::getParentNode(
++            cast<HLCF::ControlFlowTerminator>(user));
++        worklist.push_back(parent->getResult(use.getOperandNumber()));
++        continue;
++      }
++      if (isa<HLCF::ContinueOp>(user)) {
++        auto loop = cast<HLCF::LoopOp>(HLCF::getParentNode(
++            cast<HLCF::ControlFlowTerminator>(user)));
++        worklist.push_back(
++            loop.getBodyBlock().getArgument(use.getOperandNumber()));
++        continue;
++      }
++      if (isa<POP::PointerToIndexOp>(user))
++        return true;
++      // Loading through this address does not propagate the address itself.
++      // A self-reference would first need a store, which is handled above.
++      if (isa<POP::LoadOp>(user))
++        continue;
++      for (Value result : user->getResults())
++        if (isa<PointerType>(result.getType()))
++          worklist.push_back(result);
+     }
+   }
+   return false;

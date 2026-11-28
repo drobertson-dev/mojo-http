@@ -1,0 +1,83 @@
+diff --git a/Mojo/lib/Transforms/SCCP.cpp b/Mojo/lib/Transforms/SCCP.cpp
+--- a/Mojo/lib/Transforms/SCCP.cpp
++++ b/Mojo/lib/Transforms/SCCP.cpp
+@@ -634,8 +634,13 @@
+       processControlFlowTerminator(term, state);
+       // Tell parent region that there is early exit (so that the parent region
+       // can decide whether to continue traverse the rest of the operation or
+-      // not).
+-      hasEarlyExits = isa<ContinueOp, BreakOp, HLCF::UnreachableOp>(op);
++      // not). Control leaves early whenever the terminator does not go to the
++      // end of the operation this region belongs to: a break or a continue,
++      // and as much a return or a raise, whose target is further out. After
++      // an `if` whose only branch taken returns, nothing runs, and the
++      // results of the `if` have no value.
++      hasEarlyExits = isa<ContinueOp, BreakOp, HLCF::UnreachableOp>(op) ||
++                      getParentNode(term) != region.getParentOp();
+       break;
+     }
+ 
+diff --git a/Mojo/test/kgen/transforms/sccp.mlir b/Mojo/test/kgen/transforms/sccp.mlir
+--- a/Mojo/test/kgen/transforms/sccp.mlir
++++ b/Mojo/test/kgen/transforms/sccp.mlir
+@@ -913,3 +913,60 @@
+   // CHECK: hlcf.return %[[Y]] : !kgen.scalar<index>
+   hlcf.return %y : !kgen.scalar<index>
+ }
++
++// A return leaves the region it is in as a break does. Neither branch of this
++// `if` yields: what follows it does not run, and reads a result that has no
++// value. The analysis stops there.
++// CHECK-LABEL: kgen.func @nothing_runs_after_if_that_returns
++kgen.func @nothing_runs_after_if_that_returns(%a: !kgen.scalar<index>, %c: !kgen.scalar<bool>) -> !kgen.scalar<index> {
++  // CHECK: %[[R:.*]] = hlcf.loop () -> !kgen.scalar<index> {
++  %r = hlcf.loop () -> !kgen.scalar<index> {
++    %4 = hlcf.if %c -> !kgen.scalar<index> {
++      hlcf.return %a : !kgen.scalar<index>
++    } else {
++      hlcf.break %a : !kgen.scalar<index>
++    }
++    %5 = pop.sub %4, %a : !kgen.scalar<index>
++    hlcf.break %5 : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %[[R]] : !kgen.scalar<index>
++  hlcf.return %r : !kgen.scalar<index>
++}
++
++// The same with the only branch taken: the condition is known, that branch
++// returns, and the other, which yields the result, is not walked.
++// CHECK-LABEL: kgen.func @nothing_runs_after_taken_branch_returns
++kgen.func @nothing_runs_after_taken_branch_returns(%a: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: hlcf.if
++  %4 = hlcf.if %ct -> !kgen.scalar<index> {
++    hlcf.return %a : !kgen.scalar<index>
++  } else {
++    hlcf.yield %a : !kgen.scalar<index>
++  }
++  %5 = pop.sub %4, %a : !kgen.scalar<index>
++  // CHECK: hlcf.return %{{.*}} : !kgen.scalar<index>
++  hlcf.return %5 : !kgen.scalar<index>
++}
++
++// And with a raise: the branch taken leaves the try region.
++// CHECK-LABEL: kgen.func @nothing_runs_after_taken_branch_raises
++kgen.func @nothing_runs_after_taken_branch_raises(%a: !kgen.scalar<index>) -> !kgen.scalar<index> {
++  %ct = kgen.param.constant: scalar<bool> = <true>
++  // CHECK: lit.try "t"
++  %t = lit.try "t" -> !kgen.scalar<index> {
++    %4 = hlcf.if %ct -> !kgen.scalar<index> {
++      lit.try.raise "t" %a : !kgen.scalar<index>
++    } else {
++      hlcf.yield %a : !kgen.scalar<index>
++    }
++    %5 = pop.sub %4, %a : !kgen.scalar<index>
++    lit.try.yield %5 : !kgen.scalar<index>
++  } except (%e: !kgen.scalar<index>) {
++    lit.try.yield %e : !kgen.scalar<index>
++  } else (%l: !kgen.scalar<index>) {
++    lit.try.yield %l : !kgen.scalar<index>
++  }
++  // CHECK: hlcf.return %{{.*}} : !kgen.scalar<index>
++  hlcf.return %t : !kgen.scalar<index>
++}

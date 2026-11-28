@@ -1,0 +1,373 @@
+--- a/Mojo/include/Mojo/CODialect/COOps.td
++++ b/Mojo/include/Mojo/CODialect/COOps.td
+@@ -129,6 +129,21 @@
+ }
+ 
+ //===----------------------------------------------------------------------===//
++// InvokeIndirectOp
++//===----------------------------------------------------------------------===//
++
++def CO_InvokeIndirectOp : COOp<"invoke_indirect"> {
++  let summary = "Form a cold coroutine from a runtime async callable.";
++  let arguments = (ins KGEN_FuncTypeGeneratorType:$callee,
++      Variadic<AnyType>:$arguments);
++  let results = (outs CoroutineType:$coroutine);
++  let assemblyFormat = [{
++    $callee `(` $arguments `)` attr-dict `:` functional-type(operands, results)
++  }];
++  let hasVerifier = 1;
++}
++
++//===----------------------------------------------------------------------===//
+ // ExecuteOp
+ //===----------------------------------------------------------------------===//
+ 
+--- a/Mojo/include/Mojo/LITDialect/LITOps.td
++++ b/Mojo/include/Mojo/LITDialect/LITOps.td
+@@ -1178,6 +1178,28 @@
+ }
+ 
+ //===----------------------------------------------------------------------===//
++// AsyncCallIndirectOp
++//===----------------------------------------------------------------------===//
++
++def LIT_AsyncCallIndirectOp : LITOp<"async.call_indirect"> {
++  let summary = "Form a cold coroutine from a runtime async callable.";
++  let arguments = (ins LIT_FnTypeGeneratorType:$callee,
++      KGEN_ParameterExprArrayAttr:$implicitOrigins,
++      Variadic<AnyType>:$arguments);
++  let results = (outs CoroutineType:$coroutine);
++  let assemblyFormat = [{
++    $callee `` custom<OriginParams>($implicitOrigins) `(` $arguments `)` `:`
++    custom<Generator>(type($callee)) attr-dict ``
++    custom<AsyncCallIndirectOpTypes>(type($arguments), ref(type($callee)),
++                                     ref($implicitOrigins))
++  }];
++  let hasVerifier = 1;
++  let extraClassDeclaration = [{
++    FnTypeGeneratorType getCalleeType() { return getCallee().getType(); }
++  }];
++}
++
++//===----------------------------------------------------------------------===//
+ // EndFnOp
+ //===----------------------------------------------------------------------===//
+ 
+--- a/Mojo/lib/CODialect/COOps.cpp
++++ b/Mojo/lib/CODialect/COOps.cpp
+@@ -137,6 +137,14 @@
+   auto op =
+       ExecuteOp::create(b, getLoc(), getCalleeType().getBody().getResults());
+   return {{op, [](Operation *) {}}};
++}
++
++LogicalResult InvokeIndirectOp::verify() {
++  auto signature = getCallee().getType().getBody();
++  if (!signature.isAsync())
++    return emitOpError("callable must be 'async'");
++  return verifyCallOperands(*this, getArguments(), signature,
++                            /*ignoreByRef=*/true);
+ }
+ 
+ //===----------------------------------------------------------------------===//
+--- a/Mojo/lib/LITDialect/LITOps.cpp
++++ b/Mojo/lib/LITDialect/LITOps.cpp
+@@ -2405,6 +2405,31 @@
+ }
+ 
+ //===----------------------------------------------------------------------===//
++// AsyncCallIndirectOp
++//===----------------------------------------------------------------------===//
++
++static ParseResult
++parseAsyncCallIndirectOpTypes(AsmParser &p, SmallVectorImpl<Type> &operandTypes,
++                              Type calleeType,
++                              ArrayRef<TypedAttr> implicitOrigins) {
++  SmallVector<Type> results;
++  return parseCallOpTypes(p, operandTypes, results, calleeType,
++                          implicitOrigins);
++}
++
++static void printAsyncCallIndirectOpTypes(AsmPrinter &, Operation *, TypeRange,
++                                          Type, ArrayRef<TypedAttr>) {}
++
++LogicalResult AsyncCallIndirectOp::verify() {
++  auto sig = getCalleeType().getBody();
++  if (!sig.isAsync())
++    return emitOpError("callable must be 'async'");
++  if (failed(verifyOriginParams(*this, sig)))
++    return failure();
++  return verifyCallOp(*this, sig, getArguments(), /*results=*/{});
++}
++
++//===----------------------------------------------------------------------===//
+ // ReturnOp
+ //===----------------------------------------------------------------------===//
+ 
+--- a/Mojo/lib/LITDialect/LITTypes.cpp
++++ b/Mojo/lib/LITDialect/LITTypes.cpp
+@@ -1751,5 +1751,7 @@
+     return directCall.getCalleeType();
+   if (auto indirectCall = dyn_cast<LIT::CallIndirectOp>(op))
+     return indirectCall.getCalleeType();
++  if (auto indirectCall = dyn_cast<LIT::AsyncCallIndirectOp>(op))
++    return indirectCall.getCalleeType();
+   return {};
+ }
+--- a/Mojo/lib/LITDialect/OriginTrackable.cpp
++++ b/Mojo/lib/LITDialect/OriginTrackable.cpp
+@@ -133,7 +133,8 @@
+     if (isTypeObviouslyTrivial(v.getType()))
+       return;
+ 
+-    if (isa<KGENCallOpInterface, LIT::CallIndirectOp>(res.getOwner())) {
++    if (isa<KGENCallOpInterface, LIT::CallIndirectOp, LIT::AsyncCallIndirectOp>(
++            res.getOwner())) {
+       // Otherwise we tell CheckLifetimes to track it because it is either an
+       // owned register result or it doesn't matter because it is trivial.
+       name = StringAttr::get(v.getContext(), "(call result)");
+@@ -276,8 +277,9 @@
+     assert(conventions.size() == op.getNumOperands());
+   } else {
+     // Otherwise must be a call indirect.
+-    signature = cast<LIT::CallIndirectOp>(op).getCallee().getType().getBody();
+-    conventions = signature.getArgConventions();
++    signature = cast<FnTypeGeneratorType>(op.getOperand(0).getType()).getBody();
++    conventions = signature.getArgConventions().drop_back(
++        signature.getNumAsyncReturnSlots());
+ 
+     // We use the callee value, and process the rest as operands.
+     operands.push_back({op.getOperand(0), OperandEffect::regUse});
+@@ -539,7 +541,8 @@
+ 
+   // If this is a call, investigate each of the operands along with the
+   // argument convention effects.
+-  if (isa<LIT::CallIndirectOp, KGENCallOpInterface>(op)) {
++  if (isa<LIT::CallIndirectOp, LIT::AsyncCallIndirectOp, KGENCallOpInterface>(
++          op)) {
+     analyzeCallOp(op);
+     return {};
+   }
+--- a/Mojo/lib/LowerLIT/LowerLIT.cpp
++++ b/Mojo/lib/LowerLIT/LowerLIT.cpp
+@@ -238,6 +238,9 @@
+     } else if (auto call = dyn_cast<LIT::AsyncCallOp>(op)) {
+       b.replaceOpWithNewOp<CO::InvokeOp>(call, call.getCallee(),
+                                          call.getOperands());
++    } else if (auto call = dyn_cast<LIT::AsyncCallIndirectOp>(op)) {
++      b.replaceOpWithNewOp<CO::InvokeIndirectOp>(call, call.getCallee(),
++                                                 call.getArguments());
+     } else if (auto returnOp = dyn_cast<ErrorReturnOp>(op)) {
+       b.replaceOpWithNewOp<HLCF::ReturnOp>(returnOp, returnOp.getResult());
+     } else if (auto funcOp = dyn_cast<FnOp>(op)) {
+--- a/Mojo/lib/MojoParser/MojoUtils.cpp
++++ b/Mojo/lib/MojoParser/MojoUtils.cpp
+@@ -109,15 +109,15 @@
+   return specializeStruct(paramBinds, cast<StructASTDecl>(decl)->getOp(), decl);
+ }
+ 
+-CValue LIT::materializeAsyncCallAsCoroutine(IREmitter &emitter,
+-                                            AsyncCallOp call,
++CValue LIT::materializeAsyncCallAsCoroutine(IREmitter &emitter, Value coroutine,
++                                            ValueRange arguments,
+                                             const ExprNode *expr,
+                                             FnTypeGeneratorType sig,
+                                             ExprDest &dest) {
+   // Collect any origins uttered in any operands or the capture set.
+   SmallVector<Type> operandTypes;
+   for (auto [value, convention] :
+-       llvm::zip(call.getOperands(), sig.getArgConventions())) {
++       llvm::zip(arguments, sig.getArgConventions())) {
+     Type type = value.getType();
+     // Ownership moves into the coroutine. Keep origins embedded in the
+     // payload, but do not borrow the caller storage that was just consumed.
+@@ -128,8 +128,8 @@
+   }
+   SmallVector<TypedAttr> origins =
+       emitter.shared.cachedOriginFinder.findOriginsIn(
+-          operandTypes, call.getCalleeType().getBody().getCaptureOrigins());
+-  auto argumentsOrigin = OriginSetAttr::get(call.getContext(), origins);
++          operandTypes, sig.getBody().getCaptureOrigins());
++  auto argumentsOrigin = OriginSetAttr::get(coroutine.getContext(), origins);
+ 
+   ASTType coroutineType =
+       getBoundCoroutineType(emitter.getDeclScope(), expr, sig, argumentsOrigin);
+@@ -139,8 +139,9 @@
+   }
+ 
+   return emitter.emitConstructorCall(
+-      coroutineType, CallOperands(CallSyntax::kImplicitConvert, expr,
+-                                  std::move(dest), {{SRValue(call), expr}}));
++      coroutineType,
++      CallOperands(CallSyntax::kImplicitConvert, expr, std::move(dest),
++                   {{SRValue(coroutine), expr}}));
+ }
+ 
+ void LIT::markRegionUnreachable(Region *deadRegion, Location unreachableLoc) {
+--- a/Mojo/lib/MojoParser/MojoUtils.h
++++ b/Mojo/lib/MojoParser/MojoUtils.h
+@@ -30,7 +30,6 @@
+ 
+ namespace M::KGEN::LIT {
+ class ASTDecl;
+-class AsyncCallOp;
+ class CachedOriginFinder;
+ class CValue;
+ class ExprNode;
+@@ -101,7 +100,8 @@
+ 
+ /// Materialize an async call result into the corresponding `Coroutine[...]`
+ /// or `RaisingCoroutine[...]` value.
+-CValue materializeAsyncCallAsCoroutine(IREmitter &emitter, AsyncCallOp call,
++CValue materializeAsyncCallAsCoroutine(IREmitter &emitter, Value coroutine,
++                                       ValueRange arguments,
+                                        const ExprNode *expr,
+                                        FnTypeGeneratorType sig, ExprDest &dest);
+ 
+--- a/Mojo/lib/MojoParser/UncheckedCallEmission.cpp
++++ b/Mojo/lib/MojoParser/UncheckedCallEmission.cpp
+@@ -2039,7 +2039,7 @@
+       // Emit the implicit conversion to Coroutine[T]. We emit into the call's
+       // destination to avoid an extra copy/move of the Coroutine object.
+       callResult = materializeAsyncCallAsCoroutine(
+-          *this, call, callExpr, calleeSig, callOperands.dest);
++          *this, call, callArgs, callExpr, calleeSig, callOperands.dest);
+       if (!callResult)
+         return {};
+     } else {
+@@ -2058,22 +2058,23 @@
+       callEmitter.emitDirectCallWarnings(call, callOperands);
+     }
+   } else {
+-    // TODO(MOCO-788): We need a `lit.async.call_indirect` to model indirect
+-    // async calls.
+-    if (calleeSig.isAsync()) {
+-      emitError(callExpr->getLoc())
+-          << "TODO: indirect calls to async functions not yet supported";
+-      return {};
+-    }
+     // If the callee isn't a PValue, it must be a dynamic callee.
+     Value calleeVal = emitSRValue({callee, callExpr}, EC_CallCalleeValue);
+     assert(calleeVal && "don't have a callee of expected type");
+-    auto call = CallIndirectOp::create(*builder, loc, resultType, calleeVal,
+-                                       implicitOrigins, callArgs);
+-    callResult = SRValue(call.getResult(0));
+-
+-    if (!exclusivityChecker.mayAccessCallerStack())
+-      call.setTailKind(TailKind::Tail);
++    if (calleeSig.isAsync()) {
++      auto call = AsyncCallIndirectOp::create(*builder, loc, calleeVal,
++                                              implicitOrigins, callArgs);
++      callResult = materializeAsyncCallAsCoroutine(
++          *this, call, callArgs, callExpr, calleeSig, callOperands.dest);
++      if (!callResult)
++        return {};
++    } else {
++      auto call = CallIndirectOp::create(*builder, loc, resultType, calleeVal,
++                                         implicitOrigins, callArgs);
++      callResult = SRValue(call.getResult(0));
++      if (!exclusivityChecker.mayAccessCallerStack())
++        call.setTailKind(TailKind::Tail);
++    }
+   }
+ 
+   // If there were any writebacks to handle, emit them before handling raised
+--- a/Mojo/lib/Transforms/LowerArgConventions.cpp
++++ b/Mojo/lib/Transforms/LowerArgConventions.cpp
+@@ -962,13 +962,16 @@
+     // Cold invokes omit trailing result/error slots; async signatures leave
+     // those slots unchanged, so the input transform uses the same indices.
+     // Rewrite operands before the recursive signature replacement below.
+-    if (isa<CO::InvokeOp, CO::HotInvokeOp>(op)) {
+-      auto callee = cast<TypedAttr>(op->getAttr("callee"));
+-      auto signature = cast<FuncTypeGeneratorType>(callee.getType()).getBody();
++    if (isa<CO::InvokeOp, CO::HotInvokeOp, CO::InvokeIndirectOp>(op)) {
++      bool indirect = isa<CO::InvokeIndirectOp>(op);
++      Type calleeType = indirect
++                            ? op->getOperand(0).getType()
++                            : cast<TypedAttr>(op->getAttr("callee")).getType();
++      auto signature = cast<FuncTypeGeneratorType>(calleeType).getBody();
+       ImplicitLocOpBuilder b(op->getLoc(), op);
+       CallsiteTransform transform(b, op, lookupTargetInfo(op), spAttr,
+                                    maxInlineSize);
+-      lowerSignature(signature, 0, &transform);
++      lowerSignature(signature, indirect ? 1 : 0, &transform);
+       return;
+     }
+     if (auto extCall = dyn_cast<POP::ExternalCallOp>(op))
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1441,6 +1441,25 @@
+                                           /*replaceTypes=*/true);
+     asyncFunctions.push_back(funcOp);
+   }
++  // A materialized async function address always denotes its cold ramp.
++  // Inspect nested constant aggregates as well as scalar function constants;
++  // direct invoke attributes alone do not require an extra cold entry point.
++  module.walk([&](Operation *op) {
++    mlir::AttrTypeWalker walker;
++    walker.addWalk([&](SymbolConstantAttr symbol) {
++      auto generator = dyn_cast<FuncTypeGeneratorType>(symbol.getType());
++      if (!generator || !generator.getBody().isAsync())
++        return;
++      auto [entry, inserted] = temperatures.try_emplace(symbol, Temp::Cold);
++      if (!inserted && entry->second == Temp::Hot)
++        entry->second = Temp::Both;
++    });
++    for (NamedAttribute attr : op->getAttrs()) {
++      if (attr.getName() == "callee" && isa<InvokeOp, HotInvokeOp>(op))
++        continue;
++      walker.walk(attr.getValue());
++    }
++  });
+   DenseMap<SymbolConstantAttr, std::pair<SymbolConstantAttr, Type>>
+       asyncFuncToColdRampFunctions;
+   DenseMap<SymbolConstantAttr, std::pair<SymbolConstantAttr, Type>>
+@@ -1574,4 +1593,34 @@
+       getResults->erase();
+     }
+   });
+-}
++
++  // Replace async function values everywhere they may be stored: arguments,
++  // returns, aggregates, and coroutine frame fields. The erased result/error
++  // slots are supplied by await, after the cold call has returned its handle.
++  DenseMap<SymbolConstantAttr, SymbolConstantAttr> coldAddresses;
++  for (auto &[original, lowered] : asyncFuncToColdRampFunctions)
++    coldAddresses[original] = lowered.first;
++  mlir::AttrTypeReplacer addresses;
++  addresses.addReplacement([&](SymbolConstantAttr symbol) -> Attribute {
++    auto it = coldAddresses.find(symbol);
++    return it == coldAddresses.end() ? symbol : it->second;
++  });
++  addresses.addReplacement([&](FuncType signature) -> Type {
++    if (!signature.isAsync())
++      return signature;
++    auto inputs =
++        signature.getArguments().drop_back(signature.getNumAsyncReturnSlots());
++    return FuncType::get(
++        FunctionType::get(module.getContext(), inputs, {headerType}), {},
++        FnEffects().setCapturing(signature.isCapturing()));
++  });
++  addresses.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
++                                         /*replaceLocs=*/true,
++                                         /*replaceTypes=*/true);
++  module.walk([&](InvokeIndirectOp invoke) {
++    rewriter.setInsertionPoint(invoke);
++    rewriter.replaceOpWithNewOp<CallIndirectOp>(
++        invoke, invoke->getResultTypes(), invoke.getCallee(),
++        invoke.getArguments());
++  });
++}
+--- a/Mojo/lib/Transforms/LowerCallingConventions.cpp
++++ b/Mojo/lib/Transforms/LowerCallingConventions.cpp
+@@ -196,7 +196,8 @@
+   // operands above; result-bearing elif ops must drop matching none
+   // results or CF verify sees yield/result arity mismatches.
+   if (isa<HLCF::IfOp, HLCF::LoopOp, CallOp, CallIndirectOp, CO::GetResultsOp,
+-          CO::AwaitOp, CO::InvokeOp, CO::HotInvokeOp>(op)) {
++          CO::AwaitOp, CO::InvokeOp, CO::InvokeIndirectOp, CO::HotInvokeOp>(
++          op)) {
+     auto [anyNone, newResults] = removeNoneTypes(op->getResultTypes());
+     // Exit early if there are no none results.
+     if (!anyNone)

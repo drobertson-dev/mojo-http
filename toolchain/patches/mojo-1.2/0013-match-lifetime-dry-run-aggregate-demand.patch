@@ -1,0 +1,71 @@
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -5381,13 +5381,6 @@
+   if (valueInfo.hasErrorDiagnosed || use.isAllPresent(consumedValues))
+     return false;
+ 
+-  // If we are just computing the consumedValue set, don't actually insert any
+-  // destructor calls.
+-  if (dryRun) {
+-    use.markBits(consumedValues, true);
+-    return false;
+-  }
+-
+   // 'self' in an initializer is modeled as having its whole-object bit set
+   // on entry to the function, but the fields may be in partially initialized
+   // states throughout the body of the initializer.  We only treat the full
+@@ -5432,6 +5425,15 @@
+   // to destroy.
+   auto [accessPath, adjustedUse] = computeAccessPathForMaxUnconsumedField(
+       use, consumedValues, valueInfo, valueSet.getTypeDeclInfo());
++
++  // A loop's dry-run fixed point must carry the same aggregate demand as
++  // destructor insertion. A last use of one field can destroy its enclosing
++  // value; recording only the field permits another last use in the loop body
++  // to destroy that same value before the next condition reads it.
++  if (dryRun) {
++    adjustedUse.markBits(consumedValues, true);
++    return false;
++  }
+ 
+   // If we were passed in a field that matches what we need, use it to avoid
+   // inserting additional GER operations.  Otherwise we re-derive from the root.
+--- a/Mojo/test/mojo-parser/ownership/ownership_cf.mojo
++++ b/Mojo/test/mojo-parser/ownership/ownership_cf.mojo
+@@ -734,6 +734,36 @@
+         use(mem)
+ 
+ 
++# A field use at the loop header must propagate the enclosing owner's demand
++# through the dry-run fixed point. Otherwise both the body and next condition
++# destroy the same reassigned value.
++struct LoopPair(ImplicitlyCopyable):
++    var owner: MemExample
++    var done: Bool
++
++    def __init__(out self):
++        self.owner = MemExample()
++        self.done = False
++
++
++# CHECK-LABEL: lit.fn @"loop_reassign_field_condition
++# CHECK: hlcf.loop
++# CHECK: lit.ref.struct.ger %pair[done]
++# CHECK: lit.call {{.*}}LoopPair::@"__deinit__{{.*}}(%pair)
++# CHECK-NEXT: lit.var.lifetime.end %pair
++# CHECK: lit.var.lifetime.start %pair
++# CHECK-NEXT: lit.call {{.*}}LoopPair::@"__init__{{.*}}(%pair)
++# CHECK: lit.call {{.*}}@"use(
++# CHECK-NOT: __deinit__
++# CHECK: hlcf.continue
++
++def loop_reassign_field_condition():
++    var pair = LoopPair()
++    while not pair.done:
++        pair = LoopPair()
++        use(pair.owner)
++
++
+ # MOCO-4908: a value whose only use is on a path ending in a no-return call
+ # must stay alive for that use and be destroyed on the other path.
+ # CHECK-LABEL: lit.fn @"use_before_noreturn_in_if

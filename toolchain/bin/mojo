@@ -1,0 +1,76 @@
+#!/bin/sh
+# `mojo` in this project's pixi environment (toolchain/activate.sh puts this
+# directory first on PATH): the patched Mojo toolchain this checkout pins
+# (toolchain/dist.lock.json), unpacked under build/toolchain/installed by
+# `pixi run toolchain-install`. Nothing else is tried: a build with another
+# compiler is not this project's build. With no compiler to run it says so
+# and exits 3 (not 127, which pixi answers with its list of tasks).
+#
+#   MOJO_HTTP_TOOLCHAIN=DIR  an unpacked archive anywhere (an absolute
+#                            path), in place of the pinned one: a new build
+#                            of the toolchain, on trial
+#
+# `mojo build ... --sanitize address`: the toolchain carries no
+# AddressSanitizer runtime, so the locked compiler-rt
+# (toolchain/sanitizer.toml, installed on first use under
+# build/toolchain/sanitizer) is linked, and the program is told where to
+# find it. `--external-libasan FILE` on the command line is left alone.
+unset CDPATH  # (with it set, `cd` prints where it went, into the `$(...)` below)
+self=$0
+case $self in
+    */*) ;;
+    *) self=$(command -v -- "$self") || exit 1 ;;
+esac
+while [ -L "$self" ]; do
+    dir=$(cd -P -- "$(dirname -- "$self")" && pwd)
+    self=$(readlink -- "$self")
+    case $self in /*) ;; *) self=$dir/$self ;; esac
+done
+here=$(cd -P -- "$(dirname -- "$self")/../.." && pwd) || exit 1
+if [ -n "${MOJO_HTTP_TOOLCHAIN:-}" ]; then
+    tree=$MOJO_HTTP_TOOLCHAIN
+    if [ ! -x "$tree/bin/mojo" ]; then
+        echo "mojo: error: MOJO_HTTP_TOOLCHAIN names no unpacked toolchain: $tree (an absolute path to one, with bin/mojo in it)" >&2
+        exit 3
+    fi
+else
+    case "$(uname -s)-$(uname -m)" in
+        Linux-x86_64) platform=linux-64 ;;
+        Linux-aarch64) platform=linux-aarch64 ;;
+        Darwin-arm64) platform=osx-arm64 ;;
+        *) platform="$(uname -s)-$(uname -m)" ;;
+    esac
+    name=$(sed -n 's/^ *"archive": "\(mojo-http-toolchain-[^"]*-'"$platform"'\)\.tar\.xz",\{0,1\}$/\1/p' \
+        "$here/toolchain/dist.lock.json" | head -1)
+    if [ -z "$name" ]; then
+        echo "mojo: error: no toolchain is pinned for $platform yet (toolchain/dist.lock.json, toolchain/README.md: platforms)" >&2
+        exit 3
+    fi
+    tree=$here/build/toolchain/installed/$name
+    if [ ! -x "$tree/bin/mojo" ]; then
+        echo "mojo: error: this checkout's compiler is not installed ($tree): pixi run toolchain-install" >&2
+        exit 3
+    fi
+fi
+if [ "${1:-}" = build ]; then
+    asan=0
+    external=0
+    previous=
+    for arg in "$@"; do
+        case $arg in
+            --sanitize=address) asan=1 ;;
+            address) [ "$previous" = --sanitize ] && asan=1 ;;
+            --external-libasan | --external-libasan=*) external=1 ;;
+        esac
+        previous=$arg
+    done
+    if [ $asan = 1 ] && [ $external = 0 ]; then
+        runtime=$(bash "$here/toolchain/checks/sanitizer-runtime.sh") || {
+            echo "mojo: error: the AddressSanitizer runtime could not be installed (toolchain/checks/sanitizer-runtime.sh)" >&2
+            exit 1
+        }
+        shift
+        exec "$tree/bin/mojo" build --external-libasan "$runtime" -Xlinker -rpath -Xlinker "$(dirname "$runtime")" "$@"
+    fi
+fi
+exec "$tree/bin/mojo" "$@"

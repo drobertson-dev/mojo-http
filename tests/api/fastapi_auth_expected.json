@@ -1,0 +1,1459 @@
+{
+ "token": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "access_token": "ana",
+   "token_type": "bearer",
+   "scopes": [
+    "items",
+    "me"
+   ],
+   "grant_type": null
+  }
+ },
+ "token, another grant": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "string_pattern_mismatch",
+     "loc": [
+      "body",
+      "grant_type"
+     ],
+     "msg": "String should match pattern '^password$'",
+     "input": "client",
+     "ctx": {
+      "pattern": "^password$"
+     }
+    }
+   ]
+  }
+ },
+ "token, password grant": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "access_token": "ana",
+   "token_type": "bearer",
+   "scopes": [],
+   "grant_type": "password"
+  }
+ },
+ "token, missing": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "username"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "token, Unicode spaces between scopes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "access_token": "ana",
+   "token_type": "bearer",
+   "scopes": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e​f",
+    "g"
+   ],
+   "grant_type": null
+  }
+ },
+ "token, strict without grant": {
+  "status": 422,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "detail": [
+    {
+     "type": "missing",
+     "loc": [
+      "body",
+      "grant_type"
+     ],
+     "msg": "Field required",
+     "input": null
+    }
+   ]
+  }
+ },
+ "token, strict": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "ana",
+   "grant_type": "password"
+  }
+ },
+ "oauth, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "oauth, another scheme": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "oauth, spaces and case": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "abc"
+  }
+ },
+ "oauth, no token": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": ""
+  }
+ },
+ "oauth maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "oauth maybe, another scheme": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "oauth maybe, no token": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": ""
+  }
+ },
+ "oauth maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "t"
+  }
+ },
+ "authorization code, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "authorization code, another scheme": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "authorization code": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "abc"
+  }
+ },
+ "authorization code maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "authorization code maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "t"
+  }
+ },
+ "openid connect, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "openid connect, bearer": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Bearer abc"
+  }
+ },
+ "openid connect, any scheme, as sent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Whatever  xyz"
+  }
+ },
+ "openid connect maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "openid connect maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "Token t"
+  }
+ },
+ "bearer, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "bearer, no credentials": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "bearer, another scheme": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "bearer, scheme as sent": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "scheme": "bEaRer",
+   "credentials": "x y"
+  }
+ },
+ "bearer maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "bearer maybe, another scheme": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "bearer maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "t"
+  }
+ },
+ "basic, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Basic realm=\"api\"",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "basic, bad base64": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Basic realm=\"api\"",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "basic, no colon": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Basic realm=\"api\"",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "basic, not ASCII": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Basic realm=\"api\"",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "basic, colons and case": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "username": "ana",
+   "password": "p:w"
+  }
+ },
+ "basic maybe, none": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "basic maybe, another scheme": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": null
+  }
+ },
+ "basic maybe, malformed": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Basic",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "basic maybe": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "token": "ana"
+  }
+ },
+ "keys, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "APIKey",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "keys, empty header": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "APIKey",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "keys, query only": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "APIKey",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "keys, both": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "header": "k1",
+   "query": "k2"
+  }
+ },
+ "session cookie": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "session": "s1"
+  }
+ },
+ "session, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "APIKey",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "scopes, refused": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer scope=\"items\"",
+  "json": {
+   "detail": "Invalid token"
+  }
+ },
+ "scopes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "name": "ana",
+   "scopes": [
+    "items"
+   ]
+  }
+ },
+ "scopes, none": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "route-level security, refused": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "Bearer scope=\"me\"",
+  "json": {
+   "detail": "Invalid token"
+  }
+ },
+ "route-level security": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "ok": true
+  }
+ },
+ "two schemes, one missing": {
+  "status": 401,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "www-authenticate": "APIKey",
+  "json": {
+   "detail": "Not authenticated"
+  }
+ },
+ "two schemes": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "header": "k",
+   "query": "t"
+  }
+ },
+ "openapi": {
+  "status": 200,
+  "content-type": "application/json",
+  "allow": null,
+  "location": null,
+  "json": {
+   "openapi": "3.1.0",
+   "info": {
+    "title": "Auth",
+    "version": "0.1.0"
+   },
+   "paths": {
+    "/token": {
+     "post": {
+      "summary": "Log In",
+      "operationId": "log_in_token_post",
+      "requestBody": {
+       "content": {
+        "application/x-www-form-urlencoded": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_log_in_token_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Token"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/token/strict": {
+     "post": {
+      "summary": "Log In Strictly",
+      "operationId": "log_in_strictly_token_strict_post",
+      "requestBody": {
+       "content": {
+        "application/x-www-form-urlencoded": {
+         "schema": {
+          "$ref": "#/components/schemas/Body_log_in_strictly_token_strict_post"
+         }
+        }
+       },
+       "required": true
+      },
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Strict"
+          }
+         }
+        }
+       },
+       "422": {
+        "description": "Validation Error",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/HTTPValidationError"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "/oauth": {
+     "get": {
+      "summary": "Read Oauth",
+      "operationId": "read_oauth_oauth_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Bearer"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OAuth2PasswordBearer": []
+       }
+      ]
+     }
+    },
+    "/oauth/maybe": {
+     "get": {
+      "summary": "Read Maybe Oauth",
+      "operationId": "read_maybe_oauth_oauth_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeOAuth2": []
+       }
+      ]
+     }
+    },
+    "/code": {
+     "get": {
+      "summary": "Read Code",
+      "operationId": "read_code_code_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Bearer"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "Code": []
+       }
+      ]
+     }
+    },
+    "/code/maybe": {
+     "get": {
+      "summary": "Read Maybe Code",
+      "operationId": "read_maybe_code_code_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeCode": []
+       }
+      ]
+     }
+    },
+    "/oidc": {
+     "get": {
+      "summary": "Read Oidc",
+      "operationId": "read_oidc_oidc_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Bearer"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OpenIdConnect": []
+       }
+      ]
+     }
+    },
+    "/oidc/maybe": {
+     "get": {
+      "summary": "Read Maybe Oidc",
+      "operationId": "read_maybe_oidc_oidc_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeOidc": []
+       }
+      ]
+     }
+    },
+    "/bearer": {
+     "get": {
+      "summary": "Read Bearer",
+      "operationId": "read_bearer_bearer_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Credentials"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "HTTPBearer": []
+       }
+      ]
+     }
+    },
+    "/bearer/maybe": {
+     "get": {
+      "summary": "Read Maybe Bearer",
+      "operationId": "read_maybe_bearer_bearer_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeBearer": []
+       }
+      ]
+     }
+    },
+    "/basic": {
+     "get": {
+      "summary": "Read Basic",
+      "operationId": "read_basic_basic_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Basic"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "HTTPBasic": []
+       }
+      ]
+     }
+    },
+    "/basic/maybe": {
+     "get": {
+      "summary": "Read Maybe Basic",
+      "operationId": "read_maybe_basic_basic_maybe_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Maybe"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "MaybeBasic": []
+       }
+      ]
+     }
+    },
+    "/keys": {
+     "get": {
+      "summary": "Read Keys",
+      "operationId": "read_keys_keys_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Keys"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "APIKeyHeader": []
+       },
+       {
+        "APIKeyQuery": []
+       }
+      ]
+     }
+    },
+    "/session": {
+     "get": {
+      "summary": "Read Session",
+      "operationId": "read_session_session_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Session"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "APIKeyCookie": []
+       }
+      ]
+     }
+    },
+    "/items": {
+     "get": {
+      "summary": "Read Items",
+      "operationId": "read_items_items_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Me"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OAuth2PasswordBearer": [
+         "items"
+        ]
+       }
+      ]
+     }
+    },
+    "/me": {
+     "get": {
+      "summary": "Read Me",
+      "operationId": "read_me_me_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Done"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OAuth2PasswordBearer": [
+         "me"
+        ]
+       }
+      ]
+     }
+    },
+    "/both": {
+     "get": {
+      "summary": "Read Both",
+      "operationId": "read_both_both_get",
+      "responses": {
+       "200": {
+        "description": "Successful Response",
+        "content": {
+         "application/json": {
+          "schema": {
+           "$ref": "#/components/schemas/Keys"
+          }
+         }
+        }
+       }
+      },
+      "security": [
+       {
+        "OAuth2PasswordBearer": []
+       },
+       {
+        "APIKeyHeader": []
+       }
+      ]
+     }
+    }
+   },
+   "components": {
+    "schemas": {
+     "Basic": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "title": "Password"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "password"
+      ],
+      "title": "Basic"
+     },
+     "Bearer": {
+      "properties": {
+       "token": {
+        "type": "string",
+        "title": "Token"
+       }
+      },
+      "type": "object",
+      "required": [
+       "token"
+      ],
+      "title": "Bearer"
+     },
+     "Body_log_in_strictly_token_strict_post": {
+      "properties": {
+       "grant_type": {
+        "type": "string",
+        "pattern": "^password$",
+        "title": "Grant Type"
+       },
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "title": "Password"
+       },
+       "scope": {
+        "type": "string",
+        "title": "Scope",
+        "default": ""
+       },
+       "client_id": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Client Id"
+       },
+       "client_secret": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Client Secret"
+       }
+      },
+      "type": "object",
+      "required": [
+       "grant_type",
+       "username",
+       "password"
+      ],
+      "title": "Body_log_in_strictly_token_strict_post"
+     },
+     "Body_log_in_token_post": {
+      "properties": {
+       "grant_type": {
+        "anyOf": [
+         {
+          "type": "string",
+          "pattern": "^password$"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Grant Type"
+       },
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "password": {
+        "type": "string",
+        "format": "password",
+        "title": "Password"
+       },
+       "scope": {
+        "type": "string",
+        "title": "Scope",
+        "default": ""
+       },
+       "client_id": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Client Id"
+       },
+       "client_secret": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "format": "password",
+        "title": "Client Secret"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "password"
+      ],
+      "title": "Body_log_in_token_post"
+     },
+     "Credentials": {
+      "properties": {
+       "scheme": {
+        "type": "string",
+        "title": "Scheme"
+       },
+       "credentials": {
+        "type": "string",
+        "title": "Credentials"
+       }
+      },
+      "type": "object",
+      "required": [
+       "scheme",
+       "credentials"
+      ],
+      "title": "Credentials"
+     },
+     "Done": {
+      "properties": {
+       "ok": {
+        "type": "boolean",
+        "title": "Ok"
+       }
+      },
+      "type": "object",
+      "required": [
+       "ok"
+      ],
+      "title": "Done"
+     },
+     "HTTPValidationError": {
+      "properties": {
+       "detail": {
+        "items": {
+         "$ref": "#/components/schemas/ValidationError"
+        },
+        "type": "array",
+        "title": "Detail"
+       }
+      },
+      "type": "object",
+      "title": "HTTPValidationError"
+     },
+     "Keys": {
+      "properties": {
+       "header": {
+        "type": "string",
+        "title": "Header"
+       },
+       "query": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Query"
+       }
+      },
+      "type": "object",
+      "required": [
+       "header"
+      ],
+      "title": "Keys"
+     },
+     "Maybe": {
+      "properties": {
+       "token": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Token"
+       }
+      },
+      "type": "object",
+      "title": "Maybe"
+     },
+     "Me": {
+      "properties": {
+       "name": {
+        "type": "string",
+        "title": "Name"
+       },
+       "scopes": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Scopes"
+       }
+      },
+      "type": "object",
+      "required": [
+       "name",
+       "scopes"
+      ],
+      "title": "Me"
+     },
+     "Session": {
+      "properties": {
+       "session": {
+        "type": "string",
+        "title": "Session"
+       }
+      },
+      "type": "object",
+      "required": [
+       "session"
+      ],
+      "title": "Session"
+     },
+     "Strict": {
+      "properties": {
+       "username": {
+        "type": "string",
+        "title": "Username"
+       },
+       "grant_type": {
+        "type": "string",
+        "title": "Grant Type"
+       }
+      },
+      "type": "object",
+      "required": [
+       "username",
+       "grant_type"
+      ],
+      "title": "Strict"
+     },
+     "Token": {
+      "properties": {
+       "access_token": {
+        "type": "string",
+        "title": "Access Token"
+       },
+       "token_type": {
+        "type": "string",
+        "title": "Token Type"
+       },
+       "scopes": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array",
+        "title": "Scopes"
+       },
+       "grant_type": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Grant Type"
+       }
+      },
+      "type": "object",
+      "required": [
+       "access_token",
+       "token_type",
+       "scopes"
+      ],
+      "title": "Token"
+     },
+     "ValidationError": {
+      "properties": {
+       "loc": {
+        "items": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "type": "array",
+        "title": "Location"
+       },
+       "msg": {
+        "type": "string",
+        "title": "Message"
+       },
+       "type": {
+        "type": "string",
+        "title": "Error Type"
+       },
+       "input": {
+        "title": "Input"
+       },
+       "ctx": {
+        "type": "object",
+        "title": "Context"
+       }
+      },
+      "type": "object",
+      "required": [
+       "loc",
+       "msg",
+       "type"
+      ],
+      "title": "ValidationError"
+     }
+    },
+    "securitySchemes": {
+     "OAuth2PasswordBearer": {
+      "type": "oauth2",
+      "flows": {
+       "password": {
+        "scopes": {
+         "items": "Read items",
+         "me": "Read me"
+        },
+        "tokenUrl": "token"
+       }
+      }
+     },
+     "MaybeOAuth2": {
+      "type": "oauth2",
+      "flows": {
+       "password": {
+        "scopes": {},
+        "tokenUrl": "token"
+       }
+      }
+     },
+     "Code": {
+      "type": "oauth2",
+      "flows": {
+       "authorizationCode": {
+        "refreshUrl": "https://auth.example/refresh",
+        "scopes": {
+         "read": "Read things"
+        },
+        "authorizationUrl": "https://auth.example/authorize",
+        "tokenUrl": "https://auth.example/token"
+       }
+      }
+     },
+     "MaybeCode": {
+      "type": "oauth2",
+      "flows": {
+       "authorizationCode": {
+        "scopes": {},
+        "authorizationUrl": "/authorize",
+        "tokenUrl": "/token"
+       }
+      }
+     },
+     "OpenIdConnect": {
+      "type": "openIdConnect",
+      "openIdConnectUrl": "https://auth.example/.well-known/openid-configuration"
+     },
+     "MaybeOidc": {
+      "type": "openIdConnect",
+      "openIdConnectUrl": "/openid"
+     },
+     "HTTPBearer": {
+      "type": "http",
+      "scheme": "bearer"
+     },
+     "MaybeBearer": {
+      "type": "http",
+      "scheme": "bearer"
+     },
+     "HTTPBasic": {
+      "type": "http",
+      "scheme": "basic"
+     },
+     "MaybeBasic": {
+      "type": "http",
+      "scheme": "basic"
+     },
+     "APIKeyHeader": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "X-Key"
+     },
+     "APIKeyQuery": {
+      "type": "apiKey",
+      "in": "query",
+      "name": "key"
+     },
+     "APIKeyCookie": {
+      "type": "apiKey",
+      "in": "cookie",
+      "name": "session"
+     }
+    }
+   }
+  }
+ }
+}

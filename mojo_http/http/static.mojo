@@ -1,0 +1,1066 @@
+"""Static files: an application wrapper that serves a directory.
+
+    var app = Router()
+    ...
+    serve(Static(app^, "./public"), "0.0.0.0", 8080)             # files first, then routes
+    serve(Static(app^, "./assets", prefix="/assets/"), ...)      # only under /assets/
+    serve(Static(app^, "./dist", precompressed=True), ...)        # app.js.br, app.js.gz
+
+A GET or HEAD whose path names a file under the root is served from it;
+anything else (other methods, paths with no such file) goes to the wrapped
+application. A directory is served by its `index.html`.
+
+What it sends:
+- `Content-Type` from the extension of the name requested
+  (`application/octet-stream` if unknown), `Content-Length`,
+  `Last-Modified`, a weak `ETag` (modification time and size: a same-size
+  edit within the timestamp's resolution would keep both, so it can't be a
+  strong validator), `Accept-Ranges: bytes`, `X-Content-Type-Options:
+  nosniff`, and `Cache-Control` if one was given.
+- 304 Not Modified for `If-None-Match` (weak comparison: any listed tag, or
+  `*`) or, failing that, an exactly matching `If-Modified-Since`.
+- 206 Partial Content for one byte range (`bytes=a-b`, `a-`, `-n`), 416 for
+  a range that starts past the end. Several ranges get the whole file
+  (200), as RFC 9110 allows. A request with `If-Range` gets the whole file:
+  If-Range needs a strong validator (RFC 9110, 13.1.5), the ETags are weak,
+  and a file's modification time can't show that it didn't change twice
+  within that second, which an origin server's date would need (8.8.2.2).
+
+What it refuses (the request goes to the wrapped application instead, as
+for a missing file): paths with `..`, empty or `.`-prefixed segments
+(dotfiles), NUL or malformed percent-escapes, and anything whose canonical
+path (`realpath`, symlinks resolved) is outside the root.
+
+Pre-compressed files (`precompressed=True`): beside `app.js`, an
+`app.js.br` or `app.js.gz` is sent instead to a client whose
+`Accept-Encoding` takes that coding (the higher q wins; brotli on a tie),
+with the original's `Content-Type`, `Content-Encoding: br` or `gzip`, and
+that file's own `ETag`, `Last-Modified` and length. Every response under
+this option says `Vary: Accept-Encoding`. A range request gets the
+original. Keeping the twins in step with the originals is the deployer's
+part, as with nginx's `gzip_static`: a twin is sent whatever its age.
+
+The cache: each worker keeps the files it has served in memory, up to
+`cache_bytes` in all (32 MiB) and `cache_file_max` each (1 MiB); larger
+files, and any once the budget is spent, are read from the disk for each
+response. It follows the disk: a file edited in place or replaced (a
+rename, a retargeted symlink) is read again for the very next response.
+To know, a request `stat`s the file as named (symlinks followed) and
+compares its inode, size and modification time (to the nanosecond) with
+the cached copy's, one more `stat` for a twin. On Linux, each worker also
+watches (inotify) every directory a cached file's path goes through, up to
+`/`, and skips those `stat`s while nothing has happened in any of them:
+one read of the watch, which finds no event, instead. That is exact, not a
+delay: a file replaced before a client sent its request has its event
+queued before the request can be read. Not watched, so `stat`ed for every
+request: network and FUSE filesystems (another machine can change them
+unseen), or everything once a watch is refused (`max_user_instances`,
+`max_user_watches`, past 1024 directories). A file changed through a
+shared writable `mmap` makes no event (nor, until the kernel writes it
+back, a new modification time). Against these, a miss pays the `realpath`
+(a `stat` per path segment) and the open. `cache_bytes=0` keeps no file's
+bytes, only what was found.
+
+The body goes out through `Response.send_shared` from the cached copy, or
+`Response.send_file` from the disk; either works the same over HTTP/1.1,
+HTTP/2 and TLS. An HTTP/2 stream takes its DATA from the cached copy as it
+goes (it holds a reference: a file replaced meanwhile doesn't disturb it),
+HTTP/1.1 64 kB at a time. Over TLS the records are sealed straight from
+the cached copy; in the clear HTTP/2 copies a frame's payload into its
+output, HTTP/1.1 sends from the copy. A file from the disk is read (`pread`)
+straight into the connection's (an HTTP/2 stream's) buffer, at most 64 kB
+at a time and only once there's room, so a response holds at most one
+buffer of its file. A read from a cold disk blocks the worker while it
+lasts (no asynchronous file I/O yet); `sendfile` for plain HTTP/1.1 is a
+later optimisation.
+"""
+
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+
+from mojo_http.platform.fs import (
+    FileInfo,
+    S_IFDIR,
+    S_IFREG,
+    close_file,
+    file_info,
+    open_read,
+    path_info,
+    pread,
+    real_path,
+    IN_Q_OVERFLOW,
+    IN_SELF,
+    WATCH_EVENT_HEADER,
+    watch_dir,
+    watch_open,
+    watch_read,
+    watchable,
+)
+
+from .app import App, Endpoint, ResponseInfo
+from .buffer import ByteBuf
+from .compress import coding_q
+from .parser import byte
+from .response import append_http_date
+from .server import Request, Response
+from .shared import shared_bytes, shared_new, shared_release, shared_retain
+
+comptime DEFAULT_CACHE_BYTES = 32 * 1024 * 1024
+"""What a worker's cache may hold of files' bytes, in all."""
+comptime DEFAULT_CACHE_FILE_MAX = 1024 * 1024
+"""The largest file a worker's cache keeps."""
+
+
+struct Static[A: App](App):
+    var app: Self.A
+    var root: String
+    """As given; made canonical (realpath) on each worker at `start`."""
+    var prefix: String
+    var cache_control: String
+    var precompressed: Bool
+    var cache_bytes: Int
+    var cache_file_max: Int
+    var cache: Int
+    """The worker's `_Cache`, from `start` to `stop` (0 outside them)."""
+
+    def __init__(
+        out self,
+        var app: Self.A,
+        root: StringSpan,
+        prefix: StringSpan = "/",
+        cache_control: StringSpan = "",
+        precompressed: Bool = False,
+        cache_bytes: Int = DEFAULT_CACHE_BYTES,
+        cache_file_max: Int = DEFAULT_CACHE_FILE_MAX,
+    ):
+        self.app = app^
+        self.root = String(root)
+        self.prefix = String(prefix)
+        if not self.prefix.endswith("/"):
+            self.prefix += "/"
+        self.cache_control = String(cache_control)
+        self.precompressed = precompressed
+        self.cache_bytes = max(cache_bytes, 0)
+        self.cache_file_max = max(cache_file_max, 0)
+        self.cache = 0
+
+    def start(mut self, worker: Int):
+        var canonical = real_path(self.root)
+        if canonical.byte_length() > 0:
+            self.root = canonical
+        var mem = alloc(Layout[_Cache].single())
+        mem.unsafe_ptr().unsafe_write(_Cache(self.cache_bytes, self.cache_file_max, self.precompressed))
+        self.cache = Int(mem^.unsafe_leak())
+        _cache(self.cache)[].owner = self.cache
+        if watchable(self.root):
+            _cache(self.cache)[].watch_start(self.root)
+        self.app.start(worker)
+
+    def stop(mut self):
+        self.app.stop()
+        if self.cache != 0:
+            var p = _cache(self.cache)
+            p[].clear()
+            p[].watch_stop()
+            p.unsafe_deinit_pointee()
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Cache].single()))
+            self.cache = 0
+
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        # The request's reference to the block it was served from (taken
+        # by `endpoint`; a nested Static's block is that one's to drop).
+        var block = _block_of(req)
+        if block != 0 and _get(block, _M_OWNER) == self.cache:
+            shared_release(block)
+        self.app.on_response(req, info)
+
+    def head_hook(self) -> Bool:
+        return self.app.head_hook()
+
+    def on_head(mut self, req: Request, res: Response):
+        self.app.on_head(req, res)
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        var m = req.method()
+        if (m == "GET" or m == "HEAD") and self.cache != 0:
+            var block = _cache(self.cache)[].pick(self.root, self.prefix, req)
+            if block != 0:
+                # The handler is a plain function: it finds the block and
+                # the Cache-Control from parameters (the request holds the
+                # block until `on_response`; the string is this instance's).
+                req.add_param(_BLOCK_PARAM, _block_view(block))
+                req.add_param("*static-cache", self.cache_control)
+                return Endpoint.task[_serve_file]()
+        return self.app.endpoint(req)
+
+
+# --------------------------------------------------------------- the cache
+
+comptime _META = 160
+"""A served file's block: these bytes about it, then its bytes (cached) or
+its canonical path (read from the disk for each response)."""
+comptime _M_OWNER = 0
+"""The `_Cache` that made the block."""
+comptime _M_FLAGS = 8
+comptime _M_CODING = 16
+comptime _M_TYPE = 24
+"""Content-Type: a static string's address, then its length."""
+comptime _M_TYPE_LEN = 32
+comptime _M_SIZE = 40
+comptime _M_MTIME = 48
+comptime _M_MTIME_NS = 56
+comptime _M_INO = 64
+comptime _M_DATA = 72
+"""How many bytes follow the metadata."""
+comptime _M_ETAG_LEN = 80
+comptime _M_ETAG = 88
+"""The ETag's text (`_etag`, at most 37 bytes), made once when the block
+is, as the Last-Modified date's is: not for each response."""
+comptime _M_DATE = 128
+comptime _DATE_LEN = 29
+"""An IMF-fixdate's length."""
+comptime _F_BYTES = 1
+"""The file's bytes follow (else its canonical path)."""
+comptime _F_VARY = 2
+"""Responses say `Vary: Accept-Encoding`."""
+
+comptime _IDENTITY = 0
+comptime _BR = 1
+comptime _GZIP = 2
+
+comptime _MAX_ENTRIES = 4096
+"""Distinct request paths a worker remembers; past that it starts over (a
+path can be spelled many ways: `%61` for `a`)."""
+comptime _BLOCK_PARAM = "*static-file"
+comptime _MAX_WATCHED = 1024
+"""Directories a worker watches, at most; past that it checks with `stat`
+again."""
+
+
+@always_inline
+def _word(addr: Int) -> Pointer[Int, MutUntrackedOrigin]:
+    return Pointer[Int, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+@always_inline
+def _get(block: Int, at: Int) -> Int:
+    return _word(shared_bytes(block) + at)[]
+
+
+@always_inline
+def _put(block: Int, at: Int, v: Int):
+    _word(shared_bytes(block) + at)[] = v
+
+
+def _bytes_view(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
+    return StringSpan[ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
+            length=n,
+        )
+    )
+
+
+def _block_view(block: Int) -> StringSpan[ImmUntrackedOrigin]:
+    """A parameter carrying a block: a view whose address is the block's
+    (never read as text)."""
+    return _bytes_view(block, 1)
+
+
+def _block_of(req: Request) -> Int:
+    """The block the request is served from, or 0 (none, or the request is
+    over)."""
+    var v = req.param(_BLOCK_PARAM)
+    return Int(v.unsafe_ptr()) if v.byte_length() == 1 else 0
+
+
+def _meta_info(block: Int) -> FileInfo:
+    return FileInfo(_get(block, _M_SIZE), _get(block, _M_MTIME), S_IFREG, _get(block, _M_INO), _get(block, _M_MTIME_NS), 0)
+
+
+def _hash(s: StringSpan) -> Int:
+    """FNV-1a."""
+    var h = UInt64(0xCBF29CE484222325)
+    for b in s.as_bytes():
+        h = (h ^ UInt64(b)) * UInt64(0x100000001B3)
+    return Int(h)
+
+
+struct _Rep(Copyable, Movable):
+    """One representation of a path: the file itself, or a twin."""
+
+    var path: String
+    """The file as named under the root, which `stat` follows."""
+    var info: FileInfo
+    var block: Int
+    """Its block, holding a reference; 0 if none."""
+    var checked: Int
+    """The cache's `gen` when this was last found to match the disk (its
+    file, or that there's none: a twin); -1 if never."""
+
+    def __init__(out self, var path: String):
+        self.path = path^
+        self.info = FileInfo.empty()
+        self.block = 0
+        self.checked = -1
+
+
+struct _Cache(Movable):
+    """A worker's files: three representations per request path (the file,
+    its .br, its .gz), found by an open-addressing table of the paths."""
+
+    var keys: List[String]
+    var reps: List[_Rep]
+    var slots: List[Int]
+    """An entry's index + 1, or 0."""
+    var used: Int
+    """Files' bytes held."""
+    var budget: Int
+    var file_max: Int
+    var precompressed: Bool
+    var owner: Int
+    var watch: Int
+    """The inotify instance watching every directory a cached file's path
+    goes through (`dirs`); -1 if none (not Linux, a network filesystem, or
+    a watch refused): then every request checks with `stat`."""
+    var dirs: List[String]
+    var wds: List[Int]
+    """Each directory's watch descriptor."""
+    var only: List[String]
+    """For a directory above the root, the one entry in it that matters
+    (the next on the way to the root); empty for the root and below, where
+    any entry may be a cached file."""
+    var root: String
+    var events: List[UInt8]
+    var gen: Int
+    """How many times something that matters has happened in `dirs`
+    (`sync`)."""
+    var synced_reap: Int
+    """The `ring_reap` of the last read of the watch, or -1."""
+
+    def __init__(out self, budget: Int, file_max: Int, precompressed: Bool):
+        self.keys = List[String]()
+        self.reps = List[_Rep]()
+        self.slots = List[Int](length=2 * _MAX_ENTRIES, fill=0)
+        self.used = 0
+        self.budget = budget
+        self.file_max = file_max
+        self.precompressed = precompressed
+        self.owner = 0
+        self.watch = -1
+        self.dirs = List[String]()
+        self.wds = List[Int]()
+        self.only = List[String]()
+        self.root = String()
+        self.events = List[UInt8]()
+        self.gen = 0
+        self.synced_reap = -1
+
+    def watch_start(mut self, root: StringSpan):
+        self.watch = watch_open()
+        self.root = String(root)
+        self.events = List[UInt8](length=4096, fill=0)
+
+    def watch_stop(mut self):
+        if self.watch >= 0:
+            close_file(self.watch)
+        self.watch = -1
+        self.dirs.clear()
+        self.wds.clear()
+        self.only.clear()
+
+    def _matters(self, wd: Int, name: Int, name_len: Int) -> Bool:
+        """An event on entry `name` of the directory watched as `wd` could
+        change what a cached path names."""
+        for k in range(len(self.wds)):
+            if self.wds[k] == wd:
+                var want = self.only[k].byte_length()
+                if want == 0:
+                    return True
+                # The name is NUL-padded to name_len.
+                var n = 0
+                var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
+                while n < name_len and p[unsafe_offset=n] != 0:
+                    n += 1
+                return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
+        return False  # a directory no longer on any cached path
+
+    def sync(mut self, reap: Int) -> Int:
+        """The generation a check made now belongs to, or -1 (no watch:
+        check with `stat`). `reap` is the request's `ring_reap`: having read
+        since that many reaps, another read can't find anything sent before the
+        request, so a turn's many requests make one system call, not one each.
+        Anything that matters since the last call (a
+        change in a directory at or under the root, or to the entry on the
+        way to it in one above) starts a new one; if a watched directory
+        itself went (moved, deleted), every directory is watched again
+        first, by path: a new one there is then watched itself. Exact, not
+        a debounce: a file replaced before a client sent its request has
+        its event queued by the time the request is read, so this sees it."""
+        if self.watch < 0:
+            return -1
+        if reap >= 0 and reap == self.synced_reap:
+            return self.gen
+        self.synced_reap = reap
+        var changed = False
+        var rewatch = False
+        var buf = Int(self.events.unsafe_ptr())
+        while True:
+            var n = watch_read(self.watch, buf, len(self.events))
+            if n <= 0:
+                break
+            var at = 0
+            while at + WATCH_EVENT_HEADER <= n:
+                var e = Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=buf + at)
+                var wd = Int(Int32(e[unsafe_offset=0]))
+                var mask = Int(e[unsafe_offset=1])
+                var name_len = Int(e[unsafe_offset=3])
+                if (mask & IN_Q_OVERFLOW) != 0:
+                    changed = True
+                    rewatch = True
+                elif (mask & IN_SELF) != 0:
+                    for k in range(len(self.wds)):
+                        if self.wds[k] == wd:
+                            changed = True
+                            rewatch = True
+                            break
+                elif self._matters(wd, buf + at + WATCH_EVENT_HEADER, name_len):
+                    changed = True
+                at += WATCH_EVENT_HEADER + name_len
+        if changed:
+            self.gen += 1
+        if rewatch:
+            var k = 0
+            while k < len(self.dirs):
+                var wd = watch_dir(self.watch, self.dirs[k])
+                if wd >= 0:
+                    self.wds[k] = wd
+                    k += 1
+                else:  # gone; a file found there again is watched anew
+                    var last = len(self.dirs) - 1
+                    self.dirs[k] = self.dirs[last]
+                    self.wds[k] = self.wds[last]
+                    self.only[k] = self.only[last]
+                    _ = self.dirs.pop()
+                    _ = self.wds.pop()
+                    _ = self.only.pop()
+        return self.gen
+
+    def watch_path(mut self, path: StringSpan):
+        """Watch every directory `path` (a file's) goes through, up to `/`:
+        a change anywhere along it (a parent renamed, a symlink retargeted)
+        is heard. Above the root only the entry on the way down counts, so
+        a busy `/tmp` above it doesn't make every request `stat` again. If
+        one can't be watched, the watch stops: `stat` from then on."""
+        if self.watch < 0:
+            return
+        var end = path.byte_length()
+        var p = path.unsafe_ptr()
+        var rl = self.root.byte_length()
+        while end > 0:
+            var child_end = end
+            end -= 1
+            while end > 0 and p[unsafe_offset=end] != UInt8(47):  # back to the previous "/"
+                end -= 1
+            var dir = path[byte = 0 : max(end, 1)]
+            var known = False
+            for k in range(len(self.dirs)):
+                if self.dirs[k] == dir:
+                    known = True
+                    break
+            if known:
+                continue
+            if len(self.dirs) >= _MAX_WATCHED:
+                self.watch_stop()
+                return
+            var wd = watch_dir(self.watch, dir)
+            if wd < 0:
+                self.watch_stop()
+                return
+            self.dirs.append(String(dir))
+            self.wds.append(wd)
+            # Above the root (a proper prefix of it): the next entry only.
+            var above = end < rl and path.byte_length() > rl and self.root == path[byte = 0 : rl]
+            if above:
+                var from_ = end + 1 if end > 0 or p[unsafe_offset=0] == UInt8(47) else end
+                self.only.append(String(path[byte = from_ : child_end]))
+            else:
+                self.only.append(String())
+
+    def find(self, key: StringSpan) -> Int:
+        var mask = len(self.slots) - 1
+        var i = _hash(key) & mask
+        while True:
+            var e = self.slots[i]
+            if e == 0:
+                return -1
+            if self.keys[e - 1] == key:
+                return e - 1
+            i = (i + 1) & mask
+
+    def add(mut self, key: StringSpan) -> Int:
+        var mask = len(self.slots) - 1
+        var i = _hash(key) & mask
+        while self.slots[i] != 0:
+            i = (i + 1) & mask
+        self.keys.append(String(key))
+        self.slots[i] = len(self.keys)
+        self.reps.append(_Rep(String()))
+        self.reps.append(_Rep(String()))
+        self.reps.append(_Rep(String()))
+        return len(self.keys) - 1
+
+    def drop(mut self, r: Int):
+        """Let go of a representation's block (requests and streams sending
+        from it keep their own references)."""
+        var b = self.reps[r].block
+        if b == 0:
+            return
+        if (_get(b, _M_FLAGS) & _F_BYTES) != 0:
+            self.used -= _get(b, _M_SIZE)
+        shared_release(b)
+        self.reps[r].block = 0
+
+    def clear(mut self):
+        for r in range(len(self.reps)):
+            self.drop(r)
+        self.keys.clear()
+        self.reps.clear()
+        for i in range(len(self.slots)):
+            self.slots[i] = 0
+
+    def load(mut self, r: Int, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
+        """Open the file and make representation `r`'s block: its bytes if
+        they fit, else its canonical path. Its directories are watched
+        first, so a change while it's read is heard."""
+        var named = self.reps[r].path.copy()
+        self.watch_path(named)
+        if canonical != named:
+            self.watch_path(canonical)
+        var fd = open_read(canonical)
+        if fd < 0:
+            return False
+        var info = FileInfo.empty()
+        if not file_info(fd, info) or info.kind != S_IFREG:
+            close_file(fd)
+            return False
+        var keep = info.size <= self.file_max and self.used + info.size <= self.budget
+        var b = 0
+        if keep:
+            b = shared_new(_META + info.size)
+            var got = 0
+            while got < info.size:
+                var n = pread(fd, shared_bytes(b) + _META + got, info.size - got, got)
+                if n <= 0:
+                    break
+                got += n
+            if got < info.size:  # it shrank under us: from the disk, then
+                shared_release(b)
+                keep = False
+        close_file(fd)
+        if not keep:
+            b = shared_new(_META + canonical.byte_length())
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _META),
+                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(canonical.unsafe_ptr())),
+                count=canonical.byte_length(),
+            )
+        _put(b, _M_OWNER, self.owner)
+        _put(b, _M_FLAGS, (_F_BYTES if keep else 0) | (_F_VARY if self.precompressed else 0))
+        _put(b, _M_CODING, coding)
+        _put(b, _M_TYPE, Int(type.unsafe_ptr()))
+        _put(b, _M_TYPE_LEN, type.byte_length())
+        _put(b, _M_SIZE, info.size)
+        _put(b, _M_MTIME, info.mtime)
+        _put(b, _M_MTIME_NS, info.mtime_ns)
+        _put(b, _M_INO, info.ino)
+        _put(b, _M_DATA, info.size if keep else canonical.byte_length())
+        var tag = _etag(info)
+        _put(b, _M_ETAG_LEN, tag.byte_length())
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_ETAG),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(tag.unsafe_ptr())),
+            count=tag.byte_length(),
+        )
+        var date = ByteBuf(32)
+        append_http_date(date, info.mtime)
+        unsafe_memcpy(
+            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_DATE),
+            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=date.read_ptr()),
+            count=_DATE_LEN,
+        )
+        _ = tag^
+        _ = date^
+        if keep:
+            self.used += info.size
+        self.reps[r].info = info
+        self.reps[r].block = b
+        return True
+
+    def twin(mut self, i: Int, root: StringSpan, coding: Int, gen: Int) -> Bool:
+        """Whether entry `i`'s .br (.gz) twin is there, its block current
+        (known without a `stat` if checked in generation `gen`)."""
+        var r = 3 * i + coding
+        if gen >= 0 and self.reps[r].checked == gen:
+            return self.reps[r].block != 0
+        self.reps[r].checked = gen
+        var info = FileInfo.empty()
+        if not path_info(self.reps[r].path, info) or info.kind != S_IFREG:
+            self.drop(r)
+            return False
+        if self.reps[r].block != 0 and info.same_file(self.reps[r].info):
+            return True
+        self.drop(r)
+        var canonical = real_path(self.reps[r].path)
+        if not _inside(canonical, root):
+            return False
+        return self.load(r, canonical, content_type(self.reps[3 * i].path), coding)
+
+    def pick(mut self, root: StringSpan, prefix: StringSpan, req: Request) -> Int:
+        """The block to answer `req` from, with a reference taken for it;
+        0 if the path names no file under the root."""
+        # Most requests aren't for files: an origin-form target (the path,
+        # then any query) that doesn't start with the prefix (less its
+        # slash) is passed over before the path is worked out.
+        var t = req.target()
+        var pl = prefix.byte_length() - 1
+        var tp = t.unsafe_ptr()
+        if t.byte_length() > 0 and tp[unsafe_offset=0] == UInt8(47):  # "/"
+            if t.byte_length() < pl:
+                return 0
+            var pp = prefix.unsafe_ptr()
+            for k in range(pl):
+                if tp[unsafe_offset=k] != pp[unsafe_offset=k]:
+                    return 0
+        var path = req.path()
+        if not _under(path, prefix):
+            return 0
+        var i = self.find(path)
+        var gen = self.sync(req.ring_reap())
+        if i >= 0:
+            var r = 3 * i
+            # Checked in this generation: nothing has happened along its
+            # path since, so it still matches the disk.
+            if not (gen >= 0 and self.reps[r].checked == gen and self.reps[r].block != 0):
+                var info = FileInfo.empty()
+                if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
+                    self.drop(r)
+                    self.drop(r + 1)
+                    self.drop(r + 2)
+                    self.reps[r + 1].checked = -1
+                    self.reps[r + 2].checked = -1
+                    if not self.locate(i, root, prefix, path):
+                        return 0
+                self.reps[r].checked = gen
+        else:
+            if len(self.keys) >= _MAX_ENTRIES:
+                self.clear()
+            var named = String()
+            var canonical = String()
+            if not _locate(root, prefix, path, named, canonical):
+                return 0
+            i = self.add(path)
+            self.name(i, named)
+            if not self.load(3 * i, canonical, content_type(named), _IDENTITY):
+                return 0
+            self.reps[3 * i].checked = gen
+        var block = self.reps[3 * i].block
+        if self.precompressed and not req.has_header("range"):
+            var ae = req.header("accept-encoding")
+            if ae.byte_length() > 0:
+                var p = Int(ae.unsafe_ptr())
+                var qb = coding_q(p, ae.byte_length(), "br")
+                var qg = coding_q(p, ae.byte_length(), "gzip")
+                if qb > 0 and qb >= qg and self.twin(i, root, _BR, gen):
+                    block = self.reps[3 * i + _BR].block
+                elif qg > 0 and self.twin(i, root, _GZIP, gen):
+                    block = self.reps[3 * i + _GZIP].block
+                elif qb > 0 and qb < qg and self.twin(i, root, _BR, gen):
+                    block = self.reps[3 * i + _BR].block
+        shared_retain(block)
+        return block
+
+    def name(mut self, i: Int, named: String):
+        self.reps[3 * i].path = String(named)
+        self.reps[3 * i + _BR].path = named + ".br"
+        self.reps[3 * i + _GZIP].path = named + ".gz"
+
+    def locate(mut self, i: Int, root: StringSpan, prefix: StringSpan, path: StringSpan) -> Bool:
+        """Find entry `i`'s file again (it changed, or went)."""
+        var named = String()
+        var canonical = String()
+        if not _locate(root, prefix, path, named, canonical):
+            return False
+        self.name(i, named)
+        return self.load(3 * i, canonical, content_type(named), _IDENTITY)
+
+
+def _same(a: Int, b: Int, n: Int) -> Bool:
+    var x = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
+    var y = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b)
+    for k in range(n):
+        if x[unsafe_offset=k] != y[unsafe_offset=k]:
+            return False
+    return True
+
+
+@always_inline
+def _cache(addr: Int) -> Pointer[_Cache, MutUntrackedOrigin]:
+    return Pointer[_Cache, MutUntrackedOrigin](unsafe_from_address=addr)
+
+
+def _under(path: StringSpan, prefix: StringSpan) -> Bool:
+    return path.startswith(prefix) or path == prefix[byte = 0 : prefix.byte_length() - 1]
+
+
+def _locate(root: StringSpan, prefix: StringSpan, path: StringSpan, mut named: String, mut canonical: String) -> Bool:
+    """Find the regular file `path` names under `root` (a directory's
+    index.html): `named`, as named there (what `stat` follows, symlinks and
+    all), and `canonical`, its realpath, which must be inside the root."""
+    if not _under(path, prefix):
+        return False
+    var rest = String(path[byte = prefix.byte_length() :]) if path.byte_length() >= prefix.byte_length() else String()
+    var rel = _decode_path(rest)
+    if rel.byte_length() == 0 and rest.byte_length() > 0:
+        return False  # malformed or forbidden
+    named = String(root) + "/" + rel if rel.byte_length() > 0 else String(root)
+    canonical = real_path(named)
+    if not _inside(canonical, root):
+        return False
+    var info = FileInfo.empty()
+    if not path_info(canonical, info):
+        return False
+    if info.kind == S_IFREG:
+        return True
+    if info.kind != S_IFDIR:
+        return False
+    named += "/index.html"
+    canonical = real_path(named)
+    return _inside(canonical, root) and path_info(canonical, info) and info.kind == S_IFREG
+
+
+def resolve_file(root: StringSpan, prefix: StringSpan, path: StringSpan) -> String:
+    """The canonical path of the regular file `path` names under `root`
+    (a directory's index.html), or empty."""
+    var named = String()
+    var canonical = String()
+    if _locate(root, prefix, path, named, canonical):
+        return canonical^
+    return String()
+
+
+def _inside(canonical: String, root: StringSpan) -> Bool:
+    if canonical.byte_length() == 0:
+        return False
+    if canonical == root:
+        return True
+    return canonical.startswith(String(root) + "/")
+
+
+def _hex(c: UInt8) -> Int:
+    if c >= UInt8(48) and c <= UInt8(57):
+        return Int(c) - 48
+    var l = Int(c) | 32
+    if l >= 97 and l <= 102:
+        return l - 87
+    return -1
+
+
+def _decode_path(s: String) -> String:
+    """Percent-decode a path below the prefix; empty if malformed or if a
+    segment is empty, `.`-prefixed (`..`, dotfiles) or holds NUL or `/`
+    after decoding."""
+    var b = s.as_bytes()
+    var out = List[UInt8]()
+    var seg_start = 0
+    var i = 0
+    var n = len(b)
+    while i <= n:
+        if i == n or b[i] == byte["/"]():
+            var seg_len = len(out) - seg_start
+            if i < n or seg_len > 0:
+                if seg_len == 0:
+                    if i == n:
+                        break  # a trailing slash: the directory itself
+                    return String()
+                if out[seg_start] == byte["."]():
+                    return String()
+            if i == n:
+                break
+            out.append(byte["/"]())
+            seg_start = len(out)
+            i += 1
+            continue
+        var c = b[i]
+        if c == byte["%"]():
+            if i + 2 >= n:
+                return String()
+            var hi = _hex(b[i + 1])
+            var lo = _hex(b[i + 2])
+            if hi < 0 or lo < 0:
+                return String()
+            var v = hi * 16 + lo
+            if v == 0 or v == ord("/"):
+                return String()
+            out.append(UInt8(v))
+            i += 3
+            continue
+        out.append(c)
+        i += 1
+    if len(out) > 0 and out[len(out) - 1] == byte["/"]():
+        _ = out.pop()
+    return String(unsafe_from_utf8=Span(out))
+
+
+def content_type(path: StringSpan) -> StaticString:
+    var dot = -1
+    var b = path.as_bytes()
+    for i in range(len(b)):
+        if b[i] == byte["."]():
+            dot = i
+        elif b[i] == byte["/"]():
+            dot = -1
+    if dot < 0:
+        return "application/octet-stream"
+    var ext = String(path[byte = dot + 1 :]).lower()
+    if ext == "html" or ext == "htm":
+        return "text/html; charset=utf-8"
+    if ext == "css":
+        return "text/css; charset=utf-8"
+    if ext == "js" or ext == "mjs":
+        return "text/javascript; charset=utf-8"
+    if ext == "json" or ext == "map":
+        return "application/json"
+    if ext == "txt":
+        return "text/plain; charset=utf-8"
+    if ext == "md":
+        return "text/markdown; charset=utf-8"
+    if ext == "csv":
+        return "text/csv; charset=utf-8"
+    if ext == "xml":
+        return "application/xml"
+    if ext == "svg":
+        return "image/svg+xml"
+    if ext == "png":
+        return "image/png"
+    if ext == "jpg" or ext == "jpeg":
+        return "image/jpeg"
+    if ext == "gif":
+        return "image/gif"
+    if ext == "webp":
+        return "image/webp"
+    if ext == "avif":
+        return "image/avif"
+    if ext == "ico":
+        return "image/x-icon"
+    if ext == "wasm":
+        return "application/wasm"
+    if ext == "woff2":
+        return "font/woff2"
+    if ext == "woff":
+        return "font/woff"
+    if ext == "ttf":
+        return "font/ttf"
+    if ext == "otf":
+        return "font/otf"
+    if ext == "pdf":
+        return "application/pdf"
+    if ext == "mp4":
+        return "video/mp4"
+    if ext == "webm":
+        return "video/webm"
+    if ext == "mp3":
+        return "audio/mpeg"
+    if ext == "wav":
+        return "audio/wav"
+    if ext == "zip":
+        return "application/zip"
+    if ext == "gz":
+        return "application/gzip"
+    return "application/octet-stream"
+
+
+@fieldwise_init
+struct _Plan(ImplicitlyCopyable, TrivialRegisterPassable):
+    var source: Int
+    """The open file to send from, _FROM_BLOCK, or -1: the response is
+    complete."""
+    var offset: Int
+    var length: Int
+
+
+comptime _FROM_BLOCK = -2
+
+
+def _etag(info: FileInfo) -> String:
+    """A weak validator: modification time and size."""
+    return String('W/"', hex(info.mtime)[byte=2:], "-", hex(info.size)[byte=2:], '"')
+
+
+def _opaque(tag: String) -> String:
+    return String(tag[byte=2:]) if tag.startswith("W/") else tag
+
+
+def _etag_matches(header: StringSpan, etag: String) -> Bool:
+    """If-None-Match: `*` or any listed tag, compared weakly (by the opaque
+    part, `W/` or not)."""
+    var mine = _opaque(etag)
+    for part in String(header).split(","):
+        var t = String(part.strip())
+        if t == "*" or _opaque(t) == mine:
+            return True
+    return False
+
+
+def _parse_range(spec: StringSpan, size: Int, mut start: Int, mut end: Int) -> Int:
+    """`bytes=...` with one range: 1 (start, end inclusive set), 0 to ignore
+    (several ranges, not bytes, malformed), -1 unsatisfiable."""
+    var s = String(String(spec).strip())
+    if not s.startswith("bytes="):
+        return 0
+    var r = String(s[byte=6:])
+    if r.find(",") >= 0:
+        return 0
+    var dash = r.find("-")
+    if dash < 0:
+        return 0
+    var a = String(String(r[byte=:dash]).strip())
+    var z = String(String(r[byte = dash + 1 :]).strip())
+    try:
+        if a.byte_length() == 0:
+            var n = Int(z)
+            if n <= 0:
+                return -1
+            start = max(0, size - n)
+            end = size - 1
+        else:
+            start = Int(a)
+            end = Int(z) if z.byte_length() > 0 else size - 1
+            if start >= size:
+                return -1
+            if end < start:
+                return 0
+            end = min(end, size - 1)
+    except:
+        return 0
+    return 1 if size > 0 else -1
+
+
+@no_inline
+def _validators(req: Request, res: Response, block: Int, etag: StringSpan, last_modified: StringSpan) -> Bool:
+    """The fields every file response has, its validators among them;
+    whether the request's conditions make it a 304."""
+    res.header("ETag", etag)
+    res.header("Last-Modified", last_modified)
+    res.header("Accept-Ranges", "bytes")
+    res.header("X-Content-Type-Options", "nosniff")
+    if (_get(block, _M_FLAGS) & _F_VARY) != 0:
+        res.header("Vary", "Accept-Encoding")
+    var cache = req.param("*static-cache")
+    if cache.byte_length() > 0:
+        res.header("Cache-Control", cache)
+    var inm = req.header("if-none-match")
+    if inm.byte_length() > 0:
+        return _etag_matches(inm, String(etag))
+    return req.header("if-modified-since") == last_modified
+
+
+def _prepare(req: Request, res: Response, block: Int) -> _Plan:
+    """Everything before the body: answer conditional and range requests,
+    set the fields. The body (if any) is the plan's: the block's bytes, or
+    the file opened again."""
+    var info = _meta_info(block)
+    var fd = -1
+    var same = True  # the block's validators describe the file being sent
+    if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
+        fd = open_read(_bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA)))
+        if fd < 0 or not file_info(fd, info):
+            if fd >= 0:
+                close_file(fd)
+            res.status(404)
+            res.text("404 Not Found\n")
+            return _Plan(-1, 0, 0)
+        same = info.mtime == _get(block, _M_MTIME) and info.size == _get(block, _M_SIZE)
+    var not_modified: Bool
+    if same:
+        # Made with the block: nothing to format, nothing allocated.
+        not_modified = _validators(
+            req,
+            res,
+            block,
+            _bytes_view(shared_bytes(block) + _M_ETAG, _get(block, _M_ETAG_LEN)),
+            _bytes_view(shared_bytes(block) + _M_DATE, _DATE_LEN),
+        )
+    else:
+        # Changed since it was found (a file served from the disk).
+        var modified = ByteBuf(32)
+        append_http_date(modified, info.mtime)
+        not_modified = _validators(req, res, block, _etag(info), modified.to_string())
+    if not_modified:
+        if fd >= 0:
+            close_file(fd)
+        res.status(304)
+        return _Plan(-1, 0, 0)
+    res.header("Content-Type", _bytes_view(_get(block, _M_TYPE), _get(block, _M_TYPE_LEN)))
+    var coding = _get(block, _M_CODING)
+    if coding == _BR:
+        res.header("Content-Encoding", "br")
+    elif coding == _GZIP:
+        res.header("Content-Encoding", "gzip")
+    var start = 0
+    var end = info.size - 1
+    var ranged = 0
+    var range = req.header("range")
+    if range.byte_length() > 0:
+        # If-Range needs a strong validator, and neither form is one here
+        # (see the module docs): with it, the whole file goes out.
+        if not req.has_header("if-range"):
+            ranged = _parse_range(range, info.size, start, end)
+    if ranged < 0:
+        if fd >= 0:
+            close_file(fd)
+        res.status(416)
+        res.header("Content-Range", String("bytes */", info.size))
+        return _Plan(-1, 0, 0)
+    if ranged > 0:
+        res.status(206)
+        res.header("Content-Range", String("bytes ", start, "-", end, "/", info.size))
+    else:
+        start = 0
+        end = info.size - 1
+    var length = end - start + 1 if info.size > 0 else 0
+    res.content_length(length)
+    if req.method() == "HEAD" or length == 0:
+        if fd >= 0:
+            close_file(fd)
+        return _Plan(-1, 0, 0)
+    return _Plan(fd if fd >= 0 else _FROM_BLOCK, start, length)
+
+
+__async def _serve_file(req: Request, res: Response) -> Int:
+    var block = _block_of(req)
+    if block == 0:
+        return 1  # the request is already over
+    var plan = _prepare(req, res, block)
+    var source = plan.source
+    var offset = plan.offset
+    var left = plan.length
+    if source == -1:
+        return 0
+    if source == _FROM_BLOCK:
+        # The request holds the block until it's over (`on_response`).
+        while left > 0:
+            var n = __await res.send_shared(block, _META + offset, left)
+            if n <= 0:
+                return 1  # the client went away
+            offset += n
+            left -= n
+        return 0
+    while left > 0:
+        var n = __await res.send_file(source, offset, left)
+        if n <= 0:
+            close_file(source)
+            return 1  # the client went away, or the file shrank under us
+        offset += n
+        left -= n
+    close_file(source)
+    return 0
