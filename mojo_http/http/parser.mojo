@@ -9,7 +9,9 @@ splitting:
 - no whitespace between a field name and its colon; no obsolete line folding;
 - field values may not contain control characters other than HTAB, nor
   DEL; obs-text (0x80-0xFF) is kept as bytes, UTF-8 or not;
-- HTTP/1.1 requests need exactly one Host header;
+- HTTP/1.1 requests need exactly one Host header, and a Host is a host and
+  perhaps a port (`host_valid`): no userinfo, path, list, space, or
+  nothing at all;
 - Transfer-Encoding together with Content-Length is rejected, as is any
   Transfer-Encoding on HTTP/1.0; only `chunked` is supported (else 501);
 - multiple Content-Length values must agree and be plain decimal digits.
@@ -19,6 +21,8 @@ Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 
 from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
+
+from mojo_http.platform.socket import Ipv6, parse_ipv6
 
 comptime CR = UInt8(13)
 comptime LF = UInt8(10)
@@ -97,19 +101,21 @@ comptime _TCHAR_HI = UInt64(0x57FFFFFFC7FFFFFE)
 
 
 comptime _CLASS = (
-    "0000000000000000000000000000000007017177667767727777777777660602"
-    "2777777777777777777777777774041717777777777777777777777777701070"
+    "000000000000000000000000000000000?01?1??>>??>??2??????????6>0>02"
+    "2??????????????????????????4041?1??????????????????????????010?0"
     "0000000000000000000000000000000000000000000000000000000000000000"
     "0000000000000000000000000000000000000000000000000000000000000000"
 )
-"""Each byte's classes, one character each ('0' plus bits): _TOKEN, _PATH, _HOST. The
-same sets as the masks here (tests/http/test_parser.mojo checks every byte): one load
-a byte instead of a mask chosen and shifted."""
+"""Each byte's classes, one character each ('0' plus bits): _TOKEN, _PATH, _HOST,
+_REG. The same sets as the masks here (tests/http/test_parser.mojo checks every
+byte): one load a byte instead of a mask chosen and shifted."""
 comptime _TOKEN = 1
 comptime _PATH = 2
 """Path and query bytes, "%" aside (_PQ_LO, _PQ_HI)."""
 comptime _HOST = 4
 """Authority bytes, "%" aside (_AUTH_LO, _AUTH_HI)."""
+comptime _REG = 8
+"""A host name's bytes, "%" aside (_REG_LO, _REG_HI)."""
 
 
 @always_inline
@@ -134,6 +140,12 @@ comptime _AUTH_LO = UInt64(0x2FFF7FD200000000)
 - . the digits :"""
 comptime _AUTH_HI = UInt64(0x47FFFFFEAFFFFFFE)
 """Authority bytes from 64 to 127: letters, [ ] _ ~ (no userinfo)."""
+comptime _REG_LO = UInt64(0x2BFF7FD200000000)
+"""RFC 3986 reg-name bytes below 64, "%" aside: the authority's without
+":", which ends the name."""
+comptime _REG_HI = UInt64(0x47FFFFFE87FFFFFE)
+"""reg-name bytes from 64 to 127: the authority's without "[" and "]",
+which only hold an IP literal."""
 
 
 @always_inline
@@ -235,6 +247,102 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     if a == skip or not _uri_bytes(p + skip, a - skip, _HOST):
         return False
     return path_query_valid(p + a, n - a)
+
+
+def _ip_literal(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p`, what an IP literal's brackets hold, are
+    an IPv6 address or RFC 3986's IPvFuture: "v", hex digits, ".", then
+    unreserved bytes, sub-delims and colons."""
+    if n > 0 and _lower(_byte(p, 0)) == byte["v"]():
+        var i = 1
+        while i < n and _hex_value(_byte(p, i)) >= 0:
+            i += 1
+        if i == 1 or i + 1 >= n or _byte(p, i) != byte["."]():
+            return False
+        i += 1
+        while i < n:
+            var c = _byte(p, i)
+            if (byte_class(c) & _REG) == 0 and c != COLON:
+                return False
+            i += 1
+        return True
+    var address = Ipv6(0, 0)
+    return parse_ipv6(
+        StringSpan[ImmUntrackedOrigin](
+            unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p),
+                length=n,
+            )
+        ),
+        address,
+    )
+
+
+@no_inline
+def host_valid(p: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `p` are a Host field's value, or an
+    `:authority` (RFC 9110 7.2: `uri-host [ ":" port ]`): a name of
+    unreserved bytes, sub-delims and escapes (an IPv4 address reads as
+    one), or an IP literal in brackets; then perhaps a colon and digits.
+    So no userinfo, path, list or space. Nor is it empty: an "http" URI has
+    a host (RFC 9110 4.2.1), and a server with no name of its own has none
+    to put in an empty one's place (RFC 9112 3.3).
+
+    Every request has one, nearly always a plain name and perhaps a port:
+    that much is decided here, a table load a byte; an escape, a bracket or
+    anything else goes to `_host_valid_rest`. Not inlined: in the parser's
+    own frame these loops keep their pointers in memory and take twice the
+    instructions a byte (bench/parse_cost.mojo)."""
+    var i = 0
+    while i < n and (byte_class(_byte(p, i)) & _REG) != 0:
+        i += 1
+    if i == n:
+        return n > 0
+    if i == 0 or _byte(p, i) != COLON:
+        return _host_valid_rest(p, n, i)
+    return _port_valid(p, n, i)
+
+
+@always_inline
+def _port_valid(p: Int, n: Int, at: Int) -> Bool:
+    """Whether what follows the host, from `at`, is nothing, or a colon and
+    digits (RFC 3986 3.2.3: `*DIGIT`, so perhaps none)."""
+    if at == n:
+        return True
+    if _byte(p, at) != COLON:
+        return False
+    var i = at + 1
+    while i < n:
+        if _byte(p, i) - byte["0"]() > 9:
+            return False
+        i += 1
+    return True
+
+
+@no_inline
+def _host_valid_rest(p: Int, n: Int, at: Int) -> Bool:
+    """`host_valid`, for a value whose first `at` bytes are a name's and
+    whose next is not: an escape in the name, or an IP literal."""
+    var i = at
+    if n > 0 and _byte(p, 0) == byte["["]():
+        var close = 1
+        while close < n and _byte(p, close) != byte["]"]():
+            close += 1
+        if close == n or not _ip_literal(p + 1, close - 1):
+            return False
+        i = close + 1
+    else:
+        while i < n:
+            var c = _byte(p, i)
+            if (byte_class(c) & _REG) != 0:
+                i += 1
+            elif c == byte["%"]() and i + 2 < n and _hex_value(_byte(p, i + 1)) >= 0 and _hex_value(_byte(p, i + 2)) >= 0:
+                i += 3
+            else:
+                break
+        if i == 0:
+            return False
+    return _port_valid(p, n, i)
 
 
 def path_start(p: Int, n: Int, method_p: Int, method_n: Int) -> Int:
@@ -697,6 +805,8 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
         # fields are none of these.
         if word_is(p + n0, name_len, "host"):
             host_count += 1
+            if not host_valid(p + v_off, v_len):
+                return -400
         elif word_is(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
             if v < 0 or (cl_seen and v != h[].content_length):

@@ -509,6 +509,13 @@ def malformed_requests(port, tls):
         [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":path", "/")],
         [(":method", "GET"), ("x", "y"), (":scheme", "https"), (":path", "/")],
         [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("x", " leading")],
+        # An :authority or a host that is no host and port (RFC 9110 7.2).
+        [(":method", "GET"), (":scheme", "https"), (":authority", "one two"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "user@example.test"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "example.test:bad"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "[::1"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", ""), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "example.test/path")],
     ]
     sid = 1
     for fields in cases:

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A Host that is no host is refused.** HTTP/1.1 counted Host fields and
+  never read them: `Host: one two`, `user@example.com`, `example.com/path`,
+  `example.com:bad`, `[::1` and an empty one were all served. A Host is now
+  held to RFC 9110's `uri-host [ ":" port ]` (a name, an IPv4 address or a
+  bracketed IP literal, then perhaps a colon and digits) and anything else
+  is a 400, as RFC 9112 3.2 requires. HTTP/2 and HTTP/3 hold `:authority`
+  and `host` to the same rule: such a request is malformed (a stream
+  reset over HTTP/2, a 400 over HTTP/3). It costs a request about 95
+  instructions (`bench/parse_cost.mojo`).
 - **A build prints no warnings from the library.** A program built
   against the packages printed one from inside them, for an unused
   variable in the HTTP/2 server; a build from source printed that and

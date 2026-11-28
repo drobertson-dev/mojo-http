@@ -64,6 +64,29 @@ def test_host_rules() raises:
     assert_true(parse("GET / HTTP/1.0\r\n\r\n", h) > 0)  # 1.0 may omit it
 
 
+def test_host_values() raises:
+    """A Host is `uri-host [ ":" port ]` (RFC 9110 7.2): a name, an IPv4
+    address or a bracketed IP literal, then perhaps a colon and digits.
+    Anything else is answered 400 (RFC 9112 3.2)."""
+    var h = RequestHead()
+    for good in [
+        "a", "example.com", "EXAMPLE.com", "example.com:8080", "localhost:8080", "example.com:",
+        "127.0.0.1", "127.0.0.1:80", "a-b.c_d~e", "xn--bcher-kva.example", "caf%C3%A9.example", "a!$&'()*+,;=b",
+        "[::1]", "[::1]:8080", "[2001:db8::1]:443", "[::ffff:192.0.2.1]", "[v1.fe80::a+en1]",
+    ]:
+        assert_true(parse(String("GET / HTTP/1.1\r\nHost: ", good, "\r\n\r\n"), h) > 0, good)
+    for bad in [
+        "", "one two", "exa mple.com", "a, b", "a,\tb", "user@example.com", "example.com/path", "http://example.com",
+        "example.com:bad", "example.com:80:80", "example.com:8 0", ":80", "::1",
+        "[invalid", "[::1", "[::1]x", "[::1]:x", "[]", "[:::1]", "[1.2.3.4]", "[fe80::1%25eth0]", "[v1.]", "[v.a]", "[vz.a]",
+        "a%", "a%2", "a%zz", "café.example", "a\\b", "a#b", "a?b", 'a"b', "<a>",
+    ]:
+        assert_equal(parse(String("GET / HTTP/1.1\r\nHost: ", bad, "\r\n\r\n"), h), -400, bad)
+    # HTTP/1.0 may leave it out, but one that is there is held to the same rule.
+    assert_equal(parse("GET / HTTP/1.0\r\nHost: one two\r\n\r\n", h), -400)
+    assert_true(parse("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n", h) > 0)
+
+
 def test_connection_semantics() raises:
     var h = RequestHead()
     _ = parse("GET / HTTP/1.0\r\n\r\n", h)
@@ -385,6 +408,9 @@ def test_the_byte_class_table_matches_the_masks() raises:
         _PATH,
         _PQ_HI,
         _PQ_LO,
+        _REG,
+        _REG_HI,
+        _REG_LO,
         _TCHAR_HI,
         _TCHAR_LO,
         _TOKEN,
@@ -396,6 +422,9 @@ def test_the_byte_class_table_matches_the_masks() raises:
         assert_equal((k & _TOKEN) != 0, _in(_TCHAR_LO, _TCHAR_HI, c), String("token ", c))
         assert_equal((k & _PATH) != 0, _in(_PQ_LO, _PQ_HI, c), String("path ", c))
         assert_equal((k & _HOST) != 0, _in(_AUTH_LO, _AUTH_HI, c), String("host ", c))
+        assert_equal((k & _REG) != 0, _in(_REG_LO, _REG_HI, c), String("reg-name ", c))
+        # A host name's bytes are the authority's, less the three that give it its shape.
+        assert_equal((k & _REG) != 0, (k & _HOST) != 0 and c != 58 and c != 91 and c != 93, String("reg-name of host ", c))
 
 
 def _fields(h: RequestHead) -> String:

@@ -13,6 +13,11 @@ with it.
     Transfer-Encoding, repeated or HTTP/1.0 Transfer-Encoding, conflicting
     or non-decimal Content-Length, whitespace before a colon, folded lines,
     bare CR or LF, and a missing or repeated Host.
+  - A Host is a host and perhaps a port (RFC 9110 7.2): a name, an IPv4
+    address or an IP literal in brackets, then perhaps a colon and digits.
+    One with userinfo, a path, a list or a space in it, or with nothing in
+    it, is a 400 (RFC 9112 3.2). HTTP/2 and HTTP/3 hold `:authority` and
+    `host` to the same rule: a request that breaks it is malformed.
   - Field values are bytes: visible ASCII, SP, HTAB and obs-text
     (0x80-0xFF); other control bytes and DEL are a 400. The views of a
     value that isn't UTF-8 are bytes (`header_bytes`); its text views are

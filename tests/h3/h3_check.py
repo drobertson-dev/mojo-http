@@ -631,6 +631,11 @@ async def main(port):
         check(r["body"] == b"a;b;" and r["trailers"] == {"x-pieces": "2"}, "trailers after a streamed body")
         r = await c.request(b"GET", b"/nope")
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
+        # A host that is no host and port (RFC 9110 7.2) makes the request
+        # malformed, which HTTP/3 answers (RFC 9114 4.1.2).
+        for bad in (b"one two", b"user@localhost", b"localhost:bad", b"localhost/path", b""):
+            r = await c.request(b"GET", b"/hello", extra=[(b"host", bad)])
+            check(r.get("headers", {}).get(":status") == "400", f"a host of {bad!r}: 400")
         # Middleware (tests/h3/h3_server.mojo's `Seen`): `on_head` before a
         # buffered response's HEADERS and before a streamed one's; its own
         # answer; and nothing on what Static serves, which never reaches it.

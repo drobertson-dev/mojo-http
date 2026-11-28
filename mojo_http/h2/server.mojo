@@ -64,7 +64,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, un
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, target_valid, utf8_valid
+from mojo_http.http.parser import byte, eq_ignore_case, host_valid, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -1021,7 +1021,9 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
     shares (RFC 9113 8.2-8.3, RFC 9114 4.2-4.3): pseudo-headers first and
     once each, no connection-specific fields, `te` only as "trailers", one
-    content-length (into `expect_out`, -1 if none). False if malformed.
+    content-length (into `expect_out`, -1 if none), an `:authority` and a
+    `host` that are a host and perhaps a port, as HTTP/1.1's Host must be
+    (`host_valid`). False if malformed.
 
     The extended CONNECT (RFC 8441 4, RFC 9220 3): `:protocol` only on a
     CONNECT, which then has `:scheme` and `:path` as a GET does. For
@@ -1066,7 +1068,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
                     return False
                 scheme = k
             elif _eq(base + no, nl, ":authority"):
-                if authority >= 0:
+                if authority >= 0 or not host_valid(base + vo, vl):
                     return False
                 authority = k
             elif _eq(base + no, nl, ":protocol"):
@@ -1088,6 +1090,8 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
                 return False
             expect = v
         elif _eq(base + no, nl, "host"):
+            if not host_valid(base + vo, vl):
+                return False
             host = True
         elif _eq(base + no, nl, "cookie"):
             cookies += 1
