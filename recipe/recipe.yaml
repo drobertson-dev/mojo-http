@@ -61,5 +61,8 @@ about:
     an OpenAPI document), precompiled by mojo-http-toolchain: Mojo 1.2.0
     with this project's compiler patches. Build an application with
     `mojo-patched`; `mojo-http-lint` checks its sources.
+  homepage: https://github.com/drobertson-dev/mojo-http
+  repository: https://github.com/drobertson-dev/mojo-http
+  documentation: https://github.com/drobertson-dev/mojo-http/blob/main/docs/BUILDING.md
   license: Apache-2.0 WITH LLVM-exception
   license_file: LICENSE

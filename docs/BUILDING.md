@@ -76,20 +76,26 @@ and `http_app`, as precompiled `.mojoc` files in that toolchain's own
 `.mojoc` works only with the compiler that built it, so `mojo-http`
 depends on exactly the toolchain that built it, and on `aws-lc`.
 
+A release's packages are in the prefix.dev channel
+`drobertson-dev/mojo-http`, for Linux x86-64. A project depends on them
+with the channel ahead of conda-forge:
+
+```toml
+[workspace]
+channels = ["https://prefix.dev/drobertson-dev/mojo-http", "conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+mojo-http = "*"
+```
+
 `pixi run package-conda` builds both for this platform into `build/conda/`
 with rattler-build ([recipe/](../recipe/recipe.yaml)), then tests each: the
 toolchain's installed files against the archive's own list, and two
 examples, `api_server` and `outbound_app`, built in a fresh environment
 against the installed packages alone, the first serving a request. Nothing
-is uploaded. A project can use that directory as a channel:
-
-```toml
-[workspace]
-channels = ["file:///path/to/mojo-http/build/conda", "conda-forge"]
-
-[dependencies]
-mojo-http = "*"
-```
+is uploaded; that directory is a channel too
+(`file:///path/to/mojo-http/build/conda` in place of the address above).
 
 `pixi run mojo-patched build main.mojo` then builds it. A program that
 serves TLS links AWS-LC, as above. The package also puts `mojo-http-lint`
@@ -255,9 +261,10 @@ A release is a version, a tag, and the wheel a runner builds from that tag.
    git tag -a v0.0.4 -m "mojo-http 0.0.4" && git push origin v0.0.4
    ```
 
-3. Build the wheel on a runner from the tag
-   ([release.yml](../.github/workflows/release.yml): it builds the wheel,
-   installs it and runs it, and keeps it as an artifact):
+3. Build the packages on a runner from the tag
+   ([release.yml](../.github/workflows/release.yml): it builds the wheel
+   and the two conda packages, installs and runs each, and keeps them as
+   artifacts):
 
    ```sh
    gh workflow run release.yml --ref v0.0.4
@@ -266,7 +273,10 @@ A release is a version, a tag, and the wheel a runner builds from that tag.
    With `-f publish=true` the same run uploads the wheel to PyPI. That uses
    PyPI's trusted publishing, so no token is stored: the PyPI project
    `mojo-http-asgi` names this repository, the workflow `release.yml` and
-   the environment `pypi` as its publisher.
+   the environment `pypi` as its publisher. With `-f conda=true` it
+   uploads the conda packages to the prefix.dev channel
+   `drobertson-dev/mojo-http`, whose repository access names this
+   repository and the same workflow, so no key is stored for that either.
 4. Make the GitHub release from the tag, with the run's wheel attached:
 
    ```sh

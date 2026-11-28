@@ -36,7 +36,13 @@ awaited without a task of their own.
   - **`.github/workflows/release.yml`**, by hand only: builds and checks
     the wheel on a runner, keeps it as an artifact, and with
     `publish=true` from a tag uploads it to PyPI by trusted publishing
-    (no token stored; the PyPI project must name the workflow first).
+    (no token stored; the PyPI project must name the workflow first). It
+    builds and tests the two conda packages as well, and with
+    `conda=true` uploads them to the prefix.dev channel
+    `drobertson-dev/mojo-http`, which names the workflow as a source
+    that may write to it; a project depends on them with
+    `https://prefix.dev/drobertson-dev/mojo-http` among its channels
+    (docs/BUILDING.md).
   - **Starlette's own middleware through the ASGI bridge** is now
     checked by `pixi run asgi-check`: a FastAPI application with
     SessionMiddleware, CORSMiddleware, GZipMiddleware,

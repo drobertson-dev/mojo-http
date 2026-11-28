@@ -57,6 +57,9 @@ about:
     toolchain/ applied, as `mojo-patched`. The manifest in
     opt/mojo-http-toolchain/share/mojo-http-toolchain names the revision,
     the patches and the validated build.
+  homepage: https://github.com/drobertson-dev/mojo-http
+  repository: https://github.com/drobertson-dev/mojo-http
+  documentation: https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/README.md
   license: Apache-2.0 WITH LLVM-exception
   license_file:
     - tree/share/licenses/mojo/LICENSE
