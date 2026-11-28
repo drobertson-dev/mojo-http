@@ -10,7 +10,7 @@
 # default on Linux; on macOS set ASAN_OPTIONS=detect_stack_use_after_return=1).
 #
 # Found 2026-10-25 by the Linux ASAN lane in tests/net/test_workers.mojo.
-# Present on Mojo 1.2.0 and on all of the http-mojo lab's 1.2 builds.
+# Present on Mojo 1.2.0.
 # Clean with -D ASSERT=none. Workaround: do such List accesses in a
 # @no_inline synchronous helper. Stdlib-only version:
 # docs/upstream-reports/repros/list_index_stale_stack.mojo.

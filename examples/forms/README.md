@@ -3,8 +3,7 @@
 A form builder's backend, in three programs. It is here to be the one
 application that uses the server's parts together, as an application
 would, and to be checked as one: `pixi run app-check` builds it, runs it
-against PostgreSQL, and puts it through what is listed at the end. Those
-checks passing is the line this project drew for its 1.0 feature freeze.
+against PostgreSQL, and puts it through what is listed at the end.
 
 ```
 client ── HTTP/1.1, HTTP/2, WebSocket ──> gateway ── HTTP/1.1 ──> api ──> PostgreSQL

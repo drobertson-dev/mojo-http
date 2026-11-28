@@ -3,7 +3,7 @@
 # raising callees, owned arguments, a table in a struct, the coroutine an
 # indirect call returns spawned as a task on the mojo_http runtime, and a
 # million indirect awaits of a suspending callee without memory growth.
-# Passes on the http-mojo lab's patch 0019 (2026-10-26), also under ASAN
+# Passes with the toolchain's patch 0019 (2026-10-26), also under ASAN
 # (where RSS includes ASAN's quarantine; quarantine_size_mb=0 to compare).
 from std.ffi import external_call
 from std.sys.info import CompilationTarget

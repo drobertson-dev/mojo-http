@@ -1,11 +1,8 @@
 # Notes on the patches and their checks
 
-What each patch repairs and why each check exists. Patches 1 to 34 and the
-notes on them are the lab's (mojo-native-http, where they were written;
-[the README](README.md) says what moved and how); the loop passes, patches
-35 to 46, are this project's. Paths are this repository's. Where a note
-points at the lab's own records (`docs/provenance/` and `bench/reference/`
-there), those stayed in the lab.
+What each patch repairs and why each check exists
+([the README](README.md) has the recipe and the checks). Paths are this
+repository's.
 
 The changes repair raising-await representation, hot-resume state, child-frame
 ownership, result spills, owned inputs and captures, projected stack lifetimes,
@@ -15,9 +12,9 @@ changes as well as C++ compiler changes.
 
 Patch 24 also repairs Python module definitions, wrapped Mojo values and type
 lookup when the dynamically loaded CPython uses a free-threaded object layout.
-Native applications still have no Python dependency. The optional
-[ASGI adapter](../docs/ASGI.md) of the lab used the repaired boundary. See [Python ABI tests](PYTHON-ABI.md)
-for the separate interpreter matrix and its thread-safety limits.
+Native applications still have no Python dependency. See
+[Python ABI tests](PYTHON-ABI.md) for the separate interpreter matrix and
+its thread-safety limits.
 
 Patch 25 delays the await-to-hot-call fold until owned memory inputs have been
 captured at coroutine creation. This prevents moving their loads beyond the
@@ -80,9 +77,7 @@ Patch 32 infers concrete origins and constructor types for contextual conditiona
 expressions, including nested string literals. Incompatible parameterized types
 remain errors. The reproducer arose in the H2 retained-storage tests; positive
 O0/O3/ASAN checks and a negative type mismatch accompany the compiler repair.
-No application workaround or installed compiler edit is required. The lab's
-acceptance record (`docs/provenance/compiler32-acceptance.json` there) retains
-both hosts' regression and application results.
+No application workaround or installed compiler edit is required.
 
 Patch 33 makes typed `unsafe_memcmp` compare the first differing byte in memory.
 The old four-byte shortcut could reverse the result on little-endian hosts.
@@ -354,27 +349,23 @@ pipelines with mem-2-reg, sccp, sroa, cse and simplify-cf), and
 `-O0`, `-O1` and `-O3`. On Linux the validation also runs upstream's own
 test suites against the build (`toolchain/checks/upstream-tests.py`:
 the IR tests of every pass, the integration programs, the parser's and the
-documentation generator's, 903 tests), which neither this lab nor its
-earlier validation had run.
+documentation generator's, 903 tests).
 
 The pin is Mojo 1.2.0, upstream commit
-`527d069ee11a41ac5320af1f9402db0a66b2b868`. This is a local variant, not a promise
-to track future releases. Setup does not fall back to the stock compiler when
-a repaired source shape fails.
+`527d069ee11a41ac5320af1f9402db0a66b2b868`. Setup does not fall back to the
+stock compiler when a repaired source shape fails.
 
 ## Acceptance
 
 Rebuild acceptance checks async-lowering IR, ownership/origins, normal/ASAN
 behavior, repeated owned lifetimes, original crash inputs, stack safety and
 initializer lifetimes. The frozen build then runs this project's gates (its
-tests on both seams, probes, crashers, the tests under ASAN) and the IR
-checks of its servers. The deliberate invalid-memory control must fail in
-its prescribed way; positive cases must pass.
+tests, probes, crashers, the tests under ASAN) and the IR checks of its
+servers. The deliberate invalid-memory control must fail in its prescribed
+way; positive cases must pass.
 
 `pixi run test-candidate` is the recurring gate on the selected compiler.
-Parser and FileCheck acceptance also runs during setup. Historical handoff
-numbers remain in some fixture/harness names for provenance. The files are
-self-contained: the lab's checkout is not needed.
+Parser and FileCheck acceptance also runs during setup.
 
 ## Changes
 
@@ -397,8 +388,6 @@ not establish support for the borrowed form. This compiler limitation remains
 outside the repaired shapes listed above.
 
 The same diagnostic rejects `AsyncCleanup.cleanup(value: Optional[Int], ...)`.
-A focused dependency-output reproducer is retained in the lab's cleanup
-validation evidence (`docs/provenance/native-api-validation.json` there).
 The explicit `ref value: Optional[Int]` form is supported and is the public
 `AsyncCleanup` signature. Populated and empty optionals are exercised across
 suspension in the lifecycle suite. The plain read-only form remains an

@@ -11,7 +11,7 @@ data to the caller's buffer:
     [ChangeCipherSpec], {Finished}    ->
     application data both ways (NewSessionTicket dropped, KeyUpdate handled)
 
-The profile is mojo-native-http's (its docs/OUTBOUND.md):
+The profile (docs/OUTBOUND.md):
 - **Versions and algorithms:** TLS 1.3 only, X25519, AES-128-GCM-SHA256
   or ChaCha20-Poly1305-SHA256.
 - **The server's signature:** ECDSA P-256 or P-384, or RSA-PSS with
@@ -36,7 +36,7 @@ The profile is mojo-native-http's (its docs/OUTBOUND.md):
   (ERR_TLS_TRUNCATED), which the caller reports.
 
 No alert is sent on a failure: the connection is closed. Temporaries live
-in the session, on the heap, not on the stack (C16)."""
+in the session, on the heap, not on the stack (probes/p31)."""
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
@@ -111,7 +111,7 @@ from .record import (
 from .x509 import leaf_key, verify_chain
 
 comptime ERR_TLS_CLIENT = 7200
-"""The handshake or a record failed (as mojo-native-http's)."""
+"""The handshake or a record failed."""
 comptime ERR_TLS_CERTIFICATE = 7201
 """The server's certificate isn't trusted for the name asked for."""
 comptime ERR_TLS_TRUNCATED = 7202

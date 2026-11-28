@@ -579,7 +579,7 @@ struct _Scratch(Movable):
     """The handshake's temporary buffers, on the heap for the length of a
     ClientHello's handling. Not stack arrays: Mojo 1.2 marks calls that get
     a stack buffer's address as LLVM `tail` calls, which lets the optimizer
-    drop the stores into it (C16)."""
+    drop the stores into it (probes/p31)."""
 
     var share: Array[UInt8, MAX_SERVER_SHARE]
     var secret: Array[UInt8, MAX_SHARED]
@@ -1001,7 +1001,7 @@ def _expect_finished(t: TlsPtr) -> Int:
     and the Finished is next. 0, or the alert."""
     var s = t[].s
     var h = _arr(t[].scratch)
-    var buf = List[UInt8](length=MAX_HASH, fill=0)  # heap, not stack (C16)
+    var buf = List[UInt8](length=MAX_HASH, fill=0)  # heap, not stack (probes/p31)
     var tmp = Int(buf.unsafe_ptr())
     var ok = t[].transcript.current(h) == s.hash_len
     ok = ok and finished_key(s, _arr(t[].client_secret), tmp)
@@ -1127,7 +1127,7 @@ def _handle_client_verify(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var h = _arr(t[].scratch)
     if t[].transcript.current(h) != t[].s.hash_len:
         return ALERT_INTERNAL_ERROR
-    var content = List[UInt8](length=160, fill=0)  # heap, not stack (C16)
+    var content = List[UInt8](length=160, fill=0)  # heap, not stack (probes/p31)
     var n = certificate_verify_input(Int(content.unsafe_ptr()), h, t[].s.hash_len, client=True)
     var digest = _signature_digest(scheme) if rsa else (sha384() if scheme == SIG_ECDSA_SECP384R1_SHA384 else sha256())
     var good = key.verify(digest, rsa, Int(content.unsafe_ptr()), n, msg + sig.pos, sig.end - sig.pos)
@@ -1148,7 +1148,7 @@ def _send_ticket(t: TlsPtr) -> Bool:
     if cert_len > TICKET_CERT_MAX:
         wipe(_arr(t[].ticket_psk), MAX_HASH)
         return True
-    var ticket = List[UInt8](length=TICKET_MAX + cert_len, fill=0)  # heap, not stack (C16)
+    var ticket = List[UInt8](length=TICKET_MAX + cert_len, fill=0)  # heap, not stack (probes/p31)
     var n = cfg[].tickets.seal(
         t[].s.id,
         now_seconds(),
@@ -1209,7 +1209,7 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     var request = _byte(msg + 4)
     if request > 1:
         return ALERT_ILLEGAL_PARAMETER
-    var next = _arr(t[].scratch)  # the session's memory, not the stack (C16)
+    var next = _arr(t[].scratch)  # the session's memory, not the stack (probes/p31)
     var ok = next_traffic_secret(t[].s, _arr(t[].client_secret), next)
     for i in range(MAX_HASH):
         t[].client_secret[i] = t[].scratch[i]
@@ -1386,7 +1386,7 @@ def _process_record(t: TlsPtr) -> Int:
 
 def _fail(t: TlsPtr, alert: Int):
     """Queue a fatal alert (protected once we have keys) and stop."""
-    t[].scratch[0] = 2  # fatal (in the session's memory, not the stack: C16)
+    t[].scratch[0] = 2  # fatal (in the session's memory, not the stack: probes/p31)
     t[].scratch[1] = UInt8(alert)
     if t[].write.active():
         _ = t[].write.seal(t[].tx, CT_ALERT, _arr(t[].scratch), 2)
@@ -1690,7 +1690,7 @@ def tls_export(state: Int, label: StringSpan, context: Int, context_len: Int, ds
     if not tls_is_open(state):
         return False
     var s = t[].s
-    var buf = List[UInt8](length=3 * MAX_HASH, fill=0)  # heap, not stack (C16)
+    var buf = List[UInt8](length=3 * MAX_HASH, fill=0)  # heap, not stack (probes/p31)
     var empty = Int(buf.unsafe_ptr())
     var ctx = empty + MAX_HASH
     var secret = ctx + MAX_HASH
@@ -1737,7 +1737,7 @@ def tls_key_update(state: Int, request_peer: Bool) -> Bool:
     else:
         ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
     # The next secret goes through the session (heap) rather than a stack
-    # array: see C16 on passing stack addresses to calls.
+    # array: see probes/p31 on passing stack addresses to calls.
     ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), _arr(t[].scratch))
     for i in range(MAX_HASH):
         t[].server_secret[i] = t[].scratch[i]

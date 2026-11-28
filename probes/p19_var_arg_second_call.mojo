@@ -9,7 +9,7 @@
 #
 # Found 2026-10-26 in mojo_http/tls/messages.mojo (a resumption ClientHello
 # from OpenSSL lost its PSK binders); reduced from that by delta debugging
-# and by hand. Present on Mojo 1.2.0 and on the lab's indirect19e candidate.
+# and by hand. Present on Mojo 1.2.0.
 # Workaround: take the argument borrowed and copy it into a local.
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int

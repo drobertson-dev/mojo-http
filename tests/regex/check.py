@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run tests/regex/corpus.jsonl through this core's engine (the fuzz
+"""Run tests/regex/corpus.jsonl through the regex engine (the fuzz
 oracle's `regex` command, mojo_http/regex/engine.mojo) and report every row
 it answers differently from Pydantic, and every row its two matchers (the
 NFA and the lazy DFA) answer differently from each other.
@@ -9,7 +9,7 @@ NFA and the lazy DFA) answer differently from each other.
 
 Compilation is compared exactly: `ok`, `syntax` and `size` must each be
 Pydantic's. A size refusal here where Pydantic compiles, or the reverse, is
-a size-limit difference (each core has its own limit, limits.jsonl): it is
+a size-limit difference (this engine has its own limit, limits.jsonl): it is
 reported apart and fails the check, as nothing records one today. The
 oracle must exit with status 0 too.
 """

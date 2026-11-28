@@ -1,5 +1,5 @@
 # Dependency overrides (mojo_http/api/api.mojo: `Api.override[T, U]`,
-# `clear_overrides`; handoffs 59-60): FastAPI's `app.dependency_overrides`.
+# `clear_overrides`): FastAPI's `app.dependency_overrides`.
 # Every use of the original resolves the replacement, once per request,
 # cached as the original; the replacement's own inputs are read and
 # checked, under its own locations; the document still describes the

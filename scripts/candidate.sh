@@ -74,7 +74,7 @@ verify() {
 if [ "${_CANDIDATE_LOCKED:-}" = "" ]; then
     if [ -z "${MOJO_CANDIDATE:-}" ] && [ -z "$UNPACKED" ] && [ -f "$LOCK" ]; then
         # Re-run this script holding a shared lock (the fd stays open across
-        # exec). Exit 75 when the lab holds its exclusive build lock.
+        # exec). Exit 75 when a toolchain build holds its exclusive lock.
         _CANDIDATE_LOCKED=1 exec perl -MFcntl=:flock -e '
             $^F = 255;  # keep the lock fd open across exec
             open(my $fh, "<", shift) or die "cannot open lock\n";

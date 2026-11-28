@@ -1,13 +1,12 @@
-# The outbound client driven by mojo-native-http's wire harness
-# (tests/client/outbound_check.py): its tests/outbound/client_driver.mojo's
-# command line and output, on this core.
+# The outbound client driven by the wire harness
+# (tests/client/outbound_check.py).
 #
 #   client_driver CA_FILE MAX_BODY CAPACITY IDLE_MS TIMEOUT_MS REPEATS PAUSE_MS MODE METHOD URL...
 #
 # MODE: sequential, concurrent (one task per URL), cancel (the task cancelled
 # after 30 ms, then a recovery request), close (the client closed after
-# 30 ms) or stream (this core's own: sequential, each response read as a
-# stream, `Client.open` then `ResponseStream.next` to its end, each piece
+# 30 ms) or stream (sequential, each response read as a stream,
+# `Client.open` then `ResponseStream.next` to its end, each piece
 # by TIMEOUT_MS). Each request prints a RESULT line; then POOL active idle; then
 # CLEAN once the client is closed and every socket with it. CLIENT_CERT and
 # CLIENT_KEY in the environment (PEM files) give it a client certificate

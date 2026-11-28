@@ -1,4 +1,4 @@
-"""List loads, stores and calls on a stack slot after its lifetime ended (C17).
+"""List loads, stores and calls on a stack slot after its lifetime ended.
 
 Mojo 1.2 can emit `llvm.lifetime.end` for a local's alloca while the local
 is still used (probe p20: a field store after a `mut self` call), and LLVM

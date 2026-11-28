@@ -1,6 +1,6 @@
 # The typed API example (examples/api_server.mojo) against the portable
-# names only, `http_app` and `http_app.api`: the same source builds on
-# mojo-http and on mojo-native-http. An item store in memory, with
+# names only, `http_app` and `http_app.api`: nothing is imported from the
+# server's internals (`mojo_http`). An item store in memory, with
 # validation, a dependency, and generated OpenAPI docs.
 #
 #   pixi run build-examples

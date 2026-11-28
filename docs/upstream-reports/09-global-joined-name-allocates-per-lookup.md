@@ -34,9 +34,9 @@ These don't grow:
 So it is specific to the joined name reaching `_get_global`'s external call
 through `_Global`'s parameters.
 
-Found by mojo-native-http under LeakSanitizer (patch 29 there normalizes
-the name with `get_static_string` inside `_get_global`). Reproduced here on
-the stock release.
+Found under LeakSanitizer (the toolchain's patch 0029 normalizes the name
+with `get_static_string` inside `_get_global`). Reproduced here on the
+stock release.
 
 ### Expected behavior
 
@@ -61,4 +61,4 @@ Mojo 1.2.0, macOS 27 arm64.
 
 Name the global with `get_static_string[prefix, name]()`, which keeps the
 joined name in static memory. mojo-http does this for its regex cache and
-body plans (finding R17).
+body plans.

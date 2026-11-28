@@ -842,8 +842,7 @@ struct BodyRead:
         return code
 
 def _server_field(p: Int, n: Int) -> Bool:
-    """A response field only the server sets (framing and connection), as
-    in mojo-native-http."""
+    """A response field only the server sets (framing and connection)."""
     if n != 2 and n != 7 and n != 10 and n != 14 and n != 16 and n != 17:
         return False
     return (

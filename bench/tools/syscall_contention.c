@@ -11,8 +11,7 @@
 //
 // Every call is checked; a failure aborts. Workers start together at a gate.
 // (An earlier version ignored send/recv results; over TCP loopback its
-// nonblocking recv often returned EAGAIN, so its TCP numbers were invalid.
-// Thanks to the http-mojo lab for catching that.)
+// nonblocking recv often returned EAGAIN, so its TCP numbers were invalid.)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>

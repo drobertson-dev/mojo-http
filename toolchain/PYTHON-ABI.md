@@ -1,7 +1,7 @@
 # CPython object-layout repair
 
-Patch 24 addresses the companion's Handoff 27 crash in
-`PythonModuleBuilder` construction. CPython's free-threaded build has a larger
+Patch 24 addresses a crash in `PythonModuleBuilder` construction on a
+free-threaded CPython. CPython's free-threaded build has a larger
 object header even when its GIL is enabled. A build-time assumption about
 `PyObject_HEAD` therefore cannot describe the library Mojo loads at runtime.
 
@@ -76,17 +76,15 @@ because free-threaded CPython is not a server or build dependency.
 
 ## Recorded run, 31 October 2026
 
-The lab's validation record (`docs/provenance/python-abi-validation.json` there) retains
-37 successful execution cases across macOS ARM64 (regular Python 3.12/3.14
-and free-threaded 3.14) and Linux ARM64 (regular and free-threaded 3.14).
-Both builds use O0/O3 normal and ASAN executables plus O3 extension imports.
-Free-threaded embedding runs cover both GIL settings; extension imports also
-verify that the default declaration enables the GIL when it was disabled.
+The run had 37 successful execution cases across macOS ARM64 (regular
+Python 3.12/3.14 and free-threaded 3.14) and Linux ARM64 (regular and
+free-threaded 3.14). Both builds use O0/O3 normal and ASAN executables plus
+O3 extension imports. Free-threaded embedding runs cover both GIL settings;
+extension imports also verify that the default declaration enables the GIL
+when it was disabled.
 
-The lab's raw archive (`bench/reference/2026-10-31/python-abi-validation.tar.gz`)
-contains the logs, input hashes, compiler manifests and original crash
-reproduction. An unsuppressed Linux import-only diagnostic reported 788,523
-bytes in 215 allocations with the previous compiler and 789,083 bytes in 216
-allocations with this patch. Both failed exit-leak checking despite completing
-their assertions. The Python memory-access passes above do not override that
+An unsuppressed Linux import-only diagnostic reported 788,523 bytes in 215
+allocations with the previous compiler and 789,083 bytes in 216 allocations
+with this patch. Both failed exit-leak checking despite completing their
+assertions. The Python memory-access passes above do not override that
 separate result.

@@ -1,4 +1,4 @@
-"""Handoff 7's bounds-check shape on the repository's scoped native driver.
+"""A bounds-check shape on the repository's scoped native driver.
 
 The heap owner remains live until drive completes and the observations finish.
 All private coroutine machinery stays in runtime.coroutine_bridge.

@@ -1,6 +1,5 @@
-# mojo-native-http's borrowed-request check (their
-# tests/outbound/borrow_driver.mojo, handoff 57's reply), on this core's
-# runtime, for the wire harness's --borrow-binary:
+# The outbound client's borrowed-request check, for the wire harness's
+# --borrow-binary (tests/client/outbound_check.py):
 #
 #   borrow_driver CA_FILE URL
 #

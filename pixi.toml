@@ -1,8 +1,8 @@
 [workspace]
 name = "mojo-http"
-version = "0.0.3"
+version = "0.0.4"
 description = "Native Mojo HTTP server and runtime: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3, WebSockets"
-authors = ["David Robertson <info@drobertson.pro>"]
+authors = ["David Robertson"]
 license = "Apache-2.0 WITH LLVM-exception"
 license-file = "LICENSE"
 channels = ["https://conda.modular.com/max", "conda-forge"]
@@ -55,7 +55,7 @@ net-fuzz = { cmd = "sh scripts/net-fuzz.sh", description = "Network fuzzing: gen
 alloc-census = { cmd = "python3 -I bench/alloc_census.py", description = "Heap allocations per request in steady state, by protocol (HTTP/1.1, pipelined, h2c and h2 over TLS, one and 32 streams), the Mojo runtime's and libc's counted apart: bench/httparena/server.mojo with bench/tools/alloc_census.c preloaded; REQUESTS [WORKLOAD...]" }
 compress-check = { cmd = "sh scripts/compress-check.sh", description = "mojo_http.compress against Python's zlib: a corpus round-tripped both ways at levels 1-9, with size and speed beside zlib's" }
 regex-check = { cmd = "sh scripts/regex-check.sh", description = "pattern='s regex engine against the shared corpus of Pydantic's answers (tests/regex)" }
-outbound-check = { cmd = "sh scripts/outbound-check.sh", description = "The outbound client against mojo-native-http's wire harness (tests/client/outbound_check.py), HTTPS included: OpenSSL and Python ssl servers, generated certificates, the portable example; --external adds two public sites; needs uv" }
+outbound-check = { cmd = "sh scripts/outbound-check.sh", description = "The outbound client against its wire harness (tests/client/outbound_check.py), HTTPS included: OpenSSL and Python ssl servers, generated certificates, the portable example; --external adds two public sites; needs uv" }
 api-check = { cmd = "sh scripts/api-check.sh", description = "FastAPI compatibility of mojo_http.api: tests/api/api_check.py against examples/api_server.mojo, compared with answers recorded from FastAPI (REFERENCE=1 for a live FastAPI, ASAN=1 for an ASAN build)" }
 asgi-check = { cmd = "sh scripts/asgi-check.sh", description = "The ASGI bridge: a raw ASGI application and FastAPI itself served by examples/asgi_server.mojo, directly and through the launcher (python/), from a venv with FastAPI (build/asgi-venv-VERSION), and its server options (HTTPS, HTTP/2, root path, proxy headers, access log); ASGI_PYTHON for another CPython (a free-threaded one adds the GIL checks), ASAN=1 for an ASAN build" }
 mtls-check = { cmd = "sh scripts/mtls-check.sh", description = "Client certificates (mutual TLS) and certificate reload: tests/tls/mtls_server.mojo against openssl s_client, Python ssl and curl (HTTP/1.1, HTTP/2) and aioquic (HTTP/3); the outbound client's certificate against openssl s_server and Python ssl (ASAN=1 for an ASAN build)" }

@@ -4,7 +4,7 @@ Apply the files listed in `series`, in order, to upstream commit
 `527d069ee11a41ac5320af1f9402db0a66b2b868`. Setup verifies patch bytes and
 reconstructed sources against [toolchain.lock.json](../../toolchain.lock.json).
 
-The shared patches cover async lowering and frame ownership, owned and
+The patches cover async lowering and frame ownership, owned and
 raising awaits, storage lifetimes, indirect async calls, stack safety, the
 free-threaded Python ABI, float formatting, associated fields and destruction
 of process-global values. Computed global names are normalized to static
@@ -22,5 +22,4 @@ test at its start and its yield, and the `lit.try` a raise names.
 Linux then applies the driver repair from `../linux/series`.
 
 The [toolchain guide](../../README.md) describes builds and checks, and [the notes](../../NOTES.md) each patch.
-Filenames retain their original numbers; superseded historical patch series
-are not part of this recipe.
+Filenames retain their original numbers.

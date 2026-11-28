@@ -7,8 +7,8 @@
 # the pass that leaves. Mojo 1.2.0 turns such a loop into a counted loop that
 # tests first, so the effect runs one time fewer, with no diagnostic
 # (upstream report 11; the `raise-for-loops` pass). A `>=` or `<=` test, a
-# second `break`, or a `return` in the loop keeps it right. The lab's patch
-# 0035 fixes it.
+# second `break`, or a `return` in the loop keeps it right. The toolchain's
+# patch 0035 fixes it.
 
 
 @no_inline

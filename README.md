@@ -11,11 +11,6 @@ validates them). `pixi run toolchain-install` unpacks a built one into the
 checkout; the ASGI wheel and the conda packages bring it with them.
 Modular's own 1.2.0 release does not build this code.
 
-**Experimental and shared as-is.** Development happens when the author has time
-and interest. There is no maintenance or support commitment. Forks and pull
-requests are welcome; review and responses are not guaranteed. See
-[maintenance](MAINTENANCE.md) and [contributing](CONTRIBUTING.md).
-
 ## Quick start
 
 Install [Pixi](https://pixi.sh/latest/installation/). The host is Linux
@@ -103,7 +98,7 @@ FastAPI.
 ## A Python ASGI application
 
 ```sh
-pip install -e /path/to/mojo-http/python      # into the application's environment
+pip install mojo-http-asgi                    # into the application's environment
 mojo-http main:app --port 8000 --workers 4    # FastAPI, Starlette, ...: as uvicorn
 ```
 
@@ -118,11 +113,10 @@ turned the GIL back on.
 
 [app_server.mojo](examples/app_server.mojo) demonstrates static files, routing,
 async streaming, uploads, a WebSocket, access logging and graceful shutdown.
-[portable_app.mojo](examples/portable_app.mojo) imports only the shared
-`http_app` facade and is intended to run unchanged on both companion cores.
-[observed_app.mojo](examples/observed_app.mojo), the same file in both, keeps
-live metrics and an access log through `App.on_response` and
-`http_app.observe`.
+[portable_app.mojo](examples/portable_app.mojo) imports only the portable
+`http_app` interface and none of the server's internals.
+[observed_app.mojo](examples/observed_app.mojo) keeps live metrics and an
+access log through `App.on_response` and `http_app.observe`.
 
 [examples/forms](examples/forms/README.md) is a whole application: a form
 builder's backend on PostgreSQL, behind the reverse proxy, with a
@@ -178,8 +172,9 @@ pinned AWS-LC cryptographic primitives. There is no Python (outside the optional
 event loop, third-party HTTP parser or libssl in the application.
 
 The [protocol profile](docs/PROTOCOLS.md) records the implemented bounds and
-omissions, and the [plan](docs/PLAN.md) the status and open work. The [benchmark history](bench/README.md) includes workloads and measured
-limits; local loopback results are not deployment performance guarantees.
+omissions. The [benchmark history](bench/README.md) includes workloads and
+measured limits; local loopback results are not deployment performance
+guarantees.
 
 ## Development commands
 
@@ -226,13 +221,14 @@ executable. One rule is the language's own and stays: an address kept as an
 
 ```text
 mojo_http/   platform, runtime, TCP, HTTP, TLS, HTTP/2 and API library
-http_app/    portable application facade
+http_app/    portable application interface
+http_client/ portable outbound HTTP client interface
 examples/   HTTP and TCP applications
 tests/      behavior, protocol and lifetime checks
 probes/     compiler behavior and failure reproducers
 bench/      benchmarks, load tools and reference history
 scripts/    build, sanitizer and conformance commands
-docs/       design, contracts and findings
+docs/       design, reference and compiler fault reports
 ```
 
 - [Architecture](docs/ARCHITECTURE.md)
@@ -243,11 +239,9 @@ docs/       design, contracts and findings
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [What Modular's Mojo 1.2.0 gets wrong in async code](docs/ASYNC-ENVELOPE.md)
-- [Status and next work](docs/PLAN.md)
 - [Portable application contract](docs/APP-CONTRACT.md)
 - [Modularity](docs/MODULARITY.md)
 - [Compiler probes](probes/README.md)
-- [Companion projects](docs/COMPANIONS.md)
 - [Security](SECURITY.md), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md)
 
 ## License

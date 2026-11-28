@@ -77,7 +77,7 @@ the first line of `run` below the `__await` makes it build and print 3.
 - The varying messages and the dependence on code before the first
   suspension resemble a compiler crash this project traced to hot-state
   pruning erasing an operation before its nested operations (fixed by a local
-  patch, `<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0011-order-hot-pruning-by-ir.patch`).
+  patch, `https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0011-order-hot-pruning-by-ir.patch`).
   Every variant above builds and runs correctly with the patch series rebased
   onto `mojo/v1.2.0` (527d069ee1); which patch fixes it has not been
   isolated.

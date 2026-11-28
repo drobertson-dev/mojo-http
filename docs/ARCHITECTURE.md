@@ -18,10 +18,11 @@ the bundled allocator) is part of the toolchain, not an added dependency.
 
 Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
 networking packages, or any TLS library's protocol layer. The only Pixi
-dependencies are the pinned `mojo` toolchain and `aws-lc`, installed as
-`libcrypto-awslc`, so it doesn't collide with the OpenSSL the toolchain's
-Python brings along. A program that never calls `start_tls` doesn't link
-AWS-LC.
+dependencies are Python (for the checkers and the ASGI bridge) and
+`aws-lc`, installed as `libcrypto-awslc`, so it doesn't collide with the
+OpenSSL that Python brings along; the compiler is this project's own
+toolchain ([toolchain/](../toolchain/README.md)). A program that never
+calls `start_tls` doesn't link AWS-LC.
 
 ## Layering
 

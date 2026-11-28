@@ -4,13 +4,13 @@
 # `else` clause sets a flag; the second loop returns at once under it, after
 # setting `x`. With `m <= 0` the second loop makes no pass and `x` is as it
 # was. Mojo 1.2.0 gets this right, and so must any compiler: the probe is
-# here because the lab's own patches got it wrong on the way (with patches
-# 0035 to 0038 the function gave another variable's value, or the compiler
-# stopped on an assertion, at -O1 and above: once the first loop is a
-# counted one the flag is a known value, the second loop's body ends with
-# the `return`, and the pass that turns `x` into a value the loop carries
-# took the loop for one that goes round). The lab's patch 0039 fixes it;
-# the candidate lane runs this so that it stays fixed.
+# here because the toolchain's own patches got it wrong on the way (with
+# patches 0035 to 0038 the function gave another variable's value, or the
+# compiler stopped on an assertion, at -O1 and above: once the first loop
+# is a counted one the flag is a known value, the second loop's body ends
+# with the `return`, and the pass that turns `x` into a value the loop
+# carries took the loop for one that goes round). The toolchain's patch
+# 0039 fixes it; the candidate lane runs this so that it stays fixed.
 
 
 @no_inline

@@ -1,15 +1,14 @@
-# Lab compilers only, at -O0: an initializer frees a pointer that was never
-# allocated. `T.__init__` fills `self.info` from a `for` loop with a `while`
-# inside it that reads `self.base`, then initializes a later field
-# (`self.dec`). Built at -O0 with any of the http-mojo lab's Mojo 1.2
-# snapshots (mojo12-frozen-4280c28f through tail20-mac2-frozen-c7bf1d7e),
-# it aborts with tcmalloc's "Attempt to free invalid pointer"; at the default
-# level, -O1, -O2 and -O3 it prints "entries 0 2" and "freed", as does the
-# Mojo 1.2.0 release at -O0. Without the later field, without the inner
-# `while`, or without the outer `for` it works. Found when mojo-http's HPACK
-# tables (mojo_http/h2/hpack.mojo, HpackTables.__init__) crashed both HTTP/2
-# test files at -O0 on the lab's 20-patch candidate (C18).
-#   MOJO=<lab launcher>; $MOJO build -O0 probes/repros/r02_init_nested_loop_O0.mojo -o build/r02
+# Earlier builds of this project's toolchain only, at -O0: an initializer
+# frees a pointer that was never allocated. `T.__init__` fills `self.info`
+# from a `for` loop with a `while` inside it that reads `self.base`, then
+# initializes a later field (`self.dec`). Built at -O0 with one of those
+# builds, it aborts with tcmalloc's "Attempt to free invalid pointer"; at
+# the default level, -O1, -O2 and -O3 it prints "entries 0 2" and "freed",
+# as does the Mojo 1.2.0 release at -O0. Without the later field, without
+# the inner `while`, or without the outer `for` it works. Found when
+# mojo-http's HPACK tables (mojo_http/h2/hpack.mojo, HpackTables.__init__)
+# crashed both HTTP/2 test files at -O0.
+#   MOJO=<the toolchain's mojo>; $MOJO build -O0 probes/repros/r02_init_nested_loop_O0.mojo -o build/r02
 comptime TABLE = "ab\x00c\x00\x00de\x00"
 
 

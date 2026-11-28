@@ -144,7 +144,7 @@ def test_response_errors() raises:
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\n\r\n",
         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
-        # A bare LF (both cores take CRLF only), refused before the head ends.
+        # A bare LF (lines end in CRLF only), refused before the head ends.
         "HTTP/1.1 200 OK\nContent-Length: 0\n\n", "HTTP/1.1 200 OK\r\nX-A: a\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\nX",
     ]:
         assert_equal(head(bad)[0], -ERR_HTTP_CLIENT, bad)

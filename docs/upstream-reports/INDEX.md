@@ -1,16 +1,16 @@
 # Index: the patches, the faults they repair, and what is written up
 
-As of 2026-11-22, from the working tree. Nothing here has been filed upstream, and no program was
-built or run to make this index: every cell is taken from the documents and files named below.
+As of 2026-11-22. No program was built or run to make this index: every cell is taken from the
+documents and files named below.
 
 ## Summary
 
 The toolchain carries 47 patches: 46 to Mojo 1.2.0's compiler and standard library, applied in
 `series` order, and one to the Linux driver. Three of them only add or adjust tests (0003, 0010,
 0046) and two widen a pass that an earlier patch repaired (0036, 0037). By the grouping below the
-patches repair 42 distinct faults; two more faults have a drafted report and no patch of their own
+patches repair 42 distinct faults; two more faults have a report and no patch of their own
 (report 04, which the series repairs without the patch having been isolated, and report 07, which
-nothing here patches), which makes 44. The twelve drafted reports cover 20 of the 44 and the six
+nothing here patches), which makes 44. The twelve reports cover 20 of the 44 and the six
 comments on existing issues cover 5 more, so 25 are written up and 19 are not. Of those 19, 18
 have a reproduction file in this repository (14 Mojo programs, 4 IR tests) and 1 has neither a
 report nor a reproduction file (the fault that patch 0040 repairs). The grouping into faults is a
@@ -24,19 +24,17 @@ What the counts leave out:
   source says which patch repairs them. They are listed in the last table and not counted: each
   may be a symptom of a fault already counted, or a fault of its own (44 could be up to 47).
 - Not every counted fault is one the stock release shows from Mojo source. The stock release
-  does not show F19 (finding C18). F34 is reached from Mojo source only through this project's
-  own patch 0035. F33, F39 and F41 are reached only from hand-written IR. F16 is a feature
-  upstream has not written yet. For F06, F08, F13 and F14 there is only an IR test, and what a
-  Mojo program shows is unclear.
+  does not show F19. F34 is reached from Mojo source only through patch 0035. F33, F39 and F41
+  are reached only from hand-written IR. F16 is a feature upstream has not written yet. For F06,
+  F08, F13 and F14 there is only an IR test, and what a Mojo program shows is unclear.
 - "Covered" means that a report or comment describes the fault. Notes 1 to 5 say where a report
   or comment covers a fault without naming the patch.
 
 Sources: [toolchain/NOTES.md](../../toolchain/NOTES.md),
 [toolchain/README.md](../../toolchain/README.md), [probes/README.md](../../probes/README.md),
-[ASYNC-ENVELOPE.md](../ASYNC-ENVELOPE.md) (its "rules"),
-[findings/compiler.md](../findings/compiler.md) (findings C1 to C20), the reports'
-[README.md](README.md), [comments-on-existing-issues.md](comments-on-existing-issues.md), reports
-01 to 12 in this directory, and the diffs under `toolchain/patches/`.
+[ASYNC-ENVELOPE.md](../ASYNC-ENVELOPE.md) (its "rules"), the reports' [README.md](README.md),
+[comments-on-existing-issues.md](comments-on-existing-issues.md), reports 01 to 12 in this
+directory, and the diffs under `toolchain/patches/`.
 
 ## How to read the tables
 
@@ -45,14 +43,13 @@ Paths are from the repository's root. The marks after a file name:
 - no mark: a Mojo program that imports only the standard library (c01 and c05 also import
   `probes/crashers/_common.mojo`, which sits beside them);
 - (lib): a Mojo program that needs this repository's library on the include path;
-- (bridge): a Mojo program that imports the lab's `runtime.coroutine_bridge`, kept under
+- (bridge): a Mojo program that imports `runtime.coroutine_bridge`, kept under
   `toolchain/fixtures/`;
 - (IR): an MLIR test for `kgen-opt`, not a Mojo program;
 - (matched): no document ties this file, or this patch, to the row; the link was made for this
   index by comparing the patch's diff with the file's own header or with the fault's message.
 
-`unclear` means the sources do not say. "The release" is Modular's Mojo 1.2.0; "the lab" is
-mojo-native-http, where patches 0001 to 0034 were written.
+`unclear` means the sources do not say. "The release" is Modular's Mojo 1.2.0.
 
 ## Patches
 
@@ -79,8 +76,8 @@ mojo-native-http, where patches 0001 to 0034 were written.
 | `0019-support-indirect-async-calls.patch` | An `__async def` can be called through a runtime function value; the release refuses it ("TODO: indirect calls to async functions not yet supported"). | compiler: async lowering | `probes/crashers/c08_indirect_async_call.mojo`; `probes/crashers/c09_indirect_async_handler_table.mojo` (lib); `toolchain/probes/indirect-async-calls.mlir` (IR, matched) | no report yet |
 | `0020-stop-unsafe-frontend-tail-markers.patch` | The front end no longer marks ordinary calls `tail`; its check let a call that receives the address of a caller's stack slot be marked, and LLVM then dropped or forwarded the stores. With the parser tests' expectations. | compiler: other | `docs/upstream-reports/repros/var_arg_tail_call.mojo`; `probes/p19_var_arg_second_call.mojo`; `probes/p31_stack_value_address.mojo`; `toolchain/probes/argument-lifetimes/stack_allocation_tail_call.mojo` | comment on #7241 (note 2) |
 | `0021-retain-trivial-aggregate-storage-lifetimes.patch` | The storage of a trivial aggregate ends only when every field is dead; before, a later field store that replaced part of it ended the whole stack slot, and later reads folded to anything. | compiler: other | `probes/p20_field_store_after_mutating_call.mojo`; `probes/p21_field_store_variants.mojo` | no report yet |
-| `0022-limit-partial-initializer-field-demand.patch` | In an initializer a use of one field of `self` no longer demands its sibling fields; in a loop that made the compiler destroy a field not yet initialized (at `-O0`; lab builds only, per finding C18). | compiler: other | `probes/repros/r02_init_nested_loop_O0.mojo`; `toolchain/probes/aggregate-lifetimes/init_nested_loop_o0.mojo` | no report yet |
-| `0023-start-fieldwise-initializer-storage.patch` | The local `self` of a register-passable initializer has its storage lifetime started before its first field store, which `-O0` IR lacked (the second half of finding C18's repair). | compiler: other | as 0022 | no report yet |
+| `0022-limit-partial-initializer-field-demand.patch` | In an initializer a use of one field of `self` no longer demands its sibling fields; in a loop that made the compiler destroy a field not yet initialized (at `-O0`; on earlier builds of the toolchain only, not the release). | compiler: other | `probes/repros/r02_init_nested_loop_O0.mojo`; `toolchain/probes/aggregate-lifetimes/init_nested_loop_o0.mojo` | no report yet |
+| `0023-start-fieldwise-initializer-storage.patch` | The local `self` of a register-passable initializer has its storage lifetime started before its first field store, which `-O0` IR lacked (the second half of 0022's repair). | compiler: other | as 0022 | no report yet |
 | `0024-use-runtime-python-object-layout.patch` | The Python bindings ask the loaded CPython for its object header size and its types; a layout assumed at build time is wrong for a free-threaded CPython (module definitions, wrapped Mojo values, type lookup). | standard library | `toolchain/probes/python_abi.mojo`; `toolchain/probes/python_abi_extension.mojo` (both need CPython interpreters) | no report yet |
 | `0025-capture-owned-inputs-before-await-fold.patch` | The fold of an await into a direct call waits until owned memory inputs have been captured at coroutine creation; folded earlier, their loads moved past the end of the caller's storage. | compiler: async lowering | `toolchain/probes/owned-async-lifetime.mlir` (IR); `probes/crashers/c10_owned_arg_await.mojo` | no report yet |
 | `0026-correct-float-format-rounding.patch` | Float formatting (the Dragonbox conversion): midpoints for odd significands, nearest-even ties, the Float32 carrier; before, some doubles were written with a neighbour's digits. | standard library | `docs/upstream-reports/repros/float_repr.mojo`; `toolchain/probes/float-format.mojo` | report 06 |
@@ -111,30 +108,30 @@ library`, 3 `tests only`, 1 `driver`.
 
 ## Faults
 
-"Rule" is a rule of ASYNC-ENVELOPE.md and "finding" a finding of findings/compiler.md. The third
-and fourth columns say `none` where there is no drafted report or no reproduction file.
+"Rule" is a rule of ASYNC-ENVELOPE.md. The third and fourth columns say `none` where there is no
+report or no reproduction file.
 
-| | Fault | Patches | Drafted report | Reproduction |
+| | Fault | Patches | Report | Reproduction |
 |---|---|---|---|---|
-| F01 | Awaiting an `async def ... raises` fails to build (`'pop.cast_from_builtin' op cannot convert to scalar dtype bool`): the standard library asks `co.await` for its error flag as `i1` (rule 2, finding C9). | 0001 (matched: note 1) | comment on #7257 | `probes/crashers/c03_await_raising_helper.mojo` (lib); `toolchain/probes/raising_await_basic.mojo` (bridge, matched) |
-| F02 | The resume function of an awaited child that is not inlined never stores the next state, so a child that suspends twice resumes at its first suspension forever (rule 3, finding C5). | 0002; test 0003 | comment on #7368 | `probes/p08_nested_noinline_loop.mojo`; `toolchain/probes/lower-hot-resume-state.mlir` (IR) |
-| F03 | The frame of a completed awaited child that is not inlined is never freed: 64 to 80 bytes leak per await (rule 3, finding C5). | 0004 | report 03 | `docs/upstream-reports/repros/frame_leak.mojo`; `probes/p04_frame_reclaim.mojo` |
-| F04 | Only the first result of an operation is stored in the coroutine frame, so other values kept across a suspension read back wrong, a `for` over `range(a, b)` hangs, or the build fails (`'pop.store' op failed to verify that pointer element type`) (rules 7 and 12, "probably" rule 1, c05 of rule 5; finding C2). | 0005 | report 01; comment on #6527 (for c05; it says 0005 does not repair every `-O0` case) | `docs/upstream-reports/repros/loop_values.mojo`; `probes/p14_loop_reassign.mojo`; `probes/p22_raising_result_across_suspend.mojo`; `probes/crashers/c05_optional_result_wait_loop.mojo`; `probes/crashers/c11_raising_result_across_wait.mojo` (lib); `probes/crashers/c15_struct_fields_across_wait.mojo` (lib; the envelope files it under rule 12 and names no patch for it) |
-| F05 | An address recomputed after a resume is hoisted to a place that not every resume path passes: "Instruction does not dominate all uses!" (rule 6 for p16, finding C4). | 0006; test in 0010 | none | `probes/p16_field_after_suspend.mojo`; `toolchain/probes/lower-local-rematerialization.mlir` (IR) |
+| F01 | Awaiting an `async def ... raises` fails to build (`'pop.cast_from_builtin' op cannot convert to scalar dtype bool`): the standard library asks `co.await` for its error flag as `i1` (rule 2). | 0001 (matched: note 1) | comment on #7257 | `probes/crashers/c03_await_raising_helper.mojo` (lib); `toolchain/probes/raising_await_basic.mojo` (bridge, matched) |
+| F02 | The resume function of an awaited child that is not inlined never stores the next state, so a child that suspends twice resumes at its first suspension forever (rule 3). | 0002; test 0003 | comment on #7368 | `probes/p08_nested_noinline_loop.mojo`; `toolchain/probes/lower-hot-resume-state.mlir` (IR) |
+| F03 | The frame of a completed awaited child that is not inlined is never freed: 64 to 80 bytes leak per await (rule 3). | 0004 | report 03 | `docs/upstream-reports/repros/frame_leak.mojo`; `probes/p04_frame_reclaim.mojo` |
+| F04 | Only the first result of an operation is stored in the coroutine frame, so other values kept across a suspension read back wrong, a `for` over `range(a, b)` hangs, or the build fails (`'pop.store' op failed to verify that pointer element type`) (rules 7 and 12, "probably" rule 1, c05 of rule 5). | 0005 | report 01; comment on #6527 (for c05; it says 0005 does not repair every `-O0` case) | `docs/upstream-reports/repros/loop_values.mojo`; `probes/p14_loop_reassign.mojo`; `probes/p22_raising_result_across_suspend.mojo`; `probes/crashers/c05_optional_result_wait_loop.mojo`; `probes/crashers/c11_raising_result_across_wait.mojo` (lib); `probes/crashers/c15_struct_fields_across_wait.mojo` (lib; the envelope files it under rule 12 and names no patch for it) |
+| F05 | An address recomputed after a resume is hoisted to a place that not every resume path passes: "Instruction does not dominate all uses!" (rule 6 for p16). | 0006; test in 0010 | none | `probes/p16_field_after_suspend.mojo`; `toolchain/probes/lower-local-rematerialization.mlir` (IR) |
 | F06 | Pruning of the hot resume function keeps pointers to operations that frame insertion deletes (what a Mojo program shows: unclear). | 0007; test in 0010 | none | `toolchain/probes/lower-hot-first-state-lifetime.mlir` (IR, matched) |
 | F07 | A hot ramp that keeps only the first suspension of each branch numbers them by its own count, so a branch can resume at the wrong site. | 0008; test in 0010 | comment on #7368 | `toolchain/probes/lower-hot-ramp-site-ids.mlir` (IR, matched); `toolchain/probes/await_state_branch_min.mojo` (bridge, matched) |
 | F08 | A stack allocation without lifetime markers that moves into the frame leaves the uses in its own state unmapped (what a Mojo program shows: unclear). | 0009; test in 0010 | none | `toolchain/probes/lower-unmarked-frame-allocation.mlir` (IR, matched) |
-| F09 | Pruning of the hot resume function erases an enclosing operation before the ones nested in it, a use after free in the compiler, seen as a crash on a child that creates destructible values before its first suspension (rule 3, finding C6; note 7). | 0011 | none (note 3) | `probes/crashers/c01_destructible_before_first_suspend.mojo` (with `probes/crashers/_common.mojo`); `toolchain/probes/lower-hot-pruning-order.mlir` (IR, matched) |
-| F10 | An awaited child that is not inlined and can finish without suspending fails the build ("cannot guarantee tail call due to mismatched return types") (rule 3, finding C5). | 0012 | comment on #7361 (the non-raising case; the issue's raising case was not tested) | `probes/crashers/c02_noinline_child_sync_path.mojo`; `toolchain/probes/lower-immediate-child-handoff.mlir` (IR, matched) |
-| F11 | The lifetime pass's loop fixed point records less demand than destructor insertion uses: a value reassigned in a loop whose condition reads one of its fields is destroyed twice, and a variant never finishes compiling (rule 9, finding C3). | 0013 | report 02 | `docs/upstream-reports/repros/destroyed_twice.mojo`; `docs/upstream-reports/repros/lifetime_hang.mojo`; `probes/p17_loop_field_condition_dtor.mojo` |
-| F12 | An owned memory-only argument (`var String`, `var List`) to an awaited coroutine does not build ("use of uninitialized value"); once it builds, the await fold moves its reads past the end of the caller's storage (rule 11, finding C9). | 0014 (matched), 0025 | none | `probes/crashers/c10_owned_arg_await.mojo`; `toolchain/probes/owned-async-arguments.mlir` (IR, matched); `toolchain/probes/owned-async-lifetime.mlir` (IR) |
+| F09 | Pruning of the hot resume function erases an enclosing operation before the ones nested in it, a use after free in the compiler, seen as a crash on a child that creates destructible values before its first suspension (rule 3; note 7). | 0011 | none (note 3) | `probes/crashers/c01_destructible_before_first_suspend.mojo` (with `probes/crashers/_common.mojo`); `toolchain/probes/lower-hot-pruning-order.mlir` (IR, matched) |
+| F10 | An awaited child that is not inlined and can finish without suspending fails the build ("cannot guarantee tail call due to mismatched return types") (rule 3). | 0012 | comment on #7361 (the non-raising case; the issue's raising case was not tested) | `probes/crashers/c02_noinline_child_sync_path.mojo`; `toolchain/probes/lower-immediate-child-handoff.mlir` (IR, matched) |
+| F11 | The lifetime pass's loop fixed point records less demand than destructor insertion uses: a value reassigned in a loop whose condition reads one of its fields is destroyed twice, and a variant never finishes compiling (rule 9). | 0013 | report 02 | `docs/upstream-reports/repros/destroyed_twice.mojo`; `docs/upstream-reports/repros/lifetime_hang.mojo`; `probes/p17_loop_field_condition_dtor.mojo` |
+| F12 | An owned memory-only argument (`var String`, `var List`) to an awaited coroutine does not build ("use of uninitialized value"); once it builds, the await fold moves its reads past the end of the caller's storage (rule 11). | 0014 (matched), 0025 | none | `probes/crashers/c10_owned_arg_await.mojo`; `toolchain/probes/owned-async-arguments.mlir` (IR, matched); `toolchain/probes/owned-async-lifetime.mlir` (IR) |
 | F13 | A coroutine that is both driven directly and awaited can have an argument in different slots of its two frame layouts, which one shared resume function reads (what a Mojo program shows: unclear). | 0015 | none | `toolchain/probes/shared-frame-argument-prefix.mlir` (IR, matched) |
 | F14 | At `-O0` a load or store of an empty value reaches AddressSanitizer as a zero-byte access, and it checks the byte before the pointer. | 0016 | none | `toolchain/probes/zero-byte-memory-access.mlir` (IR, matched) |
-| F15 | A stack slot whose address is used after a suspension stays on the resume function's stack, so a resumed coroutine reads a slot of an earlier resume; silent without AddressSanitizer (rule 10, finding C14). | 0017, 0018 | report 05 (it names 0017) | `docs/upstream-reports/repros/list_index_stale_stack.mojo`; `probes/p18_stack_slot_after_resume.mojo`; `toolchain/probes/stack-projection-frame.mlir` (IR, matched) |
-| F16 | An `__async def` cannot be called through a runtime function value ("TODO: indirect calls to async functions not yet supported"): a feature upstream has not written (its MOCO-788), more than a fault (finding C8). | 0019 | none | `probes/crashers/c08_indirect_async_call.mojo`; `probes/crashers/c09_indirect_async_handler_table.mojo` (lib) |
-| F17 | The front end marks ordinary calls `tail` though they may receive the address of a caller's stack slot, and LLVM then drops or forwards the stores: a `var` argument's second method call works on a stale copy (rule 8's second half, finding C16). | 0020; tests 0046 | comment on #7241 (note 2) | `docs/upstream-reports/repros/var_arg_tail_call.mojo`; `probes/p19_var_arg_second_call.mojo`; `probes/p31_stack_value_address.mojo` |
-| F18 | A field store into a trivial aggregate after a `mut self` call ends the whole stack slot's lifetime, and later reads fold to anything (finding C17). | 0021 | none | `probes/p20_field_store_after_mutating_call.mojo`; `probes/p21_field_store_variants.mojo` |
-| F19 | At `-O0` an initializer that fills a field in a nested loop frees a pointer that was never allocated; finding C18 says only the lab's builds showed it, not the stock release (which of the lab's patches brought it: unclear). | 0022, 0023 | none | `probes/repros/r02_init_nested_loop_O0.mojo`; `toolchain/probes/aggregate-lifetimes/init_nested_loop_o0.mojo` |
+| F15 | A stack slot whose address is used after a suspension stays on the resume function's stack, so a resumed coroutine reads a slot of an earlier resume; silent without AddressSanitizer (rule 10). | 0017, 0018 | report 05 (it names 0017) | `docs/upstream-reports/repros/list_index_stale_stack.mojo`; `probes/p18_stack_slot_after_resume.mojo`; `toolchain/probes/stack-projection-frame.mlir` (IR, matched) |
+| F16 | An `__async def` cannot be called through a runtime function value ("TODO: indirect calls to async functions not yet supported"): a feature upstream has not written (its MOCO-788), more than a fault. | 0019 | none | `probes/crashers/c08_indirect_async_call.mojo`; `probes/crashers/c09_indirect_async_handler_table.mojo` (lib) |
+| F17 | The front end marks ordinary calls `tail` though they may receive the address of a caller's stack slot, and LLVM then drops or forwards the stores: a `var` argument's second method call works on a stale copy (rule 8's second half). | 0020; tests 0046 | comment on #7241 (note 2) | `docs/upstream-reports/repros/var_arg_tail_call.mojo`; `probes/p19_var_arg_second_call.mojo`; `probes/p31_stack_value_address.mojo` |
+| F18 | A field store into a trivial aggregate after a `mut self` call ends the whole stack slot's lifetime, and later reads fold to anything. | 0021 | none | `probes/p20_field_store_after_mutating_call.mojo`; `probes/p21_field_store_variants.mojo` |
+| F19 | At `-O0` an initializer that fills a field in a nested loop frees a pointer that was never allocated; only earlier builds of the toolchain showed it, not the stock release (which of the patches brought it: unclear). | 0022, 0023 | none | `probes/repros/r02_init_nested_loop_O0.mojo`; `toolchain/probes/aggregate-lifetimes/init_nested_loop_o0.mojo` |
 | F20 | The Python bindings assume CPython's object header layout at build time, which is wrong for a free-threaded CPython (a crash building a `PythonModuleBuilder`, per toolchain/PYTHON-ABI.md). | 0024 | none | `toolchain/probes/python_abi.mojo`; `toolchain/probes/python_abi_extension.mojo` (both need CPython interpreters) |
 | F21 | Float formatting writes some doubles with a neighbour's digits, which then read back as the neighbour, and takes the odd last digit at some ties. | 0026 | report 06 | `docs/upstream-reports/repros/float_repr.mojo`; `toolchain/probes/float-format.mojo` |
 | F22 | A field typed by a trait's associated type (`T.Out`) reads as never initialized ("use of uninitialized value"). | 0027 | none | `probes/crashers/c12_associated_type_field.mojo` (matched; note 9); `toolchain/probes/associated-field-lifetime.mojo` |
@@ -158,7 +155,7 @@ and fourth columns say `none` where there is no drafted report or no reproductio
 | F40 | SCCP: the way past a for-loop that makes no pass is not among its ways out, so an inlined counted loop gives the value of its passes when it made none (rule 18). | 0044 | report 12 | `docs/upstream-reports/repros/loop_makes_no_pass.mojo`; `probes/p28_loop_that_makes_no_pass.mojo` |
 | F41 | `simplify-cf` counts a raise against the nearest `lit.try`, not the one it names, and removes a `lit.try` that is still raised to (hand-written IR only). | 0045 | report 12 | none as a file (IR cases in the patch itself) |
 | F42 | On Linux the driver does not put an external ASAN runtime (`--external-libasan`) first among the program's libraries (what fails then: unclear). | Linux 0001 | none | `toolchain/probes/asan_allocation.mojo`; `toolchain/probes/asan_negative.mojo` |
-| F43 | An `Optional`, or bounds-checked `List` indexing, before a coroutine's first `__await` crashes the compiler, with a message that varies (rule 10, finding C13). | unclear: the series repairs it and the patch has not been isolated (report 04 and finding C13 say so) | report 04; comment on #7249 ("possibly" the same bug) | `docs/upstream-reports/repros/optional_before_await.mojo`; `probes/crashers/c06_asyncrt_list_index_loop.mojo`; `probes/crashers/c07_optional_before_first_await.mojo` |
+| F43 | An `Optional`, or bounds-checked `List` indexing, before a coroutine's first `__await` crashes the compiler, with a message that varies (rule 10). | unclear: the series repairs it and the patch has not been isolated (report 04 says so) | report 04; comment on #7249 ("possibly" the same bug) | `docs/upstream-reports/repros/optional_before_await.mojo`; `probes/crashers/c06_asyncrt_list_index_loop.mojo`; `probes/crashers/c07_optional_before_first_await.mojo` |
 | F44 | `os.listdir` copies a whole `struct dirent` out of each record, past the end of readdir's buffer. | none (the reports' README has "not checked" for the patched toolchain) | report 07 | `docs/upstream-reports/repros/listdir_overread.mojo` |
 
 Written up (25): by a report F03, F04, F11, F15, F21, F23, F24, F30 to F35, F37 to F41, F43 and
@@ -183,24 +180,22 @@ not counted above.
 | File | What the release does | Patch | Report |
 |---|---|---|---|
 | `probes/crashers/c04_nested_noinline_after_suspend.mojo` | Nested `@no_inline` awaits with a capturing suspension body crash the compiler. | unclear | none |
-| `probes/crashers/c13_async_witness_register_arg.mojo` (lib) | An `__async` trait method that takes the trait's associated type, called from generic code with a register-passable type, crashes the compiler or fails with a tail-call or dominance error (finding C19). | unclear | none |
+| `probes/crashers/c13_async_witness_register_arg.mojo` (lib) | An `__async` trait method that takes the trait's associated type, called from generic code with a register-passable type, crashes the compiler or fails with a tail-call or dominance error. | unclear | none |
 | `probes/crashers/c14_loop_on_awaited_status_field.mojo` (lib) | A loop whose condition reads a field of a struct an await returned, reassigned in the loop, never finishes compiling (rule 13). Its outline is that of F11's hang, but no source says it is the same fault. | unclear | none |
 
 Also without a file, and so not counted: the compiler crashing at `-O0` on this project's programs
 (rule 4; note 10), the shapes of rule 6 other than p16, and the unreduced shapes listed under
-"Found while building Milestone 1" in probes/README.md.
+"Found while building the runtime" in probes/README.md.
 
 ## Notes: links that are not stated outright, and sources that disagree
 
 1. Patch 0001 and the comment on #7257. The comment names crasher c03 and no patch, and no
-   document names patch 0001 for rule 2 (ASYNC-ENVELOPE.md gives only the lab's build of
-   2026-10-25). The link is by the diff: the patch replaces the `i1` that the failure's message
-   complains about, NOTES.md lists "raising-await representation" first among what the series
-   repairs, and finding C9 says the lab had "a stdlib-side correction in progress".
-2. Patch 0020 and the comment on #7241. The comment names no patch. Finding C16 says that the
-   fault is #7241 and that patch 0020 repairs it, probes/README.md gives patch 0020 for p31, and
-   `toolchain/probes/argument-lifetimes/stack_allocation_tail_call.mojo` is adapted from the
-   issue's own program.
+   document names patch 0001 for rule 2 (ASYNC-ENVELOPE.md gives only the build of 2026-10-25).
+   The link is by the diff: the patch replaces the `i1` that the failure's message complains
+   about, and NOTES.md lists "raising-await representation" first among what the series repairs.
+2. Patch 0020 and the comment on #7241. The comment names no patch. probes/README.md gives patch
+   0020 for p31, and `toolchain/probes/argument-lifetimes/stack_allocation_tail_call.mojo` is
+   adapted from the issue's own program.
 3. Patch 0011 and report 04. Report 04 names the patch, but as a crash its fault "resembles", and
    says that which patch repairs its own fault "has not been isolated". So 0011 is not counted as
    covered by report 04, and F43 has no patch.
@@ -213,25 +208,22 @@ Also without a file, and so not counted: the compiler crashing at `-O0` on this 
 6. Patch 0030 changes `Mojo/lib/CompilerRT/Globals.cpp`, the runtime library that compiled
    programs link, which is none of the six kinds; it is filed under `compiler: other`.
 7. Crasher c01 and patch 0011. ASYNC-ENVELOPE.md gives 0011 for the crash on destructible values
-   before the first suspension. probes/README.md and finding C6 say that an earlier build of the
-   lab's, without 0011, already built c01 in 33 tries of 34, and that 0011 repaired the crash that
-   was left. So other patches bear on c01 as the release fails it; which ones: unclear.
+   before the first suspension. probes/README.md says that an earlier build of the toolchain,
+   without 0011, already built c01 in 33 tries of 34, and that 0011 repaired the crash that was
+   left. So other patches bear on c01 as the release fails it; which ones: unclear.
 8. The reports' README and report 12 disagree on the patches: the README's row has "patches 0041,
    0042, 0044", the report's text "patches 0039 to 0045".
-9. Crasher c12. probes/README.md and the crasher's own header say that the lab's toolchain fails
-   it too and "plans a repair". NOTES.md describes patch 0027 with the crasher's own shape
-   (`Holder[T].value: T.Out`), and ASYNC-ENVELOPE.md says all 16 crashers build. The first two
-   look out of date.
+9. Crasher c12 and patch 0027. No document names the patch for the crasher. NOTES.md describes
+   patch 0027 with the crasher's own shape (`Holder[T].value: T.Out`), and ASYNC-ENVELOPE.md says
+   all 16 crashers build.
 10. Rule 4 (`-O0`). The head of ASYNC-ENVELOPE.md says that the toolchain repairs every fault
-    listed and that rules 1 to 7 no longer bind; its older paragraph on the lab's compiler says
-    rule 4 "is not fixed in general", and the comment on #6527 says patch 0005 "does not fix every
-    `-O0` case".
+    listed and that rules 1 to 7 no longer bind; its older paragraph on the patched compiler says
+    rule 4 "was not fixed in general", and the comment on #6527 says patch 0005 "does not fix
+    every `-O0` case".
 11. NOTES.md says of patches 0039 to 0046 that "all but the first two are faults of Mojo 1.2.0
     itself". Its own note on patch 0040, and CHANGELOG.md, say that the stock compiler already
     erases `while i < n: i += 2`; report 12 lists the `mem-2-reg` fault of patch 0039 as one in a
     file upstream has not changed, reached only from hand-written IR.
-12. probes/README.md (the row for p30) calls patches 0035 to 0038 "the lab's". NOTES.md and
-    toolchain/README.md say that patches 0035 to 0046 are this project's.
-13. The checks of async closure captures (`toolchain/probes/async-capture-arguments.mlir` and the
+12. The checks of async closure captures (`toolchain/probes/async-capture-arguments.mlir` and the
     programs in `toolchain/probes/async-capture-origins/`) are tied to no patch by any document.
     By its diff 0014 is the likeliest; they are left out of the tables as unclear.

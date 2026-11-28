@@ -1,8 +1,8 @@
 name: CI
 
 # Every check here also runs locally before a commit (docs/BUILDING.md), so
-# this is a second machine's word on it, arranged to spend few of a private
-# repository's minutes. Everything is built with the project's own toolchain
+# this is a second machine's word on it, arranged to spend few runner
+# minutes. Everything is built with the project's own toolchain
 # (Mojo 1.2 with its patches), whose pinned archive each job fetches from
 # its release (toolchain/dist.lock.json): Linux x86-64, the one platform it
 # is built for so far.

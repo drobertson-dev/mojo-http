@@ -90,7 +90,7 @@ kill "$SERVER" 2>/dev/null
 wait "$SERVER" 2>/dev/null
 
 # examples/portable_api.mojo: the same API through the portable names
-# (http_app.api), the source mojo-native-http builds too.
+# (http_app.api).
 # shellcheck disable=SC2086
 if "$MOJO" build $FLAGS -I . examples/portable_api.mojo -o "$CONF/portable_api" >"$LOGS/portable-api-build.log" 2>&1; then
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \

@@ -374,7 +374,7 @@ def _shares_match_groups(shares_ext: _Reader, groups_ext: _Reader) -> Bool:
 
 def _parse_extension(ext_type: Int, extension: _Reader, mut ch: ClientHello) -> Int:
     # A local copy, not a `var` argument: with optimization on, a second
-    # `sub` on a mutated `var` argument here read a stale copy (C16).
+    # `sub` on a mutated `var` argument here read a stale copy (probes/p19).
     var body = extension
     if ext_type == EXT_SUPPORTED_VERSIONS:
         var v = body.sub(1)

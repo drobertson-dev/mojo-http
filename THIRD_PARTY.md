@@ -1,7 +1,9 @@
 # Third-party code and dependencies
 
 The project's own code is licensed under Apache 2.0 with the LLVM exception
-([LICENSE](LICENSE)). It vendors no third-party code.
+([LICENSE](LICENSE)). It vendors no third-party code. The server sources
+under `toolchain/fixtures/server-corpus/` are this project's own code, kept
+as test input for the compiler.
 
 | Component | Use and provenance | Notices |
 |---|---|---|

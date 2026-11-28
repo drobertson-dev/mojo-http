@@ -12,8 +12,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-# Astra's async runtime and its tests, frozen: what these reproducers import.
-ASTRA = ROOT / 'toolchain/fixtures/astra'
+# The frozen server corpus's async runtime and its tests: what these reproducers import.
+CORPUS = ROOT / 'toolchain/fixtures/server-corpus'
 sys.path.insert(0, str(ROOT / 'toolchain/checks'))
 from sanitizer_runtime import configure as configure_sanitizer, link_flags
 parser = argparse.ArgumentParser(description=__doc__)
@@ -47,7 +47,7 @@ record = {
 def run(source, label, level=3, asan=False, rejection=None):
     command = [sys.executable, 'toolchain/checks/candidate-mojo.py', 'build',
                '-O', str(level), '--num-threads', '2', '--Werror',
-               '-I', str(ASTRA), str(source), '-o', str(work / label)]
+               '-I', str(CORPUS), str(source), '-o', str(work / label)]
     environment = env.copy()
     if asan:
         runtime = configure_sanitizer(ROOT, environment)
@@ -81,7 +81,7 @@ def run(source, label, level=3, asan=False, rejection=None):
     print(label, code, run_code, passed, flush=True)
 
 
-source = ASTRA / 'tests/test_async_captures.mojo'
+source = CORPUS / 'tests/test_async_captures.mojo'
 for level in (0, 2, 3):
     for asan in (False, True):
         run(source, f'captures-O{level}-' + ('asan' if asan else 'normal'),

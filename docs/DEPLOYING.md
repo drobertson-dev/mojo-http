@@ -143,8 +143,7 @@ docker run --rm --init -p 8080:8080 mojo-http-app
 
 Build on the server (or on a matching Linux machine) with
 `pixi run build-examples`, or `mojo build` for your own program; see
-[building](BUILDING.md). Then add a unit like the one the project's test box
-uses:
+[building](BUILDING.md). Then add a unit like this one:
 
 ```ini
 [Unit]

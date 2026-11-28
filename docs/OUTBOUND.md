@@ -1,9 +1,10 @@
 # Outbound HTTP
 
 An application can call other services over HTTP/1.1, in the clear or
-over TLS 1.3. The surface is mojo-native-http's (`http_client`, `http_app.outbound`), with the two
-argument changes of handoff 55, so the same application source builds on
-either core: the request is borrowed, and the deadline is an `Int`.
+over TLS 1.3. The portable names are in `http_client` and
+`http_app.outbound`, so an application calls out without importing the
+server's internals (`mojo_http`). The request is borrowed, and the
+deadline is an `Int`.
 
 ```mojo
 from http_app.outbound import Client
@@ -46,8 +47,8 @@ struct FetchUpstream(AsyncRoute):
   `kind` is `CANCELLED`. HTTP error statuses are ordinary responses.
 - **A `Response`** has `status`, `headers` (names in lower case, values as
   bytes, duplicates kept in order), `body` and `reused`, the portable
-  fields; and `reusable`, `length` and `chunked`, this core's. `text()`
-  decodes the body as UTF-8.
+  fields; and `reusable`, `length` and `chunked`, outside the portable
+  interface. `text()` decodes the body as UTF-8.
 - **`ClientTlsConfig(ca_file="")`** loads the roots HTTPS is verified
   against when it is made, and raises if it can't (see HTTPS below).
 - **A program using the client links AWS-LC's libcrypto,** as one serving
@@ -275,13 +276,11 @@ var result = __await client.fetch(self.req.context(), request, max_redirects=5)
      `X-Test: yes` folded onto ` Content-Length: 500` is one field, not a
      length (the server refuses folds in a request's trailers).
    - **Interim responses** (1xx) are skipped, up to 16; a 101 is refused.
-   - **Refused, as mojo-native-http refuses them** (RFC 9110 allows
-     either):
+   - **Refused** (RFC 9110 allows either):
      - a repeated Content-Length, even of one value;
      - a length or chunked framing on a 1xx or a 204.
    - **Line endings:** CRLF only; a bare LF in a head is refused (RFC
-     9112 2.2 allows taking one; both cores refuse it, as agreed after
-     handoff 56).
+     9112 2.2 allows taking one).
    - **An obsolete line fold** is unfolded into one space, as RFC 9112
      5.2 asks of a user agent, before framing is worked out
      (`Content-Length:` folded onto ` 5` is a length of 5). The 8 KiB
@@ -308,7 +307,7 @@ Through `http_app.outbound`, the call is also bound to its `Context`:
 The TLS 1.3 client ([mojo_http/tls/client.mojo](../mojo_http/tls/client.mojo))
 is Mojo: the handshake, key schedule and records, the server's code shares
 those last two. AWS-LC supplies the primitives and the X.509 checks. The
-profile is mojo-native-http's:
+profile:
 
 - **Versions and algorithms:** TLS 1.3 only, X25519, and AES-128-GCM or
   ChaCha20-Poly1305 (SHA-256).
@@ -328,12 +327,12 @@ profile is mojo-native-http's:
   default paths. No AIA fetching, no revocation checks.
 - **ALPN** offers `http/1.1`. A server may leave it out, but not choose
   another protocol.
-- **A client certificate** (mutual TLS), beyond mojo-native-http's
-  profile: `ClientTlsConfig(ca_file, cert_file=, key_file=)` loads a PEM
-  chain (leaf first) and its unencrypted key (ECDSA P-256 or P-384, RSA of
-  2048 bits or more) once; a server's CertificateRequest is answered with
-  it and a CertificateVerify signed with a scheme the server listed. With
-  none configured, or no scheme in common, the client sends an empty
+- **A client certificate** (mutual TLS):
+  `ClientTlsConfig(ca_file, cert_file=, key_file=)` loads a PEM chain (leaf
+  first) and its unencrypted key (ECDSA P-256 or P-384, RSA of 2048 bits or
+  more) once; a server's CertificateRequest is answered with it and a
+  CertificateVerify signed with a scheme the server listed. With none
+  configured, or no scheme in common, the client sends an empty
   Certificate and the server decides. A server that then refuses is
   `ERR_TLS_CLIENT`, "the server requires a client certificate (TLS alert
   116)" or "the server refused our client certificate". The same goes for
@@ -354,13 +353,12 @@ profile is mojo-native-http's:
   connection closes needs it; a TCP close without it is truncation.
 - **Pooling:** a connection goes back to the pool with its session, open
   and with nothing left unread. Retiring one closes the socket without a
-  close_notify, as mojo-native-http's pool does.
+  close_notify.
 
 Failures are `ERR_TLS_CLIENT` (7200: the handshake or a record),
 `ERR_TLS_CERTIFICATE` (7201: the certificate) and `ERR_TLS_TRUNCATED`
-(7202), with the reason in the message. These are mojo-native-http's
-names and values; like theirs, they are kept inside the core, outside the
-portable error list.
+(7202), with the reason in the message. They are outside the portable
+error list.
 
 ## Bounds
 
@@ -382,19 +380,17 @@ portable error list.
 - **Happy Eyeballs** and a DNS cache.
 - **`Expect: 100-continue`** for an upload, and a response read while its
   request's body is still being written: `finish` comes first.
-- **On purpose, as in mojo-native-http:** no decompression, cookie jar,
-  proxies or retries; over HTTPS, no session resumption, and `Client`
-  doesn't choose HTTP/2 (the HTTP/2 client above is its own layer).
-  (Client certificates, streams, `fetch`'s redirects and WebSockets are
-  this core's; mojo-native-http's profile leaves them out.)
+- **On purpose:** no decompression, cookie jar, proxies or retries; over
+  HTTPS, no session resumption, and `Client` doesn't choose HTTP/2 (the
+  HTTP/2 client above is its own layer).
 - **For WebSockets:** permessage-deflate, and reconnecting.
 
 ## The portable example
 
-[examples/outbound_app.mojo](../examples/outbound_app.mojo) is
-mojo-native-http's, with handoff 55's one edit (the request borrowed). It
-serves `GET /upstream`, calling an upstream fixed at startup and reporting
-its status, body size and whether the connection was reused:
+[examples/outbound_app.mojo](../examples/outbound_app.mojo) imports only
+the portable names. It serves `GET /upstream`, calling an upstream fixed at
+startup and reporting its status, body size and whether the connection was
+reused:
 
 ```sh
 pixi run build-examples
@@ -406,17 +402,16 @@ curl http://127.0.0.1:8090/upstream
 
 ## Checks
 
-- **`pixi run outbound-check`** runs mojo-native-http's wire harness
-  ([tests/client/outbound_check.py](../tests/client/outbound_check.py),
-  theirs at `b0ceb8c`, only its source digests changed) against
-  [tests/client/client_driver.mojo](../tests/client/client_driver.mojo),
-  which takes the native driver's command line and prints its output, and
+- **`pixi run outbound-check`** runs the wire harness
+  ([tests/client/outbound_check.py](../tests/client/outbound_check.py))
+  against
+  [tests/client/client_driver.mojo](../tests/client/client_driver.mojo)
+  and
   [tests/client/borrow_driver.mojo](../tests/client/borrow_driver.mojo).
   Its fixtures are independent: Python's `ssl` (OpenSSL) servers with
   certificates generated per run, and an OpenSSL server in C
   ([tests/client/openssl_server.c](../tests/client/openssl_server.c)).
-  All 193 local cases pass (118 of them mojo-native-http's), and with
-  `--external` two public sites:
+  All 193 local cases pass, and with `--external` two public sites:
   - **each of the HTTP cases twice,** in the clear and over TLS: reuse,
     fragmented chunked bodies, binary bodies, POST, HEAD, 204, 304,
     interim responses, EOF- and close-delimited bodies, stale
@@ -440,8 +435,8 @@ curl http://127.0.0.1:8090/upstream
     one connection, its body grown between, and still the caller's; a
     temporary request; deadlines 0, -2 and the least Int failing at once;
     another worker's call and a closed client refused;
-  - **the same wire read as a stream** (this core's own, the driver's
-    `stream` mode: `open`, then `next` to the end), in the clear and over
+  - **the same wire read as a stream** (the driver's `stream` mode:
+    `open`, then `next` to the end), in the clear and over
     TLS: the same bodies, the same connections kept and not, the same
     refusals, each deadline, a body past `max_body` read all the same, and
     a bare TCP EOF over TLS refused mid-stream;
@@ -492,9 +487,9 @@ curl http://127.0.0.1:8090/upstream
 | both Transfer-Encoding and Content-Length | Transfer-Encoding wins | refused (RFC 9112 6.1: "ought to be handled as an error") |
 | a version other than HTTP/1.0 or 1.1 | takes any HTTP/x.y | refused |
 | bytes after a complete response | keeps the connection | closes it |
-| a repeated Content-Length ("5, 5", or the field twice) | takes it | refuses it, as mojo-native-http does |
-| Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response, as mojo-native-http does |
+| a repeated Content-Length ("5, 5", or the field twice) | takes it | refuses it |
+| Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response |
 | Transfer-Encoding's case | lowers it | keeps fields as sent |
-| a bare LF ending a head line | takes it | refuses it, as mojo-native-http does (RFC 9112 2.2 allows either) |
-| a framing, routing, control, auth or content field as a trailer | takes it | refuses it, as mojo-native-http does (RFC 9110 6.5.1) |
+| a bare LF ending a head line | takes it | refuses it (RFC 9112 2.2 allows either) |
+| a framing, routing, control, auth or content field as a trailer | takes it | refuses it (RFC 9110 6.5.1) |
 | a folded line | keeps the first line's trailing white space | joins with one space (both allowed) |

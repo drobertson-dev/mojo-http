@@ -12,10 +12,10 @@
 # field store avoids it, and so does a `sub` that only reads a u16 (then
 # it is inlined differently).
 #
-# Found by the mojo-native-http lab on 2026-10-26 (its HelloRetryRequest check
-# compared no extensions at all at -O3); this is its reproducer made
-# stdlib-only. Present on Mojo 1.2.0 and on the lab's 20-patch candidate.
-# `pixi run tail-scan` lists such accesses in our programs' IR (C17).
+# Found on 2026-10-26 (a HelloRetryRequest check
+# compared no extensions at all at -O3); this is that reproducer made
+# stdlib-only. Present on Mojo 1.2.0.
+# `pixi run tail-scan` lists such accesses in our programs' IR.
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int
     var pos: Int

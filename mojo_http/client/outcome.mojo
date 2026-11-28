@@ -1,6 +1,5 @@
 """An outbound call's result: a value, a failure (a code and a message), or
-cancellation. The names are mojo-native-http's (`runtime/outcome.mojo`), so
-application code reads the same on both cores."""
+cancellation."""
 
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc

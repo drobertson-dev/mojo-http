@@ -421,8 +421,8 @@ struct Search(Route):
 **Patterns.** `pattern="^[a-z0-9_-]{3,16}$"` is Pydantic's: Rust's `regex`
 crate, as pydantic-core 2.50.2 bundles it (regex-syntax 0.8.11). The
 engine is [mojo_http/regex/engine.mojo](../mojo_http/regex/engine.mojo), checked
-against Pydantic by a shared corpus ([tests/regex](../tests/regex)) and a
-fuzz target (handoffs 59-60).
+against Pydantic by a corpus ([tests/regex](../tests/regex)) and a fuzz
+target.
 - **A search, not a full match.** `abc` matches `xabcx`. `$` is the end of
   the text, so `^abc$` doesn't match `"abc\n"` (unlike Python's `re`).
 - **Unicode by default.** `\d` is any decimal digit (`٣` too), `\w` and
@@ -602,8 +602,8 @@ struct Transfer(Route):
   - Once a failing request's phase deadline has passed, no cleanup may
     replace its error. One that returns leaves the error as it was. One
     that raises abandons the response: nothing is sent, and the connection
-    closes (over HTTP/2, the stream is reset). This is agreed with
-    mojo-native-http as the bound on FastAPI's unbounded exit stacks.
+    closes (over HTTP/2, the stream is reset). This is the bound on
+    FastAPI's unbounded exit stacks.
   - Returning keeps the ending: an error can't be swallowed. (FastAPI
     answers 500 when a dependency swallows one, an accident of `yield`.)
 - **Async cleanups** (`AsyncCleanup`) wait on their `CleanupContext`:
@@ -617,9 +617,10 @@ struct Transfer(Route):
   - A function-scope one's waits are the request's own.
   - The context, and every copy of it, goes stale when its call returns.
   - A route with an async cleanup is served async.
-  - Mojo 1.2 needs `ref value` in the conformance:
-    `__async def cleanup(self, ref value: Int, ...)`. A plain borrowed
-    value fails to build when its type is register-passable (finding C19).
+  - The conformance takes `ref value`:
+    `__async def cleanup(self, ref value: Int, ...)`. (On Modular's 1.2.0
+    a plain borrowed value fails to build when its type is
+    register-passable: `probes/crashers/c13`.)
 - **Lifetimes:** a request-scope cleanup can't depend, directly or through
   other dependencies, on a function-scope one, which would be cleaned up
   first. `add` refuses such a route. FastAPI only checks direct uses.
@@ -1217,34 +1218,23 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | a scope-blind dependency overridden by one reading `SecurityScopes`, under two `Security` uses asking for "read" and "write" | the original's scope-blind key: "read" twice | one resolution per scopes asked for: "read" and "write" |
 | a dependency without a body overridden by one with a `Body` | the body planned from the declared graph: none read, 422 | the replacement's body read |
 
-## The same API on mojo-native-http
+## The same API under the portable name
 
-mojo-native-http has this layer too, adapted from this one, as
-`http_app.api`. mojo-http has that name for it as well, so an API written
-against `http_app` and `http_app.api` builds on either core:
-[examples/portable_api.mojo](../examples/portable_api.mojo) is the example
-above with those imports only, and `api-check` runs the 42 checks against
-it too. What the two share, as of 2026-11-02:
+`http_app.api` is this layer under the portable name, so an API written
+against `http_app` and `http_app.api` imports none of the server's
+internals: [examples/portable_api.mojo](../examples/portable_api.mojo) is
+the example above with those imports only, and `api-check` runs the 42
+checks against it too.
 
-| | mojo-http | mojo-native-http |
-|---|---|---|
-| `Route`, `Dependency`, the inputs, `State`, `HTTPException` | yes | yes |
-| Models, validation errors, the OpenAPI document | this guide | adapted from it |
-| `AsyncRoute` | yes (2026-11-01): `handle` awaited directly (since 2026-11-22) | yes: awaited directly |
-| `AsyncDependency` | yes (2026-11-01): each `resolve` awaited directly (since 2026-11-22) | yes: awaited directly |
-| `Cookie`, `Form`, `File`, `UploadFile`, `Field`, `Enum`, `OneOf`, defaults and constraints | yes (2026-11-01) | yes (2026-11-02) |
-| `IntEnum`, `IntOneOf`, `Map`; `Date`, `DateTime`, `UUID`; spooled uploads | yes (2026-11-01) | yes (2026-11-02) |
-| `Inputs`, `Resolver`, `AsyncResolver`, nesting; `HTTPException` headers | yes (2026-11-02) | agreed (handoffs 50-52), not yet; so not in `http_app.api` yet |
-| The security schemes, `Security`, `SecurityScopes`, the token forms, `anonymous` | yes (2026-11-02) | agreed (handoffs 50-52), not yet |
-| `pattern` as Pydantic's regular expressions, on inputs and `Field` | yes (2026-11-03) | agreed (handoffs 59-60): the shared corpus, an engine of its own |
-| Dependency cleanup: `Cleanup`, `AsyncCleanup`, `Ending`, `CleanupContext`, `scope="function"` | yes (2026-11-03) | agreed (handoffs 59-62); in |
-| Dependency overrides: `override[T, U]`, `clear_overrides` | yes (2026-11-03) | agreed (handoffs 59-60) |
-| `Body` in dependencies; `OAuth2AuthorizationCodeBearer`, `OpenIdConnect`, `/docs/oauth2-redirect`; app and router dependencies, `ApiRouter` | yes (2026-11-03) | agreed (handoff 63, the board's N2) |
+It has `Api`, `Route` and `AsyncRoute`, `Dependency` and
+`AsyncDependency`, the inputs (`Path`, `Query`, `Header`, `Cookie`, `Form`,
+`File`, `Body`, `Depends`, `State`), `UploadFile`, `Field`, the enums,
+`Map`, `Date`, `DateTime` and `UUID`, `HTTPException`, `to_json` and
+`from_json`. The types for the rest of this guide (`Inputs` and
+`Resolver`, the security schemes, cleanup, routers) are `mojo_http.api`'s
+only.
 
-The layer isn't part of the [application contract](APP-CONTRACT.md):
-the two follow the same behaviour by keeping the code alike, not by an
-agreed specification. `AsyncRoute` and `AsyncDependency` are in both
-`http_app.api`s, so an async API is portable too.
+The layer isn't part of the [application contract](APP-CONTRACT.md).
 
 ## Generating a server from OpenAPI
 

@@ -712,5 +712,5 @@ def _lifetimes_ok[T: AnyType, under_request: Bool]() -> Bool:
 # route's own, app's first. Each is an `_Extra`, made when it is
 # registered: its functions over `_One[U]`, a one-field struct the walks
 # take as they take a route, and its document entries. A route keeps the
-# list it was added with (the rule of the board's N2: what was registered
-# before it), and a request reaches it through its `_Deps` (`extras`).
+# list it was added with (what was registered before it), and a request
+# reaches it through its `_Deps` (`extras`).

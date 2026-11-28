@@ -252,7 +252,7 @@ struct UdpSocket(TrivialRegisterPassable):
         always GSO_UNSUPPORTED. `scratch` is the caller's memory for the call,
         GSO_SCRATCH_WORDS Ints on the heap and kept between calls: a stack
         buffer's address handed to a call loses its stores on this compiler
-        (finding C16)."""
+        (probes/p31)."""
         comptime if not CompilationTarget.is_linux():
             return GSO_UNSUPPORTED
         return self._sendmsg(data, total, segment, marked, peer, scratch)

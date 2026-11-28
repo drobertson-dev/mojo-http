@@ -9,8 +9,7 @@ A request's own TCP peer must be trusted for its headers to count. The
 client is then the rightmost `X-Forwarded-For` address that isn't a trusted
 proxy (each proxy appends the address it got the request from), or the
 leftmost if they all are; a malformed address anywhere discards the whole
-chain. `X-Forwarded-Proto` counts if there is one, `http` or `https`. The
-policy follows mojo-native-http's ASGI runner (`proxy.py`).
+chain. `X-Forwarded-Proto` counts if there is one, `http` or `https`.
 
 Peers and trusted entries are IPv4 or IPv6 (`fd00::/8`); an IPv4-mapped
 peer (a listener on `::`) is IPv4. A forwarded client may be either.

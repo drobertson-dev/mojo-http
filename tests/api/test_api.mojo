@@ -417,7 +417,7 @@ struct Smallest(Copyable):
 
 
 def test_integer_text_past_64_bits() raises:
-    # Astra's review: "-9223372036854775809" became -9223372036854775808
+    # A review found that "-9223372036854775809" became -9223372036854775808
     # through the float fallback (its float rounds into range).
     var raised = String()
     try:
@@ -432,7 +432,7 @@ def test_integer_text_past_64_bits() raises:
 
 def test_map_repeated_keys_like_fastapi() raises:
     # FastAPI validates what json.loads makes: the last value, in its key's
-    # first place. Astra's review: the overwritten value's error stayed.
+    # first place. A review found the overwritten value's error stayed.
     var m = from_json[Scored]('{"priority":1,"level":1,"scores":{"a":"bad","b":2,"a":1}}')
     assert_equal(to_json(m), '{"priority":1,"level":1,"scores":{"a":1,"b":2}}')
     var raised = String()

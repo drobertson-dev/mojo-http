@@ -242,7 +242,7 @@ struct Uring(Movable):
         comptime if not CompilationTarget.is_linux():
             raise Error("io_uring: Linux only")
         # io_uring_params, 120 bytes, on the heap (a stack buffer's stores can
-        # be lost across a call on this compiler: finding C16).
+        # be lost across a call on this compiler: probes/p31).
         var p = List[UInt32](length=30, fill=0)
         var base = SETUP_CQSIZE | SETUP_SUBMIT_ALL
         var tries = List[Int]()

@@ -10,8 +10,8 @@ the end say what was checked for each). So **rules 1 to 7 and 9 to 19
 below no longer bind this project's code, nor an application built with
 the project's toolchain.** (Rule 4, `-O0` builds, has the one open note:
 this project's test programs build and pass at `-O0`, four of them
-checked on 22 November 2026, and an older paragraph below records a suite
-of the lab's that did not at the time.) They are kept for two reasons:
+checked on 22 November 2026, and an older paragraph below records a
+lifetime suite that did not at the time.) They are kept for two reasons:
 they are the record behind the patches and the reports upstream
 ([upstream-reports/](upstream-reports/README.md)), and they still hold for
 any code built with Modular's own 1.2.0.
@@ -54,7 +54,7 @@ release was then this project's default; the patched 1.2 was a second build
 of the same code, unchanged; a nightly is checked now and then to see what
 upstream has fixed (`probes/README.md`).
 
-| | Stock 1.2.0 | Nightly 1.3.0.dev2026111705 | Patched 1.2 (mojo-native-http) |
+| | Stock 1.2.0 | Nightly 1.3.0.dev2026111705 | Patched 1.2 |
 |---|---|---|---|
 | This project's test files building and passing | 70 of 70 | 39 of 70 | 70 of 70 |
 | Probe cases with a wrong answer | 13 | 9 | 0 |
@@ -72,8 +72,8 @@ library has renamed or changed what they call (`String.find` returns an
 `Optional`, `Layout(count=)` is `Layout(length=)`, a raising call may not be
 written as another call's argument).
 
-Milestone 0 established what the 1.1.0 compiler lowers correctly; every rule
-was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
+The first probes established what the 1.1.0 compiler lowers correctly; every
+rule was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
 
 **Works (verified):**
 - Root coroutines created by calling an `async def` and driven by us: result
@@ -135,9 +135,9 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    enough when it is the address of a value on the stack and a Mojo
    function that isn't inlined reads it: the call is emitted as one that
    cannot reach the caller's stack, and the callee reads something else
-   however the value is kept (p31, part B; finding C16; the tail-call scan
-   finds such calls in a build). There the value goes in heap
-   memory, or the function is inlined.
+   however the value is kept (p31, part B; the tail-call scan finds such
+   calls in a build). There the value goes in heap memory, or the function
+   is inlined.
    For a trivial register type such as `UInt64`, the transfer draws a "has
    no effect" warning; a plain read (`_ = local`) keeps it alive as well
    (the WebSocket unmask's `_xor8`, checked by a control build). Or pass
@@ -149,24 +149,24 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    read directly earlier in the same iteration (typically the loop condition,
    `while not chunk.done:`) is destroyed twice per iteration. Read the field
    through a method (`chunk.is_done()`) or keep it in a local (`done`).
-   Found by mojo-native-http's compiler work; this code base has no such loop (the
-   loop conditions that read fields go through pointers).
+   This code base has no such loop (the loop conditions that read fields go
+   through pointers).
 10. No `Optional` and no bounds-checked indexing before a coroutine's first
    suspension (found 2026-10-25). An `Optional[Int]` there crashes the 1.2.0
-   compiler (crasher c07; fixed by mojo-native-http's patches), and `List` indexing
-   builds one inside `check_bounds`. Where the indexing builds, on both sides
-   of a suspending loop, the coroutine saves the address of that stack
-   temporary in its frame and reads it on a later resume (probe p18, found by
-   the ASAN lane's stack-use-after-return check; silent without ASAN; fixed
-   by mojo-native-http's patch 0017, not yet in a release). Do such work in
-   `@no_inline` synchronous helpers, as `tests/net/test_workers.mojo` does.
+   compiler (crasher c07; fixed by the toolchain's patches), and `List`
+   indexing builds one inside `check_bounds`. Where the indexing builds, on
+   both sides of a suspending loop, the coroutine saves the address of that
+   stack temporary in its frame and reads it on a later resume (probe p18,
+   found by the ASAN lane's stack-use-after-return check; silent without
+   ASAN; fixed by the toolchain's patch 0017). Do such work in `@no_inline`
+   synchronous helpers, as `tests/net/test_workers.mojo` does.
 11. No owned memory-only arguments to an awaited coroutine (found
    2026-11-01): a `var String` or `var List` parameter, passed a
    temporary, a local moved in with `^` or a default, doesn't build ("use
    of uninitialized value"; crasher c10), inlined or not. Pass it borrowed,
    or as an address and a length, as the runtime's awaitables do.
-   mojo-native-http's patches make owned `__async` arguments build. Its
-   patch 0025 then fixes the lifetime bug that came with that: the await
+   The toolchain's patches make owned `__async` arguments build. Patch
+   0025 then fixes the lifetime bug that came with that: the await
    fold moved the callee's start, and so its reads of the argument, past
    the end of the caller's storage. A release that builds c10 has to be
    checked for that too.
@@ -181,7 +181,7 @@ was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    False). Memory values (`String`, `List`) are right. Make the call after
    the last suspension, or through a non-raising helper. This binds an
    `AsyncRoute.handle` and an `AsyncDependency.resolve` too.
-   mojo-native-http's patch 0005 (store-all-spilled-results) fixes it.
+   The toolchain's patch 0005 (store-all-spilled-results) fixes it.
    The same happens without `raises` (found 2026-11-19): a call that
    changes a struct of plain values (`mut self`, a `mut` argument) hands
    every field back as a result of its own, and those kept across a later
@@ -342,30 +342,30 @@ stands); rules 2-7 and 9 are unchanged, with p14 now reading garbage instead
 of 0 in one case. 1.2.0 also inlines fewer awaited children by itself:
 probes/p00 now hits crashers/c01 unless its child is `@always_inline`.
 Upstream has started replacing the coroutine frame construction (behind an
-off-by-default pass option as of October); none of mojo-native-http's patches has
-landed.
+off-by-default pass option as of October); none of the toolchain's patches
+has landed upstream.
 
-**Status on mojo-native-http's patched compiler** (not a release yet, so the rules
-above still apply to this code base): rules 1, 6 (field addresses after a
+**Status on the patched compiler** (as recorded while the stock release
+was this project's compiler): rules 1, 6 (field addresses after a
 suspension, p16) and 7 are fixed, and the c05 reduction of rule 5 builds; for
 rule 3 the frame leak, the nested-child loop and the crash on destructibles
 before the first suspension (0011) and a child that can finish without
 suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4:
-this whole suite builds and passes at `-O0` and `-O2`, but its own
-lifetime suite still fails at those levels, so it is not fixed in general.
-Rule 2 (raising helpers) is fixed by its later build of 2026-10-25
+this whole suite builds and passes at `-O0` and `-O2`, but the toolchain's
+own lifetime suite still failed at those levels, so it was not fixed in
+general. Rule 2 (raising helpers) is fixed since the build of 2026-10-25
 (`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
-Rule 10 is fixed by its patch 0017 (builds `lifetime17-*`, 2026-10-25).
-Rule 12 is fixed by its patch 0005, in its series since the first build.
+Rule 10 is fixed by patch 0017 (builds `lifetime17-*`, 2026-10-25).
+Rule 12 is fixed by patch 0005, in the series since the first build.
 
 On linux-64 (the same recipe, 46 patches and the Linux one, built and
-validated on the WSL machine on 2026-11-22): 84 of 84 test files build and
-pass; every probe gives the right answer, p16, p21 and p23 to p30
-included; all 16 crashers build, and the 15 whose output is fixed print it
-(`probes/run.sh` checks). So rule 13 (c14, the build that never ends) and
-c13 are fixed there too. Rules 14 to 16 are fixed by patch 0035 (this
-project's first), and with them upstream report 10 (`while len(list) > 0:`
-around `list.pop(i)` under `--sanitize address`) and the zero-step crash
+validated on 2026-11-22): 84 of 84 test files build and pass; every probe
+gives the right answer, p16, p21 and p23 to p30 included; all 16 crashers
+build, and the 15 whose output is fixed print it (`probes/run.sh` checks).
+So rule 13 (c14, the build that never ends) and c13 are fixed there too.
+Rules 14 to 16 are fixed by patch 0035, and with them upstream report 10
+(`while len(list) > 0:` around `list.pop(i)` under `--sanitize address`)
+and the zero-step crash
 (c16): one pass, upstream report 11. Patch 0036 then has the pass count
 the loops 0035 could only leave alone for what stands on their way out, a
 `for` with an `else` clause among them, and patch 0037 has it count loops
@@ -394,9 +394,9 @@ beside them that only hand-written IR reaches. Upstream's own test suites
   `mojo_http.api` still runs as a task is so by design: request-scope
   cleanups, after the response.
 - Every runtime operation that can wait is an inline awaitable built from a
-  `@no_inline` synchronous *step* function (pattern adopted from the parallel
-  mojo-native-http runtime). The step makes one attempt and, if it would block,
-  registers the wait and returns `IO_PENDING`; the awaitable body is only
+  `@no_inline` synchronous *step* function. The step makes one attempt and,
+  if it would block, registers the wait and returns `IO_PENDING`; the
+  awaitable body is only
   `code = step(); while code == IO_PENDING: suspend; code = step()`. One Int
   is the only value live across the suspension; operation progress lives in
   runtime-owned records (`IoSource`, a heap op record for connect).

@@ -1,7 +1,6 @@
 """The outbound client's HTTP/1.1 messages: absolute URLs, requests and
 their encoding, and responses as they are read (the head, then the body's
-framing). The surface is mojo-native-http's (`http_client`);
-the code is this core's, on the server parser's checks
+framing). The code stands on the server parser's checks
 (`mojo_http/http/parser.mojo`).
 
 Refused, as there: a URL that isn't absolute `http://` or `https://`, with
@@ -25,7 +24,7 @@ comptime ERR_WRONG_WORKER = -5
 
 comptime MAX_URL = 8192
 comptime MAX_HEAD = 32768
-"""A response head's most bytes (mojo-native-http's)."""
+"""A response head's most bytes."""
 comptime MAX_LINE = 8192
 """A status or field line's most bytes."""
 comptime MAX_FIELDS = 100
@@ -395,8 +394,8 @@ def _trim(b: Span[UInt8, _], mut start: Int, mut end: Int):
 
 def _length_value(b: Span[UInt8, _], start: Int, end: Int) -> Int:
     """A Content-Length value: digits only (a list, even of one value
-    repeated, is refused, as mojo-native-http does: RFC 9110 8.6 lets a
-    recipient reject it); -1 if malformed, -2 past 2^62."""
+    repeated, is refused: RFC 9110 8.6 lets a recipient reject it); -1 if
+    malformed, -2 past 2^62."""
     if start == end:
         return -1
     var n = 0
@@ -447,7 +446,7 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
     for i in range(end if end >= 0 else n):
         if b[i] == 0x0A:
             if i == 0 or b[i - 1] != 0x0D:
-                # RFC 9112 2.2 lets a recipient take one; neither core does.
+                # RFC 9112 2.2 lets a recipient take one; this client doesn't.
                 return (-ERR_HTTP_CLIENT, 0, String("a bare LF in the response head (lines end in CRLF)"))
             if i + 1 < n and (b[i + 1] == 0x20 or b[i + 1] == 0x09) and last_line > 0:
                 continue  # a fold: the field's line goes on, and so does its limit

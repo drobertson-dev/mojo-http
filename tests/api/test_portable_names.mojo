@@ -1,5 +1,5 @@
-# The names http_app.api shares with mojo-native-http's (http_app/api): the
-# value types added since the first ones, imported the portable way.
+# http_app.api's names (http_app/api): the value types added since the
+# first ones, imported the portable way.
 
 from std.testing import assert_equal, assert_true, TestSuite
 

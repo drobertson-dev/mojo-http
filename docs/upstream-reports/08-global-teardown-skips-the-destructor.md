@@ -16,8 +16,8 @@ destructor doesn't run when the global is torn down, so whatever it owns
 and deallocate the storage", but it only deallocates: it calls `dealloc` on
 the storage without destroying the `StorageType` in it first.
 
-Found by mojo-native-http, whose LeakSanitizer run flagged a global's list.
-Reproduced here on the stock release.
+Found when a LeakSanitizer run flagged a global's list. Reproduced here on
+the stock release.
 
 ### Expected behavior
 
@@ -40,4 +40,4 @@ Mojo 1.2.0, macOS 27 arm64.
 None needed here: mojo-http's globals live for the whole process (compiled
 regex programs, per-route body plans, test logs), so the leak happens only
 at exit. LeakSanitizer would report it; mojo-http's ASAN lanes run with
-`detect_leaks=0`. mojo-native-http's patch 28 destroys the value first.
+`detect_leaks=0`. The toolchain's patch 0028 destroys the value first.

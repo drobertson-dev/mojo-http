@@ -25,7 +25,7 @@ p = argparse.ArgumentParser()
 p.add_argument('label')
 p.add_argument('compiler', type=Path)
 p.add_argument('--asan', action='store_true')
-p.add_argument('--project', type=Path, default=ROOT / 'toolchain/fixtures/astra',
+p.add_argument('--project', type=Path, default=ROOT / 'toolchain/fixtures/server-corpus',
                help='Read inputs from this project snapshot (default current checkout)')
 p.add_argument('--extra', action='append', default=[],
                help='Additional probe stem (toolchain/probes)')

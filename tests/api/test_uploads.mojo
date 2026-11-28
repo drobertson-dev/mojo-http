@@ -105,7 +105,7 @@ def test_any_split_gives_the_same_parts() raises:
 
 def test_a_boundarys_prefix_is_content() raises:
     # Only `--` or a CRLF after it makes a delimiter (python-multipart's
-    # rule): Astra's review found this file cut to "prefix".
+    # rule): a review found this file cut to "prefix".
     var content = String("prefix\r\n--XyZ-not-a-boundary\r\nsuffix")
     var body = String(body_of([file_part("f", "p.txt", content)]))
     for piece in [1, 2, 5, 7, 122, body.byte_length()]:

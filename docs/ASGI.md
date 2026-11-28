@@ -18,11 +18,10 @@ mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --p
 
 The wheel carries the server and the libraries it loads, so it needs no
 Mojo or Pixi: one per platform (Linux x86-64 so far: glibc 2.35 or later,
-a CPU with AVX2), for any CPython 3.12+, free-threaded too. Until it is on
-PyPI, the wheel is a file: a release's, or the one `pixi run package-wheel`
-builds for this platform into `build/wheel/`
-([building](BUILDING.md#depending-on-it-without-the-source)), installed
-with `pip install mojo_http_asgi-*.whl`.
+a CPU with AVX2), for any CPython 3.12+, free-threaded too. From a
+checkout, `pixi run package-wheel` builds it for this platform into
+`build/wheel/`
+([building](BUILDING.md#depending-on-it-without-the-source)).
 
 The application's own middleware (Starlette's sessions, CORS, gzip and
 trusted hosts, a function under `@app.middleware("http")`) is part of the
@@ -90,17 +89,6 @@ options:
 
 Options it doesn't have (`--reload`, `--log-level`, ...) are refused.
 
-Where the defaults differ from mojo-native-http's runner (as of
-2026-11-01), pass the option explicitly to both when comparing them:
-
-| Setting | mojo-http | mojo-native-http |
-|---|---|---|
-| HTTP/2 | on (`--no-http2`) | off (`--http2`) |
-| Proxy headers | on, trusting 127.0.0.1, as uvicorn | off (`--proxy-headers`) |
-| Event loop | `auto`: uvloop if it is installed (`--loop`) | asyncio (`--loop uvloop`) |
-| Access log | off; text on stdout, with the query | off; JSON through `logging`, without the query |
-| ASGI subset | streaming HTTP, WebSockets, lifespan | streaming HTTP, WebSockets, lifespan |
-
 What it does:
 1. **It finds the running interpreter's shared libpython**, which the
    server loads (Mojo's Python interoperability is CPython as a library).
@@ -118,10 +106,6 @@ What it does:
 
 `tests/asgi/launch_check.py` checks all of this from inside an
 application served from a venv.
-
-The launcher and [the GIL check](#the-gil-check) follow the design of
-mojo-native-http's ASGI runner (its `launcher.py` and `check_python`, from
-`bf585c2`); the code here is this project's own.
 
 ## Using every core
 
@@ -160,9 +144,9 @@ must stop the server: an application that doesn't import, a failed
 lifespan startup, and the GIL checks. Last come the server options over
 each transport (HTTPS with HTTP/2, a root path, trusted and untrusted
 proxies, the access log), the HTTP semantics over TLS, and HTTP/2's own
-cases: the Cookie cases shared with mojo-native-http, and a stream reset.
-The checkers don't assume buffering, so they can check a streaming server
-too, and report in a result format shared with mojo-native-http
+cases: the split-Cookie cases (`tests/compat/h2-cookie-cases.json`), and a
+stream reset. The checkers don't assume buffering, so they can check a
+streaming server too, and report in one result format
 ([tests/asgi/README.md](../tests/asgi/README.md)).
 
 ## Which Python
@@ -196,7 +180,7 @@ find 3.14t) pixi run asgi-check` runs the checks this way. With the
 launcher:
 
 ```sh
-python3.14t -m venv .venv && .venv/bin/pip install mojo_http_asgi-*.whl fastapi
+python3.14t -m venv .venv && .venv/bin/pip install mojo-http-asgi fastapi
 .venv/bin/mojo-http main:app --workers 4 --worker-mode thread
 ```
 
@@ -311,11 +295,10 @@ ASGI 3.0, the HTTP and lifespan protocols:
   Content-Length, comes in one message. A larger one, or one of unknown
   length (chunked, or HTTP/2 without a content-length), comes in pieces,
   each read when the application asks for it.
-  - **`max_body` holds either way** (1 MiB by default, as in
-    mojo-native-http). A declared length past it gets a 413 before the
-    application runs. A streamed body that grows past it gets a 413 if the
-    response hasn't started, and the application's next `receive()` says
-    `http.disconnect`.
+  - **`max_body` holds either way** (1 MiB by default). A declared length
+    past it gets a 413 before the application runs. A streamed body that
+    grows past it gets a 413 if the response hasn't started, and the
+    application's next `receive()` says `http.disconnect`.
 - **`receive`** after the body returns `http.disconnect` once the
   response is complete, the request is cancelled or the server stops;
   until then it waits. Each request waits on its own: cancelling one
@@ -328,7 +311,8 @@ ASGI 3.0, the HTTP and lifespan protocols:
     The request is cancelled, and its response, if the application still
     sends one, is dropped. An earlier pipelined request is answered whole
     first; a client that half-closes and waits gets no answer. This is the
-    shared contract's "Client departure", the same in mojo-native-http.
+    application contract's
+    [client departure](APP-CONTRACT.md#client-departure-v12).
 - **The response:**
   - **One body message** goes out whole, with a Content-Length: the fast
     path, as for a FastAPI JSON response.
@@ -417,8 +401,7 @@ ASGI 3.0, the HTTP and lifespan protocols:
   made from `:authority` comes first, and a cookie split over several
   fields arrives joined with "; " where the first one was (RFC 9113,
   8.2.3), as servers built on python-h2 (Hypercorn, Daphne) deliver it.
-  mojo-native-http does the same: the two share the cases,
-  `tests/compat/h2-cookie-cases.json`.
+  The cases are `tests/compat/h2-cookie-cases.json`.
 - **The scope's** `client` is the TCP peer, `(host, port)`, or the client
   a trusted proxy names, `(host, 0)` ([below](#https-http2-proxies-and-the-access-log)).
   `scheme` is "http" or "https", and `http_version` "1.0", "1.1" or "2".
@@ -455,8 +438,8 @@ passes them on; `serve_asgi` takes them as arguments.
     one such field.
 
   The worker resolves both before the request reaches Python
-  (`mojo_http/http/proxy.mojo`, `ProxyHeaders`); the policy follows
-  mojo-native-http's runner. `--no-proxy-headers` ignores them.
+  (`mojo_http/http/proxy.mojo`, `ProxyHeaders`). `--no-proxy-headers`
+  ignores them.
 - **The access log** (`--access-log`) is mojo-http's `AccessLog`: a line
   per request on standard output, written when the server is done with
   it. The client comes first, as the scope has it:

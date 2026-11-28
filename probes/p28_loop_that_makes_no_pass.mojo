@@ -15,8 +15,8 @@
 # the caller's code, which ends the optimizer's walk of that pass. In a
 # function that is not inlined the walk goes on (wrongly, into code that
 # cannot run) and never settles, so the answer is right. A loop with nothing
-# that leaves, or whose passes set different values, is right too. The lab's
-# patch 0044 fixes it.
+# that leaves, or whose passes set different values, is right too. The
+# toolchain's patch 0044 fixes it.
 
 
 @no_inline

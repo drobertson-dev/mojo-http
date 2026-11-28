@@ -1,7 +1,7 @@
 # Runtime-level reproduction (needs `-I <repo root>`). Resolved: this is the
 # same defect as probes/p14_loop_reassign.mojo (two values modified in a
-# suspending loop, one read back from an unwritten frame slot); the http-mojo
-# compiler lab's patch 0005 (store all spilled results) fixes both.
+# suspending loop, one read back from an unwritten frame slot); the
+# toolchain's patch 0005 (store all spilled results) fixes both.
 # Silent corruption: a struct returned from inside a loop that awaits an
 # inline awaitable which itself loops (TcpStream connect). The TcpStream's
 # second field (`gen`) comes back 0, so the handle looks closed.

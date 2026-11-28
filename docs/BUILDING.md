@@ -29,11 +29,11 @@ AddressSanitizer; and any of these when started by hand.
 - **The system C toolchain** (`build-essential` on Ubuntu), which Mojo
   links through.
 - **Only for some lanes:**
-  - the GitHub CLI (`gh`), signed in, while the repository is private:
-    `toolchain-install` downloads the compiler's archive from this
-    repository's release over HTTPS, and falls back to `gh` where that is
-    refused (not needed when the archive is already in
-    `build/toolchain/dist/`; `MOJO_HTTP_TOOLCHAIN_URL` names a mirror);
+  - the GitHub CLI (`gh`), signed in, only where an anonymous download is
+    refused: `toolchain-install` downloads the compiler's archive from this
+    repository's release over HTTPS, and falls back to `gh` (not needed
+    when the archive is already in `build/toolchain/dist/`;
+    `MOJO_HTTP_TOOLCHAIN_URL` names a mirror);
   - Go, to build h2spec, BoringSSL's test runner and the benchmark tools;
   - Python 3, for the checkers (lanes that need packages make their own
     virtualenv under `build/`);
@@ -81,8 +81,7 @@ with rattler-build ([recipe/](../recipe/recipe.yaml)), then tests each: the
 toolchain's installed files against the archive's own list, and two
 examples, `api_server` and `outbound_app`, built in a fresh environment
 against the installed packages alone, the first serving a request. Nothing
-is uploaded. Until they are published, a project uses that directory as a
-channel:
+is uploaded. A project can use that directory as a channel:
 
 ```toml
 [workspace]
@@ -109,8 +108,9 @@ bundles them, so the wheel runs with no Mojo or Pixi. It's tagged
 launcher. It needs glibc 2.35 and GCC 12's libstdc++ (Ubuntu 22.04,
 Debian 12). The script then installs the wheel into a fresh uv venv and,
 with an environment emptied of Pixi's paths, serves an ASGI application on
-CPython 3.14 and 3.14t, checking that every library the server loaded came
-from the wheel.
+CPython 3.12, 3.13, 3.14 and 3.14t, checking that every library the server
+loaded came from the wheel and that no file in it names the machine it was
+built on.
 
 `pixi run package` is the quicker loop: the same `.mojoc` files in
 `build/package/opt/mojo-http-toolchain/lib/mojo/`, a `MANIFEST` of the
@@ -138,7 +138,7 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker, seeded from `tests/pg/data` |
 | `pixi run redis-check` | The Redis client against redis:7 in Docker, open and with a password |
 | `pixi run ws-check` | WebSockets: raw-frame checks, cleartext and TLS, permessage-deflate's with Python's zlib as the client's coder |
-| `pixi run app-check` | The Forms application ([examples/forms](../examples/forms/README.md)): PostgreSQL 18 in Docker, the summarizer, the API on two workers and the gateway, then `tests/app/forms_check.py`: 53 checks of what it serves, failures, cancellations, concurrency and a graceful stop. These passing was the 1.0 feature freeze. `ASAN=1` for ASAN builds |
+| `pixi run app-check` | The Forms application ([examples/forms](../examples/forms/README.md)): PostgreSQL 18 in Docker, the summarizer, the API on two workers and the gateway, then `tests/app/forms_check.py`: 53 checks of what it serves, failures, cancellations, concurrency and a graceful stop. `ASAN=1` for ASAN builds |
 | `pixi run grpc-codegen-check` | gRPC code generation: `tools/proto_to_mojo.py`'s bindings for `tests/grpc/codegen/kitchen.proto`, served, against the Python that grpcio-tools (protoc) generates from the same file (pinned, in a virtualenv under `build/`); `ASAN=1` for an ASAN build |
 | `pixi run grpc-proxy-check` | gRPC through the reverse proxy (an HTTP/2 upstream): grpcio's client, a gateway (`tests/grpc/proxy/gateway.mojo`), and behind it this project's gRPC server and grpcio's own; `ASAN=1` for an ASAN build |
 | `pixi run h3-grpc-ws-check` | Over HTTP/3, with aioquic as the client: gRPC calls and their deadlines, the same through a gateway to an HTTP/2 upstream, and WebSockets through the reverse proxy; `ASAN=1` for an ASAN build |
@@ -198,7 +198,7 @@ Modular's own Mojo 1.2.0 does not build this code: it rejects, or
 miscompiles, what the patches make work (awaiting a function that raises,
 calling an async function through a value, and the shapes in
 [the record of its faults](ASYNC-ENVELOPE.md)). It was the default
-compiler up to 0.0.3; the last commit that builds with it is `000ffe6`.
+compiler up to 0.0.3, the last release built with it.
 `pixi run -e stock probes-stock` installs it in an environment of its own
 and runs the reproductions with it.
 
@@ -239,3 +239,41 @@ toolchain steps have not been run on AWS yet):
 ```sh
 AWS_PROFILE=name sh scripts/aws-bench.sh
 ```
+
+## Releasing
+
+A release is a version, a tag, and the wheel a runner builds from that tag.
+
+1. Set the version in `pixi.toml`, `python/pyproject.toml` and
+   `python/mojo_http_asgi/__init__.py`, and head the newest section of
+   [CHANGELOG.md](../CHANGELOG.md) with it. Run `pixi run check`,
+   `pixi run asgi-check` and `pixi run -e package package-wheel`, and
+   commit.
+2. Tag that commit on `main` and push the tag:
+
+   ```sh
+   git tag -a v0.0.4 -m "mojo-http 0.0.4" && git push origin v0.0.4
+   ```
+
+3. Build the wheel on a runner from the tag
+   ([release.yml](../.github/workflows/release.yml): it builds the wheel,
+   installs it and runs it, and keeps it as an artifact):
+
+   ```sh
+   gh workflow run release.yml --ref v0.0.4
+   ```
+
+   With `-f publish=true` the same run uploads the wheel to PyPI. That uses
+   PyPI's trusted publishing, so no token is stored: the PyPI project
+   `mojo-http-asgi` names this repository, the workflow `release.yml` and
+   the environment `pypi` as its publisher.
+4. Make the GitHub release from the tag, with the run's wheel attached:
+
+   ```sh
+   gh run download <run id> -n wheel-linux-x86_64 -D build/release
+   gh release create v0.0.4 --verify-tag --title "mojo-http 0.0.4" --notes-file notes.md build/release/*.whl
+   ```
+
+The toolchain has its own releases, tagged `toolchain-<version>-<recipe>`,
+which `toolchain/dist.lock.json` pins ([toolchain/README.md](../toolchain/README.md));
+a library release doesn't make one.

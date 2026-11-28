@@ -5,8 +5,8 @@
 #   (d) raw 64-byte alloc/free through Mojo's allocator (for scale)
 # A section (c) timed p06's park pattern (a child frame freed by hand); it
 # was removed with p06 on 2026-10-26: compilers that free completed child
-# frames themselves (the http-mojo lab's, since its patch 0004) free that
-# frame twice. It measured ~42 ns per park on the release.
+# frames themselves (this project's toolchain, since its patch 0004) free
+# that frame twice. It measured ~42 ns per park on the release.
 
 from std.builtin._coroutine import AnyCoroutine, Coroutine, _suspend_async, _coro_resume_fn
 from std.memory.alloc import alloc, dealloc, Layout, ThinAllocation

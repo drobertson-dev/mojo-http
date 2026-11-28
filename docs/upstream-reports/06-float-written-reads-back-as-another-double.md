@@ -49,7 +49,7 @@ checks:
   round-to-nearest-even includes them only for an even one;
 - an exact tie keeps the candidate it has, not the even one.
 
-mojo-native-http's patch 0026 corrects those branches. With it, the
+The toolchain's patch 0026 corrects those branches. With it, the
 standard library writes all of the 2.5 million doubles of the workaround's
 check (below) as Python does.
 

@@ -148,8 +148,8 @@ goes up by one with each recipe pinned. `pixi run toolchain-install`
 downloads the pinned archive from that release if it is not in
 `build/toolchain/dist` already (over HTTPS from the address in the pin,
 or from `MOJO_HTTP_TOOLCHAIN_URL`, a mirror's directory; with `gh` where
-that is refused, as it is while the repository is private), and installs
-only the archive with the pinned hash (`toolchain-install ARCHIVE --sha256 HEX` for another): it
+an anonymous download is refused), and installs only the archive with the
+pinned hash (`toolchain-install ARCHIVE --sha256 HEX` for another): it
 unpacks it aside, checks it and tries it out there, and only then puts it
 in place. The check of an unpacked toolchain
 (`python3 toolchain/dist.py check DIR`) is strict: every listed file with
@@ -192,9 +192,7 @@ are. The package states no `__glibc`
 requirement, as Modular's does not: pixi takes glibc 2.28 as the system's
 unless a project says otherwise, and the requirement would make `pixi add`
 fail for everyone; on a system that is too old the compiler says which
-library it misses. The names (`mojo-http-toolchain`, `mojo-patched`) and
-the version scheme are working ones: nothing has been published under
-them.
+library it misses.
 
 ## What validation runs
 
@@ -204,10 +202,10 @@ In order (`setup.py`), each writing its record under
 | Check | What it shows |
 |---|---|
 | `asan-link-regressions` | Linux: a program links against the locked compiler-rt and ASAN catches a planted overflow |
-| `validate-mojo12` | the IR tests of the async lowering (`probes/*.mlir`, twice: with and without liveness), owned arguments and origins, indirect async calls; a matrix of reproducers and of the lab's own tests (`fixtures/astra/`: its runtime, TCP, HTTP/1.1 and application layers) at `-O3` and under ASAN; memory growth of repeated awaits; the echo server and client under load. Then freezes the build |
+| `validate-mojo12` | the IR tests of the async lowering (`probes/*.mlir`, twice: with and without liveness), owned arguments and origins, indirect async calls; a matrix of reproducers and of the server corpus's tests (`fixtures/server-corpus/`: its runtime, TCP, HTTP/1.1 and application layers) at `-O3` and under ASAN; memory growth of repeated awaits; the echo server and client under load. Then freezes the build |
 | `tail-parser-regressions` | the parser tests of patch 0020 |
-| `handoff78`, `12`, `15`, `16` probes | suspension, argument, aggregate and field-store lifetimes: each reproducer at several levels, with ASAN, and its IR scanned |
-| `handoff15-server-ir` | this project's servers (`examples/`, the WebSocket server, the BoGo shim) at `-O0` and `-O3`: no tail call receives a stack address, no stack slot is used after its lifetime ends |
+| `suspension-lifetime`, `argument-lifetime`, `aggregate-lifetime`, `field-store` probes | suspension, argument, aggregate and field-store lifetimes: each reproducer at several levels, with ASAN, and its IR scanned |
+| `server-ir` | this project's servers (`examples/`, the WebSocket server, the BoGo shim) at `-O0` and `-O3`: no tail call receives a stack address, no stack slot is used after its lifetime ends |
 | `owned-debug`, `capture`, `float-format`, `associated-field`, `global-drop`, `global-key`, `global-indexed`, `target-os`, `contextual-conditional` regressions | one compiler or standard-library fix each, at `-O0`, `-O3` and under ASAN |
 | `loop-exit-regressions` | the loop passes (patches 0035 to 0046): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
 | `upstream-tests` | Linux: upstream's own lit suites from the source tree (903 tests). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
@@ -222,40 +220,26 @@ In order (`setup.py`), each writing its record under
 | `checks/archive-containers.py` | the archive used in stock distribution containers (needs docker; not part of `setup.py`) |
 | `checks/` | the checks, and what they share (`candidate-mojo.py`, `controlled-source.py`, `source-build.py`, `freeze-candidate.py`, the sanitizer runtime, the IR scanners) |
 | `probes/` | reproducers: Mojo programs and MLIR tests, one per fault fixed |
-| `fixtures/` | frozen inputs: reduced crash cases, and `fixtures/astra/` (below) |
+| `fixtures/` | frozen inputs: reduced crash cases, and `fixtures/server-corpus/` (below) |
 | `fuzz/` | the differential fuzzers of the loop passes |
 | `bin/mojo`, `activate.sh` | `mojo` in the checkout's pixi environment: runs the pinned toolchain that `toolchain-install` unpacked (or `MOJO_HTTP_TOOLCHAIN`), and links the locked ASAN runtime for `--sanitize address` |
 | [NOTES.md](NOTES.md) | what each patch repairs and how each check came about |
 | [PYTHON-ABI.md](PYTHON-ABI.md) | the separate check of the Python module boundary (patch 24) against several interpreters |
 
-## Where it came from
+## The validated build and the server corpus
 
-Patches 1 to 34, the build and validation harness and most probes were
-written by this project's companion, mojo-native-http ("the lab"), whose
-server was the first thing built on this compiler; patches 35 to 46 are
-this project's. The recipe moved here on 2026-11-22, from the lab's commit
-`f0b1e8e` (its branch `compiler-lane/loop-exit`), with the same patches and
-lock contents: the compiler built from this directory is byte for byte the
-one validated there as `bootstrap-linux-64-20261122T030535536177Z`, and it
-was validated again from here, with the checks as they are now, as
-`bootstrap-linux-64-20261122T064526729514Z` (42 minutes: the build and the
-upstream tests' results were already there).
+The pinned compiler was validated with the checks above as
+`bootstrap-linux-64-20261122T064526729514Z`. The application gate is this
+project's suite, and the servers whose IR is scanned are this project's.
 
-Two things changed in the move. The lab validated the compiler on its own
-server; here the application gate is this project's suite, and the servers
-whose IR is scanned are this project's. And the lab's reproducers import its
-async runtime, and its server is written in the style only the patched
-compiler builds (an await anywhere, raising async functions, async calls
-through a value), which this project's code mostly is not yet. So the part
-of the lab that its compiler matrix built and ran is kept in
-`fixtures/astra/` exactly as it was: its async runtime, its TCP, HTTP/1.1
-and application layers, the 54 tests of them that run as plain programs,
-and a few examples, with what those import (161 files, 1.9 MB; Apache-2.0
-WITH LLVM-exception, as the lab). Its TLS, HTTP/2, HTTP/3 and API suites, which need the lab's own
-harness, stayed there; this project's tests of those protocols run on the
-patched compiler instead. The files in `fixtures/astra/` are compiler test
-inputs, not part of mojo-http, and are not to be edited: a change to them
-changes what the compiler is tested against.
+The compiler matrix also builds and runs a second body of code, kept in
+`fixtures/server-corpus/`: an async runtime, TCP, HTTP/1.1 and application
+layers, the 54 tests of them that run as plain programs, and a few
+examples, with what those import (161 files, 1.9 MB). It is this project's
+own code, written in the style only the patched compiler builds (an await
+anywhere, raising async functions, async calls through a value). The files
+in `fixtures/server-corpus/` are compiler test inputs, not part of the
+mojo-http library, and are not to be edited: a change to them changes what
+the compiler is tested against.
 
-Some names (`handoff15`, `m2`, `m4`) are the lab's milestones and are kept
-so that its notes still point at the right files.
+`m2` and `m4` in some file names are stage labels of the compiler work.

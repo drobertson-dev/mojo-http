@@ -148,7 +148,7 @@ with it.
 - **Getting there:** `ServerConfig.h3` with `start_tls`: QUIC on the TCP
   port's number over UDP, ALPN `h3`. Each worker binds its own UDP socket
   (SO_REUSEPORT) and runs its own endpoint (`mojo_http/quic/server.mojo`).
-  Off by default for now. The first response on each TCP connection
+  Off by default. The first response on each TCP connection
   (HTTP/1.1 or HTTP/2) says where it is, `Alt-Svc: h3=":<port>";
   ma=86400`, which is how browsers find it; an application that sets its
   own Alt-Svc (behind a port mapping, which only it knows) replaces it.
@@ -317,13 +317,13 @@ with a new connection ID, Version Negotiation, stateless reset and ECN marks bot
 and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
 tokens).
 
-**The QUIC Interop Runner** (quic-interop/quic-interop-runner, run on the bench box with
+**The QUIC Interop Runner** (quic-interop/quic-interop-runner, run with
 the image in `tests/quic/interop`), our server against six clients. The first run
 (2026-11-09) found five faults, all fixed: Initial keys kept when a token had proven the
 address; timeout probes during the handshake that were PINGs where the lost flight
 should go again; 1-RTT packets read and acknowledged before the client's Finished; v2
 chosen for clients that list v1 first; and, after the handshake, probes that were PINGs
-where an unacknowledged response should go again. At `806d10b`:
+where an unacknowledged response should go again. With those fixed:
 
 | Client | Passed | Unsupported by the client | Failed |
 |---|---|---|---|
@@ -336,7 +336,7 @@ where an unacknowledged response should go again. At `806d10b`:
 S retry, R resumption, 3 http3, B blackhole, U keyupdate, A amplificationlimit, L1/L2
 handshake/transfer loss, C1/C2 handshake/transfer corruption, 6 ipv6, V2 QUIC v2, BP/BA
 rebind-port/rebind-addr, Z 0-RTT, E ECN, CM connectionmigration.) The remaining failures
-were the response lost every time at 30% loss while PINGs got through, fixed in `26da02b`.
+were the response lost every time at 30% loss while PINGs got through, fixed next.
 The four loss and corruption tests again with that (50 connections each, 30% of packets
 lost or corrupted, so a run can differ from the next): neqo, picoquic and aioquic passed
 all four; quic-go, ngtcp2 and quiche one connection short in one test each (quic-go L1,
@@ -395,7 +395,7 @@ descriptors for multiplexing.
   - Over QUIC, the client's 1-RTT packets aren't processed until its
     Finished checks out (RFC 9001 5.7), so no request runs unauthenticated.
   - Handlers see the certificate with `Request.client_certificate()`
-    ([APP-CONTRACT.md](APP-CONTRACT.md#client-certificates-proposed)).
+    ([APP-CONTRACT.md](APP-CONTRACT.md#client-certificates)).
 - **ALPN** `h2` and `http/1.1`. SNI is acknowledged.
 - **Resumption:**
   - One session ticket per connection, sent with the first response, sealed

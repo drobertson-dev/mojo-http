@@ -458,9 +458,9 @@ trait Dependency(_DependencyValue):
 trait AsyncDependency(_DependencyValue):
     """A dependency whose `resolve` waits (FastAPI's `async def`
     dependency): `@staticmethod __async def resolve(req: Request) raises ->
-    Self`, as mojo-native-http's. The route's dependencies, of either kind,
-    resolve in the order of its fields, after the body has arrived; a client
-    that leaves cancels one at its next wait.
+    Self`. The route's dependencies, of either kind, resolve in the order
+    of its fields, after the body has arrived; a client that leaves cancels
+    one at its next wait.
 
     Each is awaited in the request's own task, as `AsyncRoute.handle` is;
     a `Route` with one is served as an async route."""
@@ -491,9 +491,9 @@ trait Resolver(_DependencyValue):
 
 trait AsyncResolver(_DependencyValue):
     """A `Resolver` whose `resolve` waits: `__async def resolve(self) raises
-    -> Self.Out`, as mojo-native-http's. It is awaited in the request's own
-    task, as `AsyncDependency.resolve` is; a route with one, at any depth,
-    is served as an async route."""
+    -> Self.Out`. It is awaited in the request's own task, as
+    `AsyncDependency.resolve` is; a route with one, at any depth, is served
+    as an async route."""
 
     __async def resolve(self) raises -> Self.Out:
         ...
@@ -643,10 +643,10 @@ trait Route(_RouteMetadata):
 
 trait AsyncRoute(_RouteMetadata):
     """An endpoint whose `handle` waits: `__async def handle(self) raises ->
-    Self.Out`, as mojo-native-http's. It may await the runtime's awaitables
-    (a sleep, a channel, a connection, `req.context().sleep_ms`) and raise
-    HTTPException as `Route.handle` does. The request's body has arrived
-    before it runs. A client that leaves cancels it at its next wait.
+    Self.Out`. It may await the runtime's awaitables (a sleep, a channel, a
+    connection, `req.context().sleep_ms`) and raise HTTPException as
+    `Route.handle` does. The request's body has arrived before it runs. A
+    client that leaves cancels it at its next wait.
 
     It is awaited in the request's own task: no task of its own, and the
     request's cancellation is its own."""

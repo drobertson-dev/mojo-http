@@ -2,8 +2,8 @@
 
 `pattern=` follows Pydantic's string regex semantics: Rust's `regex` crate,
 as pydantic 2.14.2 / pydantic-core 2.50.2 bundles it (regex 1.13.1,
-regex-automata 0.4.18, regex-syntax 0.8.11). Agreed with mojo-native-http
-in handoffs 59-60; both cores check their own engines against these files.
+regex-automata 0.4.18, regex-syntax 0.8.11). The engine
+(`mojo_http/regex/engine.mojo`) is checked against these files.
 
 - [generate.py](generate.py) writes everything here, deterministically for a
   seed. It reads regex-syntax 0.8.11's `src/unicode_tables` (Unicode 16.0.0,
@@ -14,7 +14,7 @@ in handoffs 59-60; both cores check their own engines against these files.
   `compile` (`ok`, `syntax` or `size`) and `match`.
 - `limits.jsonl`: where Pydantic's limits fall: nesting (250 levels, a
   repeated group counting twice) and compiled size (10 MiB of its own
-  automaton). Each core records its own size limit; they differ.
+  automaton). The engine's own size limit is another.
 - `manifest.json`: the versions, the crate's checksum, the seed, the
   generator's digest, every output's digest, and what was checked against
   Pydantic. It checks:
@@ -30,8 +30,8 @@ in handoffs 59-60; both cores check their own engines against these files.
     - the 874 value aliases: as listed, and in upper case with spaces;
     - the 137 names of properties regex-syntax doesn't support, refused
       with a value.
-- `mojo_http/regex/unicode.mojo`: the tables for this core's engine,
-  compressed (gap and length per range, in base 32).
+- `mojo_http/regex/unicode.mojo`: the tables for the engine, compressed
+  (gap and length per range, in base 32).
 
 Regenerate (the crate from crates.io, about 0.35 MB):
 

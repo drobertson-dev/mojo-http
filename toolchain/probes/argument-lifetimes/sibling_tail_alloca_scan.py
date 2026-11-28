@@ -1,4 +1,4 @@
-"""List `tail call`s that receive an address of the caller's stack (C16).
+"""List `tail call`s that receive an address of the caller's stack (probes/p31).
 
 LLVM's `tail` marker promises the callee doesn't access the caller's
 allocas; Mojo 1.2 sets it on calls that do get such addresses (directly,

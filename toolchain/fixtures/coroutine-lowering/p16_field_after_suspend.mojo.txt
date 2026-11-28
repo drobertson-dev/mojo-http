@@ -4,7 +4,7 @@
 # not dominate all uses!" when a String local's fields (ptr/len, a
 # `{ ptr, i64, i64 }` GEP) or a struct field were read after an `await` in a
 # loop; the workaround is to capture addresses/lengths before the first
-# await. compiler-lab patch 0006 (local rematerialization) targets this.
+# await. The toolchain's patch 0006 (local rematerialization) targets this.
 # Each shape is also a correctness check (a build failure means BROKEN).
 
 from std.builtin._coroutine import AnyCoroutine, Coroutine, _suspend_async, _coro_resume_fn

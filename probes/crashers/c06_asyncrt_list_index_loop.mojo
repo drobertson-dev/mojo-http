@@ -4,8 +4,8 @@
 # stdlib AsyncRT tasks, and again after it: the release compiler crashes at
 # the default optimization level (the message varies between runs). The
 # bounds check builds an `Optional[SourceLocation]`, which is what crashes
-# (c07); builds with -D ASSERT=none. Stdlib only. Builds and prints 13 on the
-# http-mojo lab's patched compilers.
+# (c07); builds with -D ASSERT=none. Stdlib only. Builds and prints 13 on
+# this project's toolchain.
 from std.runtime._asyncrt import _run, create_task
 
 

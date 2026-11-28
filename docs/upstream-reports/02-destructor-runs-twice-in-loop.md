@@ -118,8 +118,8 @@ def field_in_condition(t: Tracked):
 ```
 
 Both complete files are attached / linked:
-`<this repo>/docs/upstream-reports/repros/destroyed_twice.mojo` and
-`<this repo>/docs/upstream-reports/repros/lifetime_hang.mojo`.
+`https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/repros/destroyed_twice.mojo` and
+`https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/repros/lifetime_hang.mojo`.
 
 ### Analysis
 
@@ -139,7 +139,7 @@ FileCheck regression and all existing ownership fixtures passing. Builds of
 the same series with and without this patch differ exactly here: without it
 repro 2 hits the assertion above, with it repro 2 compiles. Both repros are
 also correct with the series rebased onto `mojo/v1.2.0` (527d069ee1).
-`<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0013-match-lifetime-dry-run-aggregate-demand.patch`.
+`https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0013-match-lifetime-dry-run-aggregate-demand.patch`.
 
 ### System information
 

@@ -1,4 +1,4 @@
-# Probe 21: more shapes of C17 (p20) than the lab's reproducer.
+# Probe 21: more shapes of probe 20's fault than the first reproducer.
 # STOCK: no finish
 #
 # Each function reads a 2-byte length with a `mut self` method of a
@@ -10,7 +10,7 @@
 # branch, and a field store in the loop (without `steps` that one never
 # ends). A reader inside a non-register-passable owner is right. `-O0` is
 # right everywhere. `toolchain/checks/lifetime_scan.py` flags exactly the four broken
-# functions; the lab's patch 0021 (23-patch candidate) fixes all of them.
+# functions; the toolchain's patch 0021 fixes all of them.
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int
     var pos: Int

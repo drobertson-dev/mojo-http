@@ -1,20 +1,19 @@
 # Comments for existing upstream issues
 
 Short additions where this project has a reproduction or a patch that the
-issue doesn't. Replace `<this repo>` and `<mojo-native-http repo URL>` with the
-public links before posting.
+issue doesn't.
 
 ## modular/modular#7368 (awaited coroutine that suspends twice resumes at its first suspension forever)
 
 > Independent reproduction, without AsyncRT: a root awaiting a `@no_inline`
 > child that awaits another `@no_inline` child loops forever the same way
-> (`<this repo>/probes/p08_nested_noinline_loop.mojo`; still on Mojo 1.2.0).
+> (`https://github.com/drobertson-dev/mojo-http/blob/main/probes/p08_nested_noinline_loop.mojo`; still on Mojo 1.2.0).
 >
 > Your diagnosis matches what we found: the hot resume function never stores
 > the next state before re-suspending. A local patch that stores each
 > suspension's state in the hot resume, as `createColdResume` and
 > `createHotRamp` already do, fixes it:
-> `<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0002-save-hot-resume-state.patch`
+> `https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0002-save-hot-resume-state.patch`
 > (FileCheck test: `0003-hot-resume-state-test.patch`). A follow-up in the
 > same series, `0008-preserve-hot-ramp-site-ids.patch`, was needed when the
 > hot ramp is sliced: it must keep the complete function's suspension IDs, or
@@ -26,7 +25,7 @@ public links before posting.
 > helper is `@always_inline`, never suspends, and the outer root is driven by
 > a custom executor rather than AsyncRT; same error at the default
 > optimization level
-> (`<this repo>/probes/crashers/c03_await_raising_helper.mojo`). So it doesn't
+> (`https://github.com/drobertson-dev/mojo-http/blob/main/probes/crashers/c03_await_raising_helper.mojo`). So it doesn't
 > depend on AsyncRT, on a suspension inside the helper, or on inlining
 > decisions.
 
@@ -64,7 +63,7 @@ public links before posting.
 > with a return reachable before a direct suspension and starts those
 > through the cold create + resume path (frame, result slots and parent
 > continuation published first) fixes the non-raising case; the repro prints
-> 42: `<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0012-publish-immediate-child-before-resume.patch`.
+> 42: `https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0012-publish-immediate-child-before-resume.patch`.
 > We have not tested it on the raising case in this issue.
 
 ## modular/modular#6527 (`--no-optimization` crash on `for` + `await`)
@@ -73,13 +72,13 @@ public links before posting.
 > happens at the default optimization level, without a `for` loop: an inline
 > awaitable with a suspending wait loop that returns early, whose result
 > struct holds an `Optional`, awaited in a loop
-> (`<this repo>/probes/crashers/c05_optional_result_wait_loop.mojo`; Mojo
+> (`https://github.com/drobertson-dev/mojo-http/blob/main/probes/crashers/c05_optional_result_wait_loop.mojo`; Mojo
 > 1.1.0 and 1.2.0; with an `Int` result it compiles). There the store is an
 > index through a `ui8` frame pointer, so it looks like the same family of
 > frame-slot type mismatch.
 >
 > A patch series that stores each spilled result in its own slot
-> (`<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0005-store-all-spilled-results.patch`)
+> (`https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0005-store-all-spilled-results.patch`)
 > makes that O3 repro compile and run correctly. It does not fix every
 > `-O0` case: a larger lifetime suite still fails at `-O0`/`-O2` with an
 > empty struct stored through a `scalar<index>` pointer, which is the exact
@@ -106,7 +105,7 @@ public links before posting.
 > helper. If `enqueue_copy`/`enqueue_function` build an `Optional` argument
 > or bounds-check, `-D ASSERT=none` might also make your repro build (for
 > the `List` case it does). Details:
-> `<this repo>/docs/upstream-reports/04-optional-before-first-await-crashes.md`.
+> `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/04-optional-before-first-await-crashes.md`.
 
 
 ## modular/modular#7241 (pointer from `stack_allocation` passed to an out-of-line call is emitted as `tail call`)
@@ -129,7 +128,7 @@ public links before posting.
 > argument into a local first (`arg: Reader` borrowed, then
 > `var body = arg`) makes the same calls plain `call`s and the output
 > right. 75-line repro, standard library only, Mojo 1.2.0 (2016d0cd), macOS
-> and Linux arm64: `<this repo>/docs/upstream-reports/repros/var_arg_tail_call.mojo`
+> and Linux arm64: `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/repros/var_arg_tail_call.mojo`
 > (prints `binders end 0` instead of 46). Found in a TLS ClientHello
 > parser, where a real client's pre_shared_key extension lost its binders.
 >

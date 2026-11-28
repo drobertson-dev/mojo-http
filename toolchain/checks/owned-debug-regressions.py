@@ -13,9 +13,9 @@ def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 env=os.environ.copy();env.update(MOJO_HTTP_TOOLCHAIN_MANIFEST=str(manifest),ASAN_OPTIONS='detect_stack_use_after_return=1:abort_on_error=1')
 rt=configure_sanitizer(root,env)
 record=dict(manifest=str(manifest),manifest_sha256=sha(manifest),asan_options=env['ASAN_OPTIONS'],cases=[])
-paths=[root/'toolchain/fixtures/astra/tests'/(name+'.mojo') for name in ['test_coroutines','test_executor_lifetimes','test_channel_lifetimes','test_raising_await','test_owned_async_arguments']]+[root/'toolchain/probes/asan_negative.mojo']
+paths=[root/'toolchain/fixtures/server-corpus/tests'/(name+'.mojo') for name in ['test_coroutines','test_executor_lifetimes','test_channel_lifetimes','test_raising_await','test_owned_async_arguments']]+[root/'toolchain/probes/asan_negative.mojo']
 for source in paths:
- name=source.stem;command=[sys.executable,'toolchain/checks/candidate-mojo.py','build','-O','0','--num-threads','2','--Werror','-g1','--sanitize','address',*link_flags(rt),'-I',str(root/'toolchain/fixtures/astra'),str(source),'-o',str(work/name)];start=time.monotonic()
+ name=source.stem;command=[sys.executable,'toolchain/checks/candidate-mojo.py','build','-O','0','--num-threads','2','--Werror','-g1','--sanitize','address',*link_flags(rt),'-I',str(root/'toolchain/fixtures/server-corpus'),str(source),'-o',str(work/name)];start=time.monotonic()
  with (out/(name+'.compile.log')).open('w') as log:code=subprocess.run(command,cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=180).returncode
  run=None
  if code==0:

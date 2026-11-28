@@ -1,13 +1,12 @@
 # Probe 17: a value reassigned in a `while` loop whose condition reads one of
 # its fields is destroyed twice per iteration.
 #
-# Found by the http-mojo compiler lab while building its HTTP server (a
-# connection's body chunk was released twice); reduced there to
-# compiler-lab/probes/copyable_while_condition.mojo and repaired by their
-# patch 0013 (CheckLifetimes.cpp). Not async-related: the loop below is plain
-# synchronous code.
+# Found while building an HTTP server (a connection's body chunk was
+# released twice); reduced to toolchain/probes/copyable_while_condition.mojo
+# and repaired by the toolchain's patch 0013 (CheckLifetimes.cpp). Not
+# async-related: the loop below is plain synchronous code.
 #
-# Cause (per the lab): the loop's dry-run fixed point records demand for the
+# Cause: the loop's dry-run fixed point records demand for the
 # field the condition reads (`done`), while destructor insertion widens the
 # last use to the whole enclosing value. The body then destroys the value, and
 # the next condition check destroys it again.

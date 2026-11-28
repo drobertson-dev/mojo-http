@@ -1,6 +1,5 @@
 """The outbound HTTP/1.1 client: requests to absolute URLs from a task, on
-a worker-local pool of connections (mojo-native-http's `http_client.Client`,
-with the request borrowed and the deadline an `Int`).
+a worker-local pool of connections.
 
     var client = Client(ClientTlsConfig())            # in a task, on its worker
     var request = Request("http://127.0.0.1:8080/items")
@@ -15,11 +14,11 @@ the request written; the response read, its framing decoded. HTTP error statuses
 failure is `TaskOutcome.failed(code, message)`, cancellation its own
 outcome. A request that fails on a reused connection isn't sent again.
 
-Bounds (as mojo-native-http's): `capacity` connections active or idle (16;
-1-1024), `per_origin` idle ones per origin (2), `idle_ms` an idle one lives
-(30 s; up to an hour; 0: no pooling), `max_body` bytes of a request's or response's body
-(16 MiB; up to 64 MiB). The deadline is absolute, on the monotonic clock;
--1, the default, is 30 s from the call.
+Bounds: `capacity` connections active or idle (16; 1-1024), `per_origin`
+idle ones per origin (2), `idle_ms` an idle one lives (30 s; up to an hour;
+0: no pooling), `max_body` bytes of a request's or response's body (16 MiB;
+up to 64 MiB). The deadline is absolute, on the monotonic clock; -1, the
+default, is 30 s from the call.
 
 A body too large to hold, or one that comes over time, is streamed:
 
@@ -46,8 +45,7 @@ with no body; 307 and 308 repeat the request). Another origin doesn't get
 for `http`. Past `max_redirects`, or with a `Location` it can't follow,
 the last response is the answer.
 
-Not done, on purpose (as in mojo-native-http): decompression, cookies,
-proxies, retries.
+Not done, on purpose: decompression, cookies, proxies, retries.
 
 Its frame holds Ints only, and each wait is the last thing in its
 statement: the work is in `@no_inline` helpers on the heap's `_Call` (the

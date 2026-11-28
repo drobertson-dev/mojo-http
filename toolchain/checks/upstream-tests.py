@@ -6,7 +6,7 @@ pass (Mojo/test/kgen), programs through the whole compiler
 (mojo-integration), the parser's (mojo-parser) and the documentation
 generator's (kgen-doc). They run through the same Bazel configuration the
 build used, so they test the tools the build made, and they include the
-test files this lab's patches add to and correct.
+test files this project's patches add to and correct.
 
 The tool suite (mojo-tool) is left out: it needs a debugger on the host and
 compares timing reports.

@@ -1,5 +1,5 @@
 {
-  "policy": "Request field values are bytes: VCHAR, SP, HTAB and obs-text (0x80-0xFF); any other control byte, or DEL, is rejected over HTTP/1.1 (400) and HTTP/2 (RST_STREAM PROTOCOL_ERROR). HTTP/1.1 strips outer SP/HTAB; HTTP/2 rejects them. The byte view (header_bytes, header_value_bytes) is canonical; the text view is the same bytes when they are valid UTF-8, else empty (null below). A response field value is sent as given if it has no control byte but HTAB, no DEL, and no SP/HTAB at either end, on both protocols; otherwise native Response.header and header_bytes refuse the field, and an ASGI send() raises ValueError. Agreed in handoff 41 and mojo-native-http's reply (CONTRACT-NOTES).",
+  "policy": "Request field values are bytes: VCHAR, SP, HTAB and obs-text (0x80-0xFF); any other control byte, or DEL, is rejected over HTTP/1.1 (400) and HTTP/2 (RST_STREAM PROTOCOL_ERROR). HTTP/1.1 strips outer SP/HTAB; HTTP/2 rejects them. The byte view (header_bytes, header_value_bytes) is canonical; the text view is the same bytes when they are valid UTF-8, else empty (null below). A response field value is sent as given if it has no control byte but HTAB, no DEL, and no SP/HTAB at either end, on both protocols; otherwise native Response.header and header_bytes refuse the field, and an ASGI send() raises ValueError.",
   "cases": [
     {
       "name": "ascii",

@@ -6,7 +6,7 @@
 # `if`. Mojo 1.2.0 takes the inner test for the loop's bound and leaves an
 # `if` with an empty branch behind: the build fails with "'sccp' can only be
 # run on operations with all single block regions" (upstream report 11, the
-# same pass as probe 23). The lab's patch 0035 fixes it.
+# same pass as probe 23). The toolchain's patch 0035 fixes it.
 
 
 @no_inline

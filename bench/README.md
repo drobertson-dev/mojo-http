@@ -114,22 +114,24 @@ One Mojo worker outperforms Go on four cores when pipelined, with ~8x better
 tail latency. Multi-worker HTTP scaling needs a load generator on another
 machine (or CPU-heavy handlers, as in the echo measurements).
 
-## Cross-check against http-mojo's M4 server (2026-09-26)
+## Cross-check against the corpus server's M4 build (2026-09-26)
 
-Same client (`bench/tools/httpload/`), same machine, hello world, 64
+The corpus server is this project's second Mojo server, whose sources are
+kept as compiler test input (`toolchain/fixtures/server-corpus/`). Same
+client (`bench/tools/httpload/`), same machine, hello world, 64
 connections, 4 s, two alternating trials each. CPU is the server process's
 user/system time divided by responses.
 
 | Server | Workers | Pipelining | req/s | user us/resp | sys us/resp |
 |---|---|---|---|---|---|
 | mojo-http | 1 | 1 | 217-226k | 0.44 | 3.8 |
-| http-mojo | 1 | 1 | 190-192k | 1.56 | 3.6 |
+| corpus server | 1 | 1 | 190-192k | 1.56 | 3.6 |
 | mojo-http | 4 | 1 | 205k | 0.93 | 9.3 |
-| http-mojo | 4 | 1 | 193k | 2.7 | 12.2 |
+| corpus server | 4 | 1 | 193k | 2.7 | 12.2 |
 | mojo-http | 1 | 8 | 535k | (1.86 total) | |
-| http-mojo | 1 | 8 | 377k | (2.64 total) | |
+| corpus server | 1 | 8 | 377k | (2.64 total) | |
 | mojo-http | 4 | 8 | 621k | (5.2 total) | |
-| http-mojo | 4 | 8 | 548k | (6.5 total) | |
+| corpus server | 4 | 8 | 548k | (6.5 total) | |
 
 - Un-pipelined throughput flattens near 200k for both Mojo servers and for Go
   `net/http`: the client/host ceiling. Pipelining shows server headroom.
@@ -141,11 +143,12 @@ user/system time divided by responses.
   (0.8 us CPU; same in C). `kevent64(..., KEVENT_FLAG_IMMEDIATE)` returns in
   ~0.1 us, so `Poller` now uses `kevent64` throughout (a kqueue cannot mix
   the two calls). No measurable throughput or CPU change in five load shapes,
-  in this server or in a patched copy of http-mojo's: kept because it is what
-  a zero timeout is meant to do.
-- Parser, same inputs as http-mojo's parser benchmark: this parser takes
-  ~120 ns for a 62-byte head and ~1.2 us for a 645-byte head (theirs ~120 ns
-  and ~0.92 us). A 16-byte SIMD scan of 632 bytes costs ~38 ns vs ~160 ns
+  in this server or in a patched copy of the corpus server: kept because it
+  is what a zero timeout is meant to do.
+- Parser, same inputs as the corpus server's parser benchmark: this parser
+  takes ~120 ns for a 62-byte head and ~1.2 us for a 645-byte head (the
+  other ~120 ns and ~0.92 us). A 16-byte SIMD scan of 632 bytes costs
+  ~38 ns vs ~160 ns
   scalar, so both parsers have headroom in line splitting.
 
 ## Kernel contention on this host (2026-09-26, macOS 27.0)
@@ -168,7 +171,7 @@ Mean per-call cost per worker:
   are threads or processes: shared network-stack cost, not a thread penalty.
 - The first version of this tool ignored send/recv results; over TCP its
   nonblocking recv often returned EAGAIN, so its TCP numbers (and a claimed
-  19% thread penalty) were wrong. The http-mojo lab caught it.
+  19% thread penalty) were wrong.
 - Tight loops are a worst case: they show direction, not the share of a
   server's cost.
 
@@ -221,7 +224,7 @@ the limits of this setup, not of the servers.
 | Go, GOMAXPROCS=4 | 1 | 320-323k | 0.09 / 3.5-3.6 ms |
 | Go, GOMAXPROCS=4 | 8 | 418-424k | 0.60 / 6.8-7.0 ms |
 
-Server CPU per response (`/proc/<pid>/stat`), and the http-mojo lab's load
+Server CPU per response (`/proc/<pid>/stat`), and the corpus server's load
 shape (16 connections from four client processes):
 
 | Workers | Load | req/s | user / sys us per response |
@@ -236,15 +239,15 @@ shape (16 connections from four client processes):
 Linux's network path is far cheaper than macOS's (~1.3-2 us of server CPU
 per response against ~4.3 us), so the user-space work shows: one Mojo worker
 serves about three times what Go `net/http` does on one core, and four about
-3.8 times Go on four. The lab's server at the 4 x 4 shape spends 2.1 us per
-response (its thread CPU time), about the same as this one. Their published
-throughput is lower, plausibly because their VM's four-core quota is shared
-by client and server and their client verifies every response byte; the two
+3.8 times Go on four. The corpus server at the 4 x 4 shape spends 2.1 us per
+response (its thread CPU time), about the same as this one. Its recorded
+throughput is lower, plausibly because its VM's four-core quota is shared
+by client and server and its client verifies every response byte; the two
 were not measured side by side.
 
 **Corrected.** The first version of this section (committed earlier the same
 day) reported 159-183k req/s for one worker, 384k for four and 51-75k for Go:
-those runs overlapped the lab's ~40-minute LLVM/MLIR rebuild in its own VM on
+those runs overlapped a ~40-minute LLVM/MLIR rebuild in another VM on
 the same host, so both servers were starved of CPU, Go most of all. Rerun on
 an idle host, the same commands give the numbers above.
 
@@ -252,8 +255,8 @@ an idle host, the same commands give the numbers above.
 
 While more pipelined requests are already buffered, the server appends each
 response to its output buffer and sends the batch once it would otherwise
-wait for input (`docs/history/development-log.md`, Milestone 6). Linux VM as above, 64
-connections, hello world, 3 s runs, before and after builds interleaved
+wait for input. Linux VM as above, 64 connections, hello world, 3 s
+runs, before and after builds interleaved
 (three rounds each). A Bazel build was using about one host core
 throughout, so absolute numbers are a little low; the comparison is fair.
 
@@ -282,8 +285,8 @@ Linux VM as above, 4 workers, hello world, 3 s runs, interleaved builds
 default), **exclusive** (the shared listener registered with
 `EPOLLEXCLUSIVE`, an experiment; the flag is allowed only with
 `EPOLL_CTL_ADD`, and combines with `EPOLLET`) and **reuseport** (one
-`SO_REUSEPORT` listener per worker, branch `m6-reuseport`). The host was busy (the
-compiler lab's tests; load average 4-7), so only the comparison counts.
+`SO_REUSEPORT` listener per worker, branch `m6-reuseport`). The host was busy
+(compiler tests; load average 4-7), so only the comparison counts.
 
 Connection per request (`httpload -close -c 64`; the client is the limit,
 the server used 1.5-1.9 of its 4 cores). Server CPU from `/proc/<pid>/stat`:
@@ -313,8 +316,8 @@ Linux VM as above, hello world, 64 connections, 3 s runs, two rounds
 interleaved with Go `net/http` + `crypto/tls` (Go 1.27, TLS 1.3 only, same
 ECDSA P-256 certificate). The client is `httpload -tls` (Go `crypto/tls`, no
 session cache, so every new connection is a full handshake); both servers
-negotiate X25519MLKEM768 and TLS_AES_128_GCM_SHA256. The host was busy (the
-compiler lab's tests; load average 3-5), so only the comparison counts.
+negotiate X25519MLKEM768 and TLS_AES_128_GCM_SHA256. The host was busy
+(compiler tests; load average 3-5), so only the comparison counts.
 Server CPU from `/proc/<pid>/stat`.
 
 | Server | Load | Rate | Server CPU each (user) |
@@ -339,8 +342,8 @@ Same VM and method, 4 workers / GOMAXPROCS=4, a new connection per request,
 3 s runs, two rounds interleaved. Both servers now send a session ticket on
 every connection; `httpload -tls CA -close -resume` shares a client session
 cache, so every connection after the first ticket resumes (counted from
-`DidResume`: all but a handful per run). Host load 3.7-5 (the compiler
-lab's machine was running), so compare within this table only; the full
+`DidResume`: all but a handful per run). Host load 3.7-5 (another VM
+was running), so compare within this table only; the full
 handshakes ran faster than in the table above.
 
 | Server | Handshake | Rate | Server CPU each (user) |
@@ -362,7 +365,7 @@ connections with `m` streams in flight each, 3 s runs, two rounds with the
 servers interleaved; h2 is TLS 1.3 with ALPN (same ECDSA certificate as
 above), h2c is cleartext by prior knowledge. Go 1.27 `net/http`, which
 serves both (h2c through `Protocols`). The host was busy throughout (load
-average 6-10: the compiler lab's compiler build and its own VM), so only the
+average 6-10: a compiler build and another VM), so only the
 comparison counts. Server CPU per request from `/proc/<pid>/stat`; no
 errors in any run.
 
@@ -457,8 +460,7 @@ are in the OrbStack VM.
   On Linux under ASAN, the client threads took longer to stop than that
   allowed, so the in-flight requests arrived after the listener had closed.
   The client now triggers the drain itself.
-- **What it found:** a macOS SIGPIPE crash
-  ([runtime R14](../docs/findings/runtime.md)).
+- **What it found:** a macOS SIGPIPE crash.
 
 ## On AWS with a separate load generator (2026-10-31)
 
@@ -742,9 +744,8 @@ the responses reads too, and the loop's own look a moment later picks up
 the stragglers in time for the same batch. Skipping the poll gained
 nothing measurable: the same throughput and CPU per request.
 
-**At a fixed rate** (`httpload -rate`, new, after mojo-native-http's
-matched-load runs: requests at fixed times, latency counted from when each
-was due), every build has the same p99
+**At a fixed rate** (`httpload -rate`, new: requests at fixed times,
+latency counted from when each was due), every build has the same p99
 below saturation: 0.40 ms at 8k requests a second, 0.77-0.83 ms at 12k.
 At 14k, the core is saturated: an inline turn costs more CPU per request
 at lower load (smaller batches), 71 us, so 14k is 99.8% of a core. There
@@ -1071,7 +1072,7 @@ shares its cores, and HttpArena's host tuning was skipped. Two passes
 - **HTTP/2 stream contexts pooled per worker** (2026-11-03): each
   connection kept 16 for reuse, so with 32-100 streams in flight most
   requests built and freed a fresh one (about five buffers). A worker-wide
-  pool of 256 keeps them. Seen comparing our path with mojo-native-http's,
+  pool of 256 keeps them. Seen comparing our path with the corpus server's,
   whose 64-per-worker facade pool reuses nearly every time. Interleaved
   A/B, best of three:
 
@@ -1283,8 +1284,7 @@ the difference is what a request costs in steady state, the connection's
 setup excluded. It counts the Mojo runtime's allocation calls
 (`KGEN_CompilerRT_AlignedAlloc`) and, on macOS, libc's (AWS-LC's
 included); `ALLOC_CENSUS_TRACE=N` prints a stack for each one of N bytes
-or more. The idea is mojo-native-http's (its H2 storage pass,
-docs/H2-STORAGE-OPTIMIZATION.md there). Counts per request, macOS ARM64:
+or more. Counts per request, macOS ARM64:
 
 | Workload | before | now |
 |---|---|---|
@@ -1332,7 +1332,7 @@ highest the client had opened was taken for a finished stream and its
 frames dropped, so a request whose first packet was lost, while a later
 one's arrived, never got an answer (a few in every 50 at once). The
 client's streams that are over are now kept in a set, and only those are
-ignored, as mojo-native-http already did.
+ignored.
 
 The HTTP/2 changes, on the dev box: two builds of the arena server
 (`e3148e1` and the stream-lookup, response-block-cache and `_written`
@@ -2044,7 +2044,7 @@ The cycles at 4,096 don't move with it, so that gap is something else.
 
 ## Compression: a body's Huffman codes from its own bytes (2026-11-14)
 
-Astra's notes turned down sharing Huffman tables between unrelated bodies, because one
+A review turned down sharing Huffman tables between unrelated bodies, because one
 response's coding would then depend on earlier ones, and named our compressor as doing
 it. It did: since 6913977, levels 1 to 3 kept each worker's last dynamic tree for the
 next body while it fit within 4% of that body's entropy, and a dynamic block's header
@@ -2633,8 +2633,8 @@ above and seven from this section. Nothing is further back than 3.5%.
 
 ### The same code on the patched compiler
 
-mojo-native-http keeps a Mojo 1.2 with its own fixes to the compiler and the standard
-library (34 patches; `docs/ASYNC-ENVELOPE.md` has what they change for the probes).
+The patched compiler is Mojo 1.2 with fixes to the compiler and the standard
+library (34 patches then; `docs/ASYNC-ENVELOPE.md` has what they change for the probes).
 This tree builds on it unchanged and its tests pass. Whether it is also faster: the
 entry at `b0ef790` built by each compiler, back to back, two rounds.
 

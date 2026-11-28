@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """Independent raw HTTP/OpenSSL-backed TLS fixtures for the outbound client.
 
-Copied from mojo-native-http b0ceb8c (scripts/test-outbound.py, Apache
-License 2.0), the shared wire harness of handoff 55's outbound contract
-(its docs/OUTBOUND-CONTRACT.md). It drives tests/client/client_driver.mojo,
-which takes the native driver's command line and prints its output; and
-optionally tests/client/borrow_driver.mojo (`--borrow-binary`), this core's
-equivalent of theirs. The one change: the source digests name this
-repository's files.
+The outbound client's wire harness. It drives tests/client/client_driver.mojo
+and optionally tests/client/borrow_driver.mojo (`--borrow-binary`).
 
     pixi run outbound-check     (scripts/outbound-check.sh builds and runs it)"""
 
@@ -626,10 +621,10 @@ def main():
                     expected="ERROR",
                     body=None,
                 )
-        # This core's own: the same wire read as a stream (mode "stream":
-        # Client.open, then ResponseStream.next to the end). The reader
-        # that gives pieces must agree with the one that gathers: the same
-        # bodies, the same connections kept and not, the same refusals.
+        # The same wire read as a stream (mode "stream": Client.open, then
+        # ResponseStream.next to the end). The reader that gives pieces
+        # must agree with the one that gathers: the same bodies, the same
+        # connections kept and not, the same refusals.
         # (Not the body bound: a stream gathers nothing, so `max_body`
         # isn't its limit; tests/client/test_stream.mojo has that.)
         for tls in (False, True):

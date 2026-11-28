@@ -1,9 +1,7 @@
-"""The portable application surface (docs/APP-CONTRACT.md, v1.1): what an
-application imports to run on either server core. This one maps it onto
-mojo_http. mojo-native-http provides the same names over its own
-runtime and patched compiler. Anything
-imported from elsewhere (mojo_http.runtime, sockets, channels) is specific
-to this core."""
+"""The portable application interface (docs/APP-CONTRACT.md, v1.1): the
+names an application can be written against without importing the server's
+internals (`mojo_http`). Anything imported from elsewhere
+(mojo_http.runtime, sockets, channels) is outside it."""
 
 from mojo_http.http import (
     App,

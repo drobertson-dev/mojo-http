@@ -8,7 +8,7 @@
 # all, and one that steps over its end stops there, where the program as
 # written goes on (here until its own `break`). No diagnostic. Stopping with
 # `>=` in `__next__` is right on the release (upstream report 11, the
-# `raise-for-loops` pass again; the lab's patch 0035 fixes it).
+# `raise-for-loops` pass again; the toolchain's patch 0035 fixes it).
 struct UpTo(ImplicitlyCopyable, Iterable, Iterator, TrivialRegisterPassable):
     comptime IteratorType[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]

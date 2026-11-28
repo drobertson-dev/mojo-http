@@ -1,7 +1,7 @@
 """Audit direct SSA paths from caller allocas to LLVM tail-call arguments.
 
-Adapted from mojo-http c57301f366bf2595a2ecfac320e7b277b7fde133,
-tools/tail_alloca_scan.py (licenses/mojo-http.txt). Adds named SSA values,
+The plain form is toolchain/probes/argument-lifetimes/sibling_tail_alloca_scan.py.
+This one adds named SSA values,
 phi/select/aggregate propagation, musttail/notail distinction and strict exits.
 This is a regression guard, not whole-program alias or memory-flow analysis.
 """

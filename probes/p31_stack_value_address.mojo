@@ -15,11 +15,11 @@
 #    call), a function that isn't inlined must read what was stored. The
 #    stock release emits the call as `tail call`, which tells LLVM that the
 #    callee cannot reach the caller's stack; LLVM then drops the stores, or
-#    forwards old values across the call. Finding C16's second form
-#    (docs/findings/compiler.md), reached here without a `var` argument.
-#    Heap memory is not affected. toolchain/checks/tail_alloca_scan.py finds
-#    such calls in a build's IR. The lab's patch 0020 (no `tail` marker from the front
-#    end) fixes it: right on the patched toolchain.
+#    forwards old values across the call. The second form of probes/p19's fault,
+#    reached here without a `var` argument. Heap memory is not affected.
+#    toolchain/checks/tail_alloca_scan.py finds such calls in a build's IR.
+#    The toolchain's patch 0020 (no `tail` marker from the front end) fixes
+#    it: right on the patched toolchain.
 #
 # Default optimization.
 

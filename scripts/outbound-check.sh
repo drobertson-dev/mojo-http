@@ -1,5 +1,5 @@
 #!/bin/sh
-# The outbound client against mojo-native-http's wire harness
+# The outbound client against its wire harness
 # (tests/client/outbound_check.py): builds tests/client/client_driver.mojo
 # and borrow_driver.mojo, the harness's OpenSSL server
 # (tests/client/openssl_server.c, against the pixi environment's OpenSSL) and

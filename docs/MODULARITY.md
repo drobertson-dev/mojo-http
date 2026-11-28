@@ -1,7 +1,7 @@
 # Making the runtime modular
 
 Where the code is already layered, what blocks swapping parts, and what to
-build so that cores, protocols and applications can be combined, in the
+build so that runtimes, protocols and applications can be combined, in the
 spirit of Python's ASGI but in Mojo and decided at compile time.
 
 ## What is already separate
@@ -24,8 +24,8 @@ runtime today, and the runtime can be used without HTTP.
    picks kqueue or epoll per platform, but `IoDriver` uses that choice
    directly rather than taking the backend as a parameter, and both backends
    assume edge-triggered readiness.
-2. ~~**The application interface is this server's.**~~ *Since 2026-10-26
-   (M10)* an application implements the `App` trait (`mojo_http/http/app.mojo`)
+2. ~~**The application interface is this server's.**~~ *Since 2026-10-26*
+   an application implements the `App` trait (`mojo_http/http/app.mojo`)
    and handlers may be async; `Request`/`Response` are still handles into
    the connection's internals, which is what keeps them allocation-free.
 3. **The executor is one concrete type**, with no interface other code could
@@ -41,7 +41,7 @@ runtime today, and the runtime can be used without HTTP.
    done (2026-10-25):* the `PollerBackend` trait (`platform/readiness.mojo`)
    is that interface for readiness backends; `KqueuePoller` and
    `EpollPoller` implement it, and `Poller` picks one with the standard
-   library's `platform_type_map` (an idea from mojo-native-http's port).
+   library's `platform_type_map`.
    What remains is making the backend a type parameter of `IoDriver` (and so
    of the executor), defaulting to `Poller`, so an application can choose
    one (say, a `poll` fallback); a default type parameter of that form works
@@ -49,18 +49,19 @@ runtime today, and the runtime can be used without HTTP.
    a completion-based backend (io_uring) can fit later: there the kernel owns
    a buffer while an operation is in flight, so cancellation must wait for the
    completion, or the buffer must move into the operation. Keeping operation
-   state in step-function records with owned buffers (runtime R1) already
-   points that way.
-2. **A server/application spec**, the Mojo equivalent of ASGI. *Done
-   2026-10-26 (M10), except response trailers and child work:* `App`
+   state in step-function records with owned buffers already points that
+   way.
+2. **A server/application spec**, the Mojo equivalent of ASGI. *Done,
+   except child work:* `App`
    (worker-local copies with start/stop hooks), `Endpoint`, async handlers
    with bodies read as they arrive and responses sent in pieces, a request
-   context, bound at compile time. The contract both server cores implement
-   is `docs/APP-CONTRACT.md`; see `docs/history/development-log.md`, Milestone 10.
+   context, bound at compile time. The contract is
+   [APP-CONTRACT.md](APP-CONTRACT.md).
    - lifecycle hooks (startup, shutdown) and a per-connection scope;
    - a request head view, a body as a stream of chunks, and a response
      written as head, body chunks and end (with trailers);
-   - errors as status values until awaiting raising functions works;
+   - errors as status values (a handler returns a code; the API layer
+     raises);
    - the application bound to the server at compile time (`serve[App](...)`),
      as Rust's `tower`/`hyper` do with generics: static dispatch is also
      what makes such servers fast.
@@ -68,11 +69,8 @@ runtime today, and the runtime can be used without HTTP.
    layered on top for adapters, including a Python ASGI bridge as a separate,
    optional package.
 3. **Port this server onto the spec, then prove it with a second consumer**:
-   a small router or framework written only against the spec, and ideally
-   mojo-native-http implementing it too, so either core can run the same
-   application. *The router is done (`mojo_http/http/router.mojo`, 2026-10-26),
-   and mojo-native-http provides the facade too: its validation runs a
-   portable application's wire cases.*
+   a small router or framework written only against the spec. *The router
+   is done (`mojo_http/http/router.mojo`, 2026-10-26).*
 4. **Split codec from connection driver:** an HTTP/1.1 codec (parse heads and
    bodies, serialize responses) separate from a generic connection loop that
    owns buffers, deadlines and backpressure. HTTP/2 or WebSocket then becomes
@@ -92,11 +90,11 @@ runtime today, and the runtime can be used without HTTP.
 
 | Feature | What it would allow |
 |---|---|
-| Calling an `__async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on mojo-native-http's compiler (patch 0019, 2026-10-26), not yet in a release |
+| Calling an `__async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on this project's toolchain (patch 0019); not in Modular's 1.2.0 |
 | Owned (`var`) arguments to `__async` functions | Tasks that own their buffers and requests, instead of integer handles |
 | Awaiting raising functions | Handlers and middleware using ordinary `raises` |
 | Async methods in traits, and type erasure for coroutines | Runtime-swappable applications and middleware stacks |
 | A thread-safety model (`Send`/`Sync`-like) | Checked handoff of values between worker threads |
 
-mojo-native-http fixes the first three with compiler patches; a
-spec written now can keep their absence behind small adapters.
+This project's toolchain provides the first three with compiler patches
+([toolchain/](../toolchain/README.md)).

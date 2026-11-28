@@ -2,8 +2,8 @@
 # FIXED: non-inlined child, owned String and List (expect 129333, 3): result 129333 resumes 3
 # Awaiting a coroutine that takes an owned, memory-only argument (`var String`,
 # `var List`), inlined or not, with the argument a temporary, a local moved in
-# with `^`, or a default: Mojo 1.2.0 rejects it. mojo-native-http's patches
-# make owned `__async` arguments build; its patch 0025 (2026-11-01,
+# with `^`, or a default: Mojo 1.2.0 rejects it. The toolchain's patches
+# make owned `__async` arguments build; patch 0025 (2026-11-01,
 # capture-owned-inputs-before-await-fold) then fixes a lifetime bug that
 # came with that: the await fold moved the callee's start, and so its reads
 # of the argument, past the end of the caller's storage. If this starts

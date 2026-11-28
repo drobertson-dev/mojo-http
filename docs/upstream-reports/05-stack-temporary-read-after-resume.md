@@ -118,7 +118,7 @@ A local patch fixes it: in `LegacyFrameEvaluation.cpp`, a stack allocation
 whose address (through struct/array GEPs, offsets and bitcasts) is used in
 another state, or is stored anywhere, is placed in the coroutine frame
 instead of the resume function's stack
-(`<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0017-retain-projected-stack-across-suspension.patch`,
+(`https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0017-retain-projected-stack-across-suspension.patch`,
 on `mojo/v1.2.0`, 527d069ee1). With it this repro, and the test it was
 reduced from, run clean under ASAN on macOS and Linux, while the release
 compiler still reports the read in the same harness.

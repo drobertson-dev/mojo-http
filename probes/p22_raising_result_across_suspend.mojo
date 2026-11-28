@@ -12,7 +12,7 @@
 #   C: from a non-raising helper (the error turned into a value): right.
 #   D: the raising calls after the suspension: right.
 #   E: a String from a raising call: right (memory, not a register value).
-# mojo-native-http's patch 0005 (store-all-spilled-results) is the fix.
+# The toolchain's patch 0005 (store-all-spilled-results) is the fix.
 # The rule: in a raising coroutine, no register value from a raising call
 # stays live across a suspension (docs/ASYNC-ENVELOPE.md rule 12).
 

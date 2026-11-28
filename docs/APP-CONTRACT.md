@@ -1,40 +1,27 @@
 # Application contract, v1.1
 
-What an application may rely on, whichever server core runs it: mojo-http
-or mojo-native-http (formerly http-mojo, "the lab" below; both are built
-with the patched Mojo 1.2). Each core
-implements it its own way; the user-visible behaviour, and the behaviour
-cases at the end, are shared.
+What an application may rely on when it is written against the portable
+application interface, `http_app`: the names it imports without importing
+the server's internals (`mojo_http`), and the behaviour behind them. The
+behaviour cases at the end are how it is tested.
 
-Status: **agreed v1**, 2026-10-26. mojo-http proposed it after the lab
-reviewed a first application spec; the lab accepted it, and this text
-includes the wording settled in that exchange. Both cores implement all
-of it, and `examples/portable_app.mojo` is the same file in both; child
-work (section 7) is out of v1.
+**v1** (2026-10-26): everything here that carries no later mark.
+`examples/portable_app.mojo` is written against it. Child work (section 7)
+is out of v1.
 
 **v1.1** (2026-10-26): `Response.content_length` (section 5) and
 `App.on_response` with `ResponseInfo` (section 5a), cases A20, A21 and H6.
-The definitions are taken from the lab's reply. mojo-native-http adopted
-it on 2026-11-01, so both cores implement it. Its review asked for two
-corrections, both made: the bodyless Content-Length wording (section 5),
-and, in mojo-http's static files (outside the contract), a date-form
-If-Range treated as false, since a file's modification time isn't a strong
-validator. Section 5a is the shared wording, mojo-native-http's
-(2026-11-01).
 
-**Field values as bytes** (2026-11-01): proposed in handoff 41, accepted
-by mojo-native-http (its CONTRACT-NOTES). The cases are
+**Field values as bytes** (2026-11-01): the cases are
 `tests/compat/header-values.json`.
 
-**Request targets** (2026-11-01): the project's decision to require
-percent-encoding, as uvicorn and Node do (Go takes raw UTF-8). The wording
-in section 4 and case A15 is mojo-native-http's. Both cores enforce it over
-HTTP/1.1 and HTTP/2, against the shared cases in
-`tests/compat/request-targets.json`.
+**Request targets** (2026-11-01): percent-encoding is required, as uvicorn
+and Node do (Go takes raw UTF-8). It is enforced over HTTP/1.1 and HTTP/2,
+against the cases in `tests/compat/request-targets.json`.
 
 ## 1. Portable surface
 
-An application imports the shared names from one facade package,
+An application imports the portable names from one facade package,
 **`http_app`**. It provides:
 - the handler types, `Handler` and `AsyncHandler`;
 - `App`, `Endpoint` and the `Async[h]()` wrapper;
@@ -45,22 +32,22 @@ An application imports the shared names from one facade package,
 - the result names `ERR_CLOSED`, `ERR_TIMED_OUT`, `ERR_CANCELLED`,
   `ERR_MALFORMED`, `ERR_TOO_LARGE` and `ERR_BUSY`.
 
-Names and meanings are shared; numeric values are each core's own.
-Portable code compares the imported constants, never literals. The value
-classes are shared:
+The names and their meanings are the contract; the numeric values are
+not. Portable code compares the imported constants, never literals. The
+value classes are part of it:
 - `read` returns a positive byte count, 0 at the clean end, or a negative
   error;
 - `read_body` and sends return 0 or a negative error;
 - an async handler returns 0, or nonzero to abort.
 
-Anything imported from elsewhere is specific to one core and needs an
-adapter. That covers runtime modules, sockets, channels, task spawning and
-server configuration.
+Anything imported from elsewhere is the server's own (`mojo_http`) and
+outside the contract. That covers runtime modules, sockets, channels, task
+spawning and server configuration.
 
 Handlers return status values: `Handler` returns nothing; `AsyncHandler`
 returns 0 for success, or nonzero to abort. Raising handlers and owned
-requests are allowed as extensions of one core. They must keep the same
-wire behaviour, and they don't change the shared signatures.
+requests are extensions outside the contract. They keep the same wire
+behaviour, and they don't change these signatures.
 
 ## 2. Applications and their state
 
@@ -68,18 +55,18 @@ wire behaviour, and they don't change the shared signatures.
   from `serve(app^, ...)` on.
 - **Where `serve` listens:** `host` is an IPv4 address, an IPv6 literal
   (`::1`, brackets optional; `::` takes IPv4 clients too), or
-  `unix:/absolute/path` for a Unix-domain socket, `port` then ignored
-  (agreed in handoff 41). A Unix-domain socket's file is mode 0666, a stale
-  one is replaced, and it is removed when the server stops; its peers have
-  no address. The path is held by an `flock` on `PATH.lock` for as long as
-  the server has it: two servers starting at once on one path can't both
-  take it, and a stop removes the socket file only if it is still its own.
+  `unix:/absolute/path` for a Unix-domain socket, `port` then ignored. A
+  Unix-domain socket's file is mode 0666, a stale one is replaced, and it
+  is removed when the server stops; its peers have no address. The path is
+  held by an `flock` on `PATH.lock` for as long as the server has it: two
+  servers starting at once on one path can't both take it, and a stop
+  removes the socket file only if it is still its own.
 - **Each worker serves its own copy.** Each copy is used and destroyed on
   its own worker, after its last connection. An instance is therefore only
   ever touched by one thread: it may keep worker-local state, and
   `endpoint` may change it.
-  - mojo-http makes the copies one after another on the starting thread,
-    before the workers start. The original is destroyed with the server.
+  - The copies are made one after another on the starting thread, before
+    the workers start. The original is destroyed with the server.
 - **Copies must be independent.** Each copy needs its own mutable state.
   Copying and destroying the copies must also be safe across workers:
   immutable shared payloads alone don't make shared ownership metadata
@@ -93,14 +80,14 @@ wire behaviour, and they don't change the shared signatures.
 - Data shared between workers instead (a large immutable table, say) must
   be immutable, and must outlive the server. That is the application's own
   responsibility: the server doesn't check it, and `self` can't enforce it.
-  A core may share frozen route data internally as an optimisation, if the
-  result is indistinguishable.
+  The server may share frozen route data internally as an optimisation, if
+  the result is indistinguishable.
 
 ## 3. Endpoints
 
 `endpoint(req)` is called once per request, after its head and before its
 body. It returns one of two endpoints:
-- `Endpoint.call(h)`: the core buffers the whole body (up to `max_body`,
+- `Endpoint.call(h)`: the server buffers the whole body (up to `max_body`,
   413 beyond), then calls `h(req, res)`. When `h` returns, the response is
   sent with a Content-Length.
 - `Endpoint.task[h]()`: `h` starts at once, concurrently with the body
@@ -180,18 +167,16 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   - On HTTP/2 the stream is reset with RST_STREAM(NO_ERROR) once the
     response is complete.
 
-### Client certificates (proposed)
+### Client certificates
 
-Proposed by mojo-http on 2026-11-05 for both cores; mojo-http implements
-it, mojo-native-http hasn't taken it up yet, so it isn't in `http_app` (it
-is in `mojo_http.http`). How a server asks for certificates is each core's
-own server configuration (mojo-http: `start_tls`'s `client_auth`, see
+Not in `http_app`: it is in `mojo_http.http`. How a server asks for
+certificates is server configuration (`start_tls`'s `client_auth`, see
 [PROTOCOLS.md](PROTOCOLS.md#tls-13-rfc-8446-server-side)); what a handler
-sees is the shared part.
+sees is this.
 
 - **`req.client_certificate()`** returns a `ClientCertificate`: the
   certificate the client authenticated with over TLS, already verified by
-  the core against its client roots. `present()` (and the value as a
+  the server against its client roots. `present()` (and the value as a
   `Bool`) is False when there is none: no TLS, a client that sent none
   where they are optional, or a request that is over. Every field is then
   empty.
@@ -209,8 +194,7 @@ sees is the shared part.
 - **The same over HTTP/1.1, HTTP/2 and HTTP/3.** Every request on a
   connection sees the same certificate.
 - **Resumption keeps it.** A session resumed from a ticket has the
-  certificate of the handshake that issued the ticket; a core that can't
-  carry it must not resume such a session.
+  certificate of the handshake that issued the ticket.
 - **A value.** It is a copy, valid after the request too.
 
 ## 5. Responses
@@ -218,11 +202,11 @@ sees is the shared part.
 - **Open.** Until the response is committed, the handler may change it:
   status 200 by default, fields, and a buffered body (`text` replaces it,
   `write` and `write_bytes` append).
-  - The buffered body and the fields are bounded. mojo-http allows 64 MiB
-    and 64 KiB; the numbers are each core's own. Exceeding a bound turns
-    the response into a 500.
+  - The buffered body and the fields are bounded, at 64 MiB and 64 KiB;
+    the numbers are not part of the contract. Exceeding a bound turns the
+    response into a 500.
   - Content-Length, Trailer, TE and the connection-specific fields are
-    the core's: a handler's are refused. So is a field whose name isn't a
+    the server's: a handler's are refused. So is a field whose name isn't a
     token, or whose value has a control byte other than HTAB, DEL, or SP or
     HTAB at either end, on both protocols; the first two would allow
     response splitting. `header_bytes(name, value)` takes the value as bytes,
@@ -245,7 +229,7 @@ sees is the shared part.
     length (below) replaces all three.
   - HEAD, 204 and 304 responses send the head only; anything sent after it
     is dropped.
-  - When the handler returns 0 the core ends the body exactly once. If it
+  - When the handler returns 0 the server ends the body exactly once. If it
     never sent, the buffered response goes out with a Content-Length.
 - **Declared length (v1.1).** `content_length(n)` before commitment
   declares a body's length:
@@ -275,12 +259,9 @@ sees is the shared part.
     nothing at all: no 500. The connection closes, or the stream is
     already gone.
 
-### Client departure (v1.2, agreed 2026-11-01)
+### Client departure (v1.2)
 
-The wording is mojo-native-http's (handoff 36), refining mojo-http's
-proposal (handoff 35). mojo-http adopted it with case A22 (handoff 37), and
-mojo-native-http's "Departure follow-through" (its CONTRACT-NOTES) marks it
-agreed, with its native handlers observing departure.
+Since 2026-11-01, with case A22.
 
 - **Client departure.** Once an HTTP/1.1 request body has been consumed,
   observing peer input EOF or a connection failure requests cooperative
@@ -315,8 +296,8 @@ agreed, with its native handlers observing departure.
 `App.on_response(req, info)` is optional; its default does nothing. It runs
 synchronously, without raising, on the request's worker exactly once when
 dispatch finishes or aborts. Request views remain valid through the callback.
-H1 error responses generated before the application handler (including 400,
-408, 413 and 431 when produced by that core) also invoke it. Request views
+H1 error responses generated before the application handler (400, 408, 413
+and 431 included) also invoke it. Request views
 are populated when the head was accepted and empty when it could not be
 accepted. Rejected H2
 headers and connection-level protocol errors do not create an App request.
@@ -327,12 +308,12 @@ headers and connection-level protocol errors do not create an App request.
 |---|---|
 | `status` | Response head produced, or 0 when none was produced |
 | `body_bytes` | Body bytes accepted by the connection, excluding framing and suppressed HEAD/204/304 bytes |
-| `duration_ns` | Nonnegative monotonic elapsed time in nanosecond units, from accepted-head admission before endpoint/body handling to completion or abort; an incomplete H1 head starts at its first observed bytes. Clock resolution and sampling frequency are each core's own; a fast request may report zero. |
+| `duration_ns` | Nonnegative monotonic elapsed time in nanosecond units, from accepted-head admission before endpoint/body handling to completion or abort; an incomplete H1 head starts at its first observed bytes. Clock resolution and sampling frequency are not part of the contract; a fast request may report zero. |
 | `complete` | Response produced and framed, without a known output failure or cancellation |
 
-Native samples the monotonic clock at complete-head parsing for H1 and facade
-admission for H2, then again at completion. The companion samples its worker
-clock once per scheduling tick; identical durations are not a portability rule.
+The server reads its worker's clock once per scheduling tick: a request
+answered within one tick reports zero, and a longer one is accurate to the
+tick.
 
 The hook can precede a socket write. It does not prove client receipt, and
 later disconnects cannot change an already reported result. Handled input
@@ -352,9 +333,9 @@ escaped request handle becomes inactive immediately after the hook returns.
   - `is_live()` is False, `committed()` is True, `context().cancelled()`
     is True.
 - That holds even while the same connection, or a reused stream context,
-  serves another request. Each core keeps its control state alive long
-  enough to check, so the check never reads freed memory. mojo-http's
-  records live until the server is destroyed.
+  serves another request. The server keeps its control state alive long
+  enough to check, so the check never reads freed memory: the records live
+  until the server is destroyed.
 - Handles are bound to their worker. Using one on another thread, or after
   the server is destroyed, is not supported.
 
@@ -372,8 +353,8 @@ A stale context's sleep returns `Status.CANCELLED` at once. It never
 registers a wait, so it can't attach to a request running later.
 
 **Child work (v2):** structured child tasks scoped to the request,
-cancelled and joined when it ends. It will be specified once both cores
-have child scopes; until then, spawning is core-specific.
+cancelled and joined when it ends. It is not specified yet; until then,
+spawning is the server's own (`mojo_http`) and outside the contract.
 
 ## 8. Time limits
 
@@ -419,8 +400,8 @@ More on the body idle timer:
   - Admitted requests finish: their responses close the connection, and
     HTTP/2 connections get GOAWAY(NO_ERROR) and finish their streams.
   - At the deadline, the remaining work is cancelled cooperatively, and the
-    core joins its cleanup.
-  - A handler that never reaches a wait can't be stopped by either core.
+    server joins its cleanup.
+  - A handler that never reaches a wait can't be stopped.
 - **The deadline:**
   - It is `grace_ms` after the call, computed once then, not when each
     worker notices.
@@ -442,11 +423,11 @@ More on the body idle timer:
 - **The drain signal is not cancellation.** Admitted requests aren't
   cancelled until the deadline.
 
-## 11. Shared behaviour cases
+## 11. Behaviour cases
 
-Each core runs these with its own tests, under the same names. mojo-http's
-are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
-(HTTP/2, raw frames; `async_*`, `header_values`).
+The tests of these cases, under the same names, are in
+`tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py` (HTTP/2,
+raw frames; `async_*`, `header_values`).
 
 | Case | Behaviour |
 |---|---|
@@ -470,7 +451,7 @@ are in `tests/http/test_app.mojo` (HTTP/1.1) and `tests/h2/h2_check.py`
 | A18 worker-local-apps | each worker serves its own started copy; `stop` runs once per worker |
 | A19 cancel-blocked-send | a send blocked by a client that doesn't read returns `ERR_CANCELLED` when the shutdown deadline cancels the handler |
 | A20 declared-length (v1.1) | exact (Content-Length framing, keep-alive goes on); a send past it refused, the response complete; short (aborted, connection closed); a first send whose buffered prefix already exceeds it refused with nothing committed; zero length; HEAD carries it; a change after commitment has no effect; a buffered body contradicting it is a 500 |
-| A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete); the core's own 413 with the accepted head's views; HEAD, 204 and 304 bodies not counted; a handle kept from the hook inactive once it returns, on the same connection too; a rejected head timed from its first byte |
+| A21 response-hook (v1.1) | once per request, with these status, bytes and completion: a 200, a 404, a streamed 200, a 500, a failure after commitment (incomplete), a malformed request (400), a head timeout (408, complete), a stalled body the handler answers, a client that leaves mid-stream (incomplete), a cancellation before any head (status 0, incomplete); the server's own 413 with the accepted head's views; HEAD, 204 and 304 bodies not counted; a handle kept from the hook inactive once it returns, on the same connection too; a rejected head timed from its first byte |
 | A22 client-leaves (v1.2) | Over HTTP/1.1, in cleartext and TLS, native handlers and ASGI reported apart: once the handler has consumed the body and waits (an entry marker first, so an early close can't pass), a close, a half-close and a reset are each seen within a second (cancellation, `http.disconnect`); over TLS, a close_notify alone, the TCP connection kept. Two requests sent together then a FIN, and the second sent while the first handler waits then a FIN: the first answer arrives whole and in order (the last is optional). Without a FIN, a persistent connection's next requests aren't disturbed. Over HTTP/2: a connection closed cancels its handlers; a reset leaves the other streams usable; GOAWAY(NO_ERROR) with the connection kept lets admitted work finish. The one-second window is for these local tests, not a public guarantee |
 | R1 router | literal, `:param`, `*rest`; 404; 405 with `Allow`, which lists the path's methods once each, HEAD included where GET is (compared as a set: order and spacing are free); GET answers HEAD |
 | S1 graceful-shutdown | an idle connection closes at once; a request in progress completes with `Connection: close`; new connections are refused |

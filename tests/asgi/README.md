@@ -2,8 +2,7 @@
 
 Black-box checks of an ASGI server against the fixture
 [`asgi_app.py`](asgi_app.py). They're written for mojo-http's bridge
-(`scripts/asgi-check.sh` runs them), and for running against any ASGI
-server, mojo-native-http's included, from a shared harness.
+(`scripts/asgi-check.sh` runs them), and run against any ASGI server.
 
 | Checker | Cases | Transports | Needs |
 |---|---|---|---|
@@ -71,18 +70,12 @@ Checker options:
 - **`api_check.py`:** see its docstring. `--exact` expects FastAPI's
   answers, for FastAPI served through an ASGI server.
 
-The harness supplies the server-side evidence: which server, its build and
-binary hashes, the interpreter, the GIL and the transport.
-mojo-native-http's `tests/compat/asgi-servers.json` is the proposed server
-table.
-
 ## The WebSocket cases against other servers (2026-11-01)
 
 The 20 `websocket.*` cases, run against other ASGI servers serving the
-same fixture on the Linux dev box (CPython 3.14.10). Some cases check
-ASGI's or RFC 6455's rules; others check the policy mojo-http and
-mojo-native-http share where the spec leaves a choice. The other servers
-differ on those, as expected.
+same fixture on one Linux machine (CPython 3.14.10). Some cases check
+ASGI's or RFC 6455's rules; others check mojo-http's policy where the spec
+leaves a choice. The other servers differ on those, as expected.
 
 | Server | Passed | Failed |
 |---|---|---|
@@ -95,8 +88,7 @@ differ on those, as expected.
 
 - **Before the accept:** a failure, or a return with neither accept nor
   close, is a 500 on uvicorn (all three implementations) and Hypercorn,
-  and a 403 on Granian. mojo-http answers 500; mojo-native-http, by its
-  runner's code, 403 (open between the two, handoff 38).
+  and a 403 on Granian. mojo-http answers 500.
 - **A dropped client:** RFC 6455 (7.1.5) makes it 1006 ("no Close control
   frame was received"). ASGI's 1005 is for a close frame without a code.
 - **`send()` after a disconnect** raising an `OSError` is ASGI spec 2.4's

@@ -19,7 +19,8 @@
 # the inner `if` where it always runs. No known condition is needed where
 # both sides of the inner `if` leave, one by `break` and one by `continue`,
 # in a loop the optimizer follows to its end (H): it then knows the `if`
-# leaves. The lint reports both shapes (E10). The lab's patch 0041 fixes it.
+# leaves. The lint reports both shapes (E10). The toolchain's patch 0041
+# fixes it.
 
 
 @no_inline

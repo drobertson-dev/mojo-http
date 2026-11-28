@@ -7,8 +7,8 @@
 # it is killed. With the awaited struct read where it is made and the loop
 # on a plain Bool, it builds (envelope rule 13; the lint's E6). The same loop
 # over `sleep_ms`, whose awaitable is simpler, builds: the mailbox's waits in
-# a loop with early returns. Not known on mojo-native-http's patches. Needs
-# -I <repo root>. If this builds, expect "1".
+# a loop with early returns. Needs -I <repo root>. If this builds, expect
+# "1".
 from mojo_http.runtime import Runtime, now_ns
 from mojo_http.runtime.hub import Hub
 

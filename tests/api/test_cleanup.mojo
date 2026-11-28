@@ -1,5 +1,5 @@
 # Dependency cleanup (mojo_http/api/api.mojo: Cleanup, AsyncCleanup, Ending,
-# CleanupContext; handoffs 59-61): FastAPI's dependencies with `yield`.
+# CleanupContext): FastAPI's dependencies with `yield`.
 # Cleanups in reverse order of resolution, once per cached dependency; the
 # function scope before the response (uncommitted, so its error replaces
 # it), the request scope after, or before a failing request's error

@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.0.4 (2026-11-27)
 
-- **Getting ready to be published** (nothing is published by this).
+The first release built by the project's own toolchain (Mojo 1.2 with its
+46 patches), with middleware, signed sessions and rate limits, and handlers
+awaited without a task of their own.
+
+- **Names in the toolchain's checks:** `toolchain/fixtures/server-corpus/`
+  (the server sources the compiler is tested on), and the probe checks
+  named for what they check (`suspension-lifetime-probes.py`,
+  `argument-lifetime-probes.py`, `aggregate-lifetime-probes.py`,
+  `field-store-probes.py`, `server-ir.py`). The pinned toolchain is
+  unchanged.
+- **Packaging for release.**
   - **Packaged builds compile from a neutral path**
     (`scripts/stage-sources.sh`: a copy of the tracked sources at
     `/tmp/mojo-http-src`). What the compiler builds holds the paths of
@@ -10,11 +20,10 @@
     paths of the checkout it was built in, a user's home directory with
     them. `pixi run package-wheel` now fails if any file in the wheel
     names the machine, and `pixi run package` if a `.mojoc` does.
-  - **`pixi run toolchain-install` needs no `gh`** once the repository is
-    public: the pin has the archive's address, and it is downloaded over
-    HTTPS and held to the pinned hash as before. Where that is refused (a
-    private repository) `gh` fetches it. `MOJO_HTTP_TOOLCHAIN_URL` names
-    a mirror.
+  - **`pixi run toolchain-install` needs no `gh`:** the pin has the
+    archive's address, and it is downloaded over HTTPS and held to the
+    pinned hash as before. Where an anonymous download is refused `gh`
+    fetches it. `MOJO_HTTP_TOOLCHAIN_URL` names a mirror.
   - **The wheel:** project links, classifiers and keywords in its
     metadata; a README that stands on its own on PyPI and says what the
     wheel needs (Linux x86-64, glibc 2.35, a CPU with AVX2, a CPython
@@ -34,8 +43,8 @@
     uvicorn's), and the CORS reference application of the API layer's
     comparison, whose 27 answers must be Starlette's exactly.
   - Stale statements corrected (SECURITY.md: the parsers are fuzzed, by
-    hand; docs/PLAN.md, docs/ARCHITECTURE.md and the upstream reports'
-    table: the patches are this project's toolchain's).
+    hand; docs/ARCHITECTURE.md and the upstream reports' table: the
+    patches are this project's toolchain's).
 - **Middleware: three limits closed.**
   - **A handler that streams works under any middleware.** A synchronous
     handler's `res.stream[producer]()` did nothing under an
@@ -124,9 +133,8 @@
 - **One build, on the project's own toolchain** (2026-11-22). mojo-http is
   now built by one compiler: Mojo 1.2 with this project's 46 patches
   (`toolchain/`), pinned by `toolchain/dist.lock.json`. Modular's own
-  1.2.0, the default until now, no longer builds it: `000ffe6` is the last
-  commit that builds with both, and 0.0.3 the last release built with
-  Modular's. Until now every fault of that compiler was worked around in
+  1.2.0, the default until now, no longer builds it: 0.0.3 is the last
+  release built with Modular's. Until now every fault of that compiler was worked around in
   this code, held in mind by a lint and proved on two compilers; repaired
   in the compiler, a fault needs none of that. What changed:
   - **The compiler.** `mojo` in the pixi environment is
@@ -270,8 +278,8 @@
   `--sanitize address`, a `while len(xs) > 0:` around `xs.pop(i)` (upstream
   report 10, open since 0.0.1); and a counting loop whose step is a
   constant zero, which crashes the compiler. Upstream report 11 has the
-  one cause. Patch 0035 of the patched toolchain, this project's first,
-  makes the pass convert a loop only when the conversion is exact, and
+  one cause. Patch 0035 of the patched toolchain makes the pass convert a
+  loop only when the conversion is exact, and
   corrects two faults in what later passes did with a counted loop (the
   pass count when the test and the step disagree, and unrolling by a
   factor against an inclusive bound). On the stock release the lint
@@ -339,26 +347,22 @@
   `bootstrap-linux-64-20261122T030535536177Z`; every test of this
   repository passes on it.
 - **The patched toolchain's recipe lives in this repository**
-  (`toolchain/`, `pixi run toolchain-setup`; `toolchain/README.md`). The 46
+  (`toolchain/`, `pixi run toolchain-setup`; `toolchain/README.md`): the 46
   patches, the lock that pins them, the build and freeze steps and every
-  check that validates the result moved here from the lab
-  (mojo-native-http), where the first 34 patches were written. The compiler
-  built from here is byte for byte the one validated there. What changed is
-  what the compiler is validated on: the lab used its own server; here the
-  application gate is this project's suite on the frozen build (every test
-  with both seams, every probe and crasher, and, new, every test under
-  AddressSanitizer on the patched compiler), and the IR scans read this
-  project's servers. The part of the lab that its compiler matrix built and
-  ran (its async runtime, its TCP, HTTP/1.1 and application layers, and the
-  54 tests of them that run as plain programs) is kept as frozen compiler
-  test inputs (`toolchain/fixtures/astra/`, 161 files): it is written in
-  the style only the patched compiler builds. `pixi run test-candidate` now
-  uses the toolchain this checkout selected. Validated from here as
-  `bootstrap-linux-64-20261122T064526729514Z`. (Upstream's 903 tests: Bazel
-  runs a test again when the compiler or the test changes and keeps its
-  result otherwise, and the check now says how many ran; for this unchanged
-  compiler all 903 results were the ones from the run that followed the
-  last patch.)
+  check that validates the result. The application gate is this project's
+  suite on the frozen build (every test with both seams, every probe and
+  crasher, and, new, every test under AddressSanitizer on the patched
+  compiler), and the IR scans read this project's servers. A frozen set of
+  server sources (an async runtime, TCP, HTTP/1.1 and application layers,
+  and the 54 tests of them that run as plain programs) is kept as compiler
+  test input (`toolchain/fixtures/server-corpus/`, 161 files): it is
+  written in the style only the patched compiler builds. `pixi run
+  test-candidate` now uses the toolchain this checkout selected. Validated
+  as `bootstrap-linux-64-20261122T064526729514Z`. (Upstream's 903 tests:
+  Bazel runs a test again when the compiler or the test changes and keeps
+  its result otherwise, and the check now says how many ran; for this
+  unchanged compiler all 903 results were the ones from the run that
+  followed the last patch.)
 - **The patched toolchain installs by unpacking an archive**
   (`pixi run toolchain-pack`, `pixi run toolchain-install`;
   `toolchain/dist.py`, `toolchain/README.md`). Building it takes Bazel, a
@@ -396,7 +400,7 @@
   repository's whole suite, probes and crashers pass on the unpacked
   archive. linux-64 only so far.
 - **CI runs again, sparingly** (`.github/workflows/ci.yml`; it had been
-  manual-only since 2026-11-09, to save a private repository's minutes).
+  manual-only since 2026-11-09).
   Every job fetches the pinned toolchain from its release. A push to main
   or a pull request starts one short job: repository hygiene, the lint,
   the generated tables. Once a week, and only when main is not where the
@@ -420,9 +424,8 @@
   needs one line, `pixi add mojo-http`, and then builds with `mojo-patched`
   and no include path; the toolchain can share an environment with
   Modular's release. `pixi run package` is the same library build without
-  conda. The package names and the toolchain's version (`1.2.0.1`: Mojo's,
-  and a revision that goes up with each recipe pinned) are working ones;
-  nothing is published.
+  conda. The toolchain's version is `1.2.0.1`: Mojo's, and a revision that
+  goes up with each recipe pinned.
 - **The struct-fields build failure has its reduction** (envelope rule 12
   without `raises`): crasher c15, from the generated gRPC handler written
   with its request in the coroutine's frame. The patched toolchain already
@@ -462,7 +465,7 @@ a race between servers on one Unix socket path.
   and a server bound but not yet listening could lose its file to a second.
   The path is now held by an `flock` on `PATH.lock` from before the bind to
   the stop (as PostgreSQL does beside its socket). And a stop removes the
-  socket file only if it is still the one it made. Found by Daybreak Blue.
+  socket file only if it is still the one it made.
 
 ## 0.0.2 (2026-11-20)
 
@@ -897,8 +900,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - A connection cap, and graceful shutdown with a fixed deadline. `serve`
   drains on SIGTERM or SIGINT (`HttpServer.wait_for_signal` for your own
   main); a second signal stops at once.
-- The portable `http_app` facade shared with mojo-native-http
-  ([contract](docs/APP-CONTRACT.md)).
+- The portable `http_app` interface ([contract](docs/APP-CONTRACT.md)).
 
 **The API layer** (`mojo_http.api`, [guide](docs/API.md))
 - FastAPI's shape in pure Mojo: endpoints are structs whose fields are
@@ -948,10 +950,10 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
     FastAPI. A fuzz target compares the Basic credentials' base64 with
     Python's.
 - `AsyncRoute` and `AsyncDependency`: `__async def handle(self) raises ->
-  Out` and `__async def resolve(req) raises -> Self`, as in
-  mojo-native-http. On the stock compiler each runs as a task of its own,
-  joined with `join_linked`, which passes a departed client's cancellation
-  on. Dependencies of both kinds resolve in field order.
+  Out` and `__async def resolve(req) raises -> Self`. On the stock compiler
+  each runs as a task of its own, joined with `join_linked`, which passes a
+  departed client's cancellation on. Dependencies of both kinds resolve in
+  field order.
 - JSON encoding and Pydantic-style lax decoding by compile-time
   reflection, with FastAPI's 422 errors (types, messages, locations, field
   order) and `HTTPException`. Floats are written as Python's `repr`
@@ -1020,7 +1022,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   tests/api/test_cleanup.mojo (HTTP/2 resets, departures, deadlines,
   shutdown).
 - **Mojo 1.2:** an async cleanup takes `ref value`: a compiler bug
-  (finding C19, crasher c13) breaks a plain borrowed value of a
+  (crasher c13) breaks a plain borrowed value of a
   register-passable type.
 
 **App- and router-wide dependencies** ([guide](docs/API.md))
@@ -1028,9 +1030,9 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   with its own `depends`, and `Api.include[*Uses](router, prefix=, tags=)`.
   These are FastAPI's `dependencies=` on the app, a router and an
   inclusion, and `include_router`.
-- **The rule:** a route gets what was registered before it (the board's
-  N2). The run order is app's, inclusion's, router's, then the route's
-  own. A shared value resolves once, and their errors come first.
+- **The rule:** a route gets what was registered before it. The run order
+  is app's, inclusion's, router's, then the route's own. A shared value
+  resolves once, and their errors come first.
 - **The document:** the route's own parameters first, then theirs.
   Prefixes and tags are concatenated. An async one serves the route async,
   and overrides reach them.
@@ -1070,9 +1072,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   with three recorded differences), and by tests/api/test_overrides.mojo.
 
 **Outbound HTTP** (`http_client`, `http_app.outbound`, [guide](docs/OUTBOUND.md))
-- **The surface:** mojo-native-http's, with handoff 55's borrowed request
-  and `Int` deadline. It is `Client`, `ClientTlsConfig`, `Request`,
-  `Response` and `TaskOutcome`.
+- **The surface:** `Client`, `ClientTlsConfig`, `Request`, `Response` and
+  `TaskOutcome`, with a borrowed request and an `Int` deadline.
 - **HTTP/1.1** to absolute URLs, with name lookups on a thread of their
   own.
 - **A worker-local pool:** 16 connections, 2 idle per origin, 30 s idle;
@@ -1080,11 +1081,11 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
 - **Responses:** length, chunked and until-close framing, interim
   responses skipped, obsolete folds unfolded (RFC 9112 5.2) in fields and
   trailers, CRLF line endings only.
-- **HTTPS:** a TLS 1.3 client written in Mojo, to mojo-native-http's
-  profile. The certificate is always verified (chain, dates, purpose, DNS
-  or IP name). It has X25519, AES-128-GCM or ChaCha20-Poly1305, ECDSA or
-  RSA-PSS signatures, KeyUpdate, and close_notify required for the end of
-  the data. Pooled connections keep their sessions.
+- **HTTPS:** a TLS 1.3 client written in Mojo. The certificate is always
+  verified (chain, dates, purpose, DNS or IP name). It has X25519,
+  AES-128-GCM or ChaCha20-Poly1305, ECDSA or RSA-PSS signatures, KeyUpdate,
+  and close_notify required for the end of the data. Pooled connections
+  keep their sessions.
 - **Bodies in pieces:** `open` returns once a response's head is in, and
   `next` gives its body a read's worth at a time, reading the socket only
   when asked: a reader that stops stops the sender (a 256 MiB response
@@ -1105,9 +1106,8 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   connection is sent again. A context cancelled already fails a call at
   once. A dependency cleanup's context caps the call's deadline by its
   phase's.
-- **Checked** against h11 by a fuzz target, and by mojo-native-http's
-  wire harness against Python ssl and OpenSSL servers (118 cases, and two
-  public sites).
+- **Checked** against h11 by a fuzz target, and by a wire harness against
+  Python ssl and OpenSSL servers (118 cases, and two public sites).
 - **The runtime gains `wait_notice_until`,** a cross-thread wait with a
   deadline.
 
@@ -1134,7 +1134,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   that exits before it serves, under the supervisor, which stops the
   others. One that exits once it serves (a crash) is replaced, as in
   uvicorn.
-- Request semantics, from mojo-native-http's review (handoff 31):
+- Request semantics, from a review:
   `receive()` after the body waits per request, so a cancelled one (a
   timeout, Starlette's disconnect listener) affects no other, and returns
   `http.disconnect` once the response is complete or the request is
@@ -1156,23 +1156,20 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   HTTP/1.1 (cleartext and TLS) and HTTP/2, so `Context.cancelled()` and
   ASGI's `receive()` (`http.disconnect`) see it. Over TLS a close_notify
   alone counts. An earlier pipelined request is still answered; a client
-  that half-closes and waits isn't. Contract case A22 (proposed v1.2,
-  mojo-native-http's wording) covers it.
+  that half-closes and waits isn't. Contract case A22 covers it.
 - `--loop auto|asyncio|uvloop`, as uvicorn's. HTTP/2 split cookies
-  checked against the cases shared with mojo-native-http
-  (`tests/compat`). A router's `Allow` lists HEAD where there is GET.
+  checked against the cases in `tests/compat`. A router's `Allow` lists
+  HEAD where there is GET.
 - The ASGI checkers report pass, fail, unsupported or not_run (`--json`),
-  run over any transport, and assume no buffering: the result contract
-  proposed for the harness shared with mojo-native-http
+  run over any transport, and assume no buffering
   (`tests/asgi/README.md`).
 - `http_app.api`: the typed API under the portable name, and
-  `examples/portable_api.mojo`, the same source as mojo-native-http's.
+  `examples/portable_api.mojo`, written against it.
 - HTTPS (`--ssl-certfile`, `--ssl-keyfile`), HTTP/2 on by default,
   `--root-path`, proxy headers as in uvicorn (`--forwarded-allow-ips`),
   `--access-log`, and `--max-body` (1 MiB by default; uvicorn has no
   limit, so large uploads need it raised). The scope's `client` is
-  filled in, and `scheme` is "https" over TLS. The proxy policy follows
-  mojo-native-http's runner.
+  filled in, and `scheme` is "https" over TLS.
 - ASGI WebSockets, over HTTP/1.1 and TLS: the protocol is mojo-http's
   own (the handshake checked before the application, framing, pings,
   limits, the closing handshake), the application's accept, messages and

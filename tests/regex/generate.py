@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The shared regex corpus and this core's Unicode tables, for `pattern=`
-(handoffs 59-60): Pydantic's string regex semantics, which are Rust's
+"""The regex corpus and the engine's Unicode tables, for `pattern=`:
+Pydantic's string regex semantics, which are Rust's
 `regex` crate as pydantic-core bundles it.
 
 The oracle is pydantic 2.14.2 / pydantic-core 2.50.2, whose binary bundles
@@ -18,14 +18,13 @@ Writes, deterministically for a seed:
   pattern: a stable ID, the pattern, the input, `compile` ("ok", "syntax"
   or "size") and `match`.
 - tests/regex/limits.jsonl: where Pydantic's implementation limits fall
-  (nesting, compiled size), apart from the corpus: each core records its
-  own.
+  (nesting, compiled size), apart from the corpus.
 - tests/regex/manifest.json: versions, the crate's checksum, the seed, this
   script's digest, each output's digest, and what was checked.
 - mojo_http/regex/unicode.mojo: the tables, compressed (see `encode`).
 
-Apache License 2.0, as the rest of mojo-http; mojo-native-http may use it
-with attribution. regex-syntax's tables carry the Unicode license
+Apache License 2.0, as the rest of mojo-http. regex-syntax's tables carry
+the Unicode license
 (LICENSE-UNICODE in the crate)."""
 
 import argparse

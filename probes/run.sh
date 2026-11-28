@@ -20,7 +20,7 @@
 #     answers (`BROKEN` lines) are the release's known ones and aren't
 #     counted: this lane shows the faults, for a report upstream. A crasher
 #     that imports mojo_http is not shown: the release no longer builds
-#     that library (it did up to commit 000ffe6), so its failure would say
+#     that library (release 0.0.3 was the last it built), so its failure would say
 #     nothing about the crasher.
 # MOJO selects the compiler (default: `mojo` on PATH). Paths are absolute so
 # directory-changing launcher scripts work.
@@ -78,7 +78,7 @@ for f in c*.mojo; do
     expect=$(sed -n 's/^# EXPECT: //p' "$f" | head -1)
     fixed=$(sed -n 's/^# FIXED: //p' "$f" | head -1)
     if [ "$LANE" = stock ] && grep -qE '^[[:space:]]*(from|import)[[:space:]]+mojo_http' "$f"; then
-        printf '%-40s not shown (it imports mojo_http, which this compiler no longer builds); at 000ffe6: %s\n' "$name" "$expect"
+        printf '%-40s not shown (it imports mojo_http, which this compiler no longer builds); on 0.0.3: %s\n' "$name" "$expect"
         continue
     fi
     rm -f "$OUT/$name"

@@ -1,4 +1,4 @@
-# Local ownership repair of mojo-http P07 at 4506f1f.
+# Ownership repair of probe 7 (probes/p07_costs.mojo).
 # The byte-identical original is preserved as p07_original.mojo.
 # Never destroy the suspended park frame or read the private callback layout.
 

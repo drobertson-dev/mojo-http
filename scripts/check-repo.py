@@ -16,7 +16,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_BYTES = 512 * 1024
-# Recorded answers shared with mojo-native-http, kept whole.
+# Recorded answers, kept whole.
 LARGE_FIXTURES = {"tests/regex/corpus.jsonl"}
 FORBIDDEN_PARTS = {".pixi", "build", "__pycache__", ".claude"}
 FORBIDDEN_NAMES = {".DS_Store"}

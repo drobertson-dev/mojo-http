@@ -18,7 +18,7 @@
 # Hence `# STOCK: no build` above: on the pinned release this probe may or
 # may not build. The `+=` in the first function matters: it keeps `v` in
 # memory until the operator is inlined, which is late enough for this pass
-# to be the next one. The lab's patch 0042 fixes it.
+# to be the next one. The toolchain's patch 0042 fixes it.
 
 
 @no_inline

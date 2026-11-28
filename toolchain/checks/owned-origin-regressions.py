@@ -9,7 +9,7 @@ work=root/'build/toolchain/work'/a.label;work.mkdir(exist_ok=False)
 rows=[]
 for name,variable in [('positive_borrow',None),('negative_borrow','text'),('positive_embedded_origin',None),('negative_embedded_origin','number')]:
  source=root/'toolchain/probes/owned-arguments'/(name+'.mojo')
- command=[str(a.compiler.resolve(strict=True)),'build','-O','3','--num-threads','2','--Werror','-I',str(root/'toolchain/fixtures/astra'),str(source),'-o',str(work/name)]
+ command=[str(a.compiler.resolve(strict=True)),'build','-O','3','--num-threads','2','--Werror','-I',str(root/'toolchain/fixtures/server-corpus'),str(source),'-o',str(work/name)]
  with (out/(name+'.compile.log')).open('w') as log:code=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=90).returncode
  diagnostic=(out/(name+'.compile.log')).read_text();run=None
  if variable is None and code==0:

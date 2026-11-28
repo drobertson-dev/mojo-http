@@ -747,7 +747,7 @@ struct Conn(Movable):
     `stream_out` (`_h1_send_step`): a large piece isn't copied there."""
     var ext_pieces: Array[Int, 4]
     """(address, length) pairs for a TLS record sealed from `stream_out` and
-    `ext_data`. In the connection's memory, not the stack (C16)."""
+    `ext_data`. In the connection's memory, not the stack (probes/p31)."""
     var zlevel: Int
     var zcrc: UInt32
     var zsize: Int

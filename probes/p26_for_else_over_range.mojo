@@ -9,7 +9,7 @@
 # erases what stands in it). A value the clause only assigns survives; so
 # does the clause over `range(a, b)` with a start that isn't 0, over a list,
 # and of a `while`. A flag set where the loop breaks and tested after the
-# loop is right everywhere. The lab's patch 0035 fixes it.
+# loop is right everywhere. The toolchain's patch 0035 fixes it.
 
 
 @no_inline

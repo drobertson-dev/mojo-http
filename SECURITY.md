@@ -1,14 +1,13 @@
 # Security
 
-mojo-http is experimental and has not been audited. It contains its own
-implementations of HTTP/1.1, HTTP/2, WebSockets and the TLS 1.3 protocol
-(cryptographic primitives come from AWS-LC). Don't rely on it to protect
-sensitive traffic. If you expose it to a network you don't control, put a
-mature proxy in front of it.
+mojo-http contains its own implementations of HTTP/1.1, HTTP/2, WebSockets
+and the TLS 1.3 protocol (cryptographic primitives come from AWS-LC). It
+has not had an independent security audit; on a network you don't control,
+[deploy it](docs/DEPLOYING.md) behind a mature reverse proxy.
 
 ## What has been checked
 
-These are the checks behind the code, not guarantees:
+The checks behind the code:
 - protocol conformance suites:
   - h2spec for HTTP/2;
   - tlsfuzzer and BoringSSL's BoGo runner for TLS 1.3;
@@ -29,7 +28,3 @@ Please report a security problem privately, through GitHub's private
 vulnerability reporting for this repository (the Security tab, "Report a
 vulnerability"), not in a public issue. Include the commit, the platform, and
 a reproducer if you have one.
-
-As [maintenance](MAINTENANCE.md) says, there is no commitment to respond to
-or fix a report. You are free to fix it in a fork and publish the fix under
-the license.

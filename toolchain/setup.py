@@ -252,10 +252,10 @@ def bootstrap(args: argparse.Namespace) -> None:
         candidate.update(platform=host, recipe_sha256=sha(RECIPE))
         write_json(manifest, candidate)
         test_env = dict(env, MOJO_HTTP_TOOLCHAIN_MANIFEST=str(manifest))
-        for number in (78, 12, 15, 16):
-            run([sys.executable, "-B", scripts + f"handoff{number}-probes.py",
-                 label + f"-h{number}", "--require-pass"], test_env)
-        run([sys.executable, "-B", scripts + "handoff15-server-ir.py",
+        for kind in ("suspension-lifetime", "argument-lifetime", "aggregate-lifetime", "field-store"):
+            run([sys.executable, "-B", scripts + f"{kind}-probes.py",
+                 label + f"-{kind}", "--require-pass"], test_env)
+        run([sys.executable, "-B", scripts + "server-ir.py",
              label + "-server-ir", str(manifest)], test_env)
         run([sys.executable, "-B", scripts + "owned-debug-regressions.py",
              label + "-debug", str(manifest)], test_env)
@@ -290,7 +290,8 @@ def bootstrap(args: argparse.Namespace) -> None:
             f"build/toolchain/results/{label}-application/status.json",
             f"build/toolchain/results/{label}-server-ir/status.json",
             f"build/toolchain/results/{label}-parser/status.json",
-            *[f"build/toolchain/results/{label}-h{n}/status.json" for n in (78, 12, 15, 16)],
+            *[f"build/toolchain/results/{label}-{kind}/status.json"
+              for kind in ("suspension-lifetime", "argument-lifetime", "aggregate-lifetime", "field-store")],
             f"build/toolchain/results/{label}-debug/status.json",
             f"build/toolchain/results/{label}-captures/status.json",
             f"build/toolchain/results/{label}-float-format/status.json",

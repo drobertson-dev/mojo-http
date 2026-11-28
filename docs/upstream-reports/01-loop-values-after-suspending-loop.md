@@ -89,7 +89,7 @@ with a FileCheck regression in `lower-async-functions.mlir`, is part of a
 patch series under which the repro prints 5005 / 50 / 36 (tested with the
 whole series, not this patch alone, on base revision 4685fc8 and rebased onto
 `mojo/v1.2.0`, 527d069ee1):
-`<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0005-store-all-spilled-results.patch`.
+`https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0005-store-all-spilled-results.patch`.
 
 Workaround: leave such loops with a `return` from inside the loop, or keep at
 most one loop-modified value live after the loop.

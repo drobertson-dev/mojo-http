@@ -1,9 +1,9 @@
-# Adapted from mojo-http 4506f1fe11518c52f2bb06a46d8944b349491e6d,
-# tools/lifetime_scan.py; see licenses/mojo-http.txt. Adds strict CLI/JSON output.
+# The stack-slot lifetime scanner, with strict CLI/JSON output
+# (its plain form is toolchain/probes/aggregate-lifetimes/upstream_lifetime_scan.py).
 # The analysis follows direct GEP/cast aliases, not arbitrary memory, integer,
 # phi/select or interprocedural address flows. Zero findings is a regression
 # guard, not a proof of all lifetimes.
-"""List loads, stores and calls on a stack slot after its lifetime ended (C17).
+"""List loads, stores and calls on a stack slot after its lifetime ended.
 
 Mojo 1.2 can emit `llvm.lifetime.end` for a local's alloca while the local
 is still used (probe p20: a field store after a `mut self` call), and LLVM

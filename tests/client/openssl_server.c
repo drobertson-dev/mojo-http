@@ -1,7 +1,6 @@
-/* From mojo-native-http 820e37f (tests/outbound/openssl_server.c, Apache
- * License 2.0): the wire harness's OpenSSL server (tests/client/outbound_check.py
- * --openssl-server), unchanged below. MODE "update" asks for a KeyUpdate
- * before each response; "chacha" allows only ChaCha20-Poly1305. */
+/* The wire harness's OpenSSL server (tests/client/outbound_check.py
+ * --openssl-server). MODE "update" asks for a KeyUpdate before each
+ * response; "chacha" allows only ChaCha20-Poly1305. */
 /* Independent libssl fixture; the Mojo client links only AWS-LC libcrypto. */
 #include <openssl/ssl.h>
 #include <openssl/err.h>

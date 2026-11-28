@@ -1,5 +1,5 @@
 # App- and router-wide dependencies (mojo_http/api/api.mojo: `Api.depends`,
-# `ApiRouter`, `Api.include`; handoff 63 and the board's N2): FastAPI's
+# `ApiRouter`, `Api.include`): FastAPI's
 # `dependencies=` on the app, a router and an inclusion. They run before a
 # route's own, app's, include's, router's, then the route's fields; a value
 # shared with the route resolves once; an app dependency that refuses stops

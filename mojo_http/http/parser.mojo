@@ -798,8 +798,7 @@ comptime _FORBIDDEN_TRAILERS: List[StaticString] = [
     "authorization", "proxy-authorization", "content-encoding", "content-type", "content-range",
 ]
 """Fields that may not be trailers (RFC 9110 6.5.1: framing, routing,
-control, authentication and content fields), as mojo-native-http refuses
-them."""
+control, authentication and content fields)."""
 
 
 def _forbidden_trailer(name: List[UInt8]) -> Bool:

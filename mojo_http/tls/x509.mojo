@@ -14,8 +14,8 @@ What the application sees of it is read here too
 The trust store is a PEM file of roots, which replaces the defaults, or
 the system's: /etc/ssl/cert.pem on macOS (not the Keychain); on Linux the
 first readable of the distributions' bundles, else AWS-LC's default paths
-(mojo-native-http's profile, its docs/OUTBOUND.md). A server's client
-roots are PEM text (`TrustStore(pem=)`). No AIA fetching or revocation."""
+(docs/OUTBOUND.md). A server's client roots are PEM text
+(`TrustStore(pem=)`). No AIA fetching or revocation."""
 
 from std.ffi import c_int, external_call
 from std.os.path import exists

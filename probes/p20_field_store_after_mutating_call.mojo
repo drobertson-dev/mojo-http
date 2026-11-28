@@ -12,10 +12,10 @@
 # field store avoids it, and so does a `sub` that only reads a u16 (then
 # it is inlined differently).
 #
-# Found by the http-mojo lab on 2026-10-26 (its HelloRetryRequest check
-# compared no extensions at all at -O3); this is its reproducer made
-# stdlib-only. Present on Mojo 1.2.0 and on the lab's 20-patch candidate.
-# toolchain/checks/lifetime_scan.py lists such accesses in a program's IR (C17).
+# Found on 2026-10-26 (a HelloRetryRequest check compared no extensions at
+# all at -O3); this is that reproducer made stdlib-only. Present on Mojo
+# 1.2.0.
+# toolchain/checks/lifetime_scan.py lists such accesses in a program's IR.
 struct Reader(ImplicitlyCopyable, TrivialRegisterPassable):
     var base: Int
     var pos: Int

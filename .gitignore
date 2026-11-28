@@ -20,9 +20,6 @@ __pycache__/
 # Local editor/agent configuration
 .claude/
 
-# Notes for the companion project, passed along by hand (not published)
-/handoffs/
-
 # The launcher package (python/), installed editable
 *.egg-info/
 /python/build/

@@ -6,7 +6,7 @@
 # value through a ui8 pointer. With an Int result it lowers and runs.
 # (Originally reported against the runtime's first Channel.recv as a
 # "does not dominate" error in List.append; this standalone reduction hits the
-# frame-store failure first.) Correct on the compiler-lab M2 candidate.
+# frame-store failure first.) Correct on this project's toolchain.
 from _common import Slot, _addr
 from std.builtin._coroutine import AnyCoroutine, _suspend_async, _coro_resume_fn
 from std.memory import alloc, dealloc, Layout

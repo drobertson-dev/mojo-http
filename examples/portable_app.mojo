@@ -1,12 +1,10 @@
 # A portable application (docs/APP-CONTRACT.md): it imports only the
-# `http_app` facade, so the same file is meant to run on mojo-http (release
-# Mojo) and on mojo-native-http (its patched compiler), each with
-# its own `http_app`. Routing, a buffered endpoint, an async streamed
-# response that sleeps through the request's Context, and an upload of any
-# size read as it arrives.
+# `http_app` facade, none of the server's internals (`mojo_http`). Routing,
+# a buffered endpoint, an async streamed response that sleeps through the
+# request's Context, and an upload of any size read as it arrives.
 #
-# Build with the command in the current repository README, then run the
-# portable_app executable with an optional port argument (default 8080).
+# Build with the command in the README, then run the portable_app
+# executable with an optional port argument (default 8080).
 #
 #   curl http://127.0.0.1:8080/users/7
 #   curl -N http://127.0.0.1:8080/ticks

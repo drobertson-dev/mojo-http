@@ -8,7 +8,7 @@
 # "'pop.union.bitcast' op operand #0 must be pointer to a parameterized
 # union type". Bounds-checked List indexing hits it through check_bounds'
 # `Optional[SourceLocation]` argument (c06). Stdlib AsyncRT only. Builds and
-# prints 3 on the http-mojo lab's patched compilers.
+# prints 3 on this project's toolchain.
 # Report draft: docs/upstream-reports/04-optional-before-first-await-crashes.md
 from std.runtime._asyncrt import _run, create_task
 

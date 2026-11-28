@@ -261,7 +261,7 @@ INPUT_CASES = [
 # The inputs suite's deliberate differences.
 def _inputs_document(want):
     """An empty pattern is a pattern: `pattern=""` is documented, as
-    Pydantic documents `Field(pattern="")` (handoff 60)."""
+    Pydantic documents `Field(pattern="")`."""
     for p in want["json"]["paths"]["/codes"]["get"]["parameters"]:
         if p["name"] == "anything":
             p["schema"]["pattern"] = ""
@@ -409,8 +409,8 @@ AUTH_CASES = [
 
 
 def _auth_document(want):
-    """The document's security, as handoffs 51-52 settle it: required
-    schemes ANDed in one requirement, optional ones each beside them."""
+    """The document's security: required schemes ANDed in one requirement,
+    optional ones each beside them."""
     paths = want["json"]["paths"]
     paths["/keys"]["get"]["security"] = [{"APIKeyHeader": []}, {"APIKeyHeader": [], "APIKeyQuery": []}]
     paths["/both"]["get"]["security"] = [{"OAuth2PasswordBearer": [], "APIKeyHeader": []}]
@@ -482,7 +482,7 @@ for _name, _path, _headers in OVERRIDE_REQUESTS:
     OVERRIDE_CASES += [(_name, "GET", _path, _headers, None), (_name + ", log", "GET", "/log", {}, None)]
 OVERRIDE_CASES += [("a replacement with a body, where the original has none", "POST", "/posted", JSON, '{"name": "n"}')]
 
-# The overrides suite's deliberate differences (handoff 59's response).
+# The overrides suite's deliberate differences.
 DIFFERENT_OVERRIDES = {
     "a replacement with a cleanup, at both spellings of request scope, log": (
         {"json": {"log": ["fake:setup", "handler", "fake:exit ok"]}},

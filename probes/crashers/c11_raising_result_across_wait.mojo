@@ -5,7 +5,7 @@
 # suspension or after one. A raising call has two results, its error flag
 # and its value; the release's async lowering spills only the first into the
 # value's frame slot (a Bool stored through an index pointer).
-# mojo-native-http's patch 0005 (store-all-spilled-results) stores each
+# The toolchain's patch 0005 (store-all-spilled-results) stores each
 # surviving result in its own slot. Workarounds: get the value from a
 # non-raising helper, or after the last suspension. Binding it in a `try`
 # that re-raises builds, but loses a field in other shapes (probes/p22).

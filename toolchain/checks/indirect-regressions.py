@@ -17,8 +17,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-# Astra's async runtime and its tests, frozen: what these reproducers import.
-ASTRA = ROOT / 'toolchain/fixtures/astra'
+# The frozen server corpus's async runtime and its tests: what these reproducers import.
+CORPUS = ROOT / 'toolchain/fixtures/server-corpus'
 sys.path.insert(0, str(ROOT / 'toolchain/checks'))
 from sanitizer_runtime import configure, link_flags
 
@@ -40,7 +40,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 record = {'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
           'platform': platform.platform(), 'quick': a.quick, 'cases': [],
-          'runtime_inputs': {str(p.relative_to(ROOT)): sha(p) for p in sorted((ASTRA/'runtime').glob('*.mojo'))}}
+          'runtime_inputs': {str(p.relative_to(ROOT)): sha(p) for p in sorted((CORPUS/'runtime').glob('*.mojo'))}}
 if a.manifest:
     manifest = a.manifest.resolve(strict=True)
     record.update(manifest=str(manifest), manifest_sha256=sha(manifest))
@@ -67,7 +67,7 @@ def run(source, label, level=3, asan=False, rejection=None, arguments=None):
     (out / path.name).write_bytes(path.read_bytes())
     binary = work / label
     command = [*compiler, 'build', '-O', str(level), '--num-threads', '2',
-               '--Werror', '-I', str(ASTRA), str(path), '-o', str(binary)]
+               '--Werror', '-I', str(CORPUS), str(path), '-o', str(binary)]
     environment = env.copy()
     if asan:
         runtime = configure(ROOT, environment)
@@ -117,7 +117,7 @@ if not a.quick:
         [[str(n), 'immediate'] for n in (1000000, 4000000)])
 if a.manifest:
     assert sha(manifest) == record['manifest_sha256'], 'manifest changed during validation'
-assert record['runtime_inputs'] == {str(p.relative_to(ROOT)): sha(p) for p in sorted((ASTRA/'runtime').glob('*.mojo'))}, 'runtime inputs changed'
+assert record['runtime_inputs'] == {str(p.relative_to(ROOT)): sha(p) for p in sorted((CORPUS/'runtime').glob('*.mojo'))}, 'runtime inputs changed'
 record['passed'] = all(row['passed'] for row in record['cases'])
 save()
 raise SystemExit(not record['passed'])

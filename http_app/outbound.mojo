@@ -1,5 +1,4 @@
-"""Outbound HTTP from a request's handler (mojo-native-http's
-`http_app.outbound`, with handoff 55's arguments):
+"""Outbound HTTP from a request's handler:
 
     var client = Client(self.req.context(), ClientTlsConfig())
     var request = OutboundRequest("http://127.0.0.1:9000/items")

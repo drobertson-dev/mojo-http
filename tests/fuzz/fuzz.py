@@ -818,16 +818,16 @@ def fuzz_response(oracle, rng, n, seed):
                 f.known["a version other than HTTP/1.0 or 1.1: h11 takes any HTTP/x.y; this client refuses it"] += 1
                 continue
             if ours["why"] == "invalid Content-Length" and re.search(rb"(?im)^content-length:.*(,|\r?\n(?:.*\r?\n)*?content-length:)", heads):
-                f.known["a repeated Content-Length (\"5, 5\", or the field twice): h11 takes it; this client refuses it, as mojo-native-http does (RFC 9110 8.6 allows either)"] += 1
+                f.known["a repeated Content-Length (\"5, 5\", or the field twice): h11 takes it; this client refuses it (RFC 9110 8.6 allows either)"] += 1
                 continue
             if ours["why"] == "framing fields on a response that has no body":
-                f.known["Content-Length or Transfer-Encoding on a 1xx or 204: h11 ignores them; this client refuses the response, as mojo-native-http does (RFC 9110 8.6 and 6.1: a server must not send them)"] += 1
+                f.known["Content-Length or Transfer-Encoding on a 1xx or 204: h11 ignores them; this client refuses the response (RFC 9110 8.6 and 6.1: a server must not send them)"] += 1
                 continue
             if ours["why"].startswith("a bare LF") and re.search(rb"(?<!\r)\n", heads):
-                f.known["a bare LF ending a head line: h11 takes it; this client refuses it, as mojo-native-http does (RFC 9112 2.2 allows either)"] += 1
+                f.known["a bare LF ending a head line: h11 takes it; this client refuses it (RFC 9112 2.2 allows either)"] += 1
                 continue
             if ours["why"] == "malformed chunked body" and _forbidden_trailer(data):
-                f.known["a framing, routing, control, auth or content field as a trailer: h11 takes it; this client refuses it, as mojo-native-http does (RFC 9110 6.5.1)"] += 1
+                f.known["a framing, routing, control, auth or content field as a trailer: h11 takes it; this client refuses it (RFC 9110 6.5.1)"] += 1
                 continue
             if ours["why"] == "both Transfer-Encoding and Content-Length":
                 f.known["both Transfer-Encoding and Content-Length: h11 lets Transfer-Encoding win; this client refuses them (RFC 9112 6.1: ought to be an error, a smuggling sign)"] += 1

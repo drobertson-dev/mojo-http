@@ -102,7 +102,7 @@ partiallyLoweredHotInvoke->getResult(0))` after the results are retrieved,
 with a FileCheck line requiring the `pop.aligned_free`. Built with the patch
 series that contains it (base revision 4685fc8, and rebased onto
 `mojo/v1.2.0`, 527d069ee1), the repro shows no growth for either variant:
-`<mojo-native-http repo URL>/compiler-lab/patches/mojo-1.2/0004-reclaim-hot-child-frame.patch`.
+`https://github.com/drobertson-dev/mojo-http/blob/main/toolchain/patches/mojo-1.2/0004-reclaim-hot-child-frame.patch`.
 Note that code which works around the leak by freeing the child frame itself
 then double-frees.
 
