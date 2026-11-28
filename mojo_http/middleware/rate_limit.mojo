@@ -149,24 +149,24 @@ struct RateLimit(Copyable, Middleware):
         var idle = -1
         for _ in range(_PROBES):
             var i = 1 + 2 * at
-            var has = table[i].load[ordering=Ordering.ACQUIRE]()
+            var has = table[unsafe_offset=i].load[ordering=Ordering.ACQUIRE]()
             if has == want:
                 return i
             if has == 0:
                 var empty = 0
-                if table[i].compare_exchange[
+                if table[unsafe_offset=i].compare_exchange[
                     success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
                 ](empty, want) or empty == want:
                     return i
-            elif idle < 0 and table[i + 1].load[ordering=Ordering.ACQUIRE]() <= now:
+            elif idle < 0 and table[unsafe_offset=i + 1].load[ordering=Ordering.ACQUIRE]() <= now:
                 idle = i
             at = at + 1 if at + 1 < self._slots else 0
         if idle >= 0:
             # Another client's, whose allowance is whole: it loses nothing
             # by being forgotten, and what it left reads as "now".
-            var other = table[idle].load[ordering=Ordering.ACQUIRE]()
-            if other != want and table[idle + 1].load[ordering=Ordering.ACQUIRE]() <= now:
-                if not table[idle].compare_exchange[
+            var other = table[unsafe_offset=idle].load[ordering=Ordering.ACQUIRE]()
+            if other != want and table[unsafe_offset=idle + 1].load[ordering=Ordering.ACQUIRE]() <= now:
+                if not table[unsafe_offset=idle].compare_exchange[
                     success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
                 ](other, want) and other != want:
                     return -1
@@ -183,7 +183,7 @@ struct RateLimit(Copyable, Middleware):
         if i < 0:
             return True  # no room to count this client: let through
         var table = _Words(unsafe_from_address=self._table)
-        var whole = table[i + 1].load[ordering=Ordering.ACQUIRE]()
+        var whole = table[unsafe_offset=i + 1].load[ordering=Ordering.ACQUIRE]()
         while True:
             var base = max(whole, now)
             if base - now > self._tolerance:
@@ -199,7 +199,7 @@ struct RateLimit(Copyable, Middleware):
                 res.text("{\"detail\":\"Too Many Requests\"}")
                 return False
             var next = base + self._interval
-            if table[i + 1].compare_exchange[
+            if table[unsafe_offset=i + 1].compare_exchange[
                 success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
             ](whole, next):
                 if self._fields:

@@ -514,7 +514,7 @@ struct GrpcCall:
         self._len = n
         self._watch = _watch_start(req, res, self._deadline, 0)
 
-    def __del__(deinit self):
+    def __deinit__(deinit self):
         _watch_stop(self._watch)
 
     def ok(self) -> Bool:
@@ -681,7 +681,7 @@ struct GrpcStream(Movable):
         var st = _StatePtr(unsafe_from_address=self._st)
         st[].watch = _watch_start(req, res, st[].deadline, self._st)
 
-    def __del__(deinit self):
+    def __deinit__(deinit self):
         if self._st != 0:
             var p = _StatePtr(unsafe_from_address=self._st)
             _watch_stop(p[].watch)

@@ -110,7 +110,7 @@ struct RequestId(Copyable, Middleware):
             var word = _mix(self._state)
             for _ in range(16):
                 var digit = UInt8(word & 15)
-                p[at] = digit + UInt8(48 if digit < 10 else 87)
+                p[unsafe_offset=at] = digit + UInt8(48 if digit < 10 else 87)
                 word >>= 4
                 at += 1
         req._note(_SLOT, slot, 0)

@@ -2344,7 +2344,6 @@ def h2_stream_send(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
     they queue behind it."""
     var sc = _conn(ca)
     var h = _h2(sc[].h2)
-    var ex = exec_at(h[].ex)
     if resumed:
         var w = io_wake_check(h[].ex)
         if w != 0:

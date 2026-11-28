@@ -115,7 +115,7 @@ comptime _HOST = 4
 @always_inline
 def byte_class(c: UInt8) -> Int:
     """The classes of byte `c` (`_CLASS`)."""
-    return Int(_byte(Int(_CLASS.unsafe_ptr()), Int(c))) - 48
+    return Int(_byte(Int(_CLASS.ptr()), Int(c))) - 48
 
 
 @always_inline
@@ -403,7 +403,7 @@ def _run_end(p: Int, i: Int, end: Int, cls: Int) -> Int:
     sake: the head's parser has more values alive than the processor has registers,
     and a loop written inside it kept its counter in memory, read and written again
     for every byte (13 instructions a byte of a field's name on x86-64; here, 6)."""
-    var table = Int(_CLASS.unsafe_ptr())
+    var table = Int(_CLASS.ptr())
     var k = i
     # The table's characters are "0" plus the class bits, and "0" has none of them.
     while k < end and (Int(_byte(table, Int(_byte(p, k)))) & cls) != 0:

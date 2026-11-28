@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A build prints no warnings from the library.** A program built
+  against the packages printed one from inside them, for an unused
+  variable in the HTTP/2 server; a build from source printed that and
+  twenty more (first assignments that were never read, and spellings the
+  standard library has deprecated). The client's redirect step no longer
+  copies the request's URL only to overwrite the copy.
+
 ## 0.0.4 (2026-11-27)
 
 The first release built by the project's own toolchain (Mojo 1.2 with its

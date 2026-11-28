@@ -121,8 +121,8 @@ def supervise(n: Int) raises:
     _ = external_call["pthread_sigmask", c_int](_SIG_BLOCK, set.unsafe_ptr(), Int(old.unsafe_ptr()))
 
     var pids = List[Int]()
+    # The read end of each child's pipe; -1 once it has said it's serving.
     var ready_fds = List[Int]()
-    """The read end of each child's pipe; -1 once it has said it's serving."""
     for _ in range(n):
         var child = _spawn(path, argv_addr, old)
         pids.append(child[0])

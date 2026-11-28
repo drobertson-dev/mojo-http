@@ -100,6 +100,7 @@ from .protocol import (
     Header,
     Request,
     Response,
+    URL,
     encode_request,
     parse_response_head,
     resolve_location,
@@ -1462,7 +1463,7 @@ def _hop_next(pool: Int, hop: Int, call: Int) -> Int:
     var where = _location(response)
     if where.byte_length() == 0:
         return 0
-    var next = h[].request.url
+    var next: URL
     try:
         next = resolve_location(h[].request.url, where)
     except:

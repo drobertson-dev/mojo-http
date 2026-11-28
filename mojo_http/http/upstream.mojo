@@ -1982,7 +1982,7 @@ struct Upstream(ImplicitlyCopyable):
         a response passed on as it came broke off)."""
         var shared = self._shared
         var mode = _mode(shared, req)
-        var status = 0
+        var status: Int
         if mode == _M_WHOLE:
             var got = __await req.read_body()
             var call = _call_new(shared, req, got, deadline_ns)
@@ -2258,7 +2258,7 @@ struct Upstreams(ImplicitlyCopyable, Sized):
         var group = self._group
         var first = _pick(group)
         var mode = _mode(first, req)
-        var status = 0
+        var status: Int
         if mode == _M_WHOLE:
             var got = __await req.read_body()
             var plan = _plan_new(group, got, deadline_ns, first)

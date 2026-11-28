@@ -1268,7 +1268,7 @@ struct QuicConn(Movable):
     def find_stream(self, id: Int) -> Int:
         var ids = self.stream_ids.unsafe_ptr()
         for i in range(len(self.stream_ids)):
-            if ids[i] == id:
+            if ids[unsafe_offset=i] == id:
                 return i
         return -1
 

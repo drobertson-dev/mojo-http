@@ -1694,7 +1694,7 @@ def tls_export(state: Int, label: StringSpan, context: Int, context_len: Int, ds
     var empty = Int(buf.unsafe_ptr())
     var ctx = empty + MAX_HASH
     var secret = ctx + MAX_HASH
-    var ok = False
+    var ok: Bool
     try:
         var h0 = HashState(s.digest)
         var h1 = HashState(s.digest)

@@ -456,7 +456,7 @@ def _closed(w: _WsPtr, at: Int, n: Int) -> Int:
         code = (Int(p[unsafe_offset=0]) << 8) | Int(p[unsafe_offset=1])
         if not close_code_ok(code) or not utf8_valid(at + 2, n - 2):
             return _fail(w, 1002 if not close_code_ok(code) else 1007, ERR_MALFORMED)
-        w[].close_reason = String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p + 2, length=n - 2)))
+        w[].close_reason = String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(2), length=n - 2)))
     w[].close_code = code
     w[].end_code = code
     _queue_close(w, code if n >= 2 else 0, "")
