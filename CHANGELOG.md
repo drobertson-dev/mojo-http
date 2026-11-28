@@ -30,7 +30,9 @@ awaited without a task of their own.
     with a shared libpython); a launcher that says so on a CPU without
     x86-64-v3 instead of letting the server stop on an instruction; the
     wheel's check now installs and runs it on CPython 3.12 and 3.13 as
-    well as 3.14 and 3.14t.
+    well as 3.14 and 3.14t, each of them uv's own (left to choose, uv
+    took the Python on the path, which on a runner was Pixi's, and the
+    check then rightly failed: the server had loaded Pixi's libraries).
   - **`.github/workflows/release.yml`**, by hand only: builds and checks
     the wheel on a runner, keeps it as an artifact, and with
     `publish=true` from a tag uploads it to PyPI by trusted publishing

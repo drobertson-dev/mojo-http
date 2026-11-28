@@ -30,7 +30,9 @@ else
 fi
 for python in 3.12 3.13 3.14 3.14t; do
     venv=$CHECK/venv-$python
-    "$UV" venv -q --python "$python" "$venv"
+    # uv's own CPython, downloaded if it has none: left to choose, uv takes a
+    # python on the path first, and under `pixi run` that is Pixi's.
+    UV_PYTHON_PREFERENCE=only-managed "$UV" venv -q --python "$python" "$venv"
     "$UV" pip install -q --python "$venv/bin/python" "$WHEEL"
     case $python in
         *t) mode="--worker-mode thread --workers 2" ;;
