@@ -49,13 +49,17 @@ To know, a request `stat`s the file as named (symlinks followed) and
 compares its inode, size and modification time (to the nanosecond) with
 the cached copy's, one more `stat` for a twin. On Linux, each worker also
 watches (inotify) every directory a cached file's path goes through, up to
-`/`, and skips those `stat`s while nothing has happened in any of them:
-one read of the watch, which finds no event, instead. That is exact, not a
-delay: a file replaced before a client sent its request has its event
-queued before the request can be read. Not watched, so `stat`ed for every
-request: network and FUSE filesystems (another machine can change them
-unseen), or everything once a watch is refused (`max_user_instances`,
-`max_user_watches`, past 1024 directories). A file changed through a
+`/`, and each cached file itself, and skips those `stat`s while nothing
+has happened to any of them: one read of the watch, which finds no event,
+instead. That is exact, not a delay: a file replaced before a client sent
+its request has its event queued before the request can be read. The
+file's own watch is for what its directories' can't hear: a change made
+through another hard link, wherever that link is and whenever it was made.
+Not watched, so `stat`ed for every request: network and FUSE filesystems
+(another machine can change them unseen), a file whose own watch is
+refused (`max_user_watches`), or everything once a directory's is
+(`max_user_instances`, `max_user_watches`, past 1024 directories). A file
+changed through a
 shared writable `mmap` makes no event (nor, until the kernel writes it
 back, a new modification time). Against these, a miss pays the `realpath`
 (a `stat` per path segment) and the open. `cache_bytes=0` keeps no file's
@@ -91,8 +95,10 @@ from mojo_http.platform.fs import (
     IN_SELF,
     WATCH_EVENT_HEADER,
     watch_dir,
+    watch_file,
     watch_open,
     watch_read,
+    watch_remove,
     watchable,
 )
 
@@ -296,12 +302,18 @@ struct _Rep(Copyable, Movable):
     var checked: Int
     """The cache's `gen` when this was last found to match the disk (its
     file, or that there's none: a twin); -1 if never."""
+    var wd: Int
+    """The watch on the file itself, which hears what its directories'
+    can't: a change made through another hard link. -1 if there's none (no
+    file, no watch, or this one refused); the file is then checked with
+    `stat` for every request."""
 
     def __init__(out self, var path: String):
         self.path = path^
         self.info = FileInfo.empty()
         self.block = 0
         self.checked = -1
+        self.wd = -1
 
 
 struct _Cache(Movable):
@@ -320,8 +332,9 @@ struct _Cache(Movable):
     var owner: Int
     var watch: Int
     """The inotify instance watching every directory a cached file's path
-    goes through (`dirs`); -1 if none (not Linux, a network filesystem, or
-    a watch refused): then every request checks with `stat`."""
+    goes through (`dirs`) and each cached file itself (`_Rep.wd`); -1 if
+    none (not Linux, a network filesystem, or a directory's watch refused):
+    then every request checks with `stat`."""
     var dirs: List[String]
     var wds: List[Int]
     """Each directory's watch descriptor."""
@@ -368,21 +381,25 @@ struct _Cache(Movable):
         self.wds.clear()
         self.only.clear()
 
-    def _matters(self, wd: Int, name: Int, name_len: Int) -> Bool:
-        """An event on entry `name` of the directory watched as `wd` could
-        change what a cached path names."""
+    def _dir(self, wd: Int) -> Int:
+        """Which of `dirs` is watched as `wd`; -1 if none is."""
         for k in range(len(self.wds)):
             if self.wds[k] == wd:
-                var want = self.only[k].byte_length()
-                if want == 0:
-                    return True
-                # The name is NUL-padded to name_len.
-                var n = 0
-                var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
-                while n < name_len and p[unsafe_offset=n] != 0:
-                    n += 1
-                return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
-        return False  # a directory no longer on any cached path
+                return k
+        return -1
+
+    def _matters(self, k: Int, name: Int, name_len: Int) -> Bool:
+        """An event on entry `name` of directory `k` could change what a
+        cached path names."""
+        var want = self.only[k].byte_length()
+        if want == 0:
+            return True
+        # The name is NUL-padded to name_len.
+        var n = 0
+        var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
+        while n < name_len and p[unsafe_offset=n] != 0:
+            n += 1
+        return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
 
     def sync(mut self, reap: Int) -> Int:
         """The generation a check made now belongs to, or -1 (no watch:
@@ -390,8 +407,9 @@ struct _Cache(Movable):
         since that many reaps, another read can't find anything sent before the
         request, so a turn's many requests make one system call, not one each.
         Anything that matters since the last call (a
-        change in a directory at or under the root, or to the entry on the
-        way to it in one above) starts a new one; if a watched directory
+        change in a directory at or under the root, to the entry on the
+        way to it in one above, or to a cached file itself by whatever
+        name) starts a new one; if a watched directory
         itself went (moved, deleted), every directory is watched again
         first, by path: a new one there is then watched itself. Exact, not
         a debounce: a file replaced before a client sent its request has
@@ -417,14 +435,18 @@ struct _Cache(Movable):
                 if (mask & IN_Q_OVERFLOW) != 0:
                     changed = True
                     rewatch = True
-                elif (mask & IN_SELF) != 0:
-                    for k in range(len(self.wds)):
-                        if self.wds[k] == wd:
-                            changed = True
-                            rewatch = True
-                            break
-                elif self._matters(wd, buf + at + WATCH_EVENT_HEADER, name_len):
-                    changed = True
+                else:
+                    var k = self._dir(wd)
+                    if k < 0:
+                        # A cached file's own watch (or one let go since):
+                        # it was written, truncated or touched, or a link
+                        # to it made or removed.
+                        changed = True
+                    elif (mask & IN_SELF) != 0:
+                        changed = True
+                        rewatch = True
+                    elif self._matters(k, buf + at + WATCH_EVENT_HEADER, name_len):
+                        changed = True
                 at += WATCH_EVENT_HEADER + name_len
         if changed:
             self.gen += 1
@@ -509,9 +531,25 @@ struct _Cache(Movable):
         self.reps.append(_Rep(String()))
         return len(self.keys) - 1
 
+    def unwatch(mut self, r: Int):
+        """Let go of the watch on representation `r`'s file, unless another
+        representation is of the same file (two names for it under the
+        root: the kernel keeps one watch a file, which serves both)."""
+        var wd = self.reps[r].wd
+        if wd < 0:
+            return
+        self.reps[r].wd = -1
+        if self.watch < 0:
+            return
+        for k in range(len(self.reps)):
+            if self.reps[k].wd == wd:
+                return
+        watch_remove(self.watch, wd)
+
     def drop(mut self, r: Int):
         """Let go of a representation's block (requests and streams sending
-        from it keep their own references)."""
+        from it keep their own references) and of its file's watch."""
+        self.unwatch(r)
         var b = self.reps[r].block
         if b == 0:
             return
@@ -522,6 +560,11 @@ struct _Cache(Movable):
 
     def clear(mut self):
         for r in range(len(self.reps)):
+            # Every watch goes, so none is looked for among the others: one
+            # that two share is let go by the first.
+            if self.reps[r].wd >= 0 and self.watch >= 0:
+                watch_remove(self.watch, self.reps[r].wd)
+            self.reps[r].wd = -1
             self.drop(r)
         self.keys.clear()
         self.reps.clear()
@@ -531,7 +574,10 @@ struct _Cache(Movable):
     def load(mut self, r: Int, canonical: StringSpan, type: StaticString, coding: Int) -> Bool:
         """Open the file and make representation `r`'s block: its bytes if
         they fit, else its canonical path. Its directories are watched
-        first, so a change while it's read is heard."""
+        first, then the file itself, before it's looked at: a change while
+        it's read is heard, by whatever name it's made. (Should the path
+        name another file by the time it's watched, that replacement is
+        an event already waiting in its directory's watch.)"""
         var named = self.reps[r].path.copy()
         self.watch_path(named)
         if canonical != named:
@@ -539,9 +585,13 @@ struct _Cache(Movable):
         var fd = open_read(canonical)
         if fd < 0:
             return False
+        self.unwatch(r)
+        if self.watch >= 0:
+            self.reps[r].wd = watch_file(self.watch, canonical)
         var info = FileInfo.empty()
         if not file_info(fd, info) or info.kind != S_IFREG:
             close_file(fd)
+            self.unwatch(r)
             return False
         var keep = info.size <= self.file_max and self.used + info.size <= self.budget
         var b = 0
@@ -600,7 +650,7 @@ struct _Cache(Movable):
         """Whether entry `i`'s .br (.gz) twin is there, its block current
         (known without a `stat` if checked in generation `gen`)."""
         var r = 3 * i + coding
-        if gen >= 0 and self.reps[r].checked == gen:
+        if gen >= 0 and self.reps[r].checked == gen and (self.reps[r].block == 0 or self.reps[r].wd >= 0):
             return self.reps[r].block != 0
         self.reps[r].checked = gen
         var info = FileInfo.empty()
@@ -639,8 +689,8 @@ struct _Cache(Movable):
         if i >= 0:
             var r = 3 * i
             # Checked in this generation: nothing has happened along its
-            # path since, so it still matches the disk.
-            if not (gen >= 0 and self.reps[r].checked == gen and self.reps[r].block != 0):
+            # path or to the file itself since, so it still matches the disk.
+            if not (gen >= 0 and self.reps[r].checked == gen and self.reps[r].block != 0 and self.reps[r].wd >= 0):
                 var info = FileInfo.empty()
                 if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
                     self.drop(r)

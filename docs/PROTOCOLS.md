@@ -1216,13 +1216,16 @@ passes everything else to the wrapped application.
   file put back with its old modification time is served on that very
   response. On Linux each worker also watches (inotify) every directory a
   cached file's path goes through, up to `/` (above the root, only the
-  entry on the way down counts), and skips those `stat`s while no event has
-  come: a hit then costs one read of the watch that finds none. That is
-  exact rather than a delay, since a file replaced before the client sent
-  its request has its event queued before the request is read. Network and
-  FUSE filesystems aren't watched (a change made elsewhere makes no event),
-  nor is anything once a watch is refused; then a hit costs the `stat`,
-  one more for a twin. A miss costs the `realpath` and the read. Requests and HTTP/2 streams hold references to
+  entry on the way down counts), and each cached file itself, and skips
+  those `stat`s while no event has come: a hit then costs one read of the
+  watch that finds none. That is exact rather than a delay, since a file
+  replaced before the client sent its request has its event queued before
+  the request is read. The file's own watch hears what a directory's
+  can't: a change made through another hard link, in any directory, made
+  before or after the file was first served. Network and FUSE filesystems
+  aren't watched (a change made elsewhere makes no event), nor is a file
+  whose own watch is refused, nor anything once a directory's is; then a
+  hit costs the `stat`, one more for a twin. A miss costs the `realpath` and the read. Requests and HTTP/2 streams hold references to
   the copy they send, so a replacement never disturbs a response under
   way.
 - **Reading:** a cached copy goes out from where it is: over TLS its records

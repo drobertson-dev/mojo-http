@@ -298,6 +298,41 @@ def watch_dir(fd: Int, path: StringSpan) -> Int:
         return -1
 
 
+comptime _FILE_WATCH_MASK = UInt32(
+    0x2  # IN_MODIFY
+    | 0x4  # IN_ATTRIB
+    | 0x400  # IN_DELETE_SELF
+    | 0x800  # IN_MOVE_SELF
+)
+"""Every change to a file itself, by whatever name: its bytes (written,
+truncated), its attributes, and its links (one made, one removed)."""
+
+
+def watch_file(fd: Int, path: StringSpan) -> Int:
+    """Watch the file at `path` itself (symlinks followed): its inode,
+    under every name it has or is given. A directory's watch hears a file
+    changed by its name there; a write through another hard link, or such a
+    link being made, is heard only here. The watch descriptor events name
+    (the same one for the same file, however often asked), or -1 (not
+    Linux, gone, or `max_user_watches` reached)."""
+    comptime if CompilationTarget.is_linux():
+        var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+        if not _put_cstr(path, Int(z.unsafe_ptr())):
+            return -1
+        var rc = external_call["inotify_add_watch", c_int](c_int(fd), _bytes_at(Int(z.unsafe_ptr())), _FILE_WATCH_MASK)
+        _ = z^
+        return Int(rc)
+    else:
+        return -1
+
+
+def watch_remove(fd: Int, wd: Int):
+    """Let go of the watch `wd` (nothing if the kernel already has: its
+    file was deleted)."""
+    comptime if CompilationTarget.is_linux():
+        _ = external_call["inotify_rm_watch", c_int](c_int(fd), c_int(wd))
+
+
 comptime IN_ISDIR = 0x40000000
 comptime IN_IGNORED = 0x8000
 """The watch is gone (its directory deleted, or unmounted)."""

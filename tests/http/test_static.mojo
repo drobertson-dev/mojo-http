@@ -21,6 +21,8 @@ from mojo_http.runtime import Runtime, now_ns
 
 comptime ROOT = "/tmp/mojo-http-static-test/public"
 comptime OUTSIDE = "/tmp/mojo-http-static-test/outside.txt"
+comptime ELSEWHERE = "/tmp/mojo-http-static-test/elsewhere"
+"""A directory on no served file's path."""
 comptime BIG = 300_000
 
 
@@ -73,13 +75,17 @@ def teardown():
         ROOT + "/sub.old/b.css",
         ROOT + "/sub.old/c.txt",
         ROOT + "/sub.old/c.txt.br",
+        ROOT + "/a.txt.br",
+        ELSEWHERE + "/early",
+        ELSEWHERE + "/late",
+        ELSEWHERE + "/twin",
         OUTSIDE,
     ]:
         try:
             remove(p)
         except:
             pass
-    for d in [ROOT + "/sub", ROOT + "/sub.old", ROOT + "/empty", ROOT, "/tmp/mojo-http-static-test"]:
+    for d in [ROOT + "/sub", ROOT + "/sub.old", ROOT + "/empty", ROOT, ELSEWHERE, "/tmp/mojo-http-static-test"]:
         try:
             rmdir(d)
         except:
@@ -122,6 +128,16 @@ def _rename_z(a: List[UInt8], b: List[UInt8]) -> Int:
 def rename(src: String, dst: String) raises:
     if _rename_z(_cstr(src), _cstr(dst)) != 0:
         raise Error("rename failed: ", src)
+
+
+def _link_z(a: List[UInt8], b: List[UInt8]) -> Int:
+    return Int(external_call["link", c_int](a.unsafe_ptr(), b.unsafe_ptr()))
+
+
+def hard_link(src: String, dst: String) raises:
+    """A second name, `dst`, for the file at `src`."""
+    if _link_z(_cstr(src), _cstr(dst)) != 0:
+        raise Error("link failed: ", src)
 
 
 def _utimens_z(z: List[UInt8], times: List[Int]) -> Int:
@@ -439,6 +455,58 @@ def test_follows_the_disk_along_the_path() raises:
     assert_equal(swapped_again.text(), "new c")
     assert_equal(edited.text(), "newer")
     assert_equal(unmoved.text(), "newer")
+
+
+def follows_another_link(cache_bytes: Int) raises:
+    """A file changed through a hard link in a directory that isn't on its
+    path, which no directory's watch hears of: a link that was there before
+    the file was first served, one made afterwards, and one to a twin.
+    Nothing else happens under the root meanwhile, so nothing else prompts
+    a check."""
+    setup()
+    makedirs(ELSEWHERE)
+    write_file(ROOT + "/a.txt.br", "BR-ONE")
+    hard_link(ROOT + "/a.txt", ELSEWHERE + "/early")
+    var r = Router()
+    r.get("/api", api)
+    var site = Static(r^, ROOT, precompressed=True, cache_bytes=cache_bytes)
+    var server = HttpServer.start(site^, "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var br = "Accept-Encoding: br\r\n"
+    var first = get(p, req("GET", "/a.txt"))
+    var css = get(p, req("GET", "/sub/b.css"))
+    var twin = get(p, req("GET", "/a.txt", br))
+    var again = get(p, req("GET", "/a.txt"))
+    write_file(ELSEWHERE + "/early", "changed by its other name")
+    var early = get(p, req("GET", "/a.txt"))
+    var early_again = get(p, req("GET", "/a.txt"))
+    hard_link(ROOT + "/sub/b.css", ELSEWHERE + "/late")
+    write_file(ELSEWHERE + "/late", "p{margin:0}")
+    var late = get(p, req("GET", "/sub/b.css"))
+    hard_link(ROOT + "/a.txt.br", ELSEWHERE + "/twin")
+    write_file(ELSEWHERE + "/twin", "BR-TWO, longer")
+    var twin_late = get(p, req("GET", "/a.txt", br))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(first.text(), "hello, file")
+    assert_equal(css.text(), "body{}")
+    assert_equal(twin.text(), "BR-ONE")
+    assert_equal(again.text(), "hello, file")
+    assert_equal(early.text(), "changed by its other name")
+    assert_equal(early.field("Content-Length"), "25")
+    assert_equal(early_again.text(), "changed by its other name")
+    assert_equal(late.text(), "p{margin:0}")
+    assert_equal(twin_late.text(), "BR-TWO, longer")
+    assert_equal(twin_late.field("Content-Encoding"), "br")
+
+
+def test_follows_the_disk_through_another_link() raises:
+    follows_another_link(DEFAULT_CACHE_BYTES)
+
+
+def test_follows_the_disk_through_another_link_uncached() raises:
+    follows_another_link(0)
 
 
 def peak_rss() -> Int:

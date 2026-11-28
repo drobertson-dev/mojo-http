@@ -11,6 +11,15 @@
   and `host` to the same rule: such a request is malformed (a stream
   reset over HTTP/2, a 400 over HTTP/3). It costs a request about 95
   instructions (`bench/parse_cost.mojo`).
+- **`Static` hears a file changed through another hard link.** A worker
+  skips its `stat` of a cached file while its directories' watches are
+  quiet, and a directory's watch hears nothing of a write made through a
+  hard link in another directory: the old bytes were served until
+  something else happened under the root. Each cached file is now watched
+  itself as well, so a change by any of its names is heard, whether the
+  link was there before the file was first served or made afterwards. A
+  file whose own watch is refused is checked with `stat` for every
+  request.
 - **A build prints no warnings from the library.** A program built
   against the packages printed one from inside them, for an unused
   variable in the HTTP/2 server; a build from source printed that and
