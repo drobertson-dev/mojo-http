@@ -26,4 +26,4 @@ RUN pixi run mojo build -I /src \
 # After the build, so changing how it's started doesn't rebuild it.
 COPY entrypoint.sh /src/arena/
 EXPOSE 8080 8081 8443
-CMD ["sh", "/src/arena/entrypoint.sh"]
+CMD ["bash", "/src/arena/entrypoint.sh"]

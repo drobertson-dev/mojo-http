@@ -1,6 +1,6 @@
 # mojo-http in HttpArena, locally
 
-[HttpArena](https://github.com/MDA2AV/HttpArena) is an HTTP benchmark with
+[HttpArena](https://github.com/http-arena/HttpArena) is an HTTP benchmark with
 standard workloads ("profiles"), a validation suite, and entries for a few
 hundred servers and frameworks. This directory holds mojo-http's entries
 for running it on our own machines, beside its other entries: `mojo-http`
@@ -25,9 +25,10 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
     (`mojo_http.grpc`), over h2c on 8080 and h2 on 8443;
   - `/static/{file}` serves `/data/static` through `Static`, with
     `precompressed=True`: a file's `.br` or `.gz` twin for a client that
-    takes it. Each worker caches the files in memory and `stat`s the file
-    on every request, so a replaced file is served on the next response
-    (HttpArena's staleness probe).
+    takes it. Each worker caches the files in memory and follows the disk
+    (it watches the directories and the files themselves, and checks a
+    file again when something has happened), so a replaced file is served
+    on the next response (HttpArena's staleness probe).
 
   One program per listener, a worker per CPU.
 - `entrypoint.sh` starts four of them:
@@ -37,7 +38,11 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 
   Each has a worker per CPU, so each worker stays on its own, by default. Only one
-  listener is busy in a profile.
+  listener is busy in a profile. They stand or fall together: when one
+  exits without being asked to, the launcher stops the others and the
+  container ends with a failure
+  (`bash bench/httparena/tools/entrypoint-check.sh` checks that, with a
+  stand-in for the server).
 - `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
   builds the server for the machine it runs on.
 - `meta.json` subscribes to the profiles that pass validation.
@@ -72,7 +77,7 @@ the same way (`aspnet-minimal`, `aspnet-minimal_caddy`,
 ## Running it
 
 ```sh
-git clone --depth 1 https://github.com/MDA2AV/HttpArena.git ~/httparena
+git clone --depth 1 https://github.com/http-arena/HttpArena.git ~/httparena
 sh bench/httparena/prepare.sh ~/httparena                # or: ... ~/httparena <commit>
 cd ~/httparena
 ./scripts/validate.sh mojo-http
@@ -95,14 +100,15 @@ compare with each other, not with HttpArena's leaderboard.
 
 ## Profiles
 
-Every profile HttpArena runs, across the three entries (it dropped its
-streaming gRPC profiles).
+The profiles the three entries subscribe to: all of HttpArena's but its
+held-connection ones (`connections-1m`, `connections-1m-tls`,
+`connections-5m`), which these entries haven't been run on.
 
 `mojo-http`:
 - `baseline`, `pipelined` and `limited-conn` (HTTP/1.1), and `async`
   (`GET /delay/{ms}` over held connections);
-- `latency-1m`, `latency-10k` and `latency-500k-8cpu`: baseline's GET at a
-  fixed offered rate, ranked on the CPU it cost the server (zrk, below);
+- `latency-1m` and `latency-10k`: baseline's GET at a fixed offered rate,
+  ranked on the CPU it cost the server (zrk, below);
 - `json-comp` (gzip from `Compress`) and `json-tls`;
 - `8gbit` (a 10 KB echo over TLS, also at a fixed rate) and `static-tls`
   (HTTP/1.1 over TLS);

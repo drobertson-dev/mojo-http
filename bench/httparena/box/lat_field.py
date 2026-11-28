@@ -1,7 +1,7 @@
 # lat_field.py DIR PROFILE ROUND FW[,FW...]: HttpArena's fixed-rate score for each entry, against the field given
 # (scripts/latency_score.py's formula; the run benchmark.sh kept is found by its p99).
 import math, re, sys, os
-FULL={"latency-1m":950000.0,"latency-10k":9500.0,"latency-500k-8cpu":475000.0,"8gbit":47500.0}
+FULL={"latency-1m":950000.0,"latency-10k":9500.0,"8gbit":47500.0}
 d,p,r,fws=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4].split(",")
 pat=sys.argv[5] if len(sys.argv)>5 else "%s/%s-%s-%s.log"
 rows=[]

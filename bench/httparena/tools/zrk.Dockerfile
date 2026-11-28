@@ -2,7 +2,7 @@
 # the same pinned zrk 2.3.0 release, which publishes x86-64 and AArch64 Linux
 # binaries, each checked against its SHA-256 from the release's SHA256SUMS.txt.
 # HttpArena's own file fetches only the x86-64 one. zrk paces the fixed-rate
-# profiles (8gbit, latency-1m, latency-10k, latency-500k-8cpu).
+# profiles (8gbit, latency-1m, latency-10k).
 #
 #   docker build -t zrk:local -f bench/httparena/tools/zrk.Dockerfile bench/httparena/tools
 FROM ubuntu:24.04 AS build

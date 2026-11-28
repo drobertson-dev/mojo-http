@@ -20,6 +20,12 @@
   link was there before the file was first served or made afterwards. A
   file whose own watch is refused is checked with `stat` for every
   request.
+- **The HttpArena entry:** `latency-500k-8cpu`, which HttpArena has
+  retired, is out of the profiles it subscribes to (the validator refuses
+  an entry that names a profile it doesn't know). Its launcher now stops
+  the container with a failure when one of its four servers exits without
+  being asked to, where it used to wait for the others and return success
+  (`bench/httparena/tools/entrypoint-check.sh` checks it).
 - **A build prints no warnings from the library.** A program built
   against the packages printed one from inside them, for an unused
   variable in the HTTP/2 server; a build from source printed that and
