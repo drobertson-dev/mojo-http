@@ -9,6 +9,7 @@ from .client import (
     ERR_PG_LOST,
     ERR_PG_PROTOCOL,
     SSL_ALLOW,
+    SSL_DEFAULT,
     SSL_DISABLE,
     SSL_PREFER,
     SSL_REQUIRE,

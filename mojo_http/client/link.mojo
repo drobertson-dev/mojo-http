@@ -151,6 +151,27 @@ def link_looked(l: LinkPtr, status: Int) -> Int:
     return LINK_LATE
 
 
+def address_is_local(ip: Int, v6: Ipv6) -> Bool:
+    """Whether an address (as `Link` holds them: `ip` an IPv4 address in
+    host order, or IPV6 and `v6`) is this machine's own: 127.0.0.0/8, ::1,
+    or the first as an IPv4-mapped address. Nobody on a network is between
+    a client and a server there."""
+    if ip != IPV6:
+        return (ip >> 24) == 127
+    if v6.hi != 0:
+        return False
+    return v6.lo == 1 or ((v6.lo >> 32) == 0xFFFF and ((v6.lo >> 24) & 0xFF) == 127)
+
+
+def link_is_local(l: LinkPtr) -> Bool:
+    """Whether the address the link connected to, the last one tried, is
+    this machine's own (`address_is_local`)."""
+    var i = l[].next_addr - 1
+    if i < 0 or i >= len(l[].ips):
+        return False
+    return address_is_local(l[].ips[i], l[].v6s[i])
+
+
 @always_inline
 def link_has_address(l: LinkPtr) -> Bool:
     """Whether an address is left to try."""

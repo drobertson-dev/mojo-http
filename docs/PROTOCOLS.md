@@ -881,11 +881,19 @@ each worker opens its own connections as queries need them, up to
   result dropped. Results past `max_result` (64 MiB) are refused.
 - **Shutdown:** a graceful stop closes each connection once idle; `stop`
   at once; `close()` the calling worker's.
-- **TLS** as libpq's `sslmode`: `prefer` (the default) asks for it
-  (SSLRequest) and goes on in plain text if the server says no; `require`
-  insists, unverified (the chain checked if `sslrootcert` is given);
-  `verify-ca` checks the chain, `verify-full` the chain and the host;
-  `disable` and `allow` don't ask. TLS 1.3 with ALPN `postgresql`,
+- **TLS** as libpq's `sslmode`: `prefer` asks for it (SSLRequest) and
+  goes on in plain text if the server says no; `require` insists,
+  unverified (the chain checked if `sslrootcert` is given); `verify-ca`
+  checks the chain, `verify-full` the chain and the host; `disable` and
+  `allow` don't ask.
+  - **With no `sslmode` given** it goes by where the database is, which
+    is where the driver leaves libpq's default. On this machine (a
+    loopback address) it is `prefer`. Anywhere else it is `verify-full`: a
+    server that declines TLS, or whose certificate this machine doesn't
+    trust for its name, is refused before the startup message, so before
+    any password. Going without TLS or without the check is for the URL
+    to say (`sslmode=disable`, `prefer`, `require`).
+  - TLS 1.3 with ALPN `postgresql`,
   through the outbound client's sessions; roots from `sslrootcert`, else
   the system's. Bytes after the server's `S` are refused (plain text
   slipped in ahead of the handshake).
@@ -927,9 +935,13 @@ listening backend terminated and the listener back, closing, the inbox's
 bound), handlers on two workers and a graceful shutdown; and a
 second server with ssl=on: require, prefer, verify-ca, verify-full and an
 unknown root refused, require refused by the plain server, the server's
-own view of the TLS, 500 queries at once over it; also under ASAN);
-`tests/pg/test_wire.mojo` (the messages, and SCRAM against RFC 7677's
-example).
+own view of the TLS, 500 queries at once over it; both servers again by
+their containers' own addresses, as databases on another machine: with no
+sslmode given, the plain one refused and the other refused for its
+certificate, each accepted once the URL says how; also under ASAN);
+`tests/pg/test_wire.mojo` (the messages, SCRAM against RFC 7677's
+example, the mode with none given, and which addresses are this
+machine's).
 
 ## Redis (RESP2), client side
 

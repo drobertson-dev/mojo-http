@@ -6,7 +6,20 @@
 from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 
 from mojo_http.pg.auth import Scram, b64_decode, b64_encode, md5_password
-from mojo_http.pg.client import SSL_DISABLE, SSL_PREFER, SSL_REQUIRE, SSL_VERIFY_FULL, PgConfig
+from mojo_http.client.link import address_is_local
+from mojo_http.net.tcp import IPV6
+from mojo_http.pg.client import (
+    SSL_ALLOW,
+    SSL_DEFAULT,
+    SSL_DISABLE,
+    SSL_PREFER,
+    SSL_REQUIRE,
+    SSL_VERIFY_CA,
+    SSL_VERIFY_FULL,
+    PgConfig,
+    effective_sslmode,
+)
+from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
 from mojo_http.pg.rows import Params, Rows
 from mojo_http.pg.wire import (
     get_i16,
@@ -184,7 +197,7 @@ def test_config_urls() raises:
     assert_equal(e.database, "alice")
     with assert_raises():
         _ = PgConfig.parse("mysql://x@y/z")
-    assert_equal(e.sslmode, SSL_PREFER)  # libpq's default
+    assert_equal(e.sslmode, SSL_DEFAULT)  # none given: by where the database is
     var f = PgConfig.parse("postgres://x@y/z?sslmode=verify-full&sslrootcert=/etc/ca.pem")
     assert_equal(f.sslmode, SSL_VERIFY_FULL)
     assert_equal(f.sslrootcert, "/etc/ca.pem")
@@ -200,6 +213,40 @@ def test_config_urls() raises:
         _ = PgConfig.parse("postgres://localhost/z")
     with assert_raises():
         _ = PgConfig.parse("postgres://x@y:99999/z")
+
+
+def test_the_mode_with_none_given() raises:
+    """With no sslmode, a database on another machine is verified
+    (verify-full) and one on this machine is as libpq's `prefer`. A mode
+    that is given is the mode, wherever the database is."""
+    assert_equal(effective_sslmode(SSL_DEFAULT, False), SSL_VERIFY_FULL)
+    assert_equal(effective_sslmode(SSL_DEFAULT, True), SSL_PREFER)
+    for mode in [SSL_DISABLE, SSL_ALLOW, SSL_PREFER, SSL_REQUIRE, SSL_VERIFY_CA, SSL_VERIFY_FULL]:
+        assert_equal(effective_sslmode(mode, False), mode)
+        assert_equal(effective_sslmode(mode, True), mode)
+    assert_equal(PgConfig().sslmode, SSL_DEFAULT)
+    assert_equal(PgConfig.parse("postgres://x@y/z?sslmode=prefer").sslmode, SSL_PREFER)
+
+
+def _v4_is_local(text: StringSpan) -> Bool:
+    return address_is_local(parse_ipv4(text), Ipv6(0, 0))
+
+
+def _v6_is_local(text: StringSpan) raises -> Bool:
+    var a = Ipv6(0, 0)
+    assert_true(parse_ipv6(text, a), String(text))
+    return address_is_local(IPV6, a)
+
+
+def test_this_machine_is_its_loopback_addresses() raises:
+    for local in ["127.0.0.1", "127.8.9.10", "127.255.255.254", "localhost"]:
+        assert_true(_v4_is_local(local), local)
+    for remote in ["10.0.0.5", "172.17.0.2", "192.168.1.1", "126.255.255.255", "128.0.0.1", "0.0.0.0", "1.127.0.1"]:
+        assert_false(_v4_is_local(remote), remote)
+    for local in ["::1", "::ffff:127.0.0.1", "::ffff:127.1.2.3"]:
+        assert_true(_v6_is_local(local), local)
+    for remote in ["::", "::2", "fe80::1", "2001:db8::1", "::ffff:10.0.0.1", "1::1", "::1:0:0:1"]:
+        assert_false(_v6_is_local(remote), remote)
 
 
 def test_base64() raises:

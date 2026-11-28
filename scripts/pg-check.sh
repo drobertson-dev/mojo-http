@@ -7,6 +7,11 @@
 #
 # PG_PORT picks the port it publishes on 127.0.0.1 (55432). The container
 # is removed afterwards. Logs: build/pg-check.
+#
+# The two servers are also reached by their containers' own addresses,
+# where the host can (Docker's bridge network on Linux): addresses that are
+# not this machine's loopback, for what the driver does about a database on
+# another machine. Where it can't, those cases are left out, and said so.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
@@ -60,8 +65,18 @@ for _ in $(seq 1 60); do
 done
 [ $ready = 1 ] || { echo "postgres didn't come up"; docker logs "$NAME" | tail -20; docker logs "$TLS_NAME" | tail -20; exit 1; }
 sleep 1
+address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1" 2>/dev/null; }
+reachable() { python3 -c 'import socket, sys; socket.create_connection((sys.argv[1], 5432), 2)' "$1" 2>/dev/null; }
+REMOTE=$(address "$NAME")
+TLS_REMOTE=$(address "$TLS_NAME")
+OTHER=
+if [ -n "$REMOTE" ] && [ -n "$TLS_REMOTE" ] && reachable "$REMOTE" && reachable "$TLS_REMOTE"; then
+    OTHER="PG_REMOTE=$REMOTE:5432 PG_TLS_REMOTE=$TLS_REMOTE:5432"
+else
+    echo "note: the containers' own addresses can't be reached from here: the cases of a database on another machine are left out"
+fi
 perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } alarm 300; exec @ARGV' \
-    "$RUN_ENV PG_TLS_PORT=$TLS_PORT" "$OUT/pg_check" localhost "$PORT" >"$OUT/pg_check.log" 2>&1
+    "$RUN_ENV PG_TLS_PORT=$TLS_PORT $OTHER" "$OUT/pg_check" localhost "$PORT" >"$OUT/pg_check.log" 2>&1
 status=$?
 cat "$OUT/pg_check.log"
 exit $status

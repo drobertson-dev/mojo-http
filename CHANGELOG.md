@@ -12,6 +12,17 @@
   root, and nothing is sent from one that doesn't. Separately, an empty
   root (an unset variable) served every path on the machine; it serves
   nothing.
+- **Security: the PostgreSQL driver checks a remote database's
+  certificate unless told not to.** With no `sslmode` it was libpq's
+  `prefer`: plain text if the server declined TLS, TLS with whoever
+  answered if it didn't, and then the password in the clear to a server
+  that asked for it that way, so to anyone between the two. With no
+  `sslmode` it now goes by where the database is: `prefer` on this machine
+  (a loopback address), `verify-full` anywhere else, where a server that
+  declines TLS or shows a certificate this machine doesn't trust for its
+  name is refused before anything is sent. **A database on another host
+  without such a certificate now needs its `sslmode` said**
+  (`sslmode=disable`, `prefer` or `require`).
 - **A Host that is no host is refused.** HTTP/1.1 counted Host fields and
   never read them: `Host: one two`, `user@example.com`, `example.com/path`,
   `example.com:bad`, `[::1` and an empty one were all served. A Host is now

@@ -51,11 +51,23 @@ calling worker's connections, as when a test is done with the handle.
 
 Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo).
 
-TLS as libpq's `sslmode` says: `prefer` (the default) asks for it
-(SSLRequest) and goes on in plain text if the server says no; `require`
-insists, unverified (or the chain checked, given `sslrootcert`);
-`verify-ca` checks the chain, `verify-full` the chain and the host;
-`disable` and `allow` don't ask. TLS 1.3 with ALPN "postgresql" (as
+TLS as libpq's `sslmode` says: `prefer` asks for it (SSLRequest) and goes
+on in plain text if the server says no; `require` insists, unverified (or
+the chain checked, given `sslrootcert`); `verify-ca` checks the chain,
+`verify-full` the chain and the host; `disable` and `allow` don't ask.
+
+With no `sslmode` given, it depends on where the database is, which is
+where this driver leaves libpq's default (`prefer` everywhere). To a
+database on this machine (a loopback address) it is `prefer`: nobody on a
+network is between the two. To one anywhere else it is `verify-full`. A
+server that declines TLS, or whose certificate this machine doesn't trust
+for its name, is then refused before the startup message, so before any
+password: `prefer` would have gone on in plain text, or under TLS with
+whoever answered, and given the password to a server that asked for it
+in the clear. Going without TLS or without the check is for the URL to
+say (`sslmode=disable`, `prefer` or `require`).
+
+TLS 1.3 with ALPN "postgresql" (as
 PostgreSQL 17's direct negotiation wants), by the outbound client's
 sessions (mojo_http/tls/client.mojo); roots from `sslrootcert`, else the
 system's; a client certificate from `sslcert` and `sslkey` (PEM files) for
@@ -135,6 +147,7 @@ from mojo_http.client.link import (
     link_connect,
     link_connected,
     link_has_address,
+    link_is_local,
     link_looked,
     link_lookup_notice,
     link_readable,
@@ -291,6 +304,9 @@ def _unescape(s: StringSpan) raises -> String:
     return String(from_utf8=Span(out))
 
 
+comptime SSL_DEFAULT = -1
+"""No `sslmode` was given: SSL_VERIFY_FULL to a database on another
+machine, SSL_PREFER to one on this machine (`effective_sslmode`)."""
 comptime SSL_DISABLE = 0
 comptime SSL_ALLOW = 1
 comptime SSL_PREFER = 2
@@ -315,7 +331,8 @@ struct PgConfig(Copyable, Movable):
     var statement_cache: Int
     """Prepared statements per worker (names kept on each connection)."""
     var sslmode: Int
-    """SSL_PREFER by default, as libpq's."""
+    """SSL_DEFAULT until one is given: verified TLS to a database on
+    another machine, libpq's `prefer` to one on this machine."""
     var sslrootcert: String
     """The roots to verify the server against ("": the system's)."""
     var sslcert: String
@@ -334,7 +351,7 @@ struct PgConfig(Copyable, Movable):
         self.max_conns = 16
         self.max_result = 64 * 1024 * 1024
         self.statement_cache = 256
-        self.sslmode = SSL_PREFER
+        self.sslmode = SSL_DEFAULT
         self.sslrootcert = String()
         self.sslcert = String()
         self.sslkey = String()
@@ -1225,6 +1242,33 @@ def _conn_looked(addr: Int, status: Int):
 
 
 @no_inline
+def effective_sslmode(configured: Int, local: Bool) -> Int:
+    """The mode a connection is made in: the one configured, or with none
+    (SSL_DEFAULT) `prefer` to a database on this machine and `verify-full`
+    to one on another. A password crosses a network only to a server whose
+    certificate has been checked, unless the configuration says
+    otherwise."""
+    if configured != SSL_DEFAULT:
+        return configured
+    return SSL_PREFER if local else SSL_VERIFY_FULL
+
+
+def _tls_failure(addr: Int) -> String:
+    """Why TLS to the database failed; and, for one on another machine with
+    no sslmode given, what that asked of it."""
+    var c = _conn(addr)
+    var why = String("TLS to the database failed: ", tls_why(c[].link.tls))
+    if _worker(c[].worker)[].config.sslmode == SSL_DEFAULT and not link_is_local(_link(c)):
+        why += ". With no sslmode given, a database on another machine must show a certificate this machine trusts for its name (sslrootcert names the roots to trust; sslmode=require goes without the check)"
+    return why
+
+
+def _sslmode(addr: Int) -> Int:
+    """`effective_sslmode` for a connection that has connected."""
+    var c = _conn(addr)
+    return effective_sslmode(_worker(c[].worker)[].config.sslmode, link_is_local(_link(c)))
+
+
 def _conn_connect(addr: Int) -> Connect:
     var c = _conn(addr)
     return link_connect(_link(c), _worker(c[].worker)[].config.port, c[].deadline)
@@ -1240,7 +1284,7 @@ def _conn_connected(addr: Int, result: ConnectResult):
     var r = link_connected(_link(c), result)
     if r == LINK_OK:
         ref cfg = _worker(c[].worker)[].config
-        if cfg.sslmode >= SSL_PREFER:
+        if _sslmode(addr) >= SSL_PREFER:
             # SSLRequest: length 8, code 80877103 (1234.5679).
             for b in [0, 0, 0, 8, 4, 210, 22, 47]:
                 c[].ctl.append(UInt8(b))
@@ -1333,7 +1377,7 @@ def _flush(addr: Int) -> Bool:
     if c[].link.tls != 0:
         var took = link_seal(l, base, size)
         if took == LINK_TLS:
-            _die(addr, _lost(c), String("TLS to the database failed: ", tls_why(c[].link.tls)))
+            _die(addr, _lost(c), _tls_failure(addr))
             return False
         if took > 0:
             _sent_all(c)
@@ -1362,7 +1406,7 @@ def _fill(addr: Int) -> Int:
     if n >= 0:
         return n
     if n == LINK_TLS:
-        _die(addr, _lost(c), String("TLS to the database failed: ", tls_why(c[].link.tls)))
+        _die(addr, _lost(c), _tls_failure(addr))
     elif n == LINK_EOF:
         _die(addr, _lost(c), "the database closed the connection")
     else:
@@ -1376,6 +1420,8 @@ def _ssl_answer(addr: Int) -> Bool:
     connection died."""
     var c = _conn(addr)
     ref cfg = _worker(c[].worker)[].config
+    var sslmode = _sslmode(addr)
+    var unset = cfg.sslmode == SSL_DEFAULT
     var b = Int(c[].link.inbuf[c[].link.in_start])
     c[].link.in_start += 1
     if b == 83:  # 'S'
@@ -1383,20 +1429,27 @@ def _ssl_answer(addr: Int) -> Bool:
             _die(addr, ERR_PG_PROTOCOL, "the database sent bytes after accepting TLS, before it")
             return False
         var mode = VERIFY_NONE
-        if cfg.sslmode == SSL_VERIFY_FULL:
+        if sslmode == SSL_VERIFY_FULL:
             mode = VERIFY_FULL
-        elif cfg.sslmode == SSL_VERIFY_CA or (cfg.sslmode == SSL_REQUIRE and cfg.sslrootcert.byte_length() > 0):
+        elif sslmode == SSL_VERIFY_CA or (sslmode == SSL_REQUIRE and cfg.sslrootcert.byte_length() > 0):
             mode = VERIFY_CA
         var shared = _SharedPtr(unsafe_from_address=_worker(c[].worker)[].shared)
         c[].link.tls = tls_client_new(
             shared[].trust.store, cfg.host, _ip_bytes(cfg.host), alpn="postgresql", verify=mode, identity=shared[].identity.addr
         )
         if tls_code(c[].link.tls) != 0:
-            _die(addr, ERR_PG_CONNECT, String("TLS to the database failed: ", tls_why(c[].link.tls)))
+            _die(addr, ERR_PG_CONNECT, _tls_failure(addr))
             return False
     elif b == 78:  # 'N'
-        if cfg.sslmode > SSL_PREFER:
-            _die(addr, ERR_PG_CONNECT, "the database doesn't do TLS, which sslmode requires")
+        if sslmode > SSL_PREFER:
+            if unset:
+                _die(
+                    addr,
+                    ERR_PG_CONNECT,
+                    "the database is on another machine and doesn't do TLS: nothing was sent. With no sslmode given, its certificate is checked (verify-full); sslmode=disable or prefer goes without TLS",
+                )
+            else:
+                _die(addr, ERR_PG_CONNECT, "the database doesn't do TLS, which sslmode requires")
             return False
     else:
         _die(addr, ERR_PG_PROTOCOL, "an unexpected answer to SSLRequest")
@@ -1775,7 +1828,17 @@ struct Postgres(ImplicitlyCopyable):
         if external_call["pthread_key_create", c_int](Pointer(to=key), 0) != 0:
             raise Error("postgres: no thread-specific key left")
         var verifies = config.sslmode >= SSL_VERIFY_CA or (config.sslmode == SSL_REQUIRE and config.sslrootcert.byte_length() > 0)
-        var trust = TrustStore(config.sslrootcert) if verifies else TrustStore(unloaded=True)
+        var trust = TrustStore(unloaded=True)
+        if verifies:
+            trust = TrustStore(config.sslrootcert)
+        elif config.sslmode == SSL_DEFAULT:
+            # A database on another machine will be verified. Where this
+            # machine has no roots to verify with, that connection fails
+            # when it's made; one on this machine needs none.
+            try:
+                trust = TrustStore(config.sslrootcert)
+            except:
+                pass
         var p = unsafe_alloc[_Shared](1)
         p.unsafe_write(_Shared(config^, key, trust, identity))
         self._shared = Int(p)

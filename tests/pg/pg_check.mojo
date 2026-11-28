@@ -1439,6 +1439,28 @@ def main() raises:
         bad += check("TLS: 50,000 rows", outb[0] if len(outb) > 0 else String("nothing"), "50000|50000|100")
         _ = dbb^
 
+    # A database on another machine (PG_REMOTE and PG_TLS_REMOTE: the two
+    # servers by their containers' own addresses, which are not this
+    # machine's loopback). With no sslmode given its certificate is checked
+    # before anything is sent to it: a server that doesn't do TLS, or shows
+    # one this machine doesn't trust for its name, never gets as far as
+    # asking for the password. Going without is for the URL to say.
+    var remote = getenv("PG_REMOTE")
+    var tls_remote = getenv("PG_TLS_REMOTE")
+    if remote.byte_length() > 0 and tls_remote.byte_length() > 0:
+        var plain = String("postgres://bench:bench@", remote, "/benchmark")
+        var over_tls = String("postgres://bench:bench@", tls_remote, "/benchmark")
+        var roots = String("tests/tls/data/test_ecdsa_cert.pem")
+        bad += run_who(plain.copy(), String("failed ", ERR_PG_CONNECT, " "))
+        bad += run_who(String(plain, "?sslmode=prefer"), "1|bench|SELECT 1")
+        bad += run_who(String(plain, "?sslmode=disable"), "1|bench|SELECT 1")
+        bad += run_who(String("postgres://plainuser:plainpass@", remote, "/benchmark"), String("failed ", ERR_PG_CONNECT, " "))
+        bad += run_who(over_tls.copy(), String("failed ", ERR_PG_CONNECT, " "))
+        # Its roots trusted, the certificate is still example.test's, not this address's.
+        bad += run_who(String(over_tls, "?sslrootcert=", roots), String("failed ", ERR_PG_CONNECT, " "))
+        bad += run_who(String(over_tls, "?sslmode=verify-ca&sslrootcert=", roots), "1|bench|SELECT 1")
+        bad += run_who(String(over_tls, "?sslmode=require"), "1|bench|SELECT 1")
+
     # Handlers that query, on two workers; then a graceful shutdown that
     # doesn't wait out its grace period for the pools.
     _ = setenv("PG_CHECK_URL", String("postgres://bench:bench@", hp, "/benchmark"))
