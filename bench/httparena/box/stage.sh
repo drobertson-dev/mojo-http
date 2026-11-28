@@ -11,9 +11,13 @@ IP=${BOX_IP:?set BOX_IP to the address of the box}
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 T=$(mktemp -d)
 git -C $ROOT archive --format=tar -o $T/mojo-http.tar $REV
-for f in Dockerfile entrypoint.sh server.mojo meta.json fortunes.html; do
+for f in entrypoint.sh server.mojo meta.json fortunes.html; do
   git -C $ROOT show $REV:bench/httparena/$f > $T/$f
 done
+# The Dockerfile that builds from the staged source (before the entry had
+# two, it was the only one).
+git -C $ROOT show $REV:bench/httparena/Dockerfile.staged > $T/Dockerfile 2>/dev/null \
+  || git -C $ROOT show $REV:bench/httparena/Dockerfile > $T/Dockerfile
 STAGED=0
 for name in $(git -C $ROOT show $REV:toolchain/dist.lock.json 2>/dev/null | sed -n 's/^ *"archive": "\(mojo-http-toolchain-[^"]*\.tar\.xz\)",\{0,1\}$/\1/p'); do
   if [ -f "$ROOT/build/toolchain/dist/$name" ]; then cp "$ROOT/build/toolchain/dist/$name" $T/; STAGED=$((STAGED + 1)); fi

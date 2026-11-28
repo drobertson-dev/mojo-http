@@ -18,5 +18,5 @@
     "gateway-h3",
     "production-stack"
   ],
-  "maintainers": []
+  "maintainers": ["drobertson-dev"]
 }

@@ -24,5 +24,5 @@
     "unary-grpc", "unary-grpc-tls",
     "echo-ws", "echo-ws-pipeline", "echo-ws-limited"
   ],
-  "maintainers": []
+  "maintainers": ["drobertson-dev"]
 }

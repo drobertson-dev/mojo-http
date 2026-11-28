@@ -1,18 +1,19 @@
-# mojo-http's entry for HttpArena (github.com/MDA2AV/HttpArena), run locally:
-# the endpoints its HTTP/1.1, HTTP/2, TLS and WebSocket profiles call, on
-# mojo_http's Router. One program per listener (bench/httparena/entrypoint.sh
-# starts three):
+# mojo-http's entry for HttpArena (github.com/http-arena/HttpArena): the
+# endpoints its profiles call, on mojo_http's Router. One program per
+# listener (entrypoint.sh starts four):
 #
 #   server plain PORT WORKERS             HTTP/1.1, h2c by prior knowledge, /ws
 #   server tls PORT WORKERS CERT KEY      TLS 1.3, ALPN http/1.1 only
-#   server h2 PORT WORKERS CERT KEY       TLS 1.3, ALPN h2 (then http/1.1)
+#   server h2 PORT WORKERS CERT KEY       TLS 1.3, ALPN h2 (then http/1.1),
+#                                         and HTTP/3 on the same UDP port
 #   server gateway PORT WORKERS CERT KEY UPSTREAM
 #                                         mojo-http as its own edge: TLS,
 #                                         h2 and h3, /static/* from disk,
 #                                         the rest forwarded to UPSTREAM
-#                                         (compose.gateway-mojo.yml)
+#                                         (no profile's: their edge is a
+#                                         proxy)
 #
-# See bench/httparena/README.md for what it covers and skips.
+# The entry's README lists the endpoints.
 
 from std.ffi import _Global, c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation
@@ -868,7 +869,7 @@ def main() raises:
     router.post("/benchmark.BenchmarkService/GetSum", get_sum)
     router.get[ws_echo]("/ws")
     # /static/{file}: mojo_http's static handler, from the mounted directory
-    # (each worker caches the files, checking the disk on every request),
+    # (each worker caches the files and follows the disk),
     # its .br/.gz twins for clients that take them; buffered responses
     # gzip-coded for clients that accept it (json-comp).
     # ARENA_STATIC: another directory (bench/alloc_census.py's), outside the image.

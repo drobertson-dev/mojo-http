@@ -1,11 +1,13 @@
-# mojo-http in HttpArena, locally
+# mojo-http in HttpArena
 
 [HttpArena](https://github.com/http-arena/HttpArena) is an HTTP benchmark with
 standard workloads ("profiles"), a validation suite, and entries for a few
-hundred servers and frameworks. This directory holds mojo-http's entries
-for running it on our own machines, beside its other entries: `mojo-http`
-here, and two that put this one behind a proxy for the profiles that want
-one (`caddy/` and `nginx/`). They aren't submitted upstream.
+hundred servers and frameworks. This directory holds mojo-http's three
+entries: `mojo-http` here, and two that put its image behind a proxy for
+the profiles that want one (`caddy/` and `nginx/`). `prepare.sh` stages
+them into an HttpArena checkout in either of two forms: as they go into a
+pull request to HttpArena, or built from any commit of this checkout, to
+measure it on our own machines beside HttpArena's other entries.
 
 - `server.mojo`: the endpoints the profiles call, on mojo_http's `Router`:
   - `GET`/`POST /baseline11` and `GET /baseline2`: sum the query's
@@ -43,9 +45,16 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
   container ends with a failure
   (`bash bench/httparena/tools/entrypoint-check.sh` checks that, with a
   stand-in for the server).
-- `Dockerfile` installs Pixi and the pinned toolchain from `pixi.lock`, then
-  builds the server for the machine it runs on.
+- `Dockerfile` is the entry's own: it fetches mojo-http at the commit it
+  pins (`MOJO_HTTP_COMMIT`, by its hash), installs what `pixi.lock` names
+  and the compiler that commit pins, from the project's release, then
+  builds the server for the machine it runs on. An entry that needs a
+  later commit of the library pins that one, once it is pushed.
+- `Dockerfile.staged` is the same with the source and the compiler taken
+  from the build context, for a commit that need not be published.
 - `meta.json` subscribes to the profiles that pass validation.
+- `ENTRY.md` is the entry's README in HttpArena (`nginx/README.md` and
+  `caddy/README.md` are the two stacks').
 - `nginx/` is a second entry, `mojo-http_nginx`, for the gateway profiles and
   production-stack: stock nginx at the edge (`proxy/`, `proxy-h3/`: TLS with
   h2, and h3 through its http_v3_module, on 8443, the static files with
@@ -59,8 +68,14 @@ one (`caddy/` and `nginx/`). They aren't submitted upstream.
   `mojo_http.http.upstream`), to compare.
 - `prepare.sh` stages the three into an HttpArena checkout as
   `frameworks/mojo-http`, `frameworks/mojo-http_caddy` and
-  `frameworks/mojo-http_nginx`, with a `git archive` of the commit to
-  measure. The two stacks build their server from `../mojo-http`.
+  `frameworks/mojo-http_nginx`. The two stacks build their server from
+  `../mojo-http`.
+  - `prepare.sh --upstream ARENA`: the entries as a pull request holds
+    them, text files only. It refuses unless the commit the Dockerfile pins
+    is on a branch of the remote and the library here is that commit's.
+  - `prepare.sh ARENA [COMMIT]`: with `Dockerfile.staged`, a `git archive`
+    of the commit to measure (HEAD if none is named) and its toolchain's
+    archive.
 - `tools/zrk.Dockerfile` builds the `zrk:local` image the fixed-rate
   profiles need, on x86-64 or ARM64 (below).
 
@@ -79,6 +94,7 @@ the same way (`aspnet-minimal`, `aspnet-minimal_caddy`,
 ```sh
 git clone --depth 1 https://github.com/http-arena/HttpArena.git ~/httparena
 sh bench/httparena/prepare.sh ~/httparena                # or: ... ~/httparena <commit>
+sh bench/httparena/prepare.sh --upstream ~/httparena     # or: as a pull request holds them
 cd ~/httparena
 ./scripts/validate.sh mojo-http
 ./scripts/validate.sh mojo-http_nginx                    # needs Docker Compose

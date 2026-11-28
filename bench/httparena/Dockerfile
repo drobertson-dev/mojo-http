@@ -1,22 +1,25 @@
-# mojo-http's HttpArena entry. The build context (frameworks/mojo-http in an
-# HttpArena checkout, staged by bench/httparena/prepare.sh) holds this file,
-# entrypoint.sh, server.mojo, mojo-http.tar (`git archive` of the commit
-# measured) and the archives of the toolchain that commit pins. Pixi installs
-# AWS-LC from pixi.lock, toolchain/dist.py the compiler (Mojo 1.2.0 with this
-# project's patches); the server is built for the machine it runs on.
+# mojo-http's HttpArena entry: the server in this directory (server.mojo,
+# an application on mojo-http's Router) built against mojo-http at the commit
+# pinned below, by the compiler that commit pins: Mojo 1.2.0 with mojo-http's
+# patches, which `pixi run toolchain-install` downloads from the project's
+# release and holds to its SHA-256. The server is built for the machine the
+# image is built on.
 FROM ubuntu:24.04
 ARG PIXI_VERSION=0.62.2
+ARG MOJO_HTTP_REPO=https://github.com/drobertson-dev/mojo-http
+ARG MOJO_HTTP_COMMIT=fd51121f8d7f76c68329f23233f7bad8f6bac8e3
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl build-essential \
+    && apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/v${PIXI_VERSION}/pixi-$(uname -m)-unknown-linux-musl.tar.gz" \
     | tar -xz -C /usr/local/bin pixi
 WORKDIR /src
-COPY mojo-http.tar /tmp/mojo-http.tar
-RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install --locked
-# The compiler: this project's toolchain, from the archive that the source's
-# toolchain/dist.lock.json pins for this platform.
-COPY mojo-http-toolchain-*.tar.xz /src/build/toolchain/dist/
+# The library, by its commit's hash (git checks what it fetched against it),
+# and what its lock file names: AWS-LC, for the TLS primitives.
+RUN git init -q . \
+    && git fetch -q --depth 1 "$MOJO_HTTP_REPO" "$MOJO_HTTP_COMMIT" \
+    && git checkout -q FETCH_HEAD \
+    && pixi install --locked
 RUN pixi run toolchain-install
 COPY server.mojo fortunes.html /src/arena/
 RUN pixi run mojo build -I /src \
@@ -25,5 +28,5 @@ RUN pixi run mojo build -I /src \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
 # After the build, so changing how it's started doesn't rebuild it.
 COPY entrypoint.sh /src/arena/
-EXPOSE 8080 8081 8443
+EXPOSE 8080 8081 8082 8443
 CMD ["bash", "/src/arena/entrypoint.sh"]
