@@ -100,19 +100,82 @@ def test_paths_left_out_and_no_fields() raises:
         assert_equal(client.get("/health").status, 200)
 
 
-def test_a_table_too_small_lets_through() raises:
+def test_a_table_too_small_still_counts() raises:
+    """More clients active at once than the table has places: one it has
+    no place for is counted from where the client there with the least
+    against it stands. None goes uncounted."""
     var app = WithMiddleware(routes())
     app.add(RateLimit(1, per_seconds=60, by_header="X-API-Key", slots=8))
     var client = TestClient(app^)
-    var refused = 0
-    for i in range(40):
-        # Forty clients, each asking twice: the second is refused for those
-        # the table had room for; none is refused the first time.
+    for i in range(8):
         var key = String("client-", i)
         assert_equal(client.get("/hello", one("X-API-Key", key)).status, 200, key)
-        if client.get("/hello", one("X-API-Key", key)).status == 429:
-            refused += 1
-    assert_true(refused >= 8, String(refused))
+    # Every place now holds a client that has used its allowance, so a
+    # ninth client is refused as their second requests are, and so on.
+    for i in range(8, 40):
+        var key = String("client-", i)
+        assert_equal(client.get("/hello", one("X-API-Key", key)).status, 429, key)
+    for i in range(8):
+        var key = String("client-", i)
+        assert_equal(client.get("/hello", one("X-API-Key", key)).status, 429, key)
+
+
+def test_over_its_allowance_a_client_stays_refused_in_a_crowd() raises:
+    """A client that has used its allowance, then thirty others crowding
+    the table's eight places: whatever becomes of its place, what is
+    counted against it is not forgotten."""
+    var app = WithMiddleware(routes())
+    app.add(RateLimit(3, per_seconds=60, by_header="X-API-Key", slots=8))
+    var client = TestClient(app^)
+    for _ in range(3):
+        assert_equal(client.get("/hello", one("X-API-Key", "target")).status, 200)
+    assert_equal(client.get("/hello", one("X-API-Key", "target")).status, 429)
+    for i in range(30):
+        _ = client.get("/hello", one("X-API-Key", String("other-", i)))
+    assert_equal(client.get("/hello", one("X-API-Key", "target")).status, 429)
+    assert_equal(client.get("/hello", one("X-API-Key", "target")).status, 429)
+
+
+def test_two_limiters_a_request_passes_both() raises:
+    """A limit by address ahead of one by key. Callers who make up a key
+    for each request get as far as the address is allowed and no further,
+    and a response carries one set of fields: those of the limiter that
+    leaves the request less."""
+    var app = WithMiddleware(routes())
+    app.add(RateLimit(5, per_seconds=60))
+    app.add(RateLimit(2, per_seconds=60, by_header="X-API-Key"))
+    var client = TestClient(app^)
+    var first = client.get("/hello", one("X-API-Key", "alpha"))
+    assert_equal(first.status, 200)
+    assert_equal(len(first.header_all("ratelimit-limit")), 1)
+    assert_equal(first.header("ratelimit-limit"), "2")
+    assert_equal(first.header("ratelimit-remaining"), "1")
+    assert_equal(client.get("/hello", one("X-API-Key", "alpha")).status, 200)
+    var over_the_key = client.get("/hello", one("X-API-Key", "alpha"))
+    assert_equal(over_the_key.status, 429)
+    assert_equal(len(over_the_key.header_all("ratelimit-limit")), 1)
+    assert_equal(over_the_key.header("ratelimit-limit"), "2")
+    # Three of the address's five are gone. A new key each time now:
+    assert_equal(client.get("/hello", one("X-API-Key", "beta")).status, 200)
+    var last = client.get("/hello", one("X-API-Key", "gamma"))
+    assert_equal(last.status, 200)
+    assert_equal(len(last.header_all("ratelimit-limit")), 1)
+    assert_equal(last.header("ratelimit-limit"), "5")
+    assert_equal(last.header("ratelimit-remaining"), "0")
+    var over_the_address = client.get("/hello", one("X-API-Key", "delta"))
+    assert_equal(over_the_address.status, 429)
+    assert_equal(len(over_the_address.header_all("ratelimit-limit")), 1)
+    assert_equal(over_the_address.header("ratelimit-limit"), "5")
+
+
+def test_where_a_client_is_counted_cannot_be_foreseen() raises:
+    """Each limiter draws a number that goes into every client's hash, and
+    its copies (one a worker) share it with the table."""
+    var a = RateLimit(1)
+    var b = RateLimit(1)
+    var c = a.copy()
+    assert_true(a._seed != b._seed)
+    assert_true(c._seed == a._seed)
 
 
 @no_inline

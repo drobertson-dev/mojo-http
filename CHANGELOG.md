@@ -23,6 +23,17 @@
   name is refused before anything is sent. **A database on another host
   without such a certificate now needs its `sslmode` said**
   (`sslmode=disable`, `prefer` or `require`).
+- **Security: `RateLimit` lets no request through uncounted.** When the
+  eight places near a client's in the table were all taken it was let
+  through, and a client's place followed from a fixed hash: with
+  `by_header`, a caller could pick values that filled the places near
+  its own and then send without limit. A client with no free place is now
+  counted from where the client there with the least against it stands,
+  and the hash is mixed with a number drawn when the limiter is made.
+  Several limiters on one application now give a response one set of
+  `RateLimit-*` fields, those of the one with less left: a limit by
+  address ahead of one by a field the caller chooses is how to bound
+  that.
 - **A Host that is no host is refused.** HTTP/1.1 counted Host fields and
   never read them: `Host: one two`, `user@example.com`, `example.com/path`,
   `example.com:bad`, `[::1` and an empty one were all served. A Host is now

@@ -928,8 +928,17 @@ a pause (`burst` changes that); the rest get a 429 with `Retry-After`.
 - A client is its address (an IPv6 address's first 64 bits), the address
   a trusted proxy forwards (`proxy=`), or a request field's value
   (`by_header="X-API-Key"`).
+- `by_header` takes the field at its word: each new value is a new client
+  with a whole allowance. It is for a value something has checked (a
+  gateway's consumer id, a key verified before this middleware). Where
+  callers choose it themselves, add a limit by address ahead of it: a
+  request passes both, and the response's fields are those of the one
+  with less left.
 - All the workers of a process count together; separate processes each
   allow the rate.
+- No request goes uncounted: when more clients are active at once than the
+  table has room for near their place, a new one is counted from where the
+  client there with the least against it stands.
 - Responses carry `RateLimit-Limit`, `RateLimit-Remaining` and
   `RateLimit-Reset`.
 
