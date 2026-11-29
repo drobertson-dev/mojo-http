@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.0.5 (2026-11-28)
+
+Three security fixes (static files, the PostgreSQL driver's default, the
+rate limiter), a Host field that is checked, and the HttpArena entries as
+they are submitted.
 
 - **Security: `Static` sends only a file it has shown to be inside its
   root.** The root was checked against a file's name, and the file opened

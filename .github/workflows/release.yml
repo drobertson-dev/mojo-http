@@ -129,6 +129,8 @@ jobs:
           echo "$HOME/.pixi/bin" >> "$GITHUB_PATH"
       - name: Upload each package
         run: |
+          # The toolchain's package is the same from one library release to
+          # the next: one the channel already has is left as it is.
           for package in dist/*.conda; do
-            pixi exec --spec "rattler-build==0.77.0" rattler-build upload prefix --channel "$CONDA_CHANNEL" "$package"
+            pixi exec --spec "rattler-build==0.77.0" rattler-build upload prefix --skip-existing --channel "$CONDA_CHANNEL" "$package"
           done

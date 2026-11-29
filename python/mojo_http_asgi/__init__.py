@@ -1,3 +1,3 @@
 """mojo-http's launcher for ASGI applications: see `launcher`."""
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"

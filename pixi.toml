@@ -1,6 +1,6 @@
 [workspace]
 name = "mojo-http"
-version = "0.0.4"
+version = "0.0.5"
 description = "Native Mojo HTTP server and runtime: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3, WebSockets"
 authors = ["David Robertson"]
 license = "Apache-2.0 WITH LLVM-exception"
