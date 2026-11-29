@@ -18,8 +18,9 @@ joining or splitting):
 - GOAWAY(NO_ERROR) with the connection kept: admitted work finishes;
 - WebSockets over HTTP/2 (RFC 8441's extended CONNECT): accepted with the
   subprotocol, messages echoed, the client's close reaching the
-  application as websocket.disconnect, the scope (http_version "2"), and
-  a denial answered 403.
+  application as websocket.disconnect, the scope (http_version "2"), a
+  denial answered 403, and streams reset after the accept: the requests
+  that follow them are answered as any other.
 
 Each departure case waits for its handler to have started (the fixture's
 "NAME.entered"), so a close before admission can't pass.
@@ -56,7 +57,7 @@ NAMES = HEADER_NAMES + ["h2.cookie." + c["name"] for c in json.load(open(CASES))
     "h2.target_form." + c["name"] for c in json.load(open(TARGET_FORMS))["cases"]] + [
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
     "h2.streaming.response_first_piece", "h2.streaming.request_pieces",
-    "h2.websocket.echo", "h2.websocket.scope", "h2.websocket.deny",
+    "h2.websocket.echo", "h2.websocket.scope", "h2.websocket.deny", "h2.websocket.reset_forgotten",
 ]
 STREAMING = {"h2.streaming.response_first_piece", "h2.streaming.request_pieces"}
 
@@ -245,6 +246,30 @@ def websockets(r, c, seen):
         sid = ws_open(c, "/ws/deny")
         r.check("h2.websocket.deny", dict(c.streams[sid]["headers"]).get(":status") == "403",
                 str(c.streams[sid]["headers"]))
+    # WebSockets reset after the accept are over for the application
+    # (websocket.disconnect) and for the server: the requests that come
+    # next, as many at a time and more, twice, are all answered. (Each was
+    # taken for one of the clients that left, and answered 500.)
+    with r.guard("h2.websocket.reset_forgotten"):
+        sids = [ws_open(c, "/ws/echo/h2reset%d" % k) for k in range(16)]
+        accepted = [dict(c.streams[sid]["headers"]).get(":status") for sid in sids]
+        for sid in sids:
+            c.reset(sid)
+        statuses, ended = [], None
+        deadline = time.time() + 2.0
+        while ended is None and time.time() < deadline:
+            fields, body = c.get("/seen/h2reset15")
+            statuses.append(dict(fields).get(":status"))
+            if statuses[-1] == "200":
+                ended = json.loads(body)["seen"]
+            if ended is None:
+                time.sleep(0.02)
+        for _ in range(2):
+            burst = [c.send("/seen/h2reset0") for _ in range(32)]
+            statuses += [dict(c.wait(sid)[0]).get(":status") for sid in burst]
+        counts = {status: statuses.count(status) for status in sorted(set(statuses), key=str)}
+        r.check("h2.websocket.reset_forgotten", accepted == ["200"] * 16 and ended is not None and list(counts) == ["200"],
+                f"accepted {accepted.count('200')} of 16, the last one's end {ended}, then answers {counts}")
 
 
 def _data(sid, payload, end=False):

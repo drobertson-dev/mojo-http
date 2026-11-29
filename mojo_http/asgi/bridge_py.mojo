@@ -243,6 +243,13 @@ class Bridge:
             self.gone.discard(cid)
         self.kick()
 
+    def let_go(self, cid):
+        # Python let go of request cid some other way than respond() (a
+        # WebSocket's end, a streamed response's last piece): its id is
+        # the next record's at that address, which hasn't left.
+        if self.gone:
+            self.gone.discard(cid)
+
     def kick(self):
         # Inline: the worker runs when this loop drives it, now.
         if self.after_respond is not None:
@@ -428,7 +435,10 @@ class Bridge:
             if not input_done:
                 # The next piece: asked of the reader once, then waited for
                 # (shielded, so a cancelled receive leaves it to the next).
-                while not st.pieces and not st.in_failed and not left():
+                # Not once the response is complete: Python has let go of the
+                # record then, and its id may be freed memory or another
+                # request's record (ASGI: http.disconnect from then on).
+                while not st.pieces and not st.in_failed and not left() and not done:
                     if not st.asked:
                         st.asked = True
                         _m.read(cid)
@@ -478,6 +488,8 @@ class Bridge:
                     self.respond(cid, status, fields, piece)
                     if self.waiting:
                         self.wake_receive(cid)
+                    if st is not None:
+                        st.wake(output=False)  # a receive() waiting for the body
                     return
                 if not streamed:
                     streamed = True
@@ -489,8 +501,10 @@ class Bridge:
                 self.kick()
                 if not more:
                     done = True
+                    self.let_go(cid)
                     if self.waiting:
                         self.wake_receive(cid)
+                    st.wake(output=False)  # a receive() waiting for the body
                 if unsent < 0:
                     raise ClientDisconnected("the client is gone")
                 st.unsent = unsent
@@ -520,6 +534,8 @@ class Bridge:
                     self.respond(cid, 0, [], b"")
                 else:
                     self.respond(cid, 500, PLAIN, b"Internal Server Error")
+                if st is not None:
+                    st.wake(output=False)
         else:
             if not done:
                 done = True
@@ -558,14 +574,16 @@ class Bridge:
             if not connected:
                 connected = True
                 return {"type": "websocket.connect"}
-            while not st.pieces and st.end is None and cid not in self.gone and not self.closed:
+            while not st.pieces and st.end is None and not released and cid not in self.gone and not self.closed:
                 if st.in_waiter is None or st.in_waiter.done():
                     st.in_waiter = self.loop.create_future()
                 await asyncio.shield(st.in_waiter)
             if st.pieces:
                 message = st.pieces.pop(0)
-                _m.read(cid)
-                self.kick()
+                if not released:
+                    # (Released: the record is no longer this WebSocket's.)
+                    _m.read(cid)
+                    self.kick()
                 if message.__class__ is str:
                     return {"type": "websocket.receive", "text": message}
                 return {"type": "websocket.receive", "bytes": message}
@@ -574,6 +592,11 @@ class Bridge:
 
         async def send(message):
             nonlocal accepted, closed, released
+            if released:
+                # The application returned, or answered instead of accepting:
+                # Python has let go of the record, and its id may be freed
+                # memory or another connection's record by now.
+                raise ClientDisconnected("the WebSocket is over")
             if cid in self.gone or self.closed:
                 raise ClientDisconnected("the client is gone")
             kind = message["type"]
@@ -596,11 +619,11 @@ class Bridge:
                     raise ClientDisconnected("the client is gone")
                 self.kick()
                 st.unsent = unsent
-                while st.unsent > OUT_LOW and unsent > OUT_HIGH and not left():
+                while st.unsent > OUT_LOW and unsent > OUT_HIGH and not released and not left():
                     if st.out_waiter is None or st.out_waiter.done():
                         st.out_waiter = self.loop.create_future()
                     await asyncio.shield(st.out_waiter)
-                if st.out_failed or cid in self.gone:
+                if st.out_failed or released or cid in self.gone:
                     raise ClientDisconnected("the client is gone")
             elif kind == "websocket.accept" and not accepted:
                 subprotocol = message.get("subprotocol")
@@ -647,6 +670,7 @@ class Bridge:
                 released = True
                 if accepted:
                     _m.ws_done(cid, True)  # closed with 1011, unless the application closed
+                    self.let_go(cid)
                 else:
                     self.respond(cid, 500, PLAIN, b"Internal Server Error")
         else:
@@ -654,6 +678,7 @@ class Bridge:
                 released = True
                 if accepted:
                     _m.ws_done(cid, False)  # closed with 1000, unless the application closed
+                    self.let_go(cid)
                 else:
                     print("mojo_http: the application returned without accepting or closing the WebSocket",
                           file=sys.stderr, flush=True)
@@ -661,6 +686,7 @@ class Bridge:
         finally:
             if self.streams.get(cid) is st:
                 self.streams.pop(cid, None)
+            st.wake()  # a task the application left in receive() or send()
             self.kick()
 
 

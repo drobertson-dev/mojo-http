@@ -38,6 +38,8 @@ from mojo_http.http import (
     Stream,
     WithMiddleware,
 )
+from mojo_http.http.buffer import ByteBuf
+from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 from mojo_http.testing import TestClient
 
@@ -423,6 +425,126 @@ def test_after_runs_for_the_middleware_a_request_got_to() raises:
     drop(a)
     drop(b)
     drop(c)
+
+
+@no_inline
+def raw_buf() -> Int:
+    var p = unsafe_alloc[ByteBuf](1)
+    p.unsafe_write(ByteBuf(4096))
+    return Int(p)
+
+
+@no_inline
+def raw_room(addr: Int) -> Int:
+    var b = Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)
+    b[].reserve(4096)
+    return b[].write_ptr()
+
+
+@no_inline
+def raw_commit(addr: Int, n: Int):
+    Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def raw_has(addr: Int, text: StringSpan) -> Bool:
+    return Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)[].to_string().find(text) != -1
+
+
+@no_inline
+def raw_take(addr: Int) -> String:
+    var p = Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)
+    var s = p[].to_string()
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+    return s
+
+
+comptime SERVED_THEN_REFUSED = "GET /hello HTTP/1.1\r\nHost: t\r\n\r\nNOT A REQUEST\r\n\r\n"
+comptime ECHO_HEAD = "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+comptime NOWHERE_HEAD = "POST /nowhere HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+comptime FIVE = "abcde"
+
+
+__async def after_a_refused_head(port: Int, dest: Int) -> Int:
+    """One connection: a request, then a head the server refuses. Then two
+    more, each with a request whose head is in (the server has said to go
+    on) while its body is not; the first one's body, then the second's.
+    What the server wrote on each goes to `dest`."""
+    var deadline = now_ns() + 5_000_000_000
+    var a = __await connect("127.0.0.1", port, attempts=5)
+    if not a.ok():
+        return 1
+    _ = __await a.stream.write_all(Int(SERVED_THEN_REFUSED.ptr()), SERVED_THEN_REFUSED.byte_length())
+    var abuf = raw_buf()
+    while True:
+        var r = __await a.stream.read_until(raw_room(abuf), 4096, deadline)
+        if not r.ok() or r.n == 0:
+            break
+        raw_commit(abuf, r.n)
+    a.stream.close()
+    note(dest, raw_take(abuf))
+    var b = __await connect("127.0.0.1", port, attempts=5)
+    if not b.ok():
+        return 2
+    _ = __await b.stream.write_all(Int(ECHO_HEAD.ptr()), ECHO_HEAD.byte_length())
+    var bbuf = raw_buf()
+    while not raw_has(bbuf, "\r\n\r\n"):
+        var r = __await b.stream.read_until(raw_room(bbuf), 4096, deadline)
+        if not r.ok() or r.n == 0:
+            break
+        raw_commit(bbuf, r.n)
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return 3
+    _ = __await c.stream.write_all(Int(NOWHERE_HEAD.ptr()), NOWHERE_HEAD.byte_length())
+    var cbuf = raw_buf()
+    while not raw_has(cbuf, "\r\n\r\n"):
+        var r = __await c.stream.read_until(raw_room(cbuf), 4096, deadline)
+        if not r.ok() or r.n == 0:
+            break
+        raw_commit(cbuf, r.n)
+    _ = __await b.stream.write_all(Int(FIVE.ptr()), FIVE.byte_length())
+    while True:
+        var r = __await b.stream.read_until(raw_room(bbuf), 4096, deadline)
+        if not r.ok() or r.n == 0:
+            break
+        raw_commit(bbuf, r.n)
+    b.stream.close()
+    note(dest, raw_take(bbuf))
+    _ = __await c.stream.write_all(Int(FIVE.ptr()), FIVE.byte_length())
+    while True:
+        var r = __await c.stream.read_until(raw_room(cbuf), 4096, deadline)
+        if not r.ok() or r.n == 0:
+            break
+        raw_commit(cbuf, r.n)
+    c.stream.close()
+    note(dest, raw_take(cbuf))
+    return 0
+
+
+def test_a_head_the_server_refuses_is_not_the_request_before_it() raises:
+    """A head the server refuses itself asks no middleware anything, and
+    isn't reported with the notes of the request before it on the
+    connection. It was: that request's record went back for use a second
+    time, two later requests were given the one record, and the first to
+    have its body ran the handler found for the other."""
+    var app = WithMiddleware(routes())
+    app.add(Tag("a", False, 0))
+    var client = TestClient(app^)
+    var rt = Runtime()
+    var out = List[String]()
+    var code = rt.block_on(after_a_refused_head(client.port(), Int(Pointer(to=out))))
+    _ = rt^
+    _ = client^
+    assert_equal(code, 0)
+    assert_equal(len(out), 3)
+    assert_true(out[0].startswith("HTTP/1.1 200 OK"), out[0])
+    assert_true(out[0].find("HTTP/1.1 400 Bad Request") != -1, out[0])
+    # Each of the two is answered by its own handler.
+    assert_true(out[1].startswith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"), out[1])
+    assert_true(out[1].endswith("\r\n\r\nabcde"), out[1])
+    assert_true(out[2].startswith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 "), out[2])
 
 
 def test_stacks_within_stacks() raises:

@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **Security: a head the server refuses is not reported with the
+  request before it.** Over HTTP/1.1, a head refused on a connection
+  that had served a request (a 400, a 431, a 408) reached
+  `on_response` with that request's path parameters and notes. A
+  middleware stack took the earlier request's record back a second
+  time, and the next two requests shared it: one ran the handler
+  found for the other, past a middleware that would have refused it;
+  with `Sessions`, a request read another client's session; `Static`
+  and an `Api` cleanup released memory twice. A request's parameters
+  and notes are now cleared when it ends.
+
+- **Security: the ASGI bridge asks nothing of a request Python has
+  let go of.** `receive()` called after the response to an upload the
+  application had not read (FastAPI's `request.is_disconnected()` in
+  a background task), and a WebSocket's `send()` called after its
+  handler had returned, used the request's record after it was freed:
+  the server could follow a pointer made of a client's bytes, and a
+  message sent through a kept `send()` reached whichever WebSocket
+  had the record's place by then. `receive()` now says
+  `http.disconnect` once the response is complete, and a WebSocket's
+  `send()` raises `ClientDisconnected` once the application has
+  returned.
+
+- **Security: the ASGI bridge forgets a WebSocket that is over.** A
+  WebSocket whose HTTP/2 stream the client reset after the accept
+  stayed in the bridge's list of clients that have left, under an id
+  later requests are given again: each such request was answered 500
+  (after 16 resets, 16 of the next 66 requests). One connection could
+  do it a hundred streams at a time. The id is now dropped when the
+  WebSocket ends.
+
+- **Security: `RateLimit` counts a forwarded client as it counts a
+  connection's.** Behind a trusted proxy a client was the text of the
+  address forwarded: every address of an IPv6 /64, and every spelling
+  of one address, had a whole allowance, so an IPv6 client was never
+  limited, and an IPv4 client had a second allowance as
+  `::ffff:a.b.c.d`. A forwarded address is now counted as a
+  connection from it is: an IPv6 address by its first 64 bits, an
+  IPv4-mapped one as the IPv4 address.
+
 - **Security: a WebSocket's pongs don't queue behind output the client
   isn't reading.** Over HTTP/1.1 a pong was queued for every ping,
   whatever was already waiting to be written, and nothing timed the

@@ -1,12 +1,13 @@
 # The rate limiter (mojo_http/middleware/rate_limit.mojo): the allowance and
-# its refill, clients told apart, paths left out, and one table for all the
-# workers of a server.
+# its refill, clients told apart (by a field, and by the address a trusted
+# proxy forwards), paths left out, and one table for all the workers of a
+# server.
 
 from std.testing import assert_equal, assert_true, TestSuite
 from std.time import sleep
 
 from mojo_http.client.protocol import Header
-from mojo_http.http import HttpServer, Request, Response, Router, WithMiddleware
+from mojo_http.http import HttpServer, ProxyHeaders, Request, Response, Router, WithMiddleware
 from mojo_http.middleware import RateLimit
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, current_executor, now_ns
@@ -85,6 +86,37 @@ def test_clients_told_apart_by_a_field() raises:
     assert_equal(client.get("/hello").status, 429)
     assert_equal(client.get("/hello", one("X-API-Key", "beta")).status, 200)
     assert_equal(client.get("/hello", one("X-API-Key", "beta")).status, 429)
+
+
+def from_address(mut client: TestClient, address: StringSpan) raises -> Int:
+    """The status of a request the proxy says came from `address`."""
+    return client.get("/hello", one("X-Forwarded-For", address)).status
+
+
+def test_a_forwarded_client_is_counted_as_a_connections_is() raises:
+    """Behind a trusted proxy (the test's own address) a client is the
+    address forwarded, as a connection from it would be counted: an IPv6
+    address by its first 64 bits, however it is written, and an
+    IPv4-mapped one as the IPv4 address."""
+    var app = WithMiddleware(routes())
+    app.add(RateLimit(2, per_seconds=60, proxy=ProxyHeaders("127.0.0.1")))
+    var client = TestClient(app^)
+    # One /64 is one client, whatever its last 64 bits and their spelling.
+    assert_equal(from_address(client, "2001:db8:1:2::1"), 200)
+    assert_equal(from_address(client, "2001:db8:1:2::2"), 200)
+    assert_equal(from_address(client, "2001:db8:1:2::3"), 429)
+    assert_equal(from_address(client, "2001:0DB8:1:2:0:0:0:9"), 429)
+    assert_equal(from_address(client, "2001:db8:1:2:ffff:ffff:ffff:ffff"), 429)
+    # Another network is another client.
+    assert_equal(from_address(client, "2001:db8:1:3::1"), 200)
+    # An IPv4 client, and the same one written as an IPv4-mapped address.
+    assert_equal(from_address(client, "203.0.113.7"), 200)
+    assert_equal(from_address(client, "::ffff:203.0.113.7"), 200)
+    assert_equal(from_address(client, "203.0.113.7"), 429)
+    assert_equal(from_address(client, "::ffff:cb00:7107"), 429)
+    assert_equal(from_address(client, "203.0.113.8"), 200)
+    # The proxy's own requests (nothing forwarded) are the proxy's.
+    assert_equal(client.get("/hello").status, 200)
 
 
 def test_paths_left_out_and_no_fields() raises:

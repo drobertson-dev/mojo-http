@@ -303,7 +303,10 @@ ASGI 3.0, the HTTP and lifespan protocols:
   response is complete, the request is cancelled or the server stops;
   until then it waits. Each request waits on its own: cancelling one
   `receive` (a timeout, or Starlette's disconnect listener in a
-  `StreamingResponse`) affects no other request.
+  `StreamingResponse`) affects no other request. Once the response is
+  complete it says `http.disconnect` whatever is left of the body: an
+  upload the application answered without reading is not read for it
+  afterwards.
   - **What counts as a client leaving:** once its request has arrived
     whole, a client that closes its connection or its sending side (a FIN,
     or over TLS a close_notify) or resets it, over HTTP/1.1 or HTTP/2; an
@@ -372,7 +375,10 @@ ASGI 3.0, the HTTP and lifespan protocols:
     the server's code when it closed first: 1001 while draining, 1002,
     1007, 1008 or 1009 for what the client sent. After the client's close,
     and after the application's own, `send()` raises
-    `ClientDisconnected`.
+    `ClientDisconnected`. So does a `send()` kept and called after the
+    application has returned (a broadcaster's list of connections): the
+    WebSocket is over, and its message goes nowhere. A `receive()` kept
+    that long says `websocket.disconnect`.
   - **The application's close** takes a code and a reason (an invalid code
     or a reason past 123 bytes raises `ValueError`). Returning closes with
     1000, an exception with 1011; the server then waits up to two seconds

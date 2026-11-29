@@ -10,6 +10,9 @@ import threading
 
 # What requests saw of receive() after their body, by the name they gave.
 received = {}
+# The send() of each WebSocket that came to /ws/kept, kept past its handler's
+# return (as a broadcaster keeps its connections), for /send-kept.
+kept = []
 # Lifespan startups, one per event loop (several on a free-threaded CPython).
 startups = []
 _lock = threading.Lock()
@@ -119,6 +122,13 @@ async def websocket(scope, receive, send):
             received[name] = "sent"
         except OSError as error:
             received[name] = [message["type"], type(error).__name__]
+    elif path.startswith("/ws/kept"):
+        # Keeps its send() and returns once the client has gone.
+        await send({"type": "websocket.accept"})
+        kept.append(send)
+        while (await receive())["type"] != "websocket.disconnect":
+            pass
+        received[name] = "returned"
     elif path.startswith("/ws/push"):
         # As many 64 KiB messages as it can, to a client that may not read.
         await send({"type": "websocket.accept"})
@@ -326,6 +336,28 @@ async def app(scope, receive, send):
         message = await receive()
         received["early"] = len(message.get("body", b""))
         await send_json(send, {"read": received["early"], "more_body": message.get("more_body", False)})
+    elif path.startswith("/early-then-receive/"):
+        # Answers with its (streamed) body unread and calls receive() once
+        # the server is done with the request: http.disconnect.
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"answered"})
+        await asyncio.sleep(0.05)
+        try:
+            message = await asyncio.wait_for(receive(), 2)
+            received[path.rsplit("/", 1)[1]] = message["type"]
+        except asyncio.TimeoutError:
+            received[path.rsplit("/", 1)[1]] = "timed out"
+    elif path == "/send-kept":
+        # A message through each send() /ws/kept kept: what each call did.
+        outcomes = []
+        for stale in kept:
+            try:
+                await stale({"type": "websocket.send", "text": "for the one who left"})
+                outcomes.append("sent")
+            except OSError:
+                outcomes.append("OSError")
+        del kept[:]
+        await send_json(send, {"outcomes": outcomes})
     elif path == "/flood":
         # 1 MiB pieces as fast as send() lets them go; how many went, and
         # whether send() raised once the client left.

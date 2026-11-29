@@ -10,9 +10,12 @@
   twice the rate through.
 - **A client** is its address: the IPv4 address, or an IPv6 address's
   first 64 bits (one network). Behind a proxy, give the proxies to trust
-  (`proxy=ProxyHeaders(...)`): then it is the address they forward. With
-  `by_header`, it is that request field's value (an API key, say), and the
-  address for requests without one.
+  (`proxy=ProxyHeaders(...)`): then it is the address they forward,
+  counted the same way however it is written (an IPv6 address by its
+  first 64 bits, an IPv4-mapped one as the IPv4 address). A request whose
+  `X-Forwarded-For` has an entry that is not an address is counted as the
+  proxy's own. With `by_header`, it is that request field's value (an API
+  key, say), and the address for requests without one.
 - **`by_header` takes the field at its word.** Anyone can send any value,
   and each new value is a new client with a whole allowance. So it is for
   a value something has already checked: a gateway's consumer id, or a key
@@ -50,6 +53,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.time import perf_counter_ns
 
 from mojo_http.http import Middleware, ProxyHeaders, Request, Response
+from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
 
 comptime _NOTE = "*rate_limit"
 """Where the request stands with the limiter that has the least left for
@@ -77,6 +81,22 @@ def _hash(text: Span[UInt8, _]) -> UInt64:
     for b in text:
         h = (h ^ UInt64(b)) * 0x100000001B3
     return _mix(h)
+
+
+def _forwarded_client(text: String) -> UInt64:
+    """A forwarded address as the same client its connection would be: the
+    IPv4 address (an IPv4-mapped one too), or an IPv6 address's first 64
+    bits, however it is written."""
+    var v6 = Ipv6(0, 0)
+    if text.find(":") >= 0 and parse_ipv6(text, v6):
+        var mapped = v6.mapped_ipv4()
+        if mapped >= 0:
+            return _mix(UInt64(mapped) | (UInt64(1) << 40))
+        return _mix(v6.hi)
+    var v4 = parse_ipv4(text)
+    if v4 >= 0:
+        return _mix(UInt64(v4) | (UInt64(1) << 40))
+    return _hash(text.as_bytes())
 
 
 struct RateLimit(Copyable, Middleware):
@@ -162,7 +182,7 @@ struct RateLimit(Copyable, Middleware):
         if h == 0 and self._proxy.active():
             var forwarded = self._proxy.resolve(req).client.copy()
             if forwarded.byte_length() > 0:
-                h = _hash(forwarded.as_bytes())
+                h = _forwarded_client(forwarded)
         if h == 0:
             var v6 = req.peer_ipv6()
             if v6.hi != 0 or v6.lo != 0:

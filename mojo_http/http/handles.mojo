@@ -258,6 +258,10 @@ def _req_end(ca: Int):
     else:
         _bump(st[].s5xx, 1)
     cx[].response_hook(cx[].app, Request(k, c[].ctl_gen), info)
+    # Its path parameters and notes go with it: a request the server answers
+    # itself (a head it refuses) asks no application, so nothing else would
+    # clear them, and `on_response` would be given the last request's.
+    c[].params.clear()
     var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=cx[].ctl_pool)
     _ctl(k)[].gen += 1
     _ctl(k)[].conn = 0

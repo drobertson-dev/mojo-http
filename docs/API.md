@@ -933,7 +933,11 @@ a pause (`burst` changes that); the rest get a 429 with `Retry-After`.
 
 - A client is its address (an IPv6 address's first 64 bits), the address
   a trusted proxy forwards (`proxy=`), or a request field's value
-  (`by_header="X-API-Key"`).
+  (`by_header="X-API-Key"`). A forwarded address is counted as a
+  connection from it would be: an IPv6 one by its first 64 bits however
+  it is written, an IPv4-mapped one as the IPv4 address. A request whose
+  `X-Forwarded-For` has an entry that is not an address is counted as the
+  proxy's own.
 - `by_header` takes the field at its word: each new value is a new client
   with a whole allowance. It is for a value something has checked (a
   gateway's consumer id, a key verified before this middleware). Where

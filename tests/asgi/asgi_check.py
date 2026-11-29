@@ -431,6 +431,7 @@ WS_CASES = [
     "websocket.deny_403", "websocket.fail_before_accept_500", "websocket.return_before_accept_500",
     "websocket.fail_after_accept_1011", "websocket.return_after_accept_1000", "websocket.app_close",
     "websocket.client_close", "websocket.client_drop_1006", "websocket.send_after_disconnect",
+    "websocket.send_after_return",
     "websocket.misuse_raises", "websocket.backpressure", "websocket.bad_handshake",
 ]
 
@@ -556,6 +557,27 @@ def websockets(r, srv, caps):
         r.check("websocket.send_after_disconnect", isinstance(seen, list) and seen[0] == "websocket.disconnect"
                 and seen[1] != "sent", str(seen))
         c.s.close()
+    # A send() the application kept past its handler's return (a
+    # broadcaster's list of connections) raises, and its message reaches no
+    # one: not the next WebSocket, which may have what was the first's place
+    # in the server by then. Several follow it, so that one of them does.
+    with r.guard("websocket.send_after_return"):
+        if srv.processes > 1:
+            raise NotRun("the fixture's state is per process")
+        c = ws("/ws/kept/send_after_return")
+        c.close(1000)
+        c.message()
+        c.s.close()
+        returned = srv.seen("send_after_return")
+        others = [ws("/ws/echo/after_return_%d" % k) for k in range(4)]
+        outcomes = srv.json("/send-kept")["outcomes"]
+        got = []
+        for k, other in enumerate(others):
+            other.send(1, b"echo %d" % k)
+            got.append(other.message())
+            other.s.close()
+        r.check("websocket.send_after_return", returned == "returned" and outcomes == ["OSError"]
+                and got == [(1, b"echo %d" % k) for k in range(4)], f"{returned} {outcomes} {got}")
     # A subprotocol not offered, a sec-websocket-protocol field, a message
     # past 1 MiB, a send with neither text nor bytes, close code 1005, a
     # 124-byte reason: each raises ValueError.
@@ -749,7 +771,7 @@ def departures(r, srv):
 STREAMING = ["streaming.spec_version", "streaming.response_first_piece", "streaming.request_pieces",
              "streaming.request_chunked", "streaming.echo_duplex", "streaming.early_response",
              "streaming.backpressure", "streaming.send_raises_after_disconnect", "streaming.over_limit",
-             "streaming.call_after_its_response"]
+             "streaming.call_after_its_response", "streaming.receive_after_early_response"]
 
 
 def streaming(r, srv, caps, max_body):
@@ -867,6 +889,21 @@ def streaming(r, srv, caps, max_body):
         seen = json.loads(got[0][1]) if got else {}
         r.check("streaming.early_response", bool(got) and got[0][0] == 200 and seen.get("more_body") is True and seen.get("read", 0) > 0,
                 str(got[:1]))
+
+    # receive() after such a response, the upload unread: http.disconnect
+    # (the request is over for the server by then, and what it kept for it
+    # is gone).
+    with r.guard("streaming.receive_after_early_response"):
+        if srv.processes > 1:
+            raise NotRun("the fixture's state is per process: run with one process")
+        s = srv.socket()
+        s.sendall(b"POST /early-then-receive/after_early HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % max_body)
+        s.sendall(big[:1000])
+        got = srv.responses(s, s.makefile("rb"), 1, timeout=5)
+        after = srv.seen("after_early", 3.0)
+        s.close()
+        r.check("streaming.receive_after_early_response", bool(got) and got[0] == (200, b"answered")
+                and after == "http.disconnect", f"{got[:1]} {after}")
 
     # A streamed body past max_body: a 413 once it gets there, before the
     # response has started.
