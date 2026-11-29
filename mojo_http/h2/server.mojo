@@ -1171,6 +1171,8 @@ def _join_cookies(sc: ConnPtr):
             first = k
         else:
             sc[].inbuf.append_str("; ")
+        # (The value is bytes of this same buffer: `append` finds them again
+        # if making room for them moves the buffer.)
         sc[].inbuf.append(sc[].inbuf.ptr() + hd[].headers[4 * k + 2], hd[].headers[4 * k + 3])
         if k != first:
             # Remove field k (keep the order of the rest).

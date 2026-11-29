@@ -68,6 +68,67 @@ def test_integers_come_out_as_their_digits() raises:
         assert_equal(one.to_string(), String(v))
 
 
+def test_appends_its_own_bytes_when_they_move_to_the_front() raises:
+    # No room at the end but room at the front: making room moves the unread
+    # bytes there, and a source among them with them.
+    var b = ByteBuf(64)
+    b.append_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL")
+    b.consume(16)
+    assert_equal(b.writable(), 16)
+    b.append(b.read_ptr() + 4, 24)
+    assert_equal(b.cap, 64)
+    assert_equal(b.to_string(), "ghijklmnopqrstuvwxyzABCDEFGHIJKLklmnopqrstuvwxyzABCDEFGH")
+
+
+def test_appends_its_own_bytes_when_it_grows() raises:
+    # No room anywhere: new storage, and the old is freed. (A copy from the
+    # old storage is a report under AddressSanitizer; without it, usually the
+    # right bytes all the same, which is why the case above exists.)
+    var b = ByteBuf(64)
+    b.append_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL")
+    b.append(b.ptr() + 10, 26)
+    assert_true(b.cap > 64)
+    assert_equal(b.to_string(), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLabcdefghijklmnopqrstuvwxyz")
+    # Doubling itself, through every growth from two bytes to 8 KiB.
+    var c = ByteBuf(0)
+    c.append_str("ab")
+    for _ in range(12):
+        c.append(c.read_ptr(), c.readable())
+    assert_equal(c.readable(), 8192)
+    var all = c.to_string()
+    var bytes = all.as_bytes()
+    for i in range(8192):
+        assert_equal(bytes[i], UInt8(97 + (i & 1)), String("byte ", i))
+    # After some was read, too: the unread bytes move to the front of the new storage.
+    var d = ByteBuf(64)
+    d.append_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?")
+    d.consume(10)
+    d.append(d.read_ptr() + 26, 28)
+    assert_equal(d.to_string(), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?ABCDEFGHIJKLMNOPQRSTUVWXYZ!?")
+
+
+def test_a_field_made_of_its_own_bytes() raises:
+    var b = ByteBuf(64)
+    b.append_str("x-name" + "the value of it, which is this long" + "-fifteen-bytes!")
+    assert_equal(b.readable(), 56)
+    var before = b.to_string()
+    b.append_field(b.ptr(), 6, b.ptr() + 6, 35)
+    assert_equal(b.to_string(), before + "x-name: the value of it, which is this long\r\n")
+    # And with room: the same line.
+    var c = ByteBuf(256)
+    c.append_str("x-name" + "the value of it, which is this long")
+    c.append_field(c.ptr(), 6, c.ptr() + 6, 35)
+    assert_equal(c.to_string(), "x-namethe value of it, which is this longx-name: the value of it, which is this long\r\n")
+    # Moved to the front, not to new storage.
+    var d = ByteBuf(128)
+    d.append_str("................................................x-name" + "the value of it, which is this long")
+    d.consume(48)
+    assert_true(d.writable() < 45)
+    d.append_field(d.read_ptr(), 6, d.read_ptr() + 6, 35)
+    assert_equal(d.cap, 128)
+    assert_equal(d.to_string(), "x-namethe value of it, which is this longx-name: the value of it, which is this long\r\n")
+
+
 def test_take_gives_storage_only_if_none() raises:
     var pool = BufPool()
     var b = ByteBuf(0)

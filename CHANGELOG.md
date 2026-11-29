@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Security: joining a request's `cookie` fields no longer reads freed
+  memory (HTTP/2 and HTTP/3).** A request may carry `cookie` as several
+  fields, and the server joins them into one, in the buffer the fields
+  were decoded into. When that buffer had to grow to hold the joined
+  value, each value was still copied from where it had been, in storage
+  just freed. A few large cookies in one request were enough (four of 900
+  bytes), from any client, before any handler ran. Under AddressSanitizer
+  the server stops there; in an ordinary build the handler was given
+  whatever that storage held by then. `ByteBuf.append` and `append_field`
+  now find a source that is the buffer's own bytes again after making
+  room for it, so no caller can do this.
+
 ## 0.0.5 (2026-11-28)
 
 Three security fixes (static files, the PostgreSQL driver's default, the

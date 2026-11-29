@@ -365,6 +365,12 @@ def host_and_cookies(port, tls):
     assert r["body"] == b"example.test", r["body"]
     r = get(c, 3, "/req-header?name=cookie", extra=[("cookie", "a=1"), ("x-other", "o"), ("cookie", "b=2")])
     assert r["body"] == b"a=1; b=2", r["body"]
+    # They are joined in the buffer they were decoded into; large ones outgrow
+    # it while that happens.
+    for sid, (n, size) in ((5, (4, 900)), (7, (12, 1200)), (9, (3, 1900))):
+        cookies = ["k%d=%s" % (k, chr(97 + k) * size) for k in range(n)]
+        r = get(c, sid, "/req-header?name=cookie", extra=[("cookie", v) for v in cookies])
+        assert r["body"] == "; ".join(cookies).encode(), (n, size, len(r["body"]))
 
 
 @check

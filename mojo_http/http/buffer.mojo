@@ -216,13 +216,35 @@ struct ByteBuf(Movable):
         self.cap = new_cap
 
     @always_inline
+    def _moved(self, src: Int, n: Int, was_first: Int, was_live: Int) -> Int:
+        """Where the `n` bytes that were at `src` are, after `_make_room`.
+        Making room moves this buffer's unread bytes (to its front, or to
+        new storage, the old being freed): a source that was some of those
+        bytes (they began at `was_first`, `was_live` of them) moved with
+        them. Any other source is where it was."""
+        if src >= was_first and src + n <= was_first + was_live:
+            return self.read_ptr() + (src - was_first)
+        return src
+
+    @always_inline
     def append(mut self, src: Int, n: Int):
+        """`n` bytes at `src`, which may be bytes of this buffer."""
         # Inlined, so the copy of a literal (most of a response head) has a
         # constant length and compiles to plain moves.
         if n <= 0:
             return
-        self.reserve(n)
+        if self.writable() < n:
+            self._append_making_room(src, n)
+            return
         copy_bytes(Int(self._data.unsafe_ptr()) + self.end, src, n)
+        self.end += n
+
+    @no_inline
+    def _append_making_room(mut self, src: Int, n: Int):
+        var first = self.read_ptr()
+        var live = self.readable()
+        self._make_room(n)
+        copy_bytes(self.write_ptr(), self._moved(src, n, first, live), n)
         self.end += n
 
     @always_inline
@@ -232,8 +254,25 @@ struct ByteBuf(Movable):
 
     @always_inline
     def append_field(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
-        """A field's line, `name: value` and its CRLF, with room found once."""
-        self.reserve(name_len + value_len + 4)
+        """A field's line, `name: value` and its CRLF, with room found once.
+        The name and the value may be bytes of this buffer."""
+        if self.writable() < name_len + value_len + 4:
+            self._append_field_making_room(name, name_len, value, value_len)
+            return
+        self._put_field(name, name_len, value, value_len)
+
+    @no_inline
+    def _append_field_making_room(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        var first = self.read_ptr()
+        var live = self.readable()
+        self._make_room(name_len + value_len + 4)
+        self._put_field(
+            self._moved(name, name_len, first, live), name_len, self._moved(value, value_len, first, live), value_len
+        )
+
+    @always_inline
+    def _put_field(mut self, name: Int, name_len: Int, value: Int, value_len: Int):
+        """The field's line at the end, where there is room for it."""
         var at = Int(self._data.unsafe_ptr()) + self.end
         copy_bytes(at, name, name_len)
         at += name_len

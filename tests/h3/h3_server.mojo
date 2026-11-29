@@ -32,6 +32,11 @@ def hello(req: Request, res: Response):
     res.text(String("hello over ", "http/3" if req.is_http3() else "something else", "\n"))
 
 
+def cookie(req: Request, res: Response):
+    """The request's Cookie field, as a handler sees it."""
+    res.text(String(req.header("cookie")))
+
+
 def sum_query(req: Request, res: Response):
     var total = 0
     for part in String(req.query()).split("&"):
@@ -131,6 +136,7 @@ def app() -> Router:
     var r = Router()
     r.get("/hello", hello)
     r.get("/baseline2", sum_query)
+    r.get("/cookie", cookie)
     r.get("/big", big)
     r.get("/t/body", trailed)
     r.get[trailed_stream]("/t/stream")

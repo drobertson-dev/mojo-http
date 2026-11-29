@@ -600,6 +600,12 @@ async def main(port):
         check(r["headers"].get("content-type") == "text/plain" and "date" in r["headers"], "its fields")
         r = await c.request(b"GET", b"/baseline2?a=13&b=42")
         check(r["body"] == b"55", "GET /baseline2?a=13&b=42")
+        # Cookie fields are joined into one, in the buffer they were decoded
+        # into; large ones outgrow it while that happens.
+        for n, size in ((2, 10), (4, 900), (12, 1200)):
+            cookies = [b"k%d=" % k + bytes([97 + k]) * size for k in range(n)]
+            r = await c.request(b"GET", b"/cookie", extra=[(b"cookie", v) for v in cookies])
+            check(bytes(r["body"]) == b"; ".join(cookies), f"{n} cookie fields of {size} bytes arrive as one, joined")
         parts = b"".join(b"part %d of a streamed response, over and over\n" % i for i in range(5))
         r = await c.request(b"GET", b"/parts")
         check(r["body"] == parts, "an async handler streaming five sends")
