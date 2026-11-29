@@ -718,7 +718,9 @@ route a method (`POST /package.Service/Method`), with no generated code.
 - **Protocol Buffers' wire format** (`ProtoReader`, `ProtoWriter`):
   varints, zigzag, the fixed widths, floats, length-delimited fields,
   nested messages and packed repeated fields (`ProtoPacked`); groups and
-  malformed input refused. The typed writers follow proto3's implicit
+  malformed input refused. `bytes`, `text` and `packed` give nothing for
+  a field that isn't length-delimited, whatever a message sends where a
+  string was expected. The typed writers follow proto3's implicit
   presence (zero values left out).
 - **Code from a `.proto` file:** `python3 tools/proto_to_mojo.py
   greeter.proto -o greeter_pb.mojo` (proto3; plain Python, nothing to

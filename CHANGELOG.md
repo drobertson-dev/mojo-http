@@ -29,6 +29,14 @@
   held a hundred buffered responses for as long as the client liked. The
   deadline now stands until a frame's worth (16 KiB) has gone since the
   stream was blocked, or all that was left.
+- **Security: `ProtoReader`'s `bytes`, `text`, `text_ok` and `packed`
+  give nothing for a field that is not length-delimited.** They took the
+  field's value for an offset into the message, which for a varint or
+  fixed field is a number the sender chose: a gRPC handler that read a
+  string field the way the module's own example does was stopped, and
+  the server with it, by a four-byte message, and `packed` and `text_ok`
+  read outside the message. The handlers and generated bindings in this
+  repository check the wire type first and were not affected.
 - **Security: `head` is not HEAD.** The server compared the method with
   "HEAD" without regard to case, so `head`, `Head` and the rest were
   answered with a Content-Length and no body, by HTTP/1.1, HTTP/2 and

@@ -278,7 +278,11 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
 
     def bytes(self) -> Span[UInt8, Self.origin]:
         """A length-delimited value (bytes, a string, a nested message, a
-        packed repeated field): a view of the input."""
+        packed repeated field): a view of the input. Empty for a field of
+        another wire type: `_value` is then a number the sender chose, not
+        an offset `next` checked."""
+        if self.wire != WIRE_LEN:
+            return self.data[0:0]
         return self.data[self._value : self._value + self._len]
 
     def text(self) -> StringSpan[Self.origin]:
@@ -287,7 +291,7 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
 
     def text_ok(self) -> Bool:
         """Whether a string field's bytes are UTF-8, as proto3 requires."""
-        return utf8_valid(self.p + self._value, self._len)
+        return self.wire == WIRE_LEN and utf8_valid(self.p + self._value, self._len)
 
     def field_bytes(self) -> Span[UInt8, Self.origin]:
         """The current field as it came, tag and all: what a message keeps
@@ -301,7 +305,9 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
 
     def packed(self) -> ProtoPacked:
         """A length-delimited field's bytes as a packed repeated field's
-        values."""
+        values (none for a field of another wire type)."""
+        if self.wire != WIRE_LEN:
+            return ProtoPacked(self.p, 0)
         return ProtoPacked(self.p + self._value, self._len)
 
 

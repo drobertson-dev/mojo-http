@@ -126,6 +126,36 @@ def test_unknown_fields_and_malformed() raises:
     assert_true(r5.bad)
 
 
+def test_a_number_is_not_read_as_a_length() raises:
+    # Field 1 as a varint (1,000,000), then as a 64-bit and a 32-bit value,
+    # where a handler expects a string, bytes or a packed field. What the
+    # sender put there is a number of its choosing, not a place in the
+    # message: the accessors for lengths give nothing.
+    var data: List[UInt8] = [0x08, 0xC0, 0x84, 0x3D, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x0D, 0xFF, 0xFF, 0xFF, 0x7F]
+    var r = ProtoReader(Span(data))
+    var fields = 0
+    while r.next():
+        fields += 1
+        assert_equal(r.field, 1)
+        assert_equal(len(r.bytes()), 0)
+        assert_equal(r.text().byte_length(), 0)
+        assert_false(r.text_ok())
+        var values = r.packed()
+        assert_false(values.more())
+    assert_false(r.bad)
+    assert_equal(fields, 3)
+    # And a length-delimited field is read as before.
+    var text: List[UInt8] = [0x0A, 0x02, 0x68, 0x69, 0x12, 0x03, 0x01, 0x02, 0x03]
+    var r2 = ProtoReader(Span(text))
+    assert_true(r2.next())
+    assert_equal(String(r2.text()), "hi")
+    assert_true(r2.text_ok())
+    assert_true(r2.next())
+    assert_equal(len(r2.bytes()), 3)
+    var packed = r2.packed()
+    assert_true(packed.more())
+
+
 def test_grpc_message_text() raises:
     assert_equal(grpc_message_text("plain words"), "plain words")
     assert_equal(grpc_message_text("100% ü"), "100%25 %C3%BC")
