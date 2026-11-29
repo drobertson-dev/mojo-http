@@ -96,6 +96,7 @@ from .frames import (
     CONNECTION_CLOSE_APP,
     CONNECTION_ID_LIMIT_ERROR,
     CRYPTO,
+    CRYPTO_BUFFER_EXCEEDED,
     CRYPTO_ERROR,
     INTERNAL_ERROR,
     DATA_BLOCKED,
@@ -168,9 +169,17 @@ comptime STREAM_WINDOW = 1 << 20
 comptime CONN_WINDOW = 16 << 20
 comptime IDLE_TIMEOUT_MS = 30_000
 comptime ACK_DELAY_NS = 25_000_000
+comptime _ACK_DELAY_MAX_US = 3_600_000_000
+"""The largest ACK Delay taken from a frame, in microseconds (`_on_ack_ranges`)."""
+comptime _DRAIN_MAX_NS = 3 * IDLE_TIMEOUT_MS * 1_000_000
+"""The longest a closed connection is kept (the closing and draining periods are three
+PTOs, RFC 9000 10.2; no estimate of the client's making keeps one longer than this)."""
 comptime MIN_INITIAL_DATAGRAM = 1200
 comptime RECEIVE_MAX = 1500
 """The largest datagram we take (our max_udp_payload_size)."""
+comptime CRYPTO_WINDOW = 64 * 1024
+"""How far past what TLS has read a CRYPTO frame may reach, at each level: the most
+out-of-order handshake data kept (RFC 9000 7.5 asks for at least 4096)."""
 
 comptime STATE_HANDSHAKE = 0
 comptime STATE_OPEN = 1
@@ -878,9 +887,13 @@ struct QuicConn(Movable):
             if plen < 0:
                 if level == QUIC_APP and self._is_stateless_reset(data, n):
                     self.state = STATE_DRAINING
-                    self.drain_deadline = now + 3 * self._pto()
+                    self.drain_deadline = now + self._drain_ns()
                     return
                 continue  # not authentic: dropped (RFC 9001 5.5)
+            if self.recovery.is_duplicate(_space(level), pn):
+                # Dropped before its frames are read (RFC 9000 12.3): they were acted on
+                # again for every copy, and only then was the copy noticed.
+                continue
             if level == QUIC_HANDSHAKE and self.rx[QUIC_INITIAL].ready():
                 # Its address is proven, if a token hadn't already (RFC 9000 8.1), and
                 # the client has left Initial (RFC 9001 4.9.1): what we sent there may
@@ -1044,7 +1057,7 @@ struct QuicConn(Movable):
                 code = self._on_retire_cid(f.a)
             elif t == CONNECTION_CLOSE or t == CONNECTION_CLOSE_APP:
                 self.state = STATE_DRAINING
-                self.drain_deadline = now + 3 * self._pto()
+                self.drain_deadline = now + self._drain_ns()
                 return 0
             # PING, the BLOCKED frames and MAX_STREAMS need nothing more here.
             if code != 0:
@@ -1053,6 +1066,11 @@ struct QuicConn(Movable):
 
     def _pto(self) -> Int:
         return self.recovery.smoothed_rtt + max(4 * self.recovery.rttvar, 1_000_000) + self.recovery.max_ack_delay
+
+    def _drain_ns(self) -> Int:
+        """How long a closing or draining connection stays: three PTOs, within a bound."""
+        var d = 3 * self._pto()
+        return d if d > 0 and d < _DRAIN_MAX_NS else _DRAIN_MAX_NS
 
     def _on_ack(mut self, payload: Int, n: Int, f: Frame, level: Int, now: Int) -> Int:
         var ranges = RangeSet()
@@ -1072,7 +1090,11 @@ struct QuicConn(Movable):
                 return PROTOCOL_VIOLATION
             ranges.add(smallest, largest + 1)
         var exponent = self.peer_params.ack_delay_exponent if self.have_peer_params else 3
-        var delay = (f.b << exponent) * 1000
+        # The field is any varint and the exponent up to 20: shifted and scaled as they
+        # came, the product wrapped, and a negative delay made the RTT estimate whatever
+        # the client liked (years). A delay past an hour says nothing more than an hour.
+        var delay = min(f.b, _ACK_DELAY_MAX_US >> exponent) << exponent
+        delay = min(delay, _ACK_DELAY_MAX_US) * 1000
         var acked = List[SentPacket]()
         var lost = List[SentPacket]()
         swap(acked, self.acked)
@@ -1151,9 +1173,12 @@ struct QuicConn(Movable):
                         self.stream_frames_due = True
 
     def _on_crypto(mut self, payload: Int, f: Frame, level: Int, now: Int) -> Int:
-        var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, f.a + f.data_len + 65536)
+        # The limit is counted from what TLS has taken, not from the frame's own offset
+        # (which made it no limit: one byte at offset 2^62 was a 2^62-byte reservation).
+        var limit = self.crypto_rx[level].read_offset + CRYPTO_WINDOW
+        var code = self.crypto_rx[level].insert(f.a, payload + f.data, f.data_len, False, limit)
         if code != REASSEMBLY_OK:
-            return CRYPTO_ERROR + 80  # CRYPTO_BUFFER_EXCEEDED is the closest
+            return CRYPTO_BUFFER_EXCEEDED
         while self.crypto_rx[level].readable() > 0:
             self.crypto_progress = True
             var r = self.crypto_rx[level].readable()
@@ -1340,10 +1365,17 @@ struct QuicConn(Movable):
             return FINAL_SIZE_ERROR
         if f.c < self.streams[i].recv.highest:
             return FINAL_SIZE_ERROR
+        # A final size counts against flow control as the bytes would have (RFC 9000
+        # 4.5): unchecked, three of 2^62 wrapped `recv_data` negative, and the
+        # connection's limit never fired again.
+        if f.c > self.streams[i].recv_limit:
+            return FLOW_CONTROL_ERROR
         self.recv_data += f.c - self.streams[i].recv.highest
         self.streams[i].recv.highest = f.c
         self.streams[i].recv.final_size = f.c
         self.streams[i].reset = True
+        if self.recv_data > self.max_data_local:
+            return FLOW_CONTROL_ERROR
         return 0
 
     # ------------------------------------------------------------ the application
@@ -2013,7 +2045,7 @@ struct QuicConn(Movable):
         if self.close_pending and total > 0:
             self.close_pending = False
             self.state = STATE_DRAINING  # one close, then quiet
-            self.drain_deadline = now + 3 * self._pto()
+            self.drain_deadline = now + self._drain_ns()
         if self.probe_again > 0 and total > 0:
             self.probe_again -= 1
             self._crypto_again()  # the next datagram carries the flight once more

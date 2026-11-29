@@ -184,5 +184,89 @@ def test_records_read_back() raises:
     assert_equal(r.item(APP_SPACE, r.spaces[APP_SPACE].sent[0].item_at + 3), 7)
 
 
+def test_an_ack_delay_is_never_taken_as_negative() raises:
+    # The delay comes from the peer's frame. One that had wrapped negative
+    # was "taken off" a sample by adding years to it.
+    var r = Recovery()
+    r.handshake_confirmed = True
+    send(r, APP_SPACE, 0, 2)
+    var first = RangeSet()
+    first.add(0, 1)
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    assert_true(r.on_ack(APP_SPACE, first, 0, 20 * MS, acked, lost))
+    var second = RangeSet()
+    second.add(1, 2)
+    assert_true(r.on_ack(APP_SPACE, second, -(1 << 60), 40 * MS, acked, lost))
+    assert_true(r.smoothed_rtt <= 40 * MS, String(r.smoothed_rtt))
+    assert_true(r.rttvar <= 40 * MS, String(r.rttvar))
+
+
+def test_acknowledged_packets_leave_and_the_rest_keep_their_order() raises:
+    var r = Recovery()
+    r.handshake_confirmed = True
+    send(r, APP_SPACE, 0, 10)
+    # 0 and 1: nothing below them to lose, 2 to 9 stay.
+    var a = RangeSet()
+    a.add(0, 2)
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    assert_true(ack(r, APP_SPACE, a, 20 * MS, acked, lost))
+    assert_equal(len(acked), 2)
+    assert_equal(len(lost), 0)
+    assert_equal(len(r.spaces[APP_SPACE].sent), 8)
+    for k in range(8):
+        assert_equal(r.spaces[APP_SPACE].sent[k].pn, 2 + k)
+    # 4 and 5, from the middle: 2 is three below the largest and lost; 3, and 6 to 9, stay.
+    var b = RangeSet()
+    b.add(4, 6)
+    acked.clear()
+    assert_true(ack(r, APP_SPACE, b, 21 * MS, acked, lost))
+    assert_true(len(acked) == 2 and acked[0].pn == 4 and acked[1].pn == 5)
+    assert_true(len(lost) == 1 and lost[0].pn == 2)
+    var left: List[Int] = [3, 6, 7, 8, 9]
+    assert_equal(len(r.spaces[APP_SPACE].sent), len(left))
+    for k in range(len(left)):
+        assert_equal(r.spaces[APP_SPACE].sent[k].pn, left[k])
+    # An ACK of what isn't there (already gone, or never sent) changes nothing.
+    var c = RangeSet()
+    c.add(0, 3)
+    c.add(100, 200)
+    acked.clear()
+    lost.clear()
+    _ = ack(r, APP_SPACE, c, 22 * MS, acked, lost)
+    assert_equal(len(acked), 0)
+    assert_equal(len(r.spaces[APP_SPACE].sent), len(left))
+    # Several ranges at once, with packets between and after them.
+    var r2 = Recovery()
+    r2.handshake_confirmed = True
+    send(r2, APP_SPACE, 0, 50)
+    var d = RangeSet()
+    d.add(3, 5)
+    d.add(10, 20)
+    d.add(30, 31)
+    d.add(45, 48)
+    var acked2 = List[SentPacket]()
+    var lost2 = List[SentPacket]()
+    assert_true(ack(r2, APP_SPACE, d, 20 * MS, acked2, lost2))
+    assert_equal(len(acked2), 2 + 10 + 1 + 3)
+    for k in range(1, len(acked2)):
+        assert_true(acked2[k - 1].pn < acked2[k].pn)
+    # Largest acknowledged 47: everything unacknowledged up to 44 is lost, 48 and 49 stay.
+    assert_equal(len(acked2) + len(lost2) + len(r2.spaces[APP_SPACE].sent), 50)
+    assert_true(len(r2.spaces[APP_SPACE].sent) == 2 and r2.spaces[APP_SPACE].sent[0].pn == 48 and r2.spaces[APP_SPACE].sent[1].pn == 49)
+
+
+def test_a_packet_number_too_old_to_tell_is_a_duplicate() raises:
+    # Only the last 32 ranges of numbers received are kept. One below them
+    # can't be told from one seen before, and is dropped as one would be.
+    var r = Recovery()
+    for k in range(101):
+        assert_true(r.on_packet_received(APP_SPACE, 2 * k, True, k * MS))
+    assert_false(r.on_packet_received(APP_SPACE, 200, True, 200 * MS))  # seen
+    assert_true(r.on_packet_received(APP_SPACE, 199, True, 200 * MS))  # new, and recent
+    assert_false(r.on_packet_received(APP_SPACE, 1, True, 201 * MS))  # long forgotten
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

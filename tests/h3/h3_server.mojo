@@ -97,6 +97,25 @@ __async def slow(req: Request, res: Response) -> Int:
     return 0
 
 
+@no_inline
+def view_sum(tag: StringSpan) -> Int:
+    """The bytes of a view of the request's head, added up."""
+    var total = 0
+    for b in tag.as_bytes():
+        total += Int(b)
+    return total
+
+
+__async def late_view(req: Request, res: Response) -> Int:
+    """Takes a view of the head, waits, and reads through the view after,
+    as a handler may until it returns: whether or not its client still
+    wants the answer by then."""
+    var tag = req.header("x-tag")
+    _ = __await sleep_ms(300)
+    res.text(String(view_sum(tag)))
+    return 0
+
+
 __async def ws_echo(req: Request, res: Response) -> Int:
     var ws = res.websocket()
     if __await ws.accept() != 0:
@@ -143,6 +162,7 @@ def app() -> Router:
     r.get[stream_parts]("/parts")
     r.post[echo_body]("/echo")
     r.get[slow]("/slow")
+    r.post[late_view]("/late-view")
     r.get("/drain", drain)
     r.get[ws_echo]("/ws/echo")
     r.get[ws_goodbye]("/ws/goodbye")

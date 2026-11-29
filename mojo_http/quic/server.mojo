@@ -88,6 +88,11 @@ comptime _MAX_PER_STEP = 512
 """Datagrams read in one step before the rest wait for the next (the
 other tasks on the worker get their turn)."""
 
+comptime _RETRY_ABOVE = 4096
+"""Connections an endpoint holds before every new client is asked to prove its
+address first (a Retry), whether or not `retry` is set: datagrams with made-up
+source addresses then open no more of them."""
+
 comptime STEP_STOPPED = -1
 
 comptime _RESET_MIN = 21
@@ -284,7 +289,7 @@ struct QuicServer(Movable):
                 kind = TOKEN_BAD_RETRY  # not the ID that Retry gave
             if kind == TOKEN_BAD_RETRY:
                 return
-            if self.retry and kind != TOKEN_RETRY and kind != TOKEN_NEW:
+            if (self.retry or len(self.conns) >= _RETRY_ABOVE) and kind != TOKEN_RETRY and kind != TOKEN_NEW:
                 self._send_retry(data, h, peer, now)
                 return
             if kind != TOKEN_RETRY:

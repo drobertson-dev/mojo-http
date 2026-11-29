@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **Security: QUIC limits a client could set aside (HTTP/3, when
+  enabled).** Six in the transport, all reachable before or without a
+  completed handshake except where said:
+  - One Initial datagram with handshake data at a large offset stopped
+    the whole process, or took hundreds of megabytes: the limit on
+    out-of-order CRYPTO data was counted from the frame's own offset, so
+    it was no limit, and room was set aside up to that offset. It is 64
+    KiB past what TLS has read.
+  - An ACK Delay large enough to wrap made the round-trip estimate years,
+    and a connection closed after that was kept for three of those
+    "probe timeouts": never removed. The delay is bounded and never
+    negative, and a closed connection is kept 90 s at most.
+  - A RESET_STREAM's final size was not held to flow control; three such
+    frames wrapped the connection's count of received bytes, and its 16
+    MiB limit said nothing after.
+  - Each ACK frame walked every packet in flight, and a datagram holds a
+    couple of hundred ACK frames: a client that stopped acknowledging
+    could spend 14 ms of the server for each datagram. The packets a
+    frame acknowledges are found by bisection.
+  - A duplicate packet's frames were acted on before the duplicate was
+    noticed, and a number older than the 32 ranges remembered was taken
+    for new. Both are dropped first.
+  - A datagram that only looked like a first Initial opened a connection,
+    with no limit on how many. An endpoint holding 4,096 now asks every
+    new client to prove its address first (a Retry), as `h3_retry` does
+    always.
+- **Security: a request given up over HTTP/3 keeps its buffers until its
+  handler has returned, and giving requests up has a rate.** A client's
+  RESET_STREAM or STOP_SENDING (or its connection closing) stopped the
+  request's async handler and, in the same step, gave the request's
+  buffers back: to the pool, where the next request's head was decoded
+  into them, or to the allocator. A handler that used a view of the head
+  or of a body chunk after an await then read another request's bytes,
+  or freed memory. The buffers now stay as they were until the task has
+  returned, as over HTTP/2. And nothing limited how many requests a
+  client opened and gave up: 256 at once and 128 a second now, then the
+  connection closes with H3_EXCESSIVE_LOAD.
 - **Security: an HTTP/2 or HTTP/3 method is a token, and a Host agrees
   with `:authority`.** `:method` was held only to being text, so it
   could carry spaces and line breaks; this library's reverse proxy wrote

@@ -195,6 +195,12 @@ with it.
 - **Extended CONNECT (RFC 9220):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1,
   and WebSockets on request streams, as over HTTP/2
   ([WebSockets](#websockets-rfc-6455)).
+- **Requests given up:** a client's RESET_STREAM or STOP_SENDING, or
+  its connection closing, stops the request's handler; the request's
+  buffers stay as they were until the handler has returned, as its views
+  of them do. A client may give up 256 requests the server was working
+  on at once and 128 a second after, as over HTTP/2; past that the
+  connection closes with H3_EXCESSIVE_LOAD.
 - **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
   connections; each connection sends GOAWAY with the first client stream
   it hasn't seen, refuses later ones with H3_REQUEST_REJECTED (never
@@ -225,7 +231,9 @@ reverse proxy (below). Plain and under ASAN.
 
 - **Packets:** protection and header protection on AWS-LC (checked byte for
   byte against RFC 9001's Appendix A), coalesced packets, packet numbers in
-  their spaces, duplicates dropped, a client's first Initial only in a
+  their spaces, duplicates dropped before their frames are read (a number
+  older than the 32 ranges remembered counts as one), a client's first
+  Initial only in a
   datagram of 1200 bytes or more. QUIC v1 and v2 (RFC 9369); a datagram that large
   in another version gets a Version Negotiation packet. A client that would rather
   have v2 than v1 (it lists v2 first in RFC 9368's `version_information`) gets it,
@@ -281,6 +289,14 @@ reverse proxy (below). Plain and under ASAN.
   NEW_TOKEN's a day, neither past a restart. An Initial with a Retry token
   that doesn't open is dropped (RFC 9000 8.1.2 allows that instead of
   INVALID_TOKEN, and it builds nothing for a forged source).
+  Without `h3_retry`, an endpoint that holds 4,096 connections asks every
+  new client for a Retry all the same, until it holds fewer.
+- **Limits a client can't move:** handshake (CRYPTO) data is kept out of
+  order only within 64 KiB of what TLS has read (CRYPTO_BUFFER_EXCEEDED
+  past that); a RESET_STREAM's final size counts against the stream's and
+  the connection's flow control as the bytes would; an ACK Delay is taken
+  as an hour at most and never as negative; a closed connection is kept
+  for three probe timeouts and 90 s at most.
 - **Connection IDs (RFC 9000 5.1):** a client gets up to four of ours, as many as its
   `active_connection_id_limit` lets it hold, and a new one for each it retires; we hold
   up to four of its, retiring what its Retire Prior To says.

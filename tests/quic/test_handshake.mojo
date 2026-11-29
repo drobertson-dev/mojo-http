@@ -7,7 +7,8 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import _ITEM_CRYPTO, _chosen_version, QuicConn
+from mojo_http.quic.conn import _ITEM_CRYPTO, STATE_CLOSING, _chosen_version, QuicConn
+from mojo_http.quic.frames import CRYPTO_BUFFER_EXCEEDED
 from mojo_http.quic.packet import QUIC_V2
 from mojo_http.quic.protection import INITIAL_SECRET_LEN, QUIC_V1, PacketKeys, initial_secrets
 from mojo_http.quic.recovery import APP_SPACE, HANDSHAKE_SPACE, INITIAL_SPACE
@@ -79,6 +80,13 @@ def test_a_probe_goes_out_twice() raises:
 def _client_ping(dcid: List[UInt8], pn: Int) raises -> List[UInt8]:
     """A client's Initial carrying a PING, padded to 1200 bytes, sealed with the client's
     Initial keys for `dcid`."""
+    var ping: List[UInt8] = [0x01]
+    return _client_initial(dcid, pn, ping)
+
+
+def _client_initial(dcid: List[UInt8], pn: Int, frames: List[UInt8]) raises -> List[UInt8]:
+    """A client's Initial carrying `frames`, padded to 1200 bytes, sealed with the client's
+    Initial keys for `dcid` (which anyone can work out: the client chose the ID)."""
     var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
     assert_true(initial_secrets(Int(dcid.unsafe_ptr()), len(dcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32))
     var keys = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
@@ -97,8 +105,9 @@ def _client_ping(dcid: List[UInt8], pn: Int) raises -> List[UInt8]:
     p.append(UInt8(length & 0xFF))
     p.append(UInt8(pn))
     var header_len = len(p)
-    p.append(0x01)  # PING, then PADDING
-    for _ in range(payload_len - 1):
+    for b in frames:
+        p.append(b)
+    for _ in range(payload_len - len(frames)):  # then PADDING
         p.append(0)
     for _ in range(16):
         p.append(0)
@@ -123,6 +132,50 @@ def test_a_waiting_client_gets_the_flight_again_twice_at_most() raises:
         assert_true(_drain(c, 1000 + pn) > 0)
     _ = peer^
     _ = config^
+
+
+def _crypto_at(offset: Int) -> List[UInt8]:
+    """A CRYPTO frame of one byte at `offset` (an 8-byte varint)."""
+    var f: List[UInt8] = [0x06]
+    f.append(UInt8(0xC0 | ((offset >> 56) & 0x3F)))
+    for shift in [48, 40, 32, 24, 16, 8, 0]:
+        f.append(UInt8((offset >> shift) & 0xFF))
+    f.append(0x01)
+    f.append(0x58)
+    return f^
+
+
+def _after_crypto_at(offset: Int) raises -> QuicConn:
+    """A new connection after a client's first Initial with that frame."""
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var peer = List[UInt8](length=PEER_SIZE, fill=0)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, peer.copy(), 0)
+    var first = _client_initial(id, 0, _crypto_at(offset))
+    c.on_datagram(Int(first.unsafe_ptr()), len(first), Int(peer.unsafe_ptr()), 1000)
+    _ = first^
+    _ = peer^
+    _ = config^
+    return c^
+
+
+def test_handshake_data_far_ahead_is_refused() raises:
+    # A CRYPTO frame's offset is the sender's to choose, and anyone can seal
+    # an Initial. What is kept out of order is what lies within 64 KiB of
+    # what TLS has read; further is CRYPTO_BUFFER_EXCEEDED, and nothing is
+    # set aside for it (a byte at 2^40 was a reservation of 2^40).
+    var far = _after_crypto_at(1 << 40)
+    assert_equal(far.state, STATE_CLOSING)
+    assert_equal(far.close_code, CRYPTO_BUFFER_EXCEEDED)
+    assert_true(far.crypto_rx[QUIC_INITIAL].buf.cap <= 1 << 20)
+    var farthest = _after_crypto_at((1 << 62) - 2)
+    assert_equal(farthest.close_code, CRYPTO_BUFFER_EXCEEDED)
+    var just_over = _after_crypto_at(65536)
+    assert_equal(just_over.close_code, CRYPTO_BUFFER_EXCEEDED)
+    # Within it, the byte is kept for when the bytes before it come.
+    var within = _after_crypto_at(65535)
+    assert_true(within.state < STATE_CLOSING)
+    assert_equal(within.crypto_rx[QUIC_INITIAL].highest, 65536)
 
 
 def _one_rtt(keys: PacketKeys, dcid: List[UInt8], pn: Int) -> List[UInt8]:

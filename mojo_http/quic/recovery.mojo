@@ -80,6 +80,9 @@ struct Space(Movable):
     var eliciting_in_flight: Int
     var received: RangeSet
     """Packet numbers received (for ACK frames, and to drop duplicates)."""
+    var received_floor: Int
+    """Packet numbers below this were let go of (`received` keeps 32 ranges): one that
+    comes now can't be told from a duplicate, and is dropped as one (RFC 9000 12.3)."""
     var largest_received_time: Int
     var ack_pending: Bool
     """Something ack-eliciting arrived since our last ACK in this space."""
@@ -100,6 +103,7 @@ struct Space(Movable):
         self.last_ack_eliciting_time = 0
         self.eliciting_in_flight = 0
         self.received = RangeSet()
+        self.received_floor = 0
         self.largest_received_time = 0
         self.ack_pending = False
         self.eliciting_unacked = 0
@@ -252,7 +256,7 @@ struct Recovery(Movable):
             self.has_rtt_sample = True
             return
         self.min_rtt = min(self.min_rtt, latest)
-        var delay = ack_delay
+        var delay = max(ack_delay, 0)  # never negative: it is only ever taken off a sample
         if space == APP_SPACE and self.handshake_confirmed:
             delay = min(delay, self.max_ack_delay)
         var adjusted = latest
@@ -280,19 +284,38 @@ struct Recovery(Movable):
         var any_eliciting = False
         var largest_newly_time = -1
         var first = len(acked)
-        var kept = 0
-        for i in range(len(self.spaces[space].sent)):
-            var p = self.spaces[space].sent[i]
-            if acked_ranges.contains(p.pn):
+        # `sent` is in packet number order: each range's packets are found by bisection,
+        # and nothing moves unless a packet leaves. (Every ACK frame used to walk the
+        # whole list, and a packet holds a couple of hundred ACK frames: with ten
+        # thousand packets in flight, one datagram of frames that acknowledged nothing
+        # cost 14 ms.)
+        var n = len(self.spaces[space].sent)
+        var kept = -1  # where the next packet that stays goes, once one has left
+        var from_ = 0  # packets before this are dealt with
+        for k in range(len(acked_ranges)):
+            var lo = self._sent_at_or_after(space, acked_ranges.start(k), from_)
+            var hi = self._sent_at_or_after(space, acked_ranges.end(k), lo)
+            if lo == hi:
+                continue
+            if kept < 0:
+                kept = lo
+            else:
+                for m in range(from_, lo):
+                    self.spaces[space].sent[kept] = self.spaces[space].sent[m]
+                    kept += 1
+            for m in range(lo, hi):
+                var p = self.spaces[space].sent[m]
                 if p.pn == largest:
                     largest_newly_time = p.time_sent
                 if p.ack_eliciting:
                     any_eliciting = True
                 acked.append(p)
-            else:
-                self.spaces[space].sent[kept] = p
+            from_ = hi
+        if kept >= 0:
+            for m in range(from_, n):
+                self.spaces[space].sent[kept] = self.spaces[space].sent[m]
                 kept += 1
-        self._keep_first(space, kept)
+            self._keep_first(space, kept)
         if len(acked) == first:
             return True
         if largest_newly_time >= self.path_start and any_eliciting:
@@ -305,6 +328,19 @@ struct Recovery(Movable):
         self.detect_lost(space, now, lost)
         self.pto_count = 0  # the peer is answering (we're a server: validated)
         return True
+
+    def _sent_at_or_after(self, space: Int, pn: Int, start: Int) -> Int:
+        """The index, from `start` on, of the first packet in `sent` numbered `pn` or
+        higher (its length if none)."""
+        var lo = start
+        var hi = len(self.spaces[space].sent)
+        while lo < hi:
+            var mid = (lo + hi) // 2
+            if self.spaces[space].sent[mid].pn < pn:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
 
     def _on_acked_cc(mut self, p: SentPacket):
         if p.time_sent <= self.recovery_start:
@@ -457,14 +493,21 @@ struct Recovery(Movable):
 
     # ------------------------------------------------------------ receiving
 
+    def is_duplicate(self, space: Int, pn: Int) -> Bool:
+        """Whether packet `pn` was received before (or is too old to tell): asked once
+        a packet has authenticated and before any of its frames is acted on."""
+        return pn < self.spaces[space].received_floor or self.spaces[space].received.contains(pn)
+
     def on_packet_received(mut self, space: Int, pn: Int, ack_eliciting: Bool, now: Int) -> Bool:
         """A packet authenticated: False if it is a duplicate (drop it)."""
-        if self.spaces[space].received.contains(pn):
+        if self.is_duplicate(space, pn):
             return False
         if pn > self.spaces[space].received.highest():
             self.spaces[space].largest_received_time = now
         self.spaces[space].received.add(pn, pn + 1)
-        self.spaces[space].received.keep_last(32)
+        if len(self.spaces[space].received) > 32:
+            self.spaces[space].received.keep_last(32)
+            self.spaces[space].received_floor = self.spaces[space].received.lowest()
         if ack_eliciting:
             self.spaces[space].ack_pending = True
             self.spaces[space].eliciting_unacked += 1

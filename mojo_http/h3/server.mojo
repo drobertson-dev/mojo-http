@@ -49,7 +49,7 @@ from mojo_http.h2.server import build_request_head
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
-from mojo_http.http.websocket import ws_end, ws_unaccepted
+from mojo_http.http.websocket import ws_end, ws_free, ws_unaccepted
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -131,6 +131,11 @@ comptime _BODY_HIGH = 256 * 1024
 past that the stream waits in QUIC's flow control."""
 comptime _FILE_STEP = 64 * 1024
 comptime _POOL_MAX = 256
+comptime _RESET_BURST = 256
+comptime _RESET_RATE = 128
+"""A client's resets of requests we were still working on (RESET_STREAM, STOP_SENDING):
+this many at once, and this many a second, as over HTTP/2 (Rapid Reset); past that the
+connection closes with H3_EXCESSIVE_LOAD."""
 
 # What a client stream is to us.
 comptime _KIND_UNKNOWN = 0
@@ -249,11 +254,16 @@ struct H3Conn(Movable):
     var num: ByteBuf
     var goaway_id: Int
     """The GOAWAY sent (the first client stream refused), or -1."""
+    var reset_tokens: Int
+    var reset_at: Int
+    """The reset rate limit's bucket (in thousandths), and when it was last filled."""
 
     def __init__(out self, quic: Int, env: Int):
         self.quic = quic
         self.env = env
         self.goaway_id = -1
+        self.reset_tokens = _RESET_BURST * 1000
+        self.reset_at = 0
         self.control = -1
         self.peer_control = False
         self.peer_settings = H3Settings()
@@ -278,6 +288,9 @@ struct H3Env(Movable):
     """H3Streams of streams that are over, for new ones (each request is a
     new stream): at most _SPARE_STREAMS."""
     var orphans: List[RawTask]
+    var orphan_ctx: List[Int]
+    """Each orphan's request context (same index): kept as it was until the task has
+    returned, since the handler may still hold views into its buffers."""
 
     def __init__(out self, cx: Int):
         self.cx = cx
@@ -285,6 +298,7 @@ struct H3Env(Movable):
         self.pool = List[Int]()
         self.spare = List[Int]()
         self.orphans = List[RawTask]()
+        self.orphan_ctx = List[Int]()
 
     def __deinit__(deinit self):
         for i in range(len(self.pool)):
@@ -353,12 +367,40 @@ def _ctx_put(env: EnvPtr, addr: Int):
     """The request is over: it ends (`App.on_response`), the context goes
     back to the pool."""
     _req_end(addr)
+    _ctx_recycle(env, addr)
+
+
+def _ctx_recycle(env: EnvPtr, addr: Int):
+    """A context whose request has ended, and that no task can still be looking at,
+    goes back to the pool (or is freed)."""
     var sc = _conn(addr)
     sc[].h3 = 0
+    ws_free(sc)  # kept by `_ctx_give_up` for a task that was still alive
     if len(env[].pool) < _POOL_MAX and sc[].inbuf.cap <= 64 * 1024 and sc[].resp_body.cap <= 64 * 1024:
         env[].pool.append(addr)
     else:
         _ctx_free(addr)
+
+
+def _ctx_give_up(h: H3Ptr, env: EnvPtr, hs: H3StreamPtr):
+    """The stream's request is given up (a reset either way, or its connection going).
+    Its handles go stale now. If its handler's (or streamer's) task is still alive, the
+    context itself stays untouched until that task has returned (`_collect_orphans`):
+    the handler may hold views of the head or of a body chunk, which the contract keeps
+    valid until it returns, and a context pooled or freed here was the next request's
+    buffer (or nobody's) under those views."""
+    var held = _orphan(h, env, hs)
+    var sc = _conn(hs[].ctx)
+    # A WebSocket's state (its last message's bytes) stays with the context too:
+    # `_req_end` would free it under a view the handler took.
+    var ws = sc[].ws
+    sc[].ws = 0
+    _req_end(hs[].ctx)
+    sc[].ws = ws
+    sc[].h3 = 0
+    if not held:
+        _ctx_recycle(env, hs[].ctx)
+    hs[].ctx = 0
 
 
 # --------------------------------------------------------------------------
@@ -485,21 +527,22 @@ def _abandon(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
         q[].stream_reset(i, code)
     hs[].finished = True
     if hs[].ctx != 0:
-        var env = EnvPtr(unsafe_from_address=h[].env)
-        _orphan(h, env, hs)
-        _ctx_put(env, hs[].ctx)
-        hs[].ctx = 0
+        _ctx_give_up(h, EnvPtr(unsafe_from_address=h[].env), hs)
 
 
-def _orphan(h: H3Ptr, env: EnvPtr, hs: H3StreamPtr):
+def _orphan(h: H3Ptr, env: EnvPtr, hs: H3StreamPtr) -> Bool:
+    """Cancel the stream's task, if one is alive, and keep it (with its context) to be
+    collected once it has returned: True if there was one."""
     if not hs[].producing:
-        return
+        return False
     var sc = _conn(hs[].ctx)
     raw_cancel(sc[].stream_task)
     _unjoin(h, sc[].stream_task)
     env[].orphans.append(sc[].stream_task)
+    env[].orphan_ctx.append(hs[].ctx)
     sc[].stream_task = RawTask(0, 0)
     hs[].producing = False
+    return True
 
 
 def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
@@ -547,6 +590,19 @@ def _simple(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
     sc[].resp_body.append_str(reason_phrase(code))
     sc[].resp_body.append_str("\n")
     _respond(h, q, hs)
+
+
+def _spend_reset(h: H3Ptr) -> Bool:
+    """The client gave up a request we were working on: False once it has done so
+    more often than the limit allows."""
+    var now = exec_at(_ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)[].executor)[].now()
+    if h[].reset_at != 0:
+        h[].reset_tokens = min(_RESET_BURST * 1000, h[].reset_tokens + (now - h[].reset_at) * _RESET_RATE // 1_000_000)
+    h[].reset_at = now
+    if h[].reset_tokens < 1000:
+        return False
+    h[].reset_tokens -= 1000
+    return True
 
 
 def _join(h: H3Ptr, task: RawTask):
@@ -784,7 +840,10 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                     return code
     if q[].streams[i].reset and not hs[].fin:
         hs[].fin = True  # the client gave up on it (RESET_STREAM)
+        var working = hs[].headers_done and not hs[].finished
         _abandon(h, q, hs, H3_REQUEST_CANCELLED)
+        if working and not _spend_reset(h):
+            return H3_EXCESSIVE_LOAD
         return 0
     if q[].stream_finished(i) and not hs[].fin:
         hs[].fin = True
@@ -1024,6 +1083,9 @@ def h3_turn(env_addr: Int, conn: Int):
                 # Given up as one whose own side was reset is: the handler
                 # is stopped, not left to find out at its next send.
                 _abandon(h, q, hs, H3_REQUEST_CANCELLED)
+                if not _spend_reset(h):
+                    q[].close(H3_EXCESSIVE_LOAD, 0, True)
+                    return
         if hs[].ctx != 0:
             var i = _qstream(q, hs[].id)
             # A sender waiting for room: a response's, or a WebSocket's.
@@ -1085,8 +1147,11 @@ def _collect_orphans(env: EnvPtr):
     while k < len(env[].orphans):
         if raw_done(env[].orphans[k]):
             raw_release[Int](env[].orphans[k])
+            _ctx_recycle(env, env[].orphan_ctx[k])  # nobody looks at it any more
             env[].orphans[k] = env[].orphans[len(env[].orphans) - 1]
             _ = env[].orphans.pop()
+            env[].orphan_ctx[k] = env[].orphan_ctx[len(env[].orphan_ctx) - 1]
+            _ = env[].orphan_ctx.pop()
             continue
         k += 1
 
@@ -1100,9 +1165,7 @@ def h3_free(env_addr: Int, conn: Int):
     for k in range(len(h[].streams)):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].ctx != 0:
-            _orphan(h, env, hs)
-            _ctx_put(env, hs[].ctx)
-            hs[].ctx = 0
+            _ctx_give_up(h, env, hs)
         var i = _qstream(q, hs[].id)
         if i >= 0:
             q[].streams[i].app = RELEASED

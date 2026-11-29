@@ -6,7 +6,8 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import _ITEM_STREAM_FIN, QuicConn
+from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, QuicConn
+from mojo_http.quic.frames import FLOW_CONTROL_ERROR, Frame
 from mojo_http.quic.recovery import APP_SPACE
 from mojo_http.tls.session import TlsConfig
 
@@ -104,6 +105,31 @@ def test_a_probe_carries_the_response_again() raises:
     assert_true(c.probe_ping)
     assert_true(c.streams[i].send.has_data())
     _ = body^
+    _ = config^
+
+
+def test_a_reset_stream_cannot_claim_more_than_flow_control_gave() raises:
+    # RESET_STREAM's final size counts as received bytes (RFC 9000 4.5). It
+    # is held to the stream's limit and the connection's as bytes are:
+    # unchecked, three of 2^62 wrapped the connection's count negative, and
+    # its limit said nothing from then on.
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var i = _open(c, 0)
+    var huge = Frame.empty()
+    huge.a = 0
+    huge.c = (1 << 62) - 1
+    assert_equal(c._on_reset(huge), FLOW_CONTROL_ERROR)
+    # Within the stream's limit it is taken, and counted.
+    var j = _open(c, 4)
+    var fits = Frame.empty()
+    fits.a = 4
+    fits.c = c.streams[j].recv_limit
+    assert_equal(c._on_reset(fits), 0)
+    assert_true(c.streams[j].reset)
+    assert_true(c.recv_data >= fits.c and c.recv_data <= CONN_WINDOW)
+    _ = i
     _ = config^
 
 
