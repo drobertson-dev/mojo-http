@@ -1801,7 +1801,7 @@ def serve_asgi(
     workers: Int = 1,
     app_dir: StringSpan = "",
     config: ServerConfig = ServerConfig.default(),
-    grace_ms: Int = 10_000,
+    grace_ms: Int = -1,
     loops: Int = 0,
     processes: Int = 1,
     inline: Int = -1,
@@ -1816,7 +1816,8 @@ def serve_asgi(
 ) raises:
     """Serve the ASGI application `app` ("module:attribute", imported with
     the current directory and `app_dir` on `sys.path`) until SIGTERM or
-    SIGINT, then drain for up to `grace_ms`. `loops` is the number of
+    SIGINT, then drain for up to `grace_ms` (`config.shutdown_grace_ms`,
+    10 s, unless a figure is given). `loops` is the number of
     event loops; 0 picks one per worker when the GIL is off (free-threaded
     CPython), else one. CPython comes from the environment, as for any Mojo
     program that uses Python (set `MOJO_PYTHON_LIBRARY` to choose one); the
@@ -1953,7 +1954,7 @@ def serve_asgi(
             Int(Pointer(to=server)),
             PythonObject(String(host)),
             server.port(),
-            grace_ms,
+            grace_ms if grace_ms >= 0 else config.shutdown_grace_ms,
             on_loop,
             options,
         )

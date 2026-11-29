@@ -897,16 +897,18 @@ struct HttpServer(Movable):
         """Close every connection now (requests in progress are cancelled)."""
         self.group.stop()
 
-    def shutdown(self, grace_ms: Int = 10_000):
+    def shutdown(self, grace_ms: Int = -1):
         """Graceful shutdown: stop accepting, close idle connections, let
         requests in progress finish (each response closes its connection;
         HTTP/2 connections get a GOAWAY and finish their streams), and
-        cancel whatever is still open `grace_ms` after this call. Calling
-        it again can bring that deadline forward, never push it back;
-        `stop` cancels at once. Returns at once; `join` waits. Safe from any
-        thread."""
+        cancel whatever is still open `grace_ms` after this call: the
+        server's `shutdown_grace_ms` (a setting, 10 s) unless a figure is
+        given. Calling it again can bring that deadline forward, never
+        push it back; `stop` cancels at once. Returns at once; `join`
+        waits. Safe from any thread."""
         var a = _ArgsPtr(unsafe_from_address=self._args)
-        var deadline = monotonic_ns() + grace_ms * 1_000_000
+        var grace = grace_ms if grace_ms >= 0 else a[].config.shutdown_grace_ms
+        var deadline = monotonic_ns() + grace * 1_000_000
         var current = a[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
         while deadline < current:
             if a[].drain_deadline.compare_exchange(current, deadline):
@@ -1044,12 +1046,12 @@ def serve[A: App](
     config: ServerConfig = ServerConfig.default(),
 ) raises:
     """Serve an application until SIGTERM or SIGINT, then shut down
-    gracefully: requests in progress get up to 10 s to finish (see
-    `HttpServer.start`, `HttpServer.shutdown`). A second signal stops it at
-    once."""
+    gracefully: requests in progress get up to `config.shutdown_grace_ms`
+    to finish, 10 s unless set (see `HttpServer.start`,
+    `HttpServer.shutdown`). A second signal stops it at once."""
     var server = HttpServer.start(app^, host, port, workers, config)
     print("mojo_http listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
-    _stop_on_signal(server)
+    _stop_on_signal(server, config.shutdown_grace_ms)
 
 def serve_tls(
     handler: Handler,
@@ -1077,12 +1079,12 @@ def serve_tls[A: App](
     gracefully, as `serve` does; see `HttpServer.start_tls`."""
     var server = HttpServer.start_tls(app^, host, port, cert_pem, key_pem, workers, config, client_auth)
     print("mojo_http (TLS 1.3) listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
-    _stop_on_signal(server)
+    _stop_on_signal(server, config.shutdown_grace_ms)
 
-def _stop_on_signal(mut server: HttpServer):
+def _stop_on_signal(mut server: HttpServer, grace_ms: Int):
     """`serve`'s ending: wait for a stop signal, drain, join."""
     var sig = server.wait_for_signal()
-    print("mojo_http: signal", sig, "- finishing requests in progress (10 s at most)", flush=True)
-    server.shutdown(grace_ms=10_000)
+    print(String("mojo_http: signal ", sig, " - finishing requests in progress (", grace_ms // 1000, " s at most)"), flush=True)
+    server.shutdown(grace_ms=grace_ms)
     _ = server.join()
     print("mojo_http: stopped", flush=True)

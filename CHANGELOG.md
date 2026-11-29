@@ -13,7 +13,11 @@
   that is now 16 MiB by default, as in uvicorn, where it was 1 MiB.**
   `load_settings` and `parse_settings` take the configuration to start
   from, for a program with defaults of its own, and
-  `Request.server_config()` gives a handler its server's settings.
+  `Request.server_config()` gives a handler its server's settings. One
+  new setting, `shutdown_grace_ms` (10 s as before): how long a graceful
+  stop lets requests in progress finish. `serve`, `serve_tls` and the
+  ASGI server (`--timeout-graceful-shutdown SECONDS`) use it, and
+  `HttpServer.shutdown()` does when it is given no figure.
 
 - **Security: a repeated key in a JSON body costs no more than the body.**
   When a key came again, the errors its first value had left were removed

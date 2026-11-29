@@ -17,9 +17,11 @@
 # --no-proxy-headers, --forwarded-allow-ips LIST, --access-log,
 # --loop auto|asyncio|uvloop, --max-body BYTES (1 MiB by default),
 # --ws-per-message-deflate (ServerConfig.ws_deflate), --ws-max-size BYTES
-# (16 MiB by default, as uvicorn's), --config FILE (a settings file for
-# every other limit and timeout of ServerConfig: docs/DEPLOYING.md; the
-# options here come on top of it, wherever it stands among them).
+# (16 MiB by default, as uvicorn's), --timeout-graceful-shutdown SECONDS
+# (10 by default: how long a stop lets requests in progress finish),
+# --config FILE (a settings file for every other limit and timeout of
+# ServerConfig: docs/DEPLOYING.md; the options here come on top of it,
+# wherever it stands among them).
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -32,7 +34,7 @@ from mojo_http.asgi import serve_asgi
 from mojo_http.http import ServerConfig
 from mojo_http.http.settings import load_settings
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES] [--ws-per-message-deflate] [--ws-max-size BYTES] [--config FILE]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES] [--ws-per-message-deflate] [--ws-max-size BYTES] [--timeout-graceful-shutdown SECONDS] [--config FILE]"
 
 
 def serve() raises:
@@ -118,6 +120,10 @@ def serve() raises:
             config.ws_max_message = Int(value)
             if config.ws_max_message <= 0:
                 raise Error("--ws-max-size takes a positive number of bytes")
+        elif arg == "--timeout-graceful-shutdown":
+            if Int(value) < 0:
+                raise Error("--timeout-graceful-shutdown takes a number of seconds")
+            config.shutdown_grace_ms = Int(value) * 1000
         elif arg == "--config":
             pass  # read before the options
         else:

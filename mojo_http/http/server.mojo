@@ -306,6 +306,12 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     temporary file at once, however small; fields past it are refused (413). The body is
     received before the route's dependencies run, so this is what any client can make the
     server hold for a request, whoever it is."""
+    var shutdown_grace_ms: Int
+    """How long a graceful stop lets requests in progress finish before it cancels them:
+    10 s. It is what `serve`, `serve_tls` and the ASGI server give a SIGTERM or SIGINT, and
+    what `HttpServer.shutdown()` uses when it isn't given a figure. A service whose responses
+    take longer (a long computation, a stream) raises it, and its supervisor's own stop
+    timeout with it."""
 
     @staticmethod
     def default() -> Self:
@@ -332,6 +338,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             True,
             256 * 1024 * 1024,
             8 * 1024 * 1024,
+            10_000,
         )
 
     @staticmethod

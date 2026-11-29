@@ -73,6 +73,9 @@ options:
   needs it raised.
 - **`--ws-max-size BYTES`:** the largest WebSocket message, received or
   sent: 16 MiB by default, as uvicorn's option of that name.
+- **`--timeout-graceful-shutdown SECONDS`:** how long a stop lets
+  requests in progress finish before cancelling them: 10 by default
+  (uvicorn's option of that name waits without end unless set).
 - **`--config FILE`:** a settings file for the server's other limits and
   timeouts, a line each (`ws_message_timeout_ms = 600000`): every field
   of `ServerConfig`, as [DEPLOYING.md](DEPLOYING.md#settings) lists them.
@@ -419,7 +422,8 @@ ASGI 3.0, the HTTP and lifespan protocols:
   `scheme` is "http" or "https", and `http_version` "1.0", "1.1" or "2".
   `root_path` is `--root-path`'s, and starts `path` and `raw_path` too.
 - **Stopping:** on SIGTERM or SIGINT the server drains, for 10 seconds at
-  most. The event loop keeps answering until the last connection closes,
+  most (`--timeout-graceful-shutdown`, or `shutdown_grace_ms` in a
+  settings file). The event loop keeps answering until the last connection closes,
   then the lifespan shutdown runs. A second signal stops at once.
 
 ## HTTPS, HTTP/2, proxies and the access log

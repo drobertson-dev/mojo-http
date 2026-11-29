@@ -75,10 +75,15 @@ that do end a connection are about a peer that has stopped moving:
 | `ws_message_timeout_ms` | 30 s | a WebSocket message not whole this long after its first byte |
 
 Raise `write_timeout_ms` for clients that read in bursts, and
-`ws_message_timeout_ms` with `ws_max_message` for large messages. A
-graceful stop gives requests in progress ten seconds
-([below](#stopping)); `HttpServer.shutdown(grace_ms)` takes another
-figure.
+`ws_message_timeout_ms` with `ws_max_message` for large messages.
+
+One setting does bound the application's own time, and only when the
+server is told to stop: `shutdown_grace_ms` (10 s), how long a graceful
+stop lets requests in progress finish before it cancels them
+([below](#stopping)). A service whose responses take longer raises it,
+together with whatever its supervisor waits before killing the process
+(systemd's `TimeoutStopSec`, Kubernetes'
+`terminationGracePeriodSeconds`, `docker stop -t`).
 
 ## Stopping
 
@@ -86,8 +91,9 @@ figure.
 shutdown:
 - the server stops accepting connections;
 - idle connections close;
-- requests in progress get up to 10 seconds to finish, with
-  `Connection: close` (HTTP/2 gets a GOAWAY, WebSockets a 1001);
+- requests in progress get up to 10 seconds to finish (the
+  `shutdown_grace_ms` setting), with `Connection: close` (HTTP/2 gets a
+  GOAWAY, WebSockets a 1001);
 - whatever is left is then cancelled, and the process exits 0.
 
 A second signal during the drain stops the process at once. Container

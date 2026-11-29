@@ -410,9 +410,11 @@ def build_app() -> Router:
     return r^
 
 
-def start_app(workers: Int = 2) raises -> HttpServer:
+def start_app(workers: Int = 2, shutdown_grace_ms: Int = 0) raises -> HttpServer:
     var cfg = ServerConfig.default()
     cfg.max_body = 64 * 1024
+    if shutdown_grace_ms > 0:
+        cfg.shutdown_grace_ms = shutdown_grace_ms
     return HttpServer.start(build_app(), "127.0.0.1", 0, workers=workers, config=cfg)
 
 
@@ -848,7 +850,11 @@ __async def idle_client(port: Int, ch: Channel[Int]) -> Int:
 
 @no_inline
 def shutdown_server(addr: Int, grace_ms: Int):
-    Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=addr)[].shutdown(grace_ms)
+    """`grace_ms` -1: the server's own setting."""
+    if grace_ms < 0:
+        Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=addr)[].shutdown()
+    else:
+        Pointer[HttpServer, MutUntrackedOrigin](unsafe_from_address=addr)[].shutdown(grace_ms)
 
 
 __async def shutdown_scenario(server: Int, port: Int, grace_ms: Int) -> String:
@@ -951,11 +957,11 @@ def test_graceful_shutdown() raises:
     assert_equal(refused, "CONNECT-FAILED")
 
 
-__async def grace_scenario(server: Int, port: Int) -> String:
+__async def grace_scenario(server: Int, port: Int, grace_ms: Int = 200) -> String:
     var slow = spawn(exchange(port, Int(FOREVER.ptr()), FOREVER.byte_length(), 5000))
     _ = __await sleep_ms(50)
     var t0 = now_ns() // 1_000_000
-    shutdown_server(server, 200)
+    shutdown_server(server, grace_ms)
     var s = __await slow^.join()
     return String(now_ns() // 1_000_000 - t0, "|", s)
 
@@ -975,6 +981,20 @@ def test_shutdown_cancels_after_grace() raises:
     # failure the cancellation caused).
     assert_equal(resp, "")
     assert_true(join_ms < 1000, String(join_ms))
+
+
+def test_shutdown_takes_its_grace_from_the_settings() raises:
+    # A shutdown given no figure waits `shutdown_grace_ms`: 300 ms here,
+    # where the default's 10 s would outlast the client's 5 s of patience.
+    assert_equal(ServerConfig.default().shutdown_grace_ms, 10_000)
+    var server = start_app(workers=1, shutdown_grace_ms=300)
+    var rt = Runtime()
+    var r = rt.block_on(grace_scenario(Int(Pointer(to=server)), server.port(), -1))
+    _ = server.join()
+    var bar = r.find("|")
+    var ms = Int(String(r[byte=:bar]))
+    assert_true(ms >= 250 and ms < 1500, r)
+    assert_equal(String(r[byte = bar + 1 :]), "")  # cancelled, not answered
 
 
 def test_stale_handles_fail_safely() raises:

@@ -77,6 +77,11 @@ def parser():
         help="the largest WebSocket message, received or sent (default: 16777216, as uvicorn's option of that name)",
     )
     p.add_argument(
+        "--timeout-graceful-shutdown", type=int, metavar="SECONDS",
+        help="how long a stop (SIGTERM, Ctrl-C) lets requests in progress finish before cancelling them "
+        "(default: 10; uvicorn's option of that name waits without end by default)",
+    )
+    p.add_argument(
         "--config", metavar="FILE",
         help="a settings file for the server's other limits and timeouts, a line each "
         "(ws_message_timeout_ms = 600000); the options given here come on top of it",
@@ -257,6 +262,10 @@ def main(argv=None):
         if args.ws_max_size <= 0:
             sys.exit("mojo-http: --ws-max-size takes a positive number of bytes")
         command += ["--ws-max-size", str(args.ws_max_size)]
+    if args.timeout_graceful_shutdown is not None:
+        if args.timeout_graceful_shutdown < 0:
+            sys.exit("mojo-http: --timeout-graceful-shutdown takes a number of seconds")
+        command += ["--timeout-graceful-shutdown", str(args.timeout_graceful_shutdown)]
     if args.config:
         if not os.path.isfile(args.config):
             sys.exit(f"mojo-http: no settings file at {args.config}")

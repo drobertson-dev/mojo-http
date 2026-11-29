@@ -40,6 +40,7 @@ def test_what_long_lived_connections_and_uploads_need_is_in_the_file() raises:
         "body_idle_timeout_ms = 60_000\n"
         "max_upload = 1_073_741_824\n"
         "max_upload_memory = 33_554_432\n"
+        "shutdown_grace_ms = 600_000\n"
     )
     assert_equal(c.ws_max_message, 64 * 1024 * 1024)
     assert_equal(c.ws_message_timeout_ms, 600_000)
@@ -48,6 +49,7 @@ def test_what_long_lived_connections_and_uploads_need_is_in_the_file() raises:
     assert_equal(c.body_idle_timeout_ms, 60_000)
     assert_equal(c.max_upload, 1 << 30)
     assert_equal(c.max_upload_memory, 32 * 1024 * 1024)
+    assert_equal(c.shutdown_grace_ms, 600_000)
     assert_equal(c.max_body, ServerConfig.default().max_body)
 
 
