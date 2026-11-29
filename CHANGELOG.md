@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- **Security: the HTTP/2 client takes no fields after a response has
+  ended.** While a request's body was unfinished its stream stayed open,
+  and each further HEADERS frame with END_STREAM was taken as one more
+  set of trailers: 124 KB from a server left 300 MB held on one stream
+  (a gRPC streaming call, or an upload through the reverse proxy to an
+  HTTP/2 upstream). Fields for a response that has ended now fail the
+  stream (`ERR_H2`, RST_STREAM STREAM_CLOSED), as DATA there did.
+
+- **Security: `fetch` keeps credentials from another origin whatever
+  the case of their names.** A field put in `headers` as a
+  `Header(String, List)` keeps its name as given, and the fields left
+  off on a redirect to another origin were found by exact comparison:
+  `Authorization`, `Cookie` and `Proxy-Authorization` went along. Names
+  are now compared without regard to case, there and for the content
+  fields a POST loses when a redirect makes it a GET.
+
+- **Security: the HTTP/2 client refuses a malformed response.** A
+  response's fields were handed to the caller as the server sent them:
+  names with upper case, spaces or line ends, values with CR, LF or
+  NUL, `transfer-encoding`; a second `content-length` replaced the
+  first, and the body could be longer or shorter than `h2_length` said.
+  A field HTTP/2 doesn't allow in the head or the trailers, a
+  `content-length` that isn't one number, and a body that isn't that
+  long (but for a response to HEAD, a 204 and a 304) now fail the
+  stream with `ERR_H2`, and the peer is sent RST_STREAM PROTOCOL_ERROR
+  (RFC 9113 8.1.1, 8.2.1, 8.2.2). **A caller that relied on reading
+  such a response (an upstream that sends a wrong `content-length`,
+  say) now gets the failure instead.**
+
+- **Security: a URL's host that ends in a number must be an IPv4
+  address written `a.b.c.d`.** `2130706433`, `0x7f.1`, `127.1` and
+  `017700000001` passed as DNS names, and `getaddrinfo` reads each as
+  127.0.0.1: `URL.host` said one thing and the connection went to
+  another, past an application's filter on the host. Such a host is now
+  refused, in a request's URL and in a redirect's `Location`, and so is
+  an address with leading zeros (`010.0.0.1`). **A URL that used one
+  of those forms must be written as a dotted quad.** `fetch` takes
+  `follow`, a function asked before each redirect with the URL it came
+  from and the one it names, which may refuse it; without one every
+  redirect is followed as before. `docs/OUTBOUND.md` says what the
+  client does and doesn't do for an application that fetches URLs its
+  users chose.
+
 - **Security: a head the server refuses is not reported with the
   request before it.** Over HTTP/1.1, a head refused on a connection
   that had served a request (a 400, a 431, a 408) reached

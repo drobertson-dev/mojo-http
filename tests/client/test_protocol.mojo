@@ -19,6 +19,7 @@ from mojo_http.client.protocol import (
     URL,
     encode_request,
     parse_response_head,
+    resolve_location,
 )
 
 
@@ -38,6 +39,9 @@ def test_url_forms() raises:
     assert_equal(six.host, "::1")
     assert_equal(six.authority, "[::1]:8443")
     assert_true(URL("http://localhost/").same_origin(URL("http://LOCALHOST:80/x")))
+    # Names with numbers in them, and the one way an IPv4 address is written.
+    for name in ["1.example", "0x7f.example", "a.b.c1", "example.0xg", "1e3", "10.0.0.255", "0.0.0.0"]:
+        assert_equal(URL(String("http://", name, "/")).host, name)
 
 
 def test_url_refusals() raises:
@@ -51,6 +55,23 @@ def test_url_refusals() raises:
     ]:
         with assert_raises():
             _ = URL(bad)
+
+
+def test_a_host_that_ends_in_a_number_is_an_address_or_refused() raises:
+    """What `getaddrinfo` would take for an address without asking a
+    resolver (`inet_aton`'s forms: 127.0.0.1 each time), and what no
+    address is."""
+    for host in [
+        "2130706433", "017700000001", "0x7f000001", "0X7F.1", "0x7f.0.0.1", "127.1", "127.0.1", "0177.0.0.1",
+        "127.000.000.001", "127.0.0.01", "1.2.3.4.5", "256.0.0.1", "example.123", "example.0x1f", "example.0x", "0x",
+    ]:
+        with assert_raises(contains="a.b.c.d"):
+            _ = URL(String("http://", host, ":8080/"))
+    # So a redirect there isn't one this client follows.
+    with assert_raises(contains="a.b.c.d"):
+        _ = resolve_location(URL("http://example.com/a"), "//2130706433/x")
+    with assert_raises(contains="a.b.c.d"):
+        _ = resolve_location(URL("http://example.com/a"), "http://0x7f.1:8080/")
 
 
 def _text(b: List[UInt8]) -> String:

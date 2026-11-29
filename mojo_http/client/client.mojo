@@ -43,7 +43,10 @@ max_redirects=5)` goes on from a 301, 302, 303, 307 or 308 with a
 with no body; 307 and 308 repeat the request). Another origin doesn't get
 `Authorization`, `Cookie` or `Proxy-Authorization`; `https` is never left
 for `http`. Past `max_redirects`, or with a `Location` it can't follow,
-the last response is the answer.
+the last response is the answer. `follow=f` asks `f(from, to)` (two
+`URL`s) before each hop, and a redirect it refuses is the answer too;
+there is no list of addresses the client won't go to (docs/OUTBOUND.md,
+"Fetching a URL someone else chose").
 
 Not done, on purpose: decompression, cookies, proxies, retries.
 
@@ -101,6 +104,7 @@ from .protocol import (
     Request,
     Response,
     URL,
+    ascii_lower,
     encode_request,
     parse_response_head,
     resolve_location,
@@ -1404,12 +1408,14 @@ struct _Hop(Movable):
     var request: Request
     var left: Int
     var deadline: Int
+    var follow: def(URL, URL) thin -> Bool
     var outcome: TaskOutcome[Response]
 
-    def __init__(out self, var request: Request, left: Int, deadline: Int):
+    def __init__(out self, var request: Request, left: Int, deadline: Int, follow: def(URL, URL) thin -> Bool):
         self.request = request^
         self.left = left
         self.deadline = deadline
+        self.follow = follow
         self.outcome = TaskOutcome[Response].cancelled()
 
 
@@ -1422,11 +1428,17 @@ def _copy_request(r: Request) -> Request:
     return out^
 
 
+def follow_any(from_url: URL, to: URL) -> Bool:
+    """`fetch`'s `follow` unless one is given: every redirect this client
+    takes is followed."""
+    return True
+
+
 @no_inline
-def _hop_new(request: Request, max_redirects: Int, deadline_ns: Int) -> Int:
+def _hop_new(request: Request, max_redirects: Int, deadline_ns: Int, follow: def(URL, URL) thin -> Bool) -> Int:
     var deadline = current_executor()[].now() + DEFAULT_DEADLINE_NS if deadline_ns == -1 else deadline_ns
     var mem = unsafe_alloc[_Hop](1)
-    mem.unsafe_write(_Hop(_copy_request(request), max(max_redirects, 0), deadline))
+    mem.unsafe_write(_Hop(_copy_request(request), max(max_redirects, 0), deadline, follow))
     return Int(mem)
 
 
@@ -1459,6 +1471,8 @@ def _hop_next(pool: Int, hop: Int, call: Int) -> Int:
         return 0  # not somewhere this client goes: the redirect is the answer
     if h[].request.url.secure and not next.secure:
         return 0  # never from https down to http
+    if not h[].follow(h[].request.url, next):
+        return 0  # not somewhere the caller goes
     var method = h[].request.method.copy()
     var body = h[].request.body.copy()
     # As browsers do (Fetch, "HTTP-redirect fetch"): a 303, or a POST's 301
@@ -1471,9 +1485,11 @@ def _hop_next(pool: Int, hop: Int, call: Int) -> Int:
     var same = h[].request.url.same_origin(next)
     for i in range(len(h[].request.headers)):
         ref f = h[].request.headers[i]
-        if not same and (f.name == "authorization" or f.name == "cookie" or f.name == "proxy-authorization"):
+        # (In lower case here: `Header(String, List)` keeps a name as given.)
+        var name = ascii_lower(f.name)
+        if not same and (name == "authorization" or name == "cookie" or name == "proxy-authorization"):
             continue
-        if to_get and (f.name == "content-type" or f.name == "content-encoding" or f.name == "content-language" or f.name == "content-location"):
+        if to_get and (name == "content-type" or name == "content-encoding" or name == "content-language" or name == "content-location"):
             continue
         headers.append(f.copy())
     h[].request = Request(next, method^, headers^, body^)
@@ -1598,12 +1614,19 @@ struct Client(ImplicitlyCopyable):
         return _open_finish(call)
 
     @always_inline
-    __async def fetch(self, request: Request, max_redirects: Int = 5, deadline_ns: Int = -1) -> TaskOutcome[Response]:
+    __async def fetch(
+        self,
+        request: Request,
+        max_redirects: Int = 5,
+        deadline_ns: Int = -1,
+        follow: def(URL, URL) thin -> Bool = follow_any,
+    ) -> TaskOutcome[Response]:
         """`request`, following up to `max_redirects` redirects (module
         docs), all of it by `deadline_ns`. Past the count, the last
-        redirect is the answer."""
+        redirect is the answer; so is one that `follow`, asked with the
+        URL the redirect came from and the one it names, says no to."""
         var pool = self._state
-        var hop = _hop_new(request, max_redirects, deadline_ns)
+        var hop = _hop_new(request, max_redirects, deadline_ns, follow)
         var call = _call_new(pool, request, deadline_ns)
         while call != 0:
             _ = __await _run(call)

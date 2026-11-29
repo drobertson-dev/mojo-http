@@ -20,7 +20,7 @@ from std.testing import assert_equal, assert_false, assert_raises, assert_true, 
 from http_app.outbound import Client as OutboundClient
 from mojo_http.client.client import Client, ClientTlsConfig, ResponseStream, ServerEvents, Upload
 from mojo_http.client.outcome import TaskOutcome
-from mojo_http.client.protocol import ERR_HTTP_CLIENT, ERR_HTTP_LIMIT, Request, Response, URL, encode_request, resolve_location
+from mojo_http.client.protocol import ERR_HTTP_CLIENT, ERR_HTTP_LIMIT, Header, Request, Response, URL, encode_request, resolve_location
 from mojo_http.client.sse import SseParser
 from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
@@ -222,6 +222,23 @@ def away(req: ServerRequest, res: ServerResponse):
     go(res, 302, String("http://127.0.0.1:", req.query_int("to"), "/method"))
 
 
+def held(req: ServerRequest, res: ServerResponse):
+    """The credentials the request came with, and its content type."""
+    res.text(String(req.header("authorization"), "|", req.header("cookie"), "|", req.header("proxy-authorization"), "|", req.header("content-type")))
+
+
+def kept_to(req: ServerRequest, res: ServerResponse):
+    """307 to /held: the other server's (another origin) if `to` names its
+    port, or this one's."""
+    var to = req.query_int("to")
+    go(res, 307, String("http://127.0.0.1:", to, "/held") if to > 0 else String("/held"))
+
+
+def numbered(req: ServerRequest, res: ServerResponse):
+    """To this server by a number `getaddrinfo` reads as 127.0.0.1."""
+    go(res, 302, String("http://2130706433:", req.query_int("to"), "/method"))
+
+
 @no_inline
 def outbound(req: ServerRequest) -> OutboundClient:
     try:
@@ -286,6 +303,9 @@ def routes() -> Router:
     r.post("/kept", kept)
     r.post("/kept-for-good", kept_for_good)
     r.get("/away", away)
+    r.get("/held", held)
+    r.get("/kept-to", kept_to)
+    r.get("/numbered", numbered)
     return r^
 
 
@@ -858,6 +878,27 @@ def signed(var r: Request) -> Request:
     return r^
 
 
+@no_inline
+def as_given(mut r: Request, name: StaticString, value: StaticString):
+    """A field whose name keeps the case it was written in, as one copied
+    from elsewhere into `headers` does."""
+    r.headers.append(Header(String(name), List[UInt8](value.as_bytes())))
+
+
+@no_inline
+def signed_as_given(var r: Request) -> Request:
+    as_given(r, "Authorization", "Bearer t")
+    as_given(r, "Cookie", "c=1")
+    as_given(r, "PROXY-AUTHORIZATION", "Basic p")
+    as_given(r, "Content-Type", "text/plain")
+    return r^
+
+
+def to_its_own_origin(from_url: URL, to: URL) -> Bool:
+    """A `follow` for `fetch`: no further than where the request went."""
+    return from_url.same_origin(to)
+
+
 __async def redirects(port: Int, other: Int, dest: Int) -> Int:
     var client = make_client()
     var r0 = make(url(port, "/hop3"))
@@ -899,6 +940,27 @@ __async def redirects(port: Int, other: Int, dest: Int) -> Int:
     var r12 = make(url(port, "/loop"))
     var o12 = __await client.fetch(r12, max_redirects=1000000, deadline_ns=now_ns() + 200_000_000)
     note(dest, String(o12.is_success(), " ", o12.error.code == ERR_TIMED_OUT))  # 12: one deadline for all of it
+    # Fields whose names aren't in lower case are the same fields.
+    var r13 = signed_as_given(make(url(port, String("/kept-to?to=", other))))
+    var o13 = __await client.fetch(r13)
+    note(dest, whole(o13^))  # 13: another origin is given none of the three
+    var r14 = signed_as_given(make(url(port, "/kept-to")))
+    var o14 = __await client.fetch(r14)
+    note(dest, whole(o14^))  # 14: the same origin all of them
+    var r15 = signed_as_given(make(url(port, "/moved"), "POST", "a body"))
+    var o15 = __await client.fetch(r15)
+    note(dest, whole(o15^))  # 15: a POST that became a GET has no content type
+    # The caller's say in each hop.
+    var r16 = make(url(port, String("/away?to=", other)))
+    var o16 = __await client.fetch(r16, follow=to_its_own_origin)
+    note(dest, whole(o16^))  # 16: refused, the redirect is the answer
+    var r17 = make(url(port, "/hop3"))
+    var o17 = __await client.fetch(r17, follow=to_its_own_origin)
+    note(dest, whole(o17^))  # 17: three hops it allows
+    # A host that is a number isn't a URL this client takes.
+    var r18 = make(url(port, String("/numbered?to=", port)))
+    var o18 = __await client.fetch(r18)
+    note(dest, whole(o18^))  # 18
     return 0
 
 
@@ -912,7 +974,7 @@ def test_redirects() raises:
     _ = server.join()
     other.stop()
     _ = other.join()
-    assert_equal(len(out), 13)
+    assert_equal(len(out), 19)
     assert_equal(out[0], "200|hello|True")
     assert_equal(out[1], "302|moved|True")
     assert_equal(out[2], "307|moved|True")
@@ -926,6 +988,12 @@ def test_redirects() raises:
     assert_equal(out[10], "200|GET|0|text/plain||False")
     assert_equal(out[11], "200|GET|0|text/plain|Bearer t|True")
     assert_equal(out[12], "False True")
+    assert_equal(out[13], "200||||text/plain|True")
+    assert_equal(out[14], "200|Bearer t|c=1|Basic p|text/plain|True")
+    assert_equal(out[15], "200|GET|0||Bearer t|True")
+    assert_equal(out[16], "302|moved|True")
+    assert_equal(out[17], "200|hello|True")
+    assert_equal(out[18], "302|moved|True")
 
 
 __async def relayed(port: Int, upstream: Int, at: Int, dest: Int) -> Int:

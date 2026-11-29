@@ -21,9 +21,9 @@ them with ERR_CANCELLED, and the stream dropped then closes the upstream
 connection: a handler that relays a stream stops its upstream when its
 own client goes away."""
 
-from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig, ResponseStream, ServerEvents, Upload
+from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig, ResponseStream, ServerEvents, Upload, follow_any
 from mojo_http.client.outcome import TaskOutcome
-from mojo_http.client.protocol import Request as OutboundRequest, Response as OutboundResponse
+from mojo_http.client.protocol import Request as OutboundRequest, Response as OutboundResponse, URL
 from mojo_http.http import Context
 from mojo_http.runtime import now_ns
 
@@ -74,11 +74,17 @@ struct Client(ImplicitlyCopyable):
 
     @always_inline
     __async def fetch(
-        self, context: Context, request: OutboundRequest, max_redirects: Int = 5, deadline_ns: Int = -1
+        self,
+        context: Context,
+        request: OutboundRequest,
+        max_redirects: Int = 5,
+        deadline_ns: Int = -1,
+        follow: def(URL, URL) thin -> Bool = follow_any,
     ) -> TaskOutcome[OutboundResponse]:
         """`request`, following up to `max_redirects` redirects, all of it
-        by the one deadline."""
-        var result = __await self.native.fetch(request, max_redirects, _capped(context, deadline_ns))
+        by the one deadline; `follow` may refuse one (the native client's
+        `fetch`)."""
+        var result = __await self.native.fetch(request, max_redirects, _capped(context, deadline_ns), follow)
         return _settled(context, result^)
 
 

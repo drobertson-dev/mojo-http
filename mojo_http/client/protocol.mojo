@@ -5,13 +5,16 @@ framing). The code stands on the server parser's checks
 
 Refused, as there: a URL that isn't absolute `http://` or `https://`, with
 userinfo, a fragment, raw non-ASCII, a scoped IPv6 address or a host that
-isn't an ASCII DNS name or an IP literal; a request that supplies Host or
+isn't an ASCII DNS name or an IP literal (an IPv4 address is four decimal
+numbers, `a.b.c.d`, and nothing else that ends in a number is a host:
+`127.1`, `2130706433` and `0x7f.0.0.1` are addresses to `getaddrinfo`
+and names to whoever reads `URL.host`); a request that supplies Host or
 a framing field (Content-Length, Transfer-Encoding), a connection-control
 field (Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) or
 Expect; CONNECT and TRACE."""
 
 from mojo_http.http.parser import eq_ignore_case, field_value_ok, is_token, path_query_valid
-from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
+from mojo_http.platform.socket import Ipv6, format_ipv4, parse_ipv4, parse_ipv6
 
 comptime ERR_HTTP_CLIENT = 7300
 """A request this client refuses to send, or a response it can't read."""
@@ -61,6 +64,24 @@ def _dns_name(host: StringSpan) -> Bool:
         if label > 63:
             return False
     return label > 0 and b[len(b) - 1] != 0x2D
+
+
+def _ends_in_number(host: StringSpan) -> Bool:
+    """Whether the host's last label is a number as `inet_aton` reads one:
+    digits only, or `0x` and hexadecimal digits (the URL Standard's "ends
+    in a number": such a host is an IPv4 address or nothing)."""
+    var b = host.as_bytes()
+    var start = len(b)
+    while start > 0 and b[start - 1] != 0x2E:
+        start -= 1
+    if start == len(b):
+        return False
+    var hex = len(b) - start >= 2 and b[start] == 0x30 and b[start + 1] == 0x78
+    for i in range(start + 2 if hex else start, len(b)):
+        var c = b[i]
+        if not ((c >= 0x30 and c <= 0x39) or (hex and c >= 0x61 and c <= 0x66)):
+            return False
+    return True
 
 
 struct URL(ImplicitlyCopyable):
@@ -119,9 +140,14 @@ struct URL(ImplicitlyCopyable):
                 has_port = True
             else:
                 host = ascii_lower(authority)
-            if parse_ipv4(host) < 0 or host == "localhost":
-                if not _dns_name(host):
-                    raise Error("invalid URL host; use ASCII DNS or an IP literal")
+            if _ends_in_number(host):
+                # An address, then, and written one way: what goes to the
+                # resolver is a name, and `host` reads as what is connected to.
+                var v4 = parse_ipv4(host)
+                if v4 < 0 or format_ipv4(UInt32(v4)) != host:
+                    raise Error("invalid URL host; an IPv4 address is four decimal numbers, a.b.c.d")
+            elif not _dns_name(host):
+                raise Error("invalid URL host; use ASCII DNS or an IP literal")
         self.host = host^
         var default_port = 443 if self.secure else 80
         self.port = default_port

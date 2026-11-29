@@ -41,7 +41,12 @@ arrived, whole, valid until the next `H2_NEXT`. A stream holds at most
 `window` bytes (256 KiB) that haven't been taken, and the peer is told
 of room again as they are, so a slow reader holds the sender back. The
 connection's own window is given back as data arrives: one slow stream
-doesn't stop the others.
+doesn't stop the others. A malformed response fails its stream (`ERR_H2`,
+RST_STREAM PROTOCOL_ERROR): a field HTTP/2 doesn't allow in its head or
+trailers (a name that isn't a lower-case token, a value with NUL, CR, LF
+or space at an end, a field of HTTP/1.1's connection), a content-length
+that isn't one number, or a body that isn't that long (RFC 9113 8.1.1,
+8.2.1, 8.2.2). So do fields after the response has ended.
 
 **Ends.** `h2_release` lets go of a stream; one that isn't finished is
 reset (RST_STREAM CANCEL), which is how a client that leaves stops the
@@ -137,6 +142,7 @@ from mojo_http.h2.frame import (
 )
 from mojo_http.h2.hpack import COMPRESSION_ERROR as HPACK_COMPRESSION_ERROR, HPACK_OK, LIST_ABUSIVE, LIST_TOO_LARGE, HpackDecoder, HpackEncoder, HpackTables
 from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.parser import eq_ignore_case, is_token, sendable_value
 from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
 from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
 from mojo_http.runtime._coro import suspend_into
@@ -434,6 +440,9 @@ struct _Stream(Movable):
     """0 until its HEADERS are written."""
     var holders: Int
     var request: H2Fields
+    var to_head: Bool
+    """The request is a HEAD: its response has no body, whatever length
+    it gives."""
     # The request's body.
     var up: List[UInt8]
     """The piece in hand."""
@@ -453,6 +462,11 @@ struct _Stream(Movable):
     var status: Int
     var length: Int
     """Its content-length, or -1."""
+    var expect: Int
+    """How long its body must be: `length`, or -1 where that says nothing
+    of it (a response to HEAD, a 204, a 304)."""
+    var received: Int
+    """Bytes of its body that have arrived."""
     var head: H2Fields
     var trailers: H2Fields
     var data: List[UInt8]
@@ -479,6 +493,7 @@ struct _Stream(Movable):
         self.id = 0
         self.holders = 1
         self.request = H2Fields()
+        self.to_head = False
         self.up = List[UInt8]()
         self.up_sent = 0
         self.up_end = False
@@ -489,6 +504,8 @@ struct _Stream(Movable):
         self.up_at = 0
         self.status = 0
         self.length = -1
+        self.expect = -1
+        self.received = 0
         self.head = H2Fields()
         self.trailers = H2Fields()
         self.data = List[UInt8]()
@@ -1044,6 +1061,31 @@ def _number(p: Int, n: Int) -> Int:
     return v
 
 
+def _field_ok(np: Int, nl: Int, vp: Int, vl: Int) -> Bool:
+    """Whether a response may have the field (RFC 9113 8.2.1, 8.2.2), as
+    the server asks of a request's: its name a token with no upper case,
+    its value without NUL, CR, LF or any other control byte and without
+    space at either end, and not one of HTTP/1.1's connection's own."""
+    if not is_token(np, nl) or not sendable_value(vp, vl):
+        return False
+    for i in range(nl):
+        if _b(np + i) >= 0x41 and _b(np + i) <= 0x5A:
+            return False
+    return not (
+        eq_ignore_case(np, nl, "connection")
+        or eq_ignore_case(np, nl, "keep-alive")
+        or eq_ignore_case(np, nl, "proxy-connection")
+        or eq_ignore_case(np, nl, "transfer-encoding")
+        or eq_ignore_case(np, nl, "upgrade")
+    )
+
+
+def _short(s: _StreamPtr) -> Bool:
+    """Whether the response, ending now, is short of the length it gave
+    (RFC 9113 8.1.1)."""
+    return s[].expect >= 0 and s[].received != s[].expect
+
+
 def _block_done(addr: Int, sid: Int, end_stream: Bool, blk: Int, n: Int) -> Bool:
     """A whole header block: decoded whatever becomes of it (the decoder's
     table is the connection's), then the stream's head, an interim
@@ -1085,11 +1127,33 @@ def _block_done(addr: Int, sid: Int, end_stream: Bool, blk: Int, n: Int) -> Bool
             if nl > 0 and _b(np) == 0x3A:
                 _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "a response with pseudo-header fields it mustn't have")
                 return True
-            s[].head.add_raw(np, nl, base + c[].fields[4 * k + 2], c[].fields[4 * k + 3])
+            var vp = base + c[].fields[4 * k + 2]
+            var vl = c[].fields[4 * k + 3]
+            if not _field_ok(np, nl, vp, vl):
+                _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "a response with a field HTTP/2 doesn't allow")
+                return True
+            s[].head.add_raw(np, nl, vp, vl)
             if nl == 14 and s[].head.name(s[].head.count() - 1) == "content-length":
-                s[].length = _number(base + c[].fields[4 * k + 2], c[].fields[4 * k + 3])
+                # One length, however often it is said.
+                var v = _number(vp, vl)
+                if v < 0 or (s[].length >= 0 and v != s[].length):
+                    _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "a response with a content-length that isn't one length")
+                    return True
+                s[].length = v
+        if status != 204 and status != 304 and not s[].to_head:
+            s[].expect = s[].length
+        if end_stream and _short(s):
+            _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "the response's body isn't the length it gave")
+            return True
         s[].status = status
     else:
+        if s[].ended:
+            # The response has ended (the stream stays open only for the
+            # request's body): nothing more may come on it (RFC 9113 5.1,
+            # half-closed (remote)). Without this a peer could add trailers
+            # for as long as the request went on.
+            _reset(addr, sa, STREAM_CLOSED, ERR_H2, "fields after the response ended")
+            return True
         if not end_stream:
             _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "fields after the response's head that don't end it")
             return True
@@ -1099,7 +1163,13 @@ def _block_done(addr: Int, sid: Int, end_stream: Bool, blk: Int, n: Int) -> Bool
             if nl > 0 and _b(np) == 0x3A:
                 _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "pseudo-header fields in the response's trailers")
                 return True
+            if not _field_ok(np, nl, base + c[].fields[4 * k + 2], c[].fields[4 * k + 3]):
+                _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "trailers with a field HTTP/2 doesn't allow")
+                return True
             s[].trailers.add_raw(np, nl, base + c[].fields[4 * k + 2], c[].fields[4 * k + 3])
+        if _short(s):
+            _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "the response's body isn't the length it gave")
+            return True
     if end_stream:
         s[].ended = True
         if s[].up_ended:
@@ -1211,6 +1281,10 @@ def _on_data(addr: Int, sid: Int, flags: Int, payload: Int, length: Int) -> Bool
     s[].recv_window -= length
     if s[].recv_window < 0:
         _reset(addr, sa, FLOW_CONTROL_ERROR, ERR_H2, "the origin sent more than the stream's window")
+        return True
+    s[].received += n
+    if s[].expect >= 0 and (s[].received > s[].expect or (flags & FLAG_END_STREAM != 0 and _short(s))):
+        _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "the response's body isn't the length it gave")
         return True
     if n > 0:
         s[].data.extend(_span(data, n))
@@ -1559,6 +1633,7 @@ def _request_new(pool: Int, fields: H2Fields) -> Int:
         s[].message = String("the HTTP/2 client is closed, or this isn't its worker")
         return addr
     s[].request = fields.copy()
+    s[].to_head = fields.get(":method") == "HEAD"
     return addr
 
 

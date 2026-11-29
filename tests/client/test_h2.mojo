@@ -6,7 +6,11 @@
 # a deadline, and the handler stopped when the stream is let go; a stream
 # the server resets; an origin that isn't there, and one that doesn't
 # speak HTTP/2; a header block over a frame's size; a server that says
-# GOAWAY; and the same over TLS, agreed by ALPN.
+# GOAWAY; and the same over TLS, agreed by ALPN. And a peer that isn't
+# this server and breaks the rules: fields sent on after the response
+# has ended, and responses HTTP/2 calls malformed (a field's name or
+# value, a field of HTTP/1.1's connection, a body that isn't the length
+# it gave).
 
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
@@ -15,6 +19,7 @@ from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.client.h2 import (
+    ERR_H2,
     ERR_H2_CONNECT,
     ERR_H2_REFUSED,
     ERR_H2_RESET,
@@ -30,6 +35,7 @@ from mojo_http.client.h2 import (
     h2_head,
     h2_hold,
     h2_length,
+    h2_message,
     h2_piece,
     h2_piece_len,
     h2_pool_close,
@@ -45,6 +51,7 @@ from mojo_http.client.h2 import (
     h2_trailers,
 )
 from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router, ServerConfig
+from mojo_http.net import TcpListener
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.tls.x509 import TrustStore
@@ -767,6 +774,352 @@ def test_a_server_that_goes_away() raises:
     assert_equal(len(out), 2)
     assert_equal(out[0], "0 d0;d1;d2;d3;d4;d5;d6;d7;")
     assert_equal(out[1], "True True")
+
+
+# ------------------------------------------- a peer that breaks the rules
+
+
+@no_inline
+def frame(mut out: List[UInt8], type: Int, flags: Int, payload: List[UInt8]):
+    """One frame on stream 1 (the first a client opens)."""
+    var n = len(payload)
+    out.append(UInt8(n >> 16))
+    out.append(UInt8((n >> 8) & 255))
+    out.append(UInt8(n & 255))
+    out.append(UInt8(type))
+    out.append(UInt8(flags))
+    out.append(UInt8(0))
+    out.append(UInt8(0))
+    out.append(UInt8(0))
+    out.append(UInt8(1))
+    out.extend(Span(payload))
+
+
+@no_inline
+def field(mut block: List[UInt8], name: StringSpan, value: StringSpan):
+    """A field as HPACK writes one in full: neither indexed nor Huffman
+    coded (RFC 7541 6.2.2), each under 127 bytes."""
+    block.append(UInt8(0))
+    block.append(UInt8(name.byte_length()))
+    block.extend(name.as_bytes())
+    block.append(UInt8(value.byte_length()))
+    block.extend(value.as_bytes())
+
+
+@no_inline
+def fields_frame(mut out: List[UInt8], block: List[UInt8], end_stream: Bool):
+    """HEADERS, a whole block."""
+    frame(out, 1, 5 if end_stream else 4, block)
+
+
+@no_inline
+def ok_block() -> List[UInt8]:
+    """`:status: 200`."""
+    return [UInt8(0x88)]
+
+
+@always_inline
+def _u8(at: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at)[])
+
+
+@no_inline
+def frame_of(buf: Int, n: Int, type: Int) -> Int:
+    """Where the first frame of that type is among the `n` bytes a client
+    has sent (after its preface), or -1."""
+    var at = 24
+    while at + 9 <= n:
+        if _u8(buf + at + 3) == type:
+            return at
+        at += 9 + ((_u8(buf + at) << 16) | (_u8(buf + at + 1) << 8) | _u8(buf + at + 2))
+    return -1
+
+
+@no_inline
+def reset_code(buf: Int, n: Int) -> Int:
+    """The code of the client's RST_STREAM, or -1 for none."""
+    var at = frame_of(buf, n, 3)
+    if at < 0 or at + 13 > n:
+        return -1
+    return (_u8(buf + at + 9) << 24) | (_u8(buf + at + 10) << 16) | (_u8(buf + at + 11) << 8) | _u8(buf + at + 12)
+
+
+@no_inline
+def script_at(script: Int) -> Int:
+    return Int(Pointer[List[UInt8], MutUntrackedOrigin](unsafe_from_address=script)[].unsafe_ptr())
+
+
+@no_inline
+def script_len(script: Int) -> Int:
+    return len(Pointer[List[UInt8], MutUntrackedOrigin](unsafe_from_address=script)[])
+
+
+@no_inline
+def set_slot(at: Int, slot: Int, value: Int):
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at + 8 * slot)[] = value
+
+
+comptime _PEER_BUF = 65536
+
+
+__async def peer(l: TcpListener, script: Int, at: Int) -> Int:
+    """One connection: SETTINGS, and once the client's request has come,
+    the frames at `script` (a list of bytes) whatever the request was.
+    Then it reads until the client closes: slot 2 is the code of the
+    RST_STREAM the client sent (-1 for none), slot 3 is 1 at the end."""
+    var a = __await l.accept()
+    l.close()
+    if not a.ok():
+        set_slot(at, 3, 1)
+        return 1
+    var buf = Int(unsafe_alloc[UInt8](_PEER_BUF))
+    var settings = List[UInt8]()
+    frame(settings, 4, 0, List[UInt8]())
+    settings[8] = 0
+    _ = __await a.stream.write_all(Int(settings.unsafe_ptr()), len(settings))
+    var got = 0
+    var sent = False
+    while got < _PEER_BUF:
+        if not sent and frame_of(buf, got, 1) >= 0:
+            _ = __await a.stream.write_all(script_at(script), script_len(script))
+            sent = True
+        var r = __await a.stream.read_until(buf + got, _PEER_BUF - got, in_five())
+        if not r.ok() or r.n == 0:
+            break
+        got += r.n
+    a.stream.close()
+    set_slot(at, 2, reset_code(buf, got))
+    set_slot(at, 3, 1)
+    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=buf).unsafe_free()
+    _ = settings^
+    return 0
+
+
+@no_inline
+def start_peer(script: Int, at: Int) -> Int:
+    """The peer, listening: its port, or 0."""
+    try:
+        var l = TcpListener.bind("127.0.0.1", 0)
+        spawn(peer(l, script, at)).detach()
+        return l.local_port()
+    except:
+        return 0
+
+
+@always_inline
+__async def peer_done(at: Int) -> Int:
+    """Wait (five seconds at most) for the peer to have seen its client go."""
+    var waited = 0
+    while count(at, 3) == 0 and waited < 500:
+        _ = __await sleep_ms(10)
+        waited += 1
+    return 0
+
+
+comptime LATE_BLOCKS = 50
+
+
+@no_inline
+def late_fields() -> List[UInt8]:
+    """A response's head, its trailers, which end it, and then the same
+    trailers LATE_BLOCKS times more."""
+    var out = List[UInt8]()
+    fields_frame(out, ok_block(), False)
+    var block = List[UInt8]()
+    field(block, "x-after", "the end")
+    for _ in range(1 + LATE_BLOCKS):
+        fields_frame(out, block, True)
+    return out^
+
+
+@no_inline
+def settled(s: Int) -> Bool:
+    """The stream has failed, or has taken every block as trailers."""
+    return h2_code(s) != 0 or h2_trailers(s)[].count() >= 1 + LATE_BLOCKS
+
+
+@no_inline
+def ended_how(s: Int, n: Int) -> String:
+    return String(n, " ", h2_status(s), " ", h2_trailers(s)[].count(), " ", h2_code(s) == ERR_H2, " ", h2_message(s))
+
+
+__async def fields_after_the_end(script: Int, at: Int, dest: Int) -> Int:
+    """A request whose body is still going up when its response ends: the
+    stream stays open for the body, and the peer sends fields on it."""
+    var port = start_peer(script, at)
+    var pool = pool_for(port)
+    var s = post(pool, port, "/", "the first of a body", False)
+    var acc = bytes_new()
+    var n = __await read_whole(s, acc)
+    _ = bytes_text(acc)
+    var waited = 0
+    while not settled(s) and waited < 500:
+        _ = __await sleep_ms(10)
+        waited += 1
+    note(dest, ended_how(s, n))  # 0
+    h2_release(s)
+    h2_pool_close(pool)
+    _ = __await peer_done(at)
+    h2_pool_release(pool)
+    return 0
+
+
+def test_fields_after_the_response_has_ended_are_refused() raises:
+    var script = late_fields()
+    var counts = List[Int](length=4, fill=0)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(fields_after_the_end(Int(Pointer(to=script)), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
+    assert_equal(len(out), 1)
+    # The trailers that ended the response are all there is of them, and
+    # the stream failed at the next block.
+    assert_equal(out[0], "0 200 1 True fields after the response ended")
+    assert_equal(counts[2], 5)  # RST_STREAM, STREAM_CLOSED
+    assert_equal(counts[3], 1)  # (the peer saw the client go; and the lists live until here)
+    _ = script^
+
+
+# ------------------------------------------------------ malformed responses
+
+
+@no_inline
+def data_frame(mut out: List[UInt8], body: StringSpan, end_stream: Bool):
+    frame(out, 0, 1 if end_stream else 0, List[UInt8](body.as_bytes()))
+
+
+@no_inline
+def head_with(name: StringSpan, value: StringSpan, name2: StringSpan = "", value2: StringSpan = "") -> List[UInt8]:
+    """`:status: 200` and a field, or two."""
+    var block = ok_block()
+    field(block, name, value)
+    if name2.byte_length() > 0:
+        field(block, name2, value2)
+    return block^
+
+
+@no_inline
+def answered(block: List[UInt8], body: StringSpan, has_body: Bool = True) -> List[UInt8]:
+    """A response: its head and, unless the head ends it, its body in one
+    frame."""
+    var out = List[UInt8]()
+    fields_frame(out, block, not has_body)
+    if has_body:
+        data_frame(out, body, True)
+    return out^
+
+
+@no_inline
+def with_trailer(name: StringSpan, value: StringSpan) -> List[UInt8]:
+    """A head, a body that doesn't end the response, and a trailer."""
+    var out = List[UInt8]()
+    fields_frame(out, ok_block(), False)
+    data_frame(out, "hello", False)
+    var block = List[UInt8]()
+    field(block, name, value)
+    fields_frame(out, block, True)
+    return out^
+
+
+comptime NOT_MODIFIED = 12
+"""The first of the responses below that isn't a 200."""
+comptime TO_HEAD = 13
+"""The one that answers a HEAD."""
+
+
+@no_inline
+def responses() -> List[List[UInt8]]:
+    var all = List[List[UInt8]]()
+    # Fields a response mustn't have (RFC 9113 8.2.1, 8.2.2).
+    all.append(answered(head_with("x-split", "a\r\nset-cookie: evil=1"), "hello"))  # 0
+    all.append(answered(head_with("x-nul", "a\x00b"), "hello"))  # 1
+    all.append(answered(head_with("x-space", " a"), "hello"))  # 2
+    all.append(answered(head_with("X-Upper", "v"), "hello"))  # 3
+    all.append(answered(head_with("bad name\n", "v"), "hello"))  # 4
+    all.append(answered(head_with("transfer-encoding", "chunked"), "hello"))  # 5
+    all.append(with_trailer("x-split", "a\nb"))  # 6
+    # A length that isn't one, and bodies that aren't theirs (8.1.1).
+    all.append(answered(head_with("content-length", "5x"), "hello"))  # 7
+    all.append(answered(head_with("content-length", "5", "content-length", "6"), "hello"))  # 8
+    all.append(answered(head_with("content-length", "5"), "0123456789"))  # 9
+    all.append(answered(head_with("content-length", "5"), "012"))  # 10
+    all.append(answered(head_with("content-length", "5"), "", False))  # 11
+    # And what is in order: a 304's length and a HEAD's are of a body that
+    # isn't sent; a length said twice; a trailer; bytes past ASCII.
+    var unchanged = List[UInt8]()
+    unchanged.append(UInt8(0x8B))  # :status: 304
+    field(unchanged, "content-length", "5")
+    all.append(answered(unchanged, "", False))  # 12
+    all.append(answered(head_with("content-length", "5"), "", False))  # 13
+    all.append(answered(head_with("content-length", "5", "content-length", "5"), "hello"))  # 14
+    all.append(with_trailer("x-after", "tab\tand space"))  # 15
+    all.append(answered(head_with("x-name", "Zoë"), "hello"))  # 16
+    return all^
+
+
+@no_inline
+def response_at(all: Int, i: Int) -> Int:
+    """Where the list of that response's bytes is."""
+    return Int(Pointer(to=Pointer[List[List[UInt8]], MutUntrackedOrigin](unsafe_from_address=all)[][i]))
+
+
+@no_inline
+def taken_how(s: Int, n: Int, acc: Int) -> String:
+    """`CODE STATUS LENGTH BODY [TRAILERS] | whether it failed as a
+    malformed response does, and why`."""
+    var text = String(n, " ", h2_status(s), " ", h2_length(s), " ", bytes_text(acc), " ", h2_trailers(s)[].count())
+    return String(text, " | ", h2_code(s) == ERR_H2, " ", h2_message(s))
+
+
+__async def one_response(script: Int, at: Int, to_head: Bool, dest: Int) -> Int:
+    var port = start_peer(script, at)
+    var pool = pool_for(port)
+    var s = get(pool, port, "/", "HEAD" if to_head else "GET")
+    var acc = bytes_new()
+    var n = __await read_whole(s, acc)
+    var how = taken_how(s, n, acc)
+    h2_release(s)
+    h2_pool_close(pool)
+    _ = __await peer_done(at)
+    h2_pool_release(pool)
+    note(dest, String(how, " | ", count(at, 2)))
+    return 0
+
+
+__async def each_response(all: Int, cases: Int, at: Int, dest: Int) -> Int:
+    var i = 0
+    while i < cases:
+        _ = __await one_response(response_at(all, i), at + 32 * i, i == TO_HEAD, dest)
+        i += 1
+    return 0
+
+
+def test_malformed_responses_are_refused() raises:
+    var all = responses()
+    var counts = List[Int](length=4 * len(all), fill=0)
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(each_response(Int(Pointer(to=all)), len(all), Int(counts.unsafe_ptr()), Int(Pointer(to=out))))
+    assert_equal(len(out), len(all))
+    # Refused: the stream fails before its head is given, or where its
+    # body went wrong, and the peer is sent RST_STREAM PROTOCOL_ERROR (1).
+    var field_refused = "-100 0 -1  0 | True a response with a field HTTP/2 doesn't allow | 1"
+    for i in range(6):
+        assert_equal(out[i], field_refused)
+    assert_equal(out[6], "-100 200 -1 hello 0 | True trailers with a field HTTP/2 doesn't allow | 1")
+    assert_equal(out[7], "-100 0 -1  0 | True a response with a content-length that isn't one length | 1")
+    assert_equal(out[8], "-100 0 5  0 | True a response with a content-length that isn't one length | 1")
+    var wrong = "True the response's body isn't the length it gave | 1"
+    assert_equal(out[9], String("-100 200 5  0 | ", wrong))  # too long: none of it is given
+    assert_equal(out[10], String("-100 200 5  0 | ", wrong))  # too short
+    assert_equal(out[11], String("-100 0 5  0 | ", wrong))  # none at all
+    # In order: nothing is reset (-1).
+    assert_equal(out[NOT_MODIFIED], "0 304 5  0 | False  | -1")
+    assert_equal(out[TO_HEAD], "0 200 5  0 | False  | -1")
+    assert_equal(out[14], "0 200 5 hello 0 | False  | -1")
+    assert_equal(out[15], "0 200 -1 hello 1 | False  | -1")
+    assert_equal(out[16], "0 200 -1 hello 0 | False  | -1")
+    assert_equal(counts[3], 1)  # (the lists live until here)
+    _ = all^
 
 
 # -------------------------------------------------------------------- TLS

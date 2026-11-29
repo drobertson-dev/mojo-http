@@ -32,10 +32,14 @@ struct FetchUpstream(AsyncRoute):
   with `ERR_WRONG_WORKER`.
 - **`Request(url, method="GET", body="")`** takes an absolute `http://`
   or `https://` URL; `request.header(name, value)` adds a field. The URL rules:
-  - **Accepted hosts:** ASCII DNS names (IDNA A-labels for others), IPv4,
-    and bracketed IPv6.
+  - **Accepted hosts:** ASCII DNS names (IDNA A-labels for others), IPv4
+    as four decimal numbers (`a.b.c.d`), and bracketed IPv6.
   - **The rest:** a port, and a percent-encoded path and query.
-  - **Refused:** userinfo, fragments, raw non-ASCII, and scoped IPv6.
+  - **Refused:** userinfo, fragments, raw non-ASCII, scoped IPv6, and a
+    host that ends in a number without being an IPv4 address written
+    that way (`127.1`, `2130706433`, `0x7f.0.0.1`, `010.0.0.1`,
+    `example.123`): see [Fetching a URL someone else
+    chose](#fetching-a-url-someone-else-chose).
 - **`request.host`** sends another Host than the URL's (a server
   reached by its address; a proxy passing its client's on).
 - **The client writes Host and the framing fields itself.** A request
@@ -205,6 +209,17 @@ h2_release(s)
   stream holds at most `H2Origin.window` bytes untaken (256 KiB) and
   tells the peer of room as they are taken; the connection's window is
   given back as data arrives, so one slow stream doesn't stop the rest.
+- **A malformed response fails its stream** (`ERR_H2`, and the peer is
+  sent RST_STREAM PROTOCOL_ERROR; RFC 9113 8.1.1, 8.2.1, 8.2.2): a field
+  in its head or its trailers whose name isn't a token in lower case, or
+  whose value has a NUL, CR, LF or other control byte or space at either
+  end; `connection`, `keep-alive`, `proxy-connection`,
+  `transfer-encoding` or `upgrade`; a `content-length` that isn't a
+  number, or two that differ; and a body longer or shorter than the
+  length given (a response to HEAD, a 204 and a 304 have none to
+  compare). What `h2_head`, `h2_trailers` and `h2_length` give has
+  passed those checks. Fields after a response has ended, on a stream
+  kept open by its request's body, fail the stream too (STREAM_CLOSED).
 - **Two tasks** may use a stream at once, one writing the request's body
   and one reading the response (`h2_hold`, `h2_release`).
 - **Ends:** `h2_release` on an unfinished stream resets it (RST_STREAM
@@ -229,8 +244,9 @@ bodies, trailers, a header block over a frame's size, 300 requests at
 once on one connection and over several, 4 MiB sent while its echo is
 read, a reader that stops and goes on, deadlines, a reset, an origin that
 isn't there and one that speaks HTTP/1.1 only, a server that goes away,
-TLS), and against grpcio's HTTP/2 by `pixi run grpc-proxy-check`. Clean
-under ASAN.
+TLS; and against a peer of the test's own that sends fields after its
+response has ended and responses that are malformed), and against
+grpcio's HTTP/2 by `pixi run grpc-proxy-check`. Clean under ASAN.
 
 ## Redirects
 
@@ -250,12 +266,48 @@ var result = __await client.fetch(self.req.context(), request, max_redirects=5)
   all.
 - **Another origin isn't given the credentials:** `Authorization`,
   `Cookie` and `Proxy-Authorization` are left off once the scheme, host
-  or port differs.
+  or port differs, in whatever case their names were given (a field put
+  in `headers` as a `Header(String, List)` keeps its name's).
 - **`https` is never left for `http`.** That redirect, one whose
   `Location` isn't an `http(s)` URL this client takes, one with no
   `Location`, and the one past `max_redirects` are returned as they are:
   the last response is the answer, never an error.
+- **The caller's say:** `fetch(request, follow=f)` asks
+  `f(from: URL, to: URL) -> Bool` before each hop, with the URL the
+  redirect came from and the one it names; a redirect it says no to is
+  the answer, like the others not followed. Without one, every redirect
+  above is followed, to whatever host.
 - **One deadline** covers every hop.
+
+## Fetching a URL someone else chose
+
+An application that fetches URLs its users give it (a webhook, a
+preview, an import) decides where they may lead; the client has no list
+of addresses it won't connect to, as curl and Go's `net/http` have none.
+What it does, and doesn't:
+
+- **`URL.host` is what is connected to.** An IPv4 address is four
+  decimal numbers, `a.b.c.d`, with no leading zeros, and is used as it
+  is; any other host that ends in a number (`127.1`, `2130706433`,
+  `0x7f.0.0.1`, `0177.0.0.1`: all 127.0.0.1 to `getaddrinfo`) is
+  refused, in a request's URL and in a `Location`. So a host that isn't
+  an address literal is a name, and only names go to the resolver
+  (`localhost` is 127.0.0.1 without asking it).
+- **A name may resolve to any address,** loopback, private and
+  link-local ones among them, and may resolve differently the next time
+  it is asked: checking a name's addresses and then fetching it is not a
+  check of what the fetch connects to. The client doesn't filter what a
+  name resolves to and has no hook that sees the address; an application
+  that needs that guarantee resolves the name itself, checks the address,
+  and asks for the address (`Request.host` carries the name for the Host
+  field; over HTTPS the certificate is then checked against the address,
+  so this is for plain HTTP or a network rule).
+- **Redirects** go wherever `Location` says unless `follow` says
+  otherwise, and each hop is a new URL to decide about: `follow` sees
+  it before anything is sent there (its host, port and scheme; not what
+  a name will resolve to). `request`, `open` and `send` follow nothing.
+- **Other schemes** aren't spoken: `http` and `https` (and `ws`, `wss`
+  for a WebSocket) are all a URL may be.
 
 ## How a call goes
 
