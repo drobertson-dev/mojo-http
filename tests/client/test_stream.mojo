@@ -234,6 +234,14 @@ def kept_to(req: ServerRequest, res: ServerResponse):
     go(res, 307, String("http://127.0.0.1:", to, "/held") if to > 0 else String("/held"))
 
 
+def not_text(req: ServerRequest, res: ServerResponse):
+    """A `Location` whose host is a byte no character begins with."""
+    var where = List[UInt8]("http://".as_bytes())
+    where.append(0x80)
+    where.append(0x2F)
+    go(res, 302, StringSlice(unsafe_from_utf8=Span(where)))
+
+
 def numbered(req: ServerRequest, res: ServerResponse):
     """To this server by a number `getaddrinfo` reads as 127.0.0.1."""
     go(res, 302, String("http://2130706433:", req.query_int("to"), "/method"))
@@ -306,6 +314,7 @@ def routes() -> Router:
     r.get("/held", held)
     r.get("/kept-to", kept_to)
     r.get("/numbered", numbered)
+    r.get("/not-text", not_text)
     return r^
 
 
@@ -961,6 +970,11 @@ __async def redirects(port: Int, other: Int, dest: Int) -> Int:
     var r18 = make(url(port, String("/numbered?to=", port)))
     var o18 = __await client.fetch(r18)
     note(dest, whole(o18^))  # 18
+    # Nor is a `Location` that isn't UTF-8. (It is taken apart by byte
+    # slices: before it was checked first, this fetch ended the process.)
+    var r19 = make(url(port, "/not-text"))
+    var o19 = __await client.fetch(r19)
+    note(dest, whole(o19^))  # 19
     return 0
 
 
@@ -974,7 +988,7 @@ def test_redirects() raises:
     _ = server.join()
     other.stop()
     _ = other.join()
-    assert_equal(len(out), 19)
+    assert_equal(len(out), 20)
     assert_equal(out[0], "200|hello|True")
     assert_equal(out[1], "302|moved|True")
     assert_equal(out[2], "307|moved|True")
@@ -994,6 +1008,7 @@ def test_redirects() raises:
     assert_equal(out[16], "302|moved|True")
     assert_equal(out[17], "200|hello|True")
     assert_equal(out[18], "302|moved|True")
+    assert_equal(out[19], "302|moved|True")
 
 
 __async def relayed(port: Int, upstream: Int, at: Int, dest: Int) -> Int:

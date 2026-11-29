@@ -40,6 +40,7 @@ __async def client(port: Int) -> Int:
         return -2000 - c.err
     var msg = String("hello")
     var w = __await c.stream.write_all(Int(msg.unsafe_ptr()), msg.byte_length())
+    _ = msg^  # alive until the bytes are sent
     var buf = unsafe_alloc[UInt8](64)
     var r = __await c.stream.read(Int(buf), 64)
     var ok = r.n == 5 and buf[unsafe_offset=0] == UInt8(ord("h"))

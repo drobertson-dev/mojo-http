@@ -81,6 +81,38 @@ def test_a_host_that_ends_in_a_number_is_an_address_or_refused() raises:
         _ = resolve_location(URL("http://example.com/a"), "http://0x7f.1:8080/")
 
 
+def _with_byte(before: StringSpan, byte: Int, after: StringSpan = "") -> String:
+    """Text as a peer may send it: with a byte in it that text can't
+    hold."""
+    var b = List[UInt8](before.as_bytes())
+    b.append(UInt8(byte))
+    b.extend(after.as_bytes())
+    return String(StringSlice(unsafe_from_utf8=Span(b)))
+
+
+def test_a_location_that_isnt_text_is_refused() raises:
+    """A redirect's `Location` is the origin's bytes, and is taken apart
+    by byte slices, which end the process where one begins inside a
+    character. Before the text was checked, this test could only end the
+    program at its first case (`Assert Error: String span starts on N
+    which is not a codepoint boundary`)."""
+    var base = URL("http://example.com/a/b?c")
+    for after in ["http://", "//", "/", "?", "#", "http://h:", "http://[::1]:", "http://h/", "", "a/../"]:
+        with assert_raises(contains="UTF-8"):
+            _ = resolve_location(base, _with_byte(after, 0x80, "/"))
+    # A character cut short, last.
+    with assert_raises(contains="UTF-8"):
+        _ = resolve_location(base, _with_byte("/x", 0xE2))
+    # And a URL itself.
+    for before in ["http://", "http://h:", "http://[::1]:", "http://h/"]:
+        with assert_raises(contains="UTF-8"):
+            _ = URL(_with_byte(before, 0x80, "/"))
+    # Text that is UTF-8 is what it was: refused in a URL for its own
+    # reason (raw non-ASCII), not for this one.
+    with assert_raises(contains="invalid"):
+        _ = resolve_location(base, "/café")
+
+
 def _text(b: List[UInt8]) -> String:
     return String(StringSlice(unsafe_from_utf8=Span(b)))
 

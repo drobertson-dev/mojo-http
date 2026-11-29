@@ -147,7 +147,14 @@ def _attr(msg: StringSpan, key: StringSpan) -> String:
                     same = False
                     break
             if same:
-                return String(msg[byte = start + len(k) + 1 : i])
+                # By bytes, not `msg[byte=...]`: the message is the server's,
+                # not checked UTF-8, and a text slice that starts inside a
+                # character aborts the process. Every attribute read here is
+                # ASCII (base64, digits, an error name): anything else is no value.
+                for j in range(start + len(k) + 1, i):
+                    if b[j] >= 0x80:
+                        return String()
+                return String(StringSlice(unsafe_from_utf8=b[start + len(k) + 1 : i]))
         i += 1
     return String()
 

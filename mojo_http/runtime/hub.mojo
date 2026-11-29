@@ -29,7 +29,10 @@ its messages with `next`, in the order they were published to it.
   deadline (absolute, on the executor's clock; -1 for none), `CANCELLED`
   when its task is, and `CLOSED` once the hub is closed (`close()`, for a
   shutdown: every mailbox's reader is woken, and `publish` delivers to
-  none) or when called from another worker.
+  none) or when called from another worker. A message that is already
+  there counts against the task's budget, as a channel's does: a reader
+  whose mailbox is kept full gives way to its worker's other tasks every
+  128 messages.
 
 The parts: a hub's topics behind one lock, held to copy a topic's list of
 mailboxes; each mailbox's queue behind its own, held to add or take one
@@ -217,6 +220,23 @@ def _box_step(addr: Int, deadline: Int, resumed_in: Bool) -> Int:
         # Posted between the look and the wait: look again.
 
 
+@no_inline
+def _box_turn_used(addr: Int) -> Bool:
+    """Charge one `next` to the running task's budget, as a channel does: a
+    message that is already there counts, so a reader whose mailbox is kept
+    full cannot keep its worker from the other tasks. True when the budget
+    is used up and the task has been requeued (the caller suspends)."""
+    if addr == 0:
+        return False
+    var ex = current_executor()
+    if Int(ex) == 0 or ex[].addr() != _BoxPtr(unsafe_from_address=addr)[].executor:
+        return False  # not this mailbox's worker: `next` answers CLOSED
+    if ex[].consume_budget():
+        ex[].requeue_current()
+        return True
+    return False
+
+
 @fieldwise_init
 struct MailboxNext:
     var addr: Int
@@ -224,6 +244,8 @@ struct MailboxNext:
 
     @always_inline
     def __await__(self) -> Status:
+        if _box_turn_used(self.addr):
+            suspend_into(_cont_slot(current_executor()[].current))
         var code = _box_step(self.addr, self.deadline, False)
         while code == 2:
             suspend_into(_cont_slot(current_executor()[].current))

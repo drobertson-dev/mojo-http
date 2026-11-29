@@ -13,14 +13,17 @@
 # against its statements. A row's column count against its description:
 # the one that came with it, and the one kept for a prepared statement;
 # a row with no description, or with a second one. A column the result
-# doesn't have, read by the application.
+# doesn't have, read by the application. Bytes that aren't UTF-8 where
+# the driver reads text: SCRAM's messages, an error's fields, `sqlstate`,
+# a transaction's error.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.net import SharedListener
-from mojo_http.pg import Batch, BatchRows, Postgres, Rows
-from mojo_http.pg.client import ERR_PG, ERR_PG_PROTOCOL, PgConfig
+from mojo_http.http.parser import utf8_valid
+from mojo_http.pg import Batch, BatchRows, Postgres, Rows, sqlstate
+from mojo_http.pg.client import ERR_PG, ERR_PG_AUTH, ERR_PG_PROTOCOL, PgConfig
 from mojo_http.pg.wire import begin, finish, get_i32, get_u8, put_bytes, put_cstr, put_i16, put_i32
 from mojo_http.runtime import Runtime, now_ns, spawn
 
@@ -60,6 +63,8 @@ struct Script(Movable):
     statement: prepared the first time, reused after). `first` is how the
     first ended, `code` and `message` how the last did."""
     var first: Int
+    var state: String
+    """`sqlstate` of how the query (or the transaction) ended."""
     var read_past: Bool
     """Read the result as a statement that selected two columns would."""
     var past: String
@@ -79,6 +84,7 @@ struct Script(Movable):
         self.max_result = 0
         self.queries = 1
         self.first = -1
+        self.state = String()
         self.read_past = False
         self.past = String()
 
@@ -235,6 +241,45 @@ def complete(tag: StringSpan) -> List[UInt8]:
     return out^
 
 
+def raw(before: StringSpan, byte: Int, after: StringSpan = "") -> List[UInt8]:
+    """Text with one byte in it that text can't hold."""
+    var out = List[UInt8](before.as_bytes())
+    out.append(UInt8(byte))
+    out.extend(after.as_bytes())
+    return out^
+
+
+def auth_raw(kind: Int, body: List[UInt8]) -> List[UInt8]:
+    """An authentication message whose body is these bytes."""
+    var out = List[UInt8]()
+    var at = begin(out, 82)
+    put_i32(out, kind)
+    put_bytes(out, Int(body.unsafe_ptr()), len(body))
+    finish(out, at)
+    return out^
+
+
+def error_raw(code: StringSpan, text: List[UInt8]) -> List[UInt8]:
+    """An ErrorResponse: severity ERROR, this code, these bytes its
+    message."""
+    var out = List[UInt8]()
+    var at = begin(out, 69)  # 'E'
+    out.append(83)  # 'S'
+    put_cstr(out, "ERROR")
+    out.append(67)  # 'C'
+    put_cstr(out, code)
+    out.append(77)  # 'M'
+    put_bytes(out, Int(text.unsafe_ptr()), len(text))
+    out.append(0)
+    out.append(0)
+    finish(out, at)
+    return out^
+
+
+def is_text(s: String) -> Bool:
+    return utf8_valid(Int(s.unsafe_ptr()), s.byte_length())
+
+
 @no_inline
 def _prepare(at: Int, i: Int):
     """A step's bytes, where they depend on what was heard."""
@@ -339,6 +384,7 @@ def _ended(at: Int, var o: TaskOutcome[Rows]):
     else:
         s[].code = o.error.code
         s[].message = o.error.message.copy()
+        s[].state = sqlstate(o)
     if s[].first == -1:
         s[].first = s[].code
 
@@ -357,6 +403,7 @@ def _ended_batch(at: Int, var o: TaskOutcome[BatchRows]):
     else:
         s[].code = o.error.code
         s[].message = o.error.message.copy()
+        s[].state = sqlstate(o)
 
 
 @no_inline
@@ -514,6 +561,132 @@ def test_scram_ends_in_its_turn() raises:
     play(none)
     assert_equal(none.message, "a SCRAM continuation out of turn")
     assert_equal(none.messages("p"), 0)
+
+
+# ------------------------------------------------ bytes that aren't text
+#
+# What the server says is bytes, and the driver reads some of it as text:
+# SCRAM's messages (before anything about the server is known) and an
+# error's fields. A byte slice of text that isn't UTF-8, or one that ends
+# inside a character, ends the process; so before each of these was
+# read by bytes, the test that plays it could only end this program
+# (`Assert Error: String span starts on N which is not a codepoint
+# boundary`, the test's name in the trace). One test for each place.
+
+
+def test_a_scram_first_message_that_isnt_text() raises:
+    # The server's nonce begins with a byte no character begins with.
+    var s = Script()
+    s.hear_startup()
+    s.say(auth_sasl())
+    s.hear("p", 1)
+    s.say(auth_raw(11, raw("r=", 0x80, "abc,s=c2FsdHNhbHRzYWx0c2FsdA==,i=4096")))
+    s.hear("p", 2)
+    play(s)
+    assert_equal(s.message, "the server's SCRAM nonce doesn't extend ours")
+    assert_equal(s.code, ERR_PG_AUTH)
+    assert_equal(s.messages("p"), 1)
+    # And its salt, and its count.
+    var salt = Script()
+    salt.hear_startup()
+    salt.say(auth_sasl())
+    salt.hear("p", 1)
+    salt.say(auth_raw(11, raw("s=", 0x80, "AAA,i=4096")))
+    salt.hear("p", 2)
+    play(salt)
+    assert_equal(salt.code, ERR_PG_AUTH)
+    assert_equal(salt.messages("p"), 1)
+
+
+def test_a_scram_final_message_that_isnt_text() raises:
+    # The exchange as a server plays it, and then a signature that isn't
+    # base64, or text at all.
+    var s = Script()
+    s.hear_startup()
+    s.say(auth_sasl())
+    s.hear("p", 1)
+    s.say_continuations(1)
+    s.hear("p", 2)
+    s.say(auth_raw(12, raw("v=", 0x80, "AAAA")))
+    s.hear("p", 3)
+    play(s)
+    assert_equal(s.message, "the server's SCRAM signature is malformed")
+    assert_equal(s.code, ERR_PG_AUTH)
+    # The same in the error a server may send there.
+    var refused = Script()
+    refused.hear_startup()
+    refused.say(auth_sasl())
+    refused.hear("p", 1)
+    refused.say_continuations(1)
+    refused.hear("p", 2)
+    refused.say(auth_raw(12, raw("e=", 0xBF, "other-error")))
+    refused.hear("p", 3)
+    play(refused)
+    assert_equal(refused.code, ERR_PG_AUTH)
+    assert_true(is_text(refused.message), "the failure's message isn't UTF-8")
+
+
+def _failing(var error: List[UInt8], batch: Int = 0) -> Script:
+    """A query (or a transaction of `batch` statements) answered with
+    `error`."""
+    var s = Script()
+    s.batch = batch
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    s.say(error^)
+    s.say(message("Z", "I"))
+    return s^
+
+
+def test_an_error_s_message_that_isnt_text() raises:
+    # The message is given as text, with U+FFFD where it wasn't. (This one
+    # ended nothing: the bytes were handed on as they came, for the
+    # application's first slice or `lower()` to meet.)
+    var s = _failing(error_raw("42601", raw("", 0x80, "x")))
+    play(s)
+    assert_equal(s.code, ERR_PG)
+    assert_true(is_text(s.message), "the error's message isn't UTF-8")
+    assert_equal(s.message, "42601 �x")
+    assert_equal(s.state, "42601")
+
+
+def test_the_sqlstate_of_an_error_whose_code_is_short() raises:
+    # `sqlstate` takes the first five bytes. A code of three, a space, and
+    # a message that begins with a two-byte character: the fifth byte is
+    # in the middle of it, in text that is UTF-8 throughout.
+    var s = _failing(error_raw("abc", List[UInt8]("éx".as_bytes())))
+    play(s)
+    assert_equal(s.code, ERR_PG)
+    assert_equal(s.message, "abc éx")
+    assert_equal(s.state, "")
+    # A code is five digits or upper-case letters, or it isn't one.
+    var four = _failing(error_raw("ABCD", List[UInt8]("éx".as_bytes())))
+    play(four)
+    assert_equal(four.state, "")
+    var six = _failing(error_raw("42P011", List[UInt8]("éx".as_bytes())))
+    play(six)
+    assert_equal(six.state, "")
+    var five = _failing(error_raw("42P01", List[UInt8]("éx".as_bytes())))
+    play(five)
+    assert_equal(five.state, "42P01")
+
+
+def test_a_transaction_s_error_that_isnt_text() raises:
+    # A transaction's error says which statement failed, after the code:
+    # the text is cut there. No code, and a message that begins with a
+    # byte no character begins with.
+    var s = _failing(error_raw("", raw("", 0x80, "x")), 2)
+    play(s)
+    assert_equal(s.code, ERR_PG)
+    assert_true(is_text(s.message), "the error's message isn't UTF-8")
+    assert_equal(s.message, " statement 1 of 2: �x")
+    assert_equal(s.state, "")
+    # And with a code, whose SQLSTATE is read through the transaction.
+    var coded = _failing(error_raw("23505", raw("duplicate ", 0xBF, "")), 2)
+    play(coded)
+    assert_equal(coded.message, "23505 statement 1 of 2: duplicate �")
+    assert_equal(coded.state, "23505")
 
 
 # --------------------------------------------------------------------- sizes

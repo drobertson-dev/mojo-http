@@ -158,6 +158,7 @@ def _server_hello(
     var share = List[UInt8](length=32, fill=0)
     if not zero_share:
         x25519_public(Int(share.unsafe_ptr()), Int(priv.unsafe_ptr()))
+    _ = priv^  # alive until the key is read
     exts.extend(share^)
     if extra:
         for b in [0x00, 0x29, 0x00, 0x02, 0x00, 0x00]:  # pre_shared_key, never offered

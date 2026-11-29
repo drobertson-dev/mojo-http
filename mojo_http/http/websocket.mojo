@@ -132,7 +132,7 @@ from mojo_http.net.transport import WANT_READ, WANT_WRITE
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import exec_at
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
-from mojo_http.runtime.io_wait import io_slot, io_wake_check
+from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.compress import INFLATE_OK, INFLATE_TOO_LARGE
 from mojo_http.h2.server import h2_ws_accept, h2_ws_input, h2_ws_out
@@ -1753,7 +1753,10 @@ struct WsOp:
     """One WebSocket operation (accept, receive, a send or close). Its first
     step runs when it's made, so a send's bytes are copied while the
     caller's surely live: a temporary passed to `send_text` is destroyed
-    before the await (runtime finding R3), so this must not wait for it."""
+    before the await (runtime finding R3), so this must not wait for it.
+    An operation that is done at once is charged to the task's budget when
+    it is awaited (`io_budget_yield`), as a read that finds its socket
+    ready is: after 128 of them in one turn the task lets the others run."""
 
     var h: Int
     var g: Int
@@ -1777,10 +1780,26 @@ struct WsOp:
     @always_inline
     def __await__(self) -> Int:
         var code = self.first
+        # Done without waiting, it still counts against the task's budget:
+        # a handler whose operations are always ready (a client sending
+        # small frames faster than they are read) would otherwise never
+        # give way to its worker's other connections. With the budget used
+        # up the task takes a turn at the back of the queue, then goes on
+        # with the result it has.
+        if code != IO_PENDING and _op_ready_yield(self.h):
+            suspend_into(io_slot(_ctl(self.h)[].ex))
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))
             code = _op_step(self.h, self.g, self.op, self.code, self.data, self.n, True)
         return code
+
+
+@no_inline
+def _op_ready_yield(h: Int) -> Bool:
+    """An operation finished at once: True when the task has used its budget
+    and has been requeued (the caller then suspends, and goes on when its
+    turn comes)."""
+    return io_budget_yield(_ctl(h)[].ex)
 
 
 @no_inline

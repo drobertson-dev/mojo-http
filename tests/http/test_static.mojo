@@ -14,7 +14,7 @@ from std.time import sleep
 
 from mojo_http.http import HttpServer, Request, Response, Router, Static
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX
+from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX, content_type
 from mojo_http.net import connect
 from mojo_http.platform.fs import FileInfo, close_file, descriptor_under, open_read, path_info, real_path
 from mojo_http.runtime import Runtime, now_ns
@@ -764,6 +764,54 @@ def test_refused_paths_fall_through() raises:
     for k in range(len(paths)):
         assert_true(codes[k].startswith("HTTP/1.1 404 "), String(paths[k], ": ", codes[k]))
     assert_true(post.head.startswith("HTTP/1.1 404 "), post.head)
+
+
+def _named(before: StringSpan, byte: Int) -> String:
+    """A file's name that ends in a byte no text ends in."""
+    var b = List[UInt8](before.as_bytes())
+    b.append(UInt8(byte))
+    return String(unsafe_from_utf8=Span(b))
+
+
+def test_a_file_whose_name_isnt_utf8() raises:
+    # A file's name is bytes. One whose extension begins with a byte that
+    # no character begins with, and one that ends part way through a
+    # character, are served as any file of no known type is. (The type
+    # was found by a byte slice of the name as text: before that was done
+    # by bytes, the first of these requests ended the server, and this
+    # program with it: "String span starts on N which is not a codepoint
+    # boundary".)
+    setup()
+    var odd = String(ROOT, _named("/n.", 0x80))
+    var cut = String(ROOT, _named("/m.", 0xE2))
+    write_file(odd, "by its bytes")
+    write_file(cut, "cut short")
+    write_file(ROOT + "/UP.TXT", "upper")
+    var server = start()
+    var p = server.port()
+    var a = get(p, req("GET", "/n.%80"))
+    var b = get(p, req("GET", "/m.%E2"))
+    var c = get(p, req("GET", "/UP.TXT"))
+    var none = get(p, req("GET", "/zz.%80"))
+    server.stop()
+    _ = server.join()
+    for path in [odd, cut, ROOT + "/UP.TXT"]:
+        try:
+            remove(path)
+        except:
+            pass
+    teardown()
+    assert_true(a.head.startswith("HTTP/1.1 200 OK"), a.head)
+    assert_equal(a.text(), "by its bytes")
+    assert_equal(a.field("Content-Type"), "application/octet-stream")
+    assert_true(b.head.startswith("HTTP/1.1 200 OK"), b.head)
+    assert_equal(b.text(), "cut short")
+    assert_equal(b.field("Content-Type"), "application/octet-stream")
+    assert_equal(c.field("Content-Type"), "text/plain; charset=utf-8")
+    assert_true(none.head.startswith("HTTP/1.1 404 "), none.head)
+    assert_equal(String(content_type(_named("/x/y.", 0xBF))), "application/octet-stream")
+    assert_equal(String(content_type("/x.d/y.HtMl")), "text/html; charset=utf-8")
+    assert_equal(String(content_type("/x.html/y")), "application/octet-stream")
 
 
 def test_keepalive_across_files() raises:

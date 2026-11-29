@@ -2,6 +2,69 @@
 
 ## Unreleased
 
+- **Security: text from a peer that isn't UTF-8 no longer ends the
+  process where the clients cut it.** A byte slice of text that begins
+  or ends inside a character is an assertion in the standard library,
+  in release builds too, and four places sliced bytes a peer had sent
+  without having checked them: a redirect's `Location` (`fetch` follows
+  redirects, so any origin a handler fetched, or anyone on the path of
+  an `http://` fetch, could end the whole server with one response); a
+  PostgreSQL server's SCRAM messages, before the client has
+  authenticated it; `sqlstate()`, which took five bytes of an error
+  whose code the server had made shorter; and a `Batch`'s error text.
+  A URL and a `Location` are now checked to be UTF-8 before they are
+  taken apart (a redirect with such a `Location` is the answer, as any
+  other the client doesn't follow); SCRAM attributes are read by bytes,
+  and one that isn't ASCII is no value; an ErrorResponse's fields are
+  decoded with U+FFFD for what isn't UTF-8; and `sqlstate()` gives a
+  code only when it is one, five digits or upper-case letters (it gave
+  the first five bytes of anything).
+
+- **Security: `Static` serves a file whose name isn't UTF-8.** The
+  Content-Type was found by slicing the located file's name as text
+  after its last dot, and a slice that begins inside a character ends
+  the process: with a file under the root whose extension began with
+  such a byte (an operator's, one out of an unpacked archive, an
+  upload), any client that asked for it by its percent-encoded name
+  ended the server. The extension is now read as bytes: such a file is
+  served, by its bytes, as `application/octet-stream`, as nginx serves
+  a name it has no type for. Extensions are matched in either case as
+  before.
+
+- **Security: a WebSocket handler fed faster than it reads no longer keeps
+  its worker from every other connection.** A task gives way after 128
+  operations that didn't have to wait, so that one whose sockets are
+  always ready shares its worker; a socket read or a channel counted
+  against that budget, and a WebSocket operation, a gRPC `recv` and a
+  mailbox's `next` did not. A handler looping on `receive()` therefore
+  ran for as long as messages were there to take, and a client that kept
+  its connection's buffer full of small frames kept them there: nothing
+  else on that worker was read, answered or timed out until it stopped.
+  A burst of messages in one streaming gRPC call, or a mailbox filled as
+  fast as its reader emptied it, did the same for as long as it lasted.
+  Each of these now counts, done at once or not, and with the budget used
+  up the task takes its turn behind the worker's other tasks before it
+  goes on with the result it has.
+
+- **The lint reports an owner's address used inside its own statement, and
+  reads functions whose signature takes several lines.** The rule that
+  remains (`last-use-address`: an address held as an `Int` does not keep
+  its value alive) was stated, and checked, with a condition that isn't
+  the language's: that the address outlive the statement. It need not. In
+  `read(Int(owned.unsafe_ptr()), owned.byte_length())` the last mention
+  of `owned` is the evaluation of the arguments, and it is freed before
+  `read` is called; the lint's own cases listed that line as right. And
+  the body of a function whose `def` ran over more than one line was not
+  looked at at all: 93 of the library's functions. Nothing in the library
+  was wrong by either; three tests were (one handed a freed private key to
+  the TLS library, where AddressSanitizer does not look), and keep their
+  values alive now. The lint reports the address of a local that its
+  `var` line or a later assignment shows to be an owner when nothing
+  mentions the local after the call; `docs/ASYNC-ENVELOPE.md` states the
+  rule without the condition, and what the lint, reading lines and names,
+  still cannot see (an owner that a function returned, or that came as an
+  `owned` parameter).
+
 - **Security: an error whose text starts like an `HTTPException`'s is
   read as bytes.** The lengths after the marker are in bytes and the
   text was sliced as text: where an application raised an error

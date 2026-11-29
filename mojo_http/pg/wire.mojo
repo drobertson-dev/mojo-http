@@ -294,7 +294,9 @@ def text_at(p: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
 
 
 def _field(p: Int, n: Int) -> String:
-    return String(text_at(p, n))
+    """A field of the server's as text: U+FFFD for what isn't UTF-8 (it is
+    printed, compared and sliced as text from here on)."""
+    return String(from_utf8_lossy=text_at(p, n).as_bytes())
 
 
 def parse_error(p: Int, n: Int) -> PgError:

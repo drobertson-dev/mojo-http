@@ -23,7 +23,66 @@ def kept_alive(text: StringSpan) -> Int:
 
 def passed_straight_in(text: StringSpan) -> Int:
     var owned = String(text)
-    return read_n(Int(owned.unsafe_ptr()), owned.byte_length())
+    return read_n(Int(owned.unsafe_ptr()), owned.byte_length())  # want: last-use-address
+
+
+def passed_straight_in_kept(text: StringSpan) -> Int:
+    var owned = String(text)
+    var got = read_n(Int(owned.unsafe_ptr()), owned.byte_length())
+    _ = owned^
+    return got
+
+
+def a_view_of_a_temporary(h: Int, g: Int) -> Int:
+    var view = Request(h, g).chunk_bytes()
+    return read_n(Int(view.unsafe_ptr()), len(view))
+
+
+def a_long_signature(
+    text: StringSpan,
+    more: Int = 0,
+) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr())  # want: last-use-address
+    return read_at(p + more)
+
+
+def a_view_passed_straight_in(req: Request) -> Int:
+    var view = req.header("host")
+    return read_n(Int(view.unsafe_ptr()), view.byte_length())
+
+
+def declared_then_given(n: Int) -> Int:
+    var bytes: List[UInt8]
+    bytes = List[UInt8](length=n, fill=7)
+    return read_n(Int(bytes.unsafe_ptr()), n)  # want: last-use-address
+
+
+def a_view_given_later(req: Request) -> Int:
+    var view: StringSpan
+    view = req.header("host")
+    return read_n(Int(view.unsafe_ptr()), view.byte_length())
+
+
+def mentioned_after_the_call(n: Int) -> Int:
+    var bytes = List[UInt8](length=n, fill=7)
+    return read_n(Int(bytes.unsafe_ptr()), n) + len(bytes)
+
+
+def mentioned_after_the_inner_call_only(n: Int) -> Int:
+    var bytes = List[UInt8](length=n, fill=7)
+    return read_n(span_at(Int(bytes.unsafe_ptr())), len(bytes))  # want: last-use-address
+
+
+def a_bracket_in_a_string(n: Int) -> Int:
+    var bytes = List[UInt8](length=n, fill=7)
+    return read_n(Int(bytes.unsafe_ptr()), note(")"), len(bytes))  # want: last-use-address
+
+
+def kept_and_mentioned_after(text: StringSpan) -> Int:
+    var owned = String(text)
+    var p = Int(owned.unsafe_ptr()) + owned.byte_length()  # want: last-use-address
+    return read_at(p)
 
 
 def stack_value() -> Int:

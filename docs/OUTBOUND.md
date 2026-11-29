@@ -269,7 +269,8 @@ var result = __await client.fetch(self.req.context(), request, max_redirects=5)
   or port differs, in whatever case their names were given (a field put
   in `headers` as a `Header(String, List)` keeps its name's).
 - **`https` is never left for `http`.** That redirect, one whose
-  `Location` isn't an `http(s)` URL this client takes, one with no
+  `Location` isn't an `http(s)` URL this client takes (bytes that
+  aren't UTF-8 among what it doesn't), one with no
   `Location`, and the one past `max_redirects` are returned as they are:
   the last response is the answer, never an error.
 - **The caller's say:** `fetch(request, follow=f)` asks

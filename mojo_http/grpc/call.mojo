@@ -77,7 +77,7 @@ from mojo_http.http.handles import ERR_TOO_LARGE, StreamSend, _live
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, raw_cancel, spawn
 from mojo_http.runtime.io import IO_PENDING
-from mojo_http.runtime.io_wait import io_slot
+from mojo_http.runtime.io_wait import io_budget_yield, io_slot
 from mojo_http.runtime.ops import sleep_until
 from mojo_http.runtime.task import rec_at
 
@@ -698,7 +698,9 @@ struct GrpcStream(Movable):
         client went away or reset the call (an `ERR_` code), or its
         messages were malformed, too large or undecodable (then the call
         has failed already, with INTERNAL, RESOURCE_EXHAUSTED or
-        UNIMPLEMENTED)."""
+        UNIMPLEMENTED). A message that is already in counts against the
+        task's budget like any operation that doesn't wait: after 128 in
+        one turn the worker's other tasks run first."""
         return GrpcRecv(self.req._h, self.req._g, self._st, Int(Pointer(to=self.res)))
 
     def message(self) -> Span[UInt8, ImmUntrackedOrigin]:
@@ -789,6 +791,11 @@ struct GrpcRecv:
 
     @always_inline
     def __await__(self) -> Int:
+        # A message that is already in still counts against the task's
+        # budget: a client's burst of small messages is read with the
+        # worker's other tasks getting their turns.
+        if io_budget_yield(_ctl(self.h)[].ex):
+            suspend_into(io_slot(_ctl(self.h)[].ex))
         var code = _recv_step(self.h, self.g, self.st, self.res, False)
         while code == IO_PENDING:
             suspend_into(io_slot(_ctl(self.h)[].ex))

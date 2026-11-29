@@ -82,6 +82,14 @@ yet.
   4. poll for I/O, blocking only when nothing is ready.
 
   Already-ready I/O never goes through the scheduler.
+- **The budget is what keeps a task that never waits from holding its
+  worker.** An operation that finishes without waiting counts one against
+  the budget its task was resumed with (128): a socket read or write, a
+  request answered behind another on one connection, a channel, a
+  WebSocket operation, a gRPC `recv`, a mailbox's `next`. With the budget
+  used up the task goes to the back of the ready queue and goes on, with
+  what it has, when its turn comes. So a handler whose client keeps it fed
+  shares its worker with the other connections, a turn at a time.
 - **Driven executors.** An executor can also be driven from someone else's
   event loop on its own thread (`drive_executor`, `WorkerGroup.start_driven`,
   `HttpServer.start_driven`). The host watches the poller's fd and the

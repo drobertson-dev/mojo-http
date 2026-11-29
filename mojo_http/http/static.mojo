@@ -12,7 +12,8 @@ application. A directory is served by its `index.html`.
 
 What it sends:
 - `Content-Type` from the extension of the name requested
-  (`application/octet-stream` if unknown), `Content-Length`,
+  (`application/octet-stream` if unknown; the name is read as bytes,
+  since a file's need not be UTF-8), `Content-Length`,
   `Last-Modified`, a weak `ETag` (modification time and size: a same-size
   edit within the timestamp's resolution would keep both, so it can't be a
   strong validator), `Accept-Ranges: bytes`, `X-Content-Type-Options:
@@ -886,6 +887,10 @@ def _decode_path(s: String) -> String:
 
 
 def content_type(path: StringSpan) -> StaticString:
+    """The media type a file's name says, by what follows its last dot
+    (in either case); `application/octet-stream` for none, or one this
+    doesn't know. The name is the file's on disk, which is bytes and need
+    not be UTF-8: it is read as bytes."""
     var dot = -1
     var b = path.as_bytes()
     for i in range(len(b)):
@@ -895,7 +900,11 @@ def content_type(path: StringSpan) -> StaticString:
             dot = -1
     if dot < 0:
         return "application/octet-stream"
-    var ext = String(path[byte = dot + 1 :]).lower()
+    var ext = String(capacity_bytes=len(b) - dot - 1)
+    for i in range(dot + 1, len(b)):
+        if b[i] >= 0x80:
+            return "application/octet-stream"  # no type's name has one
+        ext += chr(Int(b[i]) + 32) if b[i] >= 0x41 and b[i] <= 0x5A else chr(Int(b[i]))
     if ext == "html" or ext == "htm":
         return "text/html; charset=utf-8"
     if ext == "css":

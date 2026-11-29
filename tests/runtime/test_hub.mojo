@@ -383,5 +383,76 @@ def test_a_group_stopped_with_readers_waiting() raises:
     assert_equal(took, 0)
 
 
+# ------------------------------------------- a reader that never has to wait
+
+
+@no_inline
+def turn_taken(cell: Int) -> Bool:
+    """Count a turn of the other task in the Ints at `cell`; True once the
+    reader has ended."""
+    var c = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)
+    c[unsafe_offset=0] += 1
+    return c[unsafe_offset=1] != 0
+
+
+@no_inline
+def reader_ended(cell: Int):
+    """Note how many turns the other task had by the reader's last message."""
+    var c = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)
+    c[unsafe_offset=2] = c[unsafe_offset=0]
+    c[unsafe_offset=1] = 1
+
+
+@no_inline
+def not_a_message(cell: Int):
+    Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[unsafe_offset=3] += 1
+
+
+__async def other_task(cell: Int) -> Int:
+    """Another task on the reader's worker, ready whenever it is asked."""
+    while True:
+        if turn_taken(cell):
+            return 0
+        _ = __await yield_now()
+
+
+comptime WAITING = 1000
+
+
+__async def never_waits(hub_addr: Int, cell: Int) -> Int:
+    """Reads WAITING messages that are all in its mailbox already."""
+    var hub = hub_at(hub_addr)
+    var box = hub.subscribe("w")
+    var took = publish_numbers(hub_addr, "w", WAITING)
+    var other = spawn(other_task(cell))
+    var k = 0
+    while k < took:
+        if __await box.next() != Status.OK:
+            not_a_message(cell)
+        k += 1
+    reader_ended(cell)
+    _ = __await other^.join()
+    return took
+
+
+def test_a_reader_whose_messages_are_all_there_gives_way() raises:
+    # A thousand messages wait in a mailbox, so no `next` has to wait.
+    # Another task on the worker still gets its turns while they are read:
+    # a message that is there counts against the task's budget of 128 a
+    # turn, as a channel's does. Without that the other task first ran
+    # after the last message, and a mailbox kept full from other workers
+    # would have kept its reader's worker from everything else.
+    var hub = Hub()
+    var cell = [0, 0, 0, 0]  # the other task's turns, the reader ended, turns by then, not messages
+    var rt = Runtime()
+    var took = rt.block_on(never_waits(Int(Pointer(to=hub)), Int(cell.unsafe_ptr())))
+    _ = rt^
+    _ = hub^
+    var turns = cell[2]
+    assert_equal(took, WAITING)
+    assert_equal(cell[3], 0, "every `next` gave a message")
+    assert_true(turns >= WAITING // 128, String("the other task had ", turns, " turns while ", WAITING, " messages were read"))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

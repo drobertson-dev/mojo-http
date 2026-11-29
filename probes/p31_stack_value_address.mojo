@@ -9,7 +9,12 @@
 #    how Mojo's lifetimes work, and an address held as an `Int` does not
 #    extend one. Envelope rule 8; the lint's E5, the one rule that is not
 #    retired on the patched toolchain. Nothing is BROKEN in it: the lines
-#    say what was read, and that nothing promises it.
+#    say what was read, and that nothing promises it. As here, the rule
+#    does not wait for the statement to end: the value's last mention is
+#    the evaluation of the call's arguments, so it has ended before the
+#    callee runs. The same goes for a value that owns heap memory
+#    (`f(Int(owned.unsafe_ptr()), owned.byte_length())`: `owned` is freed
+#    before `f` is called).
 #
 # B. With the value kept alive after the call (a transfer, a read, a second
 #    call), a function that isn't inlined must read what was stored. The

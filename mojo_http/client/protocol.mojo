@@ -13,7 +13,7 @@ a framing field (Content-Length, Transfer-Encoding), a connection-control
 field (Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) or
 Expect; CONNECT and TRACE."""
 
-from mojo_http.http.parser import eq_ignore_case, field_value_ok, is_token, path_query_valid
+from mojo_http.http.parser import eq_ignore_case, field_value_ok, is_token, path_query_valid, utf8_valid
 from mojo_http.platform.socket import Ipv6, format_ipv4, parse_ipv4, parse_ipv6
 
 comptime ERR_HTTP_CLIENT = 7300
@@ -115,6 +115,11 @@ struct URL(ImplicitlyCopyable):
     def __init__(out self, text: StringSpan) raises:
         if text.byte_length() > MAX_URL:
             raise Error("URL too long")
+        # Sliced by bytes below: the standard library aborts the process on a
+        # slice that begins or ends inside a character, so the text must be
+        # UTF-8 before it is taken apart (a redirect's Location is a peer's bytes).
+        if not utf8_valid(Int(text.unsafe_ptr()), text.byte_length()):
+            raise Error("URL is not UTF-8")
         var start = text.find("://")
         if start < 0:
             raise Error("absolute http:// or https:// URL required")
@@ -388,6 +393,8 @@ def resolve_location(base: URL, location: StringSpan) raises -> URL:
     absolute, `//host/...`, `/path`, `?query` or a relative path; a
     fragment is dropped. Raises for what isn't an http(s) URL this client
     takes."""
+    if not utf8_valid(Int(location.unsafe_ptr()), location.byte_length()):
+        raise Error("Location is not UTF-8")
     var text = String(location)
     var hash = text.find("#")
     if hash >= 0:

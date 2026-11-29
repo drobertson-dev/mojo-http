@@ -952,7 +952,9 @@ the startup message it would end the value and begin another parameter.
   description: a row without one, or a second description, ends the
   connection (`ERR_PG_PROTOCOL`).
 - **Failures:** a server error is `ERR_PG` with `SQLSTATE message`
-  (`sqlstate` takes the code out); a connection lost mid-query fails what
+  (`sqlstate` takes the code out, or gives "" for a code that isn't
+  five digits or upper-case letters; an error's fields are text, with
+  U+FFFD where the server's bytes weren't UTF-8); a connection lost mid-query fails what
   it had sent (`ERR_PG_LOST`) and moves the rest; a query given up on
   (its deadline, 30 s by default, or its task cancelled) still runs, its
   result dropped. Results past `max_result` (64 MiB) are refused.
@@ -1326,7 +1328,9 @@ passes everything else to the wrapped application.
     leads), so a name swapped for a symlink between the check and the open
     is sent nothing from;
   - everything, when the root is empty.
-- **Fields:** Content-Type by the extension of the name requested,
+- **Fields:** Content-Type by the extension of the name requested
+  (`application/octet-stream` for one it doesn't know; a file whose
+  name isn't UTF-8 is served by its bytes like any other),
   Content-Length, Last-Modified, a weak ETag (modification time and size),
   Accept-Ranges, and `X-Content-Type-Options: nosniff`.
 - **Conditional requests:** `If-None-Match` (weak comparison), else an exact

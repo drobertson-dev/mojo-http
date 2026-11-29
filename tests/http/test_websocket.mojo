@@ -4,6 +4,7 @@
 # handshake and reads until the server closes. The deeper conformance checks
 # are tests/ws/ws_check.py (`pixi run ws-check`).
 
+from std.memory import alloc, dealloc, Layout
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import monotonic
 
@@ -22,7 +23,7 @@ from mojo_http.http.websocket import (
 )
 from mojo_http.http.server import _conn, _live
 from mojo_http.net import connect
-from mojo_http.runtime import Runtime, now_ns
+from mojo_http.runtime import Runtime, now_ns, spawn, yield_now
 
 
 def hex(b: List[UInt8]) -> String:
@@ -366,6 +367,7 @@ __async def ping_flood(port: Int, chunk: Int, tail: Int, tail_len: Int) -> List[
         return List[UInt8]()
     var hs = String(HANDSHAKE)
     _ = __await c.stream.write_all(Int(hs.unsafe_ptr()), hs.byte_length())
+    _ = hs^  # alive until the bytes are sent
     for _ in range(PING_WRITES):
         if not (__await c.stream.write_all(chunk, PINGS_PER_WRITE * PING_FRAME)).ok():
             c.stream.close()
@@ -671,6 +673,92 @@ def test_a_large_message_s_buffers_go_back() raises:
     assert_true(seen[1] >= LARGE and seen[7] >= LARGE)
     assert_true(seen[4] <= KEPT, String(seen[4], " bytes held for a message of 5 after a compressed one of ", LARGE))
     assert_true(seen[10] <= KEPT, String(seen[10], " bytes held for a message of 5 after one of ", LARGE))
+
+
+@no_inline
+def turn_taken(cell: Int) -> Bool:
+    """Count a turn of the other task in the Ints at `cell`; True once the
+    handler has ended."""
+    var c = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)
+    c[unsafe_offset=1] += 1
+    return c[unsafe_offset=2] != 0
+
+
+@no_inline
+def note_message(cell: Int, ended: Bool):
+    """Count a message, and note how many turns the other task has had by
+    then; or note that the handler has ended."""
+    var c = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)
+    if ended:
+        c[unsafe_offset=2] = 1
+    else:
+        c[unsafe_offset=0] += 1
+        c[unsafe_offset=3] = c[unsafe_offset=1]
+
+
+__async def other_task(cell: Int) -> Int:
+    """Another task on the handler's worker, ready whenever it is asked: it
+    counts its turns until the handler has ended."""
+    while True:
+        if turn_taken(cell):
+            return 0
+        _ = __await yield_now()
+
+
+__async def fed(req: Request, res: Response) -> Int:
+    """Reads to the end beside `other_task`, awaiting each receive itself."""
+    var cell = 0
+    for b in req.query().as_bytes()[5:]:  # cell=ADDR
+        cell = cell * 10 + Int(b) - 48
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    spawn(other_task(cell)).detach()
+    while True:
+        if __await ws.receive() < 0:
+            note_message(cell, True)
+            return 0
+        note_message(cell, False)
+
+
+comptime FED = 4096
+
+
+def test_a_handler_fed_faster_than_it_reads_gives_way() raises:
+    # 4,096 one-byte messages and a close arrive behind the handshake in one
+    # piece, so every receive finds its message there and none has to wait.
+    # Another task on the same worker still gets its turns while they are
+    # read: an operation that finishes at once counts against the task's
+    # budget of 128 a turn, like a read that finds its socket ready. Without
+    # that the other task ran only after the last message, and so would
+    # every other connection of a worker whose client keeps one fed.
+    var frames = List[UInt8]()
+    for _ in range(FED):
+        frames.extend(bytes_of([0x82, 0x81, 0, 0, 0, 0, 0x61]))
+    frames.extend(bytes_of([0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12]))
+    var r = Router()
+    r.get[fed]("/fed")
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    # Messages, the other task's turns, ended, turns by the last message.
+    var cell = alloc(Layout[Int](count=4))
+    for i in range(4):
+        cell.unsafe_ptr()[unsafe_offset=i] = 0
+    var result = session(server.port(), frames, String("/fed?cell=", Int(cell.unsafe_ptr())))
+    server.stop()
+    _ = server.join()
+    var messages = cell.unsafe_ptr()[unsafe_offset=0]
+    var ended = cell.unsafe_ptr()[unsafe_offset=2]
+    var turns = cell.unsafe_ptr()[unsafe_offset=3]
+    dealloc(cell^)
+    assert_true(result[0].startswith("HTTP/1.1 101"), "no 101")
+    assert_equal(messages, FED, "messages read")
+    assert_equal(ended, 1, "the handler ended")
+    # A turn for every 128 operations, less what a wait for the socket
+    # restarts: half of that is asked for, none of it by the clock.
+    assert_true(
+        turns >= FED // 256,
+        String("the other task had ", turns, " turns while ", FED, " messages were read"),
+    )
 
 
 def main() raises:

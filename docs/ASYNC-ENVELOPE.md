@@ -24,20 +24,44 @@ with Modular's, where they show the faults.
 ## The rule that remains
 
 One rule is the language's own, and holds on every compiler (rule 8
-below): **an address kept as an `Int` does not keep its value alive.** Mojo
+below): **an address held as an `Int` does not keep its value alive.** Mojo
 ends a value where it is last mentioned, so the address of a local taken
-at that last mention, when the address outlives the statement (`var p =
-Int(x.unsafe_ptr())`, or one given to `spawn`) or is the value's own
-(`Int(Pointer(to=x))`), is read after the value is freed, or after the
-stores that filled it were dropped. Keep the value alive past the read
-(`_ = x^`). Probe p31 shows the same wrong read on both compilers.
+at that last mention is read after the value is freed, or after the
+stores that filled it were dropped. That is so however short the
+address's life is:
+
+- kept in a name (`var p = Int(x.unsafe_ptr())`), or given to `spawn`;
+- the value's own (`Int(Pointer(to=x))`);
+- **inside one statement too**: in `read(Int(owned.unsafe_ptr()),
+  owned.byte_length())` the last mention of `owned` is the evaluation of
+  the arguments, and it is destroyed before `read` is called. What takes
+  such an address is usually a system call or the TLS library, where
+  AddressSanitizer does not see the freed bytes read.
+
+Keep the value alive past the read (`_ = x^` after the statement). An
+address with an origin is not affected: `f(x.unsafe_ptr(), n)`, an
+`external_call` given `x.unsafe_ptr()`, and `Span(x)` keep `x` alive
+through the call; only the conversion to `Int` loses it. Nor is the
+address of a view (`req.header(...)`, a `Span` into a buffer), which
+points at what somebody else keeps. Probe p31 shows the wrong read on both
+compilers.
 
 The lint reports it (`tools/lint.mojo`, rule `last-use-address`; `pixi run
 lint PATH...` in a checkout, `mojo-http-lint PATH...` from the conda
 package). It reads lines and indentation, not types, so it judges by name;
-a line that is right as it stands is silenced with `# lint: ok`. The lint
-once had ten rules, E1 to E10: the other nine reported faults in the list
-below, and went when the compiler was repaired.
+a line that is right as it stands is silenced with `# lint: ok`. What it
+cannot see: inside a statement it reports only a local that its `var`
+line, or a later plain assignment, shows to be an owner (`String(...)`,
+`List[...](...)`, a list literal, a `.copy()`, any `Type(...)` that is not
+a view or a pointer), so an owner that came from a function or a method
+(`var x = make(n)`, `String(...).lower()`) or as an `owned` or `var`
+parameter is not reported there; and a statement is one line to it, so a
+mention on a call's continuation line counts as a later one. A local
+mentioned again in the same statement after the call has closed
+(`read(Int(x.unsafe_ptr()), n) + len(x)`) lives through the call and is
+not reported. The lint once had ten rules, E1 to E10: the other nine
+reported faults in the list below, and went when the compiler was
+repaired.
 
 ## The record
 

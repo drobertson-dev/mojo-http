@@ -279,11 +279,20 @@ comptime _LISTEN_RETRY_NS = 1_000_000_000
 
 def sqlstate[T: Movable & Deinitable](outcome: TaskOutcome[T]) -> String:
     """A server-refused query's SQLSTATE (`23505` for a unique violation),
-    or ""."""
+    or "": also for an error whose code isn't one (five digits or
+    upper-case letters)."""
     if outcome.kind != TaskOutcome[T].FAILED or outcome.error.code != ERR_PG:
         return String()
-    var m = outcome.error.message
-    return String(m[byte=:5]) if m.byte_length() >= 5 else String()
+    # By bytes: the message is `CODE text`, the code the server's, and a
+    # text slice at five ends the process where a shorter code has put a
+    # character of the text across it.
+    var b = outcome.error.message.as_bytes()
+    if len(b) < 5 or (len(b) > 5 and b[5] != 0x20):
+        return String()
+    for i in range(5):
+        if not ((b[i] >= 0x30 and b[i] <= 0x39) or (b[i] >= 0x41 and b[i] <= 0x5A)):
+            return String()
+    return String(StringSlice(unsafe_from_utf8=b[0:5]))
 
 
 # --------------------------------------------------------------- configuration

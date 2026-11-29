@@ -5,13 +5,35 @@
 #
 # One rule:
 #
-#   last-use-address  The address of a local taken where the local is last
-#       mentioned, when the address outlives the statement (`var p =
-#       Int(x.unsafe_ptr())`, or one given to `spawn`) or is the value's
-#       own (`Int(Pointer(to=x))`): Mojo ends `x` there, so it is freed, or
+#   last-use-address  The address of a local, as an `Int`, taken where the
+#       local is last mentioned. An `Int` keeps nothing alive, and Mojo
+#       ends a value where it is last mentioned: so the local is freed, or
 #       the stores that filled it are dropped, before the address is read.
-#       Keep it alive after (`_ = x^`). This is the language's rule, not a
-#       fault of a compiler (probes/p31_stack_value_address.mojo shows it).
+#       That is so when the address is kept (`var p = Int(x.unsafe_ptr())`)
+#       or given to `spawn`, when it is the value's own
+#       (`Int(Pointer(to=x))`), and just as much inside one statement
+#       (`read(Int(owned.unsafe_ptr()), owned.byte_length())`): the last
+#       mention is the evaluation of the arguments, and `owned` is destroyed
+#       before `read` is called. Keep the local alive after (`_ = x^`).
+#       This is the language's rule, not a fault of a compiler
+#       (probes/p31_stack_value_address.mojo shows it).
+#
+#       Inside a statement the lint reports only a local it can see is an
+#       owner, since the address of a view (`req.header(...)`, a `Span`)
+#       points at what somebody else keeps: one whose `var` line, or a
+#       later plain assignment, builds it (`String(...)`,
+#       `List[...](...)`, a list literal, a `.copy()`, any `Type(...)`
+#       that is not a view or a pointer). A local mentioned again in the
+#       same statement after the call that took its address has closed
+#       (`read(Int(x.unsafe_ptr()), n) + len(x)`) lives through that call
+#       and is not reported.
+#
+#       Known limits, all of them inside a statement: an owner that the
+#       line does not show to be one is not reported (a function's or a
+#       method's result, `var x = make(n)`, `String(...).lower()`; a
+#       parameter taken `owned` or `var`); and a statement is one line to
+#       the lint, so a mention on a call's continuation line counts as a
+#       later one.
 #
 # The lint once had ten rules. The other nine were faults of Modular's
 # Mojo 1.2.0 that this project's toolchain repairs in the compiler
@@ -122,6 +144,86 @@ def declared_name(stripped: String) -> String:
     return ident_starting_at(stripped, 4)
 
 
+def builds_an_owner(stripped: String) -> Bool:
+    """Whether a `var` line gives its name a value that owns memory, as far
+    as the line says: a constructor call of a type that is not a view or a
+    pointer (`String(...)`, `List[UInt8](...)`, `ByteBuf()`), a list
+    literal, or a `.copy()`."""
+    var eq = stripped.find("=")
+    if eq == -1:
+        return False
+    var rhs = String(stripped[byte=eq + 1:].strip())
+    if rhs.find(".copy()") != -1 or rhs.startswith("["):
+        return True
+    var name = ident_starting_at(rhs, 0)
+    var n = name.byte_length()
+    if n == 0 or n >= rhs.byte_length():
+        return False
+    var first = rhs.as_bytes()[0]
+    var next = rhs.as_bytes()[n]
+    if first < 65 or first > 90 or (next != 40 and next != 91):  # Type( or Type[
+        return False
+    if name == "Span" or name == "StringSpan" or name == "StringSlice" or name == "StaticString" or name == "Int":
+        return False
+    if name.endswith("Pointer") or name.endswith("Ptr"):
+        return False
+    # `Type(...).method()` gives the name what the method returns, which
+    # this cannot know: only the constructor's own value counts.
+    var b = rhs.as_bytes()
+    var depth = 0
+    var i = n
+    while i < len(b):
+        if b[i] == 40 or b[i] == 91:
+            depth += 1
+        elif b[i] == 41 or b[i] == 93:
+            depth -= 1
+            if depth == 0 and b[i] == 41:
+                break
+        i += 1
+    return i + 1 >= len(b) or b[i + 1] != 46
+
+
+def assigns_an_owner(stripped: String) -> Bool:
+    """Whether a statement is a plain assignment (`name = ...`, not
+    `name += ...`) of a value that owns memory (`builds_an_owner`)."""
+    var name = assigned_name(stripped)
+    if name.byte_length() == 0:
+        return False
+    if not String(stripped[byte=name.byte_length():].strip()).startswith("="):
+        return False
+    return builds_an_owner(stripped)
+
+
+def mentioned_after_its_call(code: String, at: Int, name: StringSpan) -> Bool:
+    """Whether `name` is mentioned again on the line after the outermost
+    call that holds position `at` has closed: it then lives through every
+    call the address taken at `at` can have gone to. False where `at` is in
+    no call, or the call does not close on this line."""
+    var b = code.as_bytes()
+    var depth = 0
+    var quote = UInt8(0)
+    var i = 0
+    while i < len(b):
+        var c = b[i]
+        if quote != 0:
+            if c == 92:  # a backslash: the next byte is the string's
+                i += 1
+            elif c == quote:
+                quote = 0
+        elif c == 34 or c == 39:
+            quote = c
+        elif c == 40 or c == 91 or c == 123:
+            depth += 1
+        elif c == 41 or c == 93 or c == 125:
+            depth -= 1
+            if i >= at and depth <= 0:
+                return find_word(code, name, i + 1) != -1
+        if i + 1 == at and depth <= 0:
+            return False
+        i += 1
+    return False
+
+
 def def_name(stripped: String) -> String:
     """The function a `def` line defines, or ""."""
     var at = -1
@@ -184,6 +286,17 @@ struct Source(Movable):
             j += 1
         return j
 
+    def body_start(self, i: Int) -> Int:
+        """The first line of the body of the `def` that line `i` opens: the
+        line after the one that ends its signature (a signature may run over
+        several lines, the last of them back at the `def`'s indentation)."""
+        var j = i
+        while j < len(self.code) and not self.text[j].endswith(":"):
+            j += 1
+            while j < len(self.code) and self.blank[j]:
+                j += 1
+        return j + 1
+
     def parent(self, i: Int) -> Int:
         """The line that opens the block line `i` stands in (-1 if none)."""
         var p = i - 1
@@ -231,19 +344,29 @@ def address_of_local(code: String, mut after: Int) -> String:
 
 
 def lint_addresses(src: Source, a: Int, b: Int, mut problems: Int):
-    """`last-use-address`, over the function whose body is lines [a, b): an
-    address that
-    outlives the statement that takes it (kept in a name, or handed to a
-    task that runs later), or the address of the value itself
-    (`Pointer(to=x)`: with no later use the stores that filled `x` may be
-    dropped), where `x` is last mentioned."""
+    """`last-use-address`, over the function whose body is lines [a, b):
+    the address of a local taken where the local is last mentioned. One
+    that outlives its statement (kept in a name, or handed to a task that
+    runs later) or is the value's own (`Pointer(to=x)`: with no later use
+    the stores that filled `x` may be dropped) is reported whatever the
+    local is; one used inside its statement, when the local is seen to be
+    an owner and is not mentioned again once the call has closed."""
     var locals = List[String]()
+    var owners = List[String]()
     for j in range(a, b):
         if src.blank[j]:
             continue
         var d = declared_name(src.text[j])
-        if d.byte_length() > 0 and d not in locals:
-            locals.append(d^)
+        if d.byte_length() > 0:
+            if builds_an_owner(src.text[j]) and d not in owners:
+                owners.append(d.copy())
+            if d not in locals:
+                locals.append(d^)
+            continue
+        # Declared on one line and given its value on another.
+        var given = assigned_name(src.text[j])
+        if given in locals and given not in owners and assigns_an_owner(src.text[j]):
+            owners.append(given.copy())
     for j in range(a, b):
         if src.blank[j] or src.quiet[j]:
             continue
@@ -264,8 +387,12 @@ def lint_addresses(src: Source, a: Int, b: Int, mut problems: Int):
             # Kept: the address itself is what gets the name (`var p =
             # Int(x.unsafe_ptr())`), not something a call made from it.
             var kept = value.startswith(String("Int(", name, ".unsafe_ptr())")) or value.startswith(String("Int(Pointer(to=", name, "))"))
+            # An owner's address is dead inside the statement too: the
+            # owner is destroyed before the call that receives it runs,
+            # unless the statement mentions it again after that call.
             if not (kept or spawned or of_value):
-                continue
+                if name not in owners or mentioned_after_its_call(code, after, name):
+                    continue
             var later = False
             for k in range(j + 1, b):
                 if not src.blank[k] and find_word(src.code[k], name) != -1:
@@ -286,7 +413,8 @@ def lint_file(path: String, mut problems: Int) raises:
     for i in range(len(src.code)):
         if src.blank[i] or def_name(src.text[i]).byte_length() == 0:
             continue
-        lint_addresses(src, i + 1, src.block_end(i), problems)
+        var first = src.body_start(i)
+        lint_addresses(src, first, src.block_end(first - 1) if first - 1 < len(src.code) else first, problems)
 
 
 def walk(path: String, mut files: List[String]) raises:
