@@ -220,6 +220,13 @@ def _same(p: Int, n: Int, lit: StringSpan) -> Bool:
     return True
 
 
+def is_head_method(p: Int, n: Int) -> Bool:
+    """Whether the `n`-byte method at `p` is HEAD, whose response has no
+    body. Exactly that: methods are case-sensitive (RFC 9110 9.1), and to a
+    proxy in front "head" is some other method, whose response has one."""
+    return _same(p, n, "HEAD")
+
+
 def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     """Whether a request target (RFC 9112 3.2) is well formed for its
     method: origin-form ("/" path and query), absolute-form (http or https,

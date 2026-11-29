@@ -17,9 +17,11 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.upstream import Upstream, UpstreamConfig, Upstreams, _hop_by_hop
 from mojo_http.tls.client import VERIFY_CA
-from mojo_http.runtime import Runtime, sleep_ms, spawn
+from mojo_http.net import connect
+from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 
 
 def hello(req: Request, res: Response):
@@ -207,7 +209,77 @@ __async def scenario(port: Int, dest: Int) -> Int:
     var r8 = make(port, "/missing")
     var o8 = __await client.request(r8)
     record(dest, o8^)
+    # Methods are case-sensitive: "head" is not HEAD, to the upstream as to
+    # this proxy, so its answer has a body and the next request its own.
+    var r9 = make(port, "/hello", "head")
+    var o9 = __await client.request(r9)
+    record(dest, o9^)
+    var r10 = make(port, "/hello?after")
+    var o10 = __await client.request(r10)
+    record(dest, o10^)
     return 0
+
+
+comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
+
+
+@no_inline
+def alloc_buf() -> Int:
+    from std.memory.alloc import unsafe_alloc
+
+    var p = unsafe_alloc[ByteBuf](1)
+    p.unsafe_write(ByteBuf(8192))
+    return Int(p)
+
+
+@no_inline
+def buf_room(addr: Int, n: Int) -> Int:
+    var b = BufPtr(unsafe_from_address=addr)
+    b[].reserve(n)
+    return b[].write_ptr()
+
+
+@no_inline
+def buf_writable(addr: Int) -> Int:
+    return BufPtr(unsafe_from_address=addr)[].writable()
+
+
+@no_inline
+def buf_commit(addr: Int, n: Int):
+    BufPtr(unsafe_from_address=addr)[].commit(n)
+
+
+@no_inline
+def take_buf(addr: Int) -> String:
+    var p = BufPtr(unsafe_from_address=addr)
+    var s = p[].to_string()
+    p.unsafe_deinit_pointee()
+    p.unsafe_free()
+    return s
+
+
+__async def raw(port: Int, p: Int, n: Int) -> String:
+    """The bytes at `p` sent as they are (what the outbound client wouldn't
+    send: a target in another form, a CONNECT), and what comes back."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return "CONNECT-FAILED"
+    _ = __await c.stream.write_all(p, n)
+    var buf = alloc_buf()
+    var deadline = now_ns() + 5_000_000_000
+    while True:
+        var w = buf_room(buf, 4096)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_buf(buf)
+        buf_commit(buf, r.n)
+
+
+def raw_answer(mut rt: Runtime, port: Int, request: String) -> String:
+    var resp = rt.block_on(raw(port, Int(request.unsafe_ptr()), request.byte_length()))
+    _ = request
+    return resp
 
 
 @no_inline
@@ -274,12 +346,19 @@ def test_forwarding() raises:
     _ = rt.block_on(scenario(front.port(), Int(Pointer(to=out))))
     var counts = List[Int](length=2, fill=0)
     _ = rt.block_on(many(front.port(), 300, Int(Pointer(to=counts))))
+    # What goes upstream is origin-form, whatever form the target came in:
+    # the upstream, like any server, would take its host from an
+    # absolute-form target over the Host field.
+    var absolute = raw_answer(rt, front.port(), "GET http://other.internal/hello?abs HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var bare = raw_answer(rt, front.port(), "GET http://other.internal HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    # And a CONNECT, which asks for a tunnel this proxy doesn't make, stops here.
+    var tunnel = raw_answer(rt, front.port(), "CONNECT other.internal:443 HTTP/1.1\r\nHost: other.internal:443\r\n\r\n")
     _ = rt^
     front.shutdown(2000)
     _ = front.join()
     back.stop()
     _ = back.join()
-    while len(out) < 9:
+    while len(out) < 11:
         out.append("missing")
     var authority = String("127.0.0.1:", _ports()[].back)
     assert_equal(
@@ -295,7 +374,12 @@ def test_forwarding() raises:
     assert_true(out[6].startswith("504|504 Gateway Timeout"), out[6])
     assert_true(out[7].startswith("502|502 Bad Gateway"), out[7])
     assert_true(out[8].startswith("404|"), out[8])
+    assert_true(out[9].startswith("405|405 Method Not Allowed"), out[9])
+    assert_true(out[10].startswith("200|hello /hello?after|"), out[10])
     assert_equal(String(counts[0], " ok, ", counts[1], " bad"), "300 ok, 0 bad")
+    assert_true(absolute.startswith("HTTP/1.1 200") and absolute.endswith("hello /hello?abs"), absolute)
+    assert_true(bare.startswith("HTTP/1.1 404"), bare)
+    assert_true(tunnel.startswith("HTTP/1.1 501"), tunnel)
 
 
 # ------------------------------------------------- an upstream over TLS

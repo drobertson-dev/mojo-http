@@ -384,6 +384,9 @@ def head_204_304(port, tls):
         assert r["status"] == code and r["body"] == b"" and header(r, "content-length") is None, r
     r = get(c, 7, "/status?code=418")
     assert r["status"] == 418 and r["body"] == b"s"
+    # Methods are case-sensitive: "head" is not HEAD, and its answer has its body.
+    r = get(c, 9, "/big?n=5000", method="head")
+    assert r["status"] == 200 and len(r["body"]) == 5000 and header(r, "content-length") == "5000", (r["status"], len(r["body"]))
 
 
 @check

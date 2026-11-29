@@ -521,6 +521,41 @@ def _put(mut out: List[UInt8], s: StringSpan):
 
 
 @no_inline
+def _up_target(req: Request) -> String:
+    """The target to send upstream: origin-form, whatever form it came in.
+    An absolute-form target's authority is not the upstream's to see: a
+    server takes its host from one over the Host field (RFC 9112 3.2.2), so
+    a client that named another of the upstream's virtual hosts there would
+    reach it, whatever this server decided from Host. "*" stays (OPTIONS)."""
+    var t = req.target()
+    if t.byte_length() > 0 and t.as_bytes()[0] == UInt8(47):
+        return String(t)
+    if t == "*":
+        return String(t)
+    var out = String(req.path())
+    if out.byte_length() == 0:
+        out = String("/")
+    var mark = String(t).find("?")
+    if mark >= 0:
+        out += String(t[byte = mark :])
+    return out^
+
+
+@no_inline
+def _not_forwarded(req: Request, res: Response) -> Bool:
+    """Whether `req` is one this proxy doesn't pass on, and answers here: a
+    CONNECT, which asks for a tunnel. It has no path to send, and a 2xx
+    answer to it has no body whatever its fields say, which a connection
+    shared with other requests couldn't afford to get wrong."""
+    if not (req.method() == "CONNECT"):
+        return False
+    res.status(501)
+    res.header("Content-Type", "text/plain")
+    res.text("501 Not Implemented\n")
+    return True
+
+
+@no_inline
 def _call_new(shared: Int, req: Request, got_body: Int, deadline_ns: Int) -> Int:
     """The request, encoded for the upstream and queued on a connection (or
     done already, failed)."""
@@ -552,7 +587,7 @@ def _call_new(shared: Int, req: Request, got_body: Int, deadline_ns: Int) -> Int
     ref out = q[].msg
     _put(out, method)
     _put(out, " ")
-    _put(out, req.target())
+    _put(out, _up_target(req))
     _put(out, " HTTP/1.1\r\nHost: ")
     var host = req.header("host")
     if cfg.preserve_host and host.byte_length() > 0:
@@ -1758,7 +1793,7 @@ def _x_request(w: _WorkerPtr, req: Request, websocket: Bool, mut length: Int) ra
         headers.append(OutHeader("x-forwarded-host", host))
     if cfg.forwarded_proto.byte_length() > 0:
         headers.append(OutHeader("x-forwarded-proto", cfg.forwarded_proto))
-    var url = URL(String("https" if cfg.tls else "http", "://", cfg.authority, req.target()))
+    var url = URL(String("https" if cfg.tls else "http", "://", cfg.authority, _up_target(req)))
     var request = OutRequest(url, String("GET") if websocket else String(req.method()), headers^, List[UInt8]())
     if cfg.preserve_host and host.byte_length() > 0:
         request.host = String(host)
@@ -1852,7 +1887,7 @@ def _h2x_fields(w: _WorkerPtr, req: Request) raises -> H2Fields:
     f.add(":method", request.method)
     f.add(":scheme", "https" if cfg.tls else "http")
     f.add(":authority", request.host if request.host.byte_length() > 0 else cfg.authority)
-    f.add(":path", req.target())
+    f.add(":path", _up_target(req))
     for i in range(len(request.headers)):
         f.add_bytes(request.headers[i].name, Span(request.headers[i].value))
     if length >= 0:
@@ -1981,6 +2016,8 @@ struct Upstream(ImplicitlyCopyable):
         request was given up (its body failed, the task was cancelled, or
         a response passed on as it came broke off)."""
         var shared = self._shared
+        if _not_forwarded(req, res):
+            return 0
         var mode = _mode(shared, req)
         var status: Int
         if mode == _M_WHOLE:
@@ -2256,6 +2293,8 @@ struct Upstreams(ImplicitlyCopyable, Sized):
         every member tried. A request passed on as it comes goes to one
         member (the least busy that is up) and no further."""
         var group = self._group
+        if _not_forwarded(req, res):
+            return 0
         var first = _pick(group)
         var mode = _mode(first, req)
         var status: Int

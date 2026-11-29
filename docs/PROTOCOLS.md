@@ -22,6 +22,8 @@ with it.
     (0x80-0xFF); other control bytes and DEL are a 400. The views of a
     value that isn't UTF-8 are bytes (`header_bytes`); its text views are
     empty. HTTP/2 applies the same rule, and rejects outer whitespace.
+  - Methods are case-sensitive (RFC 9110 9.1): `HEAD` is the method whose
+    response has no body, and `head` is some other method.
   - Targets follow RFC 9112 3.2: origin-form, absolute-form (http or
     https), `*` for OPTIONS, authority-form for CONNECT. Paths and queries
     are ASCII (RFC 3986), with anything else percent-encoded in valid
@@ -1033,13 +1035,16 @@ once on the same keys).
 `Upstream(url)` forwards requests from an async handler
 (`__await up.forward(req, res)`) to an HTTP/1.1 server, over each
 worker's pool of pipelined connections, as the PostgreSQL client pools.
-- **Up:** the method and target; the fields less the hop-by-hop ones (and
-  the fields `Connection` names) and Expect; the client's Host (or the
+- **Up:** the method, and the target in origin-form (an absolute-form
+  target's path and query: its authority is not sent, since the upstream
+  would take its host from it over Host); the fields less the hop-by-hop
+  ones (and the fields `Connection` names) and Expect; the client's Host (or the
   upstream's: `preserve_host`); `X-Forwarded-For` appended,
   `X-Forwarded-Host`, `X-Forwarded-Proto` if configured; the body, with
   its length.
 - **Down:** the status, the fields less the hop-by-hop ones and Date, the
   body (chunked decoded); a HEAD keeps the upstream's length.
+- **Not forwarded:** a CONNECT, which asks for a tunnel: 501.
 - **Bodies as they come.** What is short and all there goes whole, over
   the pool. The rest is passed on a piece at a time, the piece in hand
   all that is held, so the slower side sets the pace:

@@ -141,6 +141,7 @@ from .parser import (
     RequestHead,
     byte,
     eq_ignore_case,
+    is_head_method,
     is_token,
     sendable_value,
     load8,
@@ -2087,7 +2088,7 @@ def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, limit: Int, av
         return
     var h = Pointer(to=c[].head)
     c[].keep_alive = h[].keep_alive
-    c[].is_head = eq_ignore_case(p + h[].method_off, h[].method_len, "HEAD")
+    c[].is_head = is_head_method(p + h[].method_off, h[].method_len)
     c[].req_end = end
     _resolve_endpoint(ca)
     if c[].endpoint.is_task():

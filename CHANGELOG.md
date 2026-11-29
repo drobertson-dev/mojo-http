@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Security: `head` is not HEAD.** The server compared the method with
+  "HEAD" without regard to case, so `head`, `Head` and the rest were
+  answered with a Content-Length and no body, by HTTP/1.1, HTTP/2 and
+  HTTP/3 alike, while the router, static files and this library's own
+  reverse proxy compare exactly, as RFC 9110 has methods. Behind that
+  proxy, which forwards the method as it came and shares each upstream
+  connection among clients' requests, the proxy waited for a body the
+  upstream never sent and took the next response's bytes for it: the
+  requests behind a `head` failed or, with an upstream route whose
+  response length the client chooses, were answered with one another's
+  responses. A server reached directly was not affected. `HEAD` is now
+  matched exactly everywhere.
+- **Security: the reverse proxy sends the upstream an origin-form
+  target, and answers a CONNECT itself.** A request for
+  `http://other.internal/` was forwarded with that target as it came,
+  and a server takes its host from such a target over the Host field: a
+  client could reach any of the upstream's virtual hosts, whatever this
+  server had decided from Host. The path and query are what is sent
+  now. A CONNECT, which the proxy could only have passed on as an
+  ordinary request, gets a 501.
 - **Security: a chunk extension without end no longer takes the
   server's memory, nor moves a request's head from under its handler
   (HTTP/1.1).** A chunk's size line may carry an extension, which the

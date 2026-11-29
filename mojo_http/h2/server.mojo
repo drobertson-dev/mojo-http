@@ -64,7 +64,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, un
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, host_valid, target_valid, utf8_valid
+from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -1149,7 +1149,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     hd[].head_len = sc[].inbuf.end
     expect_out = expect
     # The buffer may have moved with what was appended ("host", "GET").
-    sc[].is_head = eq_ignore_case(sc[].inbuf.ptr() + hd[].method_off, hd[].method_len, "HEAD")
+    sc[].is_head = is_head_method(sc[].inbuf.ptr() + hd[].method_off, hd[].method_len)
     return True
 
 
