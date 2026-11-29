@@ -15,15 +15,20 @@ is refused here too:
 Starlette's rules on top: each part has a Content-Disposition `name` (400
 if not), and one with a `filename` is a file. Text parts are kept in
 memory, up to 1 MiB; file parts too, up to _SPOOL_SIZE, then in a
-temporary file, as Starlette's SpooledTemporaryFile. At most 1000 files
-and 1000 fields; the body is bounded by `Api.max_upload`."""
+temporary file, as Starlette's SpooledTemporaryFile (`_spool_file`: a
+random name, created exclusively, mode 0600). At most 1000 files
+and 1000 fields; the body is bounded by `Api.max_upload` (10 MiB unless
+the application says otherwise), which is thereby what one request can
+make the server hold before any dependency has seen it."""
 
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
-from std.tempfile import NamedTemporaryFile
+from std.ffi import c_int, external_call
+from std.sys.info import platform_map
+from std.tempfile import gettempdir
 from std.sys import stderr
 from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
 from mojo_http.http.server import (
@@ -300,6 +305,40 @@ def _utf8(b: Span[UInt8, _]) -> Bool:
     except:
         return False
 
+comptime _O_WRONLY = c_int(1)
+comptime _O_CREAT = c_int(platform_map["O_CREAT", linux=0o100, macos=0x200]())
+comptime _O_EXCL = c_int(platform_map["O_EXCL", linux=0o200, macos=0x800]())
+
+def _spool_file() raises -> String:
+    """A new, empty file for a part past the spool size: its path. The name
+    comes from the system's random source (std.tempfile's comes from the
+    global PRNG, whose seed is a constant: the same names in every process),
+    and the file is created by this call or not at all (O_EXCL, which also
+    refuses a symbolic link left at the name), for its owner only."""
+    var dir = gettempdir()
+    if not dir:
+        raise Error("no temporary directory")
+    comptime DIGITS = "0123456789abcdef"
+    for _ in range(100):
+        var raw = List[UInt8](length=16, fill=0)
+        if external_call["getentropy", c_int](raw.unsafe_ptr(), 16) != 0:
+            raise Error("no random bytes for a temporary file's name")
+        var path = String(dir.value(), "/mojo-http-upload-")
+        for k in range(16):
+            var v = Int(raw[k])
+            path += String(DIGITS[byte = v >> 4 : (v >> 4) + 1])
+            path += String(DIGITS[byte = v & 15 : (v & 15) + 1])
+        var z = List[UInt8](capacity=path.byte_length() + 1)
+        for c in path.as_bytes():
+            z.append(c)
+        z.append(0)
+        var fd = external_call["open", c_int, num_fixed_args=2](z.unsafe_ptr(), _O_WRONLY | _O_CREAT | _O_EXCL, c_int(0o600))
+        _ = z^
+        if fd >= 0:
+            _ = external_call["close", c_int](fd)
+            return path^
+    raise Error("could not create a temporary file")
+
 def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
     """Bytes of the current part."""
     var n = end - start
@@ -319,8 +358,7 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
         return
     if sp.current.path.byte_length() == 0:
         # Past the spool size: to a temporary file, with what it held.
-        with NamedTemporaryFile(delete=False, prefix="mojo-http-upload-") as t:
-            sp.current.path = t.name.copy()
+        sp.current.path = _spool_file()
         with open(sp.current.path, "a") as f:
             f.write_bytes(Span(sp.current.data))
         sp.current.data = List[UInt8]()

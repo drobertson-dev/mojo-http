@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+- **Security: a repeated key in a JSON body costs no more than the body.**
+  When a key came again, the errors its first value had left were removed
+  one at a time from the middle of the list, each removal moving every
+  later error: a body of two lists of bad items and the first key again
+  cost the square of the errors, 5 s of a worker for one request of 1 MB.
+  They are now dropped in one pass (the same request: 0.09 s).
+
+- **Security: an upload's temporary file is private, new, and has a name
+  nobody can know.** A file part past 1 MiB went to a file named by the
+  standard library's generator, which starts from the same constant in
+  every process (so the names were the same in every server), opened
+  without `O_EXCL` and readable by everyone: another account on the
+  machine could read uploads as they
+  arrived, or leave a symbolic link at the next name and have an
+  upload's bytes written where it pointed, by a request that needed no
+  credentials. The name is now 32 hex digits from the system's random
+  source, and the file is created exclusively, mode 0600.
+
+- **Security: a 422 is bounded whatever the body's size.** Each
+  validation error repeats what the client sent, and nothing bounded how
+  much: a missing field's `input` is the whole object, once per missing
+  field, and a list item of three bytes made an error of 135, so a 1 MB
+  body was answered with 42 MB, held until the write timeout if the
+  client did not read (20 connections: 1.75 GB for 10 s). A `Map`'s key
+  was repeated in the location of every error under it. Now an input
+  longer than 4 KiB is left out of its error (the error has no `input`,
+  as Pydantic's has none without `include_input`), a `Map` key in a
+  location is cut at 256 bytes, and the body holds the errors that fit
+  in 256 KiB, in order. **A client that reads `input` from every error,
+  or counts on every error of a very large body being listed, must
+  allow for both.** Answers within those bounds are unchanged.
+
+- **Security: a multipart body may be 10 MiB unless the application
+  says more.** A multipart body is received, and kept, before the
+  route's dependencies run, and the server's `max_body` does not bound
+  it: `Api.max_upload` does, and it started at 1 GiB. A client that the
+  route's authentication would have refused could make the server hold
+  a gibibyte per request, all of it in memory when sent as 1000 parts
+  of 1 MiB (measured: 210 MB sent without a token, 215 MB held), for as
+  long as it kept sending a byte every ten seconds. `max_upload` now
+  starts at 10 MiB. **An application that takes larger uploads must set
+  `api.max_upload`**; what it is set to is what any client, known or
+  not, can make the server hold.
+
+- **Security: an error whose text starts like an `HTTPException`'s and
+  is not one is an ordinary error.** An HTTPException travels as its
+  error's text behind a marker, and the lengths after the marker were
+  trusted: where an application raised an error beginning with what a
+  client had sent (`raise Error(q)`), a negative length, or one near the
+  largest integer, reached a slice whose failed check ends the process,
+  every worker with it, for one GET. Every count and length is now
+  checked against the text, without arithmetic that can wrap.
+
+- **Security: a `TimeDelta`'s fraction of hundreds of digits is read as
+  its first digits.** A fraction was accumulated as two doubles; past
+  308 digits both were infinite, their quotient not a number, and on a
+  year, month, week or day the result was accepted as a duration of
+  about -9.2e18 days, where the type promises 0 to 999,999,999: a
+  313-byte query value passed a check such as `d.days > 30`. Digits
+  past the 18th are now read and change nothing.
+
 - **Security: the Redis client reads a reply's numbers without
   overflow.** A number past 64 bits wrapped into another: the reply
   `$-9223372036854775809` came to a length of 2^63-1, the reply's whole

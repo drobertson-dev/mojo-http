@@ -26,6 +26,12 @@ field appears twice the last one wins. Every error is collected with its
 location (`["body", "tags", 2]`), Pydantic's type and message, and the
 input; malformed JSON is one `json_invalid` error at the byte offset.
 
+What a 422 holds is bounded whatever the body's size, since each error
+repeats what the client sent: an input longer than `MAX_ECHO` is left out
+of its error (the error has no `input`, as Pydantic's without
+`include_input`), a Map's key in a location is cut at `MAX_LOC_KEY`, and
+`detail_json` writes the errors, in order, that fit in `MAX_DETAIL`.
+
 Encoding is compact (`{"a":1}`), keeps non-ASCII text as UTF-8, and writes
 a non-finite float as `null`, so the output is always valid JSON. It
 writes bytes (`encode_bytes`, into a `ByteBuf`), not a String: `send_json`
@@ -113,6 +119,18 @@ comptime K_TIMEDELTA = 19
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
 1000)."""
+
+comptime MAX_ECHO = 4096
+"""The bytes of input an error repeats: a longer input is left out of its
+error. (A missing field's input is the whole object, once per field.)"""
+
+comptime MAX_LOC_KEY = 256
+"""The bytes of a Map's key a location shows; a longer key is cut there,
+with `...` after it."""
+
+comptime MAX_DETAIL = 256 * 1024
+"""The bytes of a 422's body: the errors that fit, in order. Without it a
+body of small bad items was answered with forty times its size."""
 
 
 def kind[T: AnyType]() -> Int:
@@ -987,12 +1005,17 @@ def to_json[T: AnyType](ref v: T) -> String:
 
 
 def error_json(type: StringSpan, loc: StringSpan, msg: StringSpan, input: StringSpan) -> String:
-    """One validation error, as FastAPI writes it."""
+    """One validation error, as FastAPI writes it; without its input when
+    that is longer than MAX_ECHO."""
+    if input.byte_length() > MAX_ECHO:
+        return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '"}')
     return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","input":', input, "}")
 
 
 def error_ctx(type: StringSpan, loc: StringSpan, msg: StringSpan, input: StringSpan, ctx: StringSpan) -> String:
     """One validation error with its context (a constraint's bound)."""
+    if input.byte_length() > MAX_ECHO:
+        return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","ctx":{', ctx, "}}")
     return String('{"type":"', type, '","loc":[', loc, '],"msg":"', msg, '","input":', input, ',"ctx":{', ctx, "}}")
 
 
@@ -1162,9 +1185,12 @@ def _field_default[FT: ModelField](addr: Int):
 
 
 def detail_json(errors: List[String]) -> String:
-    """The 422 body: `{"detail":[...]}`."""
+    """The 422 body: `{"detail":[...]}`, of at most MAX_DETAIL bytes: the
+    errors that fit, in order."""
     var out = String('{"detail":[')
     for i in range(len(errors)):
+        if out.byte_length() + errors[i].byte_length() + 3 > MAX_DETAIL:
+            break
         if i > 0:
             out += ","
         out += errors[i]
@@ -1499,8 +1525,15 @@ struct JsonReader(Movable):
                 out += ","
             if self._loc[k] < 0:
                 out += String(self._loc[k + 1])
-            else:
+            elif self._loc[k + 1] <= MAX_LOC_KEY:
                 write_string(span(self._loc[k], self._loc[k + 1]), out)
+            else:
+                # A Map's key, as long as the client likes and repeated in
+                # every error under it: its first characters.
+                var n = MAX_LOC_KEY
+                while n > 0 and _b(self._loc[k], n) & 0xC0 == 0x80:
+                    n -= 1
+                write_string(String(span(self._loc[k], n), "..."), out)
         return out^
 
     def error(mut self, type: StringSpan, msg: StringSpan, start: Int):
@@ -1867,14 +1900,20 @@ struct JsonReader(Movable):
 
 
 def _forget(mut r: JsonReader, first: Int, mut owner: List[Int], f: Int):
-    """Drop the errors of field `f` (its value is being replaced)."""
-    var k = 0
-    while k < len(owner):
-        if owner[k] == f:
-            _ = r.errors.pop(first + k)
-            _ = owner.pop(k)
-        else:
-            k += 1
+    """Drop the errors of field `f` (its value is being replaced). One pass:
+    the errors kept move down over the ones dropped, in order (a pop from
+    the middle per error made a repeated key cost the square of the errors
+    a request can carry)."""
+    var kept = 0
+    for k in range(len(owner)):
+        if owner[k] != f:
+            if kept != k:
+                r.errors.swap_elements(first + kept, first + k)
+                owner[kept] = owner[k]
+            kept += 1
+    if kept < len(owner):
+        r.errors.shrink(first + kept)
+        owner.shrink(kept)
 
 
 def _by_field(mut r: JsonReader, first: Int, owner: List[Int]):

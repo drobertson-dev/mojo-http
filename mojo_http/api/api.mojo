@@ -1320,12 +1320,20 @@ def _exception_parts(message: String, mut status: Int, mut detail: String, mut f
     var count = parse_int(rest[byte = sp + 1 : max(sp2, sp + 1)]) if sp2 > 0 else Optional[Int](None)
     if not code or not count or code.value() < 200 or code.value() > 999:
         return False
+    # A count or a length that `write_to` could not have written is not an
+    # HTTPException's text (a negative length made the slice below abort
+    # the process; a huge count, a loop of that many turns).
+    if count.value() < 0 or count.value() > rest.byte_length():
+        return False
     var at = sp2 + 1
     fields.clear()
     for _ in range(2 * count.value()):
         var colon = rest.find(":", at)
         var n = parse_int(rest[byte = at : max(colon, at)]) if colon > at else Optional[Int](None)
-        if not n or colon + 1 + n.value() > rest.byte_length():
+        # (Compared without adding to it: a length near the largest integer
+        # wrapped below zero and passed.)
+        if not n or n.value() < 0 or n.value() > rest.byte_length() - colon - 1:
+            fields.clear()
             return False
         fields.append(String(rest[byte = colon + 1 : colon + 1 + n.value()]))
         at = colon + 1 + n.value()
@@ -3460,9 +3468,12 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     """Where Swagger UI's OAuth2 authorizations come back to, served with
     `/docs` (FastAPI's name and default); "" for nowhere."""
     var max_upload: Int
-    """The most bytes a multipart body may have on a route with File
-    inputs, which is streamed (not bounded by the server's `max_body`):
-    1 GiB. Past it, 413."""
+    """The most bytes a multipart body may have on a route with Form or
+    File inputs, which is streamed (not bounded by the server's
+    `max_body`): 10 MiB. Past it, 413. The body is received before the
+    route's dependencies run, and as much as all of it may be held in
+    memory (1000 fields and 1000 files of up to 1 MiB each): raise it by
+    what the machine can hold for every client at once, known or not."""
     var cleanup_timeout_ms: Int
     """How long a request's request-scope cleanups may wait, together, from
     the start of their phase (`CleanupContext`): 10 s. 0: no bound (a
@@ -3500,7 +3511,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.openapi_url = "/openapi.json"
         self.docs_url = "/docs"
         self.swagger_ui_oauth2_redirect_url = "/docs/oauth2-redirect"
-        self.max_upload = 1 << 30
+        self.max_upload = 10 * 1024 * 1024
         self.cleanup_timeout_ms = 10000
         self._ops = List[String]()
         self._overrides = List[_Override]()

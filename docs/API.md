@@ -373,13 +373,24 @@ struct Upload(Route):
 - **Large files go to disk, as in Starlette:** a route with files reads a
   multipart body as it arrives. A file stays in memory up to 1 MiB
   (`content`, `in_memory()`); past that it is written to a temporary file
-  as it comes (`path`, under `TMPDIR`). The file is removed when the
-  request is over: move or copy it to keep it.
-- **Limits:** the body may be up to `api.max_upload` bytes (1 GiB; the
+  as it comes (`path`, under `TMPDIR`). The file is its owner's alone
+  (mode 0600), its name is drawn from the system's random source, and it
+  is created new or not at all: a name or a link left in the directory
+  is never written through. It is removed when the request is over: move
+  or copy it to keep it.
+- **Limits:** the body may be up to `api.max_upload` bytes (10 MiB; the
   server's `max_body` doesn't bound it), else 413. Within it, Starlette's
   limits, with its 400s: a text part up to 1 MiB, 1000 files, 1000
   fields. An urlencoded body is collected as any other, within
   `max_body`.
+- **Before the dependencies:** a multipart body is received whole, then
+  the route's dependencies run, so a client the route would refuse (a
+  401) has sent its body first. Up to `max_upload` is held for it
+  meanwhile, in memory as far as the parts are text or files of 1 MiB or
+  less, and for as long as it keeps sending (the server's
+  `body_idle_timeout_ms`; `body_deadline_ms` bounds the whole body, and
+  is off unless set). Set `api.max_upload` to what the largest upload
+  needs, not more.
 - **The grammar is python-multipart's,** so a body FastAPI refuses
   ("Invalid multipart data.", 400) is refused here: one that doesn't start
   with its delimiter (a preamble), a header that isn't a token, a colon and
@@ -863,10 +874,22 @@ and message, and the input:
   (`["body","tags",2]`).
 - **Malformed JSON** is a single `json_invalid` error, at its byte offset,
   with Python's reason (`"Expecting ',' delimiter"`).
+- **Size.** Each error repeats what the client sent, so a 422 is bounded
+  whatever the body's size: an input longer than 4 KiB is left out of its
+  error (the error has no `input`, as Pydantic's has none without
+  `include_input`); a `Map`'s key in a location is cut at 256 bytes, with
+  `...` after it; and the body holds the errors that fit in 256 KiB, in
+  order, the rest left out. FastAPI bounds none of these.
 
 **`raise HTTPException(status, detail)`** sends `{"detail": ...}` with that
 status. Any other error from a dependency or a handler is a 500 with
 `Internal Server Error`. The error is printed to stderr.
+An HTTPException travels as its error's text, behind a marker (a NUL and
+a fixed name). Text that starts with the marker and isn't what
+`HTTPException` writes is an ordinary error; text that is, is taken for
+one, whoever wrote it. So don't raise an error whose text *begins* with
+what a client sent (`raise Error(name + " is not valid")`): put your own
+words first.
 
 ## Middleware
 
@@ -1316,7 +1339,8 @@ CPU per request.
 ## Limits
 
 - **Endpoints run after the whole body has arrived** (`max_body`), sync
-  or async; a multipart body with files streams into its spool first. An
+  or async; a multipart body with files streams into its spool first
+  (`max_upload`), before the dependencies too. An
   async `handle` or dependency costs no task of its own.
 - **Bounds are integers,** and dates, times and durations can't be
   bounded. A map's keys are strings, as JSON's are.

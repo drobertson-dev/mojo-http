@@ -1,12 +1,16 @@
 # Streamed multipart forms (mojo_http/api/api.mojo, `_Spool`): a body fed in
 # pieces of many sizes gives the parts it gives whole; a file past 1 MiB
-# goes to a temporary file, removed when the request is over; Starlette's
-# limits, in its words; and, over HTTP, a 3 MiB upload, the upload limit's
-# 413, and a client that leaves mid-upload (its file removed too).
+# goes to a temporary file, removed when the request is over (a private
+# file, with a name nobody can know before, not made through a link);
+# Starlette's limits, in its words; and, over HTTP, a 3 MiB upload, the
+# upload limit's 413 (the limit set, and the one an Api starts with), and
+# a client that leaves mid-upload (its file removed too).
 
-from std.os import remove
-from std.os.path import exists
-from std.tempfile import gettempdir
+from std.os import getenv, remove, rmdir, setenv, stat, symlink, unsetenv
+from std.os.path import exists, islink
+from std.random import seed
+from std.tempfile import gettempdir, mkdtemp
+from std.tempfile.tempfile import _get_random_name
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.api import Api, File, Form, Route, State, UploadFile
@@ -182,6 +186,63 @@ def test_past_a_mebibyte_to_disk() raises:
     assert_false(exists(path))  # removed with the spool
 
 
+def spooled_path(big: String) raises -> Tuple[String, Int]:
+    """The path and mode of the file a part of `big` is spooled to; the
+    spool is closed again, and the file gone with it."""
+    var s = fed(body_of([file_part("file", "big.txt", big)]), 65536)
+    var path = _spool_at(s)[].files[0].path.copy()
+    var mode = -1
+    if path.byte_length() > 0 and exists(path):
+        mode = stat(path).st_mode & 0o7777
+    _close_spool(s)
+    return (path^, mode)
+
+
+def test_a_spool_file_is_private_and_nobody_elses_name() raises:
+    # In a directory of this test's own: a spool file's name is not the one
+    # the standard library's generator gives next (the same in every
+    # process, and the same again here after the same seed), a link left at
+    # that name is not written through, and the file is its owner's only.
+    var big = String("0123456789abcdef") * (65536 + 1)  # just past 1 MiB
+    var before = getenv("TMPDIR")
+    var dir = mkdtemp(prefix="mojo-http-test-")
+    var aside = mkdtemp(prefix="mojo-http-test-")
+    _ = setenv("TMPDIR", dir)
+    seed(7)
+    _ = _get_random_name()  # the library's trial of the directory takes one
+    var link = String(dir, "/mojo-http-upload-", _get_random_name())
+    var target = String(aside, "/planted")
+    symlink(target, link)
+    seed(7)
+    var first = spooled_path(big)
+    var written = exists(target)
+    var linked = islink(link)
+    seed(7)
+    var second = spooled_path(big)
+    var left = len(list_dir(dir))
+    if exists(target):
+        remove(target)
+    if islink(link):
+        remove(link)
+    if before.byte_length() > 0:
+        _ = setenv("TMPDIR", before)
+    else:
+        _ = unsetenv("TMPDIR")
+    rmdir(aside)
+    if left <= 1:
+        rmdir(dir)
+    assert_false(written, "the link's target was created")
+    assert_true(linked, "the link is where it was left")
+    assert_true(first[0].startswith(String(dir, "/mojo-http-upload-")), first[0])
+    assert_true(second[0].startswith(String(dir, "/mojo-http-upload-")), second[0])
+    assert_true(first[0] != link and second[0] != link, first[0])
+    assert_true(first[0] != second[0], first[0])
+    assert_equal(first[0].byte_length(), dir.byte_length() + 18 + 32)
+    assert_equal(first[1], 0o600)
+    assert_equal(second[1], 0o600)
+    assert_equal(left, 1)  # the link: both files went with their spools
+
+
 def test_starlettes_limits() raises:
     var long = String("x") * (_MAX_PART + 1)
     var s = fed(body_of([text_part("t", long)]), 65536)
@@ -247,9 +308,11 @@ struct ReadSeen(Route):
         return self.seen[].copy()
 
 
-def start(max_upload: Int) raises -> HttpServer:
+def start(max_upload: Int = 0) raises -> HttpServer:
+    """`max_upload` 0: the limit an Api starts with."""
     var api = Api[Seen](Seen(), title="Uploads")
-    api.max_upload = max_upload
+    if max_upload > 0:
+        api.max_upload = max_upload
     api.post[Upload]("/up")
     api.get[ReadSeen]("/seen")
     return HttpServer.start(api^, "127.0.0.1", 0, workers=1)
@@ -376,6 +439,23 @@ def test_past_the_upload_limit() raises:
     _ = server.join()
     assert_true(r.startswith("HTTP/1.1 413 "), String(r[byte = 0 : min(200, r.byte_length())]))
     assert_true(small.startswith("HTTP/1.1 200 ") and '"size":4,"in_memory":true' in small, small)
+
+
+def test_the_upload_limit_an_api_starts_with() raises:
+    # A multipart body is received before the route's dependencies run, so
+    # the limit is what anyone at all can make the server hold: 10 MiB
+    # unless the application raises it, where it was 1 GiB.
+    var before = spooled_files()
+    var server = start()
+    var p = server.port()
+    var within = run(p, upload_request(String("0123456789abcdef") * (9 * 65536)), piece=1 << 20)  # 9 MiB
+    var past = run(p, upload_request(String("0123456789abcdef") * (10 * 65536)), piece=1 << 20)  # 10 MiB and the form around it
+    server.stop()
+    _ = server.join()
+    assert_true(within.startswith("HTTP/1.1 200 "), String(within[byte = 0 : min(200, within.byte_length())]))
+    assert_true(past.startswith("HTTP/1.1 413 "), String(past[byte = 0 : min(200, past.byte_length())]))
+    assert_equal(spooled_files(), before)  # the refused body's file is gone too
+    assert_equal(Api[Seen](Seen(), title="Uploads").max_upload, 10 * 1024 * 1024)
 
 
 def test_a_client_that_leaves_mid_upload() raises:

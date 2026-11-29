@@ -6,10 +6,13 @@
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
 from std.collections import Dict
+from std.memory.alloc import unsafe_alloc
+from std.time import perf_counter_ns
 
 from mojo_http.api import Api, Body, Field, Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Response, Route
-from mojo_http.api.api import document_path, router_pattern, unquote
-from mojo_http.api.json import JsonReader, from_json, parse_bool, parse_int, to_json
+from mojo_http.api import HTTPException
+from mojo_http.api.api import _exception_parts, document_path, router_pattern, unquote
+from mojo_http.api.json import MAX_DETAIL, MAX_ECHO, MAX_LOC_KEY, JsonReader, decode, detail_json, error_json, from_json, parse_bool, parse_int, to_json
 from mojo_http.api.schema import Schemas, component, snake, title, words
 
 
@@ -444,6 +447,172 @@ def test_map_repeated_keys_like_fastapi() raises:
     var yb = raised.find('"input":"y"')
     var wc = raised.find('"input":"w"')
     assert_true(za >= 0 and yb > za and wc > yb, raised)  # a's place, then b, c
+
+
+@fieldwise_init
+struct Lists(Copyable):
+    var tags: List[Int]
+    var notes: List[Int]
+
+
+def _lists_body(n: Int, third: StringSpan) -> String:
+    """`{"tags":[n bad items],"notes":[n bad items],third:[n bad items]}`."""
+    var items = String("[[]")
+    for _ in range(n - 1):
+        items += ",[]"
+    items += "]"
+    return String('{"tags":', items, ',"notes":', items, ',"', third, '":', items, "}")
+
+
+def _lists_ns(body: StringSpan, errors: Int) raises -> Int:
+    """The time decoding `body` as a Lists takes; it must leave `errors`."""
+    var slot = unsafe_alloc[Lists](1)
+    var r = JsonReader(body)
+    var since = perf_counter_ns()
+    decode[Lists](r, Int(slot))
+    r.finish()
+    var took = Int(perf_counter_ns() - since)
+    _ = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    assert_false(r.fatal)
+    assert_equal(len(r.errors), errors)
+    return took
+
+
+def test_repeated_key_drops_many_errors_in_one_pass() raises:
+    # A key that comes again drops the errors of its first value. Dropping
+    # them one at a time from under the other field's cost the square of
+    # the errors: here seconds, against milliseconds for the same body with
+    # the third key one the model doesn't have. The bound is wide on both
+    # sides (about equal when right, ninety times when not).
+    comptime N = 100_000
+    var again = _lists_body(N, "tags")
+    var other = _lists_body(N, "tagz")
+    var plain = _lists_ns(other, 2 * N)
+    var second = _lists_ns(other, 2 * N)
+    if second > plain:
+        plain = second
+    var took = _lists_ns(again, 2 * N)
+    assert_true(took < 10 * plain, String("repeated key: ", took, " ns; another key: ", plain, " ns"))
+    # What is kept is the other field's errors and the last value's, in
+    # field order.
+    var r = JsonReader('{"tags":[[],[]],"notes":[{},1,{}],"tags":[2,"x"]}')
+    var slot = unsafe_alloc[Lists](1)
+    decode[Lists](r, Int(slot))
+    r.finish()
+    _ = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    assert_equal(len(r.errors), 3)
+    assert_true(r.errors[0].find('"loc":["tags",1]') >= 0, r.errors[0])
+    assert_true(r.errors[1].find('"loc":["notes",0]') >= 0, r.errors[1])
+    assert_true(r.errors[2].find('"loc":["notes",2]') >= 0, r.errors[2])
+
+
+def _raised[T: Movable & Deinitable](text: StringSpan) -> String:
+    """The 422 body from_json raises for `text` as a T ("" if none)."""
+    try:
+        _ = from_json[T](text)
+        return ""
+    except e:
+        return String(e)
+
+
+def test_an_error_leaves_out_a_long_input() raises:
+    # A missing field's input is the whole object, once per field: an
+    # object of 100 kB lacking four of an Item's fields was answered with
+    # 400 kB. Past MAX_ECHO an error says everything but the input.
+    var raised = _raised[Item](String('{"name":"', String("A") * 100_000, '"}'))
+    assert_equal(raised.count('"type":"missing"'), 3)  # price, tags, ok
+    assert_equal(raised.count('"input"'), 0)
+    assert_true(raised.byte_length() < 1000, String(raised.byte_length()))
+    assert_true(raised.startswith('{"detail":[{"type":"missing","loc":["price"],"msg":"Field required"},{'), raised)
+    # A wrong type's too, and an error with a context keeps the context.
+    raised = _raised[Item](String('{"name":"a","price":"', String("9") * 5000, 'x","tags":[],"ok":true}'))
+    assert_equal(raised, '{"detail":[{"type":"float_parsing","loc":["price"],"msg":"Input should be a valid number, unable to parse string as a number"}]}')
+    raised = _raised[Scored](String('{"priority":1,"level":"', String("q") * 5000, '","scores":{}}'))
+    assert_equal(raised.count('"input"'), 0)
+    assert_true(raised.find('"ctx":{') > 0 and raised.byte_length() < 1000, String(raised.byte_length()))
+    # MAX_ECHO bytes are still repeated; one more are not.
+    var most = String('"', String("b") * (MAX_ECHO - 2), '"')
+    assert_equal(error_json("int_type", '"n"', "m", most), String('{"type":"int_type","loc":["n"],"msg":"m","input":', most, "}"))
+    assert_equal(error_json("int_type", '"n"', "m", String(most, " ")), '{"type":"int_type","loc":["n"],"msg":"m"}')
+
+
+def test_a_422_holds_the_errors_that_fit() raises:
+    # Three bytes of body made 135 of answer: 40,000 bad items, 120 kB, were
+    # answered with 3.7 MB. The body stops at MAX_DETAIL, at a whole error.
+    var raised = _raised[Lists](_lists_body(20_000, "tagz"))
+    assert_true(raised.byte_length() <= MAX_DETAIL, String(raised.byte_length()))
+    assert_true(raised.byte_length() > MAX_DETAIL - 200, String(raised.byte_length()))
+    var item = '{"type":"int_type","loc":["tags",0],"msg":"Input should be a valid integer","input":[]}'
+    assert_true(raised.startswith(String('{"detail":[', item, ",")), String(raised[byte=0:200]))
+    assert_true(raised.endswith(',"msg":"Input should be a valid integer","input":[]}]}'), String(raised[byte = raised.byte_length() - 100 :]))
+    var shown = raised.count('"type":"int_type"')
+    assert_true(shown > 1000 and shown < 40_000, String(shown))
+    assert_equal(raised.count(String('"loc":["tags",', shown - 1, "]")), 1)  # in order, none skipped
+    # Errors that fit are all there.
+    var few = List[String]()
+    for _ in range(100):
+        few.append(item)
+    assert_equal(detail_json(few).byte_length(), 100 * (item.byte_length() + 1) + 12)
+
+
+def test_a_long_key_is_cut_in_a_location() raises:
+    # A Map's key is in the location of every error under it.
+    var key = String("k") * (MAX_LOC_KEY - 1) + "é" + String("z") * 50_000
+    var raised = _raised[Scored](String('{"priority":1,"level":1,"scores":{"', key, '":"x","short":"y"}}'))
+    var cut = String('"loc":["scores","', String("k") * (MAX_LOC_KEY - 1), '..."]')
+    assert_equal(raised.count(cut), 1)
+    assert_equal(raised.count('"loc":["scores","short"]'), 1)
+    assert_true(raised.byte_length() < 1000, String(raised.byte_length()))
+    var whole = String("k") * MAX_LOC_KEY
+    raised = _raised[Scored](String('{"priority":1,"level":1,"scores":{"', whole, '":"x"}}'))
+    assert_equal(raised.count(String('"loc":["scores","', whole, '"]')), 1)
+
+
+def _as_exception(text: String) raises -> String:
+    """What `text`, an error's, is as an HTTPException: its status, fields
+    and detail; "" if it isn't one."""
+    var status = 0
+    var detail = String()
+    var fields = List[String]()
+    if not _exception_parts(text, status, detail, fields):
+        assert_equal(len(fields), 0)
+        return ""
+    var out = String(status)
+    for f in fields:
+        out += String("|", f)
+    return String(out, "|", detail)
+
+
+def test_an_exception_marker_that_isnt_one() raises:
+    # An HTTPException travels in its error's text. Text that starts like
+    # one and isn't (an application's error that begins with what a client
+    # sent) is an ordinary error: a length below zero, or one that wraps
+    # past the end, used to end the process in a slice.
+    var mark = "\x00mojo_http.api.HTTPException "
+    var made = String(HTTPException(404, "Item not found", headers=[("X-A", "b:c"), ("WWW-Authenticate", "Bearer")]))
+    assert_true(made.startswith(mark))
+    assert_equal(_as_exception(made), "404|X-A|b:c|WWW-Authenticate|Bearer|Item not found")
+    assert_equal(_as_exception(String(HTTPException(418, ""))), "418|")
+    assert_equal(_as_exception(String(mark, "200 1 1:a3:abcrest")), "200|a|abc|rest")
+    assert_equal(_as_exception(String(mark, "200 1 -3:abc")), "")  # a negative length
+    assert_equal(_as_exception(String(mark, "200 1 1:a-1:bc")), "")
+    assert_equal(_as_exception(String(mark, "200 1 9223372036854775807:abc")), "")  # one that wraps
+    assert_equal(_as_exception(String(mark, "200 1 1:a9223372036854775806:bc")), "")
+    assert_equal(_as_exception(String(mark, "200 1 4:abc")), "")  # past the end
+    assert_equal(_as_exception(String(mark, "200 -1 x")), "")  # a negative count
+    assert_equal(_as_exception(String(mark, "200 9223372036854775807 1:a1:b")), "")  # more fields than text
+    assert_equal(_as_exception(String(mark, "200 2 1:a1:b")), "")  # fewer fields than said
+    assert_equal(_as_exception(String(mark, "200 1 1:a")), "")
+    assert_equal(_as_exception(String(mark, "200 1 :a1:b")), "")
+    assert_equal(_as_exception(String(mark, "200 1 x:a1:b")), "")
+    assert_equal(_as_exception(String(mark, "199 0 x")), "")
+    assert_equal(_as_exception(String(mark, "1000 0 x")), "")
+    assert_equal(_as_exception(String(mark, "200")), "")
+    assert_equal(_as_exception(String(mark, "200 ")), "")
+    assert_equal(_as_exception(String(mark, "")), "")
+    assert_equal(_as_exception("mojo_http.api.HTTPException 200 0 x"), "")
 
 
 def main() raises:

@@ -190,6 +190,34 @@ def test_timedeltas_made_and_written() raises:
     assert_equal(TimeDelta(seconds=-90).total_seconds(), -90.0)
 
 
+def _duration(text: String) raises -> String:
+    """`text` as a TimeDelta, written; its parts within their bounds."""
+    var d = TimeDelta()
+    var why = Invalid()
+    assert_true(timedelta_from_text(text, d, why), String(text.byte_length(), " bytes: ", why.message()))
+    assert_true(d.days >= 0 and d.days <= 999_999_999, String(d.days))
+    assert_true(d.seconds >= 0 and d.seconds < 86_400, String(d.seconds))
+    assert_true(d.microseconds >= 0 and d.microseconds < 1_000_000, String(d.microseconds))
+    return String(d)
+
+
+def test_a_timedeltas_long_fraction() raises:
+    # A fraction is two doubles, digit by digit: past 308 digits both were
+    # infinite and their quotient not a number, which a month's or a day's
+    # arithmetic took for about -9.2e18 days, accepted. The digits past
+    # what a microsecond can show are read and change nothing.
+    assert_equal(_duration("P1.5M"), "P45D")
+    assert_equal(_duration("PT0.000001S"), "PT0.000001S")
+    for digits in [17, 18, 19, 100, 307, 308, 309, 400, 5000]:
+        var twos = String("2") * digits
+        assert_equal(_duration(String("P1.", twos, "5M")), "P36DT16H", String(digits))
+        assert_equal(_duration(String("P0.", twos, "D")), "PT5H20M", String(digits))
+        assert_equal(_duration(String("P1.", twos, "W")), "P8DT13H20M", String(digits))
+        assert_equal(_duration(String("PT1.", twos, "H")), "PT1H13M20S", String(digits))
+        assert_equal(_duration(String("-PT0.", String("9") * digits, "S")), "-PT1S", String(digits))
+        assert_equal(_duration(String("PT0,", String("0") * digits, "9S")), "PT0S", String(digits))
+
+
 def test_constructing_and_writing() raises:
     assert_equal(String(Date(2024, 1, 5)), "2024-01-05")
     assert_equal(String(DateTime(2024, 1, 5, 9, 8, 7)), "2024-01-05T09:08:07")

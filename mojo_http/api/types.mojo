@@ -1049,12 +1049,18 @@ def _d_iso(b: Span[Byte, _], start: Int, mut day: Int, mut second: Int, mut micr
             var decimal = 0.0
             var denominator = 1.0
             pos += 1
+            var kept = 0
             while True:
                 var c = _digit(b, pos)
                 if c < 0:
                     break
-                decimal = decimal * 10.0 + Float64(c)
-                denominator *= 10.0
+                # Digits past the 18th change nothing a microsecond can show;
+                # past the 308th both numbers were infinite, their quotient
+                # not a number, and its conversion to an integer anything.
+                if kept < 18:
+                    decimal = decimal * 10.0 + Float64(c)
+                    denominator *= 10.0
+                    kept += 1
                 pos += 1
             fraction = decimal / denominator
         if last_fraction:
