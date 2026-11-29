@@ -71,6 +71,12 @@ options:
   receive, 1 MiB by default ([below](#what-the-application-sees)).
   uvicorn has no such limit: an application that takes large uploads
   needs it raised.
+- **`--ws-max-size BYTES`:** the largest WebSocket message, received or
+  sent: 16 MiB by default, as uvicorn's option of that name.
+- **`--config FILE`:** a settings file for the server's other limits and
+  timeouts, a line each (`ws_message_timeout_ms = 600000`): every field
+  of `ServerConfig`, as [DEPLOYING.md](DEPLOYING.md#settings) lists them.
+  The options given on the command line come on top of the file.
 - **`--proxy-headers` / `--no-proxy-headers`, `--forwarded-allow-ips
   LIST`:** take the client and scheme from a trusted proxy. On by default
   for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
@@ -363,9 +369,9 @@ ASGI 3.0, the HTTP and lifespan protocols:
   - **Instead of accepting:** a close is a 403, as ASGI says. An exception,
     or returning without either, is a 500, as in uvicorn.
   - **Messages:** text or bytes, a client's fragments joined, pings
-    answered. A message is at most 1 MiB (`ServerConfig.ws_max_message`)
-    either way: past it a received one closes the connection with 1009,
-    and sending one raises `ValueError`. One that starts arriving must be
+    answered. A message is at most 16 MiB either way (`--ws-max-size`,
+    uvicorn's default): past it a received one closes the connection
+    with 1009, and sending one raises `ValueError`. One that starts arriving must be
     whole within 30 s (`ws_message_timeout_ms`), or the connection closes
     with 1008; between messages a WebSocket may idle.
   - **`send()`** returns once a message is in the send buffer, waiting

@@ -378,19 +378,26 @@ struct Upload(Route):
   is created new or not at all: a name or a link left in the directory
   is never written through. It is removed when the request is over: move
   or copy it to keep it.
-- **Limits:** the body may be up to `api.max_upload` bytes (10 MiB; the
-  server's `max_body` doesn't bound it), else 413. Within it, Starlette's
-  limits, with its 400s: a text part up to 1 MiB, 1000 files, 1000
-  fields. An urlencoded body is collected as any other, within
-  `max_body`.
+- **Limits:** the body may be up to the server's `max_upload` bytes
+  (256 MiB; the server's `max_body` doesn't bound it), else 413. It is a
+  setting (`ServerConfig.max_upload`, or `max_upload = ...` in the
+  [settings file](DEPLOYING.md#settings)); an Api that sets its own
+  `api.max_upload` uses that instead. Within it, Starlette's limits, with
+  its 400s: a text part up to 1 MiB, 1000 files, 1000 fields. An
+  urlencoded body is collected as any other, within `max_body`.
+- **In memory:** at most `max_upload_memory` of one body's files (8 MiB,
+  a setting too), and as much again of its other fields, which is how
+  Go's `ParseMultipartForm` counts. A file that would take the files
+  past it goes to its temporary file at once, however small (`read()`
+  gives its bytes either way); fields past it are a 413. FastAPI has no
+  such bound: a form with more than 8 MiB of text fields needs the
+  setting raised.
 - **Before the dependencies:** a multipart body is received whole, then
   the route's dependencies run, so a client the route would refuse (a
-  401) has sent its body first. Up to `max_upload` is held for it
-  meanwhile, in memory as far as the parts are text or files of 1 MiB or
-  less, and for as long as it keeps sending (the server's
-  `body_idle_timeout_ms`; `body_deadline_ms` bounds the whole body, and
-  is off unless set). Set `api.max_upload` to what the largest upload
-  needs, not more.
+  401) has sent its body first. What is held for it meanwhile is
+  `max_upload_memory` in memory and the rest of `max_upload` on disk,
+  for as long as it keeps sending (the server's `body_idle_timeout_ms`;
+  `body_deadline_ms` bounds the whole body, and is off unless set).
 - **The grammar is python-multipart's,** so a body FastAPI refuses
   ("Invalid multipart data.", 400) is refused here: one that doesn't start
   with its delimiter (a preamble), a header that isn't a token, a colon and

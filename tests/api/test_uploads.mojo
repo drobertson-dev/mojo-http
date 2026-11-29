@@ -2,9 +2,10 @@
 # pieces of many sizes gives the parts it gives whole; a file past 1 MiB
 # goes to a temporary file, removed when the request is over (a private
 # file, with a name nobody can know before, not made through a link);
-# Starlette's limits, in its words; and, over HTTP, a 3 MiB upload, the
-# upload limit's 413 (the limit set, and the one an Api starts with), and
-# a client that leaves mid-upload (its file removed too).
+# Starlette's limits, in its words; how much of a body is in memory at
+# once (files past it on disk, fields past it refused); and, over HTTP, a
+# 3 MiB upload, the upload limit's 413 (an Api's own, and the server's
+# settings), and a client that leaves mid-upload (its file removed too).
 
 from std.os import getenv, remove, rmdir, setenv, stat, symlink, unsetenv
 from std.os.path import exists, islink
@@ -17,13 +18,14 @@ from mojo_http.api import Api, File, Form, Route, State, UploadFile
 from mojo_http.api.multipart import (
     ERR_FORM,
     _MAX_PART,
+    _SPOOL_SIZE,
     _Spool,
     _close_spool,
     _feed,
     _spool_end,
     _spool_at,
 )
-from mojo_http.http import HttpServer
+from mojo_http.http import ERR_TOO_LARGE, HttpServer, ServerConfig
 from mojo_http.http.buffer import ByteBuf
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
@@ -50,17 +52,18 @@ def file_part(name: String, filename: String, value: String) -> String:
     return String('Content-Disposition: form-data; name="', name, '"; filename="', filename, '"\r\nContent-Type: text/plain\r\n\r\n', value)
 
 
-def spool_new() -> Int:
+def spool_new(memory: Int = 0) -> Int:
+    """`memory` 0: what a server allows a body unless told otherwise."""
     from std.memory.alloc import unsafe_alloc
 
     var p = unsafe_alloc[_Spool](1)
-    p.unsafe_write(_Spool("XyZ".as_bytes(), 1 << 30))
+    p.unsafe_write(_Spool("XyZ".as_bytes(), 1 << 30, memory if memory > 0 else ServerConfig.default().max_upload_memory))
     return Int(p)
 
 
-def fed(body: String, piece: Int) raises -> Int:
+def fed(body: String, piece: Int, memory: Int = 0) raises -> Int:
     """A spool fed `body` in pieces of `piece` bytes, then its end."""
-    var s = spool_new()
+    var s = spool_new(memory)
     var b = body.as_bytes()
     var i = 0
     while i < len(b):
@@ -266,6 +269,67 @@ def test_starlettes_limits() raises:
     _close_spool(ok)
 
 
+def test_a_bodys_files_share_what_is_in_memory() raises:
+    # Five files of 100 kB where 300 kB of files may be in memory: the first
+    # three are, the others are on disk from their first byte, and every one
+    # reads back whole.
+    var before = spooled_files()
+    var parts = List[String]()
+    var expect = String()
+    for k in range(5):
+        var content = String(k) * 100_000
+        parts.append(file_part("f", String("f", k), content))
+        expect += String("f|True|f", k, "|100000|", content, ";")
+    for piece in [4096, 65536, 1 << 20]:
+        var s = fed(body_of(parts), piece, memory=300_000)
+        ref sp = _spool_at(s)[]
+        assert_equal(sp.error, 0)
+        assert_equal(len(sp.files), 5)
+        for k in range(5):
+            assert_equal(sp.files[k].path.byte_length() == 0, k < 3, String("file ", k, ", pieces of ", piece))
+            assert_equal(len(sp.files[k].data), 100_000 if k < 3 else 0)
+        assert_equal(sp.file_memory, 300_000)
+        assert_equal(summary(s), expect)
+        assert_equal(spooled_files(), before + 2)
+        _close_spool(s)
+        assert_equal(spooled_files(), before)
+
+
+def test_a_file_gone_to_disk_gives_its_memory_back() raises:
+    # A file past the spool size leaves memory when it goes to its file, so
+    # the small one after it still fits.
+    var before = spooled_files()
+    var big = String("0123456789abcdef") * (_SPOOL_SIZE // 16 + 1)
+    var s = fed(body_of([file_part("a", "big", big), file_part("b", "small", "tiny")]), 65536, memory=_SPOOL_SIZE)
+    ref sp = _spool_at(s)[]
+    assert_equal(sp.error, 0)
+    assert_true(sp.files[0].path.byte_length() > 0)
+    assert_equal(sp.files[1].path.byte_length(), 0)
+    assert_equal(sp.file_memory, 4)
+    assert_equal(spooled_files(), before + 1)
+    _close_spool(s)
+    assert_equal(spooled_files(), before)
+
+
+def test_a_bodys_fields_have_only_memory() raises:
+    # Fields have nowhere else to go: three of 100 kB fit in 300 kB, a
+    # fourth is more than the server takes (a 413, not a form FastAPI
+    # refuses), and files beside them are counted apart.
+    var fields = List[String]()
+    for k in range(3):
+        fields.append(text_part(String("t", k), String("x") * 100_000))
+    fields.append(file_part("f", "beside", String("y") * 300_000))
+    var ok = fed(body_of(fields), 65536, memory=300_000)
+    assert_equal(_spool_at(ok)[].error, 0)
+    assert_equal(_spool_at(ok)[].text_memory, 300_000)
+    assert_equal(_spool_at(ok)[].files[0].path.byte_length(), 0)
+    _close_spool(ok)
+    fields.append(text_part("t3", "z"))
+    var past = fed(body_of(fields), 65536, memory=300_000)
+    assert_equal(_spool_at(past)[].error, ERR_TOO_LARGE)
+    _close_spool(past)
+
+
 # ------------------------------------------------------------ over HTTP
 
 
@@ -308,14 +372,14 @@ struct ReadSeen(Route):
         return self.seen[].copy()
 
 
-def start(max_upload: Int = 0) raises -> HttpServer:
-    """`max_upload` 0: the limit an Api starts with."""
+def start(max_upload: Int = 0, config: ServerConfig = ServerConfig.default()) raises -> HttpServer:
+    """`max_upload` 0: the Api sets none, and the server's settings decide."""
     var api = Api[Seen](Seen(), title="Uploads")
     if max_upload > 0:
         api.max_upload = max_upload
     api.post[Upload]("/up")
     api.get[ReadSeen]("/seen")
-    return HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    return HttpServer.start(api^, "127.0.0.1", 0, workers=1, config=config)
 
 
 @no_inline
@@ -441,21 +505,53 @@ def test_past_the_upload_limit() raises:
     assert_true(small.startswith("HTTP/1.1 200 ") and '"size":4,"in_memory":true' in small, small)
 
 
-def test_the_upload_limit_an_api_starts_with() raises:
-    # A multipart body is received before the route's dependencies run, so
-    # the limit is what anyone at all can make the server hold: 10 MiB
-    # unless the application raises it, where it was 1 GiB.
+def test_the_upload_limit_is_the_servers_setting() raises:
+    # An Api that sets no limit of its own takes the server's: 256 MiB
+    # unless the settings say otherwise.
+    assert_equal(ServerConfig.default().max_upload, 256 * 1024 * 1024)
+    assert_equal(ServerConfig.default().max_upload_memory, 8 * 1024 * 1024)
+    assert_equal(Api[Seen](Seen(), title="Uploads").max_upload, 0)
     var before = spooled_files()
-    var server = start()
+    var config = ServerConfig.default()
+    config.max_upload = 2 * 1024 * 1024
+    var server = start(config=config)
     var p = server.port()
-    var within = run(p, upload_request(String("0123456789abcdef") * (9 * 65536)), piece=1 << 20)  # 9 MiB
-    var past = run(p, upload_request(String("0123456789abcdef") * (10 * 65536)), piece=1 << 20)  # 10 MiB and the form around it
+    var within = run(p, upload_request(String("0123456789abcdef") * (3 * 32768)), piece=1 << 20)  # 1.5 MiB
+    var past = run(p, upload_request(String("0123456789abcdef") * (4 * 32768)), piece=1 << 20)  # 2 MiB and the form around it
     server.stop()
     _ = server.join()
     assert_true(within.startswith("HTTP/1.1 200 "), String(within[byte = 0 : min(200, within.byte_length())]))
     assert_true(past.startswith("HTTP/1.1 413 "), String(past[byte = 0 : min(200, past.byte_length())]))
     assert_equal(spooled_files(), before)  # the refused body's file is gone too
-    assert_equal(Api[Seen](Seen(), title="Uploads").max_upload, 10 * 1024 * 1024)
+
+
+def test_an_apis_own_limit_comes_before_the_servers() raises:
+    var config = ServerConfig.default()
+    config.max_upload = 64 * 1024
+    var server = start(max_upload=1024 * 1024, config=config)
+    var r = run(server.port(), upload_request(String("x") * (512 * 1024)), piece=65536)
+    server.stop()
+    _ = server.join()
+    assert_true(r.startswith("HTTP/1.1 200 "), String(r[byte = 0 : min(200, r.byte_length())]))
+
+
+def test_the_memory_a_body_may_take_is_a_setting() raises:
+    # With 64 KiB of memory for a body's files, one of 100 kB is on disk
+    # when the handler sees it; with the server's 8 MiB it is in memory.
+    var before = spooled_files()
+    var config = ServerConfig.default()
+    config.max_upload_memory = 64 * 1024
+    var small = start(config=config)
+    var on_disk = run(small.port(), upload_request(String("x") * 100_000), piece=65536)
+    small.stop()
+    _ = small.join()
+    var usual = start()
+    var in_memory = run(usual.port(), upload_request(String("x") * 100_000), piece=65536)
+    usual.stop()
+    _ = usual.join()
+    assert_true(on_disk.startswith("HTTP/1.1 200 ") and '"size":100000,"in_memory":false' in on_disk, on_disk)
+    assert_true(in_memory.startswith("HTTP/1.1 200 ") and '"size":100000,"in_memory":true' in in_memory, in_memory)
+    assert_equal(spooled_files(), before)
 
 
 def test_a_client_that_leaves_mid_upload() raises:

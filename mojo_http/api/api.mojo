@@ -3468,12 +3468,11 @@ struct Api[S: Copyable & Deinitable = NoState](App):
     """Where Swagger UI's OAuth2 authorizations come back to, served with
     `/docs` (FastAPI's name and default); "" for nowhere."""
     var max_upload: Int
-    """The most bytes a multipart body may have on a route with Form or
-    File inputs, which is streamed (not bounded by the server's
-    `max_body`): 10 MiB. Past it, 413. The body is received before the
-    route's dependencies run, and as much as all of it may be held in
-    memory (1000 fields and 1000 files of up to 1 MiB each): raise it by
-    what the machine can hold for every client at once, known or not."""
+    """The most bytes a multipart body may have on this Api's routes with
+    Form or File inputs, or 0 for the server's (`ServerConfig.max_upload`,
+    256 MiB, which a settings file can change). Past it, 413. Such a body
+    is streamed, so the server's `max_body` doesn't bound it; how much of
+    it is in memory is `ServerConfig.max_upload_memory`."""
     var cleanup_timeout_ms: Int
     """How long a request's request-scope cleanups may wait, together, from
     the start of their phase (`CleanupContext`): 10 s. 0: no bound (a
@@ -3511,7 +3510,7 @@ struct Api[S: Copyable & Deinitable = NoState](App):
         self.openapi_url = "/openapi.json"
         self.docs_url = "/docs"
         self.swagger_ui_oauth2_redirect_url = "/docs/oauth2-redirect"
-        self.max_upload = 10 * 1024 * 1024
+        self.max_upload = 0
         self.cleanup_timeout_ms = 10000
         self._ops = List[String]()
         self._overrides = List[_Override]()

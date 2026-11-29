@@ -98,7 +98,7 @@ async def websocket(scope, receive, send):
             except ValueError:
                 outcomes.append("ValueError")
         await send({"type": "websocket.accept"})
-        for message in ({"type": "websocket.send", "bytes": b"x" * (1024 * 1024 + 1)},
+        for message in ({"type": "websocket.send", "bytes": b"x" * (16 * 1024 * 1024 + 1)},
                         {"type": "websocket.send"},
                         {"type": "websocket.close", "code": 1005},
                         {"type": "websocket.close", "reason": "x" * 124}):

@@ -18,14 +18,16 @@ from std.reflection import reflect
 from .server import ServerConfig
 
 
-def load_settings(path: StringSpan) raises -> ServerConfig:
+def load_settings(path: StringSpan, base: ServerConfig = ServerConfig.default()) raises -> ServerConfig:
+    """`base` (the defaults, unless a program has its own to start from) with the file's
+    lines on top."""
     with open(String(path), "r") as f:
-        return parse_settings(f.read())
+        return parse_settings(f.read(), base)
 
 
-def parse_settings(text: StringSpan) raises -> ServerConfig:
-    """The defaults, with each `name = value` line of `text` on top."""
-    var config = ServerConfig.default()
+def parse_settings(text: StringSpan, base: ServerConfig = ServerConfig.default()) raises -> ServerConfig:
+    """`base` (the defaults, unless given), with each `name = value` line of `text` on top."""
+    var config = base
     var number = 0
     for raw in text.splitlines():
         number += 1

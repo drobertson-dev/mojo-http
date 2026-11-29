@@ -54,6 +54,31 @@ The defaults are what to run unless there's a reason. These are the reasons:
 | `pin_workers = false` | Other busy work shares the CPUs. | See above. |
 | `share_idle_core = false` | The first two of the server's CPUs have other work that an idle server's workers shouldn't crowd. | See above. |
 | `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
+| `max_upload` (256 MiB), `max_upload_memory` (8 MiB) | Forms with files (`mojo_http.api`) larger than that, or a machine that should hold less for a client it hasn't authenticated yet. | The first bounds a multipart body, mostly on disk; the second is how much of one body is in memory before the route's dependencies have run. |
+| `ws_max_message` (1 MiB), `ws_message_timeout_ms` (30 s) | WebSocket messages larger than that (documents, images, a model's context), or large ones over slow links. | A connection may hold a message of that size while it arrives; the timeout is from a message's first byte to its last. |
+
+### Long-lived connections
+
+A service that keeps connections open for minutes (a WebSocket session, a
+response streamed as it is computed) needs none of these raised to stay
+connected: a WebSocket may idle between messages for as long as it likes,
+and a streamed response has no deadline of the server's. The settings
+that do end a connection are about a peer that has stopped moving:
+
+| Setting | Default | It ends |
+|---|---|---|
+| `idle_timeout_ms` | 5 s | a keep-alive connection with no request on it |
+| `request_timeout_ms` | 10 s | a request whose head (and, for a synchronous handler, body) is still arriving |
+| `body_idle_timeout_ms` | 10 s | an async handler's body read with no bytes arriving |
+| `body_deadline_ms` | off | an async handler's body not complete this long after its head |
+| `write_timeout_ms` | 10 s | a response, or a WebSocket message, a client isn't reading |
+| `ws_message_timeout_ms` | 30 s | a WebSocket message not whole this long after its first byte |
+
+Raise `write_timeout_ms` for clients that read in bursts, and
+`ws_message_timeout_ms` with `ws_max_message` for large messages. A
+graceful stop gives requests in progress ten seconds
+([below](#stopping)); `HttpServer.shutdown(grace_ms)` takes another
+figure.
 
 ## Stopping
 

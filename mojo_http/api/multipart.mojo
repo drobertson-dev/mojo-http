@@ -17,9 +17,16 @@ if not), and one with a `filename` is a file. Text parts are kept in
 memory, up to 1 MiB; file parts too, up to _SPOOL_SIZE, then in a
 temporary file, as Starlette's SpooledTemporaryFile (`_spool_file`: a
 random name, created exclusively, mode 0600). At most 1000 files
-and 1000 fields; the body is bounded by `Api.max_upload` (10 MiB unless
-the application says otherwise), which is thereby what one request can
-make the server hold before any dependency has seen it."""
+and 1000 fields.
+
+Two limits of the server's own, both settings (`ServerConfig`): the body
+is at most `max_upload` bytes (256 MiB; an `Api`'s own `max_upload`
+instead, if set), and at most `max_upload_memory` of it is in memory
+(8 MiB of its files, and as much again of its other fields, as Go's
+`ParseMultipartForm` counts them). A file part that would take the files
+past that goes to its temporary file at once, however small; fields past
+it are refused (413). So what one request can make the server hold before
+any dependency has seen it is that, and the rest is on disk."""
 
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
@@ -208,13 +215,20 @@ struct _Spool(Movable):
     var current: _Stored
     var total: Int
     var limit: Int
+    var memory: Int
+    """The most bytes of the body's files kept in memory, and of its other
+    fields (`ServerConfig.max_upload_memory`)."""
+    var file_memory: Int
+    """Bytes of file parts in memory now (a part gone to its file has none)."""
+    var text_memory: Int
+    """Bytes of the other fields, all of which are in memory."""
     var file_count: Int
     var fields: Int
     var error: Int
     var problem: String
     """Starlette's words for why the form is refused (FastAPI's 400)."""
 
-    def __init__(out self, boundary: Span[UInt8, _], limit: Int):
+    def __init__(out self, boundary: Span[UInt8, _], limit: Int, memory: Int = 8 * 1024 * 1024):
         self.delim = List[UInt8]("--".as_bytes())
         for b in boundary:
             self.delim.append(b)
@@ -232,6 +246,9 @@ struct _Spool(Movable):
         self.current = _Stored()
         self.total = 0
         self.limit = limit
+        self.memory = memory
+        self.file_memory = 0
+        self.text_memory = 0
         self.file_count = 0
         self.fields = 0
         self.error = 0
@@ -241,6 +258,12 @@ struct _Spool(Movable):
         if self.error == 0:
             self.error = ERR_FORM
             self.problem = String(problem)
+
+    def too_large(mut self):
+        """More than the server takes (413), where `fail` is a form FastAPI
+        refuses (400)."""
+        if self.error == 0:
+            self.error = ERR_TOO_LARGE
 
 def _spool_at(addr: Int) -> Pointer[_Spool, MutUntrackedOrigin]:
     return Pointer[_Spool, MutUntrackedOrigin](unsafe_from_address=addr)
@@ -290,9 +313,15 @@ def _open_spool[R: AnyType](req: Request) -> Int:
         if not lower.startswith("multipart/form-data"):
             return 0
         var boundary = _option(ct, "boundary")
+        var config = req.server_config()
+        # The Api's own limit, if it has set one; else the server's setting.
         var limit = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(req.param("*upload").unsafe_ptr()))[]
+        if limit <= 0:
+            limit = config.max_upload
         var p = unsafe_alloc[_Spool](1)
-        p.unsafe_write(_Spool(Span(boundary.value()) if boundary else Span[UInt8, ImmUntrackedOrigin](), limit))
+        p.unsafe_write(
+            _Spool(Span(boundary.value()) if boundary else Span[UInt8, ImmUntrackedOrigin](), limit, config.max_upload_memory)
+        )
         if not boundary:
             p[].fail("Missing boundary in multipart.")
         return Int(p)
@@ -348,19 +377,26 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
         if len(sp.text) + n > _MAX_PART:
             sp.fail(String("Part exceeded maximum size of ", _MAX_PART // 1024, "KB."))
             return
+        if sp.text_memory + n > sp.memory:
+            sp.too_large()  # fields have nowhere to go but memory
+            return
+        sp.text_memory += n
         for k in range(start, end):
             sp.text.append(b[k])
         return
     sp.current.size += n
-    if sp.current.path.byte_length() == 0 and len(sp.current.data) + n <= _SPOOL_SIZE:
+    if sp.current.path.byte_length() == 0 and len(sp.current.data) + n <= _SPOOL_SIZE and sp.file_memory + n <= sp.memory:
+        sp.file_memory += n
         for k in range(start, end):
             sp.current.data.append(b[k])
         return
     if sp.current.path.byte_length() == 0:
-        # Past the spool size: to a temporary file, with what it held.
+        # Past the spool size, or the body's files have all the memory they
+        # may: to a temporary file, with what it held.
         sp.current.path = _spool_file()
         with open(sp.current.path, "a") as f:
             f.write_bytes(Span(sp.current.data))
+        sp.file_memory -= len(sp.current.data)
         sp.current.data = List[UInt8]()
     with open(sp.current.path, "a") as f:
         f.write_bytes(Span(b)[start:end])
@@ -587,8 +623,9 @@ def _spool_end(mut sp: _Spool):
 @no_inline
 def _spool_step(spool: Int, req: Request, n: Int) -> Int:
     """After a read of `n`: 1 to read on, else the body's outcome (0, or
-    ERR_TOO_LARGE past `Api.max_upload`, ERR_FORM past a part's limits, or
-    the read's error). Without a spool, `n` is `read_body`'s outcome."""
+    ERR_TOO_LARGE past the upload limit or past its fields' memory,
+    ERR_FORM past a part's limits, or the read's error). Without a spool,
+    `n` is `read_body`'s outcome."""
     if spool == 0:
         return n
     if n < 0:

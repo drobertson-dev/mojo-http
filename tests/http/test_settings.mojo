@@ -29,6 +29,28 @@ def test_lines_set_their_fields_and_only_those() raises:
     assert_true(c.h2)
 
 
+def test_what_long_lived_connections_and_uploads_need_is_in_the_file() raises:
+    # A service that holds WebSockets open, takes large messages and large
+    # uploads changes these without a rebuild.
+    var c = parse_settings(
+        "ws_max_message = 67_108_864\n"
+        "ws_message_timeout_ms = 600_000\n"
+        "write_timeout_ms = 120_000\n"
+        "idle_timeout_ms = 300_000\n"
+        "body_idle_timeout_ms = 60_000\n"
+        "max_upload = 1_073_741_824\n"
+        "max_upload_memory = 33_554_432\n"
+    )
+    assert_equal(c.ws_max_message, 64 * 1024 * 1024)
+    assert_equal(c.ws_message_timeout_ms, 600_000)
+    assert_equal(c.write_timeout_ms, 120_000)
+    assert_equal(c.idle_timeout_ms, 300_000)
+    assert_equal(c.body_idle_timeout_ms, 60_000)
+    assert_equal(c.max_upload, 1 << 30)
+    assert_equal(c.max_upload_memory, 32 * 1024 * 1024)
+    assert_equal(c.max_body, ServerConfig.default().max_body)
+
+
 def test_a_mistake_says_which_line() raises:
     with assert_raises(contains="line 2"):
         _ = parse_settings("max_body = 1\nmax_bdy = 2\n")

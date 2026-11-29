@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Settings for long-lived connections and large messages.** The
+  settings file already takes every field of `ServerConfig`, the
+  timeouts and `ws_max_message` among them; `docs/DEPLOYING.md` now says
+  which of them end a connection and when, and which a service that
+  holds WebSockets open or streams long responses should raise. The
+  ASGI server takes the same file, `mojo-http main:app --config
+  mojo-http.toml`, with its own options on top, and `--ws-max-size
+  BYTES` for the largest WebSocket message. **Under the ASGI server
+  that is now 16 MiB by default, as in uvicorn, where it was 1 MiB.**
+  `load_settings` and `parse_settings` take the configuration to start
+  from, for a program with defaults of its own, and
+  `Request.server_config()` gives a handler its server's settings.
+
 - **Security: a repeated key in a JSON body costs no more than the body.**
   When a key came again, the errors its first value had left were removed
   one at a time from the middle of the list, each removal moving every
@@ -34,17 +47,22 @@
   or counts on every error of a very large body being listed, must
   allow for both.** Answers within those bounds are unchanged.
 
-- **Security: a multipart body may be 10 MiB unless the application
-  says more.** A multipart body is received, and kept, before the
-  route's dependencies run, and the server's `max_body` does not bound
-  it: `Api.max_upload` does, and it started at 1 GiB. A client that the
-  route's authentication would have refused could make the server hold
-  a gibibyte per request, all of it in memory when sent as 1000 parts
-  of 1 MiB (measured: 210 MB sent without a token, 215 MB held), for as
-  long as it kept sending a byte every ten seconds. `max_upload` now
-  starts at 10 MiB. **An application that takes larger uploads must set
-  `api.max_upload`**; what it is set to is what any client, known or
-  not, can make the server hold.
+- **Security: a multipart body is mostly on disk, and its size is a
+  setting.** A multipart body is received, and kept, before the route's
+  dependencies run, and the server's `max_body` does not bound it:
+  `Api.max_upload` did, at 1 GiB, and as much as all of it could be in
+  memory when sent as a thousand parts of 1 MiB. A client the route's
+  authentication would have refused could make the server hold a
+  gibibyte per request, for as long as it kept sending a byte every ten
+  seconds. Now at most `max_upload_memory` of one body's files is in
+  memory (8 MiB), and as much again of its other fields: a file that
+  would take the files past it goes to its temporary file at once, and
+  fields past it are a 413. The body itself may be `max_upload` bytes,
+  256 MiB. Both are fields of `ServerConfig`, so a settings file sets
+  them (`max_upload = 1_073_741_824`); `Api.max_upload` now starts at 0,
+  "the server's", and an Api that sets it keeps its own limit. **An
+  application that takes uploads over 256 MiB, or forms with more than
+  8 MiB of text fields, must raise the setting.**
 
 - **Security: an error whose text starts like an `HTTPException`'s and
   is not one is an ordinary error.** An HTTPException travels as its

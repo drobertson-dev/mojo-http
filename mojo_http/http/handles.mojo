@@ -103,6 +103,7 @@ from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 from .server import (
     ConnPtr,
     FIELD_SLOTS,
+    ServerConfig,
     conn_borrow_response,
     fresh_response,
     Streamer,
@@ -440,6 +441,14 @@ struct Request(TrivialRegisterPassable):
         handlers; a synchronous one always has its body."""
         var a = self._c()
         return a == 0 or _conn(a)[].body_done or not _conn(a)[].body_streamed
+
+    def server_config(self) -> ServerConfig:
+        """The settings of the server the request came to (`ServerConfig`: its limits
+        and timeouts); the defaults once the request is over."""
+        var a = self._c()
+        if a == 0:
+            return ServerConfig.default()
+        return _ctx(_conn(a)[].ctx)[].config
 
     def peer_ip(self) -> UInt32:
         """The IPv4 address (host order) of the client's end of the TCP

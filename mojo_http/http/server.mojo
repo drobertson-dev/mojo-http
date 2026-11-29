@@ -295,6 +295,17 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     off if those two CPUs have other work the server shouldn't crowd, or if a sudden flood
     after quiet matters more than the quiet (the workers spread as it arrives, and that
     moment shows in the flood's first latencies)."""
+    var max_upload: Int
+    """Largest multipart body (a form with files) a route of `mojo_http.api` takes, bytes:
+    256 MiB. Beyond: 413. Such a body is streamed, so `max_body` doesn't bound it; this
+    does, and `max_upload_memory` bounds how much of it is in memory. An `Api` whose own
+    `max_upload` is set uses that instead."""
+    var max_upload_memory: Int
+    """How much of one multipart body is kept in memory, bytes: 8 MiB of its files, and as
+    much again of its other fields. A file part that would take the files past it goes to a
+    temporary file at once, however small; fields past it are refused (413). The body is
+    received before the route's dependencies run, so this is what any client can make the
+    server hold for a request, whoever it is."""
 
     @staticmethod
     def default() -> Self:
@@ -319,6 +330,8 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             True,
             True,
             True,
+            256 * 1024 * 1024,
+            8 * 1024 * 1024,
         )
 
     @staticmethod

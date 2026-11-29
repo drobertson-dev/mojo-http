@@ -579,7 +579,7 @@ def websockets(r, srv, caps):
         r.check("websocket.send_after_return", returned == "returned" and outcomes == ["OSError"]
                 and got == [(1, b"echo %d" % k) for k in range(4)], f"{returned} {outcomes} {got}")
     # A subprotocol not offered, a sec-websocket-protocol field, a message
-    # past 1 MiB, a send with neither text nor bytes, close code 1005, a
+    # past 16 MiB, a send with neither text nor bytes, close code 1005, a
     # 124-byte reason: each raises ValueError.
     with r.guard("websocket.misuse_raises"):
         c = ws("/ws/errors")

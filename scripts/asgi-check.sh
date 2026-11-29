@@ -229,10 +229,19 @@ run "api_check.py --suite cors --exact (CORSMiddleware)" fastapi-cors "" fastapi
 # one process killed once it serves (the supervisor must replace it).
 launched "launcher (FastAPI)" launch-fastapi $((PORT + 4)) "" fastapi_app:app tests/api -- \
     tests/api/api_check.py "http://127.0.0.1:$((PORT + 4))" --exact
-# With --max-body one byte past the 1 MiB default: a body streamed to it
-# passes only if the option reached the processes.
-launched "launcher, 2 processes (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 --max-body 1048577 -- \
+# With a settings file whose body limit is one byte past the 1 MiB default:
+# a body streamed to it passes only if the file reached the processes. Its
+# WebSocket limit is 1 KiB, which the checks' messages pass only if the
+# option on the command line came on top of the file.
+launched "launcher, 2 processes, --config (raw ASGI)" launch-processes $((PORT + 8)) "" asgi_app:app tests/asgi --workers 2 \
+    --config tests/asgi/settings.toml --ws-max-size 16777216 -- \
     tests/asgi/asgi_check.py "http://127.0.0.1:$((PORT + 8))" --processes 2 --max-body 1048577
+# A settings file with a mistake, and one that isn't there: no server.
+printf 'max_body = 4096\nmax_bdy = 1\n' >"$LOGS/asgi-bad-settings.toml"
+refused "launcher: a settings file with a mistake" launch-bad-settings "" "settings, line 2" asgi_app:app tests/asgi \
+    --config "$LOGS/asgi-bad-settings.toml"
+refused "launcher: no settings file there" launch-no-settings "" "no settings file at" asgi_app:app tests/asgi \
+    --config "$LOGS/asgi-no-such-settings.toml"
 launched "launcher: the venv's interpreter" launch-env $((PORT + 5)) "" asgi_app:app tests/asgi -- \
     tests/asgi/launch_check.py "http://127.0.0.1:$((PORT + 5))" "$VENV/bin/python"
 refused "launcher: an app that doesn't import" launch-missing "" "a server process exited with status 1" nosuch:app tests/asgi --workers 2

@@ -45,7 +45,10 @@ CHECKER BASE_URL [--json PATH] [checker options]
 
 Checker options:
 - **`asgi_check.py`:**
-  - `--max-body N` (default 1 MiB): the server's body limit.
+  - `--max-body N` (default 1 MiB): the server's body limit. The
+    launcher's two-process run takes it from `settings.toml` here
+    (`--config`), whose WebSocket limit of 1 KiB the run's
+    `--ws-max-size` must replace for the WebSocket cases to pass.
   - `--processes N`: server processes sharing the port. With two or
     more, the cases that read the fixture's state from a later
     connection, which may reach another process, are not_run.

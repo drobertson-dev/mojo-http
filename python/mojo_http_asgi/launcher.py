@@ -73,6 +73,15 @@ def parser():
         "uvicorn has no such limit: raise it for large uploads",
     )
     p.add_argument(
+        "--ws-max-size", type=int, metavar="BYTES",
+        help="the largest WebSocket message, received or sent (default: 16777216, as uvicorn's option of that name)",
+    )
+    p.add_argument(
+        "--config", metavar="FILE",
+        help="a settings file for the server's other limits and timeouts, a line each "
+        "(ws_message_timeout_ms = 600000); the options given here come on top of it",
+    )
+    p.add_argument(
         "--ws-per-message-deflate", action=argparse.BooleanOptionalAction, default=False,
         help="accept a WebSocket client's permessage-deflate offer, as uvicorn's option of that name "
         "(default: off; uvicorn's is on)",
@@ -244,6 +253,14 @@ def main(argv=None):
         if args.max_body <= 0:
             sys.exit("mojo-http: --max-body takes a positive number of bytes")
         command += ["--max-body", str(args.max_body)]
+    if args.ws_max_size is not None:
+        if args.ws_max_size <= 0:
+            sys.exit("mojo-http: --ws-max-size takes a positive number of bytes")
+        command += ["--ws-max-size", str(args.ws_max_size)]
+    if args.config:
+        if not os.path.isfile(args.config):
+            sys.exit(f"mojo-http: no settings file at {args.config}")
+        command += ["--config", os.path.abspath(args.config)]
     if args.ws_per_message_deflate:
         command.append("--ws-per-message-deflate")
     if not args.proxy_headers:

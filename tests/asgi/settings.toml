@@ -1,0 +1,7 @@
+# The ASGI checks' settings file (scripts/asgi-check.sh): `--config` must
+# reach every server process, and an option on the command line must come
+# on top of it. The body limit is one byte past the 1 MiB default; the
+# WebSocket limit is one the checks could not pass with, which
+# `--ws-max-size` then replaces.
+max_body = 1_048_577
+ws_max_message = 1024

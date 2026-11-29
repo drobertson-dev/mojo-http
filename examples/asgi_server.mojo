@@ -16,7 +16,10 @@
 # --ssl-certfile and --ssl-keyfile (HTTPS), --no-http2, --root-path,
 # --no-proxy-headers, --forwarded-allow-ips LIST, --access-log,
 # --loop auto|asyncio|uvloop, --max-body BYTES (1 MiB by default),
-# --ws-per-message-deflate (ServerConfig.ws_deflate).
+# --ws-per-message-deflate (ServerConfig.ws_deflate), --ws-max-size BYTES
+# (16 MiB by default, as uvicorn's), --config FILE (a settings file for
+# every other limit and timeout of ServerConfig: docs/DEPLOYING.md; the
+# options here come on top of it, wherever it stands among them).
 #
 # Without the launcher, the application's packages must be importable by
 # the CPython the program loads (the Pixi environment's, or the one
@@ -27,8 +30,9 @@ from std.sys import argv, exit, stderr
 
 from mojo_http.asgi import serve_asgi
 from mojo_http.http import ServerConfig
+from mojo_http.http.settings import load_settings
 
-comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES] [--ws-per-message-deflate]"
+comptime USAGE = "usage: asgi_server MODULE:APP [PORT] [WORKERS] [APP_DIR] [PROCESSES] [--host HOST] [--port PORT] [--workers N] [--app-dir DIR] [--processes N] [--loops N] [--inline 0|1] [--require-free-threaded] [--ssl-certfile FILE --ssl-keyfile FILE] [--no-http2] [--root-path PATH] [--no-proxy-headers] [--forwarded-allow-ips LIST] [--access-log] [--loop auto|asyncio|uvloop] [--max-body BYTES] [--ws-per-message-deflate] [--ws-max-size BYTES] [--config FILE]"
 
 
 def serve() raises:
@@ -44,6 +48,11 @@ def serve() raises:
     var inline = 1 if env_inline == "1" else (0 if env_inline == "0" else -1)
     var require = False
     var config = ServerConfig.default()
+    config.ws_max_message = 16 * 1024 * 1024  # uvicorn's --ws-max-size
+    # A settings file first, wherever it stands: the options say otherwise.
+    for k in range(1, len(args) - 1):
+        if String(args[k]) == "--config":
+            config = load_settings(String(args[k + 1]), config)
     var certfile = String()
     var keyfile = String()
     var root_path = String()
@@ -105,6 +114,12 @@ def serve() raises:
             config.max_body = Int(value)
             if config.max_body <= 0:
                 raise Error("--max-body takes a positive number of bytes")
+        elif arg == "--ws-max-size":
+            config.ws_max_message = Int(value)
+            if config.ws_max_message <= 0:
+                raise Error("--ws-max-size takes a positive number of bytes")
+        elif arg == "--config":
+            pass  # read before the options
         else:
             raise Error("unknown option " + arg + "\n" + USAGE)
     if len(positional) == 0:
