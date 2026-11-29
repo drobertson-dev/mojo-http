@@ -63,7 +63,7 @@ handlers with a `GrpcStream`:
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
-from mojo_http.compress.gzip import Gzip
+from mojo_http.compress.gzip import Gunzip
 from mojo_http.compress.inflate import INFLATE_OK, INFLATE_TOO_LARGE, Inflater
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import code_message
@@ -388,7 +388,7 @@ def _decode(encoding: Int, src: Int, n: Int, mut out: ByteBuf, limit: Int = MAX_
     `limit`, INTERNAL if it doesn't decode."""
     out.clear()
     if encoding == _GZIP:
-        var g = Gzip()
+        var g = Gunzip()  # not `Gzip()`: its encoder's tables cost 50 us a message to make
         var err = g.decompress(src, n, out, limit)
         if err == INFLATE_TOO_LARGE:
             return GRPC_RESOURCE_EXHAUSTED

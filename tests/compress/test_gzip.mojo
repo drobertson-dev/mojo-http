@@ -3,7 +3,8 @@
 # overlapping copy); deflate round-tripped at several levels over inputs
 # that exercise each block kind, with one encoder reused across bodies;
 # gzip's framing, and the refusals (a bad CRC, truncation, trailing
-# bytes, the output limit).
+# bytes, the output limit), from `Gzip` and from the decoder alone
+# (`Gunzip`).
 
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -14,6 +15,7 @@ from mojo_http.compress import (
     INFLATE_TRUNCATED,
     Crc32,
     Deflater,
+    Gunzip,
     Gzip,
     Inflater,
 )
@@ -439,6 +441,65 @@ def test_gzip_stream_of_pieces() raises:
     var back = ByteBuf(64)
     assert_equal(gunzip(g, raw, back, 1 << 24), INFLATE_OK)
     assert_true(same(contents(back), whole))
+
+
+def gunzip_alone(mut g: Gunzip, data: List[UInt8], mut out: ByteBuf, limit: Int, cut: Int = 0) -> Int:
+    return g.decompress(Int(data.unsafe_ptr()), len(data) - cut, out, limit)
+
+
+def test_the_decoder_alone_decodes_and_refuses_as_gzip_does() raises:
+    """`Gunzip` (no encoder) over what `Gzip` coded: one decoder for several
+    members, a member with a name and a comment, and each refusal."""
+    var g = Gzip(6)
+    var d = Gunzip()
+    var inputs = List[List[UInt8]]()
+    inputs.append(json_like(25))
+    inputs.append(bytes_of(""))
+    inputs.append(words(70_000, 4))  # several blocks
+    inputs.append(lcg_bytes(3000, 2))  # stored
+    inputs.append(bytes_of("x"))
+    var raw = List[UInt8]()
+    for k in range(len(inputs)):
+        var packed = ByteBuf(64)
+        g.compress(Int(inputs[k].unsafe_ptr()), len(inputs[k]), packed)
+        raw = contents(packed)
+        var out = ByteBuf(64)
+        assert_equal(gunzip_alone(d, raw, out, 1 << 20), INFLATE_OK, String(k))
+        assert_true(same(contents(out), inputs[k]), String(k))
+        var by_gzip = ByteBuf(64)
+        assert_equal(gunzip(g, raw, by_gzip, 1 << 20), INFLATE_OK, String(k))
+        assert_true(same(contents(by_gzip), inputs[k]), String(k))
+    # "hello\n" as zlib codes it, in a member with a name ("a") and a
+    # comment ("b"): FNAME and FCOMMENT.
+    var named = hex_bytes("1f8b081800000000000361006200cb48cdc9c9e7020020303a3606000000")
+    var out0 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, named, out0, 1 << 20), INFLATE_OK)
+    assert_true(same(contents(out0), bytes_of("hello\n")))
+    # `raw` is "x". A flipped CRC byte.
+    var bad = raw.copy()
+    bad[len(bad) - 6] ^= 1
+    var out2 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, bad, out2, 1 << 20), INFLATE_MALFORMED)
+    # Cut short, and with a byte after the member.
+    var out3 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, raw, out3, 1 << 20, cut=3), INFLATE_TRUNCATED)
+    var longer = raw.copy()
+    longer.append(0)
+    var out4 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, longer, out4, 1 << 20), INFLATE_MALFORMED)
+    # Not gzip; and the output limit.
+    var other = raw.copy()
+    other[1] = 0x8C
+    var out5 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, other, out5, 1 << 20), INFLATE_MALFORMED)
+    var packed = ByteBuf(64)
+    g.compress(Int(inputs[0].unsafe_ptr()), len(inputs[0]), packed)
+    var out6 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, contents(packed), out6, 100), INFLATE_TOO_LARGE)
+    # And it decodes the next one all the same.
+    var out7 = ByteBuf(64)
+    assert_equal(gunzip_alone(d, contents(packed), out7, 1 << 20), INFLATE_OK)
+    assert_true(same(contents(out7), inputs[0]))
 
 
 def test_inflate_refuses_malformed() raises:

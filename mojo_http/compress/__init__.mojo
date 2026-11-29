@@ -4,5 +4,5 @@ planned."""
 
 from .crc32 import Crc32
 from .deflate import Deflater
-from .gzip import Gzip
+from .gzip import Gunzip, Gzip
 from .inflate import INFLATE_MALFORMED, INFLATE_OK, INFLATE_TOO_LARGE, INFLATE_TRUNCATED, Inflater

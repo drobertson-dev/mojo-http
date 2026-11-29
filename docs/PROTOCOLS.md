@@ -519,7 +519,13 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
   however many, up to `ws_max_message` (1 MiB by default). A message must
   arrive whole within `ws_message_timeout_ms` (30 s by default) of its first
   byte; control frames don't extend that, and an idle WebSocket may wait
-  indefinitely. Pings are answered, and pongs dropped.
+  indefinitely. The room a message over 16 KiB took is given back when
+  the handler asks for the next, so an idle WebSocket doesn't hold its
+  largest message. Pings are answered, and pongs dropped. Over HTTP/1.1 a
+  ping that arrives while 16 KiB of output waits for the client to read
+  it is not answered (RFC 6455, 5.5.3: a pong need only answer the latest
+  ping), so a client that sends pings without reading the pongs can't
+  pile them up; the next ping after it reads is answered.
 - **Sending:** one frame per message. A send over `ws_max_message`, or a
   ping over 125 bytes, is refused with nothing sent. Handlers can also send
   pings.
@@ -612,8 +618,9 @@ nothing different: messages arrive decoded and are coded as they're sent.
   sync flush whose 00 00 FF FF is dropped (7.2.1). A message that coding
   doesn't make smaller goes as it is, with RSV1 clear. Control frames are
   never compressed.
-- **Cost.** A WebSocket whose client keeps its window holds 64 KiB for it,
-  and a buffer as large as the largest compressed payload it received.
+- **Cost.** A WebSocket whose client keeps its window holds 64 KiB for it.
+  The room for a compressed payload goes back once it is decoded, if it
+  is over 16 KiB (as a message's does when the handler asks for the next).
   Each worker has one coder and decoder, made with its first compressed
   response or message.
 

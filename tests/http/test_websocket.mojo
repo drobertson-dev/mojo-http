@@ -12,6 +12,7 @@ from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.websocket import (
     DeflateOffer,
     _unmask,
+    _ws,
     accept_value,
     base64,
     close_code_ok,
@@ -19,6 +20,7 @@ from mojo_http.http.websocket import (
     has_token,
     sha1,
 )
+from mojo_http.http.server import _conn, _live
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns
 
@@ -351,6 +353,86 @@ def test_echo_and_close() raises:
         assert_equal(Int(r[1][i]), Int(want[i]), String("byte ", i))
 
 
+comptime PING_FRAME = 131  # a masked ping of 125 bytes
+comptime PINGS_PER_WRITE = 8192  # about a mebibyte
+comptime PING_WRITES = 32
+
+
+__async def ping_flood(port: Int, chunk: Int, tail: Int, tail_len: Int) -> List[UInt8]:
+    """The handshake and PING_WRITES chunks of pings, written without
+    reading anything; then `tail`, and everything the server sent."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return List[UInt8]()
+    var hs = String(HANDSHAKE)
+    _ = __await c.stream.write_all(Int(hs.unsafe_ptr()), hs.byte_length())
+    for _ in range(PING_WRITES):
+        if not (__await c.stream.write_all(chunk, PINGS_PER_WRITE * PING_FRAME)).ok():
+            c.stream.close()
+            return List[UInt8]()
+    _ = __await c.stream.write_all(tail, tail_len)
+    var buf = alloc_buf()
+    var deadline = now_ns() + 20_000_000_000
+    while True:
+        var w = buf_room(buf, 65536)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return take_bytes(buf)
+        buf_commit(buf, r.n)
+
+
+def test_pings_unread_are_not_all_answered() raises:
+    # A client that pings and doesn't read: once its socket is full, the
+    # pongs would wait in the server, as many bytes as it cared to send.
+    # Those go unanswered (RFC 6455, 5.5.3: a pong need only answer the
+    # latest ping), so what comes back is what the two sockets held, far
+    # less than was sent; and the message after the pings is still echoed.
+    var server = start()
+    var chunk = List[UInt8](capacity=PINGS_PER_WRITE * PING_FRAME)
+    for _ in range(PINGS_PER_WRITE):
+        chunk.append(0x89)
+        chunk.append(0xFD)  # masked, 125 bytes
+        for _ in range(4):
+            chunk.append(0)  # a mask of zeros
+        for _ in range(125):
+            chunk.append(0x70)
+    # A masked "Hello" and a masked close with 1000 (as test_echo_and_close).
+    var tail = bytes_of([0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58, 0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
+    var rt = Runtime()
+    var raw = rt.block_on(ping_flood(server.port(), Int(chunk.unsafe_ptr()), Int(tail.unsafe_ptr()), len(tail)))
+    _ = chunk^
+    _ = tail^
+    server.stop()
+    _ = server.join()
+    var at = end_of_head(raw)
+    assert_true(at > 0, "no 101")
+    var pongs = 0
+    var echoed = False
+    var closed = False
+    while at + 2 <= len(raw):
+        var op = Int(raw[at])
+        var n = Int(raw[at + 1])
+        assert_true(n < 126, String("a frame of length code ", n))
+        if op == 0x8A:
+            pongs += 1
+            assert_equal(n, 125)
+        elif op == 0x81:
+            assert_equal(n, 5)
+            assert_false(closed)
+            echoed = True
+        else:
+            assert_equal(op, 0x88)
+            closed = True
+        at += 2 + n
+    assert_equal(at, len(raw))
+    assert_true(echoed, "the message after the pings wasn't echoed")
+    assert_true(closed, "no close")
+    var pings = PINGS_PER_WRITE * PING_WRITES
+    assert_true(pongs > 0, "no ping was answered")
+    assert_true(pongs < pings // 2, String(pongs, " pongs for ", pings, " pings nobody read the answers to"))
+
+
 def test_send_takes_a_temporary() raises:
     var server = start()
     var close = bytes_of([0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
@@ -506,6 +588,89 @@ def test_permessage_deflate_session() raises:
     assert_equal(len(tail), 4)
     assert_equal(Int(tail[0]), 0x88)
     assert_equal((Int(tail[2]) << 8) | Int(tail[3]), 1002)
+
+
+@no_inline
+def note_held(h: Int, g: Int, cell: Int):
+    """Append to the List[Int] at `cell`: the message's length, and how much
+    room its buffer and the compressed payload's have."""
+    var a = _live(h, g)
+    if a == 0:
+        return
+    var w = _ws(_conn(a))
+    ref out = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=cell)[]
+    out.append(w[].msg.readable())
+    out.append(w[].msg.cap)
+    out.append(w[].zin.cap)
+
+
+__async def held(req: Request, res: Response) -> Int:
+    """Reads to the end, noting with each message what the WebSocket holds
+    (`note_held`, to the list at the query's address)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    var cell = 0
+    for b in req.query().as_bytes()[5:]:  # cell=ADDR
+        cell = cell * 10 + Int(b) - 48
+    while True:
+        if __await ws.receive() < 0:
+            return 0
+        note_held(ws._h, ws._g, cell)
+
+
+comptime LARGE = 20000  # more than a WebSocket keeps room for between messages
+comptime KEPT = 16 * 1024
+
+
+def test_a_large_message_s_buffers_go_back() raises:
+    # Four messages of 20,000 bytes, 5, 20,000 and 5, the first two
+    # compressed. The room a large one took (and its compressed payload's)
+    # isn't still held when the next one is there: an idle WebSocket would
+    # hold its largest message for as long as it stayed.
+    var frames = List[UInt8]()
+    # Compressed: one stored block of LARGE bytes, then the 00 that the
+    # sync flush leaves (RFC 7692, 7.2.1). 20,006 bytes of payload.
+    frames.extend(bytes_of([0xC2, 0xFE, (LARGE + 6) >> 8, (LARGE + 6) & 0xFF, 0, 0, 0, 0]))
+    frames.extend(bytes_of([0x00, LARGE & 0xFF, LARGE >> 8, (LARGE ^ 0xFFFF) & 0xFF, (LARGE ^ 0xFFFF) >> 8]))
+    for _ in range(LARGE):
+        frames.append(0x61)
+    frames.append(0x00)
+    # RFC 7692's compressed "Hello" (7.2.3.1).
+    frames.extend(bytes_of([0xC1, 0x87, 0, 0, 0, 0, 0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]))
+    # As they are: LARGE bytes of binary, and "Hello".
+    frames.extend(bytes_of([0x82, 0xFE, LARGE >> 8, LARGE & 0xFF, 0, 0, 0, 0]))
+    for _ in range(LARGE):
+        frames.append(0x61)
+    frames.extend(bytes_of([0x81, 0x85, 0, 0, 0, 0, 0x48, 0x65, 0x6C, 0x6C, 0x6F]))
+    frames.extend(bytes_of([0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12]))
+    var seen = List[Int]()
+    var r = Router()
+    r.get[held]("/held")
+    var config = ServerConfig.default()
+    config.ws_deflate = True
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1, config=config)
+    var head = String(HANDSHAKE).replace("GET /ws ", String("GET /held?cell=", Int(Pointer(to=seen)), " "))
+    head = String(head[byte = : head.byte_length() - 2]) + OFFER
+    var req = List[UInt8]()
+    for b in head.as_bytes():
+        req.append(b)
+    req.extend(frames.copy())
+    var rt = Runtime()
+    var raw = rt.block_on(exchange(server.port(), Int(req.unsafe_ptr()), len(req)))
+    _ = req^
+    server.stop()
+    _ = server.join()
+    assert_true(end_of_head(raw) > 0, "no 101")
+    assert_equal(len(seen), 12, "four messages")
+    var lengths = [LARGE, 5, LARGE, 5]
+    for i in range(4):
+        assert_equal(seen[3 * i], lengths[i], String("message ", i, "'s length"))
+        # The compressed payload has been decoded: its room is not needed.
+        assert_true(seen[3 * i + 2] <= KEPT, String("with message ", i, ", ", seen[3 * i + 2], " bytes held for a compressed payload"))
+    assert_true(seen[1] >= LARGE and seen[7] >= LARGE)
+    assert_true(seen[4] <= KEPT, String(seen[4], " bytes held for a message of 5 after a compressed one of ", LARGE))
+    assert_true(seen[10] <= KEPT, String(seen[10], " bytes held for a message of 5 after one of ", LARGE))
 
 
 def main() raises:

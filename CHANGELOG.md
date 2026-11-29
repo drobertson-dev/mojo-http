@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+- **Security: a WebSocket's pongs don't queue behind output the client
+  isn't reading.** Over HTTP/1.1 a pong was queued for every ping,
+  whatever was already waiting to be written, and nothing timed the
+  queue out: a client that sent pings and never read had the server
+  hold as many bytes as it sent (262 MB sent, 331 MB resident, still
+  there a minute later). A ping that arrives while 16 KiB of output
+  waits for the client is now not answered (RFC 6455, 5.5.3: a pong
+  need only answer the latest ping); the next ping after the client
+  reads is. HTTP/2 and HTTP/3 are as before: the stream's window holds
+  the pings back. **A client that relies on a pong for every ping must
+  read what it is sent.**
+
+- **Security: the WebSocket client checks a message's length without
+  overflow.** The limit was checked as what was joined plus the frame's
+  length, and a frame may declare 2^63 - 1 bytes: after a first
+  fragment of one byte the sum wrapped, the frame was taken, and the
+  client joined whatever the server went on to send (512 MB into a
+  client whose `max_message` was 16 MiB). The same reached the reverse
+  proxy's WebSocket relay from an upstream. The length is now compared
+  with the room left, and such a frame closes with 1009
+  (`ERR_TOO_LARGE`).
+
+- **Security: a WebSocket gives back the buffers of a large message.**
+  The buffer a message was joined or decompressed into, and the one
+  for a compressed payload, were cleared and kept for as long as the
+  connection stayed, and a WebSocket may idle indefinitely: with
+  `ws_deflate`, 1,041 bytes sent once pinned 1 MiB on a connection
+  (500 connections, 520 kB sent in all, 526 MB resident). A message
+  buffer over 16 KiB is now freed when the handler asks for the next
+  message, and a compressed payload's once it is decoded. Smaller
+  ones are kept as before.
+
+- **Security: the WebSocket client drops input it has parsed.** What
+  it had parsed was dropped from its input only when a read ended on a
+  frame's boundary. A server whose writes each ended inside the next
+  frame's header (one byte is enough) made the client keep every byte
+  it had received, though each message was within `max_message`: 23 MB
+  of 1,000-byte messages added 44 MB to the client. Parsed input is
+  now dropped whenever more arrives, and the few bytes of a cut header
+  are moved down.
+
+- **Security: gRPC decodes a gzip message without building an
+  encoder.** Each gzip-coded message was decoded by a whole gzip coder
+  made for it, encoder included, whose tables are 400 KiB to allocate
+  and fill: 50 us of CPU for a message of 27 bytes, so about 540 kB a
+  second of small messages on one stream took a worker. A message is
+  now decoded by a decoder alone (`Gunzip`, new in
+  `mojo_http.compress`): 3 us.
+
 - **Security: a bounded repetition in a `pattern=` doesn't cost its bound
   for every character.** `x{1,N}` was compiled as N optional copies
   chained through each other's skips, so a thread that had finished one

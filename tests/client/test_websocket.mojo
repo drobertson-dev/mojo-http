@@ -4,8 +4,12 @@
 # answered and this client's own; the server closing with a code and a
 # reason, and this client closing; a subprotocol chosen from those
 # offered; a route that isn't a WebSocket and a port nothing listens on;
-# one task sending while another receives; and the same over TLS.
+# one task sending while another receives; and the same over TLS. Then the
+# frame parser on its own (`_parse` over a record that has no connection),
+# and a server that is a task on a listener writing bytes as the test
+# chooses, for what a server of this project never sends.
 
+from std.memory.alloc import unsafe_alloc
 from std.os import abort
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
@@ -13,7 +17,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request
-from mojo_http.client.websocket import ClientWebSocket, connect_websocket
+from mojo_http.client.websocket import _P_ENDED, _P_MESSAGE, _P_MORE, _Ws, _parse, ClientWebSocket, connect_websocket
 from mojo_http.http import (
     AsyncMiddleware,
     HttpServer,
@@ -24,7 +28,9 @@ from mojo_http.http import (
     Router,
     WithMiddleware,
 )
-from mojo_http.http.websocket import WS_BINARY, WS_TEXT
+from mojo_http.http.handles import ERR_TOO_LARGE
+from mojo_http.http.websocket import WS_BINARY, WS_TEXT, accept_value
+from mojo_http.net import TcpListener, TcpStream
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 
@@ -368,6 +374,225 @@ def test_nothing_listening() raises:
     _ = rt.block_on(nobody(port, Int(Pointer(to=out))))
     assert_equal(len(out), 1)
     assert_true(out[0].startswith("failed: can't connect to 127.0.0.1"), out[0])
+
+
+# -------------------------------------------------------- the parser alone
+
+comptime WsPtr = Pointer[_Ws, MutUntrackedOrigin]
+
+
+@no_inline
+def parser(max_message: Int) -> WsPtr:
+    """A record with no connection, for `_parse`: `arrive` is its input."""
+    var mem = unsafe_alloc[_Ws](1)
+    mem.unsafe_write(_Ws(max_message))
+    return WsPtr(unsafe_from_address=Int(mem))
+
+
+@no_inline
+def arrive(w: WsPtr, bytes: List[Int]):
+    for i in range(len(bytes)):
+        w[].rx.append(UInt8(bytes[i]))
+
+
+@no_inline
+def parser_done(w: WsPtr):
+    w.unsafe_deinit_pointee()
+    w.unsafe_free()
+
+
+def test_the_message_limit_holds_for_any_frame_length() raises:
+    # The limit is 16 bytes. Ten, then six more, is a message.
+    var w = parser(16)
+    arrive(w, [0x02, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert_equal(_parse(w), _P_MORE)
+    arrive(w, [0x80, 6, 10, 11, 12, 13, 14, 15])
+    assert_equal(_parse(w), _P_MESSAGE)
+    assert_equal(len(w[].message), 16)
+    # Ten, then seven more, is refused at the second frame's header.
+    arrive(w, [0x02, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x80, 7])
+    assert_equal(_parse(w), _P_ENDED)
+    assert_equal(w[].end_code, 1009)
+    assert_equal(w[].result, ERR_TOO_LARGE)
+    parser_done(w)
+    # And so is the longest length a frame can declare, 2^63 - 1, after
+    # one byte: added to what is joined it would wrap to less than nothing.
+    w = parser(16)
+    arrive(w, [0x02, 1, 0x41, 0x80, 127, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    var p = _parse(w)
+    var left = w[].frame_left
+    var code = w[].end_code
+    var result = w[].result
+    parser_done(w)
+    assert_equal(p, _P_ENDED, String("a frame of ", left, " bytes was begun"))
+    assert_equal(code, 1009)
+    assert_equal(result, ERR_TOO_LARGE)
+    # As the first frame of a message it is refused as well.
+    w = parser(16)
+    arrive(w, [0x82, 127, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    p = _parse(w)
+    code = w[].end_code
+    parser_done(w)
+    assert_equal(p, _P_ENDED)
+    assert_equal(code, 1009)
+
+
+# ------------------------------------------- a server that picks its writes
+
+comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
+comptime PAYLOAD = 1000
+comptime MESSAGES = 200
+
+
+@no_inline
+def listen_any() -> TcpListener:
+    try:
+        return TcpListener.bind("127.0.0.1", 0)
+    except:
+        return TcpListener(0, 0)
+
+
+@no_inline
+def switching(buf: Bytes, n: Int) -> String:
+    """The 101 for the handshake in `buf` (empty until its head is whole)."""
+    var head = String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=buf, length=n)))
+    if not head.endswith("\r\n\r\n"):
+        return String()
+    var at = head.lower().find("sec-websocket-key: ")
+    if at < 0:
+        return String()
+    var rest = String(head[byte = at + 19 :])
+    var key = String(rest[byte = : rest.find("\r\n")])
+    return String(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+        accept_value(key),
+        "\r\n\r\n",
+    )
+
+
+@no_inline
+def cut_write(buf: Bytes, k: Int) -> Int:
+    """The server's `k`th write, and its length: what is left of a binary
+    message of PAYLOAD bytes (all of it, for the first), and the first byte
+    of the frame after it. That frame is the next message, or after the
+    last a close, whose other three bytes are the write after that."""
+    var n = 0
+    if k == MESSAGES:
+        buf[unsafe_offset=0] = 0x02
+        buf[unsafe_offset=1] = 0x03
+        buf[unsafe_offset=2] = 0xE8  # 1000
+        return 3
+    if k == 0:
+        buf[unsafe_offset=0] = 0x82
+        n = 1
+    buf[unsafe_offset=n] = 126
+    buf[unsafe_offset=n + 1] = UInt8(PAYLOAD >> 8)
+    buf[unsafe_offset=n + 2] = UInt8(PAYLOAD & 0xFF)
+    n += 3
+    for i in range(PAYLOAD):
+        buf[unsafe_offset=n + i] = UInt8((k + i) & 0xFF)
+    n += PAYLOAD
+    buf[unsafe_offset=n] = 0x82 if k + 1 < MESSAGES else 0x88
+    return n + 1
+
+
+__async def cuts_headers(l: TcpListener) -> Int:
+    """Accepts one WebSocket and sends MESSAGES messages, each write ending
+    one byte into the next frame's header, and each after the client has
+    answered the one before with a message of one byte (seven bytes), so
+    that a write is what a read finds. Then a close. The writes made."""
+    var a = __await l.accept()
+    if not a.ok():
+        return -1
+    var s = a.stream
+    var buf = unsafe_alloc[UInt8](4096)
+    var deadline = now_ns() + 10_000_000_000
+    var n = 0
+    var answer = String()
+    while answer.byte_length() == 0:
+        var r = __await s.read_until(Int(buf) + n, 4096 - n, deadline)
+        if not r.ok() or r.n == 0:
+            s.close()
+            buf.unsafe_free()
+            return -2
+        n += r.n
+        answer = switching(buf, n)
+    _ = __await s.write_all(Int(answer.unsafe_ptr()), answer.byte_length())
+    _ = answer^
+    var k = 0
+    while k <= MESSAGES:
+        var w = __await s.write_all(Int(buf), cut_write(buf, k))
+        if not w.ok():
+            break
+        k += 1
+        var back = 0
+        while back < 7:
+            var r = __await s.read_until(Int(buf), 4096, deadline)
+            if not r.ok() or r.n == 0:
+                back = -1
+                break
+            back += r.n
+        if back < 0:
+            break
+    s.close()
+    buf.unsafe_free()
+    return k
+
+
+@no_inline
+def note_input(dest: Int, ws: ClientWebSocket, k: Int):
+    """Into the List[Int] at `dest`: the message counted at [0] if it is
+    the `k`th, and at [1] the most input the socket has held."""
+    ref out = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)[]
+    var m = ws.message_bytes()
+    if len(m) == PAYLOAD and Int(m[0]) == k & 0xFF and Int(m[PAYLOAD - 1]) == (k + PAYLOAD - 1) & 0xFF:
+        out[0] += 1
+    out[1] = max(out[1], len(WsPtr(unsafe_from_address=ws._state)[].rx))
+
+
+@no_inline
+def note_end(dest: Int, ws: ClientWebSocket, kind: Int):
+    ref out = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)[]
+    out[2] = kind
+    out[3] = ws.close_code()
+
+
+__async def reads_cut_headers(dest: Int) -> Int:
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var server = spawn(cuts_headers(l))
+    var client = make_client()
+    var request = make(String("ws://127.0.0.1:", l.local_port(), "/"))
+    var o = __await connect_websocket(client, request)
+    var ws = connected(o^, 0)
+    var k = 0
+    while k < MESSAGES:
+        if __await ws.receive(now_ns() + 5_000_000_000) != WS_BINARY:
+            break
+        note_input(dest, ws, k)
+        if __await ws.send_text("a") != 0:
+            break
+        k += 1
+    note_end(dest, ws, __await ws.receive(now_ns() + 5_000_000_000))
+    _ = __await ws.send_text("a")  # (refused: it is closed; the server's last read ends)
+    var writes = __await server^.join()
+    l.close()
+    return writes
+
+
+def test_input_that_was_parsed_is_not_kept() raises:
+    # Every read ends one byte into a frame's header. What was parsed
+    # before that byte is dropped all the same: kept, the socket's input
+    # would be every byte the server had sent, whatever the message limit.
+    var seen = List[Int](length=4, fill=0)
+    var rt = Runtime()
+    var writes = rt.block_on(reads_cut_headers(Int(Pointer(to=seen))))
+    assert_equal(writes, MESSAGES + 1)
+    assert_equal(seen[0], MESSAGES, "messages as they were sent")
+    assert_equal(seen[2], ERR_CLOSED)
+    assert_equal(seen[3], 1000)
+    assert_true(seen[1] <= 2 * (PAYLOAD + 5), String(seen[1], " bytes of input held after ", MESSAGES * (PAYLOAD + 4), " received"))
 
 
 def main() raises:

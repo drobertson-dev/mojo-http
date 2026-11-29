@@ -438,7 +438,9 @@ def _parse(w: _WsPtr) -> Int:
             w[].in_message = True
             w[].msg_op = op
             w[].building.clear()
-        if len(w[].building) + n > w[].max_message:
+        # Not `len + n > max`: n is the server's, up to 2^63 - 1, and the sum
+        # wraps negative from one byte joined.
+        if n > w[].max_message - len(w[].building):
             return _fail(w, 1009, ERR_TOO_LARGE)
         w[].rx_at += head
         w[].in_frame = True
@@ -484,6 +486,15 @@ def _advance(w: _WsPtr, first: Int) -> Int:
         if s == _S_PIECE:
             if w[].rx_at == len(w[].rx):
                 w[].rx.clear()
+                w[].rx_at = 0
+            elif w[].rx_at > 0:
+                # What is left is a frame's header or a control frame cut by
+                # the read (under 140 bytes): moved down, so that what was
+                # parsed isn't kept for as long as reads end inside a header.
+                var left = len(w[].rx) - w[].rx_at
+                for i in range(left):
+                    w[].rx[i] = w[].rx[w[].rx_at + i]
+                w[].rx.shrink(left)
                 w[].rx_at = 0
             w[].rx.extend(
                 Span[UInt8, ImmUntrackedOrigin](

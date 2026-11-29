@@ -1,5 +1,6 @@
 """gzip (RFC 1952): a deflate stream between a 10-byte header and the
-CRC-32 and length of what it holds."""
+CRC-32 and length of what it holds. `Gzip` codes and decodes; `Gunzip` is
+the decoder alone, for code that only reads and makes its own."""
 
 from mojo_http.http.buffer import ByteBuf
 
@@ -79,42 +80,63 @@ struct Gzip(Movable):
         `limit` bytes: INFLATE_OK, or an INFLATE_ error (a bad header, a
         CRC or length that doesn't match). Bytes after the member are
         refused."""
-        if n < 18:
+        return gunzip(self.inflater, self.crc, src, n, out, limit)
+
+
+def gunzip(mut inflater: Inflater, crc_table: Crc32, src: Int, n: Int, mut out: ByteBuf, limit: Int) -> Int:
+    """`Gzip.decompress` over a decoder and a CRC table of the caller's."""
+    if n < 18:
+        return INFLATE_TRUNCATED
+    if byte_at(src) != 0x1F or byte_at(src + 1) != 0x8B or byte_at(src + 2) != 8:
+        return INFLATE_MALFORMED
+    var flags = byte_at(src + 3)
+    if flags & 0xE0 != 0:
+        return INFLATE_MALFORMED  # reserved flags
+    var pos = 10
+    if flags & _FEXTRA != 0:
+        if pos + 2 > n:
             return INFLATE_TRUNCATED
-        if byte_at(src) != 0x1F or byte_at(src + 1) != 0x8B or byte_at(src + 2) != 8:
-            return INFLATE_MALFORMED
-        var flags = byte_at(src + 3)
-        if flags & 0xE0 != 0:
-            return INFLATE_MALFORMED  # reserved flags
-        var pos = 10
-        if flags & _FEXTRA != 0:
-            if pos + 2 > n:
-                return INFLATE_TRUNCATED
-            pos += 2 + (byte_at(src + pos) | (byte_at(src + pos + 1) << 8))
-        if flags & _FNAME != 0:
-            while pos < n and byte_at(src + pos) != 0:
-                pos += 1
+        pos += 2 + (byte_at(src + pos) | (byte_at(src + pos + 1) << 8))
+    if flags & _FNAME != 0:
+        while pos < n and byte_at(src + pos) != 0:
             pos += 1
-        if flags & _FCOMMENT != 0:
-            while pos < n and byte_at(src + pos) != 0:
-                pos += 1
+        pos += 1
+    if flags & _FCOMMENT != 0:
+        while pos < n and byte_at(src + pos) != 0:
             pos += 1
-        if flags & _FHCRC != 0:
-            pos += 2
-        if pos > n:
-            return INFLATE_TRUNCATED
-        var base = out.readable()
-        var used = 0
-        var err = self.inflater.inflate(src + pos, n - pos, out, limit, used)
-        if err != INFLATE_OK:
-            return err
-        pos += used
-        if pos + 8 > n:
-            return INFLATE_TRUNCATED
-        if pos + 8 != n:
-            return INFLATE_MALFORMED
-        var size = out.readable() - base
-        var crc = self.crc.update(0, out.read_ptr() + base, size)
-        if _read32(src + pos) != crc or _read32(src + pos + 4) != UInt32(size & 0xFFFFFFFF):
-            return INFLATE_MALFORMED
-        return INFLATE_OK
+        pos += 1
+    if flags & _FHCRC != 0:
+        pos += 2
+    if pos > n:
+        return INFLATE_TRUNCATED
+    var base = out.readable()
+    var used = 0
+    var err = inflater.inflate(src + pos, n - pos, out, limit, used)
+    if err != INFLATE_OK:
+        return err
+    pos += used
+    if pos + 8 > n:
+        return INFLATE_TRUNCATED
+    if pos + 8 != n:
+        return INFLATE_MALFORMED
+    var size = out.readable() - base
+    var crc = crc_table.update(0, out.read_ptr() + base, size)
+    if _read32(src + pos) != crc or _read32(src + pos + 4) != UInt32(size & 0xFFFFFFFF):
+        return INFLATE_MALFORMED
+    return INFLATE_OK
+
+
+struct Gunzip(Movable):
+    """A gzip decoder alone: an `Inflater` and the CRC table, without `Gzip`'s
+    encoder (whose match tables are 400 KiB to make and clear). For code that
+    decodes with no worker's coder at hand."""
+
+    var inflater: Inflater
+    var crc: Crc32
+
+    def __init__(out self):
+        self.inflater = Inflater()
+        self.crc = Crc32()
+
+    def decompress(mut self, src: Int, n: Int, mut out: ByteBuf, limit: Int) -> Int:
+        return gunzip(self.inflater, self.crc, src, n, out, limit)

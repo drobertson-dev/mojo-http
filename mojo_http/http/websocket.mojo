@@ -29,11 +29,16 @@ An async handler turns its request into a WebSocket. Any async route can
   the server drains, `accept` sets a 503 and returns ERR_CLOSED.
 - **Receiving.** `receive` returns WS_TEXT or WS_BINARY with the whole
   message in `message_bytes()` (text is valid UTF-8; `message()`), valid
-  until the next `receive`. Fragments are joined, however many, up to
-  `ServerConfig.ws_max_message`. A message must arrive
-  whole within `ws_message_timeout_ms` of its first byte (control frames
-  don't extend it); between messages a WebSocket may idle indefinitely.
-  Pings are answered and pongs dropped. Otherwise a negative status:
+  until the next `receive` (which gives back the room of one over 16 KiB:
+  an idle WebSocket doesn't hold its largest message). Fragments are
+  joined, however many, up to `ServerConfig.ws_max_message`. A message
+  must arrive whole within `ws_message_timeout_ms` of its first byte
+  (control frames don't extend it); between messages a WebSocket may idle
+  indefinitely.
+  Pings are answered and pongs dropped; over HTTP/1.1 a ping that arrives
+  while 16 KiB of output waits for the client to read it goes unanswered
+  (RFC 6455, 5.5.3), so pongs nobody reads can't pile up. Otherwise a
+  negative status:
   - ERR_CLOSED: the peer closed (`close_code()`, `close_reason()`; 1006 if
     the connection ended without a close frame), the server is draining
     (it sent 1001), or the connection failed;
@@ -959,11 +964,22 @@ def _unmask(p: Int, n: Int, mask: Int, phase: Int):
         i += 1
 
 
+comptime _PONG_MAX = 16 * 1024
+"""Over HTTP/1.1, pings go unanswered while this much output waits for the
+peer to read."""
+
+
 def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
     """A control frame was read whole: 0, or ERR_CLOSED for a close."""
     var op = w[].f_op
     if op == _OP_PING:
-        if not discard and not w[].close_sent:
+        # Over HTTP/1.1 a pong is queued only while little is waiting to go
+        # out. A peer that sends pings and doesn't read fills the socket, and
+        # then every pong would stay here, byte for byte what it sent, for as
+        # long as it kept the connection. RFC 6455 5.5.3 lets a pong answer
+        # only the latest ping; one that isn't read is owed nothing. (Over
+        # HTTP/2 and HTTP/3 the stream's window holds the pings back instead.)
+        if not discard and not w[].close_sent and (_tunnel(c) or c[].stream_out.readable() < _PONG_MAX):
             _frame(c, _OP_PONG, w[].ctl.read_ptr(), w[].ctl.readable())
         return 0
     if op == _OP_PONG:
@@ -994,6 +1010,9 @@ def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
 
 
 comptime _REFILL_MIN = 512
+comptime _KEEP_MAX = 16 * 1024
+"""A message buffer larger than this is freed once its message is done with,
+not kept for the next."""
 
 
 @always_inline
@@ -1176,7 +1195,10 @@ def _inflate(c: ConnPtr, w: _WsPtr) -> Int:
         dict_len = min(w[].window.readable(), _WINDOW)
         dict = w[].window.read_ptr() + w[].window.readable() - dict_len
     var err = ws_inflate(c, w[].zin.read_ptr(), n + 4, w[].msg, w[].max_message, dict, dict_len)
-    w[].zin.clear()
+    if w[].zin.cap > _KEEP_MAX:
+        w[].zin = ByteBuf(0)
+    else:
+        w[].zin.clear()
     if err == INFLATE_TOO_LARGE:
         return 1009
     if err != INFLATE_OK:
@@ -1330,7 +1352,14 @@ def _receive_step(h: Int, g: Int, resumed: Bool) -> Int:
         if c[].read_busy:
             return ERR_BUSY
         if w[].opcode == 0 and not w[].in_frame:
-            w[].msg.clear()  # the last message (not a message half joined)
+            # The last message (not a message half joined). A large one's room
+            # goes back too: kept, a WebSocket that idles after one message at
+            # the limit would hold the limit for as long as it stayed, and a
+            # compressed one takes a thousandth of that to send.
+            if w[].msg.cap > _KEEP_MAX:
+                w[].msg = ByteBuf(0)
+            else:
+                w[].msg.clear()
     var r = _receive(c, w, h, g)
     c[].read_busy = r == IO_PENDING
     if r < 0 and r != IO_PENDING and r != ERR_BUSY and r != ERR_CANCELLED:
