@@ -17,6 +17,7 @@ from mojo_http.tls.messages import (
     ALERT_MISSING_EXTENSION,
     ALERT_NO_APPLICATION_PROTOCOL,
     ALERT_PROTOCOL_VERSION,
+    ExtensionTypes,
     NEED_HELLO_RETRY,
     OFFER_AES_128_GCM,
     OFFER_AES_256_GCM,
@@ -705,6 +706,25 @@ def test_hello_retry_request_bytes() raises:
     var got = bytes_in(out)
     assert_equal(hex_at(got, 0, len(got)), want)
     _ = sid^
+
+
+def test_an_extension_type_is_first_once() raises:
+    # What every "each extension at most once" check asks, of the server's
+    # hello parser and of the client's CertificateRequest and ticket ones.
+    var seen = ExtensionTypes()
+    for kind in range(65536):
+        assert_true(seen.first(kind), String(kind))
+    for kind in range(65536):
+        assert_false(seen.first(kind), String(kind))
+    var few = ExtensionTypes()
+    assert_true(few.first(0))
+    assert_true(few.first(64))
+    assert_true(few.first(65535))
+    assert_false(few.first(0))
+    assert_true(few.first(63))
+    assert_true(few.first(1))
+    assert_false(few.first(64))
+    assert_false(few.first(65535))
 
 
 def main() raises:

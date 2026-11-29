@@ -25,6 +25,12 @@
   hand the clients an empty host through a URL, but `H2Origin` and
   `tls_client_new` take one as given. It is refused where the check is
   made.
+- **Security: the TLS client checks a message's extensions for repeats
+  in one pass.** A CertificateRequest, which arrives before the server
+  has proved who it is, or a NewSessionTicket could carry thousands of
+  extensions, each compared with all those before it: tens of
+  milliseconds of a worker for one 64 KiB message. They are noted a bit
+  each, as the server already did for a ClientHello.
 
 ## 0.0.5 (2026-11-28)
 

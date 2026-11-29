@@ -73,6 +73,7 @@ from .messages import (
     EXT_SIGNATURE_ALGORITHMS,
     EXT_SUPPORTED_GROUPS,
     EXT_SUPPORTED_VERSIONS,
+    ExtensionTypes,
     GROUP_X25519,
     HS_CERTIFICATE,
     HS_CERTIFICATE_REQUEST,
@@ -629,14 +630,12 @@ def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
     var exts = r.sub(2)
     if not r.done():
         return _bad(t, "malformed EncryptedExtensions")
-    var seen = List[Int]()
+    var seen = ExtensionTypes()
     while exts.ok and exts.pos < exts.end:
         var kind = exts.u16()
         var e = exts.sub(2)
-        for k in seen:
-            if k == kind:
-                return _bad(t, "a repeated extension in EncryptedExtensions")
-        seen.append(kind)
+        if not seen.first(kind):
+            return _bad(t, "a repeated extension in EncryptedExtensions")
         if kind == EXT_SERVER_NAME:
             if len(t[].ip) > 0:
                 return _bad(t, "EncryptedExtensions has an extension this client didn't offer")
@@ -754,16 +753,14 @@ def _cert_request(t: _Ptr, m: Int, n: Int) -> Bool:
     var exts = r.sub(2)
     if not r.done() or context.end != context.pos:
         return _bad(t, "a malformed CertificateRequest")
-    var seen = List[Int]()
+    var seen = ExtensionTypes()
     var sigs = False
     var scheme = 0
     while exts.ok and exts.pos < exts.end:
         var kind = exts.u16()
         var e = exts.sub(2)
-        for k in seen:
-            if k == kind:
-                return _bad(t, "a repeated extension in CertificateRequest")
-        seen.append(kind)
+        if not seen.first(kind):
+            return _bad(t, "a repeated extension in CertificateRequest")
         if kind == EXT_SIGNATURE_ALGORITHMS:
             var list = e.sub(2)
             if not e.done() or (list.end - list.pos) % 2 != 0 or list.end == list.pos:
@@ -897,14 +894,12 @@ def _ticket(t: _Ptr, m: Int, n: Int) -> Bool:
     var exts = r.sub(2)
     if not r.done() or not nonce.ok or ticket.end == ticket.pos:
         return _bad(t, "a malformed NewSessionTicket")
-    var seen = List[Int]()
+    var seen = ExtensionTypes()
     while exts.ok and exts.pos < exts.end:
         var kind = exts.u16()
         var e = exts.sub(2)
-        for k in seen:
-            if k == kind:
-                return _bad(t, "a malformed NewSessionTicket")
-        seen.append(kind)
+        if not seen.first(kind):
+            return _bad(t, "a malformed NewSessionTicket")
         if not e.ok or (kind == EXT_EARLY_DATA and e.end - e.pos != 4):
             return _bad(t, "a malformed NewSessionTicket")
     if not exts.ok:

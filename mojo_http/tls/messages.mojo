@@ -160,6 +160,26 @@ struct _Reader(ImplicitlyCopyable, TrivialRegisterPassable):
         return self.ok and self.pos == self.end
 
 
+struct ExtensionTypes:
+    """The extension types met so far in one message, a bit each: whether
+    one is repeated is known as it is met, in one pass however many
+    extensions the message has."""
+
+    var bits: Array[UInt64, 1024]
+
+    def __init__(out self):
+        self.bits = Array[UInt64, 1024](fill=0)
+
+    @always_inline
+    def first(mut self, kind: Int) -> Bool:
+        """Note the type `kind` (16 bits): whether this is its first time."""
+        var bit = UInt64(1) << UInt64(kind & 63)
+        if (self.bits[(kind >> 6) & 1023] & bit) != 0:
+            return False
+        self.bits[(kind >> 6) & 1023] |= bit
+        return True
+
+
 @fieldwise_init
 struct ClientHello(ImplicitlyCopyable, TrivialRegisterPassable):
     """What the server needs from a ClientHello. Offsets are from the start
@@ -280,9 +300,7 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
     # TLS 1.3: exactly one compression method, "null".
     if comp.end - comp.pos != 1 or comp.u8() != 0:
         return ALERT_ILLEGAL_PARAMETER
-    # One bit per extension type: duplicates are found in one pass however
-    # many extensions there are.
-    var seen = Array[UInt64, 1024](fill=0)
+    var seen = ExtensionTypes()
     var groups_ext = _Reader(msg, 0, 0)
     var shares_ext = _Reader(msg, 0, 0)
     while exts.ok and exts.pos < exts.end:
@@ -290,10 +308,8 @@ def parse_client_hello(msg: Int, msg_len: Int, mut ch: ClientHello) -> Int:
         var body = exts.sub(2)
         if not body.ok:
             return ALERT_DECODE_ERROR
-        var bit = UInt64(1) << UInt64(ext_type & 63)
-        if (seen[ext_type >> 6] & bit) != 0:
+        if not seen.first(ext_type):
             return ALERT_DECODE_ERROR  # each type at most once (as BoringSSL answers)
-        seen[ext_type >> 6] |= bit
         if ext_type == EXT_PRE_SHARED_KEY and exts.pos != exts.end:
             return ALERT_ILLEGAL_PARAMETER  # must be the last extension
         if ext_type == EXT_SUPPORTED_GROUPS:
