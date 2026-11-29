@@ -273,7 +273,8 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     handshake (nor three times its bytes) out of the server. It costs a new
     client a round trip; one back with a token from its last connection
     (NEW_TOKEN) skips it. Off by default, as in nginx's `quic_retry`; a
-    worker that holds 4096 QUIC connections asks for one all the same."""
+    worker with 100 QUIC connections whose handshake is neither complete nor
+    failed asks for one all the same, until there are fewer."""
     var io_uring: Bool
     """Linux: accepted connections' reads and writes go through each
     worker's io_uring (runtime/io.mojo), batched into one system call per

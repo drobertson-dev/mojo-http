@@ -30,9 +30,14 @@ later connection from that address that presents it skips the Retry and
 the amplification limit. A Retry token that doesn't open (forged, from
 elsewhere, or older than 10 s) drops the Initial: the client won't take a
 second Retry (8.1.2 lets the server drop it rather than close). Without
-`retry`, an endpoint that holds `_RETRY_ABOVE` connections asks for a Retry
-all the same: a connection is made before a packet of it is opened, so
-datagrams from made-up addresses would otherwise open them without end.
+`retry`, an endpoint asks for a Retry all the same while `RETRY_HALF_OPEN`
+of its connections are half open (their handshake neither complete nor
+failed: `half_open`): a connection is made before a packet of it is opened,
+so datagrams from made-up addresses would otherwise open them without end.
+Connections whose handshake is complete don't count, however many: a busy
+endpoint asks nothing more of its new clients. A token of either kind is
+proof of the address, which is all a Retry establishes, so a client that
+brings one is not asked.
 """
 
 from std.collections import Dict
@@ -62,7 +67,7 @@ from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.tls.crypto import hmac, random_bytes, sha256
 
-from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, QuicConn
+from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, STATE_CLOSING, QuicConn
 from .frames import RESET_TOKEN_LEN
 from .packet import FORM_LONG, HEADER_OK, INITIAL, QUIC_V2, Header, parse_header
 from .protection import QUIC_V1, TAG_LEN, retry_tag
@@ -91,10 +96,13 @@ comptime _MAX_PER_STEP = 512
 """Datagrams read in one step before the rest wait for the next (the
 other tasks on the worker get their turn)."""
 
-comptime _RETRY_ABOVE = 4096
-"""Connections an endpoint holds before every new client is asked to prove its
-address first (a Retry), whether or not `retry` is set: datagrams with made-up
-source addresses then open no more of them."""
+comptime RETRY_HALF_OPEN = 100
+"""While an endpoint has this many connections whose handshake is neither complete
+nor failed, every new client is asked to prove its address first (a Retry), whether
+or not `retry` is set: datagrams with made-up source addresses then open no more of
+them. HAProxy's default (`tune.quic.fe.sec.retry-threshold`), counted as it
+counts: a connection leaves the count when its handshake completes, and when it
+closes, drains or times out before that."""
 
 comptime STEP_STOPPED = -1
 
@@ -175,6 +183,9 @@ struct QuicServer(Movable):
     var gso_sizes: List[Int]
     var retry: Bool
     """Validate every new client's address with a Retry first."""
+    var half_open: Int
+    """How many of `conns` have a handshake neither complete nor failed (each has
+    its `QuicConn.half_open` set): at `RETRY_HALF_OPEN`, new clients get a Retry."""
     var worker: Int
     """This endpoint's place in its SO_REUSEPORT group."""
     var routed: Bool
@@ -203,6 +214,7 @@ struct QuicServer(Movable):
         `worker`, `routed`: see the module docs; alone on its socket, the defaults."""
         self.sock = sock
         self.retry = retry
+        self.half_open = 0
         self.worker = worker
         self.routed = routed
         var key = List[UInt8](length=TOKEN_KEY_LEN, fill=0)
@@ -256,6 +268,16 @@ struct QuicServer(Movable):
     def connection_count(self) -> Int:
         return len(self.conns)
 
+    def _settle(mut self, c: ConnPtr):
+        """A connection counted half open leaves the count once its handshake is
+        complete, or has failed (the connection closing, draining or closed: an
+        error, the client's close, the idle timeout, the server stopping). Asked
+        after everything that can move a connection on (a datagram, its turn in
+        `step`) and when it is removed, so none leaves `conns` still counted."""
+        if c[].half_open and (c[].handshake_done or c[].state >= STATE_CLOSING):
+            c[].half_open = False
+            self.half_open -= 1
+
     def _lookup(self, key: Int) -> Int:
         var found = self.by_cid.get(key)
         return found.value() if found else 0
@@ -292,7 +314,7 @@ struct QuicServer(Movable):
                 kind = TOKEN_BAD_RETRY  # not the ID that Retry gave
             if kind == TOKEN_BAD_RETRY:
                 return
-            if (self.retry or len(self.conns) >= _RETRY_ABOVE) and kind != TOKEN_RETRY and kind != TOKEN_NEW:
+            if (self.retry or self.half_open >= RETRY_HALF_OPEN) and kind != TOKEN_RETRY and kind != TOKEN_NEW:
                 self._send_retry(data, h, peer, now)
                 return
             if kind != TOKEN_RETRY:
@@ -300,7 +322,10 @@ struct QuicServer(Movable):
             conn = self._accept(data, h, peer, now, kind == TOKEN_RETRY or kind == TOKEN_NEW)
             if conn == 0:
                 return
+            ConnPtr(unsafe_from_address=conn)[].half_open = True
+            self.half_open += 1
         ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, peer, now, ecn)
+        self._settle(ConnPtr(unsafe_from_address=conn))
 
     def _version_negotiation(mut self, data: Int, n: Int, peer: Int):
         """The versions we speak (RFC 9000 17.2.1), to a long header packet in one we
@@ -503,6 +528,7 @@ struct QuicServer(Movable):
                 self._flush(c, now)
             if self.stopping:
                 c[].state = STATE_CLOSED  # its close is sent: no drain when stopping
+            self._settle(c)
             if c[].is_closed():
                 self._remove(i)
                 continue
@@ -618,6 +644,9 @@ struct QuicServer(Movable):
         for k in range(len(c[].cids_gone)):
             self._forget_cid(c[].cids_gone[k].cid)
         _ = self.conns.pop(i)
+        if c[].half_open:
+            c[].half_open = False  # whatever took it away: it isn't counted on
+            self.half_open -= 1
         if c[].app_state != 0:
             self.app_free(self.app_ctx, conn)
         _free_conn(conn)

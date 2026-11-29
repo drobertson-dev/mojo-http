@@ -615,6 +615,51 @@ __async def ends(port: Int, closed: Int, plain: Int, at: Int, dest: Int) -> Int:
     return 0
 
 
+@no_inline
+def pool_at(host: StringSpan, port: Int) -> Int:
+    return h2_pool_new(H2Origin(host, port))
+
+
+def spellings() -> List[String]:
+    """127.0.0.1, and what else `getaddrinfo` reads as that."""
+    return ["127.0.0.1", "2130706433", "0x7f.1", "0X7F000001", "127.1", "0177.0.0.1", "127.0.0.01"]
+
+
+__async def numbers(port: Int, dest: Int) -> Int:
+    """A request to each spelling of this machine's address, and what
+    came of it."""
+    for host in spellings():
+        var pool = pool_at(host, port)
+        var s = get(pool, port, "/hello")
+        var c = __await H2Wait(s, H2_HEAD, in_five())
+        if c == H2_FAILED:
+            note(dest, String(host, " ", h2_code(s) == ERR_H2_CONNECT, " ", h2_message(s)))
+        else:
+            note(dest, String(host, " ", h2_status(s)))
+        h2_release(s)
+        h2_pool_close(pool)
+        h2_pool_release(pool)
+    return 0
+
+
+def test_an_origin_s_host_that_ends_in_a_number_is_an_address_or_refused() raises:
+    # What `getaddrinfo` reads as 127.0.0.1 without asking a resolver: an
+    # origin's host is held to what a URL's is, and nothing is connected.
+    var server = start()
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(numbers(server.port(), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    assert_equal(len(out), 7)
+    assert_equal(out[0], "127.0.0.1 200")
+    var i = 0
+    for host in spellings():
+        if i > 0:
+            assert_equal(out[i], String(host, " True can't connect to ", host, ": an IPv4 address is four decimal numbers, a.b.c.d"))
+        i += 1
+
+
 def closed_port() raises -> Int:
     """A port nothing listens on: a server's, once it has stopped."""
     var s = start()
@@ -1024,6 +1069,8 @@ comptime NOT_MODIFIED = 12
 """The first of the responses below that isn't a 200."""
 comptime TO_HEAD = 13
 """The one that answers a HEAD."""
+comptime TO_CONNECT = 17
+"""The one that answers a CONNECT."""
 
 
 @no_inline
@@ -1053,6 +1100,9 @@ def responses() -> List[List[UInt8]]:
     all.append(answered(head_with("content-length", "5", "content-length", "5"), "hello"))  # 14
     all.append(with_trailer("x-after", "tab\tand space"))  # 15
     all.append(answered(head_with("x-name", "Zoë"), "hello"))  # 16
+    # A CONNECT's 2xx answer: what follows is the tunnel, and a length it
+    # gives is ignored (RFC 9110 9.3.6).
+    all.append(answered(head_with("content-length", "5"), "0123456789"))  # 17
     return all^
 
 
@@ -1070,10 +1120,15 @@ def taken_how(s: Int, n: Int, acc: Int) -> String:
     return String(text, " | ", h2_code(s) == ERR_H2, " ", h2_message(s))
 
 
-__async def one_response(script: Int, at: Int, to_head: Bool, dest: Int) -> Int:
+@no_inline
+def method_for(i: Int) -> String:
+    return "HEAD" if i == TO_HEAD else ("CONNECT" if i == TO_CONNECT else "GET")
+
+
+__async def one_response(script: Int, at: Int, i: Int, dest: Int) -> Int:
     var port = start_peer(script, at)
     var pool = pool_for(port)
-    var s = get(pool, port, "/", "HEAD" if to_head else "GET")
+    var s = get(pool, port, "/", method_for(i))
     var acc = bytes_new()
     var n = __await read_whole(s, acc)
     var how = taken_how(s, n, acc)
@@ -1088,7 +1143,7 @@ __async def one_response(script: Int, at: Int, to_head: Bool, dest: Int) -> Int:
 __async def each_response(all: Int, cases: Int, at: Int, dest: Int) -> Int:
     var i = 0
     while i < cases:
-        _ = __await one_response(response_at(all, i), at + 32 * i, i == TO_HEAD, dest)
+        _ = __await one_response(response_at(all, i), at + 32 * i, i, dest)
         i += 1
     return 0
 
@@ -1118,6 +1173,7 @@ def test_malformed_responses_are_refused() raises:
     assert_equal(out[14], "0 200 5 hello 0 | False  | -1")
     assert_equal(out[15], "0 200 -1 hello 1 | False  | -1")
     assert_equal(out[16], "0 200 -1 hello 0 | False  | -1")
+    assert_equal(out[TO_CONNECT], "0 200 5 0123456789 0 | False  | -1")
     assert_equal(counts[3], 1)  # (the lists live until here)
     _ = all^
 

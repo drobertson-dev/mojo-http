@@ -46,7 +46,9 @@ RST_STREAM PROTOCOL_ERROR): a field HTTP/2 doesn't allow in its head or
 trailers (a name that isn't a lower-case token, a value with NUL, CR, LF
 or space at an end, a field of HTTP/1.1's connection), a content-length
 that isn't one number, or a body that isn't that long (RFC 9113 8.1.1,
-8.2.1, 8.2.2). So do fields after the response has ended.
+8.2.1, 8.2.2). So do fields after the response has ended. (A 2xx answer
+to a CONNECT has no body, and a length it gives is ignored: RFC 9110
+9.3.6.)
 
 **Ends.** `h2_release` lets go of a stream; one that isn't finished is
 reset (RST_STREAM CANCEL), which is how a client that leaves stops the
@@ -95,6 +97,7 @@ from mojo_http.client.link import (
     link_wait,
     link_writable,
 )
+from mojo_http.client.protocol import host_is_an_address_or_a_name
 from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.h2.frame import (
     CANCEL,
@@ -283,7 +286,11 @@ struct H2Fields(Copyable, Movable):
 
 
 struct H2Origin(Copyable, Movable):
-    """Where a pool's connections go, and how."""
+    """Where a pool's connections go, and how. `host` is a name, an IPv4
+    address as `a.b.c.d` or an IPv6 address without brackets, as a URL's
+    host is: any other host that ends in a number (`127.1`, `2130706433`,
+    `0x7f.1`) is connected nowhere, and its requests fail with
+    ERR_H2_CONNECT."""
 
     var host: String
     var port: Int
@@ -443,6 +450,10 @@ struct _Stream(Movable):
     var to_head: Bool
     """The request is a HEAD: its response has no body, whatever length
     it gives."""
+    var to_connect: Bool
+    """The request is a CONNECT: what follows a 2xx answer is the tunnel,
+    not a body, and a length the answer gives is ignored (RFC 9110
+    9.3.6)."""
     # The request's body.
     var up: List[UInt8]
     """The piece in hand."""
@@ -494,6 +505,7 @@ struct _Stream(Movable):
         self.holders = 1
         self.request = H2Fields()
         self.to_head = False
+        self.to_connect = False
         self.up = List[UInt8]()
         self.up_sent = 0
         self.up_end = False
@@ -664,7 +676,9 @@ def _conn_new(pool: Int) -> Int:
     mem.unsafe_write(_Conn(pool, p[].executor, ex[].now() + p[].origin.connect_timeout_ms * 1_000_000))
     var addr = Int(mem)
     var c = _conn(addr)
-    if link_begin(_link(c), p[].origin.host):
+    # (A host that ends in a number and isn't `a.b.c.d` gets no address,
+    # and no lookup: the connection fails as it starts.)
+    if host_is_an_address_or_a_name(p[].origin.host) and link_begin(_link(c), p[].origin.host):
         c[].state = _C_LOOKUP
     p[].conns.append(addr)
     p[].holders += 1
@@ -1140,7 +1154,7 @@ def _block_done(addr: Int, sid: Int, end_stream: Bool, blk: Int, n: Int) -> Bool
                     _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "a response with a content-length that isn't one length")
                     return True
                 s[].length = v
-        if status != 204 and status != 304 and not s[].to_head:
+        if status != 204 and status != 304 and not s[].to_head and not (s[].to_connect and status < 300):
             s[].expect = s[].length
         if end_stream and _short(s):
             _reset(addr, sa, PROTOCOL_ERROR, ERR_H2, "the response's body isn't the length it gave")
@@ -1510,6 +1524,9 @@ def _drive(addr: Int) -> Int:
         if link_has_address(_link(c)):
             return _STEP_CONNECT
         ref o = _pool(c[].pool)[].origin
+        if not host_is_an_address_or_a_name(o.host):
+            _die(addr, ERR_H2_CONNECT, String("can't connect to ", o.host, ": an IPv4 address is four decimal numbers, a.b.c.d"))
+            return _STEP_DONE
         _die(addr, ERR_H2_CONNECT, String("can't connect to ", o.host, ":", o.port))
         return _STEP_DONE
     if not c[].link.stream.is_valid():
@@ -1634,6 +1651,7 @@ def _request_new(pool: Int, fields: H2Fields) -> Int:
         return addr
     s[].request = fields.copy()
     s[].to_head = fields.get(":method") == "HEAD"
+    s[].to_connect = fields.get(":method") == "CONNECT"
     return addr
 
 

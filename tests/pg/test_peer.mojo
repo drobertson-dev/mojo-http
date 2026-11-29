@@ -8,9 +8,12 @@
 # SCRAM continuation, a second request, a password asked for in the clear
 # once SCRAM or md5 has begun, SCRAM's result before its turn).
 # Sizes: what a message may announce before the session is ready (libpq's
-# bounds) and after (by `max_result`). A transaction's results counted
+# bounds; a notice or an error after AuthenticationOk by the session's)
+# and after (by `max_result`). A transaction's results counted
 # against its statements. A row's column count against its description:
-# the one that came with it, and the one kept for a prepared statement.
+# the one that came with it, and the one kept for a prepared statement;
+# a row with no description, or with a second one. A column the result
+# doesn't have, read by the application.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -57,6 +60,10 @@ struct Script(Movable):
     statement: prepared the first time, reused after). `first` is how the
     first ended, `code` and `message` how the last did."""
     var first: Int
+    var read_past: Bool
+    """Read the result as a statement that selected two columns would."""
+    var past: String
+    """What those reads gave."""
 
     def __init__(out self):
         self.steps = List[Int]()
@@ -72,6 +79,8 @@ struct Script(Movable):
         self.max_result = 0
         self.queries = 1
         self.first = -1
+        self.read_past = False
+        self.past = String()
 
     def _step(mut self, step: Int, kind: Int, count: Int, var say: List[UInt8]):
         self.steps.append(step)
@@ -309,12 +318,24 @@ __async def peer(shared: SharedListener, at: Int) -> Int:
     return 0
 
 
+def _second_column(rows: Rows) -> String:
+    """The first row's second column through each accessor, as the
+    application that wrote `SELECT a, b` reads it."""
+    return String(
+        "null ", rows.is_null(0, 1), " text '", rows.text(0, 1), "' bytes ", len(rows.bytes(0, 1)),
+        " len ", rows.cell_len(0, 1), " int ", rows.int(0, 1), " float ", rows.float(0, 1), " bool ", rows.bool(0, 1),
+    )
+
+
 @no_inline
 def _ended(at: Int, var o: TaskOutcome[Rows]):
     var s = ScriptPtr(unsafe_from_address=at)
     if o.is_success():
         s[].code = 0
-        s[].results = len(o.take_value())
+        var rows = o.take_value()
+        s[].results = len(rows)
+        if s[].read_past:
+            s[].past = _second_column(rows)
     else:
         s[].code = o.error.code
         s[].message = o.error.message.copy()
@@ -588,6 +609,78 @@ def test_a_message_before_the_session_is_ready_is_at_most_30000_bytes() raises:
     assert_equal(parameter.message, TOO_LARGE)
 
 
+def test_a_long_notice_after_authentication_is_read() raises:
+    # A server's warning as the login ends (a role's setting it can't
+    # apply, say) is as long as the server makes it: 200,000 bytes here,
+    # between AuthenticationOk and ReadyForQuery, and the query runs.
+    var notice = String("SWARNING\x00C22023\x00M", String("w") * 200000, "\x00\x00")
+    var s = Script()
+    s.hear_startup()
+    s.say(auth(0))
+    s.say(message("N", notice))
+    s.say(message("Z", "I"))
+    s.hear("S")
+    s.say(described(1))
+    s.say(row(_cells(1)))
+    s.say(complete("SELECT 1"))
+    s.say(message("Z", "I"))
+    play(s)
+    assert_equal(s.message, "")
+    assert_equal(s.code, 0)
+    assert_equal(s.results, 1)
+    # An error there keeps its text.
+    var fatal = Script()
+    fatal.hear_startup()
+    fatal.say(auth(0))
+    fatal.say(message("E", String("SFATAL\x00C53300\x00M", String("e") * 40000, "\x00\x00")))
+    fatal.hear("p")
+    play(fatal)
+    assert_equal(fatal.code, ERR_PG)
+    assert_equal(fatal.message.byte_length(), 6 + 40000)
+    assert_equal(_start(fatal.message), "53300 eeee")
+    # Before AuthenticationOk the same notice is refused, as it was...
+    var early = Script()
+    early.hear_startup()
+    early.say(message("N", notice))
+    early.say(login())
+    early.hear("S")
+    play(early)
+    assert_equal(early.message, TOO_LARGE)
+    assert_equal(early.code, ERR_PG_PROTOCOL)
+    # ...and after it, what isn't a notice or an error is still short:
+    # 30,000 bytes of a parameter, and not one more.
+    var name = String("p") * (30000 - 4 - 2)
+    var most = Script()
+    most.hear_startup()
+    most.say(auth(0))
+    most.say(message("S", String(name, "\x00\x00")))
+    most.say(message("Z", "I"))
+    most.hear("S")
+    most.say(described(1))
+    most.say(row(_cells(1)))
+    most.say(complete("SELECT 1"))
+    most.say(message("Z", "I"))
+    play(most)
+    assert_equal(most.message, "")
+    assert_equal(most.results, 1)
+    var over = Script()
+    over.hear_startup()
+    over.say(auth(0))
+    over.say(message("S", String(name, "p\x00\x00")))
+    over.say(message("Z", "I"))
+    over.hear("S")
+    play(over)
+    assert_equal(over.message, TOO_LARGE)
+    # An authentication request stays at 2,000 whenever it comes.
+    var again = Script()
+    again.hear_startup()
+    again.say(auth(0))
+    again.say(announced("R", 2001))
+    again.hear("p")
+    play(again)
+    assert_equal(again.message, TOO_LARGE)
+
+
 def test_a_message_goes_by_max_result_once_the_session_is_ready() raises:
     # A megabyte past the limit on a result is the most a message may be.
     var s = Script()
@@ -715,6 +808,116 @@ def test_a_transaction_s_rows_go_by_each_statement_s_description() raises:
     play(s)
     assert_equal(s.message, BAD_ROW)
     assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def _result(var answer: List[UInt8]) -> Script:
+    """A query answered with `answer`, then ReadyForQuery."""
+    var s = Script()
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    s.say(answer^)
+    s.say(message("Z", "I"))
+    return s^
+
+
+def _then(var a: List[UInt8], b: List[UInt8]) -> List[UInt8]:
+    a.extend(Span(b))
+    return a^
+
+
+def test_a_row_comes_after_its_one_description() raises:
+    # No description at all, then a row.
+    var none = message("1")
+    none = _then(none^, message("2"))
+    none = _then(none^, row(_cells(1)))
+    none = _then(none^, complete("SELECT 1"))
+    var undescribed = _result(none^)
+    play(undescribed)
+    assert_equal(undescribed.message, BAD_ROW)
+    assert_equal(undescribed.code, ERR_PG_PROTOCOL)
+    # NoData, which says the statement returns no rows, then a row.
+    var nodata = message("1")
+    nodata = _then(nodata^, message("n"))
+    nodata = _then(nodata^, message("2"))
+    nodata = _then(nodata^, row(_cells(1)))
+    nodata = _then(nodata^, complete("SELECT 1"))
+    var after_nodata = _result(nodata^)
+    play(after_nodata)
+    assert_equal(after_nodata.message, BAD_ROW)
+    assert_equal(after_nodata.code, ERR_PG_PROTOCOL)
+    # Two columns described, then one, then a row of one.
+    var twice = described(2)
+    twice = _then(twice^, described(1))
+    twice = _then(twice^, row(_cells(1)))
+    twice = _then(twice^, complete("SELECT 1"))
+    var replaced = _result(twice^)
+    play(replaced)
+    assert_equal(replaced.message, BAD_ROW)
+    assert_equal(replaced.code, ERR_PG_PROTOCOL)
+    # A row of two, then a description of one and a row of one.
+    var mid = described(2)
+    mid = _then(mid^, row(_cells(2)))
+    mid = _then(mid^, described(1))
+    mid = _then(mid^, row(_cells(1)))
+    mid = _then(mid^, complete("SELECT 2"))
+    var changed = _result(mid^)
+    play(changed)
+    assert_equal(changed.message, BAD_ROW)
+    # A description that counts more columns than it has room for.
+    var claims = message("1")
+    var at = begin(claims, 84)  # 'T'
+    put_i16(claims, 32767)
+    finish(claims, at)
+    claims = _then(claims^, message("2"))
+    claims = _then(claims^, complete("SELECT 0"))
+    var counted = _result(claims^)
+    play(counted)
+    assert_equal(counted.message, BAD_ROW)
+
+
+comptime NOT_THERE = "null True text '' bytes 0 len 0 int 0 float 0.0 bool False"
+
+
+def test_a_column_the_result_doesnt_have_reads_as_null() raises:
+    # The application selected two columns and reads the second. What the
+    # server describes and sends agree with each other, and have fewer.
+    # (Before the accessors checked, each of these ended the process: an
+    # index past the cells' end.)
+    var there = _answer(2, 2)
+    there.read_past = True
+    play(there)
+    assert_equal(there.past, "null False text 'v1' bytes 2 len 2 int 0 float 0.0 bool False")
+    var one = _answer(1, 1)
+    one.read_past = True
+    play(one)
+    assert_equal(one.message, "")
+    assert_equal(one.results, 1)
+    assert_equal(one.past, NOT_THERE)
+    var zero = _answer(0, 0)
+    zero.read_past = True
+    play(zero)
+    assert_equal(zero.results, 1)
+    assert_equal(zero.past, NOT_THERE)
+    # Two rows of one column: the first row's second column is not the
+    # second row's first.
+    var two = described(1)
+    two = _then(two^, row(_cells(1)))
+    two = _then(two^, row(_cells(1)))
+    two = _then(two^, complete("SELECT 2"))
+    var rows = _result(two^)
+    rows.read_past = True
+    play(rows)
+    assert_equal(rows.results, 2)
+    assert_equal(rows.past, NOT_THERE)
+    # And no rows at all.
+    var empty = described(2)
+    empty = _then(empty^, complete("SELECT 0"))
+    var nothing = _result(empty^)
+    nothing.read_past = True
+    play(nothing)
+    assert_equal(nothing.results, 0)
+    assert_equal(nothing.past, NOT_THERE)
 
 
 def main() raises:

@@ -56,8 +56,9 @@ connection (ERR_PG_PROTOCOL).
 
 A message's size goes by the connection's state. Before ReadyForQuery,
 libpq's bounds: an authentication request or a protocol negotiation is at
-most 2000 bytes, anything else 30000 (its length's four bytes counted).
-After, `max_result` and 1 MiB. One that announces more is refused when
+most 2000 bytes, anything else 30000 (its length's four bytes counted);
+once AuthenticationOk has come, a notice or an error may be what a
+message may be after. After, `max_result` and 1 MiB. One that announces more is refused when
 its length is read (ERR_PG_PROTOCOL), as is a transaction answered with
 more results than it has statements.
 
@@ -959,9 +960,10 @@ comptime _MAX_AUTH_MESSAGE = 2000 - 4
 ReadyForQuery: libpq's bound (2000 with the length's own four bytes)."""
 comptime _MAX_STARTUP_MESSAGE = 30000 - 4
 """Anything else before ReadyForQuery (an error, a parameter, a notice):
-nothing a server says there is long, and nothing about it is
-authenticated yet. libpq's bound on an error there, and on a short
-message anywhere."""
+libpq's bound on an error before authentication is over, and on a short
+message anywhere. Once AuthenticationOk has come, a notice or an error
+goes by the session's own limit, as libpq takes them: a server's warning
+about a role's setting, or a pooler's error, may be long."""
 comptime _MESSAGE_SLACK = 1 << 20
 """What a message may be past `max_result` (a row's framing, a
 description, an error's text)."""
@@ -988,6 +990,8 @@ struct _Conn(Movable):
     var task: RawTask
     var scram: Optional[Scram]
     var scram_done: Bool
+    var auth_ok: Bool
+    """AuthenticationOk has come."""
     var auth_step: Int
     """How far authentication has gone: 0 nothing asked yet, 1 a password
     sent (cleartext or md5), 2 SCRAM's first message sent, 3 its final
@@ -1029,6 +1033,7 @@ struct _Conn(Movable):
         self.task = RawTask(0, 0)
         self.scram = None
         self.scram_done = False
+        self.auth_ok = False
         self.auth_step = 0
         self.pid = 0
         self.secret = 0
@@ -1505,7 +1510,7 @@ def _process(addr: Int) -> Bool:
         var n = 0
         _ = message_header(p, c[].link.in_end - c[].link.in_start, t, n)
         var most = _MAX_STARTUP_MESSAGE
-        if c[].state == _C_READY:
+        if c[].state == _C_READY or (c[].auth_ok and (t == MSG_NOTICE or t == MSG_ERROR)):
             most = min(_MAX_MESSAGE, _worker(c[].worker)[].config.max_result + _MESSAGE_SLACK)
         elif t == MSG_AUTH or t == MSG_NEGOTIATE_VERSION:
             most = _MAX_AUTH_MESSAGE
@@ -1544,6 +1549,7 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             if c[].scram and not c[].scram_done:
                 _die(addr, ERR_PG_AUTH, "the server skipped the end of the SCRAM exchange")
                 return False
+            c[].auth_ok = True
             return True
         if kind == AUTH_CLEARTEXT or kind == AUTH_MD5 or kind == AUTH_SASL:
             if c[].auth_step != 0:
@@ -1673,9 +1679,13 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             if q[].rows.size() + n > q[].max_result:
                 q[].fail(ERR_PG_LIMIT, "the result is larger than the client's limit")
                 q[].rows = Rows()
-            elif not q[].rows.add_row(p, n, _described_columns(c, q)):
-                _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
-                return False
+            else:
+                # A row with no description in force isn't one of this
+                # statement's: every statement is described before it runs.
+                var described = _described_columns(c, q)
+                if described < 0 or not q[].rows.add_row(p, n, described):
+                    _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
+                    return False
         return True
     if t == MSG_READY:
         c[].txn = get_u8(p) if n >= 1 else 73
@@ -1696,7 +1706,12 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
         return True
     if t == MSG_ROW_DESCRIPTION or t == MSG_NO_DATA:
         var desc = List[UInt8]()
-        if t == MSG_ROW_DESCRIPTION and n > 0:
+        # One description for a statement's result, before its rows, with
+        # room in it for the columns it counts (19 bytes each at least).
+        if len(q[].rows.desc) > 0 or len(q[].rows) > 0 or (t == MSG_ROW_DESCRIPTION and (n < 2 or get_i16(p) < 0 or 2 + 19 * get_i16(p) > n)):
+            _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
+            return False
+        if t == MSG_ROW_DESCRIPTION:
             desc = List[UInt8](Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p), length=n))
         if q[].stmt >= 0:
             _worker(c[].worker)[].stmt_desc[q[].stmt] = desc.copy()

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 import threading
 
 # What requests saw of receive() after their body, by the name they gave.
@@ -349,15 +350,28 @@ async def app(scope, receive, send):
             received[path.rsplit("/", 1)[1]] = "timed out"
     elif path == "/send-kept":
         # A message through each send() /ws/kept kept: what each call did.
+        # And how often the server's native half was asked to send
+        # meanwhile (the bridge looks `ws_send` up in its module at each
+        # call): a WebSocket that is over has no record there to ask, and
+        # whether asking shows depends on what that memory has become.
         outcomes = []
-        for stale in kept:
-            try:
-                await stale({"type": "websocket.send", "text": "for the one who left"})
-                outcomes.append("sent")
-            except OSError:
-                outcomes.append("OSError")
+        native = sys.modules.get("_mojo_http_asgi")
+        asked = []
+        ws_send = getattr(native, "ws_send", None)
+        if ws_send is not None:
+            native.ws_send = lambda *args: asked.append(args[0]) or ws_send(*args)
+        try:
+            for stale in kept:
+                try:
+                    await stale({"type": "websocket.send", "text": "for the one who left"})
+                    outcomes.append("sent")
+                except OSError:
+                    outcomes.append("OSError")
+        finally:
+            if ws_send is not None:
+                native.ws_send = ws_send
         del kept[:]
-        await send_json(send, {"outcomes": outcomes})
+        await send_json(send, {"outcomes": outcomes, "native_sends": len(asked) if ws_send is not None else None})
     elif path == "/flood":
         # 1 MiB pieces as fast as send() lets them go; how many went, and
         # whether send() raised once the client left.
@@ -394,7 +408,6 @@ async def app(scope, receive, send):
     elif path == "/interpreter":
         # What the application sees of its interpreter (tests/asgi/launch_check.py).
         import importlib.util
-        import sys
         await send_json(send, {
             "executable": sys.executable,
             "prefix": sys.prefix,

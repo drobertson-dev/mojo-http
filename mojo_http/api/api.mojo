@@ -134,7 +134,6 @@ from .json import (
     pattern_error,
     parse_bool,
     parse_float,
-    parse_int,
     put,
     quote,
     span,
@@ -1309,37 +1308,57 @@ def _free_deps[T: AnyType](ctx: Int):
                     _leave(ctx)
 
 
+def _marker_number(b: Span[UInt8, _], mut at: Int, stop: Int) -> Int:
+    """The number `HTTPException.write_to` wrote at `at`, digits and then
+    the byte `stop`, with `at` moved past that byte; -1 if there is none."""
+    var v = 0
+    var i = at
+    while i < len(b) and i - at < 18 and Int(b[i]) >= 0x30 and Int(b[i]) <= 0x39:
+        v = v * 10 + Int(b[i]) - 0x30
+        i += 1
+    if i == at or i >= len(b) or Int(b[i]) != stop:
+        return -1
+    at = i + 1
+    return v
+
+
 def _exception_parts(message: String, mut status: Int, mut detail: String, mut fields: List[String]) -> Bool:
     """An HTTPException's status, fields and detail from its error text."""
     if not message.startswith(_MARK):
         return False
-    var rest = String(message[byte = _MARK.byte_length() :])
-    var sp = rest.find(" ")
-    var code = parse_int(rest[byte = 0 : max(sp, 0)])
-    var sp2 = rest.find(" ", sp + 1) if sp > 0 else -1
-    var count = parse_int(rest[byte = sp + 1 : max(sp2, sp + 1)]) if sp2 > 0 else Optional[Int](None)
-    if not code or not count or code.value() < 200 or code.value() > 999:
-        return False
+    # Read as bytes: the lengths are in bytes, and text that only starts
+    # like an HTTPException's may have any bytes after that. (As text, a
+    # length that ended inside a character made the slice abort the
+    # process, as a negative one had.)
+    var b = message.as_bytes()
+    var at = _MARK.byte_length()
+    var code = _marker_number(b, at, 0x20)
+    var count = _marker_number(b, at, 0x20) if code >= 0 else -1
     # A count or a length that `write_to` could not have written is not an
-    # HTTPException's text (a negative length made the slice below abort
-    # the process; a huge count, a loop of that many turns).
-    if count.value() < 0 or count.value() > rest.byte_length():
+    # HTTPException's text (a huge count was a loop of that many turns).
+    if code < 200 or code > 999 or count < 0 or count > len(b):
         return False
-    var at = sp2 + 1
     fields.clear()
-    for _ in range(2 * count.value()):
-        var colon = rest.find(":", at)
-        var n = parse_int(rest[byte = at : max(colon, at)]) if colon > at else Optional[Int](None)
-        # (Compared without adding to it: a length near the largest integer
-        # wrapped below zero and passed.)
-        if not n or n.value() < 0 or n.value() > rest.byte_length() - colon - 1:
+    for _ in range(2 * count):
+        var n = _marker_number(b, at, 0x3A)
+        # (Compared without adding to it, so that no length wraps.) A name
+        # or a value is whole characters, as the String written was.
+        if n < 0 or n > len(b) - at or not _whole_utf8(b[at : at + n]):
             fields.clear()
             return False
-        fields.append(String(rest[byte = colon + 1 : colon + 1 + n.value()]))
-        at = colon + 1 + n.value()
-    status = code.value()
-    detail = String(rest[byte = at :])
+        fields.append(String(unsafe_from_utf8=b[at : at + n]))
+        at += n
+    status = code
+    detail = String(unsafe_from_utf8=b[at:])
     return True
+
+
+def _whole_utf8(b: Span[UInt8, _]) -> Bool:
+    try:
+        _ = StringSlice(from_utf8=b)
+        return True
+    except:
+        return False
 
 
 struct _One[U: _Depending & Copyable & Deinitable]:

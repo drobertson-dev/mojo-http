@@ -68,20 +68,36 @@ def _dns_name(host: StringSpan) -> Bool:
 
 def _ends_in_number(host: StringSpan) -> Bool:
     """Whether the host's last label is a number as `inet_aton` reads one:
-    digits only, or `0x` and hexadecimal digits (the URL Standard's "ends
-    in a number": such a host is an IPv4 address or nothing)."""
+    digits only, or `0x` and hexadecimal digits, in either case (the URL
+    Standard's "ends in a number": such a host is an IPv4 address or
+    nothing)."""
     var b = host.as_bytes()
     var start = len(b)
     while start > 0 and b[start - 1] != 0x2E:
         start -= 1
     if start == len(b):
         return False
-    var hex = len(b) - start >= 2 and b[start] == 0x30 and b[start + 1] == 0x78
+    var hex = len(b) - start >= 2 and b[start] == 0x30 and (b[start + 1] | 0x20) == 0x78
     for i in range(start + 2 if hex else start, len(b)):
         var c = b[i]
-        if not ((c >= 0x30 and c <= 0x39) or (hex and c >= 0x61 and c <= 0x66)):
+        if not ((c >= 0x30 and c <= 0x39) or (hex and (c | 0x20) >= 0x61 and (c | 0x20) <= 0x66)):
             return False
     return True
+
+
+def host_is_an_address_or_a_name(host: StringSpan) -> Bool:
+    """The one check on a host that isn't a bracketed IPv6 literal, for
+    every way a host comes in (a URL, a `Location`, an `H2Origin`): False
+    for one that ends in a number without being an IPv4 address written
+    the one way, `a.b.c.d` in decimal with no leading zeros. `127.1`,
+    `2130706433` and `0x7f.0.0.1` are 127.0.0.1 to `getaddrinfo`, and
+    names to whoever reads the host; so they are nothing here, and only
+    names go to the resolver. (An IPv6 address, which has a colon, is
+    not this check's.)"""
+    if host.find(":") >= 0 or not _ends_in_number(host):
+        return True
+    var v4 = parse_ipv4(host)
+    return v4 >= 0 and format_ipv4(UInt32(v4)) == host
 
 
 struct URL(ImplicitlyCopyable):
@@ -140,13 +156,11 @@ struct URL(ImplicitlyCopyable):
                 has_port = True
             else:
                 host = ascii_lower(authority)
-            if _ends_in_number(host):
-                # An address, then, and written one way: what goes to the
-                # resolver is a name, and `host` reads as what is connected to.
-                var v4 = parse_ipv4(host)
-                if v4 < 0 or format_ipv4(UInt32(v4)) != host:
-                    raise Error("invalid URL host; an IPv4 address is four decimal numbers, a.b.c.d")
-            elif not _dns_name(host):
+            if not host_is_an_address_or_a_name(host):
+                # An address is written one way: what goes to the resolver
+                # is a name, and `host` reads as what is connected to.
+                raise Error("invalid URL host; an IPv4 address is four decimal numbers, a.b.c.d")
+            elif not _ends_in_number(host) and not _dns_name(host):
                 raise Error("invalid URL host; use ASCII DNS or an IP literal")
         self.host = host^
         var default_port = 443 if self.secure else 80

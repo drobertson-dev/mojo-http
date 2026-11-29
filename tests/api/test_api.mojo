@@ -7,7 +7,6 @@ from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
 from std.collections import Dict
 from std.memory.alloc import unsafe_alloc
-from std.time import perf_counter_ns
 
 from mojo_http.api import Api, Body, Field, Header, IntEnum, IntOneOf, Map, OneOf, Path, Query, Request, Response, Route
 from mojo_http.api import HTTPException
@@ -464,36 +463,58 @@ def _lists_body(n: Int, third: StringSpan) -> String:
     return String('{"tags":', items, ',"notes":', items, ',"', third, '":', items, "}")
 
 
-def _lists_ns(body: StringSpan, errors: Int) raises -> Int:
-    """The time decoding `body` as a Lists takes; it must leave `errors`."""
+def _lists_steps(body: StringSpan, errors: Int) raises -> Int:
+    """What forgetting and ordering errors cost while `body` was decoded as
+    a Lists (`JsonReader.steps`); it must leave `errors`."""
     var slot = unsafe_alloc[Lists](1)
     var r = JsonReader(body)
-    var since = perf_counter_ns()
     decode[Lists](r, Int(slot))
     r.finish()
-    var took = Int(perf_counter_ns() - since)
     _ = slot.unsafe_take_pointee()
     slot.unsafe_free()
     assert_false(r.fatal)
     assert_equal(len(r.errors), errors)
-    return took
+    return r.steps
 
 
-def test_repeated_key_drops_many_errors_in_one_pass() raises:
-    # A key that comes again drops the errors of its first value. Dropping
-    # them one at a time from under the other field's cost the square of
-    # the errors: here seconds, against milliseconds for the same body with
-    # the third key one the model doesn't have. The bound is wide on both
-    # sides (about equal when right, ninety times when not).
+def _repeats_body(m: Int, k: Int, again: StringSpan) -> String:
+    """`{"tags":[],"notes":[m bad items],again,again,...}`, `again` k times."""
+    var out = String('{"tags":[],"notes":[[]')
+    for _ in range(m - 1):
+        out += ",[]"
+    out += "]"
+    for _ in range(k):
+        out += String(",", again)
+    out += "}"
+    return out^
+
+
+def test_a_repeated_key_costs_what_it_forgets() raises:
+    # A key that comes again drops the errors of its earlier value. What
+    # that costs is counted, not timed: it follows the errors dropped,
+    # never the errors held times the keys repeated. (Dropping them one at
+    # a time from under the other field's cost the square of the errors;
+    # one pass over all the errors per repeated key, the errors times the
+    # repeats: seconds for one body, either way.)
     comptime N = 100_000
-    var again = _lists_body(N, "tags")
-    var other = _lists_body(N, "tagz")
-    var plain = _lists_ns(other, 2 * N)
-    var second = _lists_ns(other, 2 * N)
-    if second > plain:
-        plain = second
-    var took = _lists_ns(again, 2 * N)
-    assert_true(took < 10 * plain, String("repeated key: ", took, " ns; another key: ", plain, " ns"))
+    # Two fields' errors, then the first field again with as many.
+    var body = _lists_body(N, "tags")
+    var steps = _lists_steps(body, 2 * N)
+    assert_true(steps <= 4 * body.byte_length(), String("one repeat over ", 2 * N, " errors: ", steps, " steps for ", body.byte_length(), " bytes"))
+    # A field's errors, then the other key again and again: with no errors
+    # of its own, with one each time, and with one under the other's.
+    body = _repeats_body(N, 30_000, '"tags":[]')
+    steps = _lists_steps(body, N)
+    assert_true(steps <= 4 * body.byte_length(), String("30000 repeats over ", N, " errors: ", steps, " steps for ", body.byte_length(), " bytes"))
+    body = _repeats_body(N, 30_000, '"tags":[[]]')
+    steps = _lists_steps(body, N + 1)
+    assert_true(steps <= 4 * body.byte_length(), String("30000 repeats with an error each over ", N, " errors: ", steps, " steps for ", body.byte_length(), " bytes"))
+    body = _repeats_body(N, 15_000, '"tags":[[]],"notes":[[]]')
+    steps = _lists_steps(body, 2)
+    assert_true(steps <= 4 * body.byte_length(), String("15000 repeats of both keys: ", steps, " steps for ", body.byte_length(), " bytes"))
+    # A model inside a list, each with a key repeated under another's errors.
+    body = String('{"tags":[[],[]],"notes":[{}],"tags":[{}]}')
+    assert_true(_lists_steps(body, 2) <= 4 * body.byte_length())
     # What is kept is the other field's errors and the last value's, in
     # field order.
     var r = JsonReader('{"tags":[[],[]],"notes":[{},1,{}],"tags":[2,"x"]}')
@@ -506,6 +527,16 @@ def test_repeated_key_drops_many_errors_in_one_pass() raises:
     assert_true(r.errors[0].find('"loc":["tags",1]') >= 0, r.errors[0])
     assert_true(r.errors[1].find('"loc":["notes",0]') >= 0, r.errors[1])
     assert_true(r.errors[2].find('"loc":["notes",2]') >= 0, r.errors[2])
+    # The same whichever way the earlier errors lie: last, under another
+    # field's, forgotten twice, and with a field missing.
+    assert_equal(_raised[Lists]('{"notes":[[]],"tags":[[]],"tags":[1,{}]}').count('"loc":'), 2)
+    var both = _raised[Lists]('{"notes":[[]],"tags":[[]],"notes":[1,{},{}],"tags":[1,1,1,"x"],"notes":[2,{}]}')
+    assert_equal(both.count('"loc":'), 2)
+    assert_true(both.find('"loc":["tags",3]') >= 0 and both.find('"loc":["notes",1]') > both.find('"loc":["tags",3]'), both)
+    var gone = _raised[Lists]('{"notes":[[]],"notes":[[],[]],"notes":3}')
+    assert_equal(gone.count('"loc":'), 2)
+    assert_true(gone.find('"type":"missing","loc":["tags"]') >= 0 and gone.find('"loc":["notes"]') > gone.find('"loc":["tags"]'), gone)
+    assert_equal(_raised[Lists]('{"notes":[[]],"tags":[[]],"notes":[],"tags":[]}'), "")
 
 
 def _raised[T: Movable & Deinitable](text: StringSpan) -> String:
@@ -613,6 +644,52 @@ def test_an_exception_marker_that_isnt_one() raises:
     assert_equal(_as_exception(String(mark, "200 ")), "")
     assert_equal(_as_exception(String(mark, "")), "")
     assert_equal(_as_exception("mojo_http.api.HTTPException 200 0 x"), "")
+
+
+def _marked(rest: List[UInt8]) -> String:
+    """The marker and then `rest`, bytes that needn't be text."""
+    var b = List[UInt8]("\x00mojo_http.api.HTTPException ".as_bytes())
+    b.extend(Span(rest))
+    return String(unsafe_from_utf8=Span(b))
+
+
+def test_an_exception_marker_before_any_bytes() raises:
+    # The lengths are in bytes, and what follows the marker in an
+    # application's error may be anything: a length that ended inside a
+    # character, or a number that began in one, used to end the process in
+    # a slice of text.
+    var mark = "\x00mojo_http.api.HTTPException "
+    var made = String(HTTPException(404, "pas trouvé 🙂", headers=[("X-Né", "é:1"), ("X-B", "日本")]))
+    assert_equal(_as_exception(made), "404|X-Né|é:1|X-B|日本|pas trouvé 🙂")
+    assert_equal(_as_exception(String(mark, "200 1 3:aé2:éd")), "200|aé|é|d")
+    assert_equal(_as_exception(String(mark, "200 1 1:é1:bd")), "")  # a name that ends inside a character
+    assert_equal(_as_exception(String(mark, "200 1 2:aé1:bd")), "")
+    assert_equal(_as_exception(String(mark, "200 1 1:a1:éd")), "")  # a value that does
+    assert_equal(_as_exception(String(mark, "200 1 1:a2:b🙂")), "")
+    assert_equal(_as_exception(String(mark, "200 1 1:a3:🙂")), "")
+    assert_equal(_as_exception(String(mark, "200 1 2:éé1:bd")), "")  # one that begins inside the next
+    assert_equal(_as_exception(String(mark, "200 1 1:a1:b")), "200|a|b|")
+    assert_equal(_as_exception(String(mark, "200 1 1:a1:é")), "")  # and at the text's end
+    assert_equal(_as_exception(String(mark, "é200 0 x")), "")
+    assert_equal(_as_exception(String(mark, "200 é0 x")), "")
+    assert_equal(_as_exception(String(mark, "200 0 é")), "200|é")
+    # Bytes that are no character at all.
+    assert_equal(_as_exception(_marked([0x32, 0x30, 0x30, 0x20, 0x31, 0x20, 0x31, 0x3A, 0xFF, 0x31, 0x3A, 0xFE, 0x64])), "")  # 200 1 1:<ff>1:<fe>d
+    assert_equal(_as_exception(_marked([0x32, 0x30, 0x30, 0x20, 0x31, 0x20, 0x31, 0x3A, 0xC3, 0x31, 0x3A, 0xA9, 0x64])), "")  # an é in halves
+    assert_equal(_as_exception(_marked([0x80, 0x32, 0x30, 0x30, 0x20, 0x30, 0x20, 0x78])), "")  # a continuation byte first
+    assert_equal(_as_exception(_marked([0x32, 0x30, 0x30, 0x80, 0x20, 0x30, 0x20, 0x78])), "")
+    assert_equal(_as_exception(_marked([0x32, 0x30, 0x30, 0x20, 0x31, 0x20, 0x80, 0x31, 0x3A, 0x61, 0x31, 0x3A, 0x62])), "")
+    assert_equal(_as_exception(_marked([0x32, 0x30, 0x30, 0x20, 0x31, 0x20, 0x31, 0x3A, 0x61, 0x31, 0x80, 0x3A, 0x62])), "")
+    # The detail is what was raised, as it was: its bytes, not read.
+    var status = 0
+    var detail = String()
+    var fields = List[String]()
+    assert_true(_exception_parts(_marked([0x34, 0x30, 0x30, 0x20, 0x30, 0x20, 0xA9, 0xFF, 0x61]), status, detail, fields))
+    assert_equal(status, 400)
+    assert_equal(len(fields), 0)
+    assert_equal(detail.byte_length(), 3)
+    assert_equal(Int(detail.as_bytes()[0]), 0xA9)
+    assert_equal(Int(detail.as_bytes()[1]), 0xFF)
 
 
 def main() raises:

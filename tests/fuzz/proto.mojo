@@ -2892,7 +2892,7 @@ def t_message_roundtrip(mut rng: Rng) raises -> Int:
 def proto_seeds() -> List[List[UInt8]]:
     var s = List[List[UInt8]]()
     for h in ["08011002", "0a0568656c6c6f", "08ffffffffffffffffff01", "0d01020304", "0901020304050607081a00",
-              "120a08011002180320042805", "f8ffffff0f01", "0b0c"]:
+              "120a08011002180320042805", "f8ffffff0f01", "0b0c", "1a08414141414141414108a08d06127f"]:
         s.append(unhex(h))
     return s^
 
@@ -2923,6 +2923,12 @@ def t_proto(data: List[UInt8], mut rng: Rng) raises -> Int:
             _ = r.text()
         if fields > len(data) + 1:
             fail("more fields than bytes")
+    if r.bad:
+        # A handler that reads on without asking what `next` said.
+        if len(r.bytes()) != 0 or r.text().byte_length() != 0 or r.text_ok() or r.packed().more() or len(r.field_bytes()) != 0:
+            fail("a field read after a malformed one")
+        if r.uint64() != 0 or r.fixed32() != 0:
+            fail("a number read after a malformed field")
     return 2 if r.bad else 1
 
 

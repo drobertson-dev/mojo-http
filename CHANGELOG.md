@@ -2,6 +2,153 @@
 
 ## Unreleased
 
+- **Security: an error whose text starts like an `HTTPException`'s is
+  read as bytes.** The lengths after the marker are in bytes and the
+  text was sliced as text: where an application raised an error
+  beginning with what a client had sent (`raise Error(q)`), a length
+  that ended inside a multi-byte character, or bytes that are no
+  character, reached a slice whose failed check ends the process, every
+  worker with it, for one GET, as a negative length had before. The
+  status, the count and each length are now read from the bytes, a name
+  or a value that isn't whole UTF-8 is not an HTTPException's, and the
+  detail is the bytes that were raised: such text is an ordinary error
+  (a 500) whatever it holds. A number is digits only now (`+1` was read
+  as a length).
+
+- **Security: HTTP/3 counts the requests a client makes the server
+  reset.** A connection may give up 256 requests at once and 128 a
+  second, but only its own RESET_STREAM and STOP_SENDING were counted: a
+  request whose body disagreed with its `content-length` had its handler
+  started, was reset by the server, and cost the client nothing, so one
+  connection could again start and cancel handlers without end (5000 in
+  2.7 s on loopback). HTTP/2 has counted the resets a client provokes
+  since its own limit was closed that way; HTTP/3 now does the same, and
+  past the allowance the connection is closed with H3_EXCESSIVE_LOAD.
+
+- **Security: reading a column a PostgreSQL result doesn't have no
+  longer ends the process.** A row was held to its description, but the
+  server writes the description too: one that described fewer columns
+  than the statement selected, or none, or sent a row with no
+  description or after a second one, had the application's
+  `rows.text(r, 1)` index past the cells kept, which ends the process
+  (or, with more rows, read another row's cell). `Rows`' accessors now
+  check the row and the column: a cell the result doesn't have reads as
+  NULL (`is_null` True, empty text, 0), as libpq's `PQgetvalue` gives
+  for one out of range. And a statement's result has one description,
+  before its rows: a row with none in force, a second description, or
+  one that counts more columns than it holds ends the connection with
+  `ERR_PG_PROTOCOL`.
+
+- **A long notice as a PostgreSQL login ends is read.** Every message
+  before ReadyForQuery was held to 30,000 bytes (2,000 for an
+  authentication request). libpq holds a notice or an error to that
+  only until AuthenticationOk, and a server does send longer ones
+  after it: a role with a setting the server can't apply gets a warning
+  that quotes the whole value at every login, and such a role could not
+  connect at all (`a message from the database larger than the client's
+  limit`); a long fatal error there lost its text. After
+  AuthenticationOk a NoticeResponse or an ErrorResponse now goes by the
+  limit a ready session has (`max_result` and 1 MiB). Everything before
+  it, and every other message until the session is ready, is bounded as
+  before.
+
+- **Security: a key repeated many times in a JSON body costs what it
+  forgets.** A key that comes again drops the errors of its earlier
+  value, and that was one pass over every error the model held, for
+  each repeat: a body with many bad items under one field and then
+  another field's key some tens of thousands of times cost the errors
+  times the repeats (3.4 s of a worker for one request of 960 kB, under
+  the default `max_body`; a worker serves nothing else meanwhile). A
+  model now remembers where each field's errors begin and end:
+  forgetting them is one step when others lie after them, they are left
+  out when the model's errors are put in field order, once, and the
+  same request costs 0.04 s, as it does without the repeats. The
+  answers are the same, byte for byte.
+
+- **Security: an `H2Origin`'s host is held to what a URL's is.** A URL
+  whose host ends in a number without being an IPv4 address written
+  `a.b.c.d` is refused, since `getaddrinfo` reads such a host as an
+  address and whoever reads the host reads a name; but `H2Origin(host,
+  port)` took its host as given, and one built from somebody else's
+  host still connected to the address the number spelled, this
+  machine's among them. The check is now one function,
+  `host_is_an_address_or_a_name`, that the URL and the HTTP/2 pool both
+  go through (hexadecimal in either case): such an origin gets no
+  address and no lookup, and its requests fail with `ERR_H2_CONNECT`.
+  docs/OUTBOUND.md also says what an application that filters addresses
+  has to do about the several well-formed spellings of one address
+  (IPv4-mapped IPv6 among them): compare parsed addresses, not text.
+
+- **The HTTP/2 client ignores a content-length in a 2xx answer to
+  CONNECT.** Since a response's body is held to the length it gives, a
+  successful answer to a request whose `:method` was CONNECT failed
+  (`the response's body isn't the length it gave`) when it carried a
+  content-length and the tunnel's bytes then came to another count. RFC
+  9110 9.3.6 has a client ignore the field there, and it is ignored.
+  (Nothing in this repository sends CONNECT through `h2_request`; a
+  caller of it could.)
+
+- **Security: an ACK frame that acknowledges one packet doesn't walk the
+  packets in flight either.** Finding a frame's packets by bisection made
+  a frame that acknowledged nothing cheap, but one that acknowledged a
+  single packet still moved every packet after it down a place, and loss
+  detection then looked at each of them: twice over the list for every
+  such frame, and a packet holds over a hundred (about 5 ms of a worker
+  for a 1.2 kB datagram, with ten thousand packets in flight). Packets
+  leave the list from its low end, so its start now moves and the rest
+  stay where they are, and loss detection stops at the largest packet
+  acknowledged, above which nothing can be lost. A frame's cost is two
+  bisections and the packets that leave.
+
+- **A regex search's DFA state that is already cached isn't charged to
+  the cache's budget again.** The budget of 65 536 NFA states was tested
+  before the state a transition leads to was looked up, so reaching a
+  state the cache already had counted as adding it: a pattern whose
+  steady state held more than half the budget (tens of thousands of
+  optional copies) cleared the cache at every character, used its eight
+  clears in nine characters and ran the rest of the text on the NFA,
+  some 400 times slower than before the budget (2.4 s for 4 kB where it
+  had been 6 ms). The state is now looked up first and only one that has
+  to be added is charged: the same search takes 6 ms again, and holds no
+  more than it did.
+
+- **A `ProtoReader` that has met a malformed field has no current
+  field.** When `next` refused a length-delimited field for its length,
+  the reader kept that field's wire type beside the value of the varint
+  or fixed field before it, and `bytes`, `text`, `text_ok` and `packed`,
+  called then, took that value for an offset: a handler that read a
+  field without looking at what `next` returned could end the process
+  or read outside the message. After a malformed field `field` and
+  `wire` are 0 and every accessor gives zero or nothing. A handler
+  written as the module shows (`while r.next():`) was not affected.
+
+- **Tests: a WebSocket `send()` kept past its handler's return is held
+  to asking nothing of the server, by count.** The check looked for the
+  kept `send()`'s message on the WebSockets that followed, which shows
+  only when one of them has the place in memory the first one had: with
+  worker threads in a release build it passed without the bridge's
+  guard. The fixture now counts the bridge's calls into the server's
+  native half while it uses the kept `send()`s, and three WebSockets
+  leave instead of one: the count must be 0 (it was 3), in either mode.
+
+- **Tests: decoding a gzip-coded gRPC message is held to making no
+  encoder, by count.** The test compared two times (a decode against
+  making a whole coder), which a busy machine can move and which a
+  decode still several times too dear would have passed. A `Deflater`
+  made is now counted (`deflaters_made` in `mojo_http.compress.deflate`,
+  for the tests), and a hundred messages decoded must make none: it was
+  one for each.
+
+- **Tests: the Redis client is held to measuring a reply once.** A
+  reply that trickles in used to be measured from its first byte at
+  every read, and `ReplyScan` ended that; but only the scan was tested,
+  and a client that stopped using it would have passed every test.
+  `ReplyScan.looked` now counts the bytes a scan goes over, and
+  tests/redis/test_peer.mojo (a scripted server on loopback, as the
+  PostgreSQL client has) sends a large array whose last elements come
+  one at a time, and holds what the connection's scan went over to
+  between once and twice what was sent: a count, not a time.
+
 - **Settings for long-lived connections and large messages.** The
   settings file already takes every field of `ServerConfig`, the
   timeouts and `ws_max_message` among them; `docs/DEPLOYING.md` now says
@@ -377,9 +524,12 @@
     noticed, and a number older than the 32 ranges remembered was taken
     for new. Both are dropped first.
   - A datagram that only looked like a first Initial opened a connection,
-    with no limit on how many. An endpoint holding 4,096 now asks every
-    new client to prove its address first (a Retry), as `h3_retry` does
-    always.
+    with no limit on how many. An endpoint with 100 connections whose
+    handshake is neither complete nor failed now asks every new client
+    without a token to prove its address first (a Retry), as `h3_retry`
+    does always, until there are fewer: HAProxy's rule and its default.
+    Connections whose handshake is complete don't count, so an endpoint
+    serving thousands of clients asks nothing more of the next one.
 - **Security: a request given up over HTTP/3 keeps its buffers until its
   handler has returned, and giving requests up has a rate.** A client's
   RESET_STREAM or STOP_SENDING (or its connection closing) stopped the

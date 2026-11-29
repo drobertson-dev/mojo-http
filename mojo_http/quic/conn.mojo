@@ -523,6 +523,9 @@ struct QuicConn(Movable):
     """The next server-initiated unidirectional stream ID."""
     var handshake_done: Bool
     var handshake_done_pending: Bool
+    var half_open: Bool
+    """The endpoint counts it among the connections whose handshake is neither
+    complete nor failed (`QuicServer.half_open`); the endpoint's to set and clear."""
     var validated: Bool
     var bytes_received: Int
     var bytes_sent: Int
@@ -706,6 +709,7 @@ struct QuicConn(Movable):
         self.next_uni = 3
         self.handshake_done = False
         self.handshake_done_pending = False
+        self.half_open = False
         self.validated = validated
         self.bytes_received = 0
         self.bytes_sent = 0
@@ -1553,7 +1557,7 @@ struct QuicConn(Movable):
         loss the response's every copy can go while the small PINGs get through, past the
         client's patience; this way each timeout sends it again."""
         var packets = 0
-        for i in range(len(self.recovery.spaces[APP_SPACE].sent)):
+        for i in range(self.recovery.spaces[APP_SPACE].sent_from, len(self.recovery.spaces[APP_SPACE].sent)):
             if packets == 2:
                 return
             var p = self.recovery.spaces[APP_SPACE].sent[i]
@@ -1592,7 +1596,7 @@ struct QuicConn(Movable):
         lost too, past a client's patience for the handshake."""
         for level in [QUIC_INITIAL, QUIC_HANDSHAKE]:
             var space = _space(level)
-            for i in range(len(self.recovery.spaces[space].sent)):
+            for i in range(self.recovery.spaces[space].sent_from, len(self.recovery.spaces[space].sent)):
                 var p = self.recovery.spaces[space].sent[i]
                 var k = 0
                 while k + 3 < p.item_n:

@@ -1,10 +1,10 @@
 # QUIC loss detection and congestion control (`mojo_http/quic/recovery.mojo`):
 # RTT samples, loss by packet and by time threshold, probe timeouts and
 # their backoff, NewReno's window, and refused or duplicate packets; an ACK
-# frame's packets found whatever its ranges, without a walk of the list.
+# frame's packets found whatever its ranges, without a walk of the list
+# (counted: `Recovery.steps`), whether it acknowledges a packet or none.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
-from std.time import perf_counter_ns
 
 from mojo_http.quic.ranges import RangeSet
 from mojo_http.quic.recovery import (
@@ -223,13 +223,13 @@ def test_records_read_back() raises:
         lost.clear()
         assert_true(ack(r, APP_SPACE, rest, now, acked, lost))
         check_records(r, acked)
-        assert_equal(len(r.spaces[APP_SPACE].sent), 0)
+        assert_equal(r.spaces[APP_SPACE].unacked(), 0)
     # The last round's records go when the next packet is sent: then
     # only its own are left.
     var pn = r.take_pn(APP_SPACE)
     r.on_packet_sent(APP_SPACE, pn, now, 100, True, [7, 7, 7, 7])
     assert_equal(len(r.spaces[APP_SPACE].items), 4)
-    assert_equal(r.item(APP_SPACE, r.spaces[APP_SPACE].sent[0].item_at + 3), 7)
+    assert_equal(r.item(APP_SPACE, r.spaces[APP_SPACE].sent[r.spaces[APP_SPACE].sent_from].item_at + 3), 7)
 
 
 def _in(ranges: RangeSet, pn: Int) -> Bool:
@@ -293,46 +293,86 @@ def test_an_ack_takes_just_the_packets_in_its_ranges() raises:
                 flying.append(pn)
         assert_equal(at, len(lost))
         # What stays is the rest, in order.
-        assert_equal(len(r.spaces[APP_SPACE].sent), len(flying))
+        assert_equal(r.spaces[APP_SPACE].unacked(), len(flying))
         for i in range(len(flying)):
-            assert_equal(r.spaces[APP_SPACE].sent[i].pn, flying[i])
+            assert_equal(r.spaces[APP_SPACE].sent[r.spaces[APP_SPACE].sent_from + i].pn, flying[i])
     assert_true(taken > 400)
 
 
-def _ack_cost(in_flight: Int, frames: Int) raises -> Int:
-    """The time `frames` ACK frames take that acknowledge nothing in flight, with
-    `in_flight` packets there: the least of three tries, in ns."""
-    var r = Recovery()
-    r.handshake_confirmed = True
-    send(r, APP_SPACE, 0, in_flight + 1)
-    var acked = List[SentPacket]()
-    var lost = List[SentPacket]()
-    var first = RangeSet()
-    first.add(0, 1)
-    assert_true(ack(r, APP_SPACE, first, 0, acked, lost))  # packet 0 goes; the rest stay
-    assert_equal(len(acked), 1)
-    var least = 0
-    for attempt in range(3):
-        var t0 = perf_counter_ns()
-        for _ in range(frames):
-            _ = ack(r, APP_SPACE, first, 0, acked, lost)
-        var took = Int(perf_counter_ns() - t0)
-        if attempt == 0 or took < least:
-            least = took
-    assert_equal(len(acked), 1)
-    assert_equal(len(r.spaces[APP_SPACE].sent), in_flight)
-    return max(least, 1)
+comptime FEW_STEPS = 40
+"""What one ACK frame may cost with 16,384 packets in flight, in packets looked at or
+moved (`Recovery.steps`): two bisections of the list, 14 or 15 steps each, and the
+packets that leave."""
 
 
 def test_an_ack_frame_costs_no_walk_of_the_packets_in_flight() raises:
     # A client that stops acknowledging keeps the list long, and a packet holds a couple
-    # of hundred ACK frames. With 256 times the packets in flight a frame that
-    # acknowledges nothing costs a few steps of bisection more, not 256 times the work:
-    # the measure is one against the other, and the bound 20 times.
-    var frames = 10_000
-    var few = _ack_cost(64, frames)
-    var many = _ack_cost(64 * 256, frames)
-    assert_true(many < 20 * few, String("10,000 ACK frames: ", few, " ns with 64 packets in flight, ", many, " ns with 16,384"))
+    # of hundred ACK frames. A frame that acknowledges nothing new costs two
+    # bisections, however many packets are in flight; so does one that acknowledges a
+    # single packet, the oldest, over and over (the packets above it stay where they
+    # are, and loss detection stops at the largest acknowledged). Counted, not timed.
+    for in_flight in [64, 16384]:
+        var r = Recovery()
+        r.handshake_confirmed = True
+        send(r, APP_SPACE, 0, in_flight + 1)
+        var acked = List[SentPacket]()
+        var lost = List[SentPacket]()
+        var first = RangeSet()
+        first.add(0, 1)
+        assert_true(ack(r, APP_SPACE, first, 0, acked, lost))  # packet 0 goes; the rest stay
+        assert_equal(len(acked), 1)
+        var before = r.steps
+        assert_true(ack(r, APP_SPACE, first, 0, acked, lost))
+        var took = r.steps - before
+        assert_equal(len(acked), 1)
+        assert_true(took <= FEW_STEPS, String(in_flight, " in flight: ", took, " steps for an ACK frame that acknowledges nothing new"))
+        # Then 200 frames, each for the oldest packet in flight.
+        var most = 0
+        for pn in range(1, 201):
+            if pn >= in_flight:
+                break
+            var one = RangeSet()
+            one.add(pn, pn + 1)
+            before = r.steps
+            assert_true(ack(r, APP_SPACE, one, 0, acked, lost))
+            most = max(most, r.steps - before)
+            assert_equal(acked[len(acked) - 1].pn, pn)
+        assert_true(most <= FEW_STEPS, String(in_flight, " in flight: ", most, " steps for an ACK frame that acknowledges one packet"))
+        assert_equal(len(lost), 0)
+        assert_equal(r.spaces[APP_SPACE].unacked(), in_flight + 1 - len(acked))
+        assert_equal(r.bytes_in_flight, r.spaces[APP_SPACE].unacked() * MAX_DATAGRAM)
+
+
+def test_the_room_packets_leave_goes_as_more_are_sent() raises:
+    # Packets leave `sent` from its start, which moves (`sent_from`); the room is given
+    # up when a packet is sent, so the list holds the packets in flight and at most as
+    # many again. Each one's records are read back afterwards.
+    var r = Recovery()
+    r.handshake_confirmed = True
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    var flying = 0
+    for round in range(40):
+        for _ in range(500):
+            var pn = r.take_pn(APP_SPACE)
+            r.on_packet_sent(APP_SPACE, pn, 0, 100, True, [pn, pn + 1, pn + 2, pn + 3])
+        flying += 500
+        var some = RangeSet()
+        var low = r.spaces[APP_SPACE].next_pn - flying
+        var take = 300 + 100 * (round % 3)  # fewer than were sent, as many, more
+        some.add(low, low + min(take, flying))
+        acked.clear()
+        assert_true(ack(r, APP_SPACE, some, 0, acked, lost))
+        assert_equal(len(acked), min(take, flying))
+        flying -= len(acked)
+        assert_equal(len(lost), 0)
+        assert_equal(r.spaces[APP_SPACE].unacked(), flying)
+        assert_true(len(r.spaces[APP_SPACE].sent) <= 2 * flying + 1024 + 500)
+        for i in range(flying):
+            var p = r.spaces[APP_SPACE].sent[r.spaces[APP_SPACE].sent_from + i]
+            assert_equal(p.pn, low + len(acked) + i)
+            assert_equal(r.item(APP_SPACE, p.item_at + 3), p.pn + 3)
+    assert_equal(r.bytes_in_flight, flying * 100)
 
 
 def main() raises:

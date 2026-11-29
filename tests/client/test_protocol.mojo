@@ -18,6 +18,7 @@ from mojo_http.client.protocol import (
     Response,
     URL,
     encode_request,
+    host_is_an_address_or_a_name,
     parse_response_head,
     resolve_location,
 )
@@ -67,6 +68,12 @@ def test_a_host_that_ends_in_a_number_is_an_address_or_refused() raises:
     ]:
         with assert_raises(contains="a.b.c.d"):
             _ = URL(String("http://", host, ":8080/"))
+    # The check itself, which every way a host comes in goes through: in
+    # either case, and an IPv6 address is not its business.
+    for host in ["2130706433", "0X7F.1", "0x7F000001", "127.1", "127.0.0.01", "example.123"]:
+        assert_false(host_is_an_address_or_a_name(host), host)
+    for host in ["127.0.0.1", "0.0.0.0", "localhost", "example.com", "1.example", "::1", "::ffff:127.0.0.1", "2001:db8::1"]:
+        assert_true(host_is_an_address_or_a_name(host), host)
     # So a redirect there isn't one this client follows.
     with assert_raises(contains="a.b.c.d"):
         _ = resolve_location(URL("http://example.com/a"), "//2130706433/x")

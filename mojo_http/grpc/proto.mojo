@@ -152,7 +152,8 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
     var wire: Int
     """Its wire type."""
     var bad: Bool
-    """The input was malformed (`next` then returns False)."""
+    """The input was malformed (`next` then returns False, and the
+    accessors give zero or nothing)."""
     var _value: Int
     """Its varint or fixed value, or for a length-delimited one the
     offset of its bytes."""
@@ -186,7 +187,22 @@ struct ProtoReader[mut: Bool, //, origin: Origin[mut=mut]](Movable):
 
     def next(mut self) -> Bool:
         """Read the next field's tag and value; False at the end of the
-        message, or if it's malformed (`bad`)."""
+        message, or if it's malformed (`bad`). After a malformed field
+        there is no current field: every accessor gives zero or nothing."""
+        if self._next():
+            return True
+        if self.bad:
+            # What was read of the field that failed, and of the one
+            # before it, is not a field: a wire type from the one and a
+            # value from the other were an offset nobody had checked.
+            self.field = 0
+            self.wire = 0
+            self._value = 0
+            self._len = 0
+            self._start = self.at
+        return False
+
+    def _next(mut self) -> Bool:
         if self.bad or self.at >= self.n:
             return False
         self._start = self.at

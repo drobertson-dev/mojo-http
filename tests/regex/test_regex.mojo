@@ -78,7 +78,8 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
         text += "a" if (x >> 20) & 1 == 0 else "c"
     var cps = _codepoints(text)
     var held = 0
-    var found = rx._dfa(cps, held)
+    var built = 0
+    var found = rx._dfa(cps, held, built)
     assert_true(held > 0)
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
     assert_equal(found, rx.search_with(text, False))
@@ -89,8 +90,28 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
     # A small pattern's whole DFA is far inside the budget, and kept.
     var small = compile_regex("^[a-z0-9_-]{3,16}$")
     held = 0
-    assert_false(small._dfa(_codepoints("a" * 5000), held))
+    assert_false(small._dfa(_codepoints("a" * 5000), held, built))
     assert_true(held < 200, String("held for a small pattern: ", held))
+
+
+def test_dfa_state_already_cached_is_not_charged_again() raises:
+    """`(?:x?){40000}y` over `x`s: every position after the first is the
+    same DFA state, of more NFA states than half the budget. It is built
+    once and found from then on: finding it is not a reason to clear the
+    cache (which left every position to be computed again, and then to
+    the NFA at 40,000 states a character)."""
+    var rx = compile_regex("(?:x?){40000}y")
+    assert_true(rx.ok)
+    var cps = _codepoints("x" * 200)
+    var held = 0
+    var built = 0
+    assert_false(rx._dfa(cps, held, built))
+    assert_true(2 * held > _DFA_HELD, String("the state is over half the budget: ", held))
+    assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
+    # One transition to the state, one from it to itself, and the end's.
+    assert_true(built <= 4, String("DFA transitions computed over 200 characters: ", built))
+    assert_true(rx.search_with("x" * 200 + "y", True))
+    assert_true(rx.search_with("x" * 200 + "y", False))
 
 
 def test_compile_work_follows_the_states() raises:

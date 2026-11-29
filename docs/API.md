@@ -893,8 +893,9 @@ status. Any other error from a dependency or a handler is a 500 with
 `Internal Server Error`. The error is printed to stderr.
 An HTTPException travels as its error's text, behind a marker (a NUL and
 a fixed name). Text that starts with the marker and isn't what
-`HTTPException` writes is an ordinary error; text that is, is taken for
-one, whoever wrote it. So don't raise an error whose text *begins* with
+`HTTPException` writes is an ordinary error, whatever its bytes (the
+lengths are in bytes, and a name or a value is whole characters); text
+that is, is taken for one, whoever wrote it. So don't raise an error whose text *begins* with
 what a client sent (`raise Error(name + " is not valid")`): put your own
 words first.
 

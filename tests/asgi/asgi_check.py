@@ -560,24 +560,30 @@ def websockets(r, srv, caps):
     # A send() the application kept past its handler's return (a
     # broadcaster's list of connections) raises, and its message reaches no
     # one: not the next WebSocket, which may have what was the first's place
-    # in the server by then. Several follow it, so that one of them does.
+    # in the server by then. Three leave and several follow, so that one of
+    # those has such a place; and, whatever that memory has become, the
+    # server's native half was not asked to send at all (the fixture counts
+    # the bridge's calls to it while it uses the kept ones).
     with r.guard("websocket.send_after_return"):
         if srv.processes > 1:
             raise NotRun("the fixture's state is per process")
-        c = ws("/ws/kept/send_after_return")
-        c.close(1000)
-        c.message()
-        c.s.close()
-        returned = srv.seen("send_after_return")
+        returned = []
+        for k in range(3):
+            c = ws("/ws/kept/send_after_return_%d" % k)
+            c.close(1000)
+            c.message()
+            c.s.close()
+            returned.append(srv.seen("send_after_return_%d" % k))
         others = [ws("/ws/echo/after_return_%d" % k) for k in range(4)]
-        outcomes = srv.json("/send-kept")["outcomes"]
+        answer = srv.json("/send-kept")
         got = []
         for k, other in enumerate(others):
             other.send(1, b"echo %d" % k)
             got.append(other.message())
             other.s.close()
-        r.check("websocket.send_after_return", returned == "returned" and outcomes == ["OSError"]
-                and got == [(1, b"echo %d" % k) for k in range(4)], f"{returned} {outcomes} {got}")
+        r.check("websocket.send_after_return", returned == ["returned"] * 3 and answer["outcomes"] == ["OSError"] * 3
+                and answer["native_sends"] == 0 and got == [(1, b"echo %d" % k) for k in range(4)],
+                f"{returned} {answer} {got}")
     # A subprotocol not offered, a sec-websocket-protocol field, a message
     # past 16 MiB, a send with neither text nor bytes, close code 1005, a
     # 124-byte reason: each raises ValueError.

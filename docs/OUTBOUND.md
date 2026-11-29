@@ -290,9 +290,17 @@ What it does, and doesn't:
   decimal numbers, `a.b.c.d`, with no leading zeros, and is used as it
   is; any other host that ends in a number (`127.1`, `2130706433`,
   `0x7f.0.0.1`, `0177.0.0.1`: all 127.0.0.1 to `getaddrinfo`) is
-  refused, in a request's URL and in a `Location`. So a host that isn't
-  an address literal is a name, and only names go to the resolver
-  (`localhost` is 127.0.0.1 without asking it).
+  refused, in a request's URL and in a `Location`, and connected nowhere
+  as an `H2Origin`'s host (its requests fail with `ERR_H2_CONNECT`): the
+  one check, wherever a host comes in. So a host that isn't an address
+  literal is a name, and only names go to the resolver (`localhost` is
+  127.0.0.1 without asking it).
+- **No address is refused,** and one address has more than one
+  well-formed spelling: `[::ffff:127.0.0.1]` and `[::ffff:7f00:1]` are
+  127.0.0.1, `[0:0:0:0:0:0:0:1]` is `[::1]`, and `0.0.0.0` and `[::]`
+  reach this machine on Linux. An application that filters addresses
+  parses the host and compares addresses, IPv4-mapped IPv6 ones as the
+  IPv4 addresses they are, and never compares the host's text.
 - **A name may resolve to any address,** loopback, private and
   link-local ones among them, and may resolve differently the next time
   it is asked: checking a name's addresses and then fetching it is not a

@@ -156,6 +156,62 @@ def test_a_number_is_not_read_as_a_length() raises:
     assert_true(packed.more())
 
 
+def test_nothing_is_read_after_a_malformed_field() raises:
+    """A string of 8 bytes, a varint of 100,000, then a length past the
+    end: once `next` has said no, the accessors have no field. (The length
+    accessors took the failed field's wire type and the varint before it
+    as an offset.)"""
+    var data: List[UInt8] = [0x1A, 0x08, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x08, 0xA0, 0x8D, 0x06, 0x12, 0x7F]
+    var r = ProtoReader(Span(data))
+    assert_true(r.next())
+    assert_equal(len(r.bytes()), 8)
+    assert_true(r.next())
+    assert_equal(r.uint64(), 100000)
+    assert_false(r.next())
+    assert_true(r.bad)
+    # First the ones that read nothing they shouldn't either way.
+    assert_equal(r.wire, 0)
+    assert_equal(r.field, 0)
+    assert_equal(r.uint64(), 0)
+    assert_equal(r.raw(), 0)
+    assert_equal(len(r.field_bytes()), 0)
+    assert_false(r.text_ok())
+    assert_false(r.packed().more())
+    assert_equal(len(r.bytes()), 0)
+    assert_equal(r.text().byte_length(), 0)
+    assert_false(r.next())
+    assert_equal(len(r.bytes()), 0)
+    # The same after a fixed64 and a fixed32 of that value, and when what
+    # fails is a wire type that doesn't exist.
+    var wide: List[UInt8] = [0x09, 0xA0, 0x86, 0x01, 0, 0, 0, 0, 0, 0x12, 0x7F]
+    var r2 = ProtoReader(Span(wide))
+    assert_true(r2.next())
+    assert_false(r2.next())
+    assert_false(r2.text_ok())
+    assert_equal(r2.fixed64(), 0)
+    assert_equal(len(r2.bytes()), 0)
+    var narrow: List[UInt8] = [0x0D, 0xA0, 0x86, 0x01, 0, 0x12, 0x7F]
+    var r3 = ProtoReader(Span(narrow))
+    assert_true(r3.next())
+    assert_false(r3.next())
+    assert_false(r3.text_ok())
+    assert_equal(len(r3.bytes()), 0)
+    var group: List[UInt8] = [0x0A, 0x02, 0x68, 0x69, 0x13]
+    var r4 = ProtoReader(Span(group))
+    assert_true(r4.next())
+    assert_false(r4.next())
+    assert_true(r4.bad)
+    assert_equal(len(r4.bytes()), 0)
+    assert_false(r4.text_ok())
+    # The end of a well-formed message is not a failure: the last field stays.
+    var good: List[UInt8] = [0x0A, 0x02, 0x68, 0x69]
+    var r5 = ProtoReader(Span(good))
+    assert_true(r5.next())
+    assert_false(r5.next())
+    assert_false(r5.bad)
+    assert_equal(String(r5.text()), "hi")
+
+
 def test_grpc_message_text() raises:
     assert_equal(grpc_message_text("plain words"), "plain words")
     assert_equal(grpc_message_text("100% ü"), "100%25 %C3%BC")

@@ -4,8 +4,10 @@ through a UDP proxy that drops and delays datagrams both ways (`Lossy`), so
 loss detection and the frames sent again are checked too; then across key
 updates aioquic asks for (`key_updates`; the server, built by quic-check
 with QUIC_KEY_UPDATE_PACKETS=200, makes its own every 200 packets as well).
-WebSockets over HTTP/3 (RFC 9220, `websockets`): extended CONNECTs, frames
-in DATA both ways, closes and refusals. Last, a graceful shutdown with a
+More connections than the Retry threshold held at once, none asked for a
+Retry (`many_connections`). WebSockets over HTTP/3 (RFC 9220,
+`websockets`): extended CONNECTs, frames in DATA both ways, closes and
+refusals. Last, a graceful shutdown with a
 request and a WebSocket in flight (`drain`): it ends the server.
 
     python h3_check.py <port>          # the server as it starts by default
@@ -18,6 +20,7 @@ Needs aioquic (pip install aioquic). Exits non-zero on a failure.
 """
 
 import asyncio
+import contextlib
 import gzip
 import os
 import random
@@ -562,7 +565,10 @@ async def views_outlive_a_cancel(port):
     decoded under the views.) /pause holds the worker while the STOP_SENDING
     and another connection's requests are sent, so that they are read in one
     turn, before the handler runs again; each connection gives up a request
-    in turn, since a turn takes the connections in an order of its own."""
+    in turn, since a turn takes the connections in an order of its own. Then
+    the same for a request whose body is still coming, reset by
+    RESET_STREAM (its context, grown for the body, was freed rather than
+    pooled), the other connection's requests having bodies coming too."""
     def head(path, tag, method=b"GET"):
         return [(b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path), (b"x-tag", tag)]
 
@@ -601,18 +607,47 @@ async def views_outlive_a_cancel(port):
             r = await a.request(b"GET", b"/views/seen")
             check(r["body"] == b"2 0", f"views: both handlers' views read as before once they woke ({r['body']})")
             # One with a body still coming, reset by RESET_STREAM: its context,
-            # grown for the body, was freed under the handler (the sanitizer
-            # lane's to see; here the handler's count shows it ran on).
-            sid = a._quic.get_next_available_stream_id()
-            a.http.send_headers(sid, head(b"/views", b"a-request-with-a-body's-field-value-", b"POST"))
-            a.http.send_data(sid, b"x" * 100, end_stream=False)
-            a.transmit()
-            await asyncio.sleep(0.1)  # its handler waits for more
-            a._quic.reset_stream(sid, 0x10C)
-            a.transmit()
-            await asyncio.sleep(0.1)
-            r = await b.request(b"GET", b"/views/seen")
-            check(r["body"] == b"3 0", f"views: and one whose body the client gave up on ({r['body']})")
+            # grown for the body, was freed under the handler. The other
+            # connection's requests, read in the same turn, have bodies
+            # coming too: their contexts grow as the freed one had, into the
+            # room it left, and their heads were decoded under the views
+            # (the handler then counted its field as changed). Should the
+            # allocator not give the room back, the sanitizer lane sees the
+            # freed bytes read.
+            seen = 2
+            for one, other in ((a, b), (b, a)):
+                sid = one._quic.get_next_available_stream_id()
+                one.http.send_headers(sid, head(b"/views", b"a-request-with-a-body's-field-value-", b"POST"))
+                one.http.send_data(sid, b"x" * 100, end_stream=False)
+                one.transmit()
+                await asyncio.sleep(0.1)  # its handler waits for more
+                _, paused = send(other, b"/pause", b"-")
+                other.transmit()
+                await asyncio.sleep(0.03)  # the worker is held
+                one._quic.reset_stream(sid, 0x10C)
+                one.transmit()
+                later = []
+                for i in range(3):
+                    lsid = other._quic.get_next_available_stream_id()
+                    other.http.send_headers(lsid, head(b"/views", b"ANOTHER-REQUEST-WITH-A-BODY'S-VALUE-%d" % i, b"POST"))
+                    other.http.send_data(lsid, b"y" * 100, end_stream=False)
+                    waiter = asyncio.get_running_loop().create_future()
+                    other.waiters[lsid] = waiter
+                    later.append((lsid, waiter))
+                other.transmit()
+                r = await asyncio.wait_for(paused, 5)
+                check(r["headers"].get(":status") == "200", "views: the worker was held meanwhile")
+                await asyncio.sleep(0.1)  # the handler given up has woken
+                for lsid, _ in later:
+                    other.http.send_data(lsid, b"", end_stream=True)
+                other.transmit()
+                for _, waiter in later:
+                    r = await asyncio.wait_for(waiter, 5)
+                    check(r.get("headers", {}).get(":status") == "200", f"views: the other connection's request with a body is answered ({r})")
+                seen += 4
+                r = await other.request(b"GET", b"/views/seen")
+                check(r["body"] == b"%d 0" % seen,
+                      f"views: and one whose body the client gave up on, others' bodies coming ({r['body']}, {seen} 0 wanted)")
 
 
 async def rapid_resets(port):
@@ -620,13 +655,18 @@ async def rapid_resets(port):
     connection has an allowance of 256, filled at 128 a second, as over
     HTTP/2; past it the server closes it with H3_EXCESSIVE_LOAD. By
     RESET_STREAM (the request not yet sent whole), then by STOP_SENDING (sent
-    whole). The count allowed is worked out from the time the client took
-    (and 250 over: requests wait their turn within the stream limit, so what
-    was sent runs ahead of what the server has seen), so a slow run doesn't
-    fail."""
+    whole). Then requests the client makes the server reset, which count
+    the same (a handler was started and stopped for each): a body that ends
+    short of its content-length, and one that runs past it (the client's own
+    RESET_STREAM after that gives the stream's place back, and isn't counted
+    a second time). The count allowed is worked out from the time the client
+    took (and 250 over: requests wait their turn within the stream limit, so
+    what was sent runs ahead of what the server has seen), so a slow run
+    doesn't fail."""
     head = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/slow")]
+    post = [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/echo")]
     loop = asyncio.get_running_loop()
-    for how in ("RESET_STREAM", "STOP_SENDING"):
+    for how in ("RESET_STREAM", "STOP_SENDING", "a body short of its length", "a body past its length"):
         config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
         config.verify_mode = ssl.CERT_NONE
         async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
@@ -637,14 +677,20 @@ async def rapid_resets(port):
                 batch = []
                 for _ in range(50):
                     sid = c._quic.get_next_available_stream_id()
-                    c.http.send_headers(sid, head, end_stream=how == "STOP_SENDING")
+                    if how == "a body short of its length":
+                        c.http.send_headers(sid, post + [(b"content-length", b"5")], end_stream=True)
+                    elif how == "a body past its length":
+                        c.http.send_headers(sid, post + [(b"content-length", b"1")])
+                        c.http.send_data(sid, b"xx", end_stream=False)
+                    else:
+                        c.http.send_headers(sid, head, end_stream=how == "STOP_SENDING")
                     batch.append(sid)
                 c.transmit()
                 await asyncio.sleep(0.01)  # the handlers start
                 for sid in batch:
-                    if how == "RESET_STREAM":
+                    if how == "RESET_STREAM" or how == "a body past its length":
                         c._quic.reset_stream(sid, 0x10C)
-                    else:
+                    elif how == "STOP_SENDING":
                         c._quic.stop_stream(sid, 0x10C)
                 c.transmit()
                 sent += 50
@@ -669,6 +715,26 @@ async def rapid_resets(port):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
         r = await c.request(b"GET", b"/hello")
     check(r["headers"].get(":status") == "200", "rapid resets: the server answers after them")
+
+
+async def many_connections(port):
+    """An endpoint asks every new client for a Retry while 100 of its connections
+    are half open (their handshake neither complete nor failed), not while it
+    holds many: 120 connections are made one after another and kept, none of
+    them was asked for a Retry, and neither is the next. (A connection whose
+    completed handshake left it counted would have the 101st asked.)"""
+    held = contextlib.AsyncExitStack()
+    async with held:
+        for i in range(120):
+            config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+            config.verify_mode = ssl.CERT_NONE
+            c = await held.enter_async_context(connect("127.0.0.1", port, configuration=config, create_protocol=Client))
+            if c._quic._retry_count != 0:
+                check(False, f"many connections: connection {i + 1} made without a Retry")
+        r = await c.request(b"GET", b"/hello")
+        check(r["headers"].get(":status") == "200", "many connections: 120 held, none asked for a Retry")
+        retries, _ = await connected(port, label="many connections, the next")
+        check(retries == 0, f"many connections: nor is the next ({retries})")
 
 
 async def new_tokens(port):
@@ -776,6 +842,7 @@ async def main(port):
     await asyncio.wait_for(bad_qpack(port), 30)
     await asyncio.wait_for(views_outlive_a_cancel(port), 30)
     await asyncio.wait_for(rapid_resets(port), 60)
+    await asyncio.wait_for(many_connections(port), 60)
     await asyncio.wait_for(new_tokens(port), 30)
     await asyncio.wait_for(pmtu(port), 60)
     await asyncio.wait_for(lossy(port), 60)

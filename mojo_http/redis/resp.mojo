@@ -134,10 +134,17 @@ struct ReplyScan(Movable):
     var owed: List[Int]
     """For each array still open, outermost first, the elements it is
     still to have."""
+    var looked: Int
+    """The bytes this scan has gone over since it was made, a part gone
+    over twice counted twice: each element found whole, and what was
+    searched of one that wasn't. It stays near what has arrived (the
+    unfinished element is all that is gone over again); a count, so that
+    a test can say so without a clock."""
 
     def __init__(out self):
         self.at = 0
         self.owed = List[Int]()
+        self.looked = 0
 
     def reset(mut self):
         self.at = 0
@@ -161,6 +168,7 @@ struct ReplyScan(Movable):
             var t = _b(e)
             var le = _line_end(e + 1, rest - 1)
             if le < 0:
+                self.looked += rest
                 if rest > MAX_LINE:
                     self.reset()
                     return -1
@@ -183,6 +191,7 @@ struct ReplyScan(Movable):
                 if t == 36 and count >= 0:
                     size = le + 2 + count + 2
                     if rest < size:
+                        self.looked += le + 2
                         return 0
                     if _b(e + size - 2) != 13 or _b(e + size - 1) != 10:
                         self.reset()
@@ -190,6 +199,7 @@ struct ReplyScan(Movable):
                 elif t == 42 and count > 0:
                     # Its elements follow: it is whole when they are.
                     self.at += size
+                    self.looked += size
                     self.owed.append(count)
                     continue
             else:
@@ -197,6 +207,7 @@ struct ReplyScan(Movable):
                 return -1
             # An element is whole: so is each array it was the last of.
             self.at += size
+            self.looked += size
             while len(self.owed) > 0:
                 self.owed[len(self.owed) - 1] -= 1
                 if self.owed[len(self.owed) - 1] > 0:

@@ -200,7 +200,11 @@ with it.
   buffers stay as they were until the handler has returned, as its views
   of them do. A client may give up 256 requests the server was working
   on at once and 128 a second after, as over HTTP/2; past that the
-  connection closes with H3_EXCESSIVE_LOAD.
+  connection closes with H3_EXCESSIVE_LOAD. A request the server resets
+  because of what the client sent (a body shorter or longer than its
+  `content-length`: H3_MESSAGE_ERROR) counts as one the client gave up,
+  as a stream error does over HTTP/2: its handler was started and
+  stopped all the same.
 - **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
   connections; each connection sends GOAWAY with the first client stream
   it hasn't seen, refuses later ones with H3_REQUEST_REJECTED (never
@@ -221,7 +225,8 @@ table.
 against `tests/h3/h3_server.mojo`, plain and under ASAN, WebSockets
 included, and requests given up while their handlers wait (the views the
 handlers hold read the same when they wake, other requests having come
-meanwhile; a connection that gives up more than its allowance is closed);
+meanwhile; a connection that gives up more than its allowance, or has the
+server reset as many with bodies that disagree with their lengths, is closed);
 unit tests for QPACK (RFC 9204 B.1) and the framing.
 `pixi run h3-grpc-ws-check`, aioquic again: gRPC over HTTP/3 (a unary
 call, deadlines kept by the server, a stream cut by its deadline, ten
@@ -292,8 +297,23 @@ reverse proxy (below). Plain and under ASAN.
   NEW_TOKEN's a day, neither past a restart. An Initial with a Retry token
   that doesn't open is dropped (RFC 9000 8.1.2 allows that instead of
   INVALID_TOKEN, and it builds nothing for a forged source).
-  Without `h3_retry`, an endpoint that holds 4,096 connections asks every
-  new client for a Retry all the same, until it holds fewer.
+  Without `h3_retry`, a worker's endpoint asks every new client for a
+  Retry all the same while 100 of its connections are half open (their
+  handshake neither complete nor failed), so datagrams with made-up
+  source addresses open no more of them: HAProxy's rule and its default
+  (`tune.quic.fe.sec.retry-threshold`). A connection leaves the count
+  when its handshake completes, and when it closes or times out before
+  that (30 s at most); connections whose handshake is complete don't
+  count, however many, so a busy endpoint asks nothing more of its new
+  clients. A hundred datagrams every 30 s are enough to keep an endpoint
+  asking: what that costs a new client is the Retry's round trip.
+  A client that brings a token is not asked, by either rule: a token is
+  proof of the address, which is all a Retry establishes. A NEW_TOKEN
+  token proves the address alone (not the port) and may be used any
+  number of times within its day, so it also keeps a returning client
+  clear of the threshold, and a sender at a real address that has
+  completed one handshake can open connections past it: `h3_retry` and
+  the threshold bound what forged addresses can open, not that.
 - **Limits a client can't move:** handshake (CRYPTO) data is kept out of
   order only within 64 KiB of what TLS has read (CRYPTO_BUFFER_EXCEEDED
   past that); a RESET_STREAM's final size counts against the stream's and
@@ -339,7 +359,8 @@ stream, 50 streams at once; then HTTP/3 through a UDP proxy that drops 5%
 of the datagrams both ways and delays another 5%: a 100 KB upload, four
 300 KB downloads at once and 50 requests at once, every byte checked;
 across key updates, the client's and the server's, which updates every 200
-packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); a NEW_TOKEN
+packets in this build (`-D QUIC_KEY_UPDATE_PACKETS=200`); 120
+connections held at once, none asked for a Retry; a NEW_TOKEN
 token taken back; a field section that doesn't decode, with its FIN;
 path MTU discovery through the proxy on a 1500-byte
 path (datagrams of 1472), one of 1400 (1395) and one of 1350 (no
@@ -352,7 +373,7 @@ started in v1; through a relay playing a NAT, a client rebound to
 new ports during a transfer, with one worker and with four on one port, one that moves
 with a new connection ID, Version Negotiation, stateless reset and ECN marks both ways),
 and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
-tokens).
+tokens, the endpoint's count of half-open connections and its Retries).
 
 **The QUIC Interop Runner** (quic-interop/quic-interop-runner, run with
 the image in `tests/quic/interop`), our server against six clients. The first run
@@ -923,7 +944,13 @@ the startup message it would end the value and begin another parameter.
     `SET LOCAL`) stays on the connection after it returns to the pool.
 - **Text both ways:** parameters as the server would read them in SQL,
   results as it writes them (`Rows.text`, `int`, `float`, `bool`,
-  `is_null`, column names and type OIDs).
+  `is_null`, column names and type OIDs). A cell the result doesn't
+  have (a row past the last, a column past those the server described)
+  reads as NULL, as libpq's `PQgetvalue` does: how many columns there
+  are is the server's to say, `Rows.column_count()` the application's
+  to check where it matters. A row comes after its statement's one
+  description: a row without one, or a second description, ends the
+  connection (`ERR_PG_PROTOCOL`).
 - **Failures:** a server error is `ERR_PG` with `SQLSTATE message`
   (`sqlstate` takes the code out); a connection lost mid-query fails what
   it had sent (`ERR_PG_LOST`) and moves the rest; a query given up on
@@ -933,8 +960,11 @@ the startup message it would end the value and begin another parameter.
   Before the session is ready, when nothing about the server is
   authenticated, libpq's bounds: 2,000 bytes for an authentication
   request or a protocol negotiation, 30,000 for anything else (an error,
-  a parameter, a notice), the length's own four bytes counted. After,
-  `max_result` and 1 MiB. A message that announces more ends the
+  a parameter, a notice), the length's own four bytes counted. Once
+  AuthenticationOk has come, a notice or an error goes by the session's
+  limit, as in libpq: a server's warning at login (a role's setting it
+  can't apply), or a pooler's error, may be longer, and its text is
+  kept. After, `max_result` and 1 MiB. A message that announces more ends the
   connection when its length is read (`ERR_PG_PROTOCOL`), and no room is
   made for it; so does a transaction answered with more results than it
   has statements, and a row with more or fewer columns than its

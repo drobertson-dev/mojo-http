@@ -115,24 +115,38 @@ struct Rows(Movable, Sized):
 
     @always_inline
     def _cell(self, r: Int, c: Int) -> Int:
+        """Where the cell's two entries are in `cells`, or -1 for a row or
+        a column the result doesn't have: the statement says how many
+        columns the application expects, the server how many there are."""
+        if r < 0 or r >= self.count or c < 0 or c >= self.columns:
+            return -1
         return 2 * (r * self.columns + c)
 
     def is_null(self, r: Int, c: Int) -> Bool:
-        return self.cells[self._cell(r, c) + 1] < 0
+        """Whether the cell is NULL. A cell the result doesn't have (a row
+        past the last, a column past the row's) reads as NULL through
+        every accessor."""
+        var at = self._cell(r, c)
+        return at < 0 or self.cells[at + 1] < 0
 
     def cell_ptr(self, r: Int, c: Int) -> Int:
         """The address of the cell's text (valid while the rows are)."""
-        return Int(self.data.unsafe_ptr()) + self.cells[self._cell(r, c)]
+        var at = self._cell(r, c)
+        return Int(self.data.unsafe_ptr()) + (self.cells[at] if at >= 0 else 0)
 
     def cell_len(self, r: Int, c: Int) -> Int:
         """The length of the cell's text; 0 for NULL."""
-        return max(self.cells[self._cell(r, c) + 1], 0)
+        var at = self._cell(r, c)
+        return max(self.cells[at + 1], 0) if at >= 0 else 0
 
     def bytes(ref self, r: Int, c: Int) -> Span[UInt8, origin_of(self.data)]:
         """The cell's bytes (none for NULL): a view that keeps the rows
         alive while it's used."""
-        var at = self.cells[self._cell(r, c)]
-        return Span(self.data)[at : at + self.cell_len(r, c)]
+        var at = self._cell(r, c)
+        if at < 0:
+            return Span(self.data)[0:0]
+        var start = self.cells[at]
+        return Span(self.data)[start : start + max(self.cells[at + 1], 0)]
 
     def text(ref self, r: Int, c: Int) -> StringSpan[origin_of(self.data)]:
         """The cell as text ("" for NULL), a view as `bytes` is."""

@@ -22,7 +22,9 @@ few KB, a fifth of its time on an M1. Code lengths are limited to 15 bits (7 for
 code-length code) by zlib's method: deepen the shallowest leaf for each
 pair that overflows, then give the longest codes to the rarest symbols."""
 
+from std.atomic import Atomic
 from std.bit import bit_reverse, bit_width, count_trailing_zeros
+from std.ffi import _Global
 from std.math import log2
 from std.memory import unsafe_memcpy, unsafe_memset
 
@@ -284,6 +286,22 @@ def _build_codes(lens: List[Int], nsym: Int, max_bits: Int, mut codes: List[Int]
             next[unsafe_offset=n] += 1
 
 
+def _none_made() -> Int64:
+    return 0
+
+
+@no_inline
+def deflaters_made(more: Int = 0) -> Int:
+    """How many `Deflater`s this process has made, after `more` more (for
+    the tests: an encoder is 400 KiB of tables to make, and code that only
+    decodes should make none)."""
+    try:
+        var made = _Global["mojo_http.deflaters_made", _none_made].get_or_create_ptr()
+        return Int(Atomic[Int64].fetch_add(made, Int64(more))) + more
+    except:
+        return 0
+
+
 struct Deflater(Movable):
     """A deflate encoder whose tables are reused from one body to the next
     (one per worker)."""
@@ -347,6 +365,7 @@ struct Deflater(Movable):
     var fixed_dist_code: List[Int]
 
     def __init__(out self, level: Int = 6):
+        _ = deflaters_made(1)
         self.level = 0
         self.max_chain = 0
         self.nice = 0

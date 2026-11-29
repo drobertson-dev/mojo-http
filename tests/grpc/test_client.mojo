@@ -11,7 +11,6 @@
 
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
-from std.time import perf_counter_ns
 
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.grpc import (
@@ -28,6 +27,7 @@ from mojo_http.grpc import (
     grpc_status,
 )
 from mojo_http.compress import Gzip
+from mojo_http.compress.deflate import deflaters_made
 from mojo_http.grpc.call import _GZIP, _decode
 from mojo_http.http import HttpServer, Request, Response, Router
 from mojo_http.http.buffer import ByteBuf
@@ -480,48 +480,28 @@ def test_a_coding_the_client_doesnt_have_is_refused_when_made() raises:
     assert_true(refused)
 
 
-@no_inline
-def coders_made(n: Int) -> Int:
-    """Make `n` gzip coders, each used for one byte: the nanoseconds each."""
-    var out = ByteBuf(64)
-    var t = perf_counter_ns()
-    for _ in range(n):
-        var g = Gzip()
-        out.clear()
-        g.compress(Int("x".unsafe_ptr()), 1, out)
-    return Int(perf_counter_ns() - t) // n
-
-
-@no_inline
-def decoded(n: Int, coded: ByteBuf, mut bad: Int) -> Int:
-    """`_decode` the gzip message `n` times: the nanoseconds each."""
-    var out = ByteBuf(64)
-    var t = perf_counter_ns()
-    for _ in range(n):
-        if _decode(_GZIP, coded.read_ptr(), coded.readable(), out) != 0 or out.readable() != 5:
-            bad += 1
-    return Int(perf_counter_ns() - t) // n
-
-
-def test_a_gzip_message_costs_far_less_than_an_encoder() raises:
-    # A message of five bytes, gzip-coded. Decoding it needs a decoder
-    # and no encoder, whose tables are 400 KiB to make: made for every
-    # message, they were all of what a small message cost (50 us), and a
-    # stream of them took a worker. The measure is the encoder itself, in
-    # the same loop on the same machine: the least of five rounds each,
-    # and a decode must come to under a quarter of it (it is a sixteenth;
-    # with an encoder made for each, it is all of it and more).
+def test_a_gzip_message_is_decoded_without_an_encoder() raises:
+    # A message of five bytes, gzip-coded. Decoding it needs a decoder and
+    # no encoder, whose tables are 400 KiB to make: made for every message,
+    # they were all of what a small message cost (50 us), and a stream of
+    # them took a worker. The measure is how many encoders the process
+    # has made: one here to code the message, and none for a hundred
+    # messages decoded (it was one each).
     var g = Gzip()
     var coded = ByteBuf(64)
     g.compress(Int("hello".unsafe_ptr()), 5, coded)
-    var bad = 0
-    var coder = 1 << 62
-    var decode = 1 << 62
-    for _ in range(5):
-        coder = min(coder, coders_made(200))
-        decode = min(decode, decoded(200, coded, bad))
-    assert_equal(bad, 0)
-    assert_true(decode * 4 < coder, String("a message took ", decode, " ns to decode; a whole gzip coder takes ", coder, " ns to make"))
+    var out = ByteBuf(64)
+    var before = deflaters_made()
+    assert_true(before >= 1, String("encoders counted: ", before))
+    for _ in range(100):
+        assert_equal(_decode(_GZIP, coded.read_ptr(), coded.readable(), out), 0)
+        assert_equal(out.readable(), 5)
+    var made = deflaters_made() - before
+    assert_true(made == 0, String("gzip encoders made to decode 100 messages: ", made))
+    # The count is of encoders: the next one is counted.
+    var another = Gzip()
+    assert_equal(deflaters_made() - before, 1)
+    _ = another^
 
 
 def main() raises:

@@ -15,7 +15,9 @@ when the timer fires next (`timer_deadline`) and what to do then
 Nothing here allocates for a packet: the records go into one list per
 space, which keeps its capacity (the start no packet still needs is
 dropped as packets are sent: `_trim_items`), and acknowledged and lost
-packets leave `sent` in place, into lists the connection reuses. Before,
+packets leave `sent` in place, into lists the connection reuses: they are
+the oldest, or nearly, so the list's start moves up to the packets that
+stay (`Space.sent_from`) and the packets above them aren't touched. Before,
 each packet carried its own list, copied on every ACK: some 60 allocations
 a 30 KB HTTP/3 response (bench/alloc_census.py).
 
@@ -70,7 +72,13 @@ struct Space(Movable):
     var next_pn: Int
     var largest_acked: Int
     var sent: List[SentPacket]
-    """In packet number order."""
+    """In packet number order; those not yet acknowledged or lost are
+    `sent[sent_from:]`."""
+    var sent_from: Int
+    """Where `sent` begins: the packets before it have left. They leave from
+    the low end (an acknowledgment's, and those it shows lost below it), so
+    the start moves and the rest stay where they are; the room goes when a
+    packet is sent (`Recovery._trim_sent`)."""
     var items: List[Int]
     """The records the packets in `sent` carry, in sending order."""
     var items_base: Int
@@ -97,6 +105,7 @@ struct Space(Movable):
         self.next_pn = 0
         self.largest_acked = -1
         self.sent = List[SentPacket]()
+        self.sent_from = 0
         self.items = List[Int]()
         self.items_base = 0
         self.loss_time = 0
@@ -112,6 +121,11 @@ struct Space(Movable):
         self.ect1 = 0
         self.ce = 0
 
+    @always_inline
+    def unacked(self) -> Int:
+        """How many packets are in `sent`."""
+        return len(self.sent) - self.sent_from
+
 
 struct Recovery(Movable):
     var latest_rtt: Int
@@ -123,6 +137,10 @@ struct Recovery(Movable):
     """The peer's max_ack_delay, in ns (it applies in the application data
     space only)."""
     var pto_count: Int
+    var steps: Int
+    """Packets in `sent` looked at or moved, by ACK frames and loss detection, since
+    the start: what an ACK frame costs, for the tests (a frame's count doesn't grow
+    with the packets in flight, only with those that leave)."""
     var spaces: List[Space]
     var handshake_confirmed: Bool
     var cwnd: Int
@@ -150,6 +168,7 @@ struct Recovery(Movable):
         self.has_rtt_sample = False
         self.max_ack_delay = 25_000_000
         self.pto_count = 0
+        self.steps = 0
         self.spaces = List[Space]()
         for _ in range(3):
             self.spaces.append(Space())
@@ -181,7 +200,7 @@ struct Recovery(Movable):
         self.recovery_start = -1
         self.max_datagram = MAX_DATAGRAM
         for s in range(len(self.spaces)):
-            for i in range(len(self.spaces[s].sent)):
+            for i in range(self.spaces[s].sent_from, len(self.spaces[s].sent)):
                 self.spaces[s].sent[i].in_flight = False
             self.spaces[s].eliciting_in_flight = 0
         self.bytes_in_flight = 0
@@ -202,6 +221,7 @@ struct Recovery(Movable):
             self.spaces[space].eliciting_in_flight += 1
             self.bytes_in_flight += size
         self._trim_items(space)
+        self._trim_sent(space)
         var at = self.spaces[space].items_base + len(self.spaces[space].items)
         for k in range(len(items)):
             self.spaces[space].items.append(items[k])
@@ -224,17 +244,38 @@ struct Recovery(Movable):
         var n = len(self.spaces[space].items)
         if n == 0:
             return
-        if len(self.spaces[space].sent) == 0:
+        if self.spaces[space].unacked() == 0:
             self.spaces[space].items_base += n
             self.spaces[space].items.clear()
             return
-        var drop = self.spaces[space].sent[0].item_at - self.spaces[space].items_base
+        var drop = self.spaces[space].sent[self.spaces[space].sent_from].item_at - self.spaces[space].items_base
         if drop < 1024 or 2 * drop < n:
             return
         for k in range(n - drop):
             self.spaces[space].items[k] = self.spaces[space].items[k + drop]
         self.spaces[space].items.resize(n - drop, 0)
         self.spaces[space].items_base += drop
+
+    def _trim_sent(mut self, space: Int):
+        """Give up the start of `sent` that its packets have left (before
+        `sent_from`): all of it once none is left, else when that's at least
+        half the list (and 1024 packets), moving the rest to the front. Only
+        here, when a packet is sent: an ACK frame never pays for it, and a
+        packet is moved once for at least one that left."""
+        var gone = self.spaces[space].sent_from
+        if gone == 0:
+            return
+        var n = len(self.spaces[space].sent)
+        if gone == n:
+            self.spaces[space].sent.clear()
+            self.spaces[space].sent_from = 0
+            return
+        if gone < 1024 or 2 * gone < n:
+            return
+        for k in range(n - gone):
+            self.spaces[space].sent[k] = self.spaces[space].sent[k + gone]
+        self._keep_first(space, n - gone)
+        self.spaces[space].sent_from = 0
 
     def _keep_first(mut self, space: Int, n: Int):
         """`sent` cut to its first `n` (those kept, moved to the front)."""
@@ -289,20 +330,11 @@ struct Recovery(Movable):
         # whole list, and a packet holds a couple of hundred ACK frames: with ten
         # thousand packets in flight, one datagram of frames that acknowledged nothing
         # cost 14 ms.)
-        var n = len(self.spaces[space].sent)
-        var kept = -1  # where the next packet that stays goes, once one has left
-        var from_ = 0  # packets before this are dealt with
+        var from_ = self.spaces[space].sent_from  # packets before this are dealt with
+        var last = from_  # past the last packet acknowledged
         for k in range(len(acked_ranges)):
             var lo = self._sent_at_or_after(space, acked_ranges.start(k), from_)
             var hi = self._sent_at_or_after(space, acked_ranges.end(k), lo)
-            if lo == hi:
-                continue
-            if kept < 0:
-                kept = lo
-            else:
-                for m in range(from_, lo):
-                    self.spaces[space].sent[kept] = self.spaces[space].sent[m]
-                    kept += 1
             for m in range(lo, hi):
                 var p = self.spaces[space].sent[m]
                 if p.pn == largest:
@@ -310,14 +342,28 @@ struct Recovery(Movable):
                 if p.ack_eliciting:
                     any_eliciting = True
                 acked.append(p)
+            if hi > lo:
+                last = hi
             from_ = hi
-        if kept >= 0:
-            for m in range(from_, n):
-                self.spaces[space].sent[kept] = self.spaces[space].sent[m]
-                kept += 1
-            self._keep_first(space, kept)
         if len(acked) == first:
             return True
+        # The packets that stay below the last one acknowledged move up to it, and the
+        # list's start with them: those above, which may be all the rest of ten
+        # thousand, stay where they are. (Moved down over the gap instead, every frame
+        # that acknowledged one packet cost a walk of the list.) What stays below is
+        # little: loss detection, next, takes all of it but the last few.
+        var w = last
+        var j = len(acked) - 1
+        var at = last - 1
+        while at >= self.spaces[space].sent_from:
+            self.steps += 1
+            if j >= first and acked[j].pn == self.spaces[space].sent[at].pn:
+                j -= 1  # it left
+            else:
+                w -= 1
+                self.spaces[space].sent[w] = self.spaces[space].sent[at]
+            at -= 1
+        self.spaces[space].sent_from = w
         if largest_newly_time >= self.path_start and any_eliciting:
             self._update_rtt(now - largest_newly_time, ack_delay, space)
         for i in range(first, len(acked)):
@@ -329,13 +375,14 @@ struct Recovery(Movable):
         self.pto_count = 0  # the peer is answering (we're a server: validated)
         return True
 
-    def _sent_at_or_after(self, space: Int, pn: Int, start: Int) -> Int:
+    def _sent_at_or_after(mut self, space: Int, pn: Int, start: Int) -> Int:
         """The index, from `start` on, of the first packet in `sent` numbered `pn` or
         higher (its length if none)."""
         var lo = start
         var hi = len(self.spaces[space].sent)
         while lo < hi:
             var mid = (lo + hi) // 2
+            self.steps += 1
             if self.spaces[space].sent[mid].pn < pn:
                 lo = mid + 1
             else:
@@ -365,22 +412,39 @@ struct Recovery(Movable):
         var delay = self._loss_delay()
         var lost_before = now - delay
         var first_lost = len(lost)
-        var kept = 0
-        for i in range(len(self.spaces[space].sent)):
+        # `sent` is in packet number order, and only packets up to the largest
+        # acknowledged can be lost: the walk ends at the first one above it. (It went
+        # on over all the packets in flight, for every ACK frame that acknowledged
+        # one.) Those up to it that stay, the last few, move up to the packets above,
+        # and the list's start with them, as in `on_ack`.
+        var from_ = self.spaces[space].sent_from
+        var kept = from_
+        var i = from_
+        while i < len(self.spaces[space].sent):
             var p = self.spaces[space].sent[i]
-            if p.pn <= largest and (p.time_sent <= lost_before or largest >= p.pn + PACKET_THRESHOLD):
+            if p.pn > largest:
+                break
+            self.steps += 1
+            i += 1
+            if p.time_sent <= lost_before or largest >= p.pn + PACKET_THRESHOLD:
                 if p.in_flight:
                     self.bytes_in_flight -= p.size
                     self.spaces[space].eliciting_in_flight -= 1
                 lost.append(p)
                 continue
-            if p.pn <= largest:
-                var when = p.time_sent + delay
-                if self.spaces[space].loss_time == 0 or when < self.spaces[space].loss_time:
-                    self.spaces[space].loss_time = when
+            var when = p.time_sent + delay
+            if self.spaces[space].loss_time == 0 or when < self.spaces[space].loss_time:
+                self.spaces[space].loss_time = when
             self.spaces[space].sent[kept] = p
             kept += 1
-        self._keep_first(space, kept)
+        if kept < i:
+            var w = i
+            while kept > from_:
+                self.steps += 1
+                kept -= 1
+                w -= 1
+                self.spaces[space].sent[w] = self.spaces[space].sent[kept]
+            self.spaces[space].sent_from = w
         if len(lost) > first_lost:
             self._on_lost_cc(lost, first_lost, now)
 
@@ -482,10 +546,11 @@ struct Recovery(Movable):
     def discard_space(mut self, space: Int):
         """Keys for `space` are gone (RFC 9002 6.4): its packets no longer
         count."""
-        for i in range(len(self.spaces[space].sent)):
+        for i in range(self.spaces[space].sent_from, len(self.spaces[space].sent)):
             if self.spaces[space].sent[i].in_flight:
                 self.bytes_in_flight -= self.spaces[space].sent[i].size
         self.spaces[space].sent.clear()
+        self.spaces[space].sent_from = 0
         self.spaces[space].eliciting_in_flight = 0
         self.spaces[space].loss_time = 0
         self.spaces[space].discarded = True

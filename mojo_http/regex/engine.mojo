@@ -2066,7 +2066,8 @@ struct Regex(Copyable, Movable):
         if len(cps) < 16:
             return self._nfa(cps, 0, List[Int](), _B_EDGE)
         var held = 0
-        return self._dfa(cps, held)
+        var built = 0
+        return self._dfa(cps, held, built)
 
     def search_with(self, text: StringSpan, dfa: Bool) -> Bool:
         """`search` on one engine, whatever the input's length (for
@@ -2075,7 +2076,8 @@ struct Regex(Copyable, Movable):
             return False
         var cps = _codepoints(text)
         var held = 0
-        return self._dfa(cps, held) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
+        var built = 0
+        return self._dfa(cps, held, built) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
 
     def _bits(self, c: Int) -> Int:
         """What the looks need to know of a character."""
@@ -2132,9 +2134,10 @@ struct Regex(Copyable, Movable):
             prev = next
         return False
 
-    def _dfa(self, cps: List[Int], mut most: Int) -> Bool:
+    def _dfa(self, cps: List[Int], mut most: Int, mut built: Int) -> Bool:
         """The lazy DFA over `cps`. `most` is left at the most NFA states
-        its cache held at once (for the tests: what a search keeps)."""
+        its cache held at once, and `built` at the transitions it had to
+        compute (for the tests: what a search keeps, and what it reuses)."""
         var k = len(self.bounds) + 1
         var keys = Dict[String, Int]()
         var pending = List[List[Int]]()
@@ -2147,7 +2150,10 @@ struct Regex(Copyable, Movable):
         var mark = 0
         var clears = 0
         var held = 0  # NFA states in the cache's DFA states: what it costs to keep
-        var cur = _intern(keys, pending, prevs, _B_EDGE, List[Int]())
+        pending.append(List[Int]())
+        prevs.append(_B_EDGE)
+        keys[_state_key(_B_EDGE, pending[0])] = 0
+        var cur = 0
         var n = len(cps)
         for pos in range(n + 1):
             var cls = self._class_of(cps[pos]) if pos < n else -1
@@ -2181,26 +2187,37 @@ struct Regex(Copyable, Movable):
                         step_seen[t] = mark
                         target.append(t)
             _sort_ints(target)
-            var cleared = False
-            if len(pending) >= _DFA_STATES or held + len(target) > _DFA_HELD:
-                clears += 1
-                if clears > _DFA_CLEARS:
-                    # The cache keeps filling: finish on the NFA from here.
-                    return self._nfa(cps, pos + 1, target, next)
-                keys = Dict[String, Int]()
-                pending = List[List[Int]]()
-                prevs = List[Int]()
-                trans = Dict[Int, Int]()
-                cleared = True
-                held = 0
-            var before = len(pending)
-            var size = len(target)
-            var nx = _intern(keys, pending, prevs, next, target^)
-            if len(pending) > before:
-                held += size
+            built += 1
+            # Is the state it leads to one the cache has? Only a state that
+            # has to be added is charged to the budget: a search whose
+            # states are large stays on the ones it has built.
+            var name = _state_key(next, target)
+            var known = keys.get(name)
+            var nx: Int
+            if known:
+                nx = known.value()
+                trans[key] = nx
+            else:
+                var cleared = False
+                if len(pending) >= _DFA_STATES or held + len(target) > _DFA_HELD:
+                    clears += 1
+                    if clears > _DFA_CLEARS:
+                        # The cache keeps filling: finish on the NFA from here.
+                        return self._nfa(cps, pos + 1, target, next)
+                    keys = Dict[String, Int]()
+                    pending = List[List[Int]]()
+                    prevs = List[Int]()
+                    trans = Dict[Int, Int]()
+                    cleared = True
+                    held = 0
+                held += len(target)
                 most = max(most, held)
-            if not cleared:
-                trans[key] = nx  # the state it leaves from is gone after a clear
+                pending.append(target^)
+                prevs.append(next)
+                nx = len(pending) - 1
+                keys[name] = nx
+                if not cleared:
+                    trans[key] = nx  # the state it leaves from is gone after a clear
             cur = nx
         return False
 
@@ -2250,17 +2267,13 @@ comptime _DFA_CLEARS = 8
 """Clears before a search gives the DFA up for the NFA."""
 
 
-def _intern(mut keys: Dict[String, Int], mut pending: List[List[Int]], mut prevs: List[Int], prev: Int, var states: List[Int]) -> Int:
+def _state_key(prev: Int, states: List[Int]) -> String:
+    """A DFA state's name in the cache: the bits of the character before
+    it and its NFA states, sorted."""
     var key = String(prev, ":")
     for s in states:
         key += String(s, ",")
-    var hit = keys.get(key)
-    if hit:
-        return hit.value()
-    pending.append(states^)
-    prevs.append(prev)
-    keys[key] = len(pending) - 1
-    return len(pending) - 1
+    return key
 
 
 def _sort_ints(mut a: List[Int]):

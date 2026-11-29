@@ -1451,6 +1451,10 @@ struct JsonReader(Movable):
     names are static strings), or -1 and an index. Turned into JSON only
     for an error."""
     var depth: Int
+    var steps: Int
+    """What forgetting a repeated key's errors and putting a model's errors
+    in field order has cost: errors looked at. A count for the tests: it
+    follows the errors, not their square."""
 
     def __init__(out self, text: StringSpan, root: StaticString = ""):
         """`root`: the first part of every location ("body"), if any."""
@@ -1463,6 +1467,7 @@ struct JsonReader(Movable):
         self.errors = List[String]()
         self._loc = List[Int]()
         self.depth = 0
+        self.steps = 0
         if root.byte_length() > 0:
             self.push(root)
 
@@ -1899,41 +1904,59 @@ struct JsonReader(Movable):
         return False
 
 
-def _forget(mut r: JsonReader, first: Int, mut owner: List[Int], f: Int):
-    """Drop the errors of field `f` (its value is being replaced). One pass:
-    the errors kept move down over the ones dropped, in order (a pop from
-    the middle per error made a repeated key cost the square of the errors
-    a request can carry)."""
-    var kept = 0
-    for k in range(len(owner)):
-        if owner[k] != f:
-            if kept != k:
-                r.errors.swap_elements(first + kept, first + k)
-                owner[kept] = owner[k]
-            kept += 1
-    if kept < len(owner):
-        r.errors.shrink(first + kept)
-        owner.shrink(kept)
+def _forget(mut r: JsonReader, first: Int, mut runs: List[Int], f: Int) -> Bool:
+    """Forget the errors of field `f` (its value is being replaced). A
+    field's errors lie together, from `runs[2 * f]` to `runs[2 * f + 1]`
+    after `first`: if they are the last, they go now; if other fields'
+    errors lie after them they stay where they are, no longer the field's,
+    and True is returned for `_by_field` to leave them out. Either way the
+    cost is what is forgotten, not what is held (a pop from the middle per
+    error cost the square of the errors a request can carry; a pass over
+    all of them per repeated key, the errors times the repeats)."""
+    if len(runs) == 0:
+        return False
+    var b = runs[2 * f]
+    var e = runs[2 * f + 1]
+    runs[2 * f] = 0
+    runs[2 * f + 1] = 0
+    if e == b:
+        return False
+    if e == len(r.errors) - first:
+        r.steps += e - b
+        r.errors.shrink(first + b)
+        return False
+    r.steps += 1
+    return True
 
 
-def _by_field(mut r: JsonReader, first: Int, owner: List[Int]):
-    """Reorder the errors since `first` by field, keeping each field's own
-    errors in order."""
+@always_inline
+def _note(r: JsonReader, first: Int, mut runs: List[Int], fields: Int, f: Int, b: Int, mut last: Int) -> Bool:
+    """Field `f`'s errors are those from `b` after `first` to the end, if
+    any. True if a later field's errors are before them (`last` is the
+    last field that had any)."""
+    var e = len(r.errors) - first
+    if e == b:
+        return False
+    if len(runs) == 0:
+        runs.resize(2 * fields, 0)
+    runs[2 * f] = b
+    runs[2 * f + 1] = e
+    if f < last:
+        return True
+    last = f
+    return False
+
+
+def _by_field(mut r: JsonReader, first: Int, runs: List[Int]):
+    """Put the errors since `first` in field order, each field's own in the
+    order they came, and leave out those forgotten: one pass."""
     var sorted = List[String]()
-    var lo = 0
-    var done = 0
-    while done < len(owner):
-        var next = 1 << 30
-        for k in range(len(owner)):
-            if owner[k] >= lo and owner[k] < next:
-                next = owner[k]
-        for k in range(len(owner)):
-            if owner[k] == next:
-                sorted.append(r.errors[first + k].copy())
-                done += 1
-        lo = next + 1
-    for k in range(len(sorted)):
-        r.errors[first + k] = sorted[k].copy()
+    for f in range(len(runs) // 2):
+        for k in range(runs[2 * f], runs[2 * f + 1]):
+            sorted.append(r.errors[first + k].copy())
+    r.steps += len(r.errors) - first
+    r.errors.shrink(first)
+    r.errors.extend(sorted^)
 
 
 @always_inline
@@ -2354,9 +2377,13 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
     var seen = 0
     r.depth += 1
     # Errors are reported in field order, as Pydantic reports them:
-    # `owner` has the field of each error since `first`.
+    # `runs` has where each field's errors begin and end after `first`
+    # (two ints a field, once there is an error), and `mixed` is whether
+    # they are out of that order or have forgotten ones among them.
     var first = len(r.errors)
-    var owner = List[Int]()
+    var runs = List[Int]()
+    var last = -1
+    var mixed = False
     r.i += 1
     r.ws()
     if r.peek() == 0x7D:
@@ -2383,12 +2410,14 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
                     if seen & (1 << f) != 0:
                         # A repeated field: the last one wins.
                         drop[types[f]](fa)
-                        _forget(r, first, owner, f)
+                        if _forget(r, first, runs, f):
+                            mixed = True
+                    var from_ = len(r.errors) - first
                     r.push(materialize[names[f]]())
                     decode[types[f]](r, fa)
                     r.pop()
-                    while len(owner) < len(r.errors) - first:
-                        owner.append(f)
+                    if _note(r, first, runs, N, f, from_, last):
+                        mixed = True
                     seen |= 1 << f
             if not matched:
                 r.skip()
@@ -2403,19 +2432,21 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
                     _field_default[FT](fa)
                 else:
                     comptime if kind[FT.Value]() != K_OPTIONAL:
+                        var from_ = len(r.errors) - first
                         r.missing(materialize[names[f]](), start)
-                        while len(owner) < len(r.errors) - first:
-                            owner.append(f)
+                        if _note(r, first, runs, N, f, from_, last):
+                            mixed = True
                     zero[FT](fa)
             else:
                 comptime if kind[FT]() != K_OPTIONAL:
+                    var from_ = len(r.errors) - first
                     r.missing(materialize[names[f]](), start)
-                    while len(owner) < len(r.errors) - first:
-                        owner.append(f)
+                    if _note(r, first, runs, N, f, from_, last):
+                        mixed = True
                 zero[FT](fa)
     r.depth -= 1
-    if len(owner) > 1:
-        _by_field(r, first, owner)
+    if mixed:
+        _by_field(r, first, runs)
 
 
 def decode[T: AnyType](mut r: JsonReader, addr: Int):
