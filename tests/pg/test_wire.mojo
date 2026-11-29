@@ -1,7 +1,9 @@
 # The PostgreSQL driver's pieces that don't need a server
 # (mojo_http/pg/): its messages as bytes, error fields, rows and their
-# conversions, parameters, the URL form of a config, and the password
-# exchanges (SCRAM against RFC 7677's example, md5 against Python's).
+# conversions, parameters, the URL form of a config, the password
+# exchanges (SCRAM against RFC 7677's example, md5 against Python's), and
+# a listener's inbox: what it holds while its oldest are dropped. A NUL
+# in what goes into the startup message.
 
 from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 
@@ -9,6 +11,9 @@ from mojo_http.pg.auth import Scram, b64_decode, b64_encode, md5_password
 from mojo_http.client.link import address_is_local
 from mojo_http.net.tcp import IPV6
 from mojo_http.pg.client import (
+    _Listen,
+    _listen_pop,
+    _listen_push,
     SSL_ALLOW,
     SSL_DEFAULT,
     SSL_DISABLE,
@@ -17,6 +22,7 @@ from mojo_http.pg.client import (
     SSL_VERIFY_CA,
     SSL_VERIFY_FULL,
     PgConfig,
+    Postgres,
     effective_sslmode,
 )
 from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
@@ -27,7 +33,9 @@ from mojo_http.pg.wire import (
     message_header,
     parse_error,
     put_bind,
+    put_cstr,
     put_execute,
+    put_i32,
     put_parse,
     put_startup,
     put_sync,
@@ -302,6 +310,97 @@ def test_md5_password() raises:
         salt.append(UInt8(i + 1))
     assert_equal(md5_password("md5user", "md5pass", Int(salt.unsafe_ptr())), "md5b5dfd8fbdd6fc9174cc8e85dfa598fa2")
     _ = salt^
+
+
+def _notification(pid: Int, channel: StringSpan, payload: StringSpan) -> List[UInt8]:
+    """A NotificationResponse's body."""
+    var out = List[UInt8]()
+    put_i32(out, pid)
+    put_cstr(out, channel)
+    put_cstr(out, payload)
+    return out^
+
+
+def test_a_listener_s_inbox_gives_back_what_it_drops() raises:
+    # A listener nobody takes from: 100 may wait, 5000 arrive, each about
+    # a kilobyte. What it holds is what waits (and as much again before it
+    # tidies), not everything that ever came.
+    var names = List[String]()
+    names.append("ch")
+    var l = _Listen(0, names^, 100)
+    var at = Int(Pointer(to=l))
+    var one = 4 + 4 + 2 + 4 + 1000  # the pid, and each part behind its length
+    var most = 0
+    for i in range(5000):
+        var payload = String(i)
+        payload += String("x") * (1000 - payload.byte_length())
+        var m = _notification(i, "ch", payload)
+        _listen_push(at, Int(m.unsafe_ptr()), len(m))
+        _ = m^
+        most = max(most, len(l.inbox))
+    assert_equal(l.count, 100)
+    assert_equal(l.dropped, 4900)
+    assert_true(most <= 2 * 100 * one + 65536 + one, String("the inbox came to ", most, " bytes"))
+    # And what waits is the last hundred, whole and in order.
+    for i in range(4900, 5000):
+        _listen_pop(Pointer[_Listen, MutUntrackedOrigin](unsafe_from_address=at))
+        assert_equal(l.pid, i)
+        assert_equal(String(unsafe_from_utf8=Span(l.channel)), "ch")
+        assert_equal(len(l.payload), 1000)
+        assert_true(String(unsafe_from_utf8=Span(l.payload)).startswith(String(i, "x")))
+    assert_equal(l.count, 0)
+    assert_equal(len(l.inbox), 0)
+    _ = l^
+
+
+def _refused(url: StringSpan) -> Bool:
+    try:
+        _ = Postgres(url)
+    except e:
+        return String(e) == "postgres: a NUL in the user, database, application name or host"
+    return False
+
+
+def test_a_nul_in_a_startup_parameter_is_refused() raises:
+    # The startup message is names and values, each ended by a NUL: one
+    # inside a value would end it there, and what follows would be read as
+    # parameters nobody set (`options`, here).
+    var out = List[UInt8]()
+    put_startup(out, "app\x00options\x00-c search_path=other", "d", "svc")
+    assert_true(String(unsafe_from_utf8=Span(out)[8:]).startswith("user\x00app\x00options\x00-c search_path=other\x00database\x00"))
+    _ = out^
+    # So a handle isn't made from one. `%00` is how a URL carries it.
+    assert_true(_refused("postgres://app%00options%00-c%20search_path=other:pw@127.0.0.1:5432/d?sslmode=disable"))
+    assert_true(_refused("postgres://app:pw@127.0.0.1:5432/d%00options%00-c%20role=other?sslmode=disable"))
+    assert_true(_refused("postgres://app:pw@127.0.0.1:5432/d?sslmode=disable&application_name=svc%00options%00-c%20role=other"))
+    # And a config filled in by hand, its host included (a URL's host is
+    # taken as written, `%00` three characters).
+    var config = PgConfig.parse("postgres://app:pw@127.0.0.1:5432/d?sslmode=disable")
+    config.user = String("app\x00role\x00other")
+    var refused = False
+    try:
+        _ = Postgres(config^)
+    except:
+        refused = True
+    assert_true(refused)
+    var named = PgConfig.parse("postgres://app:pw@db%00.internal:5432/d?sslmode=disable")
+    assert_equal(named.host, "db%00.internal")
+    named.host = String("127.0.0.1\x00.internal")
+    refused = False
+    try:
+        _ = Postgres(named^)
+    except:
+        refused = True
+    assert_true(refused)
+    # Anything else a URL can escape is the value's own.
+    assert_false(_refused("postgres://a%20b%3D:pw@127.0.0.1:5432/d%2Fe?sslmode=disable&application_name=s%26vc"))
+    var made = False
+    try:
+        _ = Postgres("postgres://a%20b%3D:pw@127.0.0.1:5432/d%2Fe?sslmode=disable")
+        made = True
+    except:
+        pass
+    assert_true(made)
 
 
 def main() raises:

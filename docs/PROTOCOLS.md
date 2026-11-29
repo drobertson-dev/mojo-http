@@ -860,11 +860,20 @@ Plain and under ASAN.
 
 `mojo_http.pg`: `Postgres(url)` is a handle any worker queries through;
 each worker opens its own connections as queries need them, up to
-`max_conns`.
+`max_conns`. The URL's user, password and database are percent-decoded;
+a NUL (`%00`) in the user, the database, the application name or a
+config's host is refused when the handle is made (it raises), since in
+the startup message it would end the value and begin another parameter.
 - **Authentication:** trust, cleartext, md5 and SCRAM-SHA-256 (RFC 5802
   and 7677; the server's signature checked, and an AuthenticationOk that
   skips it refused). The password as its UTF-8 bytes, no SASLprep.
-  PBKDF2, HMAC and the hashes are AWS-LC's.
+  PBKDF2, HMAC and the hashes are AWS-LC's. Each request is answered
+  once, in order: a second request for a password or for SCRAM, a second
+  continuation, or SCRAM's result before its turn ends the connection
+  (`ERR_PG_PROTOCOL`), so PBKDF2 runs once for a connection and a server
+  that began SCRAM or md5 isn't then given the password in the clear.
+  (One that asks for it in the clear to begin with is given it, as by
+  libpq without `require_auth`.)
 - **Statements:** the extended protocol, each query its own Sync. A
   statement is prepared once per connection the first time it runs there
   (Parse and Describe ride ahead of its Bind), keyed by its SQL, up to
@@ -917,6 +926,17 @@ each worker opens its own connections as queries need them, up to
   it had sent (`ERR_PG_LOST`) and moves the rest; a query given up on
   (its deadline, 30 s by default, or its task cancelled) still runs, its
   result dropped. Results past `max_result` (64 MiB) are refused.
+- **Sizes:** what one message may be goes by where the connection is.
+  Before the session is ready, when nothing about the server is
+  authenticated, libpq's bounds: 2,000 bytes for an authentication
+  request or a protocol negotiation, 30,000 for anything else (an error,
+  a parameter, a notice), the length's own four bytes counted. After,
+  `max_result` and 1 MiB. A message that announces more ends the
+  connection when its length is read (`ERR_PG_PROTOCOL`), and no room is
+  made for it; so does a transaction answered with more results than it
+  has statements, and a row with more or fewer columns than its
+  statement's description gave (the one kept for a prepared statement
+  included): `rows.text(r, c)` is within the row for every described `c`.
 - **Shutdown:** a graceful stop closes each connection once idle; `stop`
   at once; `close()` the calling worker's.
 - **TLS** as libpq's `sslmode`: `prefer` asks for it (SSLRequest) and
@@ -944,8 +964,9 @@ each worker opens its own connections as queries need them, up to
   at the deadline, `ERR_PG_LOST` once after the connection went (it
   listens again on a new one, at most once a second; what was sent
   meanwhile is lost), `ERR_PG` once a LISTEN failed, `ERR_CLOSED`. Up to
-  `max_pending` (10,000) wait, the oldest dropped past that. Dropping the
-  handle closes its connection. `notify(channel, payload)` is
+  `max_pending` (10,000) wait, the oldest dropped past that and its
+  bytes given back (the bound counts notifications; one is under 8 KB).
+  Dropping the handle closes its connection. `notify(channel, payload)` is
   `SELECT pg_notify($1, $2)` on the pool.
 
 **Not implemented:** direct TLS (`sslnegotiation=direct`), Unix sockets,
@@ -979,7 +1000,11 @@ sslmode given, the plain one refused and the other refused for its
 certificate, each accepted once the URL says how; also under ASAN);
 `tests/pg/test_wire.mojo` (the messages, SCRAM against RFC 7677's
 example, the mode with none given, and which addresses are this
-machine's).
+machine's, a listener's inbox holding what waits while 4,900 of
+5,000 are dropped, and a NUL in a startup parameter refused); `tests/pg/test_peer.mojo` (a server on loopback that says
+what one shouldn't: authentication requests repeated and out of order,
+messages at and past each size, ten results for two statements, rows
+of one, three and no columns where two were described).
 
 ## Redis (RESP2), client side
 
@@ -991,7 +1016,10 @@ what's queued on each.
   live), `delete`; `send` runs one without waiting for its reply.
 - **Replies:** status, integer, bulk string, nil and arrays (nested), as
   `Reply`. An error reply is a failed outcome (`ERR_REDIS`, its text),
-  and the connection carries on.
+  and the connection carries on. A reply that can't be one drops the
+  connection (`ERR_REDIS_PROTOCOL`): a number outside 64 bits and a bulk
+  string announced past 512 MiB (Redis's own limit) among them. So does
+  one past `max_reply` (64 MiB, `ERR_REDIS_LIMIT`).
 - **Connections:** `AUTH` (with or without a user) and `SELECT` from the
   URL (`redis://user:password@host:port/db`) before anything else; a
   failure there fails what was queued on it (`ERR_REDIS_AUTH`).
@@ -1014,7 +1042,10 @@ what's queued on each.
   at the deadline, `ERR_REDIS_LOST` once after the connection went (it
   subscribes again on a new one, at most once a second; what was
   published meanwhile is lost), `ERR_CLOSED`. Up to `max_pending` wait
-  (10,000), the oldest dropped past that (`dropped`). Dropping the
+  (10,000), the oldest dropped past that (`dropped`) and its bytes given
+  back. The bound counts messages, not bytes: one may be as large as
+  `max_reply`, so a subscription to large messages wants a smaller
+  `max_pending`. Dropping the
   handle closes its connection. `publish(channel, message)` is PUBLISH on
   the pool.
 
@@ -1051,7 +1082,10 @@ raising one counter by watching it, 200 batches among 200 single commands
 on one connection with none split;
 TLS verified for its chain, unverified, refused for its name and for an
 unknown root, 500 commands at once over it; also under ASAN);
-`tests/redis/test_resp.mojo`.
+`tests/redis/test_resp.mojo` (commands, replies and their lengths,
+numbers at the ends of their range, a reply of 20,000 elements measured
+as it arrives without going back over any, and a subscription's inbox holding
+what waits while 4,900 of 5,000 are dropped).
 
 ## A process-wide cache
 

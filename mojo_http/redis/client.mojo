@@ -138,7 +138,7 @@ from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
-from .resp import R_ARRAY, R_ERROR, Cmd, Reply, reply_length
+from .resp import R_ARRAY, R_ERROR, Cmd, Reply, ReplyScan
 
 comptime ERR_REDIS = 7600
 """The server answered with an error: the message is its text."""
@@ -661,6 +661,9 @@ struct _Conn(Movable):
     var queue: List[Int]
     """Commands, in order: the first `sent` are on the wire."""
     var sent: Int
+    var scan: ReplyScan
+    """How far the reply at the front of what was read has been measured:
+    more arriving doesn't start it again."""
     var notify: WaitToken
     var task: RawTask
     var was_ready: Bool
@@ -679,6 +682,7 @@ struct _Conn(Movable):
         self.out_sent = 0
         self.queue = List[Int]()
         self.sent = 0
+        self.scan = ReplyScan()
         self.notify = WaitToken(0, 0, 0)
         self.task = RawTask(0, 0)
         self.was_ready = False
@@ -1028,7 +1032,7 @@ def _process(addr: Int) -> Bool:
     while c[].link.in_end > c[].link.in_start:
         var p = Int(c[].link.inbuf.unsafe_ptr()) + c[].link.in_start
         var n = c[].link.in_end - c[].link.in_start
-        var k = reply_length(p, n)
+        var k = c[].scan.measure(p, n)
         if k < 0:
             _die(addr, ERR_REDIS_PROTOCOL, "a malformed reply from Redis")
             return False
@@ -1838,21 +1842,26 @@ def _take_part(s: _SubPtr, mut into: List[UInt8]):
     s[].in_start = at + 4 + n
 
 
+def _sub_compact(s: _SubPtr):
+    """Give back what was taken (or dropped) from the front of the inbox,
+    once that is more than what remains."""
+    if s[].count == 0:
+        s[].inbox.clear()
+        s[].in_start = 0
+    elif s[].in_start > 65536 and 2 * s[].in_start > len(s[].inbox):
+        var rest = len(s[].inbox) - s[].in_start
+        unsafe_memmove(dest=s[].inbox.unsafe_ptr(), src=s[].inbox.unsafe_ptr().unsafe_offset(s[].in_start), count=rest)
+        s[].inbox.shrink(rest)
+        s[].in_start = 0
+
+
 def _sub_pop(s: _SubPtr):
     """The oldest message into `pattern`, `channel`, `payload`."""
     _take_part(s, s[].pattern)
     _take_part(s, s[].channel)
     _take_part(s, s[].payload)
     s[].count -= 1
-    if s[].count == 0:
-        s[].inbox.clear()
-        s[].in_start = 0
-    elif s[].in_start > 65536 and 2 * s[].in_start > len(s[].inbox):
-        var rest = len(s[].inbox) - s[].in_start
-        for i in range(rest):
-            s[].inbox[i] = s[].inbox[s[].in_start + i]
-        s[].inbox.resize(rest, 0)
-        s[].in_start = 0
+    _sub_compact(s)
 
 
 def _sub_push(addr: Int, p: Int, k: Int):
@@ -1882,6 +1891,7 @@ def _sub_push(addr: Int, p: Int, k: Int):
         _take_part(s, drop)
         s[].count -= 1
         s[].dropped += 1
+        _sub_compact(s)
     if pattern >= 0:
         _put_part(s[].inbox, r.bytes(pattern))
     else:

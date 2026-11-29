@@ -49,7 +49,17 @@ On a graceful stop (`HttpServer.shutdown`) each connection closes once it
 has nothing outstanding; `stop` closes them at once. `close()` closes the
 calling worker's connections, as when a test is done with the handle.
 
-Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo).
+Authentication: trust, cleartext, md5 and SCRAM-SHA-256 (auth.mojo). Each
+request is answered once and in order; a server that repeats one, or asks
+for the password in the clear after SCRAM or md5 began, loses the
+connection (ERR_PG_PROTOCOL).
+
+A message's size goes by the connection's state. Before ReadyForQuery,
+libpq's bounds: an authentication request or a protocol negotiation is at
+most 2000 bytes, anything else 30000 (its length's four bytes counted).
+After, `max_result` and 1 MiB. One that announces more is refused when
+its length is read (ERR_PG_PROTOCOL), as is a transaction answered with
+more results than it has statements.
 
 TLS as libpq's `sslmode` says: `prefer` asks for it (SSLRequest) and goes
 on in plain text if the server says no; `require` insists, unverified (or
@@ -225,6 +235,7 @@ from .wire import (
     MSG_ROW_DESCRIPTION,
     PgError,
     cstring_end,
+    get_i16,
     get_i32,
     get_u8,
     message_header,
@@ -363,7 +374,10 @@ struct PgConfig(Copyable, Movable):
         hosts in brackets; `application_name` and `connect_timeout`
         (seconds) among the params; `sslmode` (disable, allow, prefer,
         require, verify-ca, verify-full), `sslrootcert`, `sslcert` and
-        `sslkey` as libpq's."""
+        `sslkey` as libpq's. A decoded NUL (`%00`) in the user, the
+        database or the application name is refused when the handle is
+        made (`Postgres(config)` raises): it would end the value in the
+        startup message and begin a parameter nobody set."""
         var c = PgConfig()
         var text = String(url)
         var start: Int
@@ -940,6 +954,17 @@ comptime _MAX_CONNECTING = 4
 """Connections a worker opens at once."""
 comptime _ROOM = 65536
 comptime _MAX_MESSAGE = 1 << 30
+comptime _MAX_AUTH_MESSAGE = 2000 - 4
+"""An authentication request or a protocol negotiation, before
+ReadyForQuery: libpq's bound (2000 with the length's own four bytes)."""
+comptime _MAX_STARTUP_MESSAGE = 30000 - 4
+"""Anything else before ReadyForQuery (an error, a parameter, a notice):
+nothing a server says there is long, and nothing about it is
+authenticated yet. libpq's bound on an error there, and on a short
+message anywhere."""
+comptime _MESSAGE_SLACK = 1 << 20
+"""What a message may be past `max_result` (a row's framing, a
+description, an error's text)."""
 
 
 struct _Conn(Movable):
@@ -963,6 +988,12 @@ struct _Conn(Movable):
     var task: RawTask
     var scram: Optional[Scram]
     var scram_done: Bool
+    var auth_step: Int
+    """How far authentication has gone: 0 nothing asked yet, 1 a password
+    sent (cleartext or md5), 2 SCRAM's first message sent, 3 its final
+    message sent, 4 the server's signature verified. Each request is
+    answered once, in order: a server can't have PBKDF2 run again and
+    again, or ask for the password in the clear once SCRAM has begun."""
     var pid: Int
     var secret: Int
     var code: Int
@@ -998,6 +1029,7 @@ struct _Conn(Movable):
         self.task = RawTask(0, 0)
         self.scram = None
         self.scram_done = False
+        self.auth_step = 0
         self.pid = 0
         self.secret = 0
         self.code = 0
@@ -1472,8 +1504,13 @@ def _process(addr: Int) -> Bool:
         var t = 0
         var n = 0
         _ = message_header(p, c[].link.in_end - c[].link.in_start, t, n)
-        if n < 0 or n > _MAX_MESSAGE:
-            _die(addr, ERR_PG_PROTOCOL, "a malformed message from the database")
+        var most = _MAX_STARTUP_MESSAGE
+        if c[].state == _C_READY:
+            most = min(_MAX_MESSAGE, _worker(c[].worker)[].config.max_result + _MESSAGE_SLACK)
+        elif t == MSG_AUTH or t == MSG_NEGOTIATE_VERSION:
+            most = _MAX_AUTH_MESSAGE
+        if n < 0 or n > most:
+            _die(addr, ERR_PG_PROTOCOL, "a malformed message from the database" if n < 0 else "a message from the database larger than the client's limit")
             return False
         if c[].link.in_end - c[].link.in_start < HEADER + n:
             if len(c[].link.inbuf) < HEADER + n:
@@ -1509,17 +1546,22 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
                 return False
             return True
         if kind == AUTH_CLEARTEXT or kind == AUTH_MD5 or kind == AUTH_SASL:
+            if c[].auth_step != 0:
+                _die(addr, ERR_PG_PROTOCOL, "the server asks for authentication a second time")
+                return False
             if cfg.password.byte_length() == 0:
                 _die(addr, ERR_PG_AUTH, "the server wants a password and none was given")
                 return False
         if kind == AUTH_CLEARTEXT:
             put_password(c[].ctl, cfg.password)
+            c[].auth_step = 1
             return True
         if kind == AUTH_MD5:
             if n < 8:
                 _die(addr, ERR_PG_PROTOCOL, "a malformed md5 request")
                 return False
             put_password(c[].ctl, md5_password(cfg.user, cfg.password, p + 4))
+            c[].auth_step = 1
             return True
         if kind == AUTH_SASL:
             var at = 4
@@ -1541,9 +1583,10 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             var s = Scram(cfg.password, nonce)
             put_sasl_initial(c[].ctl, SCRAM_SHA_256, s.first())
             c[].scram = s^
+            c[].auth_step = 2
             return True
         if kind == AUTH_SASL_CONTINUE:
-            if not c[].scram:
+            if not c[].scram or c[].auth_step != 2:
                 _die(addr, ERR_PG_PROTOCOL, "a SCRAM continuation out of turn")
                 return False
             var answer = String()
@@ -1551,15 +1594,17 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
                 _die(addr, ERR_PG_AUTH, c[].scram.value().why.copy())
                 return False
             put_sasl_response(c[].ctl, answer)
+            c[].auth_step = 3
             return True
         if kind == AUTH_SASL_FINAL:
-            if not c[].scram:
+            if not c[].scram or c[].auth_step != 3:
                 _die(addr, ERR_PG_PROTOCOL, "a SCRAM result out of turn")
                 return False
             if not c[].scram.value().verify(text_at(p + 4, n - 4)):
                 _die(addr, ERR_PG_AUTH, c[].scram.value().why.copy())
                 return False
             c[].scram_done = True
+            c[].auth_step = 4
             return True
         _die(addr, ERR_PG_AUTH, String("the server asks for an authentication method this driver doesn't do (", kind, ")"))
         return False
@@ -1592,6 +1637,19 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     return False
 
 
+def _described_columns(c: _ConnPtr, q: _QueryPtr) -> Int:
+    """The column count the statement's RowDescription gave (this query's,
+    or the one kept from when the statement was prepared), or -1 with
+    none: a DataRow must have exactly that many."""
+    if len(q[].rows.desc) >= 2:
+        return get_i16(Int(q[].rows.desc.unsafe_ptr()))
+    if q[].stmt >= 0:
+        ref kept = _worker(c[].worker)[].stmt_desc[q[].stmt]
+        if len(kept) >= 2:
+            return get_i16(Int(kept.unsafe_ptr()))
+    return -1
+
+
 def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     var c = _conn(addr)
     if t == MSG_NOTIFICATION:
@@ -1615,7 +1673,7 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             if q[].rows.size() + n > q[].max_result:
                 q[].fail(ERR_PG_LIMIT, "the result is larger than the client's limit")
                 q[].rows = Rows()
-            elif not q[].rows.add_row(p, n):
+            elif not q[].rows.add_row(p, n, _described_columns(c, q)):
                 _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
                 return False
         return True
@@ -1628,6 +1686,9 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     if t == MSG_PARSE_COMPLETE:
         q[].parse_ok = True
         return True
+    if (t == MSG_EMPTY_QUERY or t == MSG_COMMAND_COMPLETE) and q[].batch_n > 0 and len(q[].batch) >= q[].batch_n:
+        _die(addr, ERR_PG_PROTOCOL, "more results from the database than the transaction has statements")
+        return False
     if t == MSG_EMPTY_QUERY and q[].batch_n > 0:
         q[].batch.append(Rows())  # an empty statement: no rows, no tag
         return True
@@ -1819,6 +1880,13 @@ struct Postgres(ImplicitlyCopyable):
     var _shared: Int
 
     def __init__(out self, var config: PgConfig) raises:
+        # The startup message is NUL-terminated strings, name then value: a
+        # NUL inside one (`%00` in a URL) would end it and start another
+        # parameter of the writer's choosing.
+        for part in [config.user.copy(), config.database.copy(), config.application.copy(), config.host.copy()]:
+            for b in part.as_bytes():
+                if b == 0:
+                    raise Error("postgres: a NUL in the user, database, application name or host")
         var identity = TlsIdentity()
         if config.sslcert.byte_length() > 0 or config.sslkey.byte_length() > 0:
             if config.sslcert.byte_length() == 0 or config.sslkey.byte_length() == 0:
@@ -2550,6 +2618,19 @@ def _take_part(l: _ListenPtr, mut into: List[UInt8]):
     l[].in_start = at + 4 + n
 
 
+def _listen_compact(l: _ListenPtr):
+    """Give back what was taken (or dropped) from the front of the inbox,
+    once that is more than what remains."""
+    if l[].count == 0:
+        l[].inbox.clear()
+        l[].in_start = 0
+    elif l[].in_start > 65536 and 2 * l[].in_start > len(l[].inbox):
+        var rest = len(l[].inbox) - l[].in_start
+        unsafe_memmove(dest=l[].inbox.unsafe_ptr(), src=l[].inbox.unsafe_ptr().unsafe_offset(l[].in_start), count=rest)
+        l[].inbox.shrink(rest)
+        l[].in_start = 0
+
+
 def _listen_pop(l: _ListenPtr):
     var at = l[].in_start
     l[].pid = (Int(l[].inbox[at]) << 24) | (Int(l[].inbox[at + 1]) << 16) | (Int(l[].inbox[at + 2]) << 8) | Int(l[].inbox[at + 3])
@@ -2557,15 +2638,7 @@ def _listen_pop(l: _ListenPtr):
     _take_part(l, l[].channel)
     _take_part(l, l[].payload)
     l[].count -= 1
-    if l[].count == 0:
-        l[].inbox.clear()
-        l[].in_start = 0
-    elif l[].in_start > 65536 and 2 * l[].in_start > len(l[].inbox):
-        var rest = len(l[].inbox) - l[].in_start
-        for i in range(rest):
-            l[].inbox[i] = l[].inbox[l[].in_start + i]
-        l[].inbox.resize(rest, 0)
-        l[].in_start = 0
+    _listen_compact(l)
 
 
 def _listen_push(addr: Int, p: Int, n: Int):
@@ -2589,6 +2662,7 @@ def _listen_push(addr: Int, p: Int, n: Int):
         _take_part(l, drop)
         l[].count -= 1
         l[].dropped += 1
+        _listen_compact(l)
     l[].inbox.append(UInt8((pid >> 24) & 0xFF))
     l[].inbox.append(UInt8((pid >> 16) & 0xFF))
     l[].inbox.append(UInt8((pid >> 8) & 0xFF))

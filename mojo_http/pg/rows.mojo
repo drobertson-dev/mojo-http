@@ -78,13 +78,14 @@ struct Rows(Movable, Sized):
     def __len__(self) -> Int:
         return self.count
 
-    def add_row(mut self, p: Int, n: Int) -> Bool:
+    def add_row(mut self, p: Int, n: Int, expected: Int = -1) -> Bool:
         """A DataRow's payload: its column count, then each column's length
-        and bytes. False if it's malformed."""
+        and bytes. False if it's malformed, or has other than `expected`
+        columns (the RowDescription's count; -1: not known)."""
         if n < 2:
             return False
         var cols = get_i16(p)
-        if cols < 0 or (self.count > 0 and cols != self.columns):
+        if cols < 0 or (self.count > 0 and cols != self.columns) or (expected >= 0 and cols != expected):
             return False
         var at = 2
         var base = len(self.data)

@@ -1,0 +1,721 @@
+# The PostgreSQL client (mojo_http/pg/client.mojo) against a server that
+# says what a server shouldn't. The server is a peer on loopback, in this
+# process, that plays a script: what to wait for from the client and what
+# to say then. It keeps every byte the client sent, so a test can count
+# the client's answers and look for what it should never have sent.
+#
+# Authentication: each request is answered once and in order (a second
+# SCRAM continuation, a second request, a password asked for in the clear
+# once SCRAM or md5 has begun, SCRAM's result before its turn).
+# Sizes: what a message may announce before the session is ready (libpq's
+# bounds) and after (by `max_result`). A transaction's results counted
+# against its statements. A row's column count against its description:
+# the one that came with it, and the one kept for a prepared statement.
+
+from std.testing import assert_equal, assert_false, assert_true, TestSuite
+
+from mojo_http.client.outcome import TaskOutcome
+from mojo_http.net import SharedListener
+from mojo_http.pg import Batch, BatchRows, Postgres, Rows
+from mojo_http.pg.client import ERR_PG, ERR_PG_PROTOCOL, PgConfig
+from mojo_http.pg.wire import begin, finish, get_i32, get_u8, put_bytes, put_cstr, put_i16, put_i32
+from mojo_http.runtime import Runtime, now_ns, spawn
+
+comptime PASSWORD = "sesame-in-the-clear"
+
+# ------------------------------------------------------------------ the peer
+
+comptime _SAY = 0
+"""Send the step's bytes."""
+comptime _HEAR = 1
+"""Read until the client has sent `count` messages of `kind` in all (kind
+0: its startup message), or has gone."""
+comptime _SAY_CONTINUE = 2
+"""Send `count` SCRAM continuations for the nonce the client sent."""
+
+
+struct Script(Movable):
+    var steps: List[Int]
+    var kinds: List[Int]
+    var counts: List[Int]
+    var says: List[List[UInt8]]
+    var heard: List[UInt8]
+    """Everything the client sent."""
+    var gone: Bool
+    """The client closed (or reset) the connection while the peer waited."""
+    var code: Int
+    var message: String
+    """How the client's query ended (0: with rows)."""
+    var results: Int
+    """The rows it gave, or the results of a transaction."""
+    var batch: Int
+    """Run a transaction of this many statements, not a query."""
+    var max_result: Int
+    """The client's limit on a result, where the test sets one."""
+    var queries: Int
+    """Run the query this many times, one after another (the same
+    statement: prepared the first time, reused after). `first` is how the
+    first ended, `code` and `message` how the last did."""
+    var first: Int
+
+    def __init__(out self):
+        self.steps = List[Int]()
+        self.kinds = List[Int]()
+        self.counts = List[Int]()
+        self.says = List[List[UInt8]]()
+        self.heard = List[UInt8]()
+        self.gone = False
+        self.code = -1
+        self.message = String()
+        self.results = -1
+        self.batch = 0
+        self.max_result = 0
+        self.queries = 1
+        self.first = -1
+
+    def _step(mut self, step: Int, kind: Int, count: Int, var say: List[UInt8]):
+        self.steps.append(step)
+        self.kinds.append(kind)
+        self.counts.append(count)
+        self.says.append(say^)
+
+    def say(mut self, var bytes: List[UInt8]):
+        self._step(_SAY, 0, 0, bytes^)
+
+    def hear(mut self, kind: StringSpan, count: Int = 1):
+        self._step(_HEAR, Int(kind.as_bytes()[0]), count, List[UInt8]())
+
+    def hear_startup(mut self):
+        self._step(_HEAR, 0, 1, List[UInt8]())
+
+    def say_continuations(mut self, count: Int):
+        self._step(_SAY_CONTINUE, 0, count, List[UInt8]())
+
+    def messages(self, kind: StringSpan) -> Int:
+        """How many whole messages of `kind` the client sent."""
+        return _heard(self, Int(kind.as_bytes()[0]))
+
+    def heard_text(self, text: StringSpan) -> Bool:
+        """Whether `text` is anywhere in what the client sent."""
+        var want = text.as_bytes()
+        var n = len(want)
+        var i = 0
+        while i + n <= len(self.heard):
+            var j = 0
+            while j < n and self.heard[i + j] == want[j]:
+                j += 1
+            if j == n:
+                return True
+            i += 1
+        return False
+
+
+comptime ScriptPtr = Pointer[Script, MutUntrackedOrigin]
+
+
+def _heard(ref s: Script, kind: Int) -> Int:
+    """Messages of `kind` among the whole ones heard (kind 0: the startup
+    message, which has no type byte and comes first)."""
+    var p = Int(s.heard.unsafe_ptr())
+    var n = len(s.heard)
+    if n < 4 or n < get_i32(p):
+        return 0
+    if kind == 0:
+        return 1
+    var at = get_i32(p)
+    var found = 0
+    while at + 5 <= n and at + 1 + get_i32(p + at + 1) <= n:
+        if get_u8(p + at) == kind:
+            found += 1
+        at += 1 + get_i32(p + at + 1)
+    return found
+
+
+def _nonce(ref s: Script) -> String:
+    """The client's nonce: what follows `r=` in its first SCRAM message,
+    the first `p` it sent."""
+    var p = Int(s.heard.unsafe_ptr())
+    var n = len(s.heard)
+    var at = get_i32(p)
+    while at + 5 <= n and get_u8(p + at) != 112:
+        at += 1 + get_i32(p + at + 1)
+    var end = at + 1 + get_i32(p + at + 1)
+    var i = at + 5
+    while i + 2 <= end and not (get_u8(p + i) == 114 and get_u8(p + i + 1) == 61 and get_u8(p + i - 1) == 44):
+        i += 1
+    return String(unsafe_from_utf8=Span(s.heard)[i + 2 : end])
+
+
+def auth(kind: Int, body: StringSpan = "") -> List[UInt8]:
+    """An authentication message: `R`, its kind, what goes with it."""
+    var out = List[UInt8]()
+    var at = begin(out, 82)
+    put_i32(out, kind)
+    put_bytes(out, Int(body.unsafe_ptr()), body.byte_length())
+    finish(out, at)
+    return out^
+
+
+def auth_sasl() -> List[UInt8]:
+    return auth(10, "SCRAM-SHA-256\x00\x00")
+
+
+def message(kind: StringSpan, body: StringSpan = "") -> List[UInt8]:
+    """A message of the server's: its type, its length, its body."""
+    var out = List[UInt8]()
+    var at = begin(out, Int(kind.as_bytes()[0]))
+    put_bytes(out, Int(body.unsafe_ptr()), body.byte_length())
+    finish(out, at)
+    return out^
+
+
+def announced(kind: StringSpan, length: Int) -> List[UInt8]:
+    """The start of a message whose length word says `length`: its header
+    and one byte."""
+    var out = List[UInt8]()
+    out.append(kind.as_bytes()[0])
+    put_i32(out, length)
+    out.append(0)
+    return out^
+
+
+def login() -> List[UInt8]:
+    """AuthenticationOk and ReadyForQuery: a server that asks nothing."""
+    var out = auth(0)
+    out.extend(Span(message("Z", "I")))
+    return out^
+
+
+def described(columns: Int) -> List[UInt8]:
+    """What a statement's Parse, Describe and Bind are answered with: its
+    result has `columns` text columns."""
+    var out = message("1")
+    out.extend(Span(message("t", "\x00\x00")))
+    var at = begin(out, 84)  # 'T'
+    put_i16(out, columns)
+    for i in range(columns):
+        put_cstr(out, String("c", i))
+        put_i32(out, 0)
+        put_i16(out, 0)
+        put_i32(out, 25)
+        put_i16(out, -1)
+        put_i32(out, -1)
+        put_i16(out, 0)
+    finish(out, at)
+    out.extend(Span(message("2")))
+    return out^
+
+
+def row(cells: List[String]) -> List[UInt8]:
+    """A DataRow of these cells."""
+    var out = List[UInt8]()
+    var at = begin(out, 68)  # 'D'
+    put_i16(out, len(cells))
+    for i in range(len(cells)):
+        put_i32(out, cells[i].byte_length())
+        put_bytes(out, Int(cells[i].unsafe_ptr()), cells[i].byte_length())
+    finish(out, at)
+    return out^
+
+
+def complete(tag: StringSpan) -> List[UInt8]:
+    var out = List[UInt8]()
+    var at = begin(out, 67)  # 'C'
+    put_cstr(out, tag)
+    finish(out, at)
+    return out^
+
+
+@no_inline
+def _prepare(at: Int, i: Int):
+    """A step's bytes, where they depend on what was heard."""
+    var s = ScriptPtr(unsafe_from_address=at)
+    if s[].steps[i] != _SAY_CONTINUE:
+        return
+    # A server's first message as PostgreSQL writes it: the client's nonce
+    # with its own after it, a salt, and 4096 rounds.
+    var one = auth(11, String("r=", _nonce(s[]), "c2VydmVyc2lkZQ==,s=c2FsdHNhbHRzYWx0c2FsdA==,i=4096"))
+    var all = List[UInt8]()
+    for _ in range(s[].counts[i]):
+        all.extend(Span(one))
+    s[].says[i] = all^
+
+
+@no_inline
+def _is_hear(at: Int, i: Int) -> Bool:
+    return ScriptPtr(unsafe_from_address=at)[].steps[i] == _HEAR
+
+
+@no_inline
+def _satisfied(at: Int, i: Int) -> Bool:
+    var s = ScriptPtr(unsafe_from_address=at)
+    return _heard(s[], s[].kinds[i]) >= s[].counts[i]
+
+
+@no_inline
+def _say_ptr(at: Int, i: Int) -> Int:
+    return Int(ScriptPtr(unsafe_from_address=at)[].says[i].unsafe_ptr())
+
+
+@no_inline
+def _say_len(at: Int, i: Int) -> Int:
+    return len(ScriptPtr(unsafe_from_address=at)[].says[i])
+
+
+@no_inline
+def _steps(at: Int) -> Int:
+    return len(ScriptPtr(unsafe_from_address=at)[].steps)
+
+
+@no_inline
+def _keep(at: Int, p: Int, n: Int):
+    put_bytes(ScriptPtr(unsafe_from_address=at)[].heard, p, n)
+
+
+@no_inline
+def _gone(at: Int):
+    ScriptPtr(unsafe_from_address=at)[].gone = True
+
+
+__async def peer(shared: SharedListener, at: Int) -> Int:
+    """Take one connection and play the script at `at` to it. A wait for
+    the client ends when it has gone, and at five seconds whatever came."""
+    var l = shared.attach()
+    var a = __await l.accept()
+    l.close()
+    if not a.ok():
+        return -1
+    var room = List[UInt8](length=65536, fill=0)
+    var buf = Int(room.unsafe_ptr())
+    var i = 0
+    while i < _steps(at):
+        if not _is_hear(at, i):
+            _prepare(at, i)
+            var w = __await a.stream.write_all(_say_ptr(at, i), _say_len(at, i))
+            if not w.ok():
+                _gone(at)
+                break
+            i += 1
+        elif _satisfied(at, i):
+            i += 1
+        else:
+            var r = __await a.stream.read_until(buf, 65536, now_ns() + 5_000_000_000)
+            if not r.ok() or r.n == 0:
+                _gone(at)
+                break
+            _keep(at, buf, r.n)
+    a.stream.close()
+    _ = room^
+    return 0
+
+
+@no_inline
+def _ended(at: Int, var o: TaskOutcome[Rows]):
+    var s = ScriptPtr(unsafe_from_address=at)
+    if o.is_success():
+        s[].code = 0
+        s[].results = len(o.take_value())
+    else:
+        s[].code = o.error.code
+        s[].message = o.error.message.copy()
+    if s[].first == -1:
+        s[].first = s[].code
+
+
+@no_inline
+def _queries(at: Int) -> Int:
+    return ScriptPtr(unsafe_from_address=at)[].queries
+
+
+@no_inline
+def _ended_batch(at: Int, var o: TaskOutcome[BatchRows]):
+    var s = ScriptPtr(unsafe_from_address=at)
+    if o.is_success():
+        s[].code = 0
+        s[].results = len(o.take_value())
+    else:
+        s[].code = o.error.code
+        s[].message = o.error.message.copy()
+
+
+@no_inline
+def _batch(at: Int) -> Batch:
+    var b = Batch()
+    for i in range(ScriptPtr(unsafe_from_address=at)[].batch):
+        b.add(String("SELECT ", i))
+    return b^
+
+
+comptime _Db = Pointer[Postgres, MutUntrackedOrigin]
+
+
+__async def one_query(l: SharedListener, db: Int, at: Int) -> Int:
+    """The peer, and the script's queries through `db` against it; done
+    when both are."""
+    var playing = spawn(peer(l, at))
+    var i = 0
+    while i < _queries(at):
+        var o = __await _Db(unsafe_from_address=db)[].query("SELECT 1", now_ns() + 5_000_000_000)
+        _ended(at, o^)
+        i += 1
+    _Db(unsafe_from_address=db)[].close()
+    _ = __await playing^.join()
+    return 0
+
+
+__async def one_batch(l: SharedListener, db: Int, at: Int) -> Int:
+    """The same, the query a transaction of the script's `batch`
+    statements."""
+    var playing = spawn(peer(l, at))
+    var b = _batch(at)
+    var o = __await _Db(unsafe_from_address=db)[].transaction(b, now_ns() + 5_000_000_000)
+    _ended_batch(at, o^)
+    _Db(unsafe_from_address=db)[].close()
+    _ = __await playing^.join()
+    return 0
+
+
+def play(mut script: Script) raises:
+    """Run one query (or one transaction) against a peer playing `script`."""
+    var l = SharedListener.bind("127.0.0.1", 0)
+    var config = PgConfig.parse(String("postgres://app:", PASSWORD, "@127.0.0.1:", l.local_port(), "/app?sslmode=disable"))
+    config.max_conns = 1
+    if script.max_result > 0:
+        config.max_result = script.max_result
+    var db = Postgres(config^)
+    var rt = Runtime()
+    if script.batch > 0:
+        _ = rt.block_on(one_batch(l, Int(Pointer(to=db)), Int(Pointer(to=script))))
+    else:
+        _ = rt.block_on(one_query(l, Int(Pointer(to=db)), Int(Pointer(to=script))))
+    l.close()
+    _ = db  # lint: ok
+
+
+# ------------------------------------------------------------ authentication
+
+
+def test_a_scram_continuation_is_answered_once() raises:
+    # Two continuations after the client's first message. Answering one
+    # costs the client PBKDF2 (4096 rounds here, a million if the server
+    # says so): the second is refused, not answered.
+    var s = Script()
+    s.hear_startup()
+    s.say(auth_sasl())
+    s.hear("p", 1)
+    s.say_continuations(2)
+    s.hear("p", 3)
+    play(s)
+    # Its first message and at most the one answer; then it left.
+    assert_true(s.messages("p") <= 2, String("the client sent ", s.messages("p"), " SASL messages"))
+    assert_true(s.gone)
+    assert_equal(s.message, "a SCRAM continuation out of turn")
+    assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def test_twenty_continuations_get_no_more_answers_than_two() raises:
+    var s = Script()
+    s.hear_startup()
+    s.say(auth_sasl())
+    s.hear("p", 1)
+    s.say_continuations(20)
+    s.hear("p", 21)
+    play(s)
+    assert_true(s.messages("p") <= 2, String("the client sent ", s.messages("p"), " SASL messages"))
+    assert_equal(s.message, "a SCRAM continuation out of turn")
+
+
+def test_no_password_in_the_clear_once_scram_has_begun() raises:
+    var s = Script()
+    s.hear_startup()
+    s.say(auth_sasl())
+    s.hear("p", 1)
+    s.say(auth(3))  # AuthenticationCleartextPassword
+    s.hear("p", 2)
+    play(s)
+    assert_false(s.heard_text(PASSWORD), "the password was sent in the clear")
+    assert_equal(s.messages("p"), 1)
+    assert_equal(s.message, "the server asks for authentication a second time")
+    assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def test_no_password_in_the_clear_after_md5() raises:
+    var s = Script()
+    s.hear_startup()
+    s.say(auth(5, "salt"))  # AuthenticationMD5Password
+    s.hear("p", 1)
+    s.say(auth(3))
+    s.hear("p", 2)
+    play(s)
+    assert_false(s.heard_text(PASSWORD), "the password was sent in the clear")
+    assert_equal(s.messages("p"), 1)
+    assert_equal(s.message, "the server asks for authentication a second time")
+
+
+def test_a_second_request_of_the_same_kind_is_refused() raises:
+    var again = Script()
+    again.hear_startup()
+    again.say(auth_sasl())
+    again.hear("p", 1)
+    again.say(auth_sasl())
+    again.hear("p", 2)
+    play(again)
+    assert_equal(again.message, "the server asks for authentication a second time")
+    assert_equal(again.messages("p"), 1)
+    var clear = Script()
+    clear.hear_startup()
+    clear.say(auth(3))
+    clear.hear("p", 1)
+    clear.say(auth(3))
+    clear.hear("p", 2)
+    play(clear)
+    assert_equal(clear.message, "the server asks for authentication a second time")
+    assert_equal(clear.messages("p"), 1)
+    assert_true(clear.heard_text(PASSWORD))  # the once it was asked
+
+
+def test_scram_ends_in_its_turn() raises:
+    # The server's signature before the client's final message, and a
+    # continuation with no SCRAM begun.
+    var early = Script()
+    early.hear_startup()
+    early.say(auth_sasl())
+    early.hear("p", 1)
+    early.say(auth(12, "v=AAAA"))
+    early.hear("p", 2)
+    play(early)
+    assert_equal(early.message, "a SCRAM result out of turn")
+    assert_equal(early.code, ERR_PG_PROTOCOL)
+    var none = Script()
+    none.hear_startup()
+    none.say(auth(11, "r=abc,s=c2FsdA==,i=4096"))
+    none.hear("p", 1)
+    play(none)
+    assert_equal(none.message, "a SCRAM continuation out of turn")
+    assert_equal(none.messages("p"), 0)
+
+
+# --------------------------------------------------------------------- sizes
+
+comptime TOO_LARGE = "a message from the database larger than the client's limit"
+
+
+def _start(text: StringSpan) -> String:
+    """The first ten bytes: enough to tell a long message by."""
+    return String(text[byte = 0 : min(10, text.byte_length())])
+
+
+def test_a_query_answered_as_a_server_would() raises:
+    # The peer itself: a login, and a statement's answer.
+    var s = Script()
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")  # the query's Sync
+    s.say(described(1))
+    var cells = List[String]()
+    cells.append("1")
+    s.say(row(cells))
+    s.say(complete("SELECT 1"))
+    s.say(message("Z", "I"))
+    play(s)
+    assert_equal(s.message, "")
+    assert_equal(s.code, 0)
+    assert_equal(s.results, 1)
+
+
+def test_an_authentication_request_is_at_most_2000_bytes() raises:
+    # One that says it is a megabyte, with nothing authenticated yet: it
+    # is refused when its length is read, and no room is made for it.
+    var huge = Script()
+    huge.hear_startup()
+    huge.say(announced("R", 1 << 20))
+    huge.hear("p")
+    play(huge)
+    assert_equal(huge.message, TOO_LARGE)
+    assert_equal(huge.code, ERR_PG_PROTOCOL)
+    # libpq's bound, the length's own four bytes counted: 2000 is answered
+    # (here a SASL request offering a mechanism with a very long name
+    # after the one the client does), 2001 is not.
+    var most = Script()
+    most.hear_startup()
+    most.say(auth(10, String("SCRAM-SHA-256\x00", String("X") * 1976, "\x00\x00")))
+    most.hear("p")
+    play(most)
+    assert_equal(most.messages("p"), 1)
+    var over = Script()
+    over.hear_startup()
+    over.say(auth(10, String("SCRAM-SHA-256\x00", String("X") * 1977, "\x00\x00")))
+    over.hear("p")
+    play(over)
+    assert_equal(over.message, TOO_LARGE)
+    assert_equal(over.messages("p"), 0)
+    var negotiation = Script()
+    negotiation.hear_startup()
+    negotiation.say(announced("v", 2001))
+    negotiation.hear("p")
+    play(negotiation)
+    assert_equal(negotiation.message, TOO_LARGE)
+
+
+def test_a_message_before_the_session_is_ready_is_at_most_30000_bytes() raises:
+    # An error of 30,000 bytes (the length's own four counted) is read...
+    var fields = String("SFATAL\x00C28000\x00M")
+    var text = String("m") * (30000 - 4 - fields.byte_length() - 2)
+    var most = Script()
+    most.hear_startup()
+    most.say(message("E", String(fields, text, "\x00\x00")))
+    most.hear("p")
+    play(most)
+    assert_equal(most.code, ERR_PG)
+    assert_equal(most.message.byte_length(), 6 + text.byte_length())
+    assert_equal(_start(most.message), "28000 mmmm")
+    # ...and one byte more is not, nor a megabyte of a parameter after
+    # the server has said the login is good.
+    var over = Script()
+    over.hear_startup()
+    over.say(message("E", String(fields, text, "m\x00\x00")))
+    over.hear("p")
+    play(over)
+    assert_equal(over.message.byte_length(), TOO_LARGE.byte_length())
+    assert_equal(_start(over.message), _start(TOO_LARGE))
+    assert_equal(over.code, ERR_PG_PROTOCOL)
+    var parameter = Script()
+    parameter.hear_startup()
+    parameter.say(auth(0))
+    parameter.say(announced("S", 1 << 20))
+    parameter.hear("p")
+    play(parameter)
+    assert_equal(parameter.message, TOO_LARGE)
+
+
+def test_a_message_goes_by_max_result_once_the_session_is_ready() raises:
+    # A megabyte past the limit on a result is the most a message may be.
+    var s = Script()
+    s.max_result = 65536
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    s.say(described(1))
+    s.say(announced("D", 4 + 65536 + (1 << 20) + 1))
+    s.hear("X")
+    play(s)
+    assert_equal(s.message, TOO_LARGE)
+    assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def test_a_transaction_takes_a_result_for_each_statement() raises:
+    # Two statements answered with two results...
+    var two = Script()
+    two.batch = 2
+    two.hear_startup()
+    two.say(login())
+    two.hear("S")
+    for _ in range(2):
+        two.say(message("1"))
+        two.say(message("2"))
+        two.say(message("n"))
+        two.say(complete("SELECT 0"))
+    two.say(message("Z", "I"))
+    play(two)
+    assert_equal(two.message, "")
+    assert_equal(two.results, 2)
+    # ...and with ten, each of which used to be kept.
+    var ten = Script()
+    ten.batch = 2
+    ten.hear_startup()
+    ten.say(login())
+    ten.hear("S")
+    for _ in range(5):
+        ten.say(complete("SELECT 0"))
+        ten.say(message("I"))
+    ten.say(message("Z", "I"))
+    play(ten)
+    assert_equal(ten.message, "more results from the database than the transaction has statements")
+    assert_equal(ten.code, ERR_PG_PROTOCOL)
+    assert_equal(ten.results, -1)
+
+
+# ---------------------------------------------------------------------- rows
+
+comptime BAD_ROW = "a malformed row from the database"
+
+
+def _cells(n: Int) -> List[String]:
+    var cells = List[String]()
+    for i in range(n):
+        cells.append(String("v", i))
+    return cells^
+
+
+def _answer(columns: Int, cells: Int) -> Script:
+    """A query whose result is described with `columns` columns and whose
+    one row has `cells`."""
+    var s = Script()
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    s.say(described(columns))
+    s.say(row(_cells(cells)))
+    s.say(complete("SELECT 1"))
+    s.say(message("Z", "I"))
+    return s^
+
+
+def test_a_row_has_the_columns_its_description_gave() raises:
+    var good = _answer(2, 2)
+    play(good)
+    assert_equal(good.message, "")
+    assert_equal(good.results, 1)
+    # One column where two were described: the application's
+    # `rows.text(0, 1)` would be past the row's end. And three, and none.
+    var short = _answer(2, 1)
+    play(short)
+    assert_equal(short.message, BAD_ROW)
+    assert_equal(short.code, ERR_PG_PROTOCOL)
+    assert_equal(short.results, -1)
+    var long = _answer(2, 3)
+    play(long)
+    assert_equal(long.message, BAD_ROW)
+    var empty = _answer(2, 0)
+    play(empty)
+    assert_equal(empty.message, BAD_ROW)
+
+
+def test_a_prepared_statement_s_rows_go_by_the_description_kept() raises:
+    # The statement runs twice on one connection. The second time it is
+    # only bound and executed, so no description comes with its rows: the
+    # one from when it was prepared still says two columns.
+    var s = _answer(2, 2)
+    s.queries = 2
+    s.hear("S", 2)
+    s.say(message("2"))
+    s.say(row(_cells(1)))
+    s.say(complete("SELECT 1"))
+    s.say(message("Z", "I"))
+    play(s)
+    assert_equal(s.first, 0)
+    assert_equal(s.messages("P"), 1)  # parsed once: the second was the kept one
+    assert_equal(s.message, BAD_ROW)
+    assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def test_a_transaction_s_rows_go_by_each_statement_s_description() raises:
+    var s = Script()
+    s.batch = 2
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    s.say(described(1))
+    s.say(row(_cells(1)))
+    s.say(complete("SELECT 1"))
+    s.say(described(3))
+    s.say(row(_cells(2)))
+    s.say(complete("SELECT 1"))
+    s.say(message("Z", "I"))
+    play(s)
+    assert_equal(s.message, BAD_ROW)
+    assert_equal(s.code, ERR_PG_PROTOCOL)
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

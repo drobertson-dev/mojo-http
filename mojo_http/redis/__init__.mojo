@@ -15,4 +15,4 @@ from .client import (
     RedisTransaction,
     Subscription,
 )
-from .resp import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Cmd, Reply, reply_length
+from .resp import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Cmd, Reply, ReplyScan, reply_length

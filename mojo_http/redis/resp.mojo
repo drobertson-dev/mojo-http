@@ -7,7 +7,8 @@ commands as arrays of bulk strings, replies as one of five types.
 A reply is a simple string (`+OK`), an error (`-ERR ...`), an integer
 (`:3`), a bulk string (`$5\\r\\nhello`, or `$-1` for nil) or an array
 (`*2`..., `*-1` for nil) of replies. `reply_length` says whether a whole
-one has arrived; `Reply.parse` reads it.
+one has arrived (`ReplyScan` the same as the bytes come in, measuring
+each part once); `Reply.parse` reads it.
 """
 
 from mojo_http.http.buffer import copy_bytes
@@ -90,67 +91,130 @@ def _line_end(p: Int, n: Int) -> Int:
     return -1
 
 
+comptime _MIN_TENTH = -922337203685477580
+"""Int.MIN // 10, rounded toward zero: past it another digit overflows."""
+comptime MAX_BULK = 512 * 1024 * 1024
+"""Redis's own limit on a bulk string (proto-max-bulk-len's default)."""
+
+
 def _number(p: Int, n: Int, mut ok: Bool) -> Int:
+    """A decimal Int64. `ok` is False for anything else, a value out of
+    its range included (it used to wrap)."""
     var i = 0
     var negative = False
     if n > 0 and _b(p) == 45:
         negative = True
         i = 1
     ok = i < n and n - i <= 19
+    if not ok:
+        return 0
+    # Accumulated below zero, where the range holds one more.
     var v = 0
     while i < n:
         var d = _b(p + i) - 48
-        if d < 0 or d > 9:
+        if d < 0 or d > 9 or v < _MIN_TENTH or (v == _MIN_TENTH and d > (8 if negative else 7)):
             ok = False
             return 0
-        v = v * 10 + d
+        v = v * 10 - d
         i += 1
-    return -v if negative else v
+    return v if negative else -v
 
 
-def reply_length(p: Int, n: Int, depth: Int = 0) -> Int:
-    """The bytes of the whole reply at `p`: 0 if it hasn't all arrived, -1
-    if it's malformed (or deeper than MAX_DEPTH, or a line past MAX_LINE)."""
-    if n < 1:
-        return 0
-    if depth > MAX_DEPTH:
-        return -1
-    var t = _b(p)
-    var le = _line_end(p + 1, n - 1)
-    if le < 0:
-        return -1 if n > MAX_LINE else 0
-    le += 1
-    if t == 43 or t == 45 or t == 58:  # + - :
-        if t == 58:
-            var ok = False
-            _ = _number(p + 1, le - 1, ok)
-            if not ok:
+struct ReplyScan(Movable):
+    """Measures a reply as it arrives, each part of it once. A reply that
+    hasn't all arrived is measured again when more has, and an array of
+    many elements trickling in would otherwise be walked from its first
+    byte for every few bytes read. The scan keeps where it got to: the
+    elements it found whole aren't looked at again, only the one that was
+    unfinished (its header line, as other clients' readers do)."""
+
+    var at: Int
+    """Bytes of the reply measured so far: whole elements, and the headers
+    of the arrays they are in."""
+    var owed: List[Int]
+    """For each array still open, outermost first, the elements it is
+    still to have."""
+
+    def __init__(out self):
+        self.at = 0
+        self.owed = List[Int]()
+
+    def reset(mut self):
+        self.at = 0
+        self.owed.clear()
+
+    def measure(mut self, p: Int, n: Int) -> Int:
+        """The bytes of the whole reply at `p`, of which `n` have arrived:
+        0 if it hasn't all arrived, -1 if it's malformed (or deeper than
+        MAX_DEPTH, or a line past MAX_LINE). `p` is the reply's first
+        byte on every call, wherever the bytes have moved to, and `n`
+        doesn't shrink; after a whole reply (or a malformed one) the scan
+        is ready for the next."""
+        while True:
+            var e = p + self.at
+            var rest = n - self.at
+            if rest < 1:
+                return 0
+            if len(self.owed) > MAX_DEPTH:
+                self.reset()
                 return -1
-        return le + 2
-    var ok = False
-    var count = _number(p + 1, le - 1, ok)
-    if not ok or count < -1:
-        return -1
-    if t == 36:  # $
-        if count == -1:
-            return le + 2
-        var total = le + 2 + count + 2
-        if n < total:
-            return 0
-        if _b(p + total - 2) != 13 or _b(p + total - 1) != 10:
-            return -1
-        return total
-    if t == 42:  # *
-        if count == -1:
-            return le + 2
-        var at = le + 2
-        for _ in range(count):
-            var k = reply_length(p + at, n - at, depth + 1)
-            if k <= 0:
-                return k
-            at += k
-        return at
-    return -1
+            var t = _b(e)
+            var le = _line_end(e + 1, rest - 1)
+            if le < 0:
+                if rest > MAX_LINE:
+                    self.reset()
+                    return -1
+                return 0
+            le += 1
+            var size = le + 2
+            if t == 43 or t == 45 or t == 58:  # + - :
+                if t == 58:
+                    var ok = False
+                    _ = _number(e + 1, le - 1, ok)
+                    if not ok:
+                        self.reset()
+                        return -1
+            elif t == 36 or t == 42:  # $ *
+                var ok = False
+                var count = _number(e + 1, le - 1, ok)
+                if not ok or count < -1 or (t == 36 and count > MAX_BULK):
+                    self.reset()
+                    return -1
+                if t == 36 and count >= 0:
+                    size = le + 2 + count + 2
+                    if rest < size:
+                        return 0
+                    if _b(e + size - 2) != 13 or _b(e + size - 1) != 10:
+                        self.reset()
+                        return -1
+                elif t == 42 and count > 0:
+                    # Its elements follow: it is whole when they are.
+                    self.at += size
+                    self.owed.append(count)
+                    continue
+            else:
+                self.reset()
+                return -1
+            # An element is whole: so is each array it was the last of.
+            self.at += size
+            while len(self.owed) > 0:
+                self.owed[len(self.owed) - 1] -= 1
+                if self.owed[len(self.owed) - 1] > 0:
+                    break
+                _ = self.owed.pop()
+            if len(self.owed) == 0:
+                var total = self.at
+                self.at = 0
+                return total
+
+
+def reply_length(p: Int, n: Int) -> Int:
+    """The bytes of the whole reply at `p`: 0 if it hasn't all arrived, -1
+    if it's malformed (or deeper than MAX_DEPTH, or a line past MAX_LINE).
+    For bytes that arrive piece by piece, a `ReplyScan` measures each
+    part once."""
+    var scan = ReplyScan()
+    return scan.measure(p, n)
 
 
 struct Reply(Movable):

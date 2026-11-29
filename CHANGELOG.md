@@ -2,6 +2,82 @@
 
 ## Unreleased
 
+- **Security: the Redis client reads a reply's numbers without
+  overflow.** A number past 64 bits wrapped into another: the reply
+  `$-9223372036854775809` came to a length of 2^63-1, the reply's whole
+  length wrapped below zero, and its last two bytes were looked for 2^63
+  bytes from the buffer, so one 23-byte reply from the server (or from
+  anyone on the path of a `redis://` connection) ended the process. A
+  number outside Int64 is now a malformed reply, as is a bulk string
+  announced past 512 MiB (Redis's own limit), and the connection is
+  dropped with `ERR_REDIS_PROTOCOL`. **A reply with a bulk string over
+  512 MiB was never readable (`max_reply` is 64 MiB by default); with a
+  larger `max_reply` it is now refused at its length.**
+
+- **Security: the PostgreSQL client answers each authentication
+  request once, in order.** Requests were answered however many came,
+  before anything about the server was authenticated: each
+  AuthenticationSASLContinue ran PBKDF2 again on the worker's thread
+  (up to a million rounds, about 90 ms; forty of them, 3 KB, held a
+  worker for 3.6 s), and a server that had begun SCRAM or md5 could
+  still ask for the password in the clear and was given it. A second
+  request, a second continuation, or SCRAM's result out of its turn
+  now ends the connection with `ERR_PG_PROTOCOL`.
+
+- **Security: a listener's or subscription's inbox gives back what it
+  drops.** Past `max_pending` the oldest message was stepped over and
+  its bytes kept until the application next took one: a consumer that
+  had fallen behind held everything ever sent to it (500,000
+  notifications of 1 KB with none taken: 656 MB, for 10 MB pending),
+  and any database role may NOTIFY, any Redis client PUBLISH. The
+  inbox is now tidied as messages are dropped: the same run peaks at
+  64 MB. `max_pending` still counts messages, not bytes.
+
+- **Security: a PostgreSQL message's size goes by the connection's
+  state, and a transaction's results are counted.** Any message could
+  announce up to 1 GiB, before authentication too, and room was made
+  for it at once: six bytes from whoever answered held 1 GiB for the
+  connect timeout, on each of the four connections a worker opens at
+  a time. Before the session is ready a message is now held to libpq's
+  bounds (2,000 bytes for an authentication request or a protocol
+  negotiation, 30,000 for anything else); after, to `max_result` and
+  1 MiB. A `Batch` took a result for every CommandComplete sent,
+  however many (100 MB of them: 4.2 GB); one past its statements now
+  ends the connection. Each is `ERR_PG_PROTOCOL`. **A server (or
+  pooler) whose startup error or notice is longer than 30,000 bytes
+  is now refused.**
+
+- **Security: a PostgreSQL row has the columns its description
+  gave.** A DataRow was compared only with the rows before it. A
+  server that described two columns and sent rows of one had the
+  application's `rows.text(r, 1)` read the next row's first cell, and
+  past the end of the last row's, which ends the process. A row with
+  more or fewer columns than its statement's description (the one
+  kept for a prepared statement included) now ends the connection
+  with `ERR_PG_PROTOCOL`.
+
+- **Security: the PostgreSQL client refuses a NUL in a startup
+  parameter.** `%00` in a URL's user, database or application name was
+  decoded and written into the startup message, where a NUL ends a
+  value: a URL whose user carried one reached the server with a
+  further parameter of the writer's choosing (`options`, say), and
+  through it any setting a role may make when it connects, on every
+  connection of the handle. An application that builds the URL from a
+  tenant's or a
+  user's value was exposed. `Postgres(...)` now raises for a NUL in
+  the user, the database, the application name or the host.
+
+- **Security: the Redis client measures a reply once, however it
+  arrives.** A reply that hadn't all arrived was measured again from
+  its first byte each time more was read. A server (or whoever
+  answers for one) that sent most of a large array at once and the
+  rest a few bytes at a time had the worker walk everything buffered
+  for every segment: 2,000,000 elements and 400 more, one a segment,
+  took 0.91 s of a worker's time against 0.02 s in one piece, and
+  near `max_reply` each segment would cost about 17 ms. A connection
+  now keeps where its measuring got to (`ReplyScan`) and goes on from
+  there.
+
 - **Security: the HTTP/2 client takes no fields after a response has
   ended.** While a request's body was unfinished its stream stayed open,
   and each further HEADERS frame with END_STREAM was taken as one more
