@@ -358,6 +358,132 @@ def test_reads_smaller_than_what_has_come_keep_the_rest_in_order() raises:
     assert_equal(v - v % 2, 15000)  # (odd: read as io_uring handed them over)
 
 
+@no_inline
+def _ring_buffers_held(s: TcpStream) -> Int:
+    return len(src_at(s.src)[].rx_q)
+
+
+@no_inline
+def _recv_now(s: TcpStream, dst: Int, room: Int) -> Int:
+    return TcpTransport.recv(s.src, s.gen, 0, dst, room)
+
+
+@no_inline
+def _queued_now(s: TcpStream) -> Int:
+    return TcpTransport.queued(s.src, s.gen, 0)
+
+
+__async def unread_arrivals_case() -> Int:
+    """A connection whose owner waits on something else while its peer sends a
+    byte at a time, then a burst, then stops being ignored. The ring's buffers
+    are the worker's, for all its connections: 0 if the connection held none
+    of them once it had left its bytes unread for a few turns, kept every byte
+    in order, and was not let run ahead of its reader without bound; which
+    check failed otherwise; -100 if not on io_uring here."""
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    comptime SINGLES = 6
+    comptime BURST = 512 * 1024
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var closed = Channel[Int].create(1)
+    var go = Channel[Int].create(1)
+    var client = spawn(bytes_then_burst(l.local_port(), SINGLES, BURST, go, closed))
+    var a = __await l.accept()
+    if not a.ok():
+        return -2
+    var s = a.stream
+    var code = -100
+    if _uring_of(s):
+        var buf = unsafe_alloc[UInt8](SINGLES + BURST)
+        code = 0
+        if _recv_now(s, Int(buf), 1) != WANT_READ:  # (asks for them: a receive is armed)
+            code = 1
+        # The bytes come one by one, each in a ring buffer of its own, while
+        # this task is busy elsewhere.
+        var waited = 0
+        while code == 0 and _queued_now(s) < SINGLES and waited < 500:
+            _ = __await sleep_ms(2)
+            waited += 1
+        var turns = 0
+        while turns < 10:  # a few more turns of the worker with them unread
+            _ = __await sleep_ms(2)
+            turns += 1
+        if code == 0 and _queued_now(s) != SINGLES:
+            code = 2
+        elif code == 0 and _ring_buffers_held(s) != 0:
+            code = 3  # still holding the worker's buffers, a byte in each
+        # More than a connection may have waiting, sent at once: the receive
+        # stops until the reader catches up, and the ring's buffers go back.
+        _ = go.try_send(1)
+        turns = 0
+        while turns < 60:
+            _ = __await sleep_ms(2)
+            turns += 1
+        var ahead = _queued_now(s)
+        if code == 0 and (ahead <= SINGLES or ahead > 256 * 1024):
+            code = 4  # nothing more came, or it was let run on without a reader
+        elif code == 0 and _ring_buffers_held(s) != 0:
+            code = 5
+        # Everything, in the order sent: what was moved out, then what has
+        # come since, then what comes once reading has it received again.
+        var got = 0
+        var idle = 0
+        while code == 0 and got < SINGLES + BURST and idle < 1000:
+            var n = _recv_now(s, Int(buf) + got, 3000)
+            if n == WANT_READ:
+                idle += 1
+                _ = __await sleep_ms(2)
+                continue
+            if n <= 0:
+                break
+            got += n
+        if code == 0 and (got != SINGLES + BURST or not check_pattern(buf, got, 0, 9)):
+            code = 6
+        buf.unsafe_free()
+    s.close()
+    _ = go.try_send(1)
+    _ = closed.try_send(1)
+    _ = __await client^.join()
+    closed.free()
+    go.free()
+    l.close()
+    return code
+
+
+__async def bytes_then_burst(port: Int, singles: Int, burst: Int, go: Channel[Int], closed: Channel[Int]) -> Int:
+    """`singles` bytes, each sent by itself; then, when told, `burst` more in
+    one write; then wait to be let go."""
+    var c = __await connect("127.0.0.1", port)
+    if not c.ok():
+        return -1
+    var buf = unsafe_alloc[UInt8](singles + burst)
+    fill_pattern(buf, singles + burst, 0, 9)
+    var i = 0
+    while i < singles:
+        _ = __await c.stream.write_all(Int(buf) + i, 1)
+        _ = __await sleep_ms(4)
+        i += 1
+    _ = __await go.ready()
+    _ = go.pop()
+    _ = __await c.stream.write_all(Int(buf) + singles, burst)
+    _ = __await closed.ready()
+    _ = closed.pop()
+    c.stream.close()
+    buf.unsafe_free()
+    return 0
+
+
+def test_a_connection_not_being_read_holds_none_of_the_rings_buffers() raises:
+    var rt = Runtime()
+    var code = rt.block_on(unread_arrivals_case())
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
 # ------------------------------------------------ disconnects and errors
 
 __async def connect_and_close(port: Int) -> Int:

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Security: a connection that isn't being read no longer keeps its
+  worker's io_uring receive buffers.** A worker has 2,048 receive buffers
+  for all its connections, and every arrival on a connection stayed in a
+  buffer of its own until the connection's task read it: a byte sent by
+  itself took a whole one. A client whose request reached a handler that
+  waits (a sleep, a database, an upstream, a stream being sent) could
+  park seventeen buffers behind it with seventeen bytes, and 256 such
+  connections, about 5 kB sent in all, took every buffer the worker had:
+  it then span at a full core on receives that could not start, read no
+  connection, old or new, and went on so until those handlers ended,
+  whether or not the clients had left. Bytes a connection has left unread
+  for two turns of the loop are now copied to storage of its own and their
+  buffers given back to the ring, and a connection with 64 KiB waiting
+  that way is not received from again until it reads: about what a
+  socket's own buffer holds for a connection on epoll. A request that is
+  read as it arrives is not copied. (epoll, and so macOS, was not
+  affected.)
+
 - **Security: QUIC limits a client could set aside (HTTP/3, when
   enabled).** Six in the transport, all reachable before or without a
   completed handshake except where said:

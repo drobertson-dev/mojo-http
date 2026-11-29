@@ -116,6 +116,13 @@ struct IoSource(Movable):
     var rx_q: List[Int]
     """Ring buffers holding bytes received and not yet read out, oldest
     first: buffer id << 32 | length."""
+    var rx_hold: ByteBuf
+    """Bytes received and left unread for a turn or more, moved out of the ring's
+    buffers (`_rx_sweep`): read before `rx_q`'s, which came after them."""
+    var rx_turn: Int
+    """The driver's `sweeps` when `rx_q` last went from empty to not."""
+    var rx_listed: Bool
+    """In the driver's `rx_live`."""
     var tx_op: Int
     """The send in flight (its op index + 1), or 0."""
     var tx_err: Int
@@ -206,6 +213,9 @@ struct IoSource(Movable):
         self.rx_off = 0
         self.rx_stop = False
         self.rx_end = 1
+        self.rx_hold = ByteBuf(0)
+        self.rx_turn = 0
+        self.rx_listed = False
         self.tx_op = 0
         self.tx_pend = ByteBuf(0)
         self.tx_err = 0
@@ -305,6 +315,13 @@ comptime _RING_BUFFER = 4096
 comptime _RX_QMAX = 16
 """Buffers queued unread on one source past which its receive is
 cancelled (armed again when they're read)."""
+comptime _RX_HOLD_MAX = 64 * 1024
+"""Bytes held unread for one source outside the ring past which its receive is
+cancelled (armed again when they're read): about what a socket's own buffer
+starts with."""
+comptime _RX_AGE = 2
+"""Sweeps a source's unread ring buffers may wait for their reader (a reader
+woken for them has had its turn by then) before they are moved out."""
 comptime _ECANCELED = 125
 comptime _EINVAL = 22
 comptime _BUF_GROUP = 1
@@ -352,6 +369,9 @@ struct IoDriver(Movable):
     """A lingering send's queue: what goes after it (by op index)."""
     var lingers: List[Int]
     """Lingering fds: (fd, deadline) pairs; the deadline -1 once cancelled."""
+    var rx_live: List[Int]
+    """Sources with ring buffers queued unread (`rx_q`), for `_rx_sweep`."""
+    var sweeps: Int
     var tx_kick: List[Int]
     """Sources with bytes queued and no send in flight: each gets its send before
     the next submission (`_rearm`)."""
@@ -419,6 +439,8 @@ struct IoDriver(Movable):
         self.op_next = List[ByteBuf]()
         self.lingers = List[Int]()
         self.tx_kick = List[Int]()
+        self.rx_live = List[Int]()
+        self.sweeps = 0
         self.turn_bytes = 0
         self.reaps = 0
         self.linger_next = _NO_LINGER
@@ -490,6 +512,7 @@ struct IoDriver(Movable):
         s[].rx_off = 0
         s[].rx_stop = False
         s[].rx_end = 1
+        s[].rx_hold.clear()
         s[].tx_op = 0
         s[].tx_err = 0
         s[].tx_fin = False
@@ -638,7 +661,7 @@ struct IoDriver(Movable):
     def uring_queued(self, src: Int) -> Int:
         """The bytes an io_uring source has received and not yet given to `uring_recv`."""
         var s = src_at(src)
-        var n = -s[].rx_off
+        var n = s[].rx_hold.readable() - s[].rx_off
         for k in range(len(s[].rx_q)):
             n += s[].rx_q[k] & 0xFFFFFFFF
         return n
@@ -648,9 +671,19 @@ struct IoDriver(Movable):
         end of input, an error code, or URING_NOT_YET (a receive is then armed,
         unless one is)."""
         var s = src_at(src)
+        var held = 0
+        if s[].rx_hold.readable() > 0:
+            # What was moved out of the ring came first.
+            held = min(room, s[].rx_hold.readable())
+            copy_bytes(dst, s[].rx_hold.read_ptr(), held)
+            s[].rx_hold.consume(held)
+            if s[].rx_hold.readable() == 0:
+                self.bufs.give(s[].rx_hold)
+            if held == room or len(s[].rx_q) == 0:
+                return held
         if len(s[].rx_q) > 0:
             var r = _ring_at(self.ring)
-            var n = 0
+            var n = held
             var k = 0
             while k < len(s[].rx_q) and n < room:
                 var q = s[].rx_q[k]
@@ -959,7 +992,7 @@ struct IoDriver(Movable):
         input or an error), URING_NOT_YET (a receive is armed, so its
         completion wakes the reader)."""
         var s = src_at(src)
-        if len(s[].rx_q) > 0:
+        if len(s[].rx_q) > 0 or s[].rx_hold.readable() > 0:
             return 1
         if s[].rx_end != 1:
             return 0
@@ -991,6 +1024,7 @@ struct IoDriver(Movable):
             r[].give_back(s[].rx_q[k] >> 32)
         s[].rx_q.clear()
         s[].rx_off = 0
+        self.bufs.give(s[].rx_hold)
         if s[].rx_op != 0:
             self._cancel_op(s[].rx_op - 1)
             s[].rx_op = 0
@@ -1068,6 +1102,7 @@ struct IoDriver(Movable):
         var r = _ring_at(self.ring)
         if len(self.lingers) > 0 and monotonic_ns() >= self.linger_next:
             self._linger_check()
+        self._rx_sweep()
         var rounds = 0
         while True:
             self.uring_reap(woken)
@@ -1102,7 +1137,7 @@ struct IoDriver(Movable):
             for k in range(len(retry)):
                 var src = retry[k]
                 var s = src_at(src)
-                if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_end == 1:
+                if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_end == 1:
                     self._arm_recv(src)
         var kicked = len(self.tx_kick)
         if kicked > 0:
@@ -1121,6 +1156,53 @@ struct IoDriver(Movable):
                 for k in range(kicked, len(self.tx_kick)):
                     again.append(self.tx_kick[k])
                 self.tx_kick = again^
+
+    def _rx_sweep(mut self):
+        """Before the executor polls: ring buffers a source has held unread for
+        `_RX_AGE` sweeps go back to the ring, their bytes kept on the source
+        (`rx_hold`). The ring's buffers are the worker's, a fixed number for all
+        its connections: a connection that isn't reading (its handler waits on
+        something else, its client isn't taking the response) would otherwise
+        keep up to `_RX_QMAX` of them, a byte in each if its peer sends them so,
+        and a few hundred such connections left none for anyone else."""
+        self.sweeps += 1
+        var n = len(self.rx_live)
+        if n == 0:
+            return
+        var keep = 0
+        for k in range(n):
+            var src = self.rx_live[k]
+            var s = src_at(src)
+            if not s[].open or not s[].uring or len(s[].rx_q) == 0:
+                s[].rx_listed = False
+                continue
+            if self.sweeps - s[].rx_turn >= _RX_AGE:
+                self._rx_move(src)
+                s[].rx_listed = False
+                continue
+            self.rx_live[keep] = src
+            keep += 1
+        self.rx_live.shrink(keep)
+
+    def _rx_move(mut self, src: Int):
+        var s = src_at(src)
+        var r = _ring_at(self.ring)
+        var total = -s[].rx_off
+        for k in range(len(s[].rx_q)):
+            total += s[].rx_q[k] & 0xFFFFFFFF
+        self.bufs.take(s[].rx_hold, s[].rx_hold.readable() + total)
+        for k in range(len(s[].rx_q)):
+            var q = s[].rx_q[k]
+            var bid = q >> 32
+            var skip = s[].rx_off if k == 0 else 0
+            s[].rx_hold.append(r[].buffer(bid) + skip, (q & 0xFFFFFFFF) - skip)
+            r[].give_back(bid)
+        s[].rx_q.clear()
+        s[].rx_off = 0
+        if s[].rx_hold.readable() >= _RX_HOLD_MAX and s[].rx_op != 0 and not s[].rx_stop:
+            # The reader is behind: stop receiving until it catches up.
+            self._cancel_op(s[].rx_op - 1)
+            s[].rx_stop = True
 
     def _linger_check(mut self):
         """Cancel the sends of lingering fds past their deadline (a peer not
@@ -1217,7 +1299,7 @@ struct IoDriver(Movable):
             # owner has to read them to tell (`guard_with_check`), which it
             # is asked to once they are queued. The end of input, or an
             # error, with nothing queued before it: the client left.
-            if res > 0 or len(s[].rx_q) > 0:
+            if res > 0 or len(s[].rx_q) > 0 or s[].rx_hold.readable() > 0:
                 if s[].g_ctx != 0:
                     woken.append(WaitToken(op.src, s[].gen, GUARD_ASK_SEQ))
                 else:
@@ -1227,7 +1309,12 @@ struct IoDriver(Movable):
                 s[].g_rec = 0
         if res > 0 and (flags & CQE_F_BUFFER) != 0:
             s[].rx_q.append(((flags >> 16) << 32) | res)
-            if more and len(s[].rx_q) > _RX_QMAX and not s[].rx_stop:
+            if len(s[].rx_q) == 1:
+                s[].rx_turn = self.sweeps
+            if not s[].rx_listed:
+                s[].rx_listed = True
+                self.rx_live.append(op.src)
+            if more and (len(s[].rx_q) > _RX_QMAX or s[].rx_hold.readable() >= _RX_HOLD_MAX) and not s[].rx_stop:
                 # The reader is behind: stop receiving until it
                 # catches up (it arms a receive again when empty).
                 self._cancel_op(i)
@@ -1240,7 +1327,7 @@ struct IoDriver(Movable):
             # armed again before the next submission if nothing
             # is queued (else the reader arms it when it's read).
             self.out_of_buffers = self.out_of_buffers or res == -_ENOBUFS
-            if len(s[].rx_q) == 0 and s[].rx_op == 0:
+            if len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_op == 0:
                 self.rx_retry.append(op.src)
             return
         elif res == -_EINVAL and self.multishot:

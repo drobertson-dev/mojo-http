@@ -117,7 +117,12 @@ yet.
   listener, other threads' wakes and every other socket still end the
   sleep. A host-driven executor (the ASGI bridge's inline mode) keeps the
   ring's fd in epoll instead. Receives are multishot into a provided-buffer
-  ring; sends are write-behind (taken at once, sent from the driver's own
+  ring, whose buffers are the worker's, a fixed number for all its
+  connections: bytes a connection leaves unread for two turns of the loop
+  (its handler is waiting on something else) are copied to storage of the
+  connection's own and their buffers given back, and a connection with
+  64 KiB waiting that way is not received from again until it reads. Sends
+  are write-behind (taken at once, sent from the driver's own
   copy, one at a time per connection; TLS seals its records straight into
   that copy), and a connection closed with bytes still going lingers until
   they're sent. `runtime/io.mojo` has the
