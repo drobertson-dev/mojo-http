@@ -1051,10 +1051,20 @@ unknown root, 500 commands at once over it; also under ASAN);
 `mojo_http.cache.MemoryCache`: byte values with a time to live, one cache
 for the process, shared by every worker. 64 shards, each behind a spin
 lock held only to look up, copy or replace an entry. `get` copies the
-value out; a full shard drops its expired entries, then its oldest. A
-`remove` is seen by every worker's next `get`, as a cache in front of a
-database needs when a write and the next read land on different
-workers. **Checked by:** `tests/cache/test_memory.mojo` (four threads at
+value out. A `remove` is seen by every worker's next `get`, as a cache in
+front of a database needs when a write and the next read land on
+different workers. `max_entries` bounds the entries (a 64th of it to a
+shard), not their bytes: where a key or a value comes from a request,
+bound its size before it is set. A new key in a full shard takes the
+place of one of eight entries looked at there, as Redis's sampling does:
+one whose time is up, or else the one set longest ago (setting a key
+again makes it new). A set therefore costs the same in a cache of any
+size, and what goes is among the oldest, not always the very oldest.
+Which shard a key falls in depends on a number drawn when the cache is
+made, so keys can't be picked from outside to fill one shard. **Checked
+by:** `tests/cache/test_memory.mojo` (the entries looked at for a new key
+in a full cache, the expired going before the fresh and the oldest before
+the newer, keys chosen for one shard of an unkeyed hash, four threads at
 once on the same keys).
 
 ## Reverse proxy (an upstream)

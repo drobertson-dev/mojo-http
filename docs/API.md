@@ -443,7 +443,13 @@ target.
   different patterns for size (`x{1000}{1000}` is taken here).
 - **Linear time.** Matching never backtracks: a lazy DFA, falling back to
   the NFA's simulation. That is O(pattern x input) at worst, as Pydantic's
-  is (`x{100000}` against a long string is slow on both).
+  is (`x{100000}` against a long string is slow on both). The pattern's
+  size there is its size with the counted repetitions written out:
+  `a.{2000}b` is two thousand states, and a text can keep a thousand of
+  them live at every character. What a search remembers of its DFA is
+  bounded (65 536 NFA states between its DFA states, about a megabyte),
+  so such a pattern costs time and not memory; where the time matters,
+  bound the text (`max_length`), which is checked before the pattern.
 - **`pattern=""`** is a pattern. It matches everything, and the document
   shows `"pattern": ""`.
 

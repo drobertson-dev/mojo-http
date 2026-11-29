@@ -2065,7 +2065,8 @@ struct Regex(Copyable, Movable):
         var cps = _codepoints(text)
         if len(cps) < 16:
             return self._nfa(cps, 0, List[Int](), _B_EDGE)
-        return self._dfa(cps)
+        var held = 0
+        return self._dfa(cps, held)
 
     def search_with(self, text: StringSpan, dfa: Bool) -> Bool:
         """`search` on one engine, whatever the input's length (for
@@ -2073,7 +2074,8 @@ struct Regex(Copyable, Movable):
         if not self.ok:
             return False
         var cps = _codepoints(text)
-        return self._dfa(cps) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
+        var held = 0
+        return self._dfa(cps, held) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
 
     def _bits(self, c: Int) -> Int:
         """What the looks need to know of a character."""
@@ -2130,7 +2132,9 @@ struct Regex(Copyable, Movable):
             prev = next
         return False
 
-    def _dfa(self, cps: List[Int]) -> Bool:
+    def _dfa(self, cps: List[Int], mut most: Int) -> Bool:
+        """The lazy DFA over `cps`. `most` is left at the most NFA states
+        its cache held at once (for the tests: what a search keeps)."""
         var k = len(self.bounds) + 1
         var keys = Dict[String, Int]()
         var pending = List[List[Int]]()
@@ -2142,6 +2146,7 @@ struct Regex(Copyable, Movable):
         var stack = List[Int]()
         var mark = 0
         var clears = 0
+        var held = 0  # NFA states in the cache's DFA states: what it costs to keep
         var cur = _intern(keys, pending, prevs, _B_EDGE, List[Int]())
         var n = len(cps)
         for pos in range(n + 1):
@@ -2177,7 +2182,7 @@ struct Regex(Copyable, Movable):
                         target.append(t)
             _sort_ints(target)
             var cleared = False
-            if len(pending) >= _DFA_STATES:
+            if len(pending) >= _DFA_STATES or held + len(target) > _DFA_HELD:
                 clears += 1
                 if clears > _DFA_CLEARS:
                     # The cache keeps filling: finish on the NFA from here.
@@ -2187,7 +2192,13 @@ struct Regex(Copyable, Movable):
                 prevs = List[Int]()
                 trans = Dict[Int, Int]()
                 cleared = True
+                held = 0
+            var before = len(pending)
+            var size = len(target)
             var nx = _intern(keys, pending, prevs, next, target^)
+            if len(pending) > before:
+                held += size
+                most = max(most, held)
             if not cleared:
                 trans[key] = nx  # the state it leaves from is gone after a clear
             cur = nx
@@ -2228,6 +2239,13 @@ comptime _B_WU = 16
 """A Unicode word character."""
 comptime _DFA_STATES = 4096
 """DFA states a search keeps before it clears its cache."""
+comptime _DFA_HELD = 1 << 16
+"""NFA states the cached DFA states may hold between them before the cache
+is cleared: its memory is this (a list entry and a key's digits each, 13
+to 24 bytes: a megabyte or so), not _DFA_STATES times the pattern's size.
+RE2 gives a pattern's DFAs two thirds of 8 MB by default, and Rust's
+`regex` gives its lazy DFA 2 MB; theirs are kept between searches, and
+this one is built per search, in every worker at once."""
 comptime _DFA_CLEARS = 8
 """Clears before a search gives the DFA up for the NFA."""
 
@@ -2307,10 +2325,13 @@ def _look(kind: Int, p: Int, n: Int) -> Bool:
 struct _Compiler(Movable):
     var r: Regex
     var too_big: Bool
+    var calls: Int
+    """Times `compile` was entered: the compile's work (for the tests)."""
 
     def __init__(out self):
         self.r = Regex()
         self.too_big = False
+        self.calls = 0
 
     def room(mut self) -> Bool:
         if len(self.r.kind) >= MAX_STATES:
@@ -2320,6 +2341,7 @@ struct _Compiler(Movable):
     def compile(mut self, t: _Translator, h: Int, next: Int) -> Int:
         """States for HIR node `h` that continue to `next`: built back to
         front, so each part's successor exists already. -1 if too big."""
+        self.calls += 1
         if not self.room():
             return -1
         ref n = t.hir[h]
@@ -2362,27 +2384,45 @@ struct _Compiler(Movable):
             self.r.x[loop] = body
             at = loop
         else:
-            # Each optional copy: take it, or skip to what follows it.
+            # Each optional copy: take it, or leave the repetition. Leaving
+            # goes straight to `next`, not to the following copy's split:
+            # that chain put every remaining copy in each thread's closure,
+            # so `^x{1,N}$` cost N states per position (N^2 for a text of
+            # N characters, in time and in the DFA's cache).
             for _ in range(hi - lo):
-                var skip = at
+                var states = len(self.r.kind)
                 var body = self.compile(t, kid, at)
                 if body < 0:
                     return -1
-                at = self.r.state(_N_SPLIT, body, skip)
+                if body == at and len(self.r.kind) == states:
+                    break  # an empty operand: every further copy is nothing too
+                at = self.r.state(_N_SPLIT, body, next)
         for _ in range(lo):
-            at = self.compile(t, kid, at)
-            if at < 0:
+            var states = len(self.r.kind)
+            var body = self.compile(t, kid, at)
+            if body < 0:
                 return -1
+            if body == at and len(self.r.kind) == states:
+                # An empty operand (`(?:){4294967295}`): no copy adds a state,
+                # so MAX_STATES never stops the loop. One copy says it all.
+                break
+            at = body
         return at
 
 
-def _classes(mut r: Regex):
+def _classes(mut r: Regex) -> Int:
     """The DFA's equivalence classes: characters no set and no look tells
     apart share one."""
     var edges = List[Int]()
     var unicode_word = False
+    # Each set's edges once: a repetition's copies share their set, and
+    # `\\w{40000}` would otherwise list \\w's 1500 edges 40 000 times.
+    var listed = List[Bool](length=len(r.sets), fill=False)
     for i in range(len(r.kind)):
         if r.kind[i] == _N_SET:
+            if listed[r.x[i]]:
+                continue
+            listed[r.x[i]] = True
             ref set = r.sets[r.x[i]]
             for j in range(len(set) // 2):
                 edges.append(set[2 * j])
@@ -2406,11 +2446,19 @@ def _classes(mut r: Regex):
     r.class_bits = List[Int]()
     for c in r.reps:
         r.class_bits.append(r._bits(c))
+    return len(edges)
 
 
 def compile_regex(pattern: StringSpan) -> Regex:
     """Compile `pattern` with Pydantic's semantics: `ok`, or refused
     (`size` set for a size refusal) with `message`."""
+    var work = 0
+    return _compile(pattern, work)
+
+
+def _compile(pattern: StringSpan, mut work: Int) -> Regex:
+    """`compile_regex`. `work` is left at what it took after the parse
+    (for the tests): the compiler's steps and the class edges listed."""
     var p = _Parser(pattern)
     var root = p.parse()
     var r = Regex()
@@ -2429,6 +2477,7 @@ def compile_regex(pattern: StringSpan) -> Regex:
     c.r.sets = t.sets.copy()
     var done = c.r.state(_N_MATCH, 0)
     var start = c.compile(t, h, done)
+    work = c.calls
     if start < 0 or c.too_big:
         r.size = True
         r.message = String("compiled pattern exceeds ", MAX_STATES, " states")
@@ -2436,7 +2485,7 @@ def compile_regex(pattern: StringSpan) -> Regex:
     c.r.start = start
     c.r.ok = True
     c.r.word = _perl_word()
-    _classes(c.r)
+    work += _classes(c.r)
     var out = Regex()
     swap(out, c.r)
     return out^

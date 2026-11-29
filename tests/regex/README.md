@@ -32,6 +32,9 @@ regex-automata 0.4.18, regex-syntax 0.8.11). The engine
       with a value.
 - `mojo_http/regex/unicode.mojo`: the tables for the engine, compressed
   (gap and length per range, in base 32).
+- [test_regex.mojo](test_regex.mojo) (run by `tests/run.sh`): what the
+  engine spends, in counts of its own work: the NFA states live over a
+  search, what a search's DFA cache holds, and what a compile lists.
 
 Regenerate (the crate from crates.io, about 0.35 MB):
 

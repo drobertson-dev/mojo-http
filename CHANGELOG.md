@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- **Security: a bounded repetition in a `pattern=` doesn't cost its bound
+  for every character.** `x{1,N}` was compiled as N optional copies
+  chained through each other's skips, so a thread that had finished one
+  copy had every remaining copy in its closure: a *valid* value of N
+  characters for `^[a-zA-Z0-9 ]{1,N}$` cost N squared in time and in the
+  DFA's cache (8000 characters: 2.5 s and 455 MB for one request;
+  16 000: 10 s and 925 MB). Each optional copy now leaves the repetition
+  directly, as Rust's `regex` builds it: the same texts take 1.4 ms and
+  2.5 ms.
+
+- **Security: a regex search's DFA cache is bounded by what it holds.** A
+  search kept up to 4096 DFA states whatever their size, and a state is
+  as large as the pattern's live NFA states: `a.{2000}b` against 40 KB of
+  mixed `a` and `c` held 99 MB for one request, `a.{20000}b` 865 MB. The
+  cache now holds 65 536 NFA states between its DFA states (about a
+  megabyte), starts over when that is spent, and after eight times
+  finishes on the NFA as before: 18 MB and 21 MB for the same searches,
+  and four times faster. Such a pattern still costs time in proportion
+  to its counted repetitions written out; `max_length` bounds it.
+
+- **Security: compiling a regex takes time and memory in proportion to
+  its states.** A repeated operand that is nothing was compiled once per
+  count, and the size limit counts states, of which it adds none:
+  `(?:){4294967295}` took 68 s to compile, and nested, 2^32 times that.
+  A class's edges were listed once for every state that used it:
+  `\w{40000}` took 9 s and 2.8 GB, and a 170-character pattern reached
+  10 GB and was killed. An empty operand is now compiled once and a
+  class's edges are listed once: under a millisecond, and 1 ms at 15 MB.
+
+- **Security: `MemoryCache` makes room for a new key without walking the
+  shard.** A new key set into a full shard walked every entry of it for
+  expired ones and then the dictionary's order to its first live key,
+  with the shard's lock held: a set cost a 64th of `max_entries` once
+  the cache was full (3.9 microseconds at 200 000 entries, 128 at
+  1 600 000, against 0.5 while filling), and since the shard followed
+  from a fixed hash of the key, keys could be picked to put all of that
+  on one lock. A full shard now looks at eight of its entries, as
+  Redis's sampling does, and the new key replaces one whose time is up
+  or else the one set longest ago; a key's shard depends on a number
+  drawn when the cache is made. **What goes is now among the oldest
+  entries, not always the very oldest, and setting a key again makes it
+  new** (before, a key kept fresh was still the first to go).
+
 - **Security: a connection that isn't being read no longer keeps its
   worker's io_uring receive buffers.** A worker has 2,048 receive buffers
   for all its connections, and every arrival on a connection stayed in a
