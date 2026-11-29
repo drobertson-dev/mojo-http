@@ -272,7 +272,8 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     its handshake (RFC 9000 8.1.2), so a forged source address gets no
     handshake (nor three times its bytes) out of the server. It costs a new
     client a round trip; one back with a token from its last connection
-    (NEW_TOKEN) skips it. Off by default, as in nginx's `quic_retry`."""
+    (NEW_TOKEN) skips it. Off by default, as in nginx's `quic_retry`; a
+    worker that holds 4096 QUIC connections asks for one all the same."""
     var io_uring: Bool
     """Linux: accepted connections' reads and writes go through each
     worker's io_uring (runtime/io.mojo), batched into one system call per

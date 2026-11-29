@@ -1,8 +1,10 @@
 # QUIC loss detection and congestion control (`mojo_http/quic/recovery.mojo`):
 # RTT samples, loss by packet and by time threshold, probe timeouts and
-# their backoff, NewReno's window, and refused or duplicate packets.
+# their backoff, NewReno's window, and refused or duplicate packets; an ACK
+# frame's packets found whatever its ranges, without a walk of the list.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.time import perf_counter_ns
 
 from mojo_http.quic.ranges import RangeSet
 from mojo_http.quic.recovery import (
@@ -50,6 +52,29 @@ def test_rtt_and_packet_threshold() raises:
     assert_equal(r.bytes_in_flight, 0)
     # Seven acknowledged in slow start, then the loss halves the window.
     assert_equal(r.cwnd, (INITIAL_WINDOW + 7 * MAX_DATAGRAM) // 2)
+
+
+def test_an_ack_delay_never_adds_to_a_sample() raises:
+    var r = Recovery()
+    send(r, INITIAL_SPACE, 0, 3)  # pn 0-2 at t=0
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    var one = RangeSet()
+    one.add(0, 1)
+    assert_true(r.on_ack(INITIAL_SPACE, one, 0, 10 * MS, acked, lost))
+    assert_equal(r.smoothed_rtt, 10 * MS)
+    # A delay within the sample is taken off it (down to the least seen).
+    var two = RangeSet()
+    two.add(1, 2)
+    assert_true(r.on_ack(INITIAL_SPACE, two, 8 * MS, 20 * MS, acked, lost))
+    assert_equal(r.smoothed_rtt, (7 * 10 * MS + 12 * MS) // 8)
+    # A negative one isn't a delay: the sample stands as measured.
+    var three = RangeSet()
+    three.add(2, 3)
+    var before = r.smoothed_rtt
+    assert_true(r.on_ack(INITIAL_SPACE, three, -3_600_000 * MS, 30 * MS, acked, lost))
+    assert_equal(r.latest_rtt, 30 * MS)
+    assert_equal(r.smoothed_rtt, (7 * before + 30 * MS) // 8)
 
 
 def test_what_went_on_the_old_path_says_nothing_of_the_new() raises:
@@ -130,6 +155,29 @@ def test_window_grows_and_refuses() raises:
     assert_true(r.spaces[APP_SPACE].ack_pending)
 
 
+def test_a_number_older_than_those_kept_is_a_duplicate() raises:
+    var r = Recovery()
+    assert_false(r.is_duplicate(APP_SPACE, 0))
+    assert_true(r.on_packet_received(APP_SPACE, 0, True, 0))
+    assert_true(r.is_duplicate(APP_SPACE, 0))
+    # Forty more with gaps between them: 32 ranges are kept, and 0 isn't in them.
+    for k in range(1, 41):
+        assert_true(r.on_packet_received(APP_SPACE, 2 * k, True, k))
+    assert_equal(len(r.spaces[APP_SPACE].received), 32)
+    var floor = r.spaces[APP_SPACE].received.lowest()
+    assert_equal(floor, 18)
+    # Below them nothing can be told apart: seen (0, 16) or not (1, 17), all are dropped.
+    for pn in [0, 1, 16, 17]:
+        assert_true(r.is_duplicate(APP_SPACE, pn))
+        assert_false(r.on_packet_received(APP_SPACE, pn, True, 50))
+    # From there up: a number seen is a duplicate, one in a gap or above is new.
+    assert_true(r.is_duplicate(APP_SPACE, floor))
+    assert_false(r.is_duplicate(APP_SPACE, floor + 1))
+    assert_true(r.on_packet_received(APP_SPACE, floor + 1, True, 50))
+    assert_true(r.on_packet_received(APP_SPACE, 81, True, 50))
+    assert_false(r.on_packet_received(APP_SPACE, 81, True, 50))
+
+
 def check_records(r: Recovery, packets: List[SentPacket]) raises:
     for i in range(len(packets)):
         var p = packets[i]
@@ -184,88 +232,107 @@ def test_records_read_back() raises:
     assert_equal(r.item(APP_SPACE, r.spaces[APP_SPACE].sent[0].item_at + 3), 7)
 
 
-def test_an_ack_delay_is_never_taken_as_negative() raises:
-    # The delay comes from the peer's frame. One that had wrapped negative
-    # was "taken off" a sample by adding years to it.
+def _in(ranges: RangeSet, pn: Int) -> Bool:
+    for k in range(len(ranges)):
+        if pn >= ranges.start(k) and pn < ranges.end(k):
+            return True
+    return False
+
+
+def test_an_ack_takes_just_the_packets_in_its_ranges() raises:
+    """Whatever the ranges (one packet, the first or the last in flight, packets long
+    gone, several ranges with packets between them, all of them): the packets in flight
+    that they name come back acknowledged, in order, and the rest stay, in order, but
+    for those the ACK shows lost. 400 rounds against a list kept here."""
     var r = Recovery()
     r.handshake_confirmed = True
-    send(r, APP_SPACE, 0, 2)
+    var flying = List[Int]()  # the packet numbers that should be in `sent`
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    var seed = 12345
+    var taken = 0
+    for round in range(400):
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        for _ in range(1 + (seed >> 8) % 7):
+            flying.append(r.spaces[APP_SPACE].next_pn)
+            send(r, APP_SPACE, 0)
+        var next = r.spaces[APP_SPACE].next_pn
+        var ranges = RangeSet()
+        var low = flying[0] if len(flying) > 0 else 0
+        if round % 50 == 49:
+            ranges.add(0, next)  # everything ever sent
+        else:
+            for _ in range(1 + (seed >> 4) % 4):
+                seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+                # From a little before the oldest in flight to the newest sent.
+                var a = max(low - 2, 0) + (seed >> 8) % (next - max(low - 2, 0))
+                var b = min(a + 1 + (seed >> 16) % 3, next)
+                ranges.add(a, b)
+        acked.clear()
+        lost.clear()
+        assert_true(ack(r, APP_SPACE, ranges, 0, acked, lost))
+        # Acknowledged: those in flight that the ranges name, in order.
+        var want = List[Int]()
+        var rest = List[Int]()
+        for pn in flying:
+            if _in(ranges, pn):
+                want.append(pn)
+            else:
+                rest.append(pn)
+        assert_equal(len(acked), len(want))
+        for i in range(len(want)):
+            assert_equal(acked[i].pn, want[i])
+        taken += len(want)
+        # Lost: none the ranges named, and each was in flight.
+        var at = 0
+        flying.clear()
+        for pn in rest:
+            if at < len(lost) and lost[at].pn == pn:
+                at += 1
+            else:
+                flying.append(pn)
+        assert_equal(at, len(lost))
+        # What stays is the rest, in order.
+        assert_equal(len(r.spaces[APP_SPACE].sent), len(flying))
+        for i in range(len(flying)):
+            assert_equal(r.spaces[APP_SPACE].sent[i].pn, flying[i])
+    assert_true(taken > 400)
+
+
+def _ack_cost(in_flight: Int, frames: Int) raises -> Int:
+    """The time `frames` ACK frames take that acknowledge nothing in flight, with
+    `in_flight` packets there: the least of three tries, in ns."""
+    var r = Recovery()
+    r.handshake_confirmed = True
+    send(r, APP_SPACE, 0, in_flight + 1)
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
     var first = RangeSet()
     first.add(0, 1)
-    var acked = List[SentPacket]()
-    var lost = List[SentPacket]()
-    assert_true(r.on_ack(APP_SPACE, first, 0, 20 * MS, acked, lost))
-    var second = RangeSet()
-    second.add(1, 2)
-    assert_true(r.on_ack(APP_SPACE, second, -(1 << 60), 40 * MS, acked, lost))
-    assert_true(r.smoothed_rtt <= 40 * MS, String(r.smoothed_rtt))
-    assert_true(r.rttvar <= 40 * MS, String(r.rttvar))
+    assert_true(ack(r, APP_SPACE, first, 0, acked, lost))  # packet 0 goes; the rest stay
+    assert_equal(len(acked), 1)
+    var least = 0
+    for attempt in range(3):
+        var t0 = perf_counter_ns()
+        for _ in range(frames):
+            _ = ack(r, APP_SPACE, first, 0, acked, lost)
+        var took = Int(perf_counter_ns() - t0)
+        if attempt == 0 or took < least:
+            least = took
+    assert_equal(len(acked), 1)
+    assert_equal(len(r.spaces[APP_SPACE].sent), in_flight)
+    return max(least, 1)
 
 
-def test_acknowledged_packets_leave_and_the_rest_keep_their_order() raises:
-    var r = Recovery()
-    r.handshake_confirmed = True
-    send(r, APP_SPACE, 0, 10)
-    # 0 and 1: nothing below them to lose, 2 to 9 stay.
-    var a = RangeSet()
-    a.add(0, 2)
-    var acked = List[SentPacket]()
-    var lost = List[SentPacket]()
-    assert_true(ack(r, APP_SPACE, a, 20 * MS, acked, lost))
-    assert_equal(len(acked), 2)
-    assert_equal(len(lost), 0)
-    assert_equal(len(r.spaces[APP_SPACE].sent), 8)
-    for k in range(8):
-        assert_equal(r.spaces[APP_SPACE].sent[k].pn, 2 + k)
-    # 4 and 5, from the middle: 2 is three below the largest and lost; 3, and 6 to 9, stay.
-    var b = RangeSet()
-    b.add(4, 6)
-    acked.clear()
-    assert_true(ack(r, APP_SPACE, b, 21 * MS, acked, lost))
-    assert_true(len(acked) == 2 and acked[0].pn == 4 and acked[1].pn == 5)
-    assert_true(len(lost) == 1 and lost[0].pn == 2)
-    var left: List[Int] = [3, 6, 7, 8, 9]
-    assert_equal(len(r.spaces[APP_SPACE].sent), len(left))
-    for k in range(len(left)):
-        assert_equal(r.spaces[APP_SPACE].sent[k].pn, left[k])
-    # An ACK of what isn't there (already gone, or never sent) changes nothing.
-    var c = RangeSet()
-    c.add(0, 3)
-    c.add(100, 200)
-    acked.clear()
-    lost.clear()
-    _ = ack(r, APP_SPACE, c, 22 * MS, acked, lost)
-    assert_equal(len(acked), 0)
-    assert_equal(len(r.spaces[APP_SPACE].sent), len(left))
-    # Several ranges at once, with packets between and after them.
-    var r2 = Recovery()
-    r2.handshake_confirmed = True
-    send(r2, APP_SPACE, 0, 50)
-    var d = RangeSet()
-    d.add(3, 5)
-    d.add(10, 20)
-    d.add(30, 31)
-    d.add(45, 48)
-    var acked2 = List[SentPacket]()
-    var lost2 = List[SentPacket]()
-    assert_true(ack(r2, APP_SPACE, d, 20 * MS, acked2, lost2))
-    assert_equal(len(acked2), 2 + 10 + 1 + 3)
-    for k in range(1, len(acked2)):
-        assert_true(acked2[k - 1].pn < acked2[k].pn)
-    # Largest acknowledged 47: everything unacknowledged up to 44 is lost, 48 and 49 stay.
-    assert_equal(len(acked2) + len(lost2) + len(r2.spaces[APP_SPACE].sent), 50)
-    assert_true(len(r2.spaces[APP_SPACE].sent) == 2 and r2.spaces[APP_SPACE].sent[0].pn == 48 and r2.spaces[APP_SPACE].sent[1].pn == 49)
-
-
-def test_a_packet_number_too_old_to_tell_is_a_duplicate() raises:
-    # Only the last 32 ranges of numbers received are kept. One below them
-    # can't be told from one seen before, and is dropped as one would be.
-    var r = Recovery()
-    for k in range(101):
-        assert_true(r.on_packet_received(APP_SPACE, 2 * k, True, k * MS))
-    assert_false(r.on_packet_received(APP_SPACE, 200, True, 200 * MS))  # seen
-    assert_true(r.on_packet_received(APP_SPACE, 199, True, 200 * MS))  # new, and recent
-    assert_false(r.on_packet_received(APP_SPACE, 1, True, 201 * MS))  # long forgotten
+def test_an_ack_frame_costs_no_walk_of_the_packets_in_flight() raises:
+    # A client that stops acknowledging keeps the list long, and a packet holds a couple
+    # of hundred ACK frames. With 256 times the packets in flight a frame that
+    # acknowledges nothing costs a few steps of bisection more, not 256 times the work:
+    # the measure is one against the other, and the bound 20 times.
+    var frames = 10_000
+    var few = _ack_cost(64, frames)
+    var many = _ack_cost(64 * 256, frames)
+    assert_true(many < 20 * few, String("10,000 ACK frames: ", few, " ns with 64 packets in flight, ", many, " ns with 16,384"))
 
 
 def main() raises:

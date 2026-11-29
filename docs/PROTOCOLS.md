@@ -219,7 +219,10 @@ table.
 
 **Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
 against `tests/h3/h3_server.mojo`, plain and under ASAN, WebSockets
-included; unit tests for QPACK (RFC 9204 B.1) and the framing.
+included, and requests given up while their handlers wait (the views the
+handlers hold read the same when they wake, other requests having come
+meanwhile; a connection that gives up more than its allowance is closed);
+unit tests for QPACK (RFC 9204 B.1) and the framing.
 `pixi run h3-grpc-ws-check`, aioquic again: gRPC over HTTP/3 (a unary
 call, deadlines kept by the server, a stream cut by its deadline, ten
 rounds both ways each answered before the next is sent, a call its

@@ -5,11 +5,16 @@
 # answers after 500 ms and /drain sends the process SIGTERM, which starts a
 # graceful shutdown (h3_check.py's drain lane). WebSockets (RFC 9220):
 # /ws/echo echoes, /ws/goodbye sends one message and closes with 4000.
+# /views keeps a view of its request's x-tag field across a wait and counts
+# whether the view still read the same afterwards (a POST waits for its
+# body's end instead); /views/seen answers with
+# the counts ("kept changed"); /pause holds its worker for 150 ms, so that
+# what clients send meanwhile is read in one turn of the endpoint.
 # Prints "ready <port>".
 #
 #   h3_server <cert.pem> <key.pem> [workers]
 
-from std.ffi import c_int, external_call
+from std.ffi import _Global, c_int, external_call
 from std.sys import argv
 
 from mojo_http.http import (
@@ -97,25 +102,6 @@ __async def slow(req: Request, res: Response) -> Int:
     return 0
 
 
-@no_inline
-def view_sum(tag: StringSpan) -> Int:
-    """The bytes of a view of the request's head, added up."""
-    var total = 0
-    for b in tag.as_bytes():
-        total += Int(b)
-    return total
-
-
-__async def late_view(req: Request, res: Response) -> Int:
-    """Takes a view of the head, waits, and reads through the view after,
-    as a handler may until it returns: whether or not its client still
-    wants the answer by then."""
-    var tag = req.header("x-tag")
-    _ = __await sleep_ms(300)
-    res.text(String(view_sum(tag)))
-    return 0
-
-
 __async def ws_echo(req: Request, res: Response) -> Int:
     var ws = res.websocket()
     if __await ws.accept() != 0:
@@ -146,6 +132,73 @@ __async def ws_goodbye(req: Request, res: Response) -> Int:
     return 0
 
 
+struct Views(Movable):
+    """What /views's handlers found once their wait was over."""
+
+    var kept: Int
+    var changed: Int
+
+    def __init__(out self):
+        self.kept = 0
+        self.changed = 0
+
+
+def _no_views() -> Views:
+    return Views()
+
+
+comptime VIEWS = _Global["mojo_http.h3_server.views", _no_views]
+
+
+@no_inline
+def view_seen(tag: StringSlice, was: String):
+    try:
+        if String(tag) == was:
+            VIEWS.get_or_create_ptr()[].kept += 1
+        else:
+            VIEWS.get_or_create_ptr()[].changed += 1
+    except:
+        pass
+
+
+__async def views(req: Request, res: Response) -> Int:
+    # A view of the head stays valid until the handler returns
+    # (docs/APP-CONTRACT.md), whatever becomes of the request meanwhile.
+    var tag = req.header("x-tag")
+    var was = String(tag)
+    _ = __await sleep_ms(1000)  # over at once when the request is given up
+    view_seen(tag, was)
+    res.text("seen")
+    return 0
+
+
+__async def views_body(req: Request, res: Response) -> Int:
+    # The same, waiting for a body: the context's buffer has grown for it.
+    var tag = req.header("x-tag")
+    var was = String(tag)
+    while __await req.read() > 0:
+        pass
+    view_seen(tag, was)
+    res.text("seen")
+    return 0
+
+
+def views_seen(req: Request, res: Response):
+    var kept = 0
+    var changed = 0
+    try:
+        kept = VIEWS.get_or_create_ptr()[].kept
+        changed = VIEWS.get_or_create_ptr()[].changed
+    except:
+        pass
+    res.text(String(kept, " ", changed))
+
+
+def pause(req: Request, res: Response):
+    _ = external_call["usleep", c_int](c_int(150_000))
+    res.text("paused")
+
+
 def drain(req: Request, res: Response):
     _ = external_call["kill", c_int](external_call["getpid", c_int](), c_int(15))
     res.text("draining")
@@ -162,8 +215,11 @@ def app() -> Router:
     r.get[stream_parts]("/parts")
     r.post[echo_body]("/echo")
     r.get[slow]("/slow")
-    r.post[late_view]("/late-view")
     r.get("/drain", drain)
+    r.get[views]("/views")
+    r.post[views_body]("/views")
+    r.get("/views/seen", views_seen)
+    r.get("/pause", pause)
     r.get[ws_echo]("/ws/echo")
     r.get[ws_goodbye]("/ws/goodbye")
     return r^

@@ -1,13 +1,15 @@
 # A connection's streams (mojo_http/quic/conn.mojo): looked up by ID through a list of
 # their IDs kept in step as streams come and go; retired in one pass that keeps the rest
 # in order; the MAX_STREAM_DATA and RESET_STREAM frames they owe sent only while some
-# are owed; and a timeout's probe carrying a response still unacknowledged.
+# are owed; a RESET_STREAM's final size counted against the stream's and the
+# connection's flow control; and a timeout's probe carrying a response still
+# unacknowledged.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, QuicConn
-from mojo_http.quic.frames import FLOW_CONTROL_ERROR, Frame
+from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, STREAM_WINDOW, QuicConn
+from mojo_http.quic.frames import FINAL_SIZE_ERROR, FLOW_CONTROL_ERROR, RESET_STREAM, STREAM, Frame
 from mojo_http.quic.recovery import APP_SPACE
 from mojo_http.tls.session import TlsConfig
 
@@ -82,6 +84,56 @@ def test_owed_frames_go_and_stay_owed_until_they_fit() raises:
     _ = config^
 
 
+def _reset(id: Int, final_size: Int) -> Frame:
+    var f = Frame.empty()
+    f.type = RESET_STREAM
+    f.a = id
+    f.c = final_size
+    return f
+
+
+def test_a_reset_final_size_is_held_to_the_stream_limit() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    # As far as the stream's window goes: counted, as the bytes would have been.
+    assert_equal(c._on_reset(_reset(0, STREAM_WINDOW)), 0)
+    assert_equal(c.recv_data, STREAM_WINDOW)
+    assert_true(c.streams[c.find_stream(0)].reset)
+    # The same again changes nothing; another final size is an error of its own.
+    assert_equal(c._on_reset(_reset(0, STREAM_WINDOW)), 0)
+    assert_equal(c.recv_data, STREAM_WINDOW)
+    assert_equal(c._on_reset(_reset(0, STREAM_WINDOW - 1)), FINAL_SIZE_ERROR)
+    # One byte past the window, and the largest there is (three of those wrapped the
+    # connection's count, and its limit was gone): refused, and not counted.
+    assert_equal(c._on_reset(_reset(4, STREAM_WINDOW + 1)), FLOW_CONTROL_ERROR)
+    for sid in [8, 12, 16]:
+        assert_equal(c._on_reset(_reset(sid, (1 << 62) - 1)), FLOW_CONTROL_ERROR)
+    assert_equal(c.recv_data, STREAM_WINDOW)
+    _ = config^
+
+
+def test_reset_final_sizes_are_held_to_the_connection_limit() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    # Each within its stream's window, together the connection's whole window.
+    var streams = CONN_WINDOW // STREAM_WINDOW
+    for k in range(streams):
+        assert_equal(c._on_reset(_reset(4 * k, STREAM_WINDOW)), 0)
+    assert_equal(c.recv_data, c.max_data_local)
+    # One byte more, by a reset or in a STREAM frame.
+    assert_equal(c._on_reset(_reset(4 * streams, 1)), FLOW_CONTROL_ERROR)
+    var byte = List[UInt8](length=1, fill=65)
+    var f = Frame.empty()
+    f.type = STREAM
+    f.a = 4 * (streams + 1)
+    f.data_len = 1
+    assert_equal(c._on_stream(Int(byte.unsafe_ptr()), f), FLOW_CONTROL_ERROR)
+    _ = byte^
+    _ = config^
+
+
 def test_a_probe_carries_the_response_again() raises:
     var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
     var id = List[UInt8](length=8, fill=1)
@@ -105,31 +157,6 @@ def test_a_probe_carries_the_response_again() raises:
     assert_true(c.probe_ping)
     assert_true(c.streams[i].send.has_data())
     _ = body^
-    _ = config^
-
-
-def test_a_reset_stream_cannot_claim_more_than_flow_control_gave() raises:
-    # RESET_STREAM's final size counts as received bytes (RFC 9000 4.5). It
-    # is held to the stream's limit and the connection's as bytes are:
-    # unchecked, three of 2^62 wrapped the connection's count negative, and
-    # its limit said nothing from then on.
-    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
-    var id = List[UInt8](length=8, fill=1)
-    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
-    var i = _open(c, 0)
-    var huge = Frame.empty()
-    huge.a = 0
-    huge.c = (1 << 62) - 1
-    assert_equal(c._on_reset(huge), FLOW_CONTROL_ERROR)
-    # Within the stream's limit it is taken, and counted.
-    var j = _open(c, 4)
-    var fits = Frame.empty()
-    fits.a = 4
-    fits.c = c.streams[j].recv_limit
-    assert_equal(c._on_reset(fits), 0)
-    assert_true(c.streams[j].reset)
-    assert_true(c.recv_data >= fits.c and c.recv_data <= CONN_WINDOW)
-    _ = i
     _ = config^
 
 

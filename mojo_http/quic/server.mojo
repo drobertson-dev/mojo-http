@@ -29,7 +29,10 @@ gives its client a NEW_TOKEN token once the handshake is confirmed; a
 later connection from that address that presents it skips the Retry and
 the amplification limit. A Retry token that doesn't open (forged, from
 elsewhere, or older than 10 s) drops the Initial: the client won't take a
-second Retry (8.1.2 lets the server drop it rather than close).
+second Retry (8.1.2 lets the server drop it rather than close). Without
+`retry`, an endpoint that holds `_RETRY_ABOVE` connections asks for a Retry
+all the same: a connection is made before a packet of it is opened, so
+datagrams from made-up addresses would otherwise open them without end.
 """
 
 from std.collections import Dict

@@ -554,38 +554,121 @@ async def bad_qpack(port):
     check(r["headers"].get(":status") == "200", "the server answers after it")
 
 
-async def reset_flood(port):
-    """Requests opened and given up, ninety at a time, each while its
-    handler waits: 256 at once are let by and 128 a second after, as over
-    HTTP/2 (Rapid Reset), so within a few nineties the connection closes
-    with H3_EXCESSIVE_LOAD. The server goes on."""
+async def views_outlive_a_cancel(port):
+    """A request the client gives up on (STOP_SENDING, RESET_STREAM) while its
+    async handler waits: the views the handler took of the head still read as they did when
+    it wakes, though other requests have come meanwhile. (The request's
+    context went back to the pool at once, and the next request's head was
+    decoded under the views.) /pause holds the worker while the STOP_SENDING
+    and another connection's requests are sent, so that they are read in one
+    turn, before the handler runs again; each connection gives up a request
+    in turn, since a turn takes the connections in an order of its own."""
+    def head(path, tag, method=b"GET"):
+        return [(b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path), (b"x-tag", tag)]
+
+    def send(c, path, tag):
+        sid = c._quic.get_next_available_stream_id()
+        c.http.send_headers(sid, head(path, tag), end_stream=True)
+        waiter = asyncio.get_running_loop().create_future()
+        c.waiters[sid] = waiter
+        return sid, waiter
+
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
-    code = None
-    batches = 0
-    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
-        await c.request(b"GET", b"/hello")
-        for batch in range(6):
-            batches = batch + 1
-            sids = []
-            for _ in range(90):
-                sid = c._quic.get_next_available_stream_id()
-                c.http.send_headers(sid, [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"),
-                                          (b":path", b"/slow")], end_stream=True)
-                sids.append(sid)
-            c.transmit()
-            await asyncio.sleep(0.05)
-            for sid in sids:
-                c._quic.stop_stream(sid, 0x10C)  # H3_REQUEST_CANCELLED
-            c.transmit()
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as a:
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as b:
+            r = await a.request(b"GET", b"/hello")
+            r = await b.request(b"GET", b"/views/seen")
+            check(r["body"] == b"0 0", "views: none taken yet")
+            for one, other in ((a, b), (b, a)):
+                sid, gone = send(one, b"/views", b"the-first-request's-own-field-value-")
+                one.transmit()
+                await asyncio.sleep(0.1)  # its handler waits
+                _, paused = send(other, b"/pause", b"-")
+                other.transmit()
+                await asyncio.sleep(0.03)  # the worker is held
+                one._quic.stop_stream(sid, 0x10C)  # H3_REQUEST_CANCELLED
+                one.transmit()
+                later = [send(other, b"/hello", b"ANOTHER-REQUEST'S-FIELD-VALUE-HERE-%d" % i)[1] for i in range(3)]
+                other.transmit()
+                for w in [paused] + later:
+                    r = await asyncio.wait_for(w, 5)
+                    check(r["headers"].get(":status") == "200", "views: the other connection's request is answered")
+                r = await asyncio.wait_for(gone, 5)
+                check(r.get("reset") == 0x10C, f"views: the request given up is reset ({r})")
+            r = await a.request(b"GET", b"/views/seen")
+            check(r["body"] == b"2 0", f"views: both handlers' views read as before once they woke ({r['body']})")
+            # One with a body still coming, reset by RESET_STREAM: its context,
+            # grown for the body, was freed under the handler (the sanitizer
+            # lane's to see; here the handler's count shows it ran on).
+            sid = a._quic.get_next_available_stream_id()
+            a.http.send_headers(sid, head(b"/views", b"a-request-with-a-body's-field-value-", b"POST"))
+            a.http.send_data(sid, b"x" * 100, end_stream=False)
+            a.transmit()
+            await asyncio.sleep(0.1)  # its handler waits for more
+            a._quic.reset_stream(sid, 0x10C)
+            a.transmit()
             await asyncio.sleep(0.1)
-            if c.terminated is not None:
-                code = c.terminated.error_code
-                break
-    check(code == 0x107 and batches <= 5, f"requests given up under their handlers, ninety at a time: H3_EXCESSIVE_LOAD ({code}, at batch {batches} of 6)")
+            r = await b.request(b"GET", b"/views/seen")
+            check(r["body"] == b"3 0", f"views: and one whose body the client gave up on ({r['body']})")
+
+
+async def rapid_resets(port):
+    """Requests opened and given up at once, over and over (Rapid Reset): a
+    connection has an allowance of 256, filled at 128 a second, as over
+    HTTP/2; past it the server closes it with H3_EXCESSIVE_LOAD. By
+    RESET_STREAM (the request not yet sent whole), then by STOP_SENDING (sent
+    whole). The count allowed is worked out from the time the client took
+    (and 250 over: requests wait their turn within the stream limit, so what
+    was sent runs ahead of what the server has seen), so a slow run doesn't
+    fail."""
+    head = [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/slow")]
+    loop = asyncio.get_running_loop()
+    for how in ("RESET_STREAM", "STOP_SENDING"):
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+            sent = 0
+            start = loop.time()
+            allowed = 0
+            while c.terminated is None:
+                batch = []
+                for _ in range(50):
+                    sid = c._quic.get_next_available_stream_id()
+                    c.http.send_headers(sid, head, end_stream=how == "STOP_SENDING")
+                    batch.append(sid)
+                c.transmit()
+                await asyncio.sleep(0.01)  # the handlers start
+                for sid in batch:
+                    if how == "RESET_STREAM":
+                        c._quic.reset_stream(sid, 0x10C)
+                    else:
+                        c._quic.stop_stream(sid, 0x10C)
+                c.transmit()
+                sent += 50
+                await asyncio.sleep(0.02)
+                if sent == 250:
+                    # Within the allowance: a client may cancel requests.
+                    check(c.terminated is None, f"rapid resets, {how}: 250 at once are taken")
+                    r = await c.request(b"GET", b"/hello")
+                    check(r["headers"].get(":status") == "200", f"rapid resets, {how}: and the connection answers")
+                allowed = 256 + int(128 * (loop.time() - start + 1)) + 250
+                if sent > allowed:
+                    break
+            for _ in range(50):
+                if c.terminated is not None:
+                    break
+                await asyncio.sleep(0.02)
+            check(c.terminated is not None and c.terminated.error_code == 0x107 and 256 <= sent <= allowed,
+                  f"rapid resets, {how}: closed with H3_EXCESSIVE_LOAD past the allowance "
+                  f"({sent} sent, {allowed} at most; {c.terminated})")
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
         r = await c.request(b"GET", b"/hello")
-    check(r["headers"].get(":status") == "200", "the server answers after it")
+    check(r["headers"].get(":status") == "200", "rapid resets: the server answers after them")
 
 
 async def new_tokens(port):
@@ -631,28 +714,6 @@ async def main(port):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
         r = await c.request(b"GET", b"/hello")
         check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "GET /hello, a synchronous handler")
-        # A request given up while its handler waits (the client resets the
-        # stream, or asks the server to stop sending): the handler runs on to
-        # its end with the request it was given, its views of the head good
-        # until it returns. The route reads one after its wait.
-        r = await c.request(b"POST", b"/late-view", body=b"b" * 10, extra=[(b"x-tag", b"t" * 64)])
-        check(r["body"] == str(64 * ord("t")).encode(), f"a view of the head read after a wait ({r.get('body')})")
-        for give_up in ("reset", "stop") * 4:
-            sid = c._quic.get_next_available_stream_id()
-            c.http.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"localhost"),
-                                      (b":path", b"/late-view"), (b"x-tag", b"t" * 64), (b"content-length", b"1000")])
-            c.transmit()
-            await asyncio.sleep(0.05)
-            if give_up == "reset":
-                c._quic.reset_stream(sid, 0x10C)  # H3_REQUEST_CANCELLED
-            else:
-                c._quic.stop_stream(sid, 0x10C)
-            c.transmit()
-            for _ in range(3):  # other requests take the contexts those gave back
-                await c.request(b"GET", b"/hello", extra=[(b"x-tag", b"o" * 64)])
-        await asyncio.sleep(0.5)
-        r = await c.request(b"GET", b"/hello")
-        check(r["headers"].get(":status") == "200", "eight requests given up under a waiting handler: the server goes on")
         check(r["headers"].get("content-type") == "text/plain" and "date" in r["headers"], "its fields")
         r = await c.request(b"GET", b"/baseline2?a=13&b=42")
         check(r["body"] == b"55", "GET /baseline2?a=13&b=42")
@@ -713,7 +774,8 @@ async def main(port):
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(bad_qpack(port), 30)
-    await asyncio.wait_for(reset_flood(port), 60)
+    await asyncio.wait_for(views_outlive_a_cancel(port), 30)
+    await asyncio.wait_for(rapid_resets(port), 60)
     await asyncio.wait_for(new_tokens(port), 30)
     await asyncio.wait_for(pmtu(port), 60)
     await asyncio.wait_for(lossy(port), 60)

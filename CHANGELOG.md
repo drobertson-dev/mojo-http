@@ -63,9 +63,9 @@
   further parameter of the writer's choosing (`options`, say), and
   through it any setting a role may make when it connects, on every
   connection of the handle. An application that builds the URL from a
-  tenant's or a
-  user's value was exposed. `Postgres(...)` now raises for a NUL in
-  the user, the database, the application name or the host.
+  tenant's or a user's value was exposed. `Postgres(...)` now raises
+  for a NUL in the user, the database, the application name or the
+  host.
 
 - **Security: the Redis client measures a reply once, however it
   arrives.** A reply that hadn't all arrived was measured again from
