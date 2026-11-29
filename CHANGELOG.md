@@ -24,7 +24,11 @@
   underneath takes an empty name as "check none"; no way was found to
   hand the clients an empty host through a URL, but `H2Origin` and
   `tls_client_new` take one as given. It is refused where the check is
-  made.
+  made. So is a host that begins with a dot, which a wildcard
+  certificate matched with the label that isn't there; and a host that
+  is an IP literal is checked against the certificate's addresses even
+  if the caller didn't work out its bytes, never as text against its
+  names.
 - **Security: the TLS client checks a message's extensions for repeats
   in one pass.** A CertificateRequest, which arrives before the server
   has proved who it is, or a NewSessionTicket could carry thousands of

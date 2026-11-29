@@ -32,6 +32,11 @@ and SNI `example.test`; their random values and key shares are one-off.
   `CN=cnonly.example.test` and no subjectAltName, which names no host
   (tests/tls/test_names.mojo). Made with OpenSSL 3.6.5 on 2026-11-28:
   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj "/O=mojo-http tests/CN=cnonly.example.test" -addext "extendedKeyUsage=serverAuth" -keyout /dev/null -out cn_only_cert.pem`
+- `wildcard_cert.pem` and `address_as_name_cert.pem` (P-256; keys not
+  kept), made the same way and day: the first with
+  `subjectAltName=DNS:*.wild.example.test`, the second with
+  `subjectAltName=DNS:192.0.2.7`, an address written as a name, which is
+  for no address (tests/tls/test_names.mojo).
 
 ## Client certificates (mutual TLS)
 

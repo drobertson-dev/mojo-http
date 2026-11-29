@@ -319,8 +319,9 @@ profile:
     server-authentication purpose;
   - a DNS SAN for a name (`localhost` included), an IP SAN for an address.
     The subject's common name is not a name: a certificate without a
-    subjectAltName is for no host (RFC 9110 4.3.4, RFC 9525). An empty
-    host matches nothing;
+    subjectAltName is for no host (RFC 9110 4.3.4, RFC 9525). An
+    address is never matched as text against a DNS SAN. An empty host, or
+    one that begins with a dot, matches nothing;
   - SNI is sent for names only;
   - there is no way to turn the check off.
 - **The roots:** `ClientTlsConfig(ca_file)` replaces the defaults with a

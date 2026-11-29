@@ -83,7 +83,7 @@ from mojo_http.tls.client import (
     tls_why,
 )
 from mojo_http.tls.client import TlsIdentity
-from mojo_http.tls.x509 import TrustStore
+from mojo_http.tls.x509 import TrustStore, address_bytes
 
 from .dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from .outcome import TaskOutcome
@@ -554,18 +554,7 @@ def _call_connected(addr: Int, result: ConnectResult):
 def _ip_bytes(host: String) -> List[UInt8]:
     """An IP literal's bytes, for checking a certificate's IP SANs; empty
     for a name (`localhost` included, which is checked as a name)."""
-    var out = List[UInt8]()
-    var v6 = Ipv6(0, 0)
-    if parse_ipv6(host, v6):
-        for i in range(8):
-            out.append(UInt8((v6.hi >> UInt64(56 - 8 * i)) & 0xFF))
-        for i in range(8):
-            out.append(UInt8((v6.lo >> UInt64(56 - 8 * i)) & 0xFF))
-    elif host != "localhost" and parse_ipv4(host) >= 0:
-        var v4 = parse_ipv4(host)
-        for i in range(4):
-            out.append(UInt8((v4 >> (24 - 8 * i)) & 0xFF))
-    return out^
+    return address_bytes(host)
 
 
 @no_inline

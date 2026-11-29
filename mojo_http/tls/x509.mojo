@@ -22,6 +22,8 @@ from std.os.path import exists
 from std.sys.info import CompilationTarget
 
 from .crypto import PublicKey, digest_once, sha256
+from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
+
 from .identity import ClientCertificate
 
 comptime _X509_PURPOSE_SSL_CLIENT = c_int(1)
@@ -210,12 +212,32 @@ def _parse(der: List[UInt8]) -> Int:
     return x
 
 
+def address_bytes(host: StringSpan) -> List[UInt8]:
+    """An IP literal's bytes (4 or 16), which a certificate's addresses are
+    checked against; empty for a name (`localhost` included: it is checked
+    as a name)."""
+    var out = List[UInt8]()
+    var v6 = Ipv6(0, 0)
+    if parse_ipv6(host, v6):
+        for i in range(8):
+            out.append(UInt8((v6.hi >> UInt64(56 - 8 * i)) & 0xFF))
+        for i in range(8):
+            out.append(UInt8((v6.lo >> UInt64(56 - 8 * i)) & 0xFF))
+    elif not (host == "localhost") and parse_ipv4(host) >= 0:
+        var v4 = parse_ipv4(host)
+        for i in range(4):
+            out.append(UInt8((v4 >> (24 - 8 * i)) & 0xFF))
+    return out^
+
+
 def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UInt8], check_name: Bool = True) -> Tuple[Int, String]:
     """Check the server's chain (its certificate first) against a
     TrustStore's `store`, for `host`, or for the IP address `ip` (4 or 16
     bytes; empty for a DNS name), or for any name (`check_name` False). A
-    name is matched against the certificate's subjectAltName only, and an
-    empty one matches nothing. The
+    name is matched against the certificate's subjectAltName only; an
+    empty one, or one that begins with a dot, matches nothing; and a
+    `host` that is an IP literal is checked as that address whether or not
+    `ip` was given. The
     leaf's public key (an `EVP_PKEY` to give to `PublicKey(owned_pkey=)`)
     and "", or 0 and why not."""
     if len(chain) == 0:
@@ -239,14 +261,19 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
         else:
             _ = external_call["X509_STORE_CTX_set_purpose", c_int](ctx, _X509_PURPOSE_SSL_SERVER)
             var param = external_call["X509_STORE_CTX_get0_param", Int](ctx)
+            # An address is matched against the certificate's addresses,
+            # never as text against its names, whoever worked out its bytes.
+            var address = ip.copy() if len(ip) > 0 else address_bytes(host)
             var named: c_int = 1
             if not check_name:
                 pass
-            elif len(ip) > 0:
-                named = external_call["X509_VERIFY_PARAM_set1_ip", c_int](param, ip.unsafe_ptr(), len(ip))
-            elif host.byte_length() == 0:
+            elif len(address) > 0:
+                named = external_call["X509_VERIFY_PARAM_set1_ip", c_int](param, address.unsafe_ptr(), len(address))
+            elif host.byte_length() == 0 or host.startswith("."):
                 # No name is no name to check it against: AWS-LC takes an
-                # empty one as "check none" and says it's set.
+                # empty one as "check none" and says it's set. And a name
+                # with nothing before its first dot is no host: a wildcard
+                # would be matched by the label that isn't there.
                 named = 0
             else:
                 # A certificate's names are its subjectAltName's (RFC 9110

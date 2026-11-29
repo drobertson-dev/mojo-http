@@ -73,5 +73,28 @@ def test_the_common_name_names_nothing() raises:
     assert_equal(refusal("cn_only_cert.pem", "cnonly.example.test", check_name=False), "")
 
 
+def test_a_wildcard_stands_for_one_label_that_is_there() raises:
+    assert_equal(refusal("wildcard_cert.pem", "a.wild.example.test"), "")
+    assert_true("mismatch" in refusal("wildcard_cert.pem", "wild.example.test"))
+    assert_true("mismatch" in refusal("wildcard_cert.pem", "a.b.wild.example.test"))
+    # Not for a label that isn't: a name that begins with a dot is no host.
+    assert_true(refusal("wildcard_cert.pem", ".wild.example.test").byte_length() > 0)
+    assert_true(refusal("test_ecdsa_cert.pem", ".test").byte_length() > 0)
+    assert_true(refusal("test_ecdsa_cert.pem", ".example.test").byte_length() > 0)
+
+
+def test_an_address_is_never_matched_as_a_name() raises:
+    # This certificate has the text "192.0.2.7" as a DNS name. Asked about
+    # that address, with its bytes or (a caller that didn't work them out)
+    # without, only an address in the certificate would do.
+    var bytes: List[UInt8] = [192, 0, 2, 7]
+    assert_true(refusal("address_as_name_cert.pem", "192.0.2.7", ip=bytes).byte_length() > 0)
+    assert_true(refusal("address_as_name_cert.pem", "192.0.2.7").byte_length() > 0)
+    # And an address in the certificate does, either way.
+    assert_equal(refusal("localhost_cert.pem", "127.0.0.1"), "")
+    assert_true(refusal("localhost_cert.pem", "127.0.0.2").byte_length() > 0)
+    assert_true(refusal("localhost_cert.pem", "::1").byte_length() > 0)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
