@@ -125,10 +125,19 @@ with it.
   - Header lists up to `max_head` (431, and a hard cap that fails the
     connection); bodies up to `max_body` (413, then RST_STREAM(NO_ERROR)).
   - No reading while 256 KiB of output is waiting.
-  - Rate limits (token buckets) on peer resets (Rapid Reset) and on PING,
-    SETTINGS, empty DATA and PRIORITY frames.
+  - Rate limits (token buckets) on resets (Rapid Reset: 256 at once, then
+    128 a second, counting the streams a client resets and the ones its
+    frames make the server reset alike) and on PING, SETTINGS, empty DATA
+    and PRIORITY frames.
   - Caps on CONTINUATION size and count (at most 64).
-  - Request, write-stall and idle deadlines.
+  - Request, write-stall and idle deadlines. A response the client's
+    window has blocked must then move a frame's worth (16 KiB), or all
+    that is left of it, within `write_timeout_ms`, or the stream is reset:
+    a window opened a byte at a time buys nothing.
+- **Requests:** `:method` is a token, as in an HTTP/1.1 request line; a
+  Host field names the same host as `:authority` (compared without regard
+  to case), and there is at most one. Anything else is malformed
+  (RST_STREAM(PROTOCOL_ERROR); a 400 over HTTP/3).
 - **Shutdown:** a GOAWAY, then the streams in progress finish. DATA for
   streams above our GOAWAY's last stream ID is dropped (RFC 9113, 6.8).
 - **Extended CONNECT (RFC 8441):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 is

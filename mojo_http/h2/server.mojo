@@ -64,7 +64,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, un
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, target_valid, utf8_valid
+from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -240,7 +240,10 @@ struct _Slot(ImplicitlyCopyable, Movable):
     """The request's content-length, or -1."""
     var deadline: Int
     """Request deadline while open; while answering, set when flow control
-    blocks the response and cleared when DATA goes out. -1 if none."""
+    blocks the response and cleared once enough has gone out since
+    (`stall_sent`). -1 if none."""
+    var stall_sent: Int
+    """Body bytes sent since `deadline` was set for a blocked response."""
     var head_sent: Bool
     var end_pending: Bool
     """No more body is coming: END_STREAM goes with the last DATA."""
@@ -276,7 +279,7 @@ struct _Slot(ImplicitlyCopyable, Movable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, False)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, 0, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, False)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -806,6 +809,20 @@ def _abort(h: H2Ptr, i: Int, code: Int):
         _release(h, i)
 
 
+def _stream_error(h: H2Ptr, i: Int, code: Int):
+    """A stream error the peer's own frame caused (a WINDOW_UPDATE of 0, DATA
+    past END_STREAM or the window, a malformed request): the stream is reset
+    as `_abort` resets it, and counted as a reset of the peer's. A client that
+    makes the server reset its streams starts and stops as many handlers as
+    one that resets them itself, and is held to the same rate (else Rapid
+    Reset's limit is passed by not sending RST_STREAM: "MadeYouReset",
+    CVE-2025-8671). A stream already closed and waiting for its handler costs
+    nothing more, as in `_on_rst`."""
+    if _slot(h, i)[].state != _ZOMBIE and not _spend(h, True):
+        return  # the connection failed, and its streams with it
+    _abort(h, i, code)
+
+
 def _close_slot(h: H2Ptr, i: Int):
     """The response is complete (END_STREAM queued). The slot is free at
     once; the request ends once the output holding END_STREAM is written
@@ -1043,6 +1060,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     var protocol = -1
     var regular = False
     var host = False
+    var host_at = -1
     var cookies = 0
     var expect = -1
     for k in range(nf):
@@ -1056,7 +1074,9 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
             if not utf8_valid(base + vo, vl):
                 return False
             if _eq(base + no, nl, ":method"):
-                if method >= 0 or vl == 0:
+                # A token, as an HTTP/1.1 request line holds (RFC 9110 9.1):
+                # whatever forwards this request writes it into one.
+                if method >= 0 or not is_token(base + vo, vl):
                     return False
                 method = k
             elif _eq(base + no, nl, ":path"):
@@ -1090,15 +1110,31 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
                 return False
             expect = v
         elif _eq(base + no, nl, "host"):
-            if not host_valid(base + vo, vl):
+            # One Host, as HTTP/1.1 takes one (RFC 9112 3.2).
+            if host or not host_valid(base + vo, vl):
                 return False
             host = True
+            host_at = k
         elif _eq(base + no, nl, "cookie"):
             cookies += 1
         hd[].headers.append(no)
         hd[].headers.append(nl)
         hd[].headers.append(vo)
         hd[].headers.append(vl)
+    if host and authority >= 0:
+        # Both: they must name the same host (RFC 9113 8.3.1), or what routes
+        # by one and what answers by the other disagree about whose request
+        # this is. Compared as hosts are, without regard to case.
+        var hl = f[unsafe_offset=4 * host_at + 3]
+        if hl != f[unsafe_offset=4 * authority + 3]:
+            return False
+        var hp = base + f[unsafe_offset=4 * host_at + 2]
+        var ap = base + f[unsafe_offset=4 * authority + 2]
+        for j in range(hl):
+            var x = _b(hp + j)
+            var y = _b(ap + j)
+            if (x + 32 if 65 <= x <= 90 else x) != (y + 32 if 65 <= y <= 90 else y):
+                return False
     if method < 0:
         return False
     var connect = _eq(base + f[unsafe_offset=4 * method + 2], f[unsafe_offset=4 * method + 3], "CONNECT")
@@ -1214,12 +1250,12 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
             return
         if s[].state != _OPEN:
             if s[].state == _RESPONDING:
-                _abort(h, i, STREAM_CLOSED)
+                _stream_error(h, i, STREAM_CLOSED)
             return
         # Trailers: decoded for HPACK and dropped. They must end the stream
         # and carry no pseudo-header fields.
         if not end_stream or bad_dep or pseudo > 0:
-            _abort(h, i, PROTOCOL_ERROR)
+            _stream_error(h, i, PROTOCOL_ERROR)
             return
         _request_done(h, i)
         return
@@ -1252,13 +1288,13 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
         s[].state = _RESPONDING
         s[].deadline = -1
     if bad_dep:
-        _abort(h, i, PROTOCOL_ERROR)
+        _stream_error(h, i, PROTOCOL_ERROR)
         return
     if code == LIST_TOO_LARGE:
         _simple(h, i, 431)
         return
     if not _build_head(h, i):
-        _abort(h, i, PROTOCOL_ERROR)
+        _stream_error(h, i, PROTOCOL_ERROR)
         return
     if sc[].ext_connect == EXT_OTHER:
         _simple(h, i, 501)  # an extended CONNECT for a protocol we don't speak (RFC 9220 3)
@@ -1266,7 +1302,7 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
     if h[].max_requests > 0 and h[].started >= h[].max_requests:
         _drain(h)  # this one is answered; GOAWAY tells the peer to stop
     if end_stream and s[].expect > 0:
-        _abort(h, i, PROTOCOL_ERROR)  # content-length without the body
+        _stream_error(h, i, PROTOCOL_ERROR)  # content-length without the body
         return
     _resolve_endpoint(s[].ctx)
     if sc[].endpoint.is_task():
@@ -1314,7 +1350,7 @@ def _request_done(h: H2Ptr, i: Int):
         return
     if s[].task:
         if s[].expect >= 0 and s[].body != s[].expect:
-            _abort(h, i, PROTOCOL_ERROR)
+            _stream_error(h, i, PROTOCOL_ERROR)
             return
         _conn(s[].ctx)[].body_done = True
         _wake_waiter(h, s)
@@ -1323,7 +1359,7 @@ def _request_done(h: H2Ptr, i: Int):
         return  # answered already (an early error response)
     s[].deadline = -1
     if s[].expect >= 0 and s[].body != s[].expect:
-        _abort(h, i, PROTOCOL_ERROR)
+        _stream_error(h, i, PROTOCOL_ERROR)
         return
     _dispatch(h, i)
 
@@ -1641,10 +1677,10 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
     var s = _slot(h, i)
     if s[].state != _OPEN:
         if s[].state == _RESPONDING:
-            _abort(h, i, STREAM_CLOSED)  # half-closed (remote)
+            _stream_error(h, i, STREAM_CLOSED)  # half-closed (remote)
         return
     if n > s[].recv_window:
-        _abort(h, i, FLOW_CONTROL_ERROR)
+        _stream_error(h, i, FLOW_CONTROL_ERROR)
         return
     s[].recv_window -= n
     var end = (flags & FLAG_END_STREAM) != 0
@@ -1660,7 +1696,7 @@ def _on_data(h: H2Ptr, p: Int, n: Int, flags: Int, sid: Int):
         return
     var total = s[].body + length
     if s[].expect >= 0 and total > s[].expect:
-        _abort(h, i, PROTOCOL_ERROR)
+        _stream_error(h, i, PROTOCOL_ERROR)
         return
     if not s[].task and total > h[].max_body:
         _simple(h, i, 413)
@@ -1801,11 +1837,11 @@ def _on_window_update(h: H2Ptr, p: Int, n: Int, sid: Int):
     if s[].state == _ZOMBIE:
         return
     if inc == 0:
-        _abort(h, i, PROTOCOL_ERROR)
+        _stream_error(h, i, PROTOCOL_ERROR)
         return
     s[].send_window += inc
     if s[].send_window > MAX_WINDOW:
-        _abort(h, i, FLOW_CONTROL_ERROR)
+        _stream_error(h, i, FLOW_CONTROL_ERROR)
 
 
 def _on_rst(h: H2Ptr, n: Int, sid: Int):
@@ -1857,7 +1893,7 @@ def _on_priority(h: H2Ptr, p: Int, n: Int, sid: Int):
         return
     var i = _find(h, sid)
     if i >= 0:
-        _abort(h, i, code)
+        _stream_error(h, i, code)
     else:
         _reset_live(h, sid, code)
 
@@ -2217,6 +2253,11 @@ def _frame_sent(h: H2Ptr, i: Int, s: SlotPtr, sc: ConnPtr, last: Bool):
         _wake_sender(h, s)
 
 
+comptime _STALL_PROGRESS = 16384
+"""What a response that flow control blocked must send, within the write
+timeout from then, to be rid of that deadline: a default frame's worth."""
+
+
 @always_inline
 def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]) -> Bool:
     """One stream's turn: a DATA frame within the windows, or its end.
@@ -2242,6 +2283,7 @@ def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]
     if m <= 0:
         if s[].deadline < 0:
             s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
+            s[].stall_sent = 0
         return False
     var last: Bool
     if from_file:
@@ -2257,7 +2299,15 @@ def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]
         sc[].resp_body.consume(m)
     s[].send_window -= m
     h[].send_window -= m
-    s[].deadline = -1
+    if s[].deadline >= 0:
+        # The window had it blocked: the deadline it was given then stands
+        # until a frame's worth has gone since, or all there was. A peer
+        # that opens the window a byte at a time is held to a rate, not
+        # let off for each byte (and the response it won't take is not
+        # kept for as long as it cares to).
+        s[].stall_sent += m
+        if last or s[].stall_sent >= _STALL_PROGRESS:
+            s[].deadline = -1
     _frame_sent(h, i, s, sc, last)
     return True
 

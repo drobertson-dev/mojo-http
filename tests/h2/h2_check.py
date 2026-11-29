@@ -525,6 +525,20 @@ def malformed_requests(port, tls):
         [(":method", "GET"), (":scheme", "https"), (":authority", "[::1"), (":path", "/")],
         [(":method", "GET"), (":scheme", "https"), (":authority", ""), (":path", "/")],
         [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "example.test/path")],
+        # A :method that is no token (RFC 9110 9.1). Whatever forwards the
+        # request writes it into an HTTP/1.1 request line.
+        [(":method", "G ET"), (":scheme", "https"), (":path", "/")],
+        [(":method", "GET /x HTTP/1.1\r\nHost: other.test\r\n\r\nGET"), (":scheme", "https"), (":path", "/")],
+        [(":method", "GET\t"), (":scheme", "https"), (":path", "/")],
+        [(":method", "GE\x00T"), (":scheme", "https"), (":path", "/")],
+        [(":method", "GET@"), (":scheme", "https"), (":path", "/")],
+        [(":method", "G\u00c9T"), (":scheme", "https"), (":path", "/")],
+        [(":method", ""), (":scheme", "https"), (":path", "/")],
+        # A Host that names another host than :authority, or a second Host
+        # (RFC 9113 8.3.1; RFC 9112 3.2).
+        [(":method", "GET"), (":scheme", "https"), (":authority", "example.test"), (":path", "/"), ("host", "other.test")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "example.test"), (":path", "/"), ("host", "example.test:8443")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "example.test"), ("host", "example.test")],
     ]
     sid = 1
     for fields in cases:
@@ -534,6 +548,9 @@ def malformed_requests(port, tls):
         sid += 2
     r = get(c, sid, "/")
     assert r["status"] == 200
+    # The same host in both, whatever its letters' case, is one host.
+    r = get(c, sid + 2, "/req-header?name=host", extra=[("host", "EXAMPLE.test")])
+    assert r["status"] == 200 and r["body"] == b"EXAMPLE.test", r
 
 
 @check
@@ -561,6 +578,34 @@ def rapid_reset(port, tls):
         frames += [c.headers(sid, "/", end=False), RstStreamFrame(sid, CANCEL)]
     c.send_flood(*frames)
     assert c.goaway_code() == ENHANCE_YOUR_CALM
+
+
+@check
+def provoked_resets(port, tls):
+    # Streams the server is made to reset cost what the client's own resets
+    # cost (CVE-2025-8671). Each of these opens a request whose handler is
+    # waiting for its body, then sends a WINDOW_UPDATE of 0 on it, which the
+    # server answers with RST_STREAM(PROTOCOL_ERROR). A hundred at a time
+    # (the stream limit), the next hundred once those are reset: 256 are
+    # let by, so the third hundred ends the connection.
+    c = Client(port, tls)
+    sid = 1
+    for batch in range(6):
+        frames = []
+        for _ in range(100):
+            zero = b"\x00\x00\x04\x08\x00" + sid.to_bytes(4, "big") + b"\x00\x00\x00\x00"
+            frames += [c.headers(sid, "/a/count", method="POST", end=False), zero]
+            sid += 2
+        c.send_flood(*frames)
+        resets = 0
+        while resets < 100 and c.goaway is None:
+            f = c.until(lambda f: isinstance(f, (RstStreamFrame, GoAwayFrame)), 5)
+            if f is None:
+                break
+            resets += isinstance(f, RstStreamFrame)
+        if c.goaway is not None or resets < 100:
+            break
+    assert c.goaway_code(1) == ENHANCE_YOUR_CALM and batch == 2, (batch, c.goaway)
 
 
 @check
@@ -751,6 +796,35 @@ def stalled_response(port, tls):
     c.send(c.headers(1, "/big?n=1000"))
     f = c.until(lambda f: isinstance(f, RstStreamFrame) and f.stream_id == 1, timeout=5)
     assert f is not None and f.error_code == CANCEL, f
+
+
+@check
+def dribbled_window(port, tls):
+    # The client opens the window a byte at a time: each byte goes out, and
+    # the stream is reset all the same once the write timeout has passed
+    # without a frame's worth having gone (a slow reader is held to a rate).
+    c = Client(port, tls, settings={4: 0}, auto_window=False)
+    c.send(c.headers(1, "/big?n=1000000"))
+    reset = None
+    started = time.time()
+    while reset is None and time.time() - started < 6:
+        c.send(WindowUpdateFrame(1, 1))
+        reset = c.until(lambda f: isinstance(f, RstStreamFrame) and f.stream_id == 1, timeout=0.3)
+    assert reset is not None and reset.error_code == CANCEL, (reset, time.time() - started)
+    # And one that takes a frame's worth each time is no slow reader.
+    c = Client(port, tls, settings={4: 0}, auto_window=False)
+    c.send(c.headers(1, "/big?n=100000"))
+    got = 0
+    while got < 100000:
+        c.send(WindowUpdateFrame(1, 16384), WindowUpdateFrame(0, 16384))
+        time.sleep(0.5)
+        while got < 100000:
+            f = c.until(lambda f: isinstance(f, (DataFrame, RstStreamFrame)) and f.stream_id == 1, timeout=0.2)
+            if f is None:
+                break
+            assert isinstance(f, DataFrame), f
+            got += len(f.data)
+    assert got == 100000, got
 
 
 @check

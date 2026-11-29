@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Security: an HTTP/2 or HTTP/3 method is a token, and a Host agrees
+  with `:authority`.** `:method` was held only to being text, so it
+  could carry spaces and line breaks; this library's reverse proxy wrote
+  it into the upstream's HTTP/1.1 request line, where one request's
+  "method" became a second request of the sender's writing, with its own
+  Host and forwarded-for fields, and left the shared upstream connection
+  a response out of step for the clients after it. It is now a token,
+  as HTTP/1.1's is. And a `host` field that named another host than
+  `:authority` was passed to the application in its place, and two
+  `host` fields were both taken: either is now malformed (RFC 9113
+  8.3.1). **A client that sends `example.com` in one and
+  `example.com:443` in the other is refused.**
+- **Security: resets a client provokes count as its own (HTTP/2).** The
+  limit that answers Rapid Reset counted the RST_STREAM frames a client
+  sent. A stream the client made the server reset (a WINDOW_UPDATE of 0,
+  DATA past the end of the request or its window, a body that isn't its
+  declared length, a malformed request) cost nothing, so one connection
+  could start and cancel handlers without end: 600 in a test, where 256
+  are let by. Those resets spend from the same allowance now, and the
+  connection ends the same way (GOAWAY, ENHANCE_YOUR_CALM).
+- **Security: a window opened a byte at a time no longer keeps a response
+  in memory (HTTP/2).** A response blocked by the client's flow-control
+  window is given `write_timeout_ms`, and any DATA at all going out used
+  to lift that deadline: a WINDOW_UPDATE of 1 per stream each period
+  held a hundred buffered responses for as long as the client liked. The
+  deadline now stands until a frame's worth (16 KiB) has gone since the
+  stream was blocked, or all that was left.
 - **Security: `head` is not HEAD.** The server compared the method with
   "HEAD" without regard to case, so `head`, `Head` and the rest were
   answered with a Content-Length and no body, by HTTP/1.1, HTTP/2 and
