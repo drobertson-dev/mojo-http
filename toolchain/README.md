@@ -35,6 +35,17 @@ are found another way). Until then nothing builds there.
 its nightlies: at each release the patches it has made unnecessary are
 dropped, the rest are carried over, and the standard-library changes are
 followed in this code (`probes/README.md` has the last look at a nightly).
+Which patches a release has made unnecessary is not a matter of opinion:
+every patch has a reproduction, and the reproductions run on Modular's own
+compiler (`pixi run -e stock probes-stock`), where one that gives the
+right answer has no more need of its patch.
+
+**The end of this toolchain.** It exists until Modular's compiler does
+what it does, and no longer. The patches are not a fork to be kept up:
+they shrink at each release, and when a release of Modular's builds this
+code and gets every reproduction right, the project is built with
+Modular's compiler again, this directory is retired, and the packages stop
+bringing a compiler of their own.
 
 **A fault in the compiler** is fixed here, as a patch with a reproduction
 (`probes/`, and an IR test where one fits), and reported upstream

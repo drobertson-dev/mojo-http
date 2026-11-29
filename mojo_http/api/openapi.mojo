@@ -5,7 +5,6 @@ from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
-from std.tempfile import NamedTemporaryFile
 from std.sys import stderr
 from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
 from mojo_http.http.server import (

@@ -878,9 +878,14 @@ def _deferred_flush(h: Int, g: Int):
 
 def _wake_for_room(c: ConnPtr):
     """The task waiting to read (if any) is woken when the socket has room
-    too: it then writes what's queued first."""
+    too: it then writes what's queued first. Called only while no send is
+    under way, so a writer the source still has is this task's own, from an
+    earlier wait that input ended: it is replaced. (Left in place, it took
+    the next sign of room for a wait that was over, and what was queued
+    stayed queued until the peer sent something more: a client that
+    stopped reading for a moment while it was sending never got the rest.)"""
     var s = src_at(c[].src)
-    if s[].r_rec != 0 and s[].w_rec == 0:
+    if s[].r_rec != 0:
         s[].set_writer(WaitToken(s[].r_rec, s[].r_gen, s[].r_seq))
 
 

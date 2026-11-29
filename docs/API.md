@@ -376,8 +376,11 @@ struct Upload(Route):
   as it comes (`path`, under `TMPDIR`). The file is its owner's alone
   (mode 0600), its name is drawn from the system's random source, and it
   is created new or not at all: a name or a link left in the directory
-  is never written through. It is removed when the request is over: move
-  or copy it to keep it.
+  is never written through. The server keeps it open while the request
+  lasts and writes every piece, and `read()` reads, through that
+  descriptor (`fd`), so neither follows whatever is put at the name
+  afterwards; code that opens `path` itself opens what is there then. It
+  is removed when the request is over: move or copy it to keep it.
 - **Limits:** the body may be up to the server's `max_upload` bytes
   (256 MiB; the server's `max_body` doesn't bound it), else 413. It is a
   setting (`ServerConfig.max_upload`, or `max_upload = ...` in the
@@ -459,15 +462,19 @@ target.
   pattern too large for this engine is refused too: over 2^20 NFA states,
   where Pydantic's bound is 10 MiB of its own automaton. The two refuse
   different patterns for size (`x{1000}{1000}` is taken here).
-- **Linear time.** Matching never backtracks: a lazy DFA, falling back to
-  the NFA's simulation. That is O(pattern x input) at worst, as Pydantic's
-  is (`x{100000}` against a long string is slow on both). The pattern's
-  size there is its size with the counted repetitions written out:
-  `a.{2000}b` is two thousand states, and a text can keep a thousand of
-  them live at every character. What a search remembers of its DFA is
-  bounded (65 536 NFA states between its DFA states, about a megabyte),
-  so such a pattern costs time and not memory; where the time matters,
-  bound the text (`max_length`), which is checked before the pattern.
+- **Linear time.** Matching never backtracks: a lazy DFA, with stretches
+  on the NFA's simulation while the DFA's cache keeps filling. That is
+  O(pattern x input) at worst, as Pydantic's is (`x{100000}` against a
+  long string is slow on both). The pattern's size there is its size with
+  the counted repetitions written out: `a.{2000}b` is two thousand
+  states, and a text can keep a thousand of them live at every character.
+  What a search remembers of its DFA is bounded (65 536 NFA states
+  between its DFA states, about a megabyte), so such a pattern costs time
+  and not memory. A search whose states stop growing goes back to the
+  DFA: `x{1,2000}` looked for anywhere in a long text costs the two
+  million steps of its first 2000 characters (some 50 ms) and little
+  after. Where the time matters, bound the text (`max_length`), which is
+  checked before the pattern, or the repetition.
 - **`pattern=""`** is a pattern. It matches everything, and the document
   shows `"pattern": ""`.
 

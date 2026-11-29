@@ -542,6 +542,59 @@ def test_a_second_request_of_the_same_kind_is_refused() raises:
     assert_true(clear.heard_text(PASSWORD))  # the once it was asked
 
 
+def test_startup_ends_after_authentication_ok() raises:
+    # ReadyForQuery with no AuthenticationOk before it: nothing asked, and
+    # in the middle of a SCRAM exchange (after the client's first message,
+    # and after its proof, with the server's own signature never sent). A
+    # server that doesn't know the password could end the exchange so, and
+    # the client then sent its queries to it.
+    var bare = Script()
+    bare.hear_startup()
+    bare.say(message("Z", "I"))
+    bare.hear("S")
+    play(bare)
+    assert_equal(bare.message, "a message from the database (90) before authentication was over")
+    assert_equal(bare.code, ERR_PG_PROTOCOL)
+    assert_equal(bare.messages("P"), 0)  # no query went to it
+    var begun = Script()
+    begun.hear_startup()
+    begun.say(auth_sasl())
+    begun.hear("p", 1)
+    begun.say(message("Z", "I"))
+    begun.hear("S")
+    play(begun)
+    assert_equal(begun.message, "a message from the database (90) before authentication was over")
+    assert_equal(begun.messages("P"), 0)
+    var proved = Script()
+    proved.hear_startup()
+    proved.say(auth_sasl())
+    proved.hear("p", 1)
+    proved.say_continuations(1)
+    proved.hear("p", 2)
+    proved.say(message("Z", "I"))
+    proved.hear("S")
+    play(proved)
+    assert_equal(proved.message, "a message from the database (90) before authentication was over")
+    assert_equal(proved.messages("P"), 0)
+    # Nor a parameter or the key data before it, which are a session's.
+    var parameter = Script()
+    parameter.hear_startup()
+    parameter.say(message("S", "server_version\x0016.0\x00"))
+    parameter.say(login())
+    parameter.hear("S")
+    play(parameter)
+    assert_equal(parameter.message, "a message from the database (83) before authentication was over")
+    # And once it has come, no request for more.
+    var after = Script()
+    after.hear_startup()
+    after.say(auth(0))
+    after.say(auth(3))
+    after.hear("p")
+    play(after)
+    assert_equal(after.message, "an authentication request after authentication was over")
+    assert_equal(after.messages("p"), 0)  # the password wasn't sent
+
+
 def test_scram_ends_in_its_turn() raises:
     # The server's signature before the client's final message, and a
     # continuation with no SCRAM begun.

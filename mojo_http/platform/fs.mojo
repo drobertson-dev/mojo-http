@@ -17,6 +17,7 @@ from std.sys.info import CompilationTarget, platform_map
 comptime _O_RDONLY = c_int(0)
 comptime _O_RDWR = c_int(2)
 comptime _O_CREAT = c_int(platform_map["O_CREAT", linux=0o100, macos=0x200]())
+comptime _O_EXCL = c_int(platform_map["O_EXCL", linux=0o200, macos=0x800]())
 comptime _LOCK_EX = c_int(2)
 comptime _LOCK_NB = c_int(4)
 comptime _O_CLOEXEC = c_int(platform_map["O_CLOEXEC", linux=0x80000, macos=0x1000000]())
@@ -234,6 +235,21 @@ def open_lock_file(path: StringSpan) -> Int:
         return -1
     var fd = external_call["open", c_int, num_fixed_args=2](
         _bytes_at(Int(z.unsafe_ptr())), _O_RDWR | _O_CREAT | _O_CLOEXEC, c_int(0o600)
+    )
+    _ = z^
+    return Int(fd)
+
+
+def create_new_file(path: StringSpan) -> Int:
+    """Make `path` and open it for reading and writing (mode 0600, closed on
+    exec): its fd, or -1. The file is this call's or there is none: with
+    anything at the name already, a symbolic link included, wherever it
+    leads, the call fails and nothing is made (O_EXCL)."""
+    var z = Array[UInt8, _PATH_MAX](uninitialized=True)
+    if not _put_cstr(path, Int(z.unsafe_ptr())):
+        return -1
+    var fd = external_call["open", c_int, num_fixed_args=2](
+        _bytes_at(Int(z.unsafe_ptr())), _O_RDWR | _O_CREAT | _O_EXCL | _O_CLOEXEC, c_int(0o600)
     )
     _ = z^
     return Int(fd)

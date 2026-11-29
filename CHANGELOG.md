@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+- **A regex search goes back to its DFA after a stretch on the NFA.** A
+  search whose DFA cache kept filling was finished on the NFA, to the end
+  of the text. Since each copy of a bounded repetition leaves it
+  directly, an unanchored search for `x{1,N}` has one more copy alive at
+  each character for N characters, which fills the cache while the
+  states grow, and then the same N at every character, which is one DFA
+  state; but the search had left the DFA by then, and ran the rest at N
+  threads a character: `x{1,2000}$` over 40,000 characters took 1.3 s
+  and `[a-z]{1,2000}@` over 100,000 took 3.3 s, where both had been a
+  millisecond or two before repetitions were compiled that way. The DFA
+  is now tried again from the state the search is in, after a stretch of
+  the NFA's work that doubles each time the cache fills again (so a
+  search that never settles costs at most twice what the NFA alone
+  does), and a DFA state is named in the cache without making a text for
+  each of its NFA states, which was most of what building one cost. Both
+  searches now take 49 ms (what is left is the two million steps while
+  the states grow), `a.{2000}b` over 40,000 takes 16 ms (541), and
+  `[a-z]{1,1000}@` over 100,000 takes 10 ms (31). Matches are unchanged:
+  8831 of 8831 rows agree with Pydantic, and both engines are compared
+  where a search changes over.
+
+- **A WebSocket's queued output goes out when the socket has room,
+  whatever came in meanwhile.** What the server queues while a handler
+  waits to read (pongs, small sends put out together) goes when the
+  socket takes it, and the waiting task asks to be woken for room as
+  well as for input. When input came first, that request stayed behind,
+  and the next sign of room was spent on it: what was queued then stayed
+  queued until the client sent something more. A client that stopped
+  reading for a moment while it was still sending could be left with a
+  frame cut short and nothing after it, on a connection that looked
+  alive (over TLS without io_uring the transport's own wait hid it). The
+  request is now renewed each time the task waits. `ws_check.py` has the
+  client that showed it: pings sent without reading for a while, then a
+  message that must be answered, in cleartext and over TLS.
+
+- **Security: an upload's temporary file is written and read through
+  the descriptor it was made with.** The file was made new and private,
+  then closed, and opened again by its name for every piece of the part:
+  in a directory where another account may remove names (one without
+  the sticky bit), the name could be given to a symbolic link between
+  two pieces, and the rest of the upload was written where the link
+  pointed. The server now keeps the file open while the request lasts:
+  every piece goes through that descriptor and `UploadFile.read()` reads
+  through it (`UploadFile.fd`), whatever becomes of the name.
+
+- **Security: the PostgreSQL client takes nothing but authentication
+  before AuthenticationOk.** A ReadyForQuery ended startup whenever it
+  came, so a server could end a SCRAM exchange part way, never showing
+  that it knows the password, and be sent the session's queries; the
+  check that refuses an AuthenticationOk that skips SCRAM's end did not
+  see it. Until AuthenticationOk the client now takes an authentication
+  request, an error or a protocol negotiation, as libpq does, and
+  anything else ends the connection (`ERR_PG_PROTOCOL`); so does an
+  authentication request after it.
+
 - **Security: text from a peer that isn't UTF-8 no longer ends the
   process where the clients cut it.** A byte slice of text that begins
   or ends inside a character is an assertion in the standard library,
@@ -237,11 +292,9 @@
   They are now dropped in one pass (the same request: 0.09 s).
 
 - **Security: an upload's temporary file is private, new, and has a name
-  nobody can know.** A file part past 1 MiB went to a file named by the
-  standard library's generator, which starts from the same constant in
-  every process (so the names were the same in every server), opened
-  without `O_EXCL` and readable by everyone: another account on the
-  machine could read uploads as they
+  nobody can know.** A file part past 1 MiB went to a file whose name
+  could be known in advance, opened without `O_EXCL` and readable by
+  everyone: another account on the machine could read uploads as they
   arrived, or leave a symbolic link at the next name and have an
   upload's bytes written where it pointed, by a request that needed no
   credentials. The name is now 32 hex digits from the system's random

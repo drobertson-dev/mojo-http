@@ -63,8 +63,10 @@ from std.ffi import _Global
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
-from std.tempfile import NamedTemporaryFile
 from std.sys import stderr
+
+from mojo_http.platform.fs import pread
+from mojo_http.platform.socket import EINTR, errno
 
 from mojo_http.http import (
     App,
@@ -385,23 +387,45 @@ struct UploadFile(Copyable):
     """The bytes, if it is in memory; empty if it was spooled."""
     var path: String
     """The temporary file it was spooled to, or empty."""
+    var fd: Int
+    """The temporary file as the server made it, open until the request is
+    over, or -1: `read()` reads through this, so what it gives is what was
+    uploaded whatever is at `path` by then."""
 
-    def __init__(out self, filename: String, content_type: Optional[String], size: Int, var content: List[UInt8], path: String = ""):
+    def __init__(
+        out self, filename: String, content_type: Optional[String], size: Int, var content: List[UInt8], path: String = "", fd: Int = -1
+    ):
         self.filename = filename
         self.content_type = content_type
         self.size = size
         self.content = content^
         self.path = path
+        self.fd = fd
 
     def in_memory(self) -> Bool:
         return self.path.byte_length() == 0
 
     def read(self) raises -> List[UInt8]:
-        """Its bytes: from memory, or from its temporary file."""
+        """Its bytes: from memory, or from its temporary file (the file the
+        server wrote, through the descriptor it kept; by name only for an
+        `UploadFile` made without one)."""
         if self.in_memory():
             return self.content.copy()
-        with open(self.path, "r") as f:
-            return f.read_bytes()
+        if self.fd < 0:
+            with open(self.path, "r") as f:
+                return f.read_bytes()
+        var out = List[UInt8](length=self.size, fill=0)
+        var got = 0
+        while got < self.size:
+            var n = pread(self.fd, Int(out.unsafe_ptr()) + got, self.size - got, got)
+            if n > 0:
+                got += n
+            elif n == 0:
+                break
+            elif errno() != EINTR:
+                raise Error("reading an upload's temporary file failed")
+        out.shrink(got)
+        return out^
 
 
 @fieldwise_init

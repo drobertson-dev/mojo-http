@@ -79,7 +79,8 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
     var cps = _codepoints(text)
     var held = 0
     var built = 0
-    var found = rx._dfa(cps, held, built)
+    var walked = 0
+    var found = rx._dfa(cps, held, built, walked)
     assert_true(held > 0)
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
     assert_equal(found, rx.search_with(text, False))
@@ -90,7 +91,7 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
     # A small pattern's whole DFA is far inside the budget, and kept.
     var small = compile_regex("^[a-z0-9_-]{3,16}$")
     held = 0
-    assert_false(small._dfa(_codepoints("a" * 5000), held, built))
+    assert_false(small._dfa(_codepoints("a" * 5000), held, built, walked))
     assert_true(held < 200, String("held for a small pattern: ", held))
 
 
@@ -105,13 +106,94 @@ def test_dfa_state_already_cached_is_not_charged_again() raises:
     var cps = _codepoints("x" * 200)
     var held = 0
     var built = 0
-    assert_false(rx._dfa(cps, held, built))
+    var walked = 0
+    assert_false(rx._dfa(cps, held, built, walked))
     assert_true(2 * held > _DFA_HELD, String("the state is over half the budget: ", held))
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
     # One transition to the state, one from it to itself, and the end's.
     assert_true(built <= 4, String("DFA transitions computed over 200 characters: ", built))
     assert_true(rx.search_with("x" * 200 + "y", True))
     assert_true(rx.search_with("x" * 200 + "y", False))
+
+
+def test_a_search_goes_back_to_the_dfa_when_its_states_settle() raises:
+    """`x{1,2000}y` looked for anywhere in 40,000 `x`s. An unanchored search
+    has one more copy of `x` alive at each character for 2000 characters,
+    which fills the DFA's cache many times over, and from then on the same
+    2000 at every character, which is one DFA state. The NFA does the
+    stretches between the tries at the DFA, and the DFA the rest: under two
+    million threads' steps, where finishing the text on the NFA once the
+    cache had filled was 76 million."""
+    var rx = compile_regex("x{1,2000}y")
+    assert_true(rx.ok)
+    var cps = _codepoints("x" * 40000)
+    var held = 0
+    var built = 0
+    var walked = 0
+    assert_false(rx._dfa(cps, held, built, walked))
+    assert_true(walked > 0, "the cache filled, and the NFA took over for a while")
+    assert_true(walked < 4_000_000, String("NFA threads' steps over 40,000 characters: ", walked))
+    assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
+    # Most of the text went by on transitions already made.
+    assert_true(built < 4000, String("DFA transitions computed over 40,000 characters: ", built))
+    # Both engines' answers, where the match is, and where there is none
+    # only for want of one character.
+    assert_true(rx.search_with("x" * 40000 + "y", True))
+    assert_true(rx.search_with("x" * 6000 + "y", False))
+    assert_true(rx.search_with("x" * 6000 + "y", True))
+    assert_false(rx.search_with("y" + "x" * 6000, True))
+    assert_false(rx.search_with("y" + "x" * 6000, False))
+    var at_end = compile_regex("x{1,2000}$")
+    assert_true(at_end.search_with("x" * 40000, True))
+    assert_false(at_end.search_with("x" * 40000 + "y", True))
+    assert_true(at_end.search_with("y" * 3000 + "x", True))
+
+
+def test_both_engines_agree_where_the_dfa_is_left_and_taken_up_again() raises:
+    """Patterns whose DFA states outgrow the cache for a while, over texts
+    long enough for the search to leave the DFA and come back to it, more
+    than once: the answer is the NFA's, match or none, wherever the search
+    was when it changed over."""
+    var patterns: List[String] = [
+        "[ab]{1,1500}y",
+        "[ab]{1,1300}c",
+        "a.{1400}b",
+        "(?:ab|a){1,1200}$",
+        "[a-c]{2,1600}d[a-c]{0,3}$",
+        "b[ab]{1200,1800}c",
+    ]
+    var x = UInt64(0x2545F4914F6CDD1D)
+    var left_the_dfa = 0
+    for p in range(len(patterns)):
+        var rx = compile_regex(patterns[p])
+        assert_true(rx.ok, patterns[p])
+        for round in range(4):
+            # Long runs of the repeated characters (which is what makes the
+            # states grow), with one character between them that ends a
+            # match or breaks the run.
+            var text = String()
+            var length = 5000 + 1500 * round
+            var run = 0
+            while text.byte_length() < length:
+                x ^= x << 13
+                x ^= x >> 7
+                x ^= x << 17
+                if run == 0:
+                    run = 1000 + Int((x >> 20) % 2500)
+                    var r = Int((x >> 40) % 4)
+                    text += "x" if r == 0 else ("c" if r == 1 else ("d" if r == 2 else "y"))
+                else:
+                    text += "a" if (x >> 24) & 3 != 0 else "b"
+                    run -= 1
+            var held = 0
+            var built = 0
+            var walked = 0
+            var by_dfa = rx._dfa(_codepoints(text), held, built, walked)
+            assert_equal(by_dfa, rx.search_with(text, False), String(patterns[p], ", round ", round))
+            assert_true(held <= _DFA_HELD, String(patterns[p], ": ", held))
+            if walked > 0:
+                left_the_dfa += 1
+    assert_true(left_the_dfa >= 6, String("searches that left the DFA for a while: ", left_the_dfa, " of 24"))
 
 
 def test_compile_work_follows_the_states() raises:

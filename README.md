@@ -11,6 +11,14 @@ validates them). `pixi run toolchain-install` unpacks a built one into the
 checkout; the ASGI wheel and the conda packages bring it with them.
 Modular's own 1.2.0 release does not build this code.
 
+The toolchain is a bridge, not a fork. Each patch repairs one fault of
+Modular's release and has a reproduction that Modular's own compiler can
+be run against, so at every Mojo release the toolchain moves to it, the
+patches that release has made unnecessary are dropped, and the rest are
+carried over. When a release of Modular's builds this code and gets every
+reproduction right, the project goes back to Modular's compiler and the
+toolchain is retired.
+
 ## Quick start
 
 Install [Pixi](https://pixi.sh/latest/installation/). The host is Linux

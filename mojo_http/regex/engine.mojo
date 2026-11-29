@@ -2059,7 +2059,8 @@ struct Regex(Copyable, Movable):
     def search(self, text: StringSpan) -> Bool:
         """Whether the pattern matches anywhere in `text`: a lazy DFA, each
         of its states a set of NFA states (computed once per search, then
-        reused), or the NFA itself when that cache keeps filling."""
+        reused), with stretches on the NFA itself while that cache keeps
+        filling."""
         if not self.ok:
             return False
         var cps = _codepoints(text)
@@ -2067,7 +2068,8 @@ struct Regex(Copyable, Movable):
             return self._nfa(cps, 0, List[Int](), _B_EDGE)
         var held = 0
         var built = 0
-        return self._dfa(cps, held, built)
+        var walked = 0
+        return self._dfa(cps, held, built, walked)
 
     def search_with(self, text: StringSpan, dfa: Bool) -> Bool:
         """`search` on one engine, whatever the input's length (for
@@ -2077,7 +2079,8 @@ struct Regex(Copyable, Movable):
         var cps = _codepoints(text)
         var held = 0
         var built = 0
-        return self._dfa(cps, held, built) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
+        var walked = 0
+        return self._dfa(cps, held, built, walked) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
 
     def _bits(self, c: Int) -> Int:
         """What the looks need to know of a character."""
@@ -2108,36 +2111,102 @@ struct Regex(Copyable, Movable):
         """The NFA simulation from position `first`, where `pending` states
         are reached (their closure not yet taken) after a character with
         `prev_bits`."""
+        var at = first
+        var seeds = pending.copy()
+        var prev = prev_bits
+        var walked = 0
+        return self._nfa_some(cps, at, seeds, prev, -1, walked) == 1
+
+    def _nfa_some(self, cps: List[Int], mut at: Int, mut seeds: List[Int], mut prev: Int, work: Int, mut walked: Int) -> Int:
+        """The NFA simulation from position `at`, where `seeds` are reached
+        (their closure not yet taken) after a character with `prev` bits,
+        for `work` threads' steps or to the end of the text (`work` < 0):
+        1 if it matched, 0 if the text ended without a match, and -1 if
+        the work ran out first, `at`, `seeds` and `prev` then being where
+        and what a search goes on from. `walked` counts the threads'
+        steps."""
         var n = len(cps)
         var seen = List[Int](length=len(self.kind), fill=-1)
         var cur = List[Int]()
         var stack = List[Int]()
-        var seeds = pending.copy()
-        var prev = prev_bits
         var mark = 0
-        for pos in range(first, n + 1):
+        var done = 0
+        var pos = at
+        while pos <= n:
+            if work >= 0 and done >= work:
+                at = pos
+                return -1
             var next = _B_EDGE if pos == n else self._bits(cps[pos])
             cur.clear()
             mark += 1
             for s in seeds:
                 if self._close(s, mark, seen, cur, stack, prev, next):
-                    return True
+                    return 1
             # The start state joins at each position: an unanchored search.
             if self._close(self.start, mark, seen, cur, stack, prev, next):
-                return True
+                return 1
             if pos == n:
                 break
             seeds.clear()
+            # (A repetition's copies share their set, and lie together: the
+            # character is looked up in a set once for a run of them.)
+            var last_set = -1
+            var last_in = False
             for s in cur:
-                if _contains(self.sets[self.x[s]], cps[pos]):
+                if self.x[s] != last_set:
+                    last_set = self.x[s]
+                    last_in = _contains(self.sets[last_set], cps[pos])
+                if last_in:
                     seeds.append(self.y[s])
+            done += len(cur) + 1
+            walked += len(cur) + 1
             prev = next
-        return False
+            pos += 1
+        return 0
 
-    def _dfa(self, cps: List[Int], mut most: Int, mut built: Int) -> Bool:
+    def _dfa(self, cps: List[Int], mut most: Int, mut built: Int, mut walked: Int) -> Bool:
         """The lazy DFA over `cps`. `most` is left at the most NFA states
-        its cache held at once, and `built` at the transitions it had to
-        compute (for the tests: what a search keeps, and what it reuses)."""
+        its cache held at once, `built` at the transitions it had to
+        compute, and `walked` at the steps NFA threads took (for the tests:
+        what a search keeps, what it reuses, and what it did the slow way).
+
+        A cache that keeps filling is given up for the NFA, but not for the
+        rest of the text: after a stretch of the NFA's work the DFA is
+        tried again from the state the search is in then, and the stretch
+        doubles each time it fails. A pattern whose states grow for a while
+        and then settle (`x{1,2000}` in an unanchored search: one more copy
+        alive at each character, then all of them at every character)
+        fills the cache while they grow and needs one state afterwards. The
+        tries cost no more than the stretches between them, so a search
+        that never settles costs what the NFA alone does, twice at most."""
+        var at = 0
+        var seeds = List[Int]()
+        var prev = _B_EDGE
+        var stretch = (_DFA_CLEARS + 1) * _DFA_HELD
+        while True:
+            var r = self._dfa_try(cps, at, seeds, prev, most, built)
+            if r >= 0:
+                return r == 1
+            # (What the NFA reaches may name a state twice; a DFA state's
+            # list is sorted and has each once.)
+            r = self._nfa_some(cps, at, seeds, prev, stretch, walked)
+            if r >= 0:
+                return r == 1
+            _sort_ints(seeds)
+            var kept = 0
+            for i in range(len(seeds)):
+                if i == 0 or seeds[i] != seeds[i - 1]:
+                    seeds[kept] = seeds[i]
+                    kept += 1
+            seeds.shrink(kept)
+            stretch *= 2
+
+    def _dfa_try(self, cps: List[Int], mut at: Int, mut seeds: List[Int], mut seeds_prev: Int, mut most: Int, mut built: Int) -> Int:
+        """The lazy DFA from position `at` in the state `seeds` (NFA states
+        reached, sorted, after a character with `seeds_prev` bits), with a
+        cache of its own: 1 if it matched, 0 if the text ended without a
+        match, and -1 if its cache kept filling, `at`, `seeds` and
+        `seeds_prev` then being where and what the search goes on from."""
         var k = len(self.bounds) + 1
         var keys = Dict[String, Int]()
         var pending = List[List[Int]]()
@@ -2149,19 +2218,22 @@ struct Regex(Copyable, Movable):
         var stack = List[Int]()
         var mark = 0
         var clears = 0
-        var held = 0  # NFA states in the cache's DFA states: what it costs to keep
-        pending.append(List[Int]())
-        prevs.append(_B_EDGE)
-        keys[_state_key(_B_EDGE, pending[0])] = 0
+        var held = len(seeds)  # NFA states in the cache's DFA states: what it costs to keep
+        most = max(most, held)
+        pending.append(seeds.copy())
+        prevs.append(seeds_prev)
+        keys[_state_key(seeds_prev, pending[0])] = 0
         var cur = 0
         var n = len(cps)
-        for pos in range(n + 1):
+        var pos = at
+        while pos <= n:
             var cls = self._class_of(cps[pos]) if pos < n else -1
             var key = cur * k + cls
             if pos < n:
                 var hit = trans.get(key)
                 if hit:
                     cur = hit.value()
+                    pos += 1
                     continue
             # A new transition: the closure here, then one step on the class.
             var next = _B_EDGE if pos == n else self.class_bits[cls]
@@ -2175,13 +2247,18 @@ struct Regex(Copyable, Movable):
             if not matched and self._close(self.start, mark, seen, closed, stack, prevs[cur], next):
                 matched = True
             if matched:
-                return True
+                return 1
             if pos == n:
-                return False
+                return 0
             var rep = self.reps[cls]
             var target = List[Int]()
+            var last_set = -1
+            var last_in = False
             for s in closed:
-                if _contains(self.sets[self.x[s]], rep):
+                if self.x[s] != last_set:
+                    last_set = self.x[s]
+                    last_in = _contains(self.sets[last_set], rep)
+                if last_in:
                     var t = self.y[s]
                     if step_seen[t] != mark:
                         step_seen[t] = mark
@@ -2202,8 +2279,12 @@ struct Regex(Copyable, Movable):
                 if len(pending) >= _DFA_STATES or held + len(target) > _DFA_HELD:
                     clears += 1
                     if clears > _DFA_CLEARS:
-                        # The cache keeps filling: finish on the NFA from here.
-                        return self._nfa(cps, pos + 1, target, next)
+                        # The cache keeps filling: to the NFA from here, for
+                        # a while.
+                        at = pos + 1
+                        seeds = target^
+                        seeds_prev = next
+                        return -1
                     keys = Dict[String, Int]()
                     pending = List[List[Int]]()
                     prevs = List[Int]()
@@ -2219,7 +2300,8 @@ struct Regex(Copyable, Movable):
                 if not cleared:
                     trans[key] = nx  # the state it leaves from is gone after a clear
             cur = nx
-        return False
+            pos += 1
+        return 0
 
     def _close(self, s: Int, mark: Int, mut seen: List[Int], mut out: List[Int], mut stack: List[Int], prev: Int, next: Int) -> Bool:
         """Add `s`'s epsilon closure at a position (between characters with
@@ -2264,22 +2346,48 @@ RE2 gives a pattern's DFAs two thirds of 8 MB by default, and Rust's
 `regex` gives its lazy DFA 2 MB; theirs are kept between searches, and
 this one is built per search, in every worker at once."""
 comptime _DFA_CLEARS = 8
-"""Clears before a search gives the DFA up for the NFA."""
+"""Clears before a search leaves the DFA for a stretch of the NFA."""
+
+
+@always_inline
+def _put64(mut b: List[UInt8], v: Int):
+    """`v` (not negative) in digits of 64, least first: the characters from
+    `0` on."""
+    var d = v
+    while d >= 64:
+        b.append(UInt8(0x30 + (d & 63)))
+        d >>= 6
+    b.append(UInt8(0x30 + d))
 
 
 def _state_key(prev: Int, states: List[Int]) -> String:
     """A DFA state's name in the cache: the bits of the character before
-    it and its NFA states, sorted."""
-    var key = String(prev, ":")
+    it and a colon, then its NFA states (sorted), each as its distance from
+    the one before it and a comma. Written into one buffer: a state of
+    thousands of NFA states is named in as many steps, with no text made
+    for each of them."""
+    var b = List[UInt8](capacity=4 + 3 * len(states))
+    _put64(b, prev)
+    b.append(UInt8(0x3A))
+    var last = 0
     for s in states:
-        key += String(s, ",")
-    return key
+        _put64(b, s - last)
+        last = s
+        b.append(UInt8(0x2C))
+    return String(unsafe_from_utf8=Span(b))
 
 
 def _sort_ints(mut a: List[Int]):
     """Insertion sort (DFA state sets are small), falling back to a merge
     sort for long ones."""
     var n = len(a)
+    var sorted = True
+    for i in range(1, n):
+        if a[i - 1] > a[i]:
+            sorted = False
+            break
+    if sorted:
+        return  # as a repetition's copies come, most often
     if n < 32:
         for i in range(1, n):
             var v = a[i]

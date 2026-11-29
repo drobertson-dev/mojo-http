@@ -657,8 +657,10 @@ nothing different: messages arrive decoded and are coded as they're sent.
   (it doesn't serve HTTP/3 at all).
 
 **Checked by:**
-- `pixi run ws-check`: 60 raw-frame checks, in cleartext and over TLS, and
-  under ASAN. 13 of them cover permessage-deflate, with Python's zlib as
+- `pixi run ws-check`: 63 raw-frame checks, in cleartext and over TLS, and
+  under ASAN (among them a client that sends pings and reads nothing for
+  a while, then reads again and is answered). 13 of them cover
+  permessage-deflate, with Python's zlib as
   the client's coder: negotiation, windows kept and dropped, fragments,
   the RFC's examples, server_max_window_bits read back by a decoder that
   checks every distance, the 1009 limit, and protocol errors.
@@ -897,7 +899,12 @@ the startup message it would end the value and begin another parameter.
   (`ERR_PG_PROTOCOL`), so PBKDF2 runs once for a connection and a server
   that began SCRAM or md5 isn't then given the password in the clear.
   (One that asks for it in the clear to begin with is given it, as by
-  libpq without `require_auth`.)
+  libpq without `require_auth`.) Until AuthenticationOk the server may
+  send an authentication request, an error or the protocol it speaks,
+  and nothing else, as libpq has it: a ReadyForQuery, a parameter or key
+  data before it ends the connection (`ERR_PG_PROTOCOL`), so a session
+  never begins with a SCRAM exchange left unfinished; so does another
+  authentication request after it.
 - **Statements:** the extended protocol, each query its own Sync. A
   statement is prepared once per connection the first time it runs there
   (Parse and Describe ride ahead of its Bind), keyed by its SQL, up to

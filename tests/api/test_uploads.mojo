@@ -1,7 +1,8 @@
 # Streamed multipart forms (mojo_http/api/api.mojo, `_Spool`): a body fed in
 # pieces of many sizes gives the parts it gives whole; a file past 1 MiB
 # goes to a temporary file, removed when the request is over (a private
-# file, with a name nobody can know before, not made through a link);
+# file, new or not made at all, under a random name, written and read
+# through the descriptor it was made with whatever becomes of the name);
 # Starlette's limits, in its words; how much of a body is in memory at
 # once (files past it on disk, fields past it refused); and, over HTTP, a
 # 3 MiB upload, the upload limit's 413 (an Api's own, and the server's
@@ -9,9 +10,7 @@
 
 from std.os import getenv, remove, rmdir, setenv, stat, symlink, unsetenv
 from std.os.path import exists, islink
-from std.random import seed
 from std.tempfile import gettempdir, mkdtemp
-from std.tempfile.tempfile import _get_random_name
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.api import Api, File, Form, Route, State, UploadFile
@@ -30,7 +29,7 @@ from mojo_http.http.buffer import ByteBuf
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
 from mojo_http.net import connect
-from mojo_http.platform.fs import list_dir
+from mojo_http.platform.fs import close_file, create_new_file, list_dir
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
@@ -83,7 +82,7 @@ def summary(s: Int) raises -> String:
         out += String(p.name, "|", p.file, "|", p.filename, "|")
         if p.file:
             ref f = sp.files[p.start]
-            var u = UploadFile(p.filename, p.content_type, f.size, f.data.copy(), f.path)
+            var u = UploadFile(p.filename, p.content_type, f.size, f.data.copy(), f.path, f.fd)
             out += String(f.size, "|", StringSlice(unsafe_from_utf8=Span(u.read())))
         else:
             out += p.text
@@ -180,11 +179,16 @@ def test_past_a_mebibyte_to_disk() raises:
     assert_equal(sp.files[0].size, big.byte_length())
     assert_equal(len(sp.files[0].data), 0)
     assert_equal(sp.files[1].path, "")  # small: in memory
-    var u = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path)
+    assert_true(sp.files[0].fd >= 0)  # open for as long as the part is kept
+    assert_equal(sp.files[1].fd, -1)
+    var u = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path, sp.files[0].fd)
     assert_false(u.in_memory())
     var back = u.read()
     assert_equal(len(back), big.byte_length())
     assert_true(StringSlice(unsafe_from_utf8=Span(back)) == big)
+    # One made without the descriptor reads the file by its name.
+    var named = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path)
+    assert_equal(len(named.read()), big.byte_length())
     _close_spool(s)
     assert_false(exists(path))  # removed with the spool
 
@@ -201,49 +205,127 @@ def spooled_path(big: String) raises -> Tuple[String, Int]:
     return (path^, mode)
 
 
-def test_a_spool_file_is_private_and_nobody_elses_name() raises:
-    # In a directory of this test's own: a spool file's name is not the one
-    # the standard library's generator gives next (the same in every
-    # process, and the same again here after the same seed), a link left at
-    # that name is not written through, and the file is its owner's only.
-    var big = String("0123456789abcdef") * (65536 + 1)  # just past 1 MiB
-    var before = getenv("TMPDIR")
-    var dir = mkdtemp(prefix="mojo-http-test-")
-    var aside = mkdtemp(prefix="mojo-http-test-")
-    _ = setenv("TMPDIR", dir)
-    seed(7)
-    _ = _get_random_name()  # the library's trial of the directory takes one
-    var link = String(dir, "/mojo-http-upload-", _get_random_name())
-    var target = String(aside, "/planted")
-    symlink(target, link)
-    seed(7)
-    var first = spooled_path(big)
-    var written = exists(target)
-    var linked = islink(link)
-    seed(7)
-    var second = spooled_path(big)
-    var left = len(list_dir(dir))
-    if exists(target):
-        remove(target)
-    if islink(link):
-        remove(link)
+def tmpdir_back(before: String):
     if before.byte_length() > 0:
         _ = setenv("TMPDIR", before)
     else:
         _ = unsetenv("TMPDIR")
-    rmdir(aside)
-    if left <= 1:
+
+
+def test_a_spool_file_is_private_and_newly_named() raises:
+    # In a directory of this test's own: a spool file is its owner's only,
+    # under a name of 32 random hexadecimal digits that no two spools share.
+    var big = String("0123456789abcdef") * (65536 + 1)  # just past 1 MiB
+    var before = getenv("TMPDIR")
+    var dir = mkdtemp(prefix="mojo-http-test-")
+    _ = setenv("TMPDIR", dir)
+    var first = spooled_path(big)
+    var second = spooled_path(big)
+    var left = len(list_dir(dir))
+    tmpdir_back(before)
+    if left == 0:
         rmdir(dir)
-    assert_false(written, "the link's target was created")
-    assert_true(linked, "the link is where it was left")
     assert_true(first[0].startswith(String(dir, "/mojo-http-upload-")), first[0])
     assert_true(second[0].startswith(String(dir, "/mojo-http-upload-")), second[0])
-    assert_true(first[0] != link and second[0] != link, first[0])
     assert_true(first[0] != second[0], first[0])
     assert_equal(first[0].byte_length(), dir.byte_length() + 18 + 32)
     assert_equal(first[1], 0o600)
     assert_equal(second[1], 0o600)
-    assert_equal(left, 1)  # the link: both files went with their spools
+    assert_equal(left, 0)  # both files went with their spools
+
+
+def test_a_new_file_is_made_or_nothing_is() raises:
+    # What makes a spool file. With anything at the name already (a link to
+    # nowhere, a link to a file, a file) it fails, and what was there is as
+    # it was; with nothing there the file is made, for its owner only.
+    var dir = mkdtemp(prefix="mojo-http-test-")
+    var target = String(dir, "/target")
+    var name = String(dir, "/name")
+    symlink(target, name)
+    var through_nowhere = create_new_file(name)
+    var made_target = exists(target)
+    with open(target, "w") as f:
+        f.write("kept")
+    var through_link = create_new_file(name)
+    var over_file = create_new_file(target)
+    var kept = String()
+    with open(target, "r") as f:
+        kept = f.read()
+    remove(name)
+    var fd = create_new_file(name)
+    var mode = stat(name).st_mode & 0o7777 if fd >= 0 else -1
+    var again = create_new_file(name)
+    for got in [through_nowhere, through_link, over_file, fd, again]:
+        if got >= 0:
+            close_file(got)
+    if exists(name):
+        remove(name)
+    remove(target)
+    rmdir(dir)
+    assert_equal(through_nowhere, -1)
+    assert_false(made_target, "the link's target was created")
+    assert_equal(through_link, -1)
+    assert_equal(over_file, -1)
+    assert_equal(kept, "kept")
+    assert_true(fd >= 0)
+    assert_equal(mode, 0o600)
+    assert_equal(again, -1)
+
+
+def feed_range(s: Int, b: Span[UInt8, _], start: Int, end: Int, piece: Int) raises:
+    var i = start
+    while i < end:
+        var j = min(i + piece, end)
+        _feed(_spool_at(s)[], b[i:j])
+        i = j
+
+
+def test_a_spool_file_whose_name_becomes_a_link_takes_the_rest() raises:
+    # The file is written through the descriptor it was made with. With
+    # most of a part in, its name is given to a link (whoever may write the
+    # directory can do that): the rest of the part still goes to the file,
+    # nothing goes through the link, and the part read back is whole.
+    # (Opened again by name for each piece, the rest went to the link's
+    # target.)
+    var big = String("0123456789abcdef") * (2 * 65536)  # 2 MiB
+    var body = body_of([file_part("file", "big.txt", big)])
+    var before = getenv("TMPDIR")
+    var dir = mkdtemp(prefix="mojo-http-test-")
+    var aside = mkdtemp(prefix="mojo-http-test-")
+    _ = setenv("TMPDIR", dir)
+    var target = String(aside, "/planted")
+    var s = spool_new()
+    var b = body.as_bytes()
+    var most = len(b) * 3 // 4
+    feed_range(s, b, 0, most, 65536)
+    var path = _spool_at(s)[].current.path.copy()
+    var made = path.byte_length() > 0 and exists(path)
+    if made:
+        remove(path)
+        symlink(target, path)
+    feed_range(s, b, most, len(b), 65536)
+    _spool_end(_spool_at(s)[])
+    var written = exists(target)
+    var size = -1
+    var whole = False
+    if len(_spool_at(s)[].files) == 1:
+        ref f = _spool_at(s)[].files[0]
+        size = f.size
+        var back = UploadFile("big.txt", None, f.size, List[UInt8](), f.path, f.fd).read()
+        whole = StringSlice(unsafe_from_utf8=Span(back)) == big
+    _close_spool(s)
+    var left = len(list_dir(dir))  # the name went with the spool, link or not
+    if exists(target):
+        remove(target)
+    tmpdir_back(before)
+    rmdir(aside)
+    if left == 0:
+        rmdir(dir)
+    assert_true(made, "the part was spooled to a file")
+    assert_false(written, "the rest of the part went through the link")
+    assert_equal(size, big.byte_length())
+    assert_true(whole, "the part read back is what was sent")
+    assert_equal(left, 0)
 
 
 def test_starlettes_limits() raises:

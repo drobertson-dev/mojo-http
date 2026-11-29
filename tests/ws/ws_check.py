@@ -375,6 +375,85 @@ def ping_pong(port):
 
 
 @check
+def a_reader_that_stops_for_a_while_is_kept(port):
+    # A client that sends pings and reads nothing for a while (less than the
+    # message timeout), then reads again: the connection is kept, in
+    # cleartext and over TLS, and what it asks then is answered. Every pong
+    # it gets is a whole frame with a ping's bytes; how many of the pings
+    # are answered is the server's to choose (it answers while little is
+    # waiting to go out, and over TLS it may read no further until the
+    # client does).
+    ws = Ws(port)
+    ping = Ws.encode(9, b"p" * 100) * 200
+    ws.s.setblocking(False)
+    waits = (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError)
+    until = time.time() + 0.4
+    out = b""
+    sent = 0
+    while time.time() < until:
+        if not out:
+            out = ping
+        try:
+            n = ws.s.send(out)
+        except waits:
+            time.sleep(0.01)
+            continue
+        out = out[n:]
+        sent += n
+    assert sent > 1 << 20, "only %d bytes of pings went" % sent
+    # Reading again, and writing the frame under way and a message after it.
+    out += Ws.encode(1, b"still here")
+    data = bytearray(ws.buf)
+    pongs = 0
+    echoed = False
+    until = time.time() + 10
+    while not echoed and time.time() < until:
+        idle = True
+        if out:
+            try:
+                n = ws.s.send(out)
+                out = out[n:]
+                idle = False
+            except waits:
+                pass
+        try:
+            d = ws.s.recv(65536)
+            if not d:
+                raise Closed("closed after the client had stopped reading for a while")
+            data += d
+            idle = False
+        except waits:
+            pass
+        while len(data) >= 2:
+            n = data[1]
+            h = 2
+            if n == 126:
+                if len(data) < 4:
+                    break
+                n = struct.unpack("!H", data[2:4])[0]
+                h = 4
+            if len(data) < h + n:
+                break
+            op, payload = data[0] & 0x0F, bytes(data[h : h + n])
+            del data[: h + n]
+            if op == 10:
+                assert payload == b"p" * 100, "a pong of %d bytes" % len(payload)
+                pongs += 1
+            else:
+                assert (op, payload) == (1, b"still here"), (op, payload[:20])
+                echoed = True
+        if idle:
+            time.sleep(0.005)
+    assert echoed, "no answer after the client read again (%d pongs; %d bytes still to send, %d read and not yet a frame: %s)" % (
+        pongs, len(out), len(data), bytes(data[:8]).hex())
+    assert pongs > 0
+    ws.s.setblocking(True)
+    ws.s.settimeout(5.0)
+    ws.buf = bytes(data)
+    ws.close()
+
+
+@check
 def bytes_split_across_reads(port):
     ws = Ws(port)
     m = os.urandom(4)

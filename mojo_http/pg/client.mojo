@@ -1549,9 +1549,20 @@ def _process(addr: Int) -> Bool:
 def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
     var c = _conn(addr)
     ref cfg = _worker(c[].worker)[].config
+    if not c[].auth_ok and t != MSG_AUTH and t != MSG_ERROR and t != MSG_NEGOTIATE_VERSION:
+        # Until AuthenticationOk a server has three things to say, and
+        # libpq takes no other: an authentication request, an error, the
+        # protocol it speaks. ReadyForQuery here ended startup all the
+        # same, with a SCRAM exchange unfinished: the session was used
+        # though the server never showed that it knows the password.
+        _die(addr, ERR_PG_PROTOCOL, String("a message from the database (", t, ") before authentication was over"))
+        return False
     if t == MSG_AUTH:
         if n < 4:
             _die(addr, ERR_PG_PROTOCOL, "a malformed authentication request")
+            return False
+        if c[].auth_ok:
+            _die(addr, ERR_PG_PROTOCOL, "an authentication request after authentication was over")
             return False
         var kind = get_i32(p)
         if kind == AUTH_OK:

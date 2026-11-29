@@ -34,9 +34,11 @@ from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
 from std.ffi import c_int, external_call
-from std.sys.info import platform_map
 from std.tempfile import gettempdir
 from std.sys import stderr
+from mojo_http.platform.file import sys_write
+from mojo_http.platform.fs import close_file, create_new_file
+from mojo_http.platform.socket import EINTR, errno
 from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
 from mojo_http.http.server import (
     app_work_begin,
@@ -183,16 +185,21 @@ comptime _S_BODY = 4
 comptime _S_DONE = 5
 
 struct _Stored(Movable):
-    """A file part's content: `data` in memory, or the file at `path`."""
+    """A file part's content: `data` in memory, or the file at `path`, which
+    is open as `fd` for as long as the part is kept."""
 
     var size: Int
     var data: List[UInt8]
     var path: String
+    var fd: Int
+    """The temporary file as this spool made it, or -1: it is written and
+    read through this, never opened again by its name."""
 
     def __init__(out self):
         self.size = 0
         self.data = List[UInt8]()
         self.path = String()
+        self.fd = -1
 
 struct _Spool(Movable):
     """A multipart body, parsed as it arrives."""
@@ -334,16 +341,11 @@ def _utf8(b: Span[UInt8, _]) -> Bool:
     except:
         return False
 
-comptime _O_WRONLY = c_int(1)
-comptime _O_CREAT = c_int(platform_map["O_CREAT", linux=0o100, macos=0x200]())
-comptime _O_EXCL = c_int(platform_map["O_EXCL", linux=0o200, macos=0x800]())
-
-def _spool_file() raises -> String:
-    """A new, empty file for a part past the spool size: its path. The name
-    comes from the system's random source (std.tempfile's comes from the
-    global PRNG, whose seed is a constant: the same names in every process),
-    and the file is created by this call or not at all (O_EXCL, which also
-    refuses a symbolic link left at the name), for its owner only."""
+def _spool_file(mut path: String) raises -> Int:
+    """A new, empty file for a part past the spool size, open: its
+    descriptor, and its name in `path`. The name comes from the system's
+    random source, and the file is created by this call or not at all (a
+    symbolic link left at the name is refused too), for its owner only."""
     var dir = gettempdir()
     if not dir:
         raise Error("no temporary directory")
@@ -352,21 +354,26 @@ def _spool_file() raises -> String:
         var raw = List[UInt8](length=16, fill=0)
         if external_call["getentropy", c_int](raw.unsafe_ptr(), 16) != 0:
             raise Error("no random bytes for a temporary file's name")
-        var path = String(dir.value(), "/mojo-http-upload-")
+        var name = String(dir.value(), "/mojo-http-upload-")
         for k in range(16):
             var v = Int(raw[k])
-            path += String(DIGITS[byte = v >> 4 : (v >> 4) + 1])
-            path += String(DIGITS[byte = v & 15 : (v & 15) + 1])
-        var z = List[UInt8](capacity=path.byte_length() + 1)
-        for c in path.as_bytes():
-            z.append(c)
-        z.append(0)
-        var fd = external_call["open", c_int, num_fixed_args=2](z.unsafe_ptr(), _O_WRONLY | _O_CREAT | _O_EXCL, c_int(0o600))
-        _ = z^
+            name += String(DIGITS[byte = v >> 4 : (v >> 4) + 1])
+            name += String(DIGITS[byte = v & 15 : (v & 15) + 1])
+        var fd = create_new_file(name)
         if fd >= 0:
-            _ = external_call["close", c_int](fd)
-            return path^
+            path = name^
+            return fd
     raise Error("could not create a temporary file")
+
+def _write_all(fd: Int, b: Span[UInt8, _]) raises:
+    """All of `b` to the spool's file, at its end."""
+    var done = 0
+    while done < len(b):
+        var n = sys_write(fd, Int(b.unsafe_ptr()) + done, len(b) - done)
+        if n > 0:
+            done += n
+        elif n == 0 or errno() != EINTR:
+            raise Error("writing an upload's temporary file failed")
 
 def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
     """Bytes of the current part."""
@@ -390,16 +397,17 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
         for k in range(start, end):
             sp.current.data.append(b[k])
         return
-    if sp.current.path.byte_length() == 0:
+    if sp.current.fd < 0:
         # Past the spool size, or the body's files have all the memory they
-        # may: to a temporary file, with what it held.
-        sp.current.path = _spool_file()
-        with open(sp.current.path, "a") as f:
-            f.write_bytes(Span(sp.current.data))
+        # may: to a temporary file, with what it held. The file stays open
+        # while the part is kept and every piece goes through that
+        # descriptor: opened again by name for each piece, a piece went to
+        # whatever had been put at the name since.
+        sp.current.fd = _spool_file(sp.current.path)
+        _write_all(sp.current.fd, Span(sp.current.data))
         sp.file_memory -= len(sp.current.data)
         sp.current.data = List[UInt8]()
-    with open(sp.current.path, "a") as f:
-        f.write_bytes(Span(b)[start:end])
+    _write_all(sp.current.fd, Span(b)[start:end])
 
 def _new_part(mut sp: _Spool):
     sp.head_names = List[String]()
@@ -448,6 +456,8 @@ def _end_part(mut sp: _Spool):
         sp.parts.append(_Part(sp.name.copy(), False, _text(StringSlice(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
 
 def _drop_stored(mut st: _Stored):
+    if st.fd >= 0:
+        close_file(st.fd)
     if st.path.byte_length() > 0:
         try:
             remove(st.path)
@@ -672,7 +682,7 @@ __async def _receive(req: Request, spool: Int) -> Int:
 def _upload(req: Request, form: _FormData, part: _Part) -> UploadFile:
     """A file part (only a multipart body, streamed, has them)."""
     ref f = _spool_at(form.spool)[].files[part.start]
-    return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path)
+    return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path, f.fd)
 
 def _content(req: Request, form: _FormData, part: _Part) raises -> List[UInt8]:
     """A part's bytes: a file's content, or a text field's UTF-8."""
