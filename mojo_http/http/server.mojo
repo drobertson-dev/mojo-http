@@ -1078,11 +1078,13 @@ def _stream_send_step(ca: Int, data: Int, n: Int, resumed: Bool) -> Int:
 
 
 @no_inline
-def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Bool) -> Int:
+def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Bool, stable: Bool = False) -> Int:
     """HTTP/1.1's send step: the `n` bytes at `data`, or with `fd` >= 0 up to
     `n` (at most _FILE_STEP) read from the file at `offset` into the
     output; 0 (a file: the count, kept in `file_got` while the write
-    waits) when written, IO_PENDING, or an error."""
+    waits) when written, IO_PENDING, or an error. `stable`: the bytes at
+    `data` stay where they are until the send is over (a shared block the
+    request holds), so a send that has to wait may go on from them."""
     var c = _conn(ca)
     if resumed:
         var w = io_wake_check(_ctx(c[].ctx)[].executor)
@@ -1138,15 +1140,21 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
                 c[].stream_out.clear()
                 return ERR_TOO_LARGE
             if fd < 0 and m >= _DIRECT_MIN and not c[].stream_chunked:
-                # Sent from where it is, after what's in stream_out: the
-                # caller's memory stays put until the send returns (it
-                # awaits it), so a large piece isn't copied first (over TLS
-                # and io_uring its records are sealed straight from it).
+                # Sent from where it is, after what's in stream_out, so a
+                # large piece isn't copied first (over TLS and io_uring its
+                # records are sealed straight from it). Within this call
+                # only: the caller's bytes may be a temporary, gone by the
+                # time a send that has to wait goes on (`StreamSend`), so
+                # what such a send has left is copied now, as `send` says.
                 c[].ext_data = data
                 c[].ext_left = m
                 c[].resp_bytes += m
                 c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
-                return _send_ext(c)
+                var direct = _send_ext(c)
+                if direct == IO_PENDING and c[].ext_left > 0 and not stable:
+                    c[].stream_out.append(c[].ext_data, c[].ext_left)
+                    c[].ext_left = 0
+                return direct
             if c[].stream_chunked:
                 c[].stream_out.append_hex(m)
                 c[].stream_out.append_str("\r\n")
@@ -1270,7 +1278,7 @@ def _shared_send_step(h: Int, g: Int, block: Int, offset: Int, n: Int, resumed: 
         if not c[].head_out:
             c[].compress_level = 0  # a file's bytes: not compressed
         var m = min(n, _FILE_STEP)
-        r = _h1_send_step(ca, shared_bytes(block) + offset, m, -1, 0, False)
+        r = _h1_send_step(ca, shared_bytes(block) + offset, m, -1, 0, False, stable=True)
         if r == 0:
             r = m
         elif r == IO_PENDING:

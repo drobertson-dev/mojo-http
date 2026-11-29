@@ -14,6 +14,16 @@
   response length the client chooses, were answered with one another's
   responses. A server reached directly was not affected. `HEAD` is now
   matched exactly everywhere.
+- **Security: a streamed piece is sent from the server's own copy once it
+  has to wait (HTTP/1.1).** On a response without chunked coding (an
+  HTTP/1.0 client, or a declared `content_length`), a piece of 2 KiB or
+  more passed to `send` went out from the handler's own memory, also
+  after a wait for a client that wasn't reading, by which time a
+  temporary the handler passed is freed: the client received whatever
+  had been put there since, another request's response among it (in a
+  test, 707 bytes of one). What a waiting send has left is now copied at
+  once, as `send` always said; files served from the cache, whose bytes
+  the request holds, still go out uncopied.
 - **Security: the reverse proxy sends the upstream an origin-form
   target, and answers a CONNECT itself.** A request for
   `http://other.internal/` was forwarded with that target as it came,
