@@ -27,6 +27,7 @@ from .identity import ClientCertificate
 comptime _X509_PURPOSE_SSL_CLIENT = c_int(1)
 comptime _X509_PURPOSE_SSL_SERVER = c_int(2)
 comptime _NID_SUBJECT_ALT_NAME = c_int(85)
+comptime _X509_CHECK_FLAG_NEVER_CHECK_SUBJECT = UInt32(0x20)
 comptime _GEN_EMAIL = 1
 comptime _GEN_DNS = 2
 comptime _GEN_URI = 6
@@ -212,7 +213,9 @@ def _parse(der: List[UInt8]) -> Int:
 def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UInt8], check_name: Bool = True) -> Tuple[Int, String]:
     """Check the server's chain (its certificate first) against a
     TrustStore's `store`, for `host`, or for the IP address `ip` (4 or 16
-    bytes; empty for a DNS name), or for any name (`check_name` False). The
+    bytes; empty for a DNS name), or for any name (`check_name` False). A
+    name is matched against the certificate's subjectAltName only, and an
+    empty one matches nothing. The
     leaf's public key (an `EVP_PKEY` to give to `PublicKey(owned_pkey=)`)
     and "", or 0 and why not."""
     if len(chain) == 0:
@@ -241,7 +244,14 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
                 pass
             elif len(ip) > 0:
                 named = external_call["X509_VERIFY_PARAM_set1_ip", c_int](param, ip.unsafe_ptr(), len(ip))
+            elif host.byte_length() == 0:
+                # No name is no name to check it against: AWS-LC takes an
+                # empty one as "check none" and says it's set.
+                named = 0
             else:
+                # A certificate's names are its subjectAltName's (RFC 9110
+                # 4.3.4, RFC 9525); its subject's common name is not one.
+                external_call["X509_VERIFY_PARAM_set_hostflags", NoneType](param, _X509_CHECK_FLAG_NEVER_CHECK_SUBJECT)
                 named = external_call["X509_VERIFY_PARAM_set1_host", c_int](param, host.unsafe_ptr(), host.byte_length())
             if named != 1:
                 why = "can't check the certificate for that name"

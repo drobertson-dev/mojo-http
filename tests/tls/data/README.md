@@ -28,6 +28,10 @@ and SNI `example.test`; their random values and key shares are one-off.
   `localhost` and 127.0.0.1, the server the outbound client reaches in
   scripts/mtls-check.sh:
   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj "/O=mojo-http tests/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "extendedKeyUsage=serverAuth" -keyout localhost_key.pem -out localhost_cert.pem`.
+- `cn_only_cert.pem` (P-256; its key was not kept): self-signed with
+  `CN=cnonly.example.test` and no subjectAltName, which names no host
+  (tests/tls/test_names.mojo). Made with OpenSSL 3.6.5 on 2026-11-28:
+  `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj "/O=mojo-http tests/CN=cnonly.example.test" -addext "extendedKeyUsage=serverAuth" -keyout /dev/null -out cn_only_cert.pem`
 
 ## Client certificates (mutual TLS)
 

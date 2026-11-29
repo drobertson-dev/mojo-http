@@ -13,6 +13,18 @@
   whatever that storage held by then. `ByteBuf.append` and `append_field`
   now find a source that is the buffer's own bytes again after making
   room for it, so no caller can do this.
+- **Security: the TLS client takes a certificate for the names in its
+  subjectAltName only, and for no name at all when asked about an empty
+  one.** A certificate with no subjectAltName was matched by its
+  subject's common name, which the documentation said it wasn't and
+  current rules (RFC 9110 4.3.4, RFC 9525) don't allow. **A server whose
+  certificate names it only in the common name is now refused**
+  ("Hostname mismatch"). And an empty host name made the name check
+  pass for any certificate from a trusted root, since the library
+  underneath takes an empty name as "check none"; no way was found to
+  hand the clients an empty host through a URL, but `H2Origin` and
+  `tls_client_new` take one as given. It is refused where the check is
+  made.
 
 ## 0.0.5 (2026-11-28)
 
