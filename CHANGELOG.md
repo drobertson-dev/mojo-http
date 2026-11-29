@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Security: a chunk extension without end no longer takes the
+  server's memory, nor moves a request's head from under its handler
+  (HTTP/1.1).** A chunk's size line may carry an extension, which the
+  decoder reads and drops, and it had no limit on its length. Where an
+  async handler (or the reverse proxy, the API layer's forms, the ASGI
+  bridge) reads the body as it arrives, those bytes stayed in the
+  connection's input buffer until the handler's next read began, and a
+  read that saw only framing never ended: the buffer grew for as long as
+  the client sent. One connection sending a 256 MiB extension took a
+  server from 14 MiB to 344 MiB, with no `max_body` in its way since no
+  body byte had come. And the first growth moved the buffer, so a
+  handler that kept a view of the head (`req.header(...)`) across a read
+  was left reading freed memory. An extension is now at most 8192 bytes
+  to a chunk, else the body is malformed (400, `ERR_MALFORMED` to a
+  reading handler), which also bounds the outbound client's and the
+  proxy's response decoders; and framing is dropped as soon as it is
+  decoded, so body reads never outgrow the room kept behind the head.
+  The path a synchronous handler's buffered body takes was already
+  bounded.
 - **Security: joining a request's `cookie` fields no longer reads freed
   memory (HTTP/2 and HTTP/3).** A request may carry `cookie` as several
   fields, and the server joins them into one, in the buffer the fields

@@ -36,7 +36,9 @@ with it.
     `tests/compat/request-target-forms.json`.
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
-  decoder with size limits), and `Expect: 100-continue`. A synchronous
+  decoder with size limits: 15 hex digits of chunk size, 8192 bytes of
+  extension to a chunk, 32 trailer lines in 8192 bytes), and
+  `Expect: 100-continue`. A synchronous
   handler gets the body buffered up to `max_body`. An async handler reads
   it as it arrives, with no size limit.
 - **Connections:**

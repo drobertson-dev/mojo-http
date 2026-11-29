@@ -901,6 +901,10 @@ def _hex_value(c: UInt8) -> Int:
 
 
 comptime _MAX_TRAILERS = 32
+comptime _MAX_SIZE_DIGITS = 15
+comptime _MAX_CHUNK_EXT = 8192
+"""The most bytes of extension one chunk's size line may carry. They are
+read and dropped; a line with no limit is one that need never end."""
 
 
 comptime _FORBIDDEN_TRAILERS: List[StaticString] = [
@@ -936,7 +940,10 @@ struct ChunkedDecoder(Movable):
 
     var state: Int
     var remaining: Int
-    var size_digits: Int
+    var size_line: Int
+    """How much of the current chunk's size line has been read: its digits,
+    as many as there are; and once past them, `_MAX_SIZE_DIGITS` and its
+    extension's bytes."""
     var body_len: Int
     var trailer_bytes: Int
     var trailer_name: Int
@@ -949,7 +956,7 @@ struct ChunkedDecoder(Movable):
     def __init__(out self, unfold: Bool = False):
         self.state = _CH_SIZE
         self.remaining = 0
-        self.size_digits = 0
+        self.size_line = 0
         self.body_len = 0
         self.trailer_bytes = 0
         self.trailer_name = 0
@@ -960,7 +967,7 @@ struct ChunkedDecoder(Movable):
     def reset(mut self):
         self.state = _CH_SIZE
         self.remaining = 0
-        self.size_digits = 0
+        self.size_line = 0
         self.body_len = 0
         self.trailer_bytes = 0
         self.trailer_name = 0
@@ -983,15 +990,16 @@ struct ChunkedDecoder(Movable):
             if self.state == _CH_SIZE:
                 var v = _hex_value(c)
                 if v >= 0:
-                    self.size_digits += 1
-                    if self.size_digits > 15:
+                    self.size_line += 1
+                    if self.size_line > _MAX_SIZE_DIGITS:
                         return -413
                     self.remaining = self.remaining * 16 + v
                     i += 1
-                elif self.size_digits == 0:
+                elif self.size_line == 0:
                     return -400
                 elif c == byte[";"]() or c == SP or c == HTAB:
                     self.state = _CH_EXT
+                    self.size_line = _MAX_SIZE_DIGITS
                     i += 1
                 elif c == CR:
                     self.state = _CH_SIZE_LF
@@ -999,11 +1007,16 @@ struct ChunkedDecoder(Movable):
                 else:
                     return -400
             elif self.state == _CH_EXT:
-                # chunk-ext is ignored, but must not contain bare LF / CTLs.
+                # chunk-ext is ignored, but must not contain bare LF / CTLs,
+                # nor go on for ever.
                 if c == CR:
                     self.state = _CH_SIZE_LF
                 elif (c < UInt8(32) and c != HTAB) or c == UInt8(127):
                     return -400
+                else:
+                    self.size_line += 1
+                    if self.size_line > _MAX_SIZE_DIGITS + _MAX_CHUNK_EXT:
+                        return -400
                 i += 1
             elif self.state == _CH_SIZE_LF:
                 if c != LF:
@@ -1039,7 +1052,7 @@ struct ChunkedDecoder(Movable):
                 if c != LF:
                     return -400
                 self.state = _CH_SIZE
-                self.size_digits = 0
+                self.size_line = 0
                 i += 1
             elif self.state == _CH_TRAILER_START:
                 # Either the final CRLF or a trailer field line: checked as

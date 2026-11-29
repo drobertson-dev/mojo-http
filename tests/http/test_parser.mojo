@@ -332,6 +332,24 @@ def test_chunked_extensions_and_trailers() raises:
     assert_equal(decode("A\r\n0123456789\r\n0\r\n\r\n", 2), "0123456789")
 
 
+def test_a_chunk_extension_has_a_length() raises:
+    # Extensions are read and dropped: up to 8192 bytes to a chunk.
+    var most = String("5;") + "e" * 8192 + "\r\nhello\r\n"
+    assert_equal(decode(most + "0\r\n\r\n", 1_000_000), "hello")
+    assert_equal(decode(most + "0\r\n\r\n", 7), "hello")
+    # The limit is each chunk's own, the last chunk's too.
+    assert_equal(decode(most + most + "0;" + "e" * 8192 + "\r\n\r\n", 1000), "hellohello")
+    assert_equal(decode(String("5 ;") + "e" * 8191 + "\r\nhello\r\n0\r\n\r\n", 1000), "hello")
+    var over = String("5;") + "e" * 8193 + "\r\nhello\r\n0\r\n\r\n"
+    assert_equal(decode(over, 1_000_000), "ERR400")
+    assert_equal(decode(over, 1), "ERR400")
+    assert_equal(decode(most + "0;" + "e" * 8193 + "\r\n\r\n", 1000), "ERR400")
+    # One that never ends is refused once it is too long, not when it ends.
+    assert_equal(decode(String("5;") + "e" * 100000, 4096), "ERR400")
+    # The digits before it have their own limit, as before.
+    assert_equal(decode(String("00000000000005;") + "e" * 8192 + "\r\nhello\r\n0\r\n\r\n", 1000), "hello")
+
+
 def test_chunked_errors() raises:
     assert_equal(decode("5\r\nhelloX\r\n0\r\n\r\n", 100), "ERR400")  # missing CRLF after data
     assert_equal(decode("\r\nhello\r\n", 100), "ERR400")  # missing size

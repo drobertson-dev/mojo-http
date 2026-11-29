@@ -1501,6 +1501,12 @@ def _h1_body_step(c: ConnPtr, all: Bool, resumed: Bool) -> Int:
             c[].continue_due = False
             c[].out.append_str("HTTP/1.1 100 Continue\r\n\r\n")
             continue
+        # Nothing was decoded, so what was read was framing (chunk sizes and
+        # extensions, trailers). It goes now, not at the handler's next read:
+        # left where it was it would fill the room `_begin_task` kept behind
+        # the head, and the read below would then grow the buffer, which
+        # moves the head from under the handler's views of it.
+        _drop_chunk(c)
         # Wait for body bytes: the idle limit runs from when this wait began
         # (framing alone doesn't renew it), within the optional deadline.
         var now = _now_ns(c)
