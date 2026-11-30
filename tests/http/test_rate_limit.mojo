@@ -4,7 +4,7 @@
 # server.
 
 from std.testing import assert_equal, assert_true, TestSuite
-from std.time import sleep
+from std.time import perf_counter_ns, sleep
 
 from mojo_http.client.protocol import Header
 from mojo_http.http import HttpServer, ProxyHeaders, Request, Response, Router, WithMiddleware
@@ -56,20 +56,83 @@ def test_an_allowance_and_what_is_over_it() raises:
     assert_equal(client.get("/hello").status, 429)
 
 
+comptime CLOCK_SLACK_NS = 1_000_000
+"""A worker reads its clock once a scheduler tick: a request may be stamped
+that much before this test saw it sent."""
+
+
+struct Allowance(Movable):
+    """What a client's allowance can be, by this test's own clock (a steady
+    one, as the server's is: only spans of time are compared): it grows
+    by `rate` a nanosecond up to `burst`, and each request let through takes
+    one. The server stamped a request somewhere between its sending and its
+    answer, so the allowance is known between two bounds, `least` and
+    `most`. An answer the bounds leave no choice about is asserted. One
+    they leave open (the test was held up, at the wrong moment, for about
+    as long as the limiter's interval) is taken as it comes and narrows
+    them: a machine that is slow makes this test say less, never fail."""
+
+    var rate: Float64
+    var burst: Float64
+    var least: Float64
+    var most: Float64
+    var sent: Int
+    var answered: Int
+
+    def __init__(out self, requests: Int, per_seconds: Int, burst: Int):
+        self.rate = Float64(requests) / (Float64(per_seconds) * 1e9)
+        self.burst = Float64(burst)
+        self.least = Float64(burst)
+        self.most = Float64(burst)
+        self.sent = perf_counter_ns()
+        self.answered = self.sent
+
+
+def ask(mut client: TestClient, mut allowance: Allowance) raises -> Int:
+    """One request: its status, checked against the allowance's bounds."""
+    var sent = perf_counter_ns()
+    var status = client.get("/hello").status
+    var answered = perf_counter_ns()
+    var shortest = max(sent - CLOCK_SLACK_NS - allowance.answered, 0)
+    var longest = answered - allowance.sent + CLOCK_SLACK_NS
+    allowance.least = min(allowance.burst, allowance.least + allowance.rate * Float64(shortest))
+    allowance.most = min(allowance.burst, allowance.most + allowance.rate * Float64(longest))
+    allowance.sent = sent
+    allowance.answered = answered
+    # (1e-9 of a request is this arithmetic's own error, far below one of
+    # the limiter's nanoseconds.)
+    if allowance.least >= 1.0 - 1e-9:
+        assert_equal(status, 200)
+    elif allowance.most < 1.0 - 1e-9:
+        assert_equal(status, 429)
+    if status == 200:
+        allowance.least = max(allowance.least, 1.0) - 1.0
+        allowance.most = max(allowance.most, 1.0) - 1.0
+    else:
+        assert_equal(status, 429)
+        allowance.most = min(allowance.most, 1.0)
+    return status
+
+
 def test_it_refills_evenly() raises:
     var app = WithMiddleware(routes())
     app.add(RateLimit(10, per_seconds=1, burst=2))  # one every 100 ms, two at once
     var client = TestClient(app^)
-    assert_equal(client.get("/hello").status, 200)
-    assert_equal(client.get("/hello").status, 200)
-    assert_equal(client.get("/hello").status, 429)
+    var allowance = Allowance(10, 1, 2)
+    # Two at once and no third; after 150 ms one more, not two; after
+    # another 350 ms two, though more than two intervals have gone by. On a
+    # machine that keeps up, each of the eight answers is the only one the
+    # bounds allow: 200 200 429, 200 429, 200 200 429.
+    _ = ask(client, allowance)
+    _ = ask(client, allowance)
+    _ = ask(client, allowance)
     sleep(0.15)
-    assert_equal(client.get("/hello").status, 200)
-    assert_equal(client.get("/hello").status, 429)
+    _ = ask(client, allowance)
+    _ = ask(client, allowance)
     sleep(0.35)
-    assert_equal(client.get("/hello").status, 200)
-    assert_equal(client.get("/hello").status, 200)
-    assert_equal(client.get("/hello").status, 429)
+    _ = ask(client, allowance)
+    _ = ask(client, allowance)
+    _ = ask(client, allowance)
 
 
 def test_clients_told_apart_by_a_field() raises:

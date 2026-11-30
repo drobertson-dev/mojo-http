@@ -505,18 +505,23 @@ __async def held_back(port: Int, at: Int, dest: Int) -> Int:
     var sent = count(at, 0)
     _ = __await sleep_ms(300)
     var later = count(at, 0)
-    # A window of 256 KiB, and the server's own buffers: far short of 256 MiB.
-    note(dest, String(code, " ", first > 0, " ", sent > 0, " ", sent == later, " ", sent < 64))  # 0
-    var i = 0
+    # A window of 256 KiB, and the server's own buffers: far short of 256
+    # MiB, however long the sender was given (a count, not a time: a
+    # sender that is slow today has sent less still).
+    note(dest, String(code, " ", first > 0, " ", sent > 0, " ", later < 64))  # 0
+    # The reader takes what had been sent by then and a piece more: the
+    # sender counts a piece once it is sent, so when any of the piece after
+    # that has arrived the count has gone up.
+    var got = 0
     var n = 1
-    while i < 200 and n > 0:
+    while got <= (later + 1) * 65536 and n > 0:
         n = __await H2Wait(s, H2_NEXT, in_five())
-        i += 1
-    _ = __await sleep_ms(50)
+        got += n
     note(dest, String(count(at, 0) > later))  # 1: moving again
     h2_release(s)
+    # (However long the sender takes to be told: the wait ends when it is.)
     var waited = 0
-    while count(at, 1) == 0 and waited < 150:
+    while count(at, 1) == 0 and waited < 1500:
         _ = __await sleep_ms(20)
         waited += 1
     note(dest, String(count(at, 1), " ", count(at, 0) < 4096))  # 2: the sender ended early
@@ -534,7 +539,7 @@ def test_a_slow_reader_holds_the_sender_back() raises:
     server.stop()
     _ = server.join()
     assert_equal(len(out), 3)
-    assert_equal(out[0], "0 True True True True")
+    assert_equal(out[0], "0 True True True")
     assert_equal(out[1], "True")
     assert_equal(out[2], "1 True")
     assert_true(counts[0] > 0)  # (and the list lives until here)

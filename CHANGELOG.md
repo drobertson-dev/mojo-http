@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Three tests no longer depend on the machine keeping up.** The rate
+  limiter's refill test slept and expected exact answers; it now keeps,
+  from its own clock, the bounds of what the allowance can be, and
+  asserts each answer the bounds leave no choice about (all eight, on a
+  machine that is not held up). The slow-reader tests of the HTTP/1.1 and
+  HTTP/2 clients asked that the sender had not moved for 200 ms, and that
+  it had moved 50 ms after the reader went on; they now ask for counts:
+  the sender is under a quarter of its total however long it was given,
+  and has counted another piece once the reader holds part of the piece
+  after it.
+
 - **Buffers kept off the stack for Mojo 1.2.0's sake are locals again.**
   Modular's 1.2.0 emits a call that is given the address of a value on
   the stack as one that cannot reach its caller's stack, and the callee

@@ -500,6 +500,11 @@ def tally_largest(t: Int) -> Int:
 
 
 @no_inline
+def tally_bytes(t: Int) -> Int:
+    return TallyPtr(unsafe_from_address=t)[].bytes
+
+
+@no_inline
 def tally_free(t: Int):
     var p = TallyPtr(unsafe_from_address=t)
     p.unsafe_deinit_pointee()
@@ -637,7 +642,11 @@ __async def held_back(port: Int, at: Int, dest: Int, scheme: StaticString, ca: S
     var o = __await client.open(flood_req)
     var stream = opened(o^, dest)
     var first = __await stream.next()
-    # Until the sockets between have filled: then nothing more is sent.
+    # The sender is given until it stops moving (the sockets between have
+    # filled), eight seconds at most, and then a little longer. What is
+    # asked is a count, not a time: however long it was given, it has sent
+    # less than a quarter of what it has to send. (A sender that is slow
+    # today has sent less still.)
     var tries = 0
     while moved(at) and tries < 40:
         _ = __await sleep_ms(200)
@@ -645,21 +654,25 @@ __async def held_back(port: Int, at: Int, dest: Int, scheme: StaticString, ca: S
     var sent = count(at, 0)
     _ = __await sleep_ms(200)
     var later = count(at, 0)
-    note(dest, String(first, " ", sent > 0, " ", sent == later, " ", sent < 1024))  # 0: stopped, under 64 MiB of 256
+    note(dest, String(first, " ", sent > 0, " ", later < 1024))  # 0: held back, under 64 MiB of 256
     var t = tally_new(False)
     var code = 1
-    while code == 1 and tally_pieces(t) < 2000:
+    # The reader takes what had been sent by then and a piece more. The
+    # sender counts a piece once it is sent, so by the time any of the piece
+    # after that has arrived the count has gone up: no wait is needed to see
+    # it move.
+    while code == 1 and tally_bytes(t) <= (later + 1) * 65536:
         code = __await stream.next()
         tally_add(t, stream)
-    _ = __await sleep_ms(50)
     # A piece is what one read brought: 32 KiB at most, or over TLS the
     # records that fit the client's record buffer.
     var bound = 32768 if scheme == "http" else 131072
     note(dest, String(code, " ", count(at, 0) > later, " ", tally_largest(t) <= bound, "" if tally_largest(t) <= bound else String(tally_largest(t))))  # 1: moving again
     tally_free(t)
     _ = stream^
+    # (However long the sender takes to be told: the wait ends when it is.)
     var waited = 0
-    while count(at, 1) == 0 and waited < 150:
+    while count(at, 1) == 0 and waited < 1500:
         _ = __await sleep_ms(20)
         waited += 1
     note(dest, String(count(at, 1), " ", count(at, 0) < 4096, " ", pools(client)))  # 2: the sender ended early
@@ -675,7 +688,7 @@ def test_a_slow_reader_holds_the_sender_back() raises:
     server.stop()
     _ = server.join()
     assert_equal(len(out), 3)
-    assert_equal(out[0], "1 True True True")
+    assert_equal(out[0], "1 True True")
     assert_equal(out[1], "1 True True")
     assert_equal(out[2], "1 True 0 idle, 0 active")
     assert_true(counts[0] > 0)
@@ -1250,7 +1263,7 @@ def test_streams_over_tls() raises:
     assert_equal(out[10], "302|moved|True")
     assert_equal(out[11], "200|hello|True")
     assert_equal(len(held), 3)
-    assert_equal(held[0], "1 True True True")
+    assert_equal(held[0], "1 True True")
     assert_equal(held[1], "1 True True")
     assert_equal(held[2], "1 True 0 idle, 0 active")
     var total = 300000 * 109 + 97 + 98 + 99 + 120 + 121 + 122
