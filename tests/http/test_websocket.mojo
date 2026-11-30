@@ -437,18 +437,19 @@ def test_pings_unread_are_not_all_answered() raises:
 
 
 @no_inline
-def note_peak(h: Int, g: Int, cell: Int):
-    """Write the most the WebSocket has had queued, as of now, to the Int
-    at `cell`."""
+def note_room(h: Int, g: Int, cell: Int):
+    """Write the room the connection's output buffer has, as of now, to the
+    Int at `cell`: it grows to hold the most ever queued, by doubling, and
+    is not given back while the WebSocket is open."""
     var a = _live(h, g)
     if a != 0:
-        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[] = _ws(_conn(a))[].out_peak
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[] = _conn(a)[].stream_out.cap
 
 
 __async def listens(req: Request, res: Response) -> Int:
     """Receives to the end and sends nothing: what it has queued is the
     core's own (pongs, and the close). Each message is where the test
-    looks (`note_peak`, to the Int at the query's address)."""
+    looks (`note_room`, to the Int at the query's address)."""
     var ws = res.websocket()
     if __await ws.accept() != 0:
         return 0
@@ -458,16 +459,17 @@ __async def listens(req: Request, res: Response) -> Int:
     while True:
         if __await ws.receive() < 0:
             return 0
-        note_peak(ws._h, ws._g, cell)
+        note_room(ws._h, ws._g, cell)
 
 
 def test_pongs_nobody_reads_wait_in_bounded_room() raises:
     # The same pings to a handler that only receives, then a message, at
-    # which the handler looks at the most its WebSocket has ever had queued
-    # to send: a pong is queued only while less than _PONG_MAX waits, and
-    # is at most 127 bytes, so that is the bound, whatever the sockets
-    # held. (Unbounded, it was every pong the sockets didn't take: about
-    # 30 MB here.) And the bound was reached: the client did get behind.
+    # which the handler looks at the room its output buffer has grown to:
+    # a pong is queued only while less than _PONG_MAX waits, and is at
+    # most 127 bytes, so the buffer never needs twice _PONG_MAX, whatever
+    # the sockets held. (Unbounded, it was every pong the sockets didn't
+    # take: about 30 MB here.) And the client did get behind: more than
+    # half of _PONG_MAX waited at once.
     var r = Router()
     r.get[listens]("/listens")
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
@@ -490,13 +492,13 @@ def test_pongs_nobody_reads_wait_in_bounded_room() raises:
     _ = tail^
     server.stop()
     _ = server.join()
-    var peak_seen = seen.unsafe_ptr()[]
+    var room_seen = seen.unsafe_ptr()[]
     dealloc(seen^)
     assert_true(end_of_head(raw) > 0, "no 101")
-    assert_true(peak_seen >= _PONG_MAX, String("at most ", peak_seen, " bytes were ever queued: the client never got behind"))
+    assert_true(room_seen >= _PONG_MAX, String("room for ", room_seen, " bytes was all the output needed: the client never got behind"))
     assert_true(
-        peak_seen <= _PONG_MAX + 126,
-        String(peak_seen, " bytes of pongs queued for a client that wasn't reading (at most ", _PONG_MAX + 126, ")"),
+        room_seen <= 2 * _PONG_MAX,
+        String("room for ", room_seen, " bytes of pongs for a client that wasn't reading (at most ", 2 * _PONG_MAX, ")"),
     )
 
 

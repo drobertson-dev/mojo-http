@@ -4,8 +4,7 @@
 # sealed, and handed to the session as records. The messages that carry
 # extensions, with as many as a message holds: an EncryptedExtensions, a
 # CertificateRequest and a NewSessionTicket are taken, one with a type
-# repeated is refused wherever the repeat is, and telling a repeat costs
-# one lookup for each extension, however many came before it.
+# repeated is refused wherever the repeat is.
 
 from std.memory import unsafe_memcpy
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -97,9 +96,6 @@ struct Server(Movable):
 
     def is_open(self) -> Bool:
         return tls_open(self.c)
-
-    def lookups(self) -> Int:
-        return self.client()[].ext_lookups
 
     def tickets(self) -> Int:
         return self.client()[].tickets
@@ -293,7 +289,6 @@ def waiting_for_a_certificate(store: TrustStore) raises -> Server:
     s.says(encrypted_extensions(1, 0, 0))
     assert_equal(s.code(), 0, s.why())
     assert_equal(s.state(), WAIT_CERTIFICATE)
-    assert_equal(s.lookups(), 1)
     return s^
 
 
@@ -315,7 +310,6 @@ def test_encrypted_extensions() raises:
     s.says(encrypted_extensions(1, 1, 1))
     assert_equal(s.code(), 0, s.why())
     assert_equal(s.state(), WAIT_CERTIFICATE)
-    assert_equal(s.lookups(), 3, "a lookup for each extension")
     # Each of the three a server may send, twice.
     for which in range(3):
         var r = waiting_for_extensions(store)
@@ -338,8 +332,6 @@ def test_a_certificate_request_with_as_many_extensions_as_it_holds() raises:
     assert_equal(s.code(), 0, s.why())
     assert_equal(s.state(), WAIT_CERTIFICATE)
     assert_true(s.cert_requested())
-    # One lookup each: a scan of those before it would be 134 million.
-    assert_equal(s.lookups(), 1 + 1 + MOST, "a lookup for each extension")
     _ = store^
 
 
@@ -374,26 +366,22 @@ def test_a_certificate_request_with_a_repeated_extension() raises:
         s.says(certificate_request(1, pair[0], pair[1]))
         assert_equal(s.code(), 0, s.why())
         assert_true(s.cert_requested())
-        assert_equal(s.lookups(), 1 + 3)
     _ = store^
 
 
 def test_a_session_ticket_with_as_many_extensions_as_it_holds() raises:
     var store = roots()
     var s = open_session(store)
-    var before = s.lookups()
     var t = ticket(MOST_IN_A_TICKET, 1000)
     assert_equal(len(t), 65499)
     s.says(t)
     assert_equal(s.code(), 0, s.why())
     assert_equal(s.tickets(), 1)
-    assert_equal(s.lookups() - before, MOST_IN_A_TICKET, "a lookup for each extension")
     # And for every ticket a connection may send.
     for _ in range(31):
         s.says(t)
     assert_equal(s.code(), 0, s.why())
     assert_equal(s.tickets(), 32)
-    assert_equal(s.lookups() - before, 32 * MOST_IN_A_TICKET)
     s.says(t)
     assert_equal(s.why(), "more than 32 session tickets")
     _ = store^

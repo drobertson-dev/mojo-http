@@ -715,10 +715,6 @@ struct _Ws(Movable):
     """The connection itself failed (reset, EOF, a send error or timeout)."""
     var flush_queued: Bool
     """A `before_poll` flush is pending for what `stream_out` holds."""
-    var out_peak: Int
-    """The most `stream_out` has held with a frame just queued (every
-    frame goes through `_frame` or `_queue_close`): what a test of the
-    bound on unread pongs reads."""
     var ended: Bool
     """`receive` reported the end; later calls return ERR_CLOSED."""
     var send_deadline: Int
@@ -767,7 +763,6 @@ struct _Ws(Movable):
         self.failed = 0
         self.broken = False
         self.flush_queued = False
-        self.out_peak = 0
         self.ended = False
         self.send_deadline = 0
         self.close_deadline = 0
@@ -822,7 +817,6 @@ def _frame(c: ConnPtr, op: Int, data: Int, n: Int, compressed: Bool = False):
             o[].append_byte(UInt8((n >> (56 - 8 * i)) & 0xFF))
     if n > 0:
         o[].append(data, n)
-    _ws(c)[].out_peak = max(_ws(c)[].out_peak, o[].readable())
 
 
 def _frame_deflated(c: ConnPtr, w: _WsPtr, op: Int, data: Int, n: Int) -> Int:
@@ -847,7 +841,6 @@ def _queue_close(c: ConnPtr, w: _WsPtr, code: Int, reason: Int, n: Int):
     o[].append_byte(UInt8(code & 0xFF))
     if n > 0:
         o[].append(reason, n)
-    w[].out_peak = max(w[].out_peak, o[].readable())
     w[].close_sent = True
 
 

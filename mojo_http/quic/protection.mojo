@@ -95,7 +95,7 @@ def initial_secrets(dcid: Int, dcid_len: Int, client_dst: Int, server_dst: Int, 
     5.2): HKDF-Extract with the version's salt, then "client in" and "server
     in"."""
     var salt = Array[UInt8, 20](fill=0)
-    var initial = List[UInt8](length=INITIAL_SECRET_LEN, fill=0)  # heap, not stack (probes/p31)
+    var initial = Array[UInt8, INITIAL_SECRET_LEN](fill=0)
     _unhex(_INITIAL_SALT_V2 if version == QUIC_V2 else _INITIAL_SALT_V1, Int(salt.unsafe_ptr()))
     var ok = hkdf_extract(Int(initial.unsafe_ptr()), sha256(), dcid, dcid_len, Int(salt.unsafe_ptr()), 20) == 32
     var s = suite(TLS_AES_128_GCM_SHA256)
@@ -161,8 +161,8 @@ struct PacketKeys(Movable):
             algorithm = aead_chacha20_poly1305()
         else:
             raise Error("QUIC: unsupported cipher suite")
-        var key = List[UInt8](length=32, fill=0)  # heap, not stack (probes/p31)
-        var hp = List[UInt8](length=32, fill=0)
+        var key = Array[UInt8, 32](fill=0)
+        var hp = Array[UInt8, 32](fill=0)
         var two = version == QUIC_V2
         var ok = hkdf_expand_label(Int(key.unsafe_ptr()), s.key_len, s, secret, "quicv2 key" if two else "quic key", 0, 0)
         ok = ok and hkdf_expand_label(Int(self.iv.unsafe_ptr()), IV_LEN, s, secret, "quicv2 iv" if two else "quic iv", 0, 0)

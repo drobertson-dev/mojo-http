@@ -68,8 +68,8 @@ comptime GSO_UNSUPPORTED = -3
 """`send_segments`: the kernel won't segment (no UDP GSO): send one by one."""
 comptime GSO_MAX = 64
 """Datagrams one `send_segments` may carry (Linux's UDP_MAX_SEGMENTS)."""
-comptime GSO_SCRATCH_WORDS = 15
-"""Ints of memory `send_segments` needs from its caller."""
+comptime _SENDMSG_WORDS = 15
+"""`_sendmsg`'s struct msghdr (7 words), struct iovec (2) and two cmsghdrs (3 each)."""
 comptime CONTROL_SIZE = 64
 """Room for one datagram's ancillary data in a `recv_batch`."""
 comptime ECT0 = 2
@@ -221,12 +221,12 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
-    def send_marked(self, data: Int, n: Int, peer: Int, scratch: Int) -> Int:
+    def send_marked(self, data: Int, n: Int, peer: Int) -> Int:
         """`send_to`, marked ECT(0): `n`, SEND_DROPPED, or an error code (< 0). Off Linux,
-        unmarked. `scratch`: as `send_segments`'s."""
+        unmarked."""
         comptime if not CompilationTarget.is_linux():
             return self.send_to(data, n, peer)
-        var r = self._sendmsg(data, n, 0, True, peer, scratch)
+        var r = self._sendmsg(data, n, 0, True, peer)
         return r if r != GSO_UNSUPPORTED else self.send_to(data, n, peer)
 
     def send_to(self, data: Int, n: Int, peer: Int) -> Int:
@@ -244,26 +244,25 @@ struct UdpSocket(TrivialRegisterPassable):
             if e != EINTR:
                 return errno_code(e)
 
-    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int, scratch: Int, marked: Bool = False) -> Int:
+    def send_segments(self, data: Int, total: Int, segment: Int, peer: Int, marked: Bool = False) -> Int:
         """Send the `total` bytes at `data` as datagrams of `segment` bytes
         (the last may be shorter), to one peer, in one `sendmsg` with
         UDP_SEGMENT (Linux's GSO), ECT(0) if `marked`: the bytes sent, SEND_DROPPED,
         GSO_UNSUPPORTED (send them one by one), or an error code. Elsewhere
-        always GSO_UNSUPPORTED. `scratch` is the caller's memory for the call,
-        GSO_SCRATCH_WORDS Ints on the heap and kept between calls: a stack
-        buffer's address handed to a call loses its stores on this compiler
-        (probes/p31)."""
+        always GSO_UNSUPPORTED."""
         comptime if not CompilationTarget.is_linux():
             return GSO_UNSUPPORTED
-        return self._sendmsg(data, total, segment, marked, peer, scratch)
+        return self._sendmsg(data, total, segment, marked, peer)
 
-    def _sendmsg(self, data: Int, total: Int, segment: Int, marked: Bool, peer: Int, scratch: Int) -> Int:
+    def _sendmsg(self, data: Int, total: Int, segment: Int, marked: Bool, peer: Int) -> Int:
         """`sendmsg` with whichever of UDP_SEGMENT (`segment` not 0) and an ECN mark
         apply, each a cmsghdr of three words."""
         var s = src_at(self.src)
         if s[].gen != self.gen or not s[].open:
             return ERR_CLOSED
         # struct msghdr, struct iovec, then the cmsghdrs.
+        var room = Array[Int, _SENDMSG_WORDS](fill=0)
+        var scratch = Int(room.unsafe_ptr())
         var hdr = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch)
         var iov = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 7 * 8)
         var cmsg = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=scratch + 9 * 8)
@@ -307,6 +306,7 @@ struct UdpSocket(TrivialRegisterPassable):
             else:
                 r = errno_code(e)
             break
+        _ = room^
         return r
 
     def recv_batch(self, hdrs: Int, iovs: Int, bufs: Int, slot: Int, peers: Int, count: Int, controls: Int = 0) -> Int:

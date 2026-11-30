@@ -488,8 +488,7 @@ def encode_status(mut out: ByteBuf, t: HpackTables, status: Int):
     if index:
         _append_int(out, index, 7, 0x80)
         return
-    # Literal without indexing, name :status, three raw digits (written
-    # straight out: no stack buffer passed to a call, see probes/p31).
+    # Literal without indexing, name :status, three raw digits.
     _append_int(out, 8, 4, 0)
     _append_int(out, 3, 7, 0)
     out.append_byte(UInt8(48 + status // 100 % 10))

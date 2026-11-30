@@ -785,9 +785,6 @@ struct Conn(Movable):
     var ext_left: Int
     """A send's bytes still to go straight from the caller's memory, after
     `stream_out` (`_h1_send_step`): a large piece isn't copied there."""
-    var ext_pieces: Array[Int, 4]
-    """(address, length) pairs for a TLS record sealed from `stream_out` and
-    `ext_data`. In the connection's memory, not the stack (probes/p31)."""
     var zlevel: Int
     var zcrc: UInt32
     var zsize: Int
@@ -888,7 +885,6 @@ struct Conn(Movable):
         self.file_got = 0
         self.ext_data = 0
         self.ext_left = 0
-        self.ext_pieces = Array[Int, 4](fill=0)
         self.zstream = False
         self.zlevel = 0
         self.zcrc = 0
@@ -1242,11 +1238,13 @@ def _send_ext(c: ConnPtr) -> Int:
             var room = c[].tx.record_room(c[].tx_state)
             var a = min(c[].stream_out.readable(), room)
             var b = min(c[].ext_left, room - a)
-            c[].ext_pieces[0] = c[].stream_out.read_ptr()
-            c[].ext_pieces[1] = a
-            c[].ext_pieces[2] = c[].ext_data
-            c[].ext_pieces[3] = b
-            var n = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(c[].ext_pieces.unsafe_ptr()), 2, a + b)
+            var pieces = Array[Int, 4](fill=0)  # (address, length) of each
+            pieces[0] = c[].stream_out.read_ptr()
+            pieces[1] = a
+            pieces[2] = c[].ext_data
+            pieces[3] = b
+            var n = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(pieces.unsafe_ptr()), 2, a + b)
+            _ = pieces^
             if n >= 0:
                 c[].stream_out.consume(a)
                 c[].ext_data += b

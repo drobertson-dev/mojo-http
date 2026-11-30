@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Buffers kept off the stack for Mojo 1.2.0's sake are locals again.**
+  Modular's 1.2.0 emits a call that is given the address of a value on
+  the stack as one that cannot reach its caller's stack, and the callee
+  then reads something else (`probes/p31`, part B); the library kept such
+  values on the heap or in a connection's record. This project's
+  toolchain repairs the call (patch 0020), so they are locals: in the TLS
+  server the temporaries of a ClientHello's handling (1.6 KiB, allocated
+  and freed for each), the next traffic secret of a KeyUpdate, a fatal
+  alert's two bytes, and the hashes of the Finished, the client's
+  CertificateVerify and the exporter; QUIC's Initial secret and a packet
+  key while it is derived; `io_uring_setup`'s parameters; the two pieces
+  of a TLS record sealed from a head and a caller's bytes; `sendmsg`'s
+  message header for a QUIC datagram. A TLS session is 48 bytes smaller
+  and a connection's record 32 (944 from 976). `UdpSocket.send_segments`
+  and `send_marked` no longer take scratch memory from their caller
+  (`GSO_SCRATCH_WORDS` is gone), and the ClientHello's extension parser
+  takes its reader as a `var` argument (`probes/p19`, which the toolchain
+  repairs too). A ticket's plaintext stays on the heap: it is as long as
+  the client certificate it carries. The TLS client keeps its handshake's
+  temporaries in its session, where they are wiped with it however the
+  handshake ends.
+
+- **Two counts that only tests read are gone.** `ExtensionTypes.looked`
+  (and the TLS client's `ext_lookups`) counted calls of a lookup that is
+  one step by construction. The WebSocket's `out_peak` was updated for
+  every frame queued; the test of the bound on unread pongs reads the
+  room the connection's output buffer has grown to instead (it never
+  needs twice `_PONG_MAX`).
+
 - **The lint reports an owner that a function returned, and reads a
   statement of several lines as one.** Inside a statement the lint
   (`last-use-address`) knew an owner only by the `var` line that built

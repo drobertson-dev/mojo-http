@@ -64,7 +64,7 @@ struct TicketKey(Movable):
         if psk_len <= 0 or psk_len > MAX_HASH or cert_len < 0 or cert_len > TICKET_CERT_MAX:
             return -1
         var n = 8 + psk_len + cert_len
-        var plain = List[UInt8](length=n, fill=0)  # heap, not stack (probes/p31)
+        var plain = List[UInt8](length=n, fill=0)  # as long as the certificate it carries
         plain[0] = _VERSION
         plain[1] = UInt8((suite_id >> 8) & 0xFF)
         plain[2] = UInt8(suite_id & 0xFF)
@@ -99,7 +99,7 @@ struct TicketKey(Movable):
         if ticket_len < TICKET_NONCE + 9 + AEAD_TAG_LEN or ticket_len > TICKET_MAX + TICKET_CERT_MAX:
             return -1
         var room = ticket_len - TICKET_NONCE
-        var plain = List[UInt8](length=room, fill=0)  # heap, not stack (probes/p31)
+        var plain = List[UInt8](length=room, fill=0)
         var p = Int(plain.unsafe_ptr())
         var n = aead_open(self._ctx, p, room, ticket, TICKET_NONCE, ticket + TICKET_NONCE, room, 0, 0)
         var psk_len = -1

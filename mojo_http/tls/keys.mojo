@@ -100,8 +100,7 @@ def derive_secret(dst: Int, s: Suite, secret: Int, label: StringSpan, transcript
 
 
 comptime _ZEROS = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-"""MAX_HASH zero bytes, in static memory: the key schedule's zero inputs.
-(A stack array's address passed to a call can be miscompiled: probes/p31.)"""
+"""MAX_HASH zero bytes, in static memory: the key schedule's zero inputs."""
 
 
 struct KeySchedule(Movable):

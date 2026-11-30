@@ -166,18 +166,13 @@ struct ExtensionTypes:
     extensions the message has."""
 
     var bits: Array[UInt64, 1024]
-    var looked: Int
-    """The lookups made: one for each type asked about, whatever came
-    before it (the tests count them)."""
 
     def __init__(out self):
         self.bits = Array[UInt64, 1024](fill=0)
-        self.looked = 0
 
     @always_inline
     def first(mut self, kind: Int) -> Bool:
         """Note the type `kind` (16 bits): whether this is its first time."""
-        self.looked += 1
         var bit = UInt64(1) << UInt64(kind & 63)
         if (self.bits[(kind >> 6) & 1023] & bit) != 0:
             return False
@@ -393,10 +388,7 @@ def _shares_match_groups(shares_ext: _Reader, groups_ext: _Reader) -> Bool:
     return True
 
 
-def _parse_extension(ext_type: Int, extension: _Reader, mut ch: ClientHello) -> Int:
-    # A local copy, not a `var` argument: with optimization on, a second
-    # `sub` on a mutated `var` argument here read a stale copy (probes/p19).
-    var body = extension
+def _parse_extension(ext_type: Int, var body: _Reader, mut ch: ClientHello) -> Int:
     if ext_type == EXT_SUPPORTED_VERSIONS:
         var v = body.sub(1)
         if not v.ok or not body.done() or (v.end - v.pos) % 2 != 0 or v.end == v.pos:

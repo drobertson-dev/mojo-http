@@ -41,11 +41,10 @@ The profile (docs/OUTBOUND.md):
   (ERR_TLS_TRUNCATED), which the caller reports.
 
 No alert is sent on a failure: the connection is closed. Secrets, hashes
-and what is signed live in the session, on the heap: no address of a
-stack value goes to a call (probes/p31). The table of the extension
-types a message has shown (`ExtensionTypes`, 8 KiB) is on the stack of
-the function that reads the message: it is indexed in place, through a
-method that is always inlined, and its address is given to no call."""
+and what is signed are kept in the session, which wipes its secrets when
+it ends, however the handshake went. The table of the extension types a
+message has shown (`ExtensionTypes`, 8 KiB) is on the stack of the
+function that reads the message."""
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
@@ -273,10 +272,6 @@ struct TlsClient(Movable):
     that arrives meanwhile is answered by it too."""
     var idle: Int
     """KeyUpdates and empty records in a row (`_MAX_IDLE_RECORDS`)."""
-    var ext_lookups: Int
-    """The lookups made to tell a repeated extension, in the messages taken
-    so far: one for each extension (`ExtensionTypes.looked`; the tests
-    count them)."""
     var hs: ByteBuf
     var s: Suite
     var ks: KeySchedule
@@ -322,7 +317,6 @@ struct TlsClient(Movable):
         self.taken = ByteBuf(1024)
         self.answer_waits = False
         self.idle = 0
-        self.ext_lookups = 0
         self.hs = ByteBuf(4096)
         self.s = Suite(0, 0, 0, 0, 0)
         self.ks = KeySchedule()
@@ -733,7 +727,6 @@ def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
             return _bad(t, "malformed EncryptedExtensions")
     if not exts.ok or not t[].transcript.update(m, n):
         return _bad(t, "malformed EncryptedExtensions")
-    t[].ext_lookups += seen.looked
     t[].state = _WAIT_CERTIFICATE
     return True
 
@@ -852,7 +845,6 @@ def _cert_request(t: _Ptr, m: Int, n: Int) -> Bool:
         return _bad(t, "a CertificateRequest without signature_algorithms")
     if not t[].transcript.update(m, n):
         return _bad(t, "TLS hashing failed")
-    t[].ext_lookups += seen.looked
     t[].cert_requested = True
     t[].cert_scheme = scheme
     return True
@@ -978,7 +970,6 @@ def _ticket(t: _Ptr, m: Int, n: Int) -> Bool:
             return _bad(t, "a malformed NewSessionTicket")
     if not exts.ok:
         return _bad(t, "a malformed NewSessionTicket")
-    t[].ext_lookups += seen.looked
     return True
 
 
