@@ -190,7 +190,7 @@ guarantees.
 |---|---|
 | `pixi run check` | The toolchain's files, the lint, generated-table checks and tests |
 | `pixi run check-repo` | Repository hygiene and documentation links |
-| `pixi run test FILTER` | Tests selected by path substring |
+| `pixi run test FILTER` | Tests selected by path substring (`--reached`: those a change in the working tree can reach) |
 | `pixi run sanitize FILTER` | AddressSanitizer checks; see `scripts/sanitize.sh` |
 | `pixi run proto-fuzz` | Protocol parsers (HTTP/1.1, HPACK, QPACK, QUIC, TLS, inflate...) fuzzed under AddressSanitizer |
 | `pixi run net-fuzz` | HTTP/1.1, HTTP/2, WebSocket and HTTP/3 conversations fuzzed against AddressSanitizer servers |

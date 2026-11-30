@@ -39,6 +39,9 @@ Which patches a release has made unnecessary is not a matter of opinion:
 every patch has a reproduction, and the reproductions run on Modular's own
 compiler (`pixi run -e stock probes-stock`), where one that gives the
 right answer has no more need of its patch.
+A new compiler also has to be shown the test runner's rule for what a
+program is built from before any build is kept
+(`pixi run python3 tests/buildkey.py prove`).
 
 **The end of this toolchain.** It exists until Modular's compiler does
 what it does, and no longer. The patches are not a fork to be kept up:

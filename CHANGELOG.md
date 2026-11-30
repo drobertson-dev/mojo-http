@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Tests: a test program is built again only when what it is built
+  from has changed.** Each test file is a program of its own, and
+  building all 106 was most of what a run took, whatever had changed.
+  `tests/run.sh` now keeps a build whose key is the one it was made
+  with: the program's sources (itself and every Mojo file it imports, by
+  content), the compiler file by file, the flags and the locks of what
+  is linked. Every test is still run every time, and `TEST_CACHE=0`
+  builds them all, which is what the run before a push uses. The sources
+  are found by reading imports (`tests/buildkey.py`), and that is held
+  to the compiler: `prove` builds each program from a tree in which only
+  its sources are Mojo, after a control in which one source is withheld
+  and the build must fail, and nothing is kept until it has passed for
+  the compiler and tool at hand. `pixi run test --reached` runs the
+  tests a change in the working tree can reach.
+
 - **Tests: the room unread pongs take is asserted, not how many came
   back.** `test_pings_unread_are_not_all_answered` asks that fewer than
   half the pings be answered, which depends on what two sockets hold. A

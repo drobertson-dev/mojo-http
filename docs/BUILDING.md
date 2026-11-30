@@ -135,7 +135,7 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 |---|---|
 | `pixi run check` | The installed toolchain's files against the pin, the lint, the generated HPACK and QPACK tables checks, and every test (`tests/`) |
 | `pixi run lint [PATH...]` | What the compiler accepts and the program then gets wrong, reported (`tools/lint.mojo`: an address taken where its value is last mentioned), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
-| `pixi run test [FILTER]` | Tests only, optionally filtered by path substring |
+| `pixi run test [FILTER]` | Tests only, optionally filtered by path substring; `pixi run test --reached` runs those a change in the working tree can reach |
 | `pixi run sanitize [FILTER]` | Every test under AddressSanitizer |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
 | `pixi run probes` | The reproductions of what Modular's Mojo 1.2.0 gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
@@ -174,6 +174,25 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run toolchain-install` | The pinned archive (or the one named), fetched from its release if it is not on disk, checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried: the compiler everything here is built with |
 | `pixi run toolchain-check` | The installed toolchain's files against the pin; prints its compiler's path |
 | `pixi run test-candidate` | Tests and probes with one build of the toolchain, its files checked before and after: the one this checkout built and selected (`toolchain-setup`), else the pinned archive it installed (`MOJO_HTTP_TOOLCHAIN=` an unpacked archive elsewhere, `MOJO_CANDIDATE=` any launcher); ends PASSED, FAILED or SKIPPED. What a new build of the toolchain has to pass before it is pinned |
+
+**Builds that are kept.** Each test file is a program of its own, and
+building them is most of what a test run takes. `tests/run.sh` builds a
+program again only when what it is built from has changed since the build
+it still has: its own source and every Mojo file it imports, the compiler
+(file by file, so a toolchain rebuilt in place or one on trial counts as
+another), the flags, and the locks of what is linked. Every test is still
+run every time. How the sources are found, and how that is held to the
+compiler, is in `tests/buildkey.py`; three things to know:
+
+- Nothing is kept until `pixi run python3 tests/buildkey.py prove` has
+  passed for the compiler and the tool at hand (it builds every test
+  program from a tree in which only that program's sources are Mojo, a
+  few minutes). A new compiler, or a change to the tool, needs it again;
+  until then every build is made, as on a fresh checkout and in CI.
+- `TEST_CACHE=0` builds everything. Use it for the run before a push.
+- `pixi run python3 tests/buildkey.py why tests/http/test_parser.mojo`
+  lists what a program is built from, and `... reached [PATH...]` the
+  test programs a change reaches.
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
 lanes), building the server under test with AddressSanitizer. Generated

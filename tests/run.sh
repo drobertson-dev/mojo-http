@@ -1,6 +1,12 @@
 #!/bin/sh
-# Build and run every tests/**/test_*.mojo (optionally filtered by substring).
+# Build and run every tests/**/test_*.mojo (optionally filtered by substring;
+# `--reached`: only those a change in the working tree can reach, as
+# tests/buildkey.py reads the imports).
 # Each test file is a plain program using std.testing.TestSuite.
+# A program is built again only when what it is built from has changed
+# since the build it still has in OUT (its sources, the compiler, the flags:
+# tests/buildkey.py, which says how that is known and proved); every test is
+# run every time. TEST_CACHE=0 builds them all.
 # MOJO selects the compiler (default: `mojo` on PATH, which in the pixi
 # environment is this checkout's pinned toolchain: toolchain/bin/mojo). All
 # paths are absolute so launcher scripts that change directory work too.
@@ -24,10 +30,16 @@ cd "$ROOT" || exit 1
 # `run.sh --build-one FILE`: build one test (the parallel builds below).
 if [ "${1:-}" = --build-one ]; then
     name=$(echo "$2" | tr '/' '_' | sed 's/\.mojo$//')
-    rm -f "$OUT/$name.built"
+    want=$(cat "$OUT/$name.key.want" 2>/dev/null)
+    if [ "${TEST_CACHE:-1}" != 0 ] && [ -n "$want" ] && [ -f "$OUT/$name.built" ] && [ -x "$OUT/$name" ] \
+        && [ "$(cat "$OUT/$name.key" 2>/dev/null)" = "$want" ]; then
+        touch "$OUT/$name.reused"  # built from just this already
+        exit 0
+    fi
+    rm -f "$OUT/$name.built" "$OUT/$name.key" "$OUT/$name.reused"
     # shellcheck disable=SC2086
     "$MOJO" build $MOJO_FLAGS -I "$ROOT" "$ROOT/$2" -o "$OUT/$name" >"$OUT/$name.build.log" 2>&1 \
-        && touch "$OUT/$name.built"
+        && touch "$OUT/$name.built" && [ -n "$want" ] && echo "$want" >"$OUT/$name.key"
     exit 0
 fi
 FILTER=${1:-}
@@ -43,9 +55,22 @@ echo "== compiler: $(tail -1 "$OUT/compiler.txt") ($(command -v "$MOJO" || echo 
 CPUS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 JOBS=${TEST_JOBS:-$((CPUS / 2))}
 [ "$JOBS" -ge 1 ] || JOBS=1
-FILES=$(find tests -name 'test_*.mojo' | sort | grep -F -- "$FILTER")
+if [ "$FILTER" = --reached ]; then
+    FILES=$(python3 "$ROOT/tests/buildkey.py" reached) || exit 1
+    echo "== reached by what has changed: $(printf '%s\n' $FILES | grep -c .) test program(s)"
+else
+    FILES=$(find tests -name 'test_*.mojo' | sort | grep -F -- "$FILTER")
+fi
 if [ -n "$FILES" ]; then
+    # What each program is built from, as a key (tests/buildkey.py): a build
+    # whose key is unchanged is kept. No key, no keeping.
+    # (With TEST_CACHE=0 every build is made, and still noted with its key.)
+    rm -f "$OUT"/*.key.want "$OUT"/*.reused
+    # shellcheck disable=SC2086
+    MOJO="$MOJO" MOJO_FLAGS="$MOJO_FLAGS" python3 "$ROOT/tests/buildkey.py" keys "$OUT" $FILES || rm -f "$OUT"/*.key.want
     printf '%s\n' $FILES | MOJO="$MOJO" MOJO_FLAGS="$GIVEN_FLAGS" OUT="$OUT" xargs -P "$JOBS" -I{} sh "$0" --build-one {}
+    kept=$(find "$OUT" -maxdepth 1 -name '*.reused' | grep -c .)
+    echo "== builds: $kept kept, $(($(printf '%s\n' $FILES | grep -c .) - kept)) made"
 fi
 failed=0
 total=0
